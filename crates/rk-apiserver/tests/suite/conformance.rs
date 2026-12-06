@@ -15,7 +15,7 @@ use rk_apiserver::auth::{BoundFuture, BoundObjectSource, peek_bound_claims};
 use rk_apiserver::rest::RestReply;
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ChainAuthenticator, Clock,
-    Credentials, Decision, PipelineConfig,
+    Credentials, Decision, PipelineConfig, WriteOpts,
 };
 use rk_authn::{
     AuthenticatorChain, IssueTokenParams, KubernetesClaims, ObjectRef,
@@ -301,17 +301,32 @@ fn named_watch_is_restricted_to_the_name() {
     let a = api().with_authorizer(Rules(vec![
         ("system:admin", "*", "*", "*"),
         ("watcher", "watch", "configmaps", "a"),
+        ("getter", "get", "configmaps", "a"),
     ]));
     let w = Identity::new("watcher");
+    let g = Identity::new("getter");
+    // Upstream single-object watches: legacy `/watch/.../a` and collection
+    // `?watch=true&fieldSelector=metadata.name=a` (`requestinfo.go:221-251`).
     for path in [
         "/api/v1/watch/namespaces/ns/configmaps/a".to_owned(),
-        format!("{CMS}/a?watch=true"),
+        format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da"),
     ] {
         let reply = call_as(&a, &w, Method::Get, &path, &[], "");
         let RestReply::Watch(_) = reply else {
             panic!("{path}: {:?}", json_of(reply));
         };
     }
+    // Named GET with `?watch=true` stays verb `get` (upstream `requestinfo.go:222`):
+    // denied for watch-only user, allowed for get-only user.
+    let (c, _) = json_of(call_as(
+        &a,
+        &w,
+        Method::Get,
+        &format!("{CMS}/a?watch=true"),
+        &[],
+        "",
+    ));
+    assert_eq!(c, 403);
     // Unnamed watch is denied.
     let (c, _) = json_of(call_as(
         &a,
@@ -330,10 +345,29 @@ fn named_watch_is_restricted_to_the_name() {
         &[],
         "",
     );
-    let reply2 = call_as(&a, &w, Method::Get, &format!("{CMS}/a?watch=true"), &[], "");
+    let reply2 = call_as(
+        &a,
+        &w,
+        Method::Get,
+        &format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da"),
+        &[],
+        "",
+    );
     assert_eq!(req(&a, Method::Post, CMS, cm("b")).0, 201);
     assert_eq!(req(&a, Method::Post, CMS, cm("a")).0, 201);
     assert_eq!(req(&a, Method::Post, CMS, cm("c")).0, 201);
+    // Named GET with `?watch=true` returns the ConfigMap (verb `get`).
+    let (c, got) = json_of(call_as(
+        &a,
+        &g,
+        Method::Get,
+        &format!("{CMS}/a?watch=true"),
+        &[],
+        "",
+    ));
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(got["kind"], "ConfigMap");
+    assert_eq!(got["metadata"]["name"], "a");
     for r in [reply, reply2] {
         let evs = drain(r).unwrap();
         let names: Vec<&str> = evs
@@ -459,6 +493,18 @@ fn rbac_writes_cannot_escalate() {
         req(&a, Method::Post, ROLES, role("secret-reader", "secrets")).0,
         201
     );
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CROLES,
+            json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+                   "metadata": {"name": "cluster-admin"},
+                   "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]})
+        )
+        .0,
+        201
+    );
     let b = binding("RoleBinding", "esc", "Role", "secret-reader", "alice");
     let (c, o) = req_as(&a, &alice, Method::Post, RBS, &b, JSON);
     assert_eq!(c, 403, "{o}");
@@ -485,6 +531,665 @@ fn rbac_writes_cannot_escalate() {
         )
         .0,
         201
+    );
+}
+
+/// RB3 regression: invalid `roleRef` on RoleBinding / ClusterRoleBinding
+/// create returns `422 Invalid` with `details.causes` (even for
+/// `system:masters`), and binding a missing Role / ClusterRole as a non-admin
+/// returns `404 NotFound` matching upstream `policybased/storage.go`.
+#[test]
+fn rb3_invalid_role_ref_returns_422_and_missing_role_returns_404() {
+    let a = api().with_authorizer(Rules(vec![
+        ("system:admin", "*", "*", "*"),
+        ("alice", "create", "rolebindings", "*"),
+        ("alice", "create", "clusterrolebindings", "*"),
+        ("alice", "update", "rolebindings", "*"),
+        ("alice", "get", "rolebindings", "*"),
+    ]));
+    // Admin invalid roleRef cases (O3, O4, O5, O5b, O17) -> 422 Invalid with causes.
+    let invalid_cases = [
+        (
+            RBS,
+            "RoleBinding",
+            "rb-k",
+            "rbac.authorization.k8s.io",
+            "Foo",
+            "view",
+            "roleRef.kind",
+            "FieldValueNotSupported",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-g",
+            "rbac",
+            "ClusterRole",
+            "view",
+            "roleRef.apiGroup",
+            "FieldValueNotSupported",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-n",
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "",
+            "roleRef.name",
+            "FieldValueRequired",
+        ),
+        (
+            RBS,
+            "RoleBinding",
+            "rb-n2",
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "view/x",
+            "roleRef.name",
+            "FieldValueInvalid",
+        ),
+        (
+            CRBS,
+            "ClusterRoleBinding",
+            "crb-r",
+            "rbac.authorization.k8s.io",
+            "Role",
+            "view",
+            "roleRef.kind",
+            "FieldValueNotSupported",
+        ),
+    ];
+    for (path, kind, name, group, role_kind, role_name, field, cause_reason) in invalid_cases {
+        let body = json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": kind,
+            "metadata": {"name": name},
+            "roleRef": {"apiGroup": group, "kind": role_kind, "name": role_name},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        });
+        let (code, o) = req(&a, Method::Post, path, body);
+        assert_eq!(code, 422, "{name}: {o}");
+        assert_eq!(o["reason"], "Invalid", "{name}: {o}");
+        assert_eq!(o["details"]["kind"], kind, "{name}: {o}");
+        let causes = o["details"]["causes"].as_array().expect("causes");
+        assert!(
+            causes
+                .iter()
+                .any(|c| c["field"] == field && c["reason"] == cause_reason),
+            "{name}: expected ({field}, {cause_reason}) in {o}"
+        );
+    }
+
+    // O4b: empty roleRef.apiGroup defaults to rbac.authorization.k8s.io -> 201.
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        RBS,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "rb-g2"},
+            "roleRef": {"apiGroup": "", "kind": "ClusterRole", "name": "view"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    assert_eq!(o["roleRef"]["apiGroup"], "rbac.authorization.k8s.io");
+
+    // E6b: system:masters binding a non-existent Role succeeds (201).
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        RBS,
+        binding("RoleBinding", "b-nope-admin", "Role", "nope", "eve"),
+    );
+    assert_eq!(code, 201, "{o}");
+
+    // E6: non-admin binding a non-existent Role returns 404 NotFound with
+    // upstream's binding GroupResource and referenced role name.
+    let alice = Identity::new("alice");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &binding("RoleBinding", "b-nope", "Role", "nope", "eve"),
+        JSON,
+    );
+    assert_eq!(code, 404, "{o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "rolebindings.rbac.authorization.k8s.io \"nope\" not found",
+        "{o}"
+    );
+    assert_eq!(o["details"]["name"], "nope", "{o}");
+    assert_eq!(o["details"]["group"], "rbac.authorization.k8s.io", "{o}");
+    assert_eq!(o["details"]["kind"], "rolebindings", "{o}");
+
+    // Non-admin ClusterRoleBinding to a missing ClusterRole -> 404 NotFound.
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        CRBS,
+        &binding(
+            "ClusterRoleBinding",
+            "crb-nope",
+            "ClusterRole",
+            "nope-cr",
+            "eve",
+        ),
+        JSON,
+    );
+    assert_eq!(code, 404, "{o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "clusterrolebindings.rbac.authorization.k8s.io \"nope-cr\" not found",
+        "{o}"
+    );
+
+    // P2-1 / RB3: non-privileged caller with unsupported `roleRef.kind` gets 500
+    // from upstream's rule resolver (`policybased/storage.go:82-98`,
+    // `validation/rule.go:239-258`, `responsewriters/status.go:72`): bare
+    // message, empty reason, no details.
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "alice-bad-kind"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Foo", "name": "view"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(code, 500, "{o}");
+    assert_eq!(
+        o,
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": "unsupported role reference kind: \"Foo\"",
+            "code": 500,
+        }),
+        "RB3 500 body must match upstream responsewriters/status.go:72 verbatim: {o}"
+    );
+
+    // P1-2: RoleBinding with wrong `roleRef.apiGroup` and missing Role, from a
+    // caller without `bind`, resolves the Role by kind & name FIRST -> 404
+    // (policybased/storage.go:82, rule.go:240).
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-missing-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "missing"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(code, 404, "wrong apiGroup + missing Role must 404: {o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "rolebindings.rbac.authorization.k8s.io \"missing\" not found",
+        "{o}"
+    );
+
+    // P1-2b: RoleBinding with wrong `roleRef.apiGroup` and an existing Role
+    // whose permissions alice does NOT hold must run coverage check -> 403
+    // (never skip coverage straight to 422).
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        ROLES,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "secret-reader"},
+            "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-uncovered-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "secret-reader"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(
+        code, 403,
+        "wrong apiGroup + uncovered existing Role must 403: {o}"
+    );
+    assert_eq!(o["reason"], "Forbidden", "{o}");
+
+    // P1-2c: Once the caller holds the referenced Role's rules, coverage passes
+    // and strategy validation rejects the wrong `apiGroup` with 422.
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        ROLES,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "empty-role"},
+            "rules": []
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-covered-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "empty-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(
+        code, 422,
+        "wrong apiGroup + covered Role must reach 422: {o}"
+    );
+    assert_eq!(o["reason"], "Invalid", "{o}");
+}
+
+/// P1-3: Server-side apply to a missing Role checks `escalate` with the URL
+/// name (`reporter`, upstream `escalation_check.go:79`), not collection-create
+/// scope (`""`), AND P0-2: dot names & dot namespaces authorize as resource
+/// requests before storage validation (`400 Name parameter invalid` / `500 invalid key`).
+#[test]
+fn r4_ssa_role_create_uses_url_name_and_dot_paths_authorize_as_resources() {
+    struct ScopedAuthz;
+    impl Authorizer for ScopedAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "system:admin" {
+                return Decision::Allow;
+            }
+            if a.identity.username == "ssa-escalator"
+                && a.resource_request
+                && a.api_group == "rbac.authorization.k8s.io"
+                && a.resource == "roles"
+                && a.namespace == "default"
+            {
+                let allowed = matches!(a.verb, "create" | "patch")
+                    || (a.verb == "escalate" && a.name == "reporter");
+                return if allowed {
+                    Decision::Allow
+                } else {
+                    Decision::Deny("not granted".to_owned())
+                };
+            }
+            if a.identity.username == "cm-reader"
+                && a.resource_request
+                && a.api_group.is_empty()
+                && a.resource == "configmaps"
+                && a.verb == "get"
+            {
+                return Decision::Allow;
+            }
+            Decision::Deny("denied".to_owned())
+        }
+    }
+
+    let a = api().with_authorizer(ScopedAuthz);
+    let _ = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces",
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "default"}}),
+    );
+
+    // P1-3: SSA create of missing Role `reporter` with rules outside caller's
+    // own coverage succeeds (201) via `escalate` scoped to name `reporter`.
+    let escalator = Identity::new("ssa-escalator");
+    let role_body = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "reporter"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+    });
+    let (code, o) = req_as(
+        &a,
+        &escalator,
+        Method::Patch,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/reporter?fieldManager=review",
+        &role_body,
+        "application/apply-patch+yaml",
+    );
+    assert_eq!(
+        code, 201,
+        "SSA create of missing Role must check escalate with URL name: {o}"
+    );
+
+    // Same SSA create for a different name `other` is denied (403).
+    let other_body = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "other"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+    });
+    let (code, o) = req_as(
+        &a,
+        &escalator,
+        Method::Patch,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/other?fieldManager=review",
+        &other_body,
+        "application/apply-patch+yaml",
+    );
+    assert_eq!(code, 403, "unscoped role name must still be denied: {o}");
+
+    // P0-2: resource-only `get configmaps` reader (NO non-resource grant!)
+    // reaches 400 `Name parameter invalid` on `%2e%2e` (with and without `?watch=true`)
+    // and 500 `invalid key` on namespace `%2e%2e`.
+    let reader = Identity::new("cm-reader");
+    for path in [
+        "/api/v1/namespaces/default/configmaps/%2e%2e",
+        "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+    ] {
+        assert!(
+            block_on(a.authorize_request(Method::Get, path, &reader)).is_ok(),
+            "pre-body authz must classify {path} as resource get configmaps"
+        );
+        let (code, o) = req_as(&a, &reader, Method::Get, path, &Value::Null, JSON);
+        assert_eq!(code, 400, "{path}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{path}: {o}");
+        assert!(
+            o["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Name parameter invalid"),
+            "{path}: {o}"
+        );
+    }
+
+    let dot_ns_path = "/api/v1/namespaces/%2e%2e/configmaps/c";
+    assert!(
+        block_on(a.authorize_request(Method::Get, dot_ns_path, &reader)).is_ok(),
+        "pre-body authz must classify dot namespace as resource get configmaps"
+    );
+    let (code, o) = req_as(&a, &reader, Method::Get, dot_ns_path, &Value::Null, JSON);
+    assert_eq!(code, 500, "{dot_ns_path}: {o}");
+    assert!(
+        o["message"].as_str().unwrap_or("").contains("invalid key"),
+        "{dot_ns_path}: {o}"
+    );
+    assert!(o.get("reason").is_none() || o["reason"] == "", "{o}");
+    assert!(o.get("details").is_none(), "{o}");
+
+    // Unauthorized caller gets 403 resource Forbidden (not 400 / 500 / non-resource).
+    let nobody = Identity::new("nobody");
+    let e = block_on(a.authorize_request(
+        Method::Get,
+        "/api/v1/namespaces/default/configmaps/%2e%2e",
+        &nobody,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), 403);
+    assert!(
+        e.message().contains(
+            "cannot get resource \"configmaps\" in API group \"\" in the namespace \"default\""
+        ),
+        "{}",
+        e.message()
+    );
+}
+
+/// P1-1 general authz parity + P1-2 binding write-path escalation coverage
+/// (create, update, merge/json patch, SSA create & update, dry-run).
+#[test]
+fn p1_1_namespace_authz_and_p1_2_all_binding_write_paths_enforce_escalation() {
+    // 1. P1-1: general authz receives `namespace = "team-a"` on `GET /api/v1/namespaces/team-a`.
+    struct NsScopedGet;
+    impl Authorizer for NsScopedGet {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "system:admin" {
+                return Decision::Allow;
+            }
+            if a.identity.username == "team-reader"
+                && a.resource_request
+                && a.api_group.is_empty()
+                && a.resource == "namespaces"
+                && a.verb == "get"
+                && a.namespace == "team-a"
+                && a.name == "team-a"
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        }
+    }
+    let ns_api = api().with_authorizer(NsScopedGet);
+    assert_eq!(
+        req(
+            &ns_api,
+            Method::Post,
+            "/api/v1/namespaces",
+            json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-a"}})
+        )
+        .0,
+        201
+    );
+    let reader = Identity::new("team-reader");
+    let (c, o) = json_of(call_as(
+        &ns_api,
+        &reader,
+        Method::Get,
+        "/api/v1/namespaces/team-a",
+        &[],
+        "",
+    ));
+    assert_eq!(
+        c, 200,
+        "namespace-scoped grant must authorize GET Namespace: {o}"
+    );
+    assert_eq!(o["metadata"]["name"], "team-a");
+    // Pre-body `authorize_request` must agree (one source of truth).
+    block_on(async {
+        assert!(
+            ns_api
+                .authorize_request(Method::Get, "/api/v1/namespaces/team-a", &reader)
+                .await
+                .is_ok()
+        );
+    });
+
+    // 2. P1-2: no RoleBinding write path may reach storage without escalation/bind checks:
+    // create, update, merge-patch, json-patch, SSA create, SSA update, dry-run.
+    let a = api().with_authorizer(Rules(vec![
+        ("system:admin", "*", "*", "*"),
+        ("alice", "create", "rolebindings", "*"),
+        ("alice", "update", "rolebindings", "*"),
+        ("alice", "patch", "rolebindings", "*"),
+        ("alice", "get", "rolebindings", "*"),
+    ]));
+    // Seed an escalating Role `secret-admin` and a held Role `pod-reader`.
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/ns/roles",
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "secret-admin"},
+                "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+            })
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/ns/roles",
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "pod-reader"},
+                "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]
+            })
+        )
+        .0,
+        201
+    );
+    // Admin creates an existing RoleBinding referencing `secret-admin`.
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            RBS,
+            binding("RoleBinding", "existing-rb", "Role", "secret-admin", "bob")
+        )
+        .0,
+        201
+    );
+    let alice = Identity::new("alice");
+    let esc_rb = binding("RoleBinding", "esc-create", "Role", "secret-admin", "alice");
+
+    // Create + dry-run create -> 403.
+    for q in ["", "?dryRun=All"] {
+        let (c, o) = req_as(
+            &a,
+            &alice,
+            Method::Post,
+            &format!("{RBS}{q}"),
+            &esc_rb,
+            JSON,
+        );
+        assert_eq!(c, 403, "create{q}: {o}");
+    }
+    // Update + dry-run update (adding alice as subject on existing escalating binding) -> 403.
+    let (_, mut existing) = req(&a, Method::Get, &format!("{RBS}/existing-rb"), Value::Null);
+    existing["subjects"] = json!([
+        {"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"},
+        {"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}
+    ]);
+    for q in ["", "?dryRun=All"] {
+        let (c, o) = req_as(
+            &a,
+            &alice,
+            Method::Put,
+            &format!("{RBS}/existing-rb{q}"),
+            &existing,
+            JSON,
+        );
+        assert_eq!(c, 403, "update{q}: {o}");
+    }
+    // Merge-patch + dry-run merge-patch -> 403.
+    let merge_body =
+        r#"{"subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"alice"}]}"#;
+    for q in ["", "?dryRun=All"] {
+        let (c, o) = json_of(call_as(
+            &a,
+            &alice,
+            Method::Patch,
+            &format!("{RBS}/existing-rb{q}"),
+            merge_body.as_bytes(),
+            "application/merge-patch+json",
+        ));
+        assert_eq!(c, 403, "merge-patch{q}: {o}");
+    }
+    // JSON-patch + dry-run JSON-patch -> 403.
+    let jp_body = r#"[{"op":"add","path":"/subjects/-","value":{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"alice"}}]"#;
+    for q in ["", "?dryRun=All"] {
+        let (c, o) = json_of(call_as(
+            &a,
+            &alice,
+            Method::Patch,
+            &format!("{RBS}/existing-rb{q}"),
+            jp_body.as_bytes(),
+            "application/json-patch+json",
+        ));
+        assert_eq!(c, 403, "json-patch{q}: {o}");
+    }
+    // SSA create + dry-run SSA create -> 403.
+    let ssa_create = "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: esc-ssa-create\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: secret-admin\nsubjects:\n- kind: User\n  apiGroup: rbac.authorization.k8s.io\n  name: alice\n";
+    for q in ["", "&dryRun=All"] {
+        let (c, o) = json_of(call_as(
+            &a,
+            &alice,
+            Method::Patch,
+            &format!("{RBS}/esc-ssa-create?fieldManager=test{q}"),
+            ssa_create.as_bytes(),
+            "application/apply-patch+yaml",
+        ));
+        assert_eq!(c, 403, "ssa-create{q}: {o}");
+    }
+    // SSA update + dry-run SSA update -> 403.
+    let ssa_upd = "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: existing-rb\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: secret-admin\nsubjects:\n- kind: User\n  apiGroup: rbac.authorization.k8s.io\n  name: alice\n";
+    for q in ["", "&dryRun=All"] {
+        let (c, o) = json_of(call_as(
+            &a,
+            &alice,
+            Method::Patch,
+            &format!("{RBS}/existing-rb?fieldManager=test&force=true{q}"),
+            ssa_upd.as_bytes(),
+            "application/apply-patch+yaml",
+        ));
+        assert_eq!(c, 403, "ssa-update{q}: {o}");
+    }
+    // Direct create path (used by create-on-update once DL3 enables cou=true):
+    // calling `ApiPipeline::create` directly for a non-admin escalating binding -> 403.
+    block_on(async {
+        let mut rb_obj = rk_api_rbac::RoleBinding::default();
+        rb_obj.metadata.name = "esc-cou".into();
+        rb_obj.role_ref = rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".into(),
+            kind: "Role".into(),
+            name: "secret-admin".into(),
+        };
+        let err = a
+            .create("ns", rb_obj, &WriteOpts::new(&alice, false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            403,
+            "create-on-update create path must enforce escalation"
+        );
+    });
+    // Confirm nothing leaked to storage.
+    assert_eq!(
+        req(&a, Method::Get, &format!("{RBS}/esc-create"), Value::Null).0,
+        404
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Get,
+            &format!("{RBS}/esc-ssa-create"),
+            Value::Null
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        req(&a, Method::Get, &format!("{RBS}/esc-cou"), Value::Null).0,
+        404
     );
 }
 

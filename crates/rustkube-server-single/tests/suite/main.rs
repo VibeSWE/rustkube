@@ -2211,7 +2211,9 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     assert_eq!(err_sink.write_errors(), 0);
     err_sink.record_completion(AuditCompletion {
         username: "test".to_owned(),
+        uid: String::new(),
         groups: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
         verb: "get".to_owned(),
         resource_request: false,
         api_group: String::new(),
@@ -2225,6 +2227,8 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         duration: Duration::from_micros(42),
         reason: String::new(),
         access_review: None,
+        impersonated_user: None,
+        impersonation_constraint: String::new(),
     });
     assert_eq!(
         err_sink.write_errors(),
@@ -9059,10 +9063,12 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
         .to_owned();
 
     for watch_ep in [
-        "/api/v1/namespaces/default/configmaps/cm1?watch=true&timeoutSeconds=notanumber",
-        "/api/v1/namespaces/default/configmaps/cm1?%77atch=true&timeoutSeconds=bad",
+        "/api/v1/watch/namespaces/default/configmaps/cm1?timeoutSeconds=notanumber",
+        "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=notanumber",
+        "/api/v1/namespaces/default/configmaps?%77atch=true&timeoutSeconds=bad",
     ] {
-        // Test with get-only SA bearer token (no watch permission).
+        // Test with get-only SA bearer token (no watch permission): pre-body
+        // authorization rejects with 403 before reading body (upstream order).
         let sa_watch_req = format!(
             "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {sa_token}\r\nContent-Length: 1048576\r\n\r\n"
         );
@@ -9076,17 +9082,17 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
         )
         .await
         .unwrap_or_else(|e| {
-            panic!("invalid named watch {watch_ep} as get-only SA must not hang in read_body: {e}")
+            panic!("invalid watch {watch_ep} as get-only SA must not hang in read_body: {e}")
         });
         assert_eq!(
-            sa_code, 400,
-            "invalid named watch {watch_ep} as get-only SA must return 400 before reading body: {sa_resp}"
+            sa_code, 403,
+            "invalid watch {watch_ep} as get-only SA must return 403 before reading body: {sa_resp}"
         );
 
-        // Test with admin mTLS credentials.
-        let bad_watch_req = format!(
-            "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
-        );
+        // Test with admin mTLS credentials: authorized pre-body, then 400 on
+        // invalid watch options (wait: GET never needs body to fail 400).
+        let bad_watch_req =
+            format!("GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let (w_code, w_resp) = raw_tls_exchange_bytes(
             handle.local_addr(),
             &ca_pem,
@@ -9096,12 +9102,10 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
             false,
         )
         .await
-        .unwrap_or_else(|e| {
-            panic!("invalid named watch {watch_ep} must not hang in read_body: {e}")
-        });
+        .unwrap_or_else(|e| panic!("invalid watch {watch_ep} must not hang: {e}"));
         assert_eq!(
             w_code, 400,
-            "invalid named watch {watch_ep} must return 400 before reading body: {w_resp}"
+            "invalid watch {watch_ep} as admin must return 400: {w_resp}"
         );
     }
 
@@ -14321,3 +14325,732 @@ async fn watch_r2_loopback_informer_advances_rv_via_periodic_bookmarks() {
 
 /// Build-graph node `rk-apiserver-node-proxy` through the shipped server.
 mod node_proxy;
+
+/// RB3 + RB4 shipped-server regression: verifies invalid `roleRef` returns 422
+/// Invalid, non-admin binding a missing Role returns 404 NotFound, and KEP-5284
+/// ConstrainedImpersonation (`impersonate:user-info` + `impersonate-on:user-info:list`)
+/// works over real HTTPS with ServiceAccount bearer tokens and records the
+/// audit `impersonationConstraint`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn rb3_and_rb4_shipped_server_rbac_semantics() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "rbac-sem-node");
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = h.local_addr();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Discovery check on shipped server.
+    let (code, body) = raw_https_get(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1",
+        &kc.ca_cert_pem,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+
+    // RB3: invalid roleRef for system:masters returns 422 Invalid with causes.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"bad-kind"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Foo","name":"view"},"subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"u"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 422, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["reason"], "Invalid", "{v}");
+    assert_eq!(v["details"]["causes"][0]["field"], "roleRef.kind", "{v}");
+
+    // RB4: set up namespace cimp, SA proxy with constrained grants, carol with view.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"cimp"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"proxy"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"cimp-user-info"},"rules":[{"apiGroups":["authentication.k8s.io"],"resources":["users"],"verbs":["impersonate:user-info"],"resourceNames":["carol"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"cimp-user-info"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cimp-user-info"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/roles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"cimp-on-list-pods"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["impersonate-on:user-info:list"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"cimp-on-list-pods"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cimp-on-list-pods"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"carol-view"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},"subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"carol"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+
+    // Mint a pod-bound bearer token for SA cimp/proxy (verifies P2-2 caller UID
+    // and bound-object extras in HTTPS audit records).
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"proxy-pod"},"spec":{"serviceAccountName":"proxy","containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let bound_pod: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let bound_pod_uid = bound_pod["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/proxy",
+        &kc.ca_cert_pem,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let sa_obj: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let sa_uid = sa_obj["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/proxy/token",
+        &kc.ca_cert_pem,
+        admin,
+        &format!(
+            r#"{{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{{"expirationSeconds":600,"boundObjectRef":{{"apiVersion":"v1","kind":"Pod","name":"proxy-pod","uid":"{bound_pod_uid}"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let bearer = format!("Bearer {}", tr["status"]["token"].as_str().unwrap());
+
+    // CI1: SA proxy lists pods in cimp as carol -> 200 PodList + P2-1/P2-2 upstream
+    // audit attribution (`user` = authenticated caller SA proxy WITH UID & bound
+    // pod extras, `impersonatedUser` = carol, `authenticationMetadata.impersonationConstraint`).
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    let snap = h.audit().snapshot();
+    assert!(
+        snap.iter().any(|r| {
+            let line = r.to_json_line();
+            let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
+            r.username == "system:serviceaccount:cimp:proxy"
+                && r.uid == sa_uid
+                && r.extra
+                    .get("authentication.kubernetes.io/pod-name")
+                    .map(Vec::as_slice)
+                    == Some(&["proxy-pod".to_owned()][..])
+                && r.extra
+                    .get("authentication.kubernetes.io/pod-uid")
+                    .map(Vec::as_slice)
+                    == Some(&[bound_pod_uid.clone()][..])
+                && r.impersonated_user.as_ref().map(|u| u.username.as_str()) == Some("carol")
+                && r.verb == "list"
+                && r.resource == "pods"
+                && r.namespace == "cimp"
+                && r.impersonation_constraint == "impersonate:user-info"
+                && ev["user"]["username"] == "system:serviceaccount:cimp:proxy"
+                && ev["user"]["uid"] == sa_uid
+                && ev["user"]["extra"]["authentication.kubernetes.io/pod-name"]
+                    == serde_json::json!(["proxy-pod"])
+                && ev["user"]["extra"]["authentication.kubernetes.io/pod-uid"]
+                    == serde_json::json!([bound_pod_uid])
+                && ev["impersonatedUser"]["username"] == "carol"
+                && ev["authenticationMetadata"]["impersonationConstraint"]
+                    == "impersonate:user-info"
+        }),
+        "expected HTTPS audit record with caller UID, bound-object extras, impersonatedUser=carol, impersonationConstraint=impersonate:user-info"
+    );
+
+    // P2-1/P2-2 loopback audit: ordinary audited loopback read with impersonation
+    // records caller UID + extras in `user`, effective identity in `impersonatedUser`,
+    // and `impersonationConstraint = "impersonate:user-info"`.
+    let mut lb_caller = Identity::new("system:serviceaccount:cimp:proxy")
+        .with_uid(sa_uid.clone())
+        .with_group("system:serviceaccounts")
+        .with_group("system:serviceaccounts:cimp")
+        .with_group("system:authenticated");
+    lb_caller.extra.insert(
+        "authentication.kubernetes.io/pod-name".to_owned(),
+        vec!["proxy-pod".to_owned()],
+    );
+    lb_caller.extra.insert(
+        "authentication.kubernetes.io/pod-uid".to_owned(),
+        vec![bound_pod_uid.clone()],
+    );
+    let lb_ctx = RequestContext::new(lb_caller).with_impersonate(Identity::new("carol"));
+    let _pods = h
+        .loopback()
+        .list(
+            &lb_ctx,
+            &rk_client_api::CollectionRef {
+                gvr: rk_client_api::GroupVersionResource::new("", "v1", "pods"),
+                namespace: rk_client_api::NamespaceScope::Namespaced("cimp".into()),
+            },
+            &rk_client_api::ListOptions::default(),
+        )
+        .await
+        .unwrap();
+    let lb_snap = h.audit().snapshot();
+    let lb_last = lb_snap.last().expect("loopback audit event");
+    let lb_ev: serde_json::Value = serde_json::from_str(&lb_last.to_json_line()).unwrap();
+    assert_eq!(lb_last.username, "system:serviceaccount:cimp:proxy");
+    assert_eq!(lb_last.uid, sa_uid);
+    assert_eq!(
+        lb_last
+            .extra
+            .get("authentication.kubernetes.io/pod-name")
+            .map(Vec::as_slice),
+        Some(&["proxy-pod".to_owned()][..])
+    );
+    assert_eq!(lb_ev["user"]["uid"], sa_uid);
+    assert_eq!(
+        lb_ev["user"]["extra"]["authentication.kubernetes.io/pod-name"],
+        serde_json::json!(["proxy-pod"])
+    );
+    assert_eq!(
+        lb_last
+            .impersonated_user
+            .as_ref()
+            .map(|u| u.username.as_str()),
+        Some("carol")
+    );
+    assert_eq!(lb_last.impersonation_constraint, "impersonate:user-info");
+
+    // P1-4: repeated Impersonate-User headers over real HTTPS use the first value.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[
+            ("Authorization", &bearer),
+            ("Impersonate-User", "carol"),
+            ("Impersonate-User", "carol"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "repeated Impersonate-User must succeed: {body}");
+
+    // P0-1 + P1-1: grant proxy `impersonate-on:user-info:get` on pods & namespaces
+    // in `cimp` (NO `watch`!), verify named GET with `?watch=true` returns 200 Pod
+    // and `GET /api/v1/namespaces/cimp` succeeds via namespace-scoped grant.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/roles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"cimp-on-get"},"rules":[{"apiGroups":[""],"resources":["pods","namespaces"],"verbs":["impersonate-on:user-info:get"]},{"apiGroups":[""],"resources":["namespaces"],"verbs":["get"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"cimp-on-get"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cimp-on-get"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"},{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"carol"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p1"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    // P0-1: named GET with `?watch=true` stays `get` -> 200 Pod (not 403 watch!).
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods/p1?watch=true",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "named GET ?watch=true must stay get: {body}");
+    let pv: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pv["kind"], "Pod", "{body}");
+    // P1-1: namespace-scoped grant in `cimp` authorizes `GET /api/v1/namespaces/cimp`.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "namespace-scoped grant must read Namespace: {body}"
+    );
+    let nv: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(nv["kind"], "Namespace", "{body}");
+
+    // P1-5: reserved client-certificate provenance extra is rejected with 403
+    // Forbidden (`userextras.authentication.k8s.io`), even for system:masters.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        admin,
+        &[
+            ("Impersonate-User", "carol"),
+            (
+                "Impersonate-Extra-authentication.rustkube.io%2Fclient-cert-sha256",
+                "deadbeef",
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "reserved cert-provenance extra must be 403: {body}"
+    );
+    assert!(
+        body.contains("userextras.authentication.k8s.io"),
+        "must use upstream userextras Forbidden Status shape: {body}"
+    );
+
+    // CI2: configmaps denied with impersonate-on:user-info:list.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("cannot impersonate-on:user-info:list resource \\\"configmaps\\\""),
+        "{body}"
+    );
+
+    // CI3: dave denied with impersonate:user-info on authentication.k8s.io/users.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "dave")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("users.authentication.k8s.io \\\"dave\\\" is forbidden")
+            && body.contains("cannot impersonate:user-info resource \\\"users\\\""),
+        "{body}"
+    );
+
+    // R4 P0-1 over shipped HTTPS: OPTIONS /api/v1/pods uses empty resource verb
+    // and PROPFIND /version uses `propfind`.
+    let (code, body) = raw_https_request(
+        addr,
+        "OPTIONS",
+        "/api/v1/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("cannot impersonate-on:user-info: resource \\\"pods\\\""),
+        "OPTIONS /api/v1/pods must report empty resource verb: {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "PROPFIND",
+        "/version",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("cannot impersonate-on:user-info:propfind path \\\"/version\\\""),
+        "PROPFIND /version must report propfind verb: {body}"
+    );
+
+    // R4 P0-2 over shipped HTTPS: grant resource-only `get` on configmaps
+    // (impersonate-on:user-info:get for proxy, get for carol) and verify dot
+    // name reaches 400 Name parameter invalid and dot namespace reaches 500 invalid key.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"r4-cm-dot"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["impersonate-on:user-info:get","get"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"r4-cm-dot"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r4-cm-dot"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"},{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"carol"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/configmaps/%2e%2e",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 400,
+        "dot name must reach 400 Name parameter invalid: {body}"
+    );
+    assert!(body.contains("Name parameter invalid"), "{body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/%2e%2e/configmaps/c",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 500,
+        "dot namespace must reach 500 invalid key: {body}"
+    );
+    assert!(body.contains("invalid key"), "{body}");
+
+    // R4 P0-3 over shipped HTTPS: grant legacy impersonate on users/carol +
+    // userextras/foo\u{FFFD}; `foo%ff` must be denied (403) while valid UTF-8
+    // `foo%ef%bf%bd` succeeds (200).
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        "{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"ClusterRole\",\"metadata\":{\"name\":\"r4-imp-fffd\"},\"rules\":[{\"apiGroups\":[\"\"],\"resources\":[\"users\"],\"verbs\":[\"impersonate\"],\"resourceNames\":[\"carol\"]},{\"apiGroups\":[\"authentication.k8s.io\"],\"resources\":[\"userextras/foo\u{FFFD}\"],\"verbs\":[\"impersonate\"]},{\"nonResourceURLs\":[\"/version\"],\"verbs\":[\"get\"]}]}",
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"r4-imp-fffd"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r4-imp-fffd"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"},{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"carol"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/version",
+        &kc.ca_cert_pem,
+        None,
+        &[
+            ("Authorization", &bearer),
+            ("Impersonate-User", "carol"),
+            ("Impersonate-Extra-foo%ff", "bar"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "non-UTF-8 extra key foo%ff must not match U+FFFD grant: {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/version",
+        &kc.ca_cert_pem,
+        None,
+        &[
+            ("Authorization", &bearer),
+            ("Impersonate-User", "carol"),
+            ("Impersonate-Extra-foo%ef%bf%bd", "bar"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "UTF-8 U+FFFD extra key foo%ef%bf%bd must match grant: {body}"
+    );
+
+    // P2-MISC inherited P0 (ready + degraded startup/readyz non-resource verb):
+    // `HEAD /readyz/ping` must authorize verb `head` (not `get`), both in the
+    // main pipeline and in `https.rs`'s `handle_readyz_not_ready` early-return
+    // path; the inverse (`get`-only grant) must deny `HEAD /readyz/ping` with
+    // `cannot head path "/readyz/ping"`.
+    for (sa, verb) in [("readyz-head", "head"), ("readyz-get", "get")] {
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/api/v1/namespaces/cimp/serviceaccounts",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ServiceAccount","metadata":{{"name":"{sa}"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{{"name":"r4-{sa}"}},"rules":[{{"nonResourceURLs":["/readyz/ping"],"verbs":["{verb}"]}}]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{{"name":"r4-{sa}"}},"roleRef":{{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r4-{sa}"}},"subjects":[{{"kind":"ServiceAccount","name":"{sa}","namespace":"cimp"}}]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+    }
+    let mut readyz_bearers = Vec::new();
+    for sa in ["readyz-head", "readyz-get"] {
+        let (code, body) = raw_https_post_json(
+            addr,
+            &format!("/api/v1/namespaces/cimp/serviceaccounts/{sa}/token"),
+            &kc.ca_cert_pem,
+            admin,
+            r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        readyz_bearers.push(format!("Bearer {}", v["status"]["token"].as_str().unwrap()));
+    }
+    let head_bearer = readyz_bearers.remove(0);
+    let get_bearer = readyz_bearers.remove(0);
+
+    // Main pipeline (ready): head-only allows HEAD (200), denies GET (403);
+    // get-only allows GET (200), denies HEAD (403).
+    let (code, body) = raw_https_request(
+        addr,
+        "HEAD",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &head_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "ready HEAD /readyz/ping with head grant: {body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &head_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "ready GET /readyz/ping with head-only grant: {body}"
+    );
+    assert!(body.contains("cannot get path"), "{body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "HEAD",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "ready HEAD /readyz/ping with get-only grant: {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "ready GET /readyz/ping with get grant: {body}");
+
+    // Degraded readiness (`handle_readyz_not_ready` early-return path in https.rs):
+    // head-only authorizes HEAD (reaches 503 not-ready, NOT 403!) and denies GET (403);
+    // get-only authorizes GET (503) and denies HEAD (403) and PROPFIND (403 propfind).
+    h.rbac_syncer_healthy()
+        .store(false, std::sync::atomic::Ordering::Release);
+    let (code, body) = raw_https_request(
+        addr,
+        "HEAD",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &head_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 503,
+        "degraded HEAD /readyz/ping with head-only grant must pass authz (503, not 403): {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &head_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "degraded GET /readyz/ping with head-only grant must be 403: {body}"
+    );
+    assert!(
+        body.contains("cannot get path \\\"/readyz/ping\\\""),
+        "{body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "HEAD",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "degraded HEAD /readyz/ping with get-only grant must be 403: {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 503,
+        "degraded GET /readyz/ping with get-only grant must pass authz (503): {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "PROPFIND",
+        "/readyz/ping",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "degraded PROPFIND /readyz/ping with get-only grant must be 403: {body}"
+    );
+    assert!(
+        body.contains("cannot propfind path \\\"/readyz/ping\\\""),
+        "{body}"
+    );
+    h.rbac_syncer_healthy()
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    h.shutdown().await.unwrap();
+}

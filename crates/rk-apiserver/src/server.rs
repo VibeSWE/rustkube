@@ -788,6 +788,7 @@ fn resp_header(resp: &Response<ResBody>, name: http::header::HeaderName) -> Stri
 }
 
 struct RequestMeta<'a> {
+    raw_method: &'a str,
     method: Method,
     head: bool,
     target: &'a str,
@@ -807,11 +808,9 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method = Method::parse(req.method().as_str());
-    let observed_method = shared
-        .observer
-        .is_some()
-        .then(|| req.method().as_str().to_owned());
+    let raw_method = req.method().as_str().to_owned();
+    let method = Method::parse(&raw_method);
+    let observed_method = shared.observer.is_some().then(|| raw_method.clone());
     let target = req
         .uri()
         .path_and_query()
@@ -854,6 +853,7 @@ where
         String::new()
     };
     let meta = RequestMeta {
+        raw_method: &raw_method,
         method,
         head,
         target: &target,
@@ -941,32 +941,10 @@ where
 {
     let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        // A malformed (non-UTF-8) `Impersonate-*` value must never be
-        // skipped: that would run the request as the original caller. Save
-        // the parse error in `imp_err` so it is returned after authentication
-        // succeeds (never masking a 401). Valid non-ASCII UTF-8 (`Renée`) is
-        // accepted like Go's string headers; `HeaderValue::to_str` would reject it.
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
@@ -979,8 +957,17 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request_with_method(
+                        &caller,
+                        &imp,
+                        meta.raw_method,
+                        meta.target,
+                    )
+                    .await
+                {
+                    Ok(o) => o.identity,
                     Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
                 }
             }
@@ -1056,7 +1043,11 @@ where
         if_none_match: meta.if_none_match,
         accept_encoding: meta.accept_encoding,
     };
-    let resp = match shared.pipeline.handle(&rest).await {
+    let resp = match shared
+        .pipeline
+        .handle_with_method(meta.raw_method, &rest)
+        .await
+    {
         RestReply::Response(r) => {
             let mut resp = build(r, meta.head);
             permit.write_http_headers(resp.headers_mut());

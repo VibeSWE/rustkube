@@ -188,11 +188,14 @@ where
                 verb: info.verb.as_str(),
                 resource_request: true,
                 api_group: "",
+                api_version: "v1",
                 resource: "bindings",
                 subresource: "",
                 namespace: info.namespace,
                 name: &info.name,
                 path: info.path,
+                field_selector: "",
+                label_selector: "",
             },
         )?;
         if info.verb != Verb::Create {
@@ -251,6 +254,12 @@ where
         } else {
             info.verb
         };
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -258,11 +267,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: "",
+                api_version: "v1",
                 resource: "componentstatuses",
                 subresource: "",
                 namespace: "",
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let endpoint = match verb {

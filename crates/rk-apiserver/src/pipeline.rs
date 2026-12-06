@@ -871,6 +871,12 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
     ) -> ApiResult<(KvEntry, K)> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
+        if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
+            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+        }
         let (_, entry) = self
             .fetch_entry::<K>(ns, name)
             .await
@@ -1111,7 +1117,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// POST (create).
     pub async fn create<K: ApiKind>(&self, ns: &str, obj: K, w: &WriteOpts<'_>) -> ApiResult<K> {
-        let (out, _warnings) = self.create_with_warnings(ns, obj, w).await?;
+        let (out, _warnings) = Box::pin(self.create_named_with_warnings(ns, "", obj, w)).await?;
         Ok(out)
     }
 
@@ -1119,6 +1125,21 @@ impl<S: KvStore> ApiPipeline<S> {
     pub(crate) async fn create_with_warnings<K: ApiKind>(
         &self,
         ns: &str,
+        obj: K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, Vec<String>)> {
+        Box::pin(self.create_named_with_warnings(ns, "", obj, w)).await
+    }
+
+    /// Create triggered either by collection `POST` (`url_name = ""`) or by a
+    /// named `PATCH` server-side apply / `PUT` create-on-update
+    /// (`url_name = <URL object name>`, used for RBAC `escalate` checks per
+    /// upstream `pkg/registry/rbac/escalation_check.go:79`), returning the
+    /// created object and any strategy `WarningsOnCreate`.
+    pub(crate) async fn create_named_with_warnings<K: ApiKind>(
+        &self,
+        ns: &str,
+        url_name: &str,
         mut obj: K,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, Vec<String>)> {
@@ -1139,15 +1160,19 @@ impl<S: KvStore> ApiPipeline<S> {
             crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
         }
         let name = obj.meta().name.clone();
-        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
-            .await?;
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
             name: &name,
             sub: "",
         };
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go:202-209`:
+        // mutating admission runs BEFORE `policybased.Storage.Create` (RBAC
+        // escalation/bind check), so a mutating webhook may rewrite `roleRef`
+        // before escalation is checked on the resulting object.
         self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
+        self.check_rbac_write::<K>(ns, url_name, None, &obj, w.identity)
+            .await?;
         let _alloc = if K::DEF.id == ResourceId::Services {
             Some(self.svc_alloc.lock().await)
         } else {
@@ -1280,6 +1305,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<K>> {
         let ns = obj.meta().namespace.clone();
         let key = K::DEF.key(&ns, &obj.meta().name);
+        ApiError::validate_storage_key(&key)?;
         let name = obj.meta().name.clone();
         let legacy = K::DEF.legacy_key(&ns, &name);
         if dry_run {
@@ -1391,7 +1417,11 @@ impl<S: KvStore> ApiPipeline<S> {
         want: Option<Revision>,
         alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
         let key = K::DEF.key(ns, name);
+        ApiError::validate_storage_key(&key)?;
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
@@ -1405,7 +1435,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.authorize_create_on_update::<K>(ns, name, w.identity)
                         .await?;
                     drop(alloc);
-                    return Box::pin(self.create_with_warnings(ns, obj, w))
+                    return Box::pin(self.create_named_with_warnings(ns, name, obj, w))
                         .await
                         .map(|(o, warnings)| (o, true, warnings));
                 }
@@ -1433,10 +1463,6 @@ impl<S: KvStore> ApiPipeline<S> {
                     mode.subresource(),
                     self.now(),
                 );
-            }
-            if mode == UpdateMode::Main {
-                self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
-                    .await?;
             }
             let (mut new, plan) = match self.prepare_update(ns, name, &old, attempt, mode, w).await
             {
@@ -1521,6 +1547,13 @@ impl<S: KvStore> ApiPipeline<S> {
         if mode != UpdateMode::Scale {
             self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
         }
+        // Upstream `handlers/update.go:180-211` + `policybased/storage.go:107-143`:
+        // mutating admission transformers run BEFORE the policybased RBAC
+        // escalation/bind check on the resulting object.
+        if mode == UpdateMode::Main {
+            self.check_rbac_write::<K>(ns, name, Some(old), &new, w.identity)
+                .await?;
+        }
         let mut plan = SvcPlan::default();
         if matches!(mode, UpdateMode::Main | UpdateMode::Scale) {
             // An update that removes the last finalizer of a deleting
@@ -1584,11 +1617,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb,
                 resource_request: true,
                 api_group: "certificates.k8s.io",
+                api_version: "*",
                 resource: "signers",
                 subresource: "",
                 namespace: "",
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             }) == crate::auth::Decision::Allow
         };
         if attrs(signer) {
@@ -1617,11 +1653,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb: "create",
                 resource_request: true,
                 api_group: K::DEF.group,
+                api_version: K::DEF.version,
                 resource: K::DEF.resource,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -1756,6 +1795,12 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
+        if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
+            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+        }
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
         for _ in 0..MAX_RETRIES {
@@ -1828,11 +1873,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb: "unsafe-delete-ignore-read-errors",
                 resource_request: true,
                 api_group: K::DEF.group,
+                api_version: K::DEF.version,
                 resource: K::DEF.resource,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )?;
         if !w.dry_run {
@@ -2011,6 +2059,7 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_list_params(p)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
+        ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();
