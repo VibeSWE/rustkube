@@ -30,6 +30,11 @@
 //! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
+//! * `SandboxSpec` cannot request a user namespace: `hostUsers: false` pods
+//!   (which Pod Security Admission admits with root UIDs on the premise of
+//!   user-namespace isolation) are refused with [`ErrorKind::Config`] before
+//!   any sandbox is launched — never silently run in the host user
+//!   namespace.
 //! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
 //!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
 //!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
@@ -447,9 +452,19 @@ pub fn grace_ms(grace: Duration) -> u32 {
 /// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
 ///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
-/// a UID `rustkube-rt` cannot use as a path component.
+/// [`ErrorKind::Config`] for `hostUsers: false` (no user-namespace
+/// isolation), [`ErrorKind::Unsupported`] for `hostNetwork`,
+/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
+/// component.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
+    if cfg.user_namespace {
+        return Err(err(
+            ErrorKind::Config,
+            "hostUsers",
+            "rustkube-rt cannot establish user-namespace isolation for hostUsers: false; \
+             refusing to run the pod in the host user namespace",
+        ));
+    }
     if cfg.host_network {
         return Err(err(
             ErrorKind::Unsupported,
@@ -1731,6 +1746,23 @@ mod tests {
         assert_eq!(
             sandbox_spec(&sb).expect_err("uid").kind(),
             ErrorKind::Invalid
+        );
+        // Astra R2 P1-1: `hostUsers: false` fails closed before any launch.
+        let sb = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            user_namespace: true,
+            ..SandboxConfig::default()
+        };
+        let e = sandbox_spec(&sb).expect_err("hostUsers: false");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains("hostUsers"), "{e}");
+        let sb = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            ..SandboxConfig::default()
+        };
+        assert!(
+            sandbox_spec(&sb).is_ok(),
+            "host user namespace pods still run"
         );
     }
 

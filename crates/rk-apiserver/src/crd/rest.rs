@@ -267,6 +267,20 @@ impl Redone {
     }
 }
 
+/// A namespaced custom-resource count charge that [`ApiPipeline::cr_put`]
+/// evaluates on every attempt **after** the storage encoding (and any
+/// conversion webhook call it makes) and right before the commit, so the
+/// pipeline-wide quota lock is never held across conversion-webhook
+/// network I/O (a slow webhook cannot stall quota-bearing writes in other
+/// namespaces, and a webhook writing back into this API server cannot
+/// deadlock on it).
+#[derive(Clone, Copy, Debug)]
+struct CrQuota<'a> {
+    req: ChargeReq<'a>,
+    /// `true` for a create, `false` for a removal.
+    created: bool,
+}
+
 /// A committed fenced write ([`ApiPipeline::cr_put`]).
 pub(crate) struct Put {
     /// The commit revision.
@@ -875,17 +889,32 @@ where
         old: Option<&[u8]>,
         side: &[BatchOp],
         mode: Fence,
+        quota: Option<&CrQuota<'_>>,
     ) -> ApiResult<PutOutcome> {
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
         let mut redone: Option<Redone> = None;
         for _ in 0..FENCE_RETRIES {
+            // Storage encoding may call a conversion webhook: never under
+            // the quota lock (taken just below, released after the commit).
             let op = match (enc, &redone) {
                 (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
-            let mut ops = Vec::with_capacity(2 + side.len());
+            let charge = match quota {
+                Some(q) => {
+                    Box::pin(self.quota_charge_cr(
+                        &q.req,
+                        &r.crd.group,
+                        &r.crd.spec_plural,
+                        q.created,
+                    ))
+                    .await?
+                }
+                None => QuotaCharge::none(),
+            };
+            let mut ops = Vec::with_capacity(2 + side.len() + charge.ops.len());
             ops.push(BatchOp {
                 key: Bytes::copy_from_slice(key.as_bytes()),
                 op,
@@ -896,8 +925,11 @@ where
                 ExpectRev::Exact(Revision(crd.mod_rev)),
             ));
             ops.extend_from_slice(side);
+            ops.extend(charge.ops.iter().cloned());
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
-            match self.store.batch_txn(req).await {
+            let committed = self.store.batch_txn(req).await;
+            drop(charge);
+            match committed {
                 Ok(resp) => {
                     return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
@@ -916,7 +948,7 @@ where
                 .await
                 .map_err(|e| ApiError::store(r.gr(), name, &e))?;
             if live.is_some_and(|e| e.mod_rev == Revision(crd.mod_rev)) {
-                if !side.is_empty() {
+                if !side.is_empty() || quota.is_some() {
                     let (cur, _) = self
                         .store
                         .get(key.as_bytes(), None)
@@ -1581,26 +1613,38 @@ where
         let (mut renames, mut quota_races) = (0usize, 0usize);
         loop {
             let key = r.key(&meta.namespace, &meta.name);
-            let charge = if r.crd.namespaced {
-                let req = ChargeReq {
+            let quota = r.crd.namespaced.then(|| CrQuota {
+                req: ChargeReq {
                     ns: &meta.namespace,
                     name: &meta.name,
                     key: &key,
                     enforce: true,
                     dry_run,
                     bump_gen: false,
-                };
-                Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, true)).await?
-            } else {
-                QuotaCharge::none()
-            };
+                },
+                created: true,
+            });
             if dry_run {
-                drop(charge);
+                if let Some(q) = &quota {
+                    // Evaluate (and reject); a dry run never writes.
+                    drop(
+                        Box::pin(self.quota_charge_cr(
+                            &q.req,
+                            &r.crd.group,
+                            &r.crd.spec_plural,
+                            true,
+                        ))
+                        .await?,
+                    );
+                }
                 if self.cr_entry(r, &key, &meta.name).await?.is_some() {
                     return Err(ApiError::already_exists(r.gr(), &meta.name));
                 }
                 return Ok(obj);
             }
+            // The count charge is evaluated inside `cr_put`, after the
+            // storage encoding's conversion webhook call (never under the
+            // quota lock).
             let res = self
                 .cr_put(
                     r,
@@ -1609,11 +1653,11 @@ where
                     ExpectRev::Absent,
                     Some(Encode::Full(&obj)),
                     None,
-                    &charge.ops,
+                    &[],
                     Fence::Create,
+                    quota.as_ref(),
                 )
                 .await?;
-            drop(charge);
             match res {
                 PutOutcome::Committed(put) => {
                     if let Some(o) = put.obj {
@@ -1814,7 +1858,17 @@ where
                         QuotaCharge::none()
                     };
                     let res = self
-                        .cr_put(r, name, &key, expect, None, None, &charge.ops, Fence::Write)
+                        .cr_put(
+                            r,
+                            name,
+                            &key,
+                            expect,
+                            None,
+                            None,
+                            &charge.ops,
+                            Fence::Write,
+                            None,
+                        )
                         .await?;
                     drop(charge);
                     match res {
@@ -1865,6 +1919,7 @@ where
                 Some(&entry.value),
                 &[],
                 Fence::Write,
+                None,
             )
             .await?
         else {
@@ -2253,6 +2308,7 @@ where
                             Some(&entry.value),
                             &[],
                             Fence::Write,
+                            None,
                         )
                         .await?
                     {
@@ -2287,6 +2343,7 @@ where
                         None,
                         &charge.ops,
                         Fence::Write,
+                        None,
                     )
                     .await?;
                 drop(charge);
@@ -2438,6 +2495,7 @@ where
                         None,
                         &charge.ops,
                         Fence::Strict,
+                        None,
                     )
                     .await?;
                 drop(charge);
@@ -2460,6 +2518,7 @@ where
                     None,
                     &[],
                     Fence::Strict,
+                    None,
                 )
                 .await?
             };

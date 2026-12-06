@@ -435,16 +435,28 @@ fn limit_ranger_min_max_ratio_messages_match_upstream() {
         assert_eq!(c, 403, "{b}");
         b["message"].as_str().unwrap().to_owned()
     };
-    // No limit for a `max` resource, the request below `min` and the
-    // ratio: three distinct errors, aggregated as `[a, b, c]`.
+    // The request below `min`, a limit above `max` and the ratio: three
+    // distinct errors, aggregated as `[a, b, c]`. (`SetDefaults_LimitRangeItem`
+    // derives `default.memory` from `max`, so a missing memory limit is
+    // defaulted to 1Gi rather than reported.)
     assert_eq!(
         deny(
             "r1",
-            json!({"requests": {"cpu": "50m"}, "limits": {"cpu": "200m"}})
+            json!({"requests": {"cpu": "50m"}, "limits": {"cpu": "200m", "memory": "2Gi"}})
         ),
         "pods \"r1\" is forbidden: [minimum cpu usage per Container is 100m, but request is 50m, \
-         maximum memory usage per Container is 1Gi.  No limit is specified, \
+         maximum memory usage per Container is 1Gi, but limit is 2Gi, \
          cpu max limit to request ratio per Container is 2, but provided ratio is 4.000000]"
+    );
+    let mut bare = plain_pod("r0");
+    bare["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "100m"}});
+    let (c, b) = req(&a, Method::Post, &pods("lr"), &bare);
+    assert_eq!(c, 403, "{b}");
+    assert_eq!(
+        b["message"],
+        "pods \"r0\" is forbidden: cpu max limit to request ratio per Container is 2, \
+         but no limit is specified or limit is 0",
+        "the memory limit is defaulted from max: {b}"
     );
     assert_eq!(
         deny(
@@ -1405,4 +1417,181 @@ fn psa_exemptions_honored_in_apiserver() {
     runc_pod["spec"]["runtimeClassName"] = json!("runc");
     let (c, _, _) = post_as("alice", "enforced", &runc_pod);
     assert_eq!(c, 403);
+}
+
+/// Asserts `(code, body)` is a 422 `Invalid` whose message has every `want`.
+fn assert_invalid(code: u16, body: &Value, want: &[&str]) {
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(body["reason"], "Invalid", "{body}");
+    let msg = body["message"].as_str().unwrap_or_default();
+    for w in want {
+        assert!(msg.contains(w), "missing {w:?} in {msg}");
+    }
+}
+
+/// Astra R2 P1-13: upstream `ValidateResourceQuota{,Update,StatusUpdate}`.
+#[test]
+fn quota_r2_upstream_validation_rejects_invalid_quotas() {
+    let a = api();
+    namespace(&a, "qv", &json!({}));
+    let path = "/api/v1/namespaces/qv/resourcequotas";
+    let post = |name: &str, spec: Value| {
+        req(
+            &a,
+            Method::Post,
+            path,
+            &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": name}, "spec": spec}),
+        )
+    };
+    let (c, b) = post("neg", json!({"hard": {"cpu": "-1"}}));
+    assert_invalid(
+        c,
+        &b,
+        &["spec.hard[cpu]: Invalid value: \"-1\": must be greater than or equal to 0"],
+    );
+    let (c, b) = post("frac", json!({"hard": {"pods": "1500m"}}));
+    assert_invalid(c, &b, &["spec.hard[pods]", "must be an integer"]);
+    let (c, b) = post("name", json!({"hard": {"widgets": "1"}}));
+    assert_invalid(c, &b, &["must be a standard resource for quota"]);
+    let (c, b) = post("scope", json!({"hard": {"pods": "1"}, "scopes": ["Bogus"]}));
+    assert_invalid(c, &b, &["spec.scopes", "unsupported scope"]);
+    let (c, b) = post(
+        "be",
+        json!({"hard": {"requests.cpu": "1"}, "scopes": ["BestEffort"]}),
+    );
+    assert_invalid(c, &b, &["unsupported scope applied to resource"]);
+    let (c, b) = post(
+        "conflict",
+        json!({"hard": {"pods": "1"}, "scopes": ["Terminating", "NotTerminating"]}),
+    );
+    assert_invalid(c, &b, &["conflicting scopes"]);
+    let (c, b) = post(
+        "exists-values",
+        json!({"hard": {"pods": "1"}, "scopeSelector": {"matchExpressions": [
+            {"scopeName": "PriorityClass", "operator": "Exists", "values": ["x"]}]}}),
+    );
+    assert_invalid(
+        c,
+        &b,
+        &["must be no value when `operator` is 'Exist' or 'DoesNotExist' for scope selector"],
+    );
+    let (c, b) = post(
+        "in-empty",
+        json!({"hard": {"pods": "1"}, "scopeSelector": {"matchExpressions": [
+            {"scopeName": "PriorityClass", "operator": "In"}]}}),
+    );
+    assert_invalid(
+        c,
+        &b,
+        &["must be at least one value when `operator` is 'In' or 'NotIn' for scope selector"],
+    );
+    let (c, b) = post(
+        "terminating-in",
+        json!({"hard": {"pods": "1"}, "scopeSelector": {"matchExpressions": [
+            {"scopeName": "Terminating", "operator": "In", "values": ["x"]}]}}),
+    );
+    assert_invalid(c, &b, &["must be 'Exists' when scope is any of"]);
+
+    // Scopes are immutable; status usage must be non-negative.
+    let (c, b) = post(
+        "ok",
+        json!({"hard": {"pods": "2"}, "scopes": ["NotTerminating"]}),
+    );
+    assert_eq!(c, 201, "{b}");
+    let mut upd = b.clone();
+    upd["spec"]["scopes"] = json!(["Terminating"]);
+    let (c, b) = req(&a, Method::Put, &format!("{path}/ok"), &upd);
+    assert_invalid(c, &b, &["spec.scopes", "field is immutable"]);
+    let (c, mut cur) = req(&a, Method::Get, &format!("{path}/ok"), &Value::Null);
+    assert_eq!(c, 200, "{cur}");
+    cur["status"]["used"] = json!({"pods": "-1"});
+    let (c, b) = req(&a, Method::Put, &format!("{path}/ok/status"), &cur);
+    assert_invalid(
+        c,
+        &b,
+        &["status.used[pods]", "must be greater than or equal to 0"],
+    );
+}
+
+/// Astra R2 P1-14: `SetDefaults_LimitRangeItem` is persisted and drives
+/// LimitRanger: a max-only Container item defaults limits and requests to max.
+#[test]
+fn limit_range_r2_max_only_item_defaults_are_persisted_and_applied() {
+    let a = api();
+    namespace(&a, "lrd", &json!({}));
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/lrd/limitranges",
+        &json!({"apiVersion": "v1", "kind": "LimitRange", "metadata": {"name": "lr"},
+            "spec": {"limits": [{"type": "Container",
+                "max": {"cpu": "500m", "memory": "256Mi"}}]}}),
+    );
+    assert_eq!(c, 201, "{b}");
+    let (c, got) = req(
+        &a,
+        Method::Get,
+        "/api/v1/namespaces/lrd/limitranges/lr",
+        &Value::Null,
+    );
+    assert_eq!(c, 200, "{got}");
+    let item = &got["spec"]["limits"][0];
+    let max = json!({"cpu": "500m", "memory": "256Mi"});
+    assert_eq!(item["default"], max, "{got}");
+    assert_eq!(item["defaultRequest"], max, "{got}");
+
+    let (c, pod) = req(&a, Method::Post, &pods("lrd"), &plain_pod("bare"));
+    assert_eq!(c, 201, "{pod}");
+    let res = &pod["spec"]["containers"][0]["resources"];
+    assert_eq!(res["limits"], max, "{pod}");
+    assert_eq!(res["requests"], max, "{pod}");
+}
+
+/// Astra R2 P1-9: core `v1` and `events.k8s.io` Events are one logical
+/// object; both quota counts track it across groups and agree with a recount.
+#[test]
+fn quota_r2_event_counts_are_consistent_across_groups() {
+    let a = api();
+    namespace(&a, "ev", &json!({}));
+    let hard = json!({"count/events": "10", "count/events.events.k8s.io": "10"});
+    quota(&a, "ev", "q", &hard);
+    let core = "/api/v1/namespaces/ev/events";
+    let grouped = "/apis/events.k8s.io/v1/namespaces/ev/events";
+    let core_event = |name: &str| {
+        json!({"apiVersion": "v1", "kind": "Event", "metadata": {"name": name},
+            "involvedObject": {"apiVersion": "v1", "kind": "ConfigMap", "name": "cm",
+                "namespace": "ev"},
+            "reason": "R", "message": "m", "type": "Normal",
+            "source": {"component": "test"}})
+    };
+    let grouped_event = |name: &str| {
+        json!({"apiVersion": "events.k8s.io/v1", "kind": "Event", "metadata": {"name": name},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingController": "rustkube.dev/test", "reportingInstance": "i",
+            "action": "A", "reason": "R", "note": "n", "type": "Normal",
+            "regarding": {"apiVersion": "v1", "kind": "ConfigMap", "name": "cm",
+                "namespace": "ev"}})
+    };
+    let used = |a: &Api, name: &str| quota_status(a, "ev", name)["used"].clone();
+    let both = |n: &str| json!({"count/events": n, "count/events.events.k8s.io": n});
+
+    let (c, b) = req(&a, Method::Post, core, &core_event("a"));
+    assert_eq!(c, 201, "{b}");
+    let (c, b) = req(&a, Method::Post, grouped, &grouped_event("b"));
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(used(&a, "q"), both("2"));
+    // Create in one group, delete through the other.
+    let (c, b) = req(&a, Method::Delete, &format!("{grouped}/a"), &Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(used(&a, "q"), both("1"));
+    let (c, b) = req(&a, Method::Delete, &format!("{core}/b"), &Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(used(&a, "q"), both("0"));
+    let (c, b) = req(&a, Method::Post, grouped, &grouped_event("c"));
+    assert_eq!(c, 201, "{b}");
+    // A freshly installed quota recounts the same logical objects once.
+    quota(&a, "ev", "fresh", &hard);
+    assert_eq!(used(&a, "fresh"), both("1"));
+    assert_eq!(used(&a, "q"), both("1"));
 }

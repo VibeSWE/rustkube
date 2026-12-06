@@ -396,10 +396,14 @@ fn charge(
             new,
             old,
             enforce,
+            now: NOW,
         },
     )
     .map_err(|e| e.to_status().message)
 }
+
+/// The fixed evaluation clock of the quota fixtures.
+const NOW: rk_api_meta::Time = rk_api_meta::Time::from_unix_seconds(1_800_000_000);
 
 #[test]
 fn quota_charge_pods_compute_and_release() {
@@ -838,7 +842,8 @@ fn quota_negative_pvc_and_arithmetic_overflow_errors() {
             "",
             "persistentvolumeclaims",
             &neg_obj,
-            &mut recount_used
+            &mut recount_used,
+            NOW
         )
         .is_err(),
         "recount must reject negative PVC storage"
@@ -880,9 +885,11 @@ fn quota_negative_pvc_and_arithmetic_overflow_errors() {
         "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1e4096"}}}]
     })));
     let mut used = resource_quota::zero_used(&overflow_used_q[0]);
-    resource_quota::accumulate(&overflow_used_q[0], "", "pods", &big_single, &mut used).unwrap();
+    resource_quota::accumulate(&overflow_used_q[0], "", "pods", &big_single, &mut used, NOW)
+        .unwrap();
     assert!(
-        resource_quota::accumulate(&overflow_used_q[0], "", "pods", &one_cpu, &mut used).is_err(),
+        resource_quota::accumulate(&overflow_used_q[0], "", "pods", &one_cpu, &mut used, NOW)
+            .is_err(),
         "recount overflow must error"
     );
 }
@@ -940,4 +947,332 @@ fn quota_loadbalancer_explicit_nodeports_when_auto_alloc_disabled() {
         resource_quota::service_usage(&svc_none)["services.nodeports"],
         q("0")
     );
+}
+
+/// Astra R2 P1-3: `allowPrivilegeEscalation` is registered with
+/// `MinimumVersion: v1.8` upstream, and v1.37 added two safe sysctls.
+#[test]
+fn psa_r2_version_pins_ape_v1_8_and_v1_37_sysctls() {
+    let ape = restricted(|s| {
+        s["containers"][0]["securityContext"]["allowPrivilegeEscalation"] = json!(true);
+    });
+    for minor in [0_u16, 1, 7] {
+        assert_eq!(
+            eval(Level::Restricted, Version::v1(minor), &ape),
+            "",
+            "v1.{minor}"
+        );
+    }
+    for v in [Version::v1(8), Version::v1(24), Version::v1(36), LATEST] {
+        assert!(
+            eval(Level::Restricted, v, &ape).starts_with("allowPrivilegeEscalation != false"),
+            "{v}"
+        );
+    }
+    for name in [
+        "net.ipv4.tcp_slow_start_after_idle",
+        "net.ipv4.tcp_notsent_lowat",
+    ] {
+        let p = restricted(|s| {
+            s["securityContext"]["sysctls"] = json!([{"name": name, "value": "1"}]);
+        });
+        for v in [Version::v1(37), Version::v1(40), LATEST] {
+            assert_eq!(eval(Level::Baseline, v, &p), "", "{name} {v}");
+            assert_eq!(eval(Level::Restricted, v, &p), "", "{name} {v}");
+        }
+        for minor in [0_u16, 32, 36] {
+            assert_eq!(
+                eval(Level::Baseline, Version::v1(minor), &p),
+                format!("forbidden sysctls ({name})"),
+                "v1.{minor}"
+            );
+        }
+    }
+}
+
+fn scoped_quota(name: &str, hard: &Value, match_expressions: &Value) -> ResourceQuota {
+    decode(&json!({"apiVersion": "v1", "kind": "ResourceQuota",
+        "metadata": {"name": name, "namespace": "ns"},
+        "spec": {"hard": hard, "scopeSelector": {"matchExpressions": match_expressions}},
+        "status": {"hard": hard, "used": {}}}))
+}
+
+fn pvc_obj(spec: &Value, status: &Value) -> AdmissionObject {
+    let mut full = json!({"accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": "1Gi"}}});
+    if let (Some(dst), Some(src)) = (full.as_object_mut(), spec.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    AdmissionObject::persistent_volume_claim(decode(&json!({"apiVersion": "v1",
+        "kind": "PersistentVolumeClaim", "metadata": {"name": "c", "namespace": "ns"},
+        "spec": full, "status": status})))
+}
+
+/// Astra R2 P1-8: `VolumeAttributesClass`-scoped quotas match claims by
+/// `spec.volumeAttributesClassName`, `status.currentVolumeAttributesClassName`
+/// and `status.modifyVolumeStatus.targetVolumeAttributesClassName`, in
+/// charging, recount and update scope equivalence.
+#[test]
+fn quota_r2_volume_attributes_class_scope_matches_pvcs() {
+    let hard = json!({"persistentvolumeclaims": "1", "requests.storage": "10Gi"});
+    let vac = |op: &str, values: &[&str]| {
+        scoped_quota(
+            "vac",
+            &hard,
+            &json!([{"scopeName": "VolumeAttributesClass", "operator": op, "values": values}]),
+        )
+    };
+    let gold_in = vac("In", &["gold"]);
+    let spec_gold = pvc_obj(&json!({"volumeAttributesClassName": "gold"}), &json!({}));
+    let current_gold = pvc_obj(
+        &json!({}),
+        &json!({"currentVolumeAttributesClassName": "gold"}),
+    );
+    let target_gold = pvc_obj(
+        &json!({"volumeAttributesClassName": "silver"}),
+        &json!({"modifyVolumeStatus": {"targetVolumeAttributesClassName": "gold",
+            "status": "InProgress"}}),
+    );
+    let silver = pvc_obj(&json!({"volumeAttributesClassName": "silver"}), &json!({}));
+    let none = pvc_obj(&json!({}), &json!({}));
+    for p in [&spec_gold, &current_gold, &target_gold] {
+        assert!(resource_quota::quota_matches(&gold_in, p));
+        let out = charge(
+            core::slice::from_ref(&gold_in),
+            "persistentvolumeclaims",
+            Some(p),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out[0].1["persistentvolumeclaims"], q("1"));
+        assert_eq!(out[0].1["requests.storage"], q("1Gi"));
+        let mut used = resource_quota::zero_used(&gold_in);
+        resource_quota::accumulate(&gold_in, "", "persistentvolumeclaims", p, &mut used, NOW)
+            .unwrap();
+        assert_eq!(used["persistentvolumeclaims"], q("1"));
+    }
+    assert!(!resource_quota::quota_matches(&gold_in, &silver));
+    assert!(!resource_quota::quota_matches(&gold_in, &none));
+    assert!(
+        charge(
+            core::slice::from_ref(&gold_in),
+            "persistentvolumeclaims",
+            Some(&silver),
+            None,
+            true
+        )
+        .unwrap()
+        .is_empty()
+    );
+    // `Exists`, `DoesNotExist`, `NotIn` (label-selector semantics).
+    let exists = vac("Exists", &[]);
+    assert!(resource_quota::quota_matches(&exists, &silver));
+    assert!(!resource_quota::quota_matches(&exists, &none));
+    let absent = vac("DoesNotExist", &[]);
+    assert!(resource_quota::quota_matches(&absent, &none));
+    assert!(!resource_quota::quota_matches(&absent, &spec_gold));
+    let not_gold = vac("NotIn", &["gold"]);
+    assert!(resource_quota::quota_matches(&not_gold, &none));
+    assert!(resource_quota::quota_matches(&not_gold, &silver));
+    assert!(!resource_quota::quota_matches(&not_gold, &spec_gold));
+    // `target_gold` references both silver and gold: NotIn gold still matches.
+    assert!(resource_quota::quota_matches(&not_gold, &target_gold));
+    // Pods never match a `VolumeAttributesClass` scope.
+    let p = AdmissionObject::pod(pod(&json!({"containers": [{"name": "c", "image": "i"}]})));
+    assert!(!resource_quota::quota_matches(&exists, &p));
+    // Update scope equivalence: a class change moves the claim across scopes.
+    assert!(!resource_quota::same_quota_scopes(&silver, &target_gold));
+    assert!(!resource_quota::same_quota_scopes(&none, &spec_gold));
+    assert!(resource_quota::same_quota_scopes(
+        &spec_gold,
+        &spec_gold.clone()
+    ));
+    let out = charge(
+        core::slice::from_ref(&gold_in),
+        "persistentvolumeclaims",
+        Some(&target_gold),
+        Some(&silver),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out[0].1["persistentvolumeclaims"], q("1"));
+}
+
+fn resized_pod(spec_req: &str, spec_lim: &str, infeasible: bool) -> AdmissionObject {
+    let mut conditions = Vec::new();
+    if infeasible {
+        conditions.push(json!({"type": "PodResizePending", "status": "True",
+            "reason": "Infeasible"}));
+    }
+    AdmissionObject::pod(decode(&json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "p", "namespace": "ns"},
+        "spec": {"containers": [{"name": "c", "image": "i", "resources": {
+            "requests": {"cpu": spec_req}, "limits": {"cpu": spec_lim}}}]},
+        "status": {"phase": "Running", "conditions": conditions,
+            "containerStatuses": [{"name": "c", "image": "i", "imageID": "", "ready": true,
+                "restartCount": 0, "allocatedResources": {"cpu": "500m"},
+                "resources": {"requests": {"cpu": "300m"}, "limits": {"cpu": "1"}}}]}})))
+}
+
+/// Astra R2 P1-10: upstream `PodRequests` / `PodLimits` with
+/// `UseStatusResources` take `max(spec, actuated, allocated)` requests and
+/// `max(spec, actuated)` limits (actuated / allocated only while a resize
+/// is infeasible), in charging, `/status` deltas and recount.
+#[test]
+fn quota_r2_pod_status_resources_are_charged() {
+    let p = resized_pod("100m", "200m", false);
+    let pod_ref = p.as_pod().unwrap();
+    assert_eq!(
+        resource_quota::pod_requests(pod_ref).unwrap()["cpu"],
+        q("500m")
+    );
+    assert_eq!(resource_quota::pod_limits(pod_ref).unwrap()["cpu"], q("1"));
+    let up = resized_pod("800m", "2", false);
+    assert_eq!(
+        resource_quota::pod_requests(up.as_pod().unwrap()).unwrap()["cpu"],
+        q("800m")
+    );
+    assert_eq!(
+        resource_quota::pod_limits(up.as_pod().unwrap()).unwrap()["cpu"],
+        q("2")
+    );
+    let inf = resized_pod("800m", "2", true);
+    assert_eq!(
+        resource_quota::pod_requests(inf.as_pod().unwrap()).unwrap()["cpu"],
+        q("500m")
+    );
+    assert_eq!(
+        resource_quota::pod_limits(inf.as_pod().unwrap()).unwrap()["cpu"],
+        q("1")
+    );
+
+    let quotas = [quota(
+        "q",
+        &json!({"requests.cpu": "2", "limits.cpu": "4"}),
+        &json!({"requests.cpu": "100m", "limits.cpu": "200m"}),
+    )];
+    // A `/status` write reporting larger allocated / actuated resources is a
+    // usage delta against the spec-only Pod it replaces.
+    let spec_only = AdmissionObject::pod(pod(&json!({"containers": [{"name": "c",
+        "image": "i", "resources": {"requests": {"cpu": "100m"}, "limits": {"cpu": "200m"}}}]})));
+    let out = charge(&quotas, "pods", Some(&p), Some(&spec_only), true).unwrap();
+    assert_eq!(out[0].1["requests.cpu"], q("500m"));
+    assert_eq!(out[0].1["limits.cpu"], q("1"));
+    let mut used = resource_quota::zero_used(&quotas[0]);
+    resource_quota::accumulate(&quotas[0], "", "pods", &p, &mut used, NOW).unwrap();
+    assert_eq!(used["requests.cpu"], q("500m"));
+    assert_eq!(used["limits.cpu"], q("1"));
+    // Exceeding through status-reported allocations is still enforced.
+    let tight = [quota(
+        "t",
+        &json!({"requests.cpu": "400m"}),
+        &json!({"requests.cpu": "100m"}),
+    )];
+    assert!(
+        charge(&tight, "pods", Some(&p), Some(&spec_only), true)
+            .unwrap_err()
+            .contains("exceeded quota: t")
+    );
+}
+
+fn terminating_pod(deleted_secs_before_now: i64, grace: i64) -> AdmissionObject {
+    let ts = rk_api_meta::Time::from_unix_seconds(NOW.unix_seconds() - deleted_secs_before_now);
+    let ts = serde_json::to_value(ts.to_string()).unwrap();
+    AdmissionObject::pod(decode(&json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "p", "namespace": "ns", "deletionTimestamp": ts,
+            "deletionGracePeriodSeconds": grace, "finalizers": ["example.com/hold"]},
+        "spec": {"containers": [{"name": "c", "image": "i",
+            "resources": {"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}}]},
+        "status": {"phase": "Running"}})))
+}
+
+/// Astra R2 P1-11: upstream `QuotaV1Pod` stops charging `pods` and compute
+/// once `now` is strictly after `deletionTimestamp +
+/// deletionGracePeriodSeconds`, while `count/pods` counts the Pod until it
+/// leaves storage.
+#[test]
+fn quota_r2_pods_stuck_terminating_release_compute_after_grace() {
+    let past = terminating_pod(60, 30);
+    let at_deadline = terminating_pod(30, 30);
+    let within = terminating_pod(10, 30);
+    let usage = |o: &AdmissionObject| resource_quota::pod_usage(o.as_pod().unwrap(), NOW).unwrap();
+    assert_eq!(resource_quota::pretty_print(&usage(&past)), "count/pods=1");
+    for o in [&at_deadline, &within] {
+        let u = usage(o);
+        assert_eq!(u["pods"], q("1"));
+        assert_eq!(u["requests.cpu"], q("1"));
+        assert_eq!(u["count/pods"], q("1"));
+    }
+    assert!(!resource_quota::quota_v1_pod(past.as_pod().unwrap(), NOW));
+    assert!(resource_quota::quota_v1_pod(within.as_pod().unwrap(), NOW));
+
+    let quotas = [quota(
+        "q",
+        &json!({"pods": "1", "count/pods": "5", "requests.cpu": "1"}),
+        &json!({"pods": "1", "count/pods": "1", "requests.cpu": "1"}),
+    )];
+    // The stuck Pod's next write (e.g. a finalizer update) releases compute.
+    let out = charge(&quotas, "pods", Some(&past), Some(&within), true).unwrap();
+    assert_eq!(out[0].1["pods"], q("0"));
+    assert_eq!(out[0].1["requests.cpu"], q("0"));
+    assert_eq!(out[0].1["count/pods"], q("1"));
+    // A recount at `now` excludes it from `pods` / compute.
+    let mut used = resource_quota::zero_used(&quotas[0]);
+    resource_quota::accumulate(&quotas[0], "", "pods", &past, &mut used, NOW).unwrap();
+    assert_eq!(used["pods"], q("0"));
+    assert_eq!(used["requests.cpu"], q("0"));
+    assert_eq!(used["count/pods"], q("1"));
+}
+
+/// Astra R2 P1-14: upstream `SetDefaults_LimitRangeItem` — `default` from
+/// `max`, `defaultRequest` from `default` then `min`; stated values win and
+/// non-Container items are untouched.
+#[test]
+fn limit_range_r2_item_defaults_follow_upstream() {
+    use rk_admission::plugins::limit_ranger::set_defaults_limit_range_item;
+    use rk_api_core::LimitRangeItem;
+
+    let list = |pairs: &[(&str, &str)]| -> Option<BTreeMap<String, Quantity>> {
+        Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), q(v))).collect())
+    };
+    let mut item = LimitRangeItem {
+        type_: "Container".to_owned(),
+        max: list(&[("cpu", "500m"), ("memory", "256Mi")]),
+        min: list(&[("ephemeral-storage", "1Gi")]),
+        default: list(&[("memory", "128Mi")]),
+        ..LimitRangeItem::default()
+    };
+    set_defaults_limit_range_item(&mut item);
+    assert_eq!(item.default, list(&[("cpu", "500m"), ("memory", "128Mi")]));
+    assert_eq!(
+        item.default_request,
+        list(&[
+            ("cpu", "500m"),
+            ("ephemeral-storage", "1Gi"),
+            ("memory", "128Mi")
+        ])
+    );
+    let again = item.clone();
+    set_defaults_limit_range_item(&mut item);
+    assert_eq!(item, again, "defaulting is idempotent");
+
+    let mut pod_item = LimitRangeItem {
+        type_: "Pod".to_owned(),
+        max: list(&[("cpu", "1")]),
+        ..LimitRangeItem::default()
+    };
+    set_defaults_limit_range_item(&mut pod_item);
+    assert_eq!(pod_item.default, None);
+    assert_eq!(pod_item.default_request, None);
+
+    let mut empty = LimitRangeItem {
+        type_: "Container".to_owned(),
+        ..LimitRangeItem::default()
+    };
+    set_defaults_limit_range_item(&mut empty);
+    assert_eq!(empty.default, None, "empty maps stay absent");
+    assert_eq!(empty.default_request, None);
 }

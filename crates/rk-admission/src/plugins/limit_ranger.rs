@@ -106,6 +106,51 @@ pub fn mutate(
     }
 }
 
+/// Upstream `SetDefaults_LimitRangeItem` (`pkg/apis/core/v1/defaults.go`):
+/// for a `Container` item, `default` falls back to `max`, then
+/// `defaultRequest` to `default`, then to `min` (per resource, never
+/// overriding a stated value). Idempotent.
+pub fn set_defaults_limit_range_item(item: &mut LimitRangeItem) {
+    if item.type_ != LIMIT_TYPE_CONTAINER {
+        return;
+    }
+    let mut default = item.default.take().unwrap_or_default();
+    let mut default_request = item.default_request.take().unwrap_or_default();
+    for (k, v) in item.max.iter().flatten() {
+        default.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (k, v) in &default {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    for (k, v) in item.min.iter().flatten() {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    // Go's empty (`omitempty`) maps serialize like absent ones.
+    item.default = (!default.is_empty()).then_some(default);
+    item.default_request = (!default_request.is_empty()).then_some(default_request);
+}
+
+/// Upstream `SetObjectDefaults_LimitRange`: [`set_defaults_limit_range_item`]
+/// plus the milli round-up of every resource list of every item.
+pub fn apply_defaults_limit_range(lr: &mut LimitRange) {
+    for item in lr.spec.limits.iter_mut().flatten() {
+        set_defaults_limit_range_item(item);
+        for list in [
+            item.max.as_mut(),
+            item.min.as_mut(),
+            item.default.as_mut(),
+            item.default_request.as_mut(),
+            item.max_limit_request_ratio.as_mut(),
+        ] {
+            rk_api_core::defaults::apply_defaults_resource_list(list);
+        }
+    }
+}
+
 fn apply_limit_range_defaults_to_pod(
     pod: &mut Pod,
     lr: &LimitRange,
@@ -114,8 +159,13 @@ fn apply_limit_range_defaults_to_pod(
     let mut default_limits: BTreeMap<String, Quantity> = BTreeMap::new();
     let mut default_requests: BTreeMap<String, Quantity> = BTreeMap::new();
 
-    for item in lr.spec.limits.iter().flatten() {
-        if item.type_ == LIMIT_TYPE_CONTAINER {
+    for stored in lr.spec.limits.iter().flatten() {
+        if stored.type_ == LIMIT_TYPE_CONTAINER {
+            // A `LimitRange` stored before scheme defaulting (or evaluated
+            // directly) still derives `default` / `defaultRequest` from
+            // `max` / `min` exactly like the API server would have.
+            let mut item = stored.clone();
+            set_defaults_limit_range_item(&mut item);
             if let Some(reqs) = item.default_request.as_ref() {
                 for (k, v) in reqs {
                     default_requests.insert(k.clone(), v.clone());

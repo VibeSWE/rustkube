@@ -16,7 +16,8 @@
 //!   `secrets`, `replicationcontrollers`, `resourcequotas` names).
 //! * [`quota_matches`] implements quota `scopes` / `scopeSelector`
 //!   (`Terminating`, `NotTerminating`, `BestEffort`, `NotBestEffort`,
-//!   `PriorityClass`, `CrossNamespacePodAffinity`).
+//!   `PriorityClass`, `CrossNamespacePodAffinity` for Pods;
+//!   `VolumeAttributesClass` for PersistentVolumeClaims).
 //! * [`charge`] computes, for every matching quota, the new `status.used`
 //!   of a write (create, update or removal; signed deltas, never below
 //!   zero) and rejects increases that would exceed `status.hard` with the
@@ -29,8 +30,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rk_api_core::{Container, PersistentVolumeClaim, Pod, ResourceQuota, Service};
-use rk_api_meta::{Format, GroupResource, Quantity};
+use rk_api_core::{Container, ContainerStatus, PersistentVolumeClaim, Pod, ResourceQuota, Service};
+use rk_api_meta::{Format, GroupResource, Quantity, Time};
 
 use crate::error::AdmissionError;
 use crate::object::AdmissionObject;
@@ -166,18 +167,103 @@ fn container_limits(c: &Container) -> ResourceList {
     c.resources.limits.clone().unwrap_or_default()
 }
 
-/// Upstream `AggregateContainerRequests` / `AggregateContainerLimits`:
-/// regular containers plus restartable (sidecar) init containers, maxed
-/// against each one-shot init container (plus the sidecars before it).
-fn aggregate(pod: &Pod, of: fn(&Container) -> ResourceList) -> Result<ResourceList, String> {
+/// Per-container resource getter (upstream `getResourceList`): the
+/// container, its status (if any) and whether the Pod's resize is
+/// infeasible.
+type ResourceGetter = fn(&Container, Option<&ContainerStatus>, bool) -> ResourceList;
+
+/// Upstream `containerSpecRequests`.
+fn spec_requests(c: &Container, _: Option<&ContainerStatus>, _: bool) -> ResourceList {
+    container_requests(c)
+}
+
+/// Upstream `containerAllocatedRequests`.
+fn allocated_requests(
+    c: &Container,
+    cs: Option<&ContainerStatus>,
+    infeasible: bool,
+) -> ResourceList {
+    if let Some(a) = cs.and_then(|s| s.allocated_resources.as_ref()) {
+        return a.clone();
+    }
+    if infeasible {
+        return ResourceList::new();
+    }
+    container_requests(c)
+}
+
+/// Upstream `containerActuatedRequests`.
+fn actuated_requests(
+    c: &Container,
+    cs: Option<&ContainerStatus>,
+    infeasible: bool,
+) -> ResourceList {
+    if let Some(r) = cs
+        .and_then(|s| s.resources.as_deref())
+        .and_then(|r| r.requests.as_ref())
+    {
+        return r.clone();
+    }
+    if let Some(a) = cs.and_then(|s| s.allocated_resources.as_ref()) {
+        return a.clone();
+    }
+    if infeasible {
+        return ResourceList::new();
+    }
+    container_requests(c)
+}
+
+/// Upstream `containerSpecLimits`.
+fn spec_limits(c: &Container, _: Option<&ContainerStatus>, _: bool) -> ResourceList {
+    container_limits(c)
+}
+
+/// Upstream `containerActuatedLimits`.
+fn actuated_limits(c: &Container, cs: Option<&ContainerStatus>, infeasible: bool) -> ResourceList {
+    if let Some(l) = cs
+        .and_then(|s| s.resources.as_deref())
+        .and_then(|r| r.limits.as_ref())
+    {
+        return l.clone();
+    }
+    if infeasible {
+        return ResourceList::new();
+    }
+    container_limits(c)
+}
+
+/// Upstream `findContainerStatus` (regular, then init container statuses).
+fn find_container_status<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
+    pod.status
+        .container_statuses
+        .iter()
+        .chain(&pod.status.init_container_statuses)
+        .find(|s| s.name == name)
+}
+
+/// Upstream `IsPodResizeInfeasible`: the first `PodResizePending`
+/// condition has reason `Infeasible`.
+fn is_pod_resize_infeasible(pod: &Pod) -> bool {
+    pod.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "PodResizePending")
+        .is_some_and(|c| c.reason == "Infeasible")
+}
+
+/// Upstream `aggregateContainerResourcesByFn`: regular containers plus
+/// restartable (sidecar) init containers, maxed against each one-shot init
+/// container (plus the sidecars before it).
+fn aggregate(pod: &Pod, infeasible: bool, of: ResourceGetter) -> Result<ResourceList, String> {
+    let get = |c: &Container| of(c, find_container_status(pod, &c.name), infeasible);
     let mut total = ResourceList::new();
     for c in pod.spec.containers.iter().flatten() {
-        add_list(&mut total, &of(c))?;
+        add_list(&mut total, &get(c))?;
     }
     let mut sidecars = ResourceList::new();
     let mut init = ResourceList::new();
     for c in &pod.spec.init_containers {
-        let r = of(c);
+        let r = get(c);
         if c.restart_policy.as_deref() == Some("Always") {
             add_list(&mut total, &r)?;
             add_list(&mut sidecars, &r)?;
@@ -190,6 +276,38 @@ fn aggregate(pod: &Pod, of: fn(&Container) -> ResourceList) -> Result<ResourceLi
     }
     max_list(&mut total, &init);
     Ok(total)
+}
+
+/// Upstream `AggregateContainerRequests` with `UseStatusResources`
+/// (`InPlacePodVerticalScaling` is GA and locked on in v1.37):
+/// `max(spec, actuated, allocated)`, or `max(actuated, allocated)` while
+/// the Pod's resize is infeasible.
+fn aggregate_requests(pod: &Pod) -> Result<ResourceList, String> {
+    let infeasible = is_pod_resize_infeasible(pod);
+    let actuated = aggregate(pod, infeasible, actuated_requests)?;
+    let allocated = aggregate(pod, infeasible, allocated_requests)?;
+    let mut out = if infeasible {
+        actuated
+    } else {
+        let mut spec = aggregate(pod, infeasible, spec_requests)?;
+        max_list(&mut spec, &actuated);
+        spec
+    };
+    max_list(&mut out, &allocated);
+    Ok(out)
+}
+
+/// Upstream `AggregateContainerLimits` with `UseStatusResources`:
+/// `max(spec, actuated)`, or `actuated` while the resize is infeasible.
+fn aggregate_limits(pod: &Pod) -> Result<ResourceList, String> {
+    let infeasible = is_pod_resize_infeasible(pod);
+    let actuated = aggregate(pod, infeasible, actuated_limits)?;
+    if infeasible {
+        return Ok(actuated);
+    }
+    let mut spec = aggregate(pod, infeasible, spec_limits)?;
+    max_list(&mut spec, &actuated);
+    Ok(spec)
 }
 
 fn is_supported_pod_level_resource(name: &str) -> bool {
@@ -220,12 +338,14 @@ fn pod_level(pod: &Pod, requests: bool, list: &mut ResourceList) {
     }
 }
 
-/// Upstream `PodRequests` (with Pod-level resources and overhead).
+/// Upstream `PodRequests` (with Pod-level resources, overhead and the
+/// effective container resources of `status.containerStatuses[*]`
+/// `allocatedResources` / `resources`).
 ///
 /// # Errors
 /// Returns an error if summing quantities overflows [`Quantity`] precision.
 pub fn pod_requests(pod: &Pod) -> Result<ResourceList, String> {
-    let mut r = aggregate(pod, container_requests)?;
+    let mut r = aggregate_requests(pod)?;
     pod_level(pod, true, &mut r);
     if let Some(o) = pod.spec.overhead.as_ref() {
         add_list(&mut r, o)?;
@@ -233,12 +353,13 @@ pub fn pod_requests(pod: &Pod) -> Result<ResourceList, String> {
     Ok(r)
 }
 
-/// Upstream `PodLimits` (with Pod-level resources and overhead).
+/// Upstream `PodLimits` (with Pod-level resources, overhead and the
+/// actuated container limits of `status.containerStatuses[*].resources`).
 ///
 /// # Errors
 /// Returns an error if summing quantities overflows [`Quantity`] precision.
 pub fn pod_limits(pod: &Pod) -> Result<ResourceList, String> {
-    let mut r = aggregate(pod, container_limits)?;
+    let mut r = aggregate_limits(pod)?;
     pod_level(pod, false, &mut r);
     if let Some(o) = pod.spec.overhead.as_ref() {
         for (k, v) in o {
@@ -255,10 +376,26 @@ pub fn pod_limits(pod: &Pod) -> Result<ResourceList, String> {
     Ok(r)
 }
 
-/// Upstream `QuotaV1Pod`: terminal Pods no longer consume compute quota.
+/// Upstream `QuotaV1Pod`: terminal Pods, and Pods stuck terminating past
+/// `deletionTimestamp + deletionGracePeriodSeconds` (strictly before
+/// `now`), no longer consume compute quota (`count/pods` still counts them
+/// until they leave storage).
 #[must_use]
-pub fn quota_v1_pod(pod: &Pod) -> bool {
-    !matches!(pod.status.phase.as_str(), "Succeeded" | "Failed")
+pub fn quota_v1_pod(pod: &Pod, now: Time) -> bool {
+    if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
+        return false;
+    }
+    let m = &pod.metadata;
+    match (
+        m.deletion_timestamp.as_ref(),
+        m.deletion_grace_period_seconds,
+    ) {
+        (Some(ts), Some(grace)) => {
+            let deadline = (ts.unix_seconds().saturating_add(grace), ts.nanos());
+            (now.unix_seconds(), now.nanos()) <= deadline
+        }
+        _ => true,
+    }
 }
 
 fn is_native(name: &str) -> bool {
@@ -290,14 +427,14 @@ fn pod_compute_usage(requests: &ResourceList, limits: &ResourceList) -> Resource
     out
 }
 
-/// Upstream `PodUsageFunc`.
+/// Upstream `PodUsageFunc` at `now`.
 ///
 /// # Errors
 /// Returns an error if summing Pod quantities overflows [`Quantity`] precision.
-pub fn pod_usage(pod: &Pod) -> Result<ResourceList, String> {
+pub fn pod_usage(pod: &Pod, now: Time) -> Result<ResourceList, String> {
     let mut out = ResourceList::new();
     out.insert("count/pods".to_owned(), one());
-    if quota_v1_pod(pod) {
+    if quota_v1_pod(pod, now) {
         let reqs = pod_requests(pod)?;
         let lims = pod_limits(pod)?;
         add_list(&mut out, &pod_compute_usage(&reqs, &lims))?;
@@ -396,7 +533,7 @@ fn check_non_negative_usage(list: &ResourceList) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluator `Usage` of `obj`, an object of `(group, resource)`.
+/// Evaluator `Usage` of `obj`, an object of `(group, resource)`, at `now`.
 ///
 /// # Errors
 /// Returns an error if computing usage overflows [`Quantity`] precision or
@@ -405,12 +542,13 @@ pub fn object_usage(
     group: &str,
     resource: &str,
     obj: &AdmissionObject,
+    now: Time,
 ) -> Result<ResourceList, String> {
     let out = if group.is_empty() {
         match resource {
             "pods" => {
                 if let Some(p) = obj.as_pod() {
-                    pod_usage(p)?
+                    pod_usage(p, now)?
                 } else {
                     count_usage(group, resource)
                 }
@@ -438,10 +576,28 @@ pub fn object_usage(
     Ok(out)
 }
 
+/// Whether `(group, resource)` is one of the two API surfaces of the one
+/// logical Event store (core `v1/events` and `events.k8s.io/v1/events`
+/// share `/registry/events/`).
+#[must_use]
+pub fn is_event_resource(group: &str, resource: &str) -> bool {
+    resource == "events" && (group.is_empty() || group == "events.k8s.io")
+}
+
 /// Usage of one object that is only counted.
+///
+/// An Event is one logical object whichever API surface wrote or removed
+/// it, so it charges both `count/events` and `count/events.events.k8s.io`
+/// (the recount of either name lists the same shared storage), keeping live
+/// charges, releases and recounts in agreement.
 #[must_use]
 pub fn count_usage(group: &str, resource: &str) -> ResourceList {
     let mut out = ResourceList::new();
+    if is_event_resource(group, resource) {
+        out.insert(object_count_name("", "events"), one());
+        out.insert(object_count_name("events.k8s.io", "events"), one());
+        return out;
+    }
     out.insert(object_count_name(group, resource), one());
     if group.is_empty() && LEGACY_COUNTED.contains(&resource) {
         out.insert(resource.to_owned(), one());
@@ -485,14 +641,60 @@ fn pod_is_terminating(pod: &Pod) -> bool {
 /// Whether `a` and `b` match the exact same set of quota scopes.
 #[must_use]
 pub fn same_quota_scopes(a: &AdmissionObject, b: &AdmissionObject) -> bool {
-    match (a.as_pod(), b.as_pod()) {
-        (Some(pa), Some(pb)) => {
-            pod_is_terminating(pa) == pod_is_terminating(pb)
-                && pod_is_best_effort(pa) == pod_is_best_effort(pb)
-                && pod_has_cross_namespace_affinity(pa) == pod_has_cross_namespace_affinity(pb)
-                && pa.spec.priority_class_name == pb.spec.priority_class_name
+    if let (Some(pa), Some(pb)) = (a.as_pod(), b.as_pod()) {
+        return pod_is_terminating(pa) == pod_is_terminating(pb)
+            && pod_is_best_effort(pa) == pod_is_best_effort(pb)
+            && pod_has_cross_namespace_affinity(pa) == pod_has_cross_namespace_affinity(pb)
+            && pa.spec.priority_class_name == pb.spec.priority_class_name;
+    }
+    if let (Some(va), Some(vb)) = (a.as_pvc(), b.as_pvc()) {
+        return pvc_volume_attributes_class_names(va) == pvc_volume_attributes_class_names(vb);
+    }
+    a.as_pod().is_none() && b.as_pod().is_none() && a.as_pvc().is_none() && b.as_pvc().is_none()
+}
+
+/// Upstream `getReferencedVolumeAttributesClassNames`: the non-empty
+/// `spec.volumeAttributesClassName`,
+/// `status.currentVolumeAttributesClassName` and
+/// `status.modifyVolumeStatus.targetVolumeAttributesClassName`.
+#[must_use]
+pub fn pvc_volume_attributes_class_names(pvc: &PersistentVolumeClaim) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    let spec = pvc.spec.volume_attributes_class_name.as_deref();
+    let current = pvc.status.current_volume_attributes_class_name.as_deref();
+    let target = pvc
+        .status
+        .modify_volume_status
+        .as_deref()
+        .map(|m| m.target_volume_attributes_class_name.as_str());
+    for name in [spec, current, target].into_iter().flatten() {
+        if !name.is_empty() {
+            out.insert(name);
         }
-        (None, None) => true,
+    }
+    out
+}
+
+/// Upstream `pvcMatchesScopeFunc`: only the `VolumeAttributesClass` scope
+/// applies to claims; `In` / `NotIn` / `Exists` / `DoesNotExist` follow
+/// label-selector semantics over `{VolumeAttributesClass: <name>}` for each
+/// referenced class (an empty label set when none is referenced).
+fn pvc_matches_scope(
+    pvc: &PersistentVolumeClaim,
+    scope: &str,
+    op: &str,
+    values: &[String],
+) -> bool {
+    if scope != "VolumeAttributesClass" {
+        return false;
+    }
+    let names = pvc_volume_attributes_class_names(pvc);
+    let listed = |n: &&str| values.iter().any(|v| v == n);
+    match op {
+        "Exists" => !names.is_empty(),
+        "DoesNotExist" => names.is_empty(),
+        "In" => names.iter().any(listed),
+        "NotIn" => names.is_empty() || names.iter().any(|n| !listed(n)),
         _ => false,
     }
 }
@@ -556,6 +758,15 @@ pub fn quota_matches(quota: &ResourceQuota, obj: &AdmissionObject) -> bool {
         .unwrap_or_default();
     if scopes.is_empty() && selector.is_empty() {
         return true;
+    }
+    if let Some(pvc) = obj.as_pvc() {
+        // Upstream `getScopeSelectorsFromQuota`: `spec.scopes` are `Exists`.
+        return scopes
+            .iter()
+            .all(|s| pvc_matches_scope(pvc, s, "Exists", &[]))
+            && selector
+                .iter()
+                .all(|r| pvc_matches_scope(pvc, &r.scope_name, &r.operator, &r.values));
     }
     let Some(pod) = obj.as_pod() else {
         return false;
@@ -664,6 +875,9 @@ pub struct QuotaWrite<'a> {
     /// Whether increases are checked against `hard` (`false` for writes
     /// that can only release usage, e.g. a Pod reaching a terminal phase).
     pub enforce: bool,
+    /// The evaluation clock (upstream `QuotaV1Pod` releases Pods stuck
+    /// terminating past their deletion grace deadline).
+    pub now: Time,
 }
 
 /// Evaluates `w` against `quotas` (`status.hard` is the enforced set):
@@ -679,12 +893,12 @@ pub fn charge(
 ) -> Result<Vec<(usize, ResourceList)>, AdmissionError> {
     let new_usage = w
         .new
-        .map(|o| object_usage(w.group, w.resource, o))
+        .map(|o| object_usage(w.group, w.resource, o, w.now))
         .transpose()
         .map_err(|e| AdmissionError::bad_request(PLUGIN_NAME, &e))?;
     let old_usage = w
         .old
-        .map(|o| object_usage(w.group, w.resource, o))
+        .map(|o| object_usage(w.group, w.resource, o, w.now))
         .transpose()
         .map_err(|e| AdmissionError::bad_request(PLUGIN_NAME, &e))?;
     let mut out = Vec::new();
@@ -785,8 +999,8 @@ fn charge_one(
     Ok(Some(new_used))
 }
 
-/// Adds the usage of `obj` (an object of `(group, resource)`) to `used`
-/// when `quota` covers it, masked to the quota's `hard` keys (a full
+/// Adds the usage of `obj` (an object of `(group, resource)`) at `now` to
+/// `used` when `quota` covers it, masked to the quota's `hard` keys (a full
 /// recount of `status.used`).
 ///
 /// # Errors
@@ -798,6 +1012,7 @@ pub fn accumulate(
     resource: &str,
     obj: &AdmissionObject,
     used: &mut ResourceList,
+    now: Time,
 ) -> Result<(), String> {
     let Some(hard) = quota.spec.hard.as_ref() else {
         return Ok(());
@@ -805,7 +1020,7 @@ pub fn accumulate(
     if !quota_matches(quota, obj) {
         return Ok(());
     }
-    for (k, v) in object_usage(group, resource, obj)? {
+    for (k, v) in object_usage(group, resource, obj, now)? {
         if hard.contains_key(&k) {
             add_to(used, &k, &v)?;
         }
@@ -868,5 +1083,12 @@ mod tests {
         let u = count_usage("", "configmaps");
         assert_eq!(u.len(), 2);
         assert_eq!(pretty_print(&u), "configmaps=1,count/configmaps=1");
+        // Astra R2 P1-9: one logical Event charges both surfaces' names.
+        for group in ["", "events.k8s.io"] {
+            assert_eq!(
+                pretty_print(&count_usage(group, "events")),
+                "count/events=1,count/events.events.k8s.io=1"
+            );
+        }
     }
 }

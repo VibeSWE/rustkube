@@ -10543,3 +10543,92 @@ async fn psa_audit_annotations_reach_shipped_audit_log_for_allowed_and_denied_re
 
     handle.shutdown().await.unwrap();
 }
+
+/// Astra R2 P1-2: `--psa-exempt-namespaces` (here set via
+/// `ServerConfig::psa_exemptions`) reaches the shipped HTTPS admission chain:
+/// a privileged Pod is admitted in an exempt `enforce=restricted` namespace and
+/// denied (403) in an identical non-exempt namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn psa_namespace_exemption_applies_through_shipped_https_entry_point() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.psa_exemptions
+        .namespaces
+        .insert("psa-exempt-e2e".to_owned());
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let privileged_pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "privileged"},
+        "spec": {
+            "hostNetwork": true,
+            "automountServiceAccountToken": false,
+            "containers": [{
+                "name": "c",
+                "image": "busybox",
+                "securityContext": {"privileged": true}
+            }]
+        }
+    })
+    .to_string();
+
+    for (ns, want) in [("psa-exempt-e2e", 201_u16), ("psa-enforced-e2e", 403)] {
+        let ns_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": ns,
+                "labels": {"pod-security.kubernetes.io/enforce": "restricted"}
+            }
+        })
+        .to_string();
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            "/api/v1/namespaces",
+            &ca_pem,
+            admin,
+            &ns_body,
+        )
+        .await;
+        assert_eq!(st, 201, "create namespace {ns}: {body}");
+        let sa_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "default", "namespace": ns}
+        })
+        .to_string();
+        let (st, _) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
+            &ca_pem,
+            admin,
+            &sa_body,
+        )
+        .await;
+        assert!(st == 201 || st == 409, "ensure default SA in {ns}: {st}");
+
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/pods"),
+            &ca_pem,
+            admin,
+            &privileged_pod,
+        )
+        .await;
+        assert_eq!(st, want, "privileged pod in {ns}: {body}");
+        if want == 403 {
+            assert!(
+                body.contains("violates PodSecurity") && body.contains("restricted:latest"),
+                "non-exempt denial must come from PodSecurity: {body}"
+            );
+        }
+    }
+    handle.shutdown().await.unwrap();
+}

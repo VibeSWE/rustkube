@@ -897,18 +897,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let cfg = SandboxConfig {
-                pod_uid: self.uid.clone(),
-                name: pod.metadata.name.clone(),
-                namespace: pod.metadata.namespace.clone(),
-                hostname: if pod.spec.hostname.is_empty() {
-                    pod.metadata.name.clone()
-                } else {
-                    pod.spec.hostname.clone()
-                },
-                host_network: pod.spec.host_network,
-                share_pid: pod.spec.share_process_namespace.unwrap_or(false),
-            };
+            let cfg = sandbox_config(&self.uid, &pod);
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
@@ -2183,10 +2172,46 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
     first.map_or(Ok(()), Err)
 }
 
+/// The sandbox request of `pod` (uid `uid`), carrying every isolation
+/// requirement the runtime must honour or refuse (`hostNetwork`,
+/// `shareProcessNamespace`, `hostUsers: false`).
+fn sandbox_config(uid: &str, pod: &v1::Pod) -> SandboxConfig {
+    SandboxConfig {
+        pod_uid: uid.to_owned(),
+        name: pod.metadata.name.clone(),
+        namespace: pod.metadata.namespace.clone(),
+        hostname: if pod.spec.hostname.is_empty() {
+            pod.metadata.name.clone()
+        } else {
+            pod.spec.hostname.clone()
+        },
+        host_network: pod.spec.host_network,
+        share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+        user_namespace: pod.spec.host_users == Some(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// Astra R2 P1-1: `hostUsers: false` reaches the runtime as a hard
+    /// user-namespace requirement (unset / `true` never does).
+    #[test]
+    fn sandbox_config_carries_user_namespace_requirement() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "web".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        assert!(!sandbox_config("u", &pod).user_namespace);
+        pod.spec.host_users = Some(true);
+        assert!(!sandbox_config("u", &pod).user_namespace);
+        pod.spec.host_users = Some(false);
+        let cfg = sandbox_config("u", &pod);
+        assert!(cfg.user_namespace);
+        assert_eq!(cfg.pod_uid, "u");
+        assert_eq!(cfg.hostname, "web");
+    }
 
     fn info(name: &str, attempt: u32) -> ContainerInfo {
         ContainerInfo {

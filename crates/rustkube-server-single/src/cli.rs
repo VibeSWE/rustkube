@@ -72,6 +72,14 @@ Options:
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
+  --psa-exempt-usernames <A,B> Pod Security Admission: exempt authenticated usernames
+                               (comma-separated, repeatable)
+  --psa-exempt-namespaces <A,B>
+                               Pod Security Admission: exempt namespaces (comma-separated,
+                               repeatable)
+  --psa-exempt-runtime-classes <A,B>
+                               Pod Security Admission: exempt spec.runtimeClassName values
+                               (comma-separated, repeatable)
   -h, --help                   Show this help message
   -V, --version                Show version
 ";
@@ -92,7 +100,32 @@ fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
         .get_or_insert_with(ManagedRuntime::default)
 }
 
+/// Adds the comma-separated, non-empty entries of `value` (a
+/// `--psa-exempt-*` flag) to `set`; an empty entry is rejected.
+fn extend_csv(
+    set: &mut std::collections::BTreeSet<String>,
+    flag: &str,
+    value: &str,
+) -> Result<(), ServerError> {
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!("invalid {flag} {value:?}: empty entry")));
+        }
+        set.insert(item.to_owned());
+    }
+    Ok(())
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
+    let psa = &mut state.cfg.psa_exemptions;
+    match flag {
+        "--psa-exempt-usernames" => return extend_csv(&mut psa.usernames, flag, &value),
+        "--psa-exempt-namespaces" => return extend_csv(&mut psa.namespaces, flag, &value),
+        "--psa-exempt-runtime-classes" => {
+            return extend_csv(&mut psa.runtime_classes, flag, &value);
+        }
+        _ => {}
+    }
     match flag {
         "--data-dir" => state.cfg.data_dir = PathBuf::from(value),
         "--bind-addr" => {
@@ -657,6 +690,49 @@ mod tests {
     fn rejects_missing_single_node_flag() {
         let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
         assert!(err.message().contains("--single-node"));
+    }
+
+    /// Astra R2 P1-2: PSA exemptions are operator-configurable.
+    #[test]
+    fn psa_exemption_flags_parse_comma_separated_and_repeatable() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--psa-exempt-usernames",
+            "alice, system:serviceaccount:ci:deployer",
+            "--psa-exempt-usernames=bob",
+            "--psa-exempt-namespaces=kube-system,tools",
+            "--psa-exempt-runtime-classes",
+            "kata",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        let ex = &cfg.psa_exemptions;
+        assert_eq!(
+            ex.usernames.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["alice", "bob", "system:serviceaccount:ci:deployer"]
+        );
+        assert_eq!(
+            ex.namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["kube-system", "tools"]
+        );
+        assert_eq!(
+            ex.runtime_classes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["kata"]
+        );
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--single-node"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.psa_exemptions,
+            rk_admission::PodSecurityExemptions::default()
+        );
+        assert!(parse_args(["server", "--single-node", "--psa-exempt-namespaces=a,,b"]).is_err());
+        assert!(parse_args(["server", "--single-node", "--psa-exempt-usernames"]).is_err());
     }
 
     #[test]

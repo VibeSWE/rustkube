@@ -935,3 +935,100 @@ async fn ignored_keyless_item_on_absent_list_map_does_not_corrupt() {
         "the ignored keyless item never reached the object"
     );
 }
+
+/// Astra R2 P1-12: a quota-charged custom resource create never holds the
+/// namespace quota lock across its (slow) conversion webhook — a concurrent
+/// quota-charged ConfigMap create in the same namespace completes while the
+/// conversion is parked, and both writes are charged exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cr_quota_charge_never_holds_quota_lock_across_conversion_webhook() {
+    let p = pki();
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (a, e, g) = (Arc::clone(&armed), Arc::clone(&entered), Arc::clone(&gate));
+    let handler: AsyncHandler = Arc::new(move |_path, review| {
+        let (a, e, g) = (Arc::clone(&a), Arc::clone(&e), Arc::clone(&g));
+        Box::pin(async move {
+            if a.swap(false, Ordering::SeqCst) {
+                e.notify_one();
+                g.notified().await;
+            }
+            ok(converting(&review))
+        })
+    });
+    let mock = serve_async(&p, handler).await;
+    let quota_only = rk_admission::AdmissionConfig::none()
+        .with_plugin(rk_admission::BuiltinPlugin::ResourceQuota, true);
+    let api = Arc::new(
+        pipeline(&p, mock.port, true).with_config(rk_apiserver::PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(rk_admission::AdmissionChain::with_config(quota_only)),
+        }),
+    );
+    api.enable_conversion_webhooks().unwrap();
+    let crd = crd_two_versions(
+        ("example.com", "gadgets"),
+        "Gadget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let quotas = "/api/v1/namespaces/default/resourcequotas";
+    let r = req(
+        &api,
+        Method::Post,
+        quotas,
+        &json!({"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "q"},
+            "spec": {"hard": {"configmaps": "5", "count/gadgets.example.com": "5"}}}),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    // A v2 create needs a request conversion to the v1 storage version.
+    armed.store(true, Ordering::SeqCst);
+    let api2 = Arc::clone(&api);
+    let gadget = tokio::spawn(Box::pin(async move {
+        let body = json!({"apiVersion": "example.com/v2", "kind": "Gadget",
+            "metadata": {"name": "slow", "namespace": "default"}, "spec": {"size": 1}});
+        req(
+            &api2,
+            Method::Post,
+            "/apis/example.com/v2/namespaces/default/gadgets",
+            &body,
+        )
+        .await
+    }));
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the gadget create reached the conversion webhook");
+
+    let cm = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fast"}});
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        req(
+            &api,
+            Method::Post,
+            "/api/v1/namespaces/default/configmaps",
+            &cm,
+        ),
+    )
+    .await
+    .expect("a quota-charged write is not blocked behind a parked conversion");
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    gate.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(10), gadget)
+        .await
+        .expect("gadget create finishes once released")
+        .unwrap();
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(&api, Method::Get, &format!("{quotas}/q"), &Value::Null).await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(
+        r.body["status"]["used"],
+        json!({"configmaps": "1", "count/gadgets.example.com": "1"}),
+        "{}",
+        r.body
+    );
+}

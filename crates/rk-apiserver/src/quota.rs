@@ -269,13 +269,17 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
     ) -> ApiResult<QuotaCharge<'_>> {
         let update = new.is_some() && old.is_some();
+        let now = self.now();
         if update && !r.bump_gen {
+            // Effective usage (spec plus `status` allocated / actuated
+            // resources, at `now`): a `/status` write changing allocations
+            // is charged like a spec change.
             let new_u = new
-                .map(|o| resource_quota::object_usage(group, resource, o))
+                .map(|o| resource_quota::object_usage(group, resource, o, now))
                 .transpose()
                 .map_err(ApiError::bad_request)?;
             let old_u = old
-                .map(|o| resource_quota::object_usage(group, resource, o))
+                .map(|o| resource_quota::object_usage(group, resource, o, now))
                 .transpose()
                 .map_err(ApiError::bad_request)?;
             let same_scopes = match (new, old) {
@@ -301,18 +305,32 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let guard = self.quota_lock.lock().await;
         let (quotas, gen_expect, objs) = Box::pin(self.prepare_quotas_for_charge(r)).await?;
-        let charged = resource_quota::charge(
-            &objs,
-            &QuotaWrite {
-                group,
-                resource,
-                name: r.name,
-                new,
-                old,
-                enforce: r.enforce,
-            },
-        )
-        .map_err(|e| rejected(&e))?;
+        let w = QuotaWrite {
+            group,
+            resource,
+            name: r.name,
+            new,
+            old,
+            enforce: r.enforce,
+            now,
+        };
+        let charged = match resource_quota::charge(&objs, &w) {
+            Ok(charged) => charged,
+            Err(e) if r.enforce && e.to_status().code == 403 => {
+                // Upstream's quota controller replenishes usage released by
+                // time alone (Pods stuck terminating past their deletion
+                // grace deadline, `QuotaV1Pod`): recount once at `now`
+                // before rejecting. The recounted usage commits fenced on
+                // each quota's `mod_revision`, which every covered write
+                // moves, so it can never drop a concurrent charge.
+                let Some(fresh) = Box::pin(self.replenished_quotas(r.ns, &quotas, &objs)).await?
+                else {
+                    return Err(rejected(&e));
+                };
+                resource_quota::charge(&fresh, &w).map_err(|e| rejected(&e))?
+            }
+            Err(e) => return Err(rejected(&e)),
+        };
         if r.dry_run {
             return Ok(QuotaCharge::none());
         }
@@ -354,6 +372,30 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Ok((quotas, gen_expect, objs))
+    }
+
+    /// The initialized quotas `objs` (stored as `quotas`) recounted at the
+    /// latest revision and the pipeline clock, or `None` when no recount
+    /// changes any `status.used`.
+    async fn replenished_quotas(
+        &self,
+        ns: &str,
+        quotas: &[(KvEntry, ResourceQuota)],
+        objs: &[ResourceQuota],
+    ) -> ApiResult<Option<Vec<ResourceQuota>>> {
+        let mut out = Vec::with_capacity(objs.len());
+        let mut changed = false;
+        for ((entry, _), q) in quotas.iter().zip(objs) {
+            let mut fresh = q.clone();
+            let initialized = q.status.hard.as_ref().is_some_and(|h| !h.is_empty());
+            if let (true, Ok(key)) = (initialized, core::str::from_utf8(&entry.key)) {
+                Box::pin(self.quota_recount_at(ns, key, &mut fresh, None)).await?;
+                fresh.status.hard.clone_from(&q.status.hard);
+                changed |= fresh.status.used != q.status.used;
+            }
+            out.push(fresh);
+        }
+        Ok(changed.then_some(out))
     }
 
     /// Initializes one stored uninitialized `ResourceQuota` (`needs_recount`)
@@ -464,6 +506,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<()> {
         let hard = q.spec.hard.clone().unwrap_or_default();
         q.status.hard = (!hard.is_empty()).then(|| hard.clone());
+        let now = self.now();
         let mut used = resource_quota::zero_used(q);
         let mut tracked: Vec<TrackedResource> = Vec::new();
         for k in hard.keys() {
@@ -487,6 +530,7 @@ impl<S: KvStore> ApiPipeline<S> {
                             "pods",
                             &AdmissionObject::pod(p),
                             &mut used,
+                            now,
                         )
                         .map_err(ApiError::bad_request)?;
                     }
@@ -503,6 +547,7 @@ impl<S: KvStore> ApiPipeline<S> {
                             "services",
                             &AdmissionObject::service(s),
                             &mut used,
+                            now,
                         )
                         .map_err(ApiError::bad_request)?;
                     }
@@ -519,6 +564,7 @@ impl<S: KvStore> ApiPipeline<S> {
                             "persistentvolumeclaims",
                             &AdmissionObject::persistent_volume_claim(p),
                             &mut used,
+                            now,
                         )
                         .map_err(ApiError::bad_request)?;
                     }
@@ -539,6 +585,11 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Number of stored `(group, resource)` objects of `ns` (built-in or
     /// namespaced custom resource), counting the quota being created under
     /// `key` itself.
+    ///
+    /// Objects are deduplicated by their logical identity (the name below
+    /// the collection prefix), so a primary and a pre-upgrade legacy copy of
+    /// one Event (`/registry/events/` and `/registry/events.k8s.io/events/`)
+    /// count once, exactly like the live create / delete charges.
     async fn quota_count(
         &self,
         ns: &str,
@@ -552,20 +603,21 @@ impl<S: KvStore> ApiPipeline<S> {
             .find(|d| d.group == group && d.resource == resource && d.namespaced)
         {
             let mut keys: BTreeSet<Bytes> = BTreeSet::new();
+            let primary = def.collection_prefix(ns);
             let (entries, rev) = self
-                .list_entries(&def.collection_prefix(ns), at)
+                .list_entries(&primary, at)
                 .await
                 .map_err(|e| ApiError::store(qr::<ResourceQuota>(), "", &e))?;
-            keys.extend(entries.into_iter().map(|e| e.key));
+            keys.extend(entries.iter().map(|e| logical_name(&e.key, &primary)));
             if let Some(legacy) = def.legacy_collection_prefix(ns) {
                 let (entries, _) = self
                     .list_entries(&legacy, Some(rev))
                     .await
                     .map_err(|e| ApiError::store(qr::<ResourceQuota>(), "", &e))?;
-                keys.extend(entries.into_iter().map(|e| e.key));
+                keys.extend(entries.iter().map(|e| logical_name(&e.key, &legacy)));
             }
             if def.id == ResourceId::ResourceQuotas {
-                keys.insert(Bytes::copy_from_slice(key.as_bytes()));
+                keys.insert(logical_name(key.as_bytes(), &primary));
             }
             return Ok((u64::try_from(keys.len()).unwrap_or(u64::MAX), Some(rev)));
         }
@@ -584,6 +636,12 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::store(qr::<ResourceQuota>(), "", &e))?;
         Ok((u64::try_from(entries.len()).unwrap_or(u64::MAX), Some(rev)))
     }
+}
+
+/// The logical identity of a stored object under `prefix` (its name, or the
+/// whole key when outside `prefix`).
+fn logical_name(key: &[u8], prefix: &str) -> Bytes {
+    Bytes::copy_from_slice(key.strip_prefix(prefix.as_bytes()).unwrap_or(key))
 }
 
 /// Builds the quota `Put` side ops plus the namespace generation fence op.

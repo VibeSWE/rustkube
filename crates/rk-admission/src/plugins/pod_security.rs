@@ -464,7 +464,13 @@ fn is_windows(spec: &PodSpec) -> bool {
 // ---------------------------------------------------------------------------
 
 /// `allowPrivilegeEscalation` (restricted).
+///
+/// Upstream registers this check with `MinimumVersion: v1.8`, so policies
+/// pinned to `v1.0`..`v1.7` never evaluate it.
 fn check_allow_privilege_escalation(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if !v.at_least(8) {
+        return None;
+    }
     if v.at_least(25) && is_windows(spec) {
         return None;
     }
@@ -1156,6 +1162,7 @@ fn sysctl_allowed(name: &str, v: Version) -> bool {
         | "net.ipv4.tcp_keepalive_intvl"
         | "net.ipv4.tcp_keepalive_probes" => v.at_least(29),
         "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => v.at_least(32),
+        "net.ipv4.tcp_slow_start_after_idle" | "net.ipv4.tcp_notsent_lowat" => v.at_least(37),
         _ => false,
     }
 }

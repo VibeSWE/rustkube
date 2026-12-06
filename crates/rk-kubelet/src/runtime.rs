@@ -35,6 +35,12 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// `spec.hostUsers: false`: the sandbox MUST run in its own user
+    /// namespace. Pod Security Admission relaxes `runAsNonRoot` /
+    /// `runAsUser` for such Pods (v1.35+), so a runtime that cannot establish
+    /// user-namespace isolation must refuse the sandbox (fail closed) rather
+    /// than run root containers in the host user namespace.
+    pub user_namespace: bool,
 }
 
 /// Sandbox as listed by the runtime.
