@@ -37,6 +37,25 @@ _spec.loader.exec_module(g)
 
 NS = g.NS
 
+# Every test (and every `main()` run that retains its work dir on purpose) lives under
+# one private per-module temp root, removed in tearDownModule, so failing-run fixtures
+# never leak `rk-drain-cordon-run-*` dirs into $TMPDIR.
+_TMP_ROOT: str | None = None
+
+
+def setUpModule() -> None:
+    global _TMP_ROOT
+    _TMP_ROOT = tempfile.mkdtemp(prefix="rk-drain-cordon-unit-")
+    tempfile.tempdir = _TMP_ROOT
+
+
+def tearDownModule() -> None:
+    global _TMP_ROOT
+    tempfile.tempdir = None
+    if _TMP_ROOT is not None:
+        g.shutil.rmtree(_TMP_ROOT, ignore_errors=True)
+        _TMP_ROOT = None
+
 
 def pod(name: str, node: str = "", *, phase: str = "Running", ready: bool = True, owner: str = "",
         deleting: bool = False) -> dict:
@@ -50,6 +69,73 @@ def pod(name: str, node: str = "", *, phase: str = "Running", ready: bool = True
         "spec": {"nodeName": node} if node else {},
         "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]},
     }
+
+
+@contextlib.contextmanager
+def _count_report_publications(report_out: Path, on_publish=None):
+    """Record (as parsed JSON) every `os.replace()` onto `report_out`: the one and only
+    publication point of `--report-out`. `on_publish` runs right after each one."""
+    real_replace = os.replace
+    pubs: list[dict] = []
+
+    def counting_replace(src, dst, *a, **kw):
+        if os.fspath(dst) in (report_out.name, os.fspath(report_out)):
+            real_replace(src, dst, *a, **kw)
+            pubs.append(json.loads(report_out.read_text()))
+            if on_publish is not None:
+                on_publish(pubs[-1])
+            return None
+        return real_replace(src, dst, *a, **kw)
+
+    with mock.patch.object(g.os, "replace", side_effect=counting_replace):
+        yield pubs
+
+
+class PassCluster(g.Cluster):
+    """A Cluster whose start/stop are no-ops (no processes)."""
+
+    def start(self):
+        return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
+
+    def stop(self):
+        return [], None
+
+    def diagnostics(self) -> str:
+        return ""
+
+
+class SlotGate:
+    """A Gate stand-in that reports the client version it was told to expect
+    (overridable per pinned version through `client_versions`)."""
+
+    client_versions: dict[str, str] = {}
+    seen: list[tuple[str, str]] = []
+    on_run = None
+
+    def __init__(self, _k, work, *, expected_version: str | None = None) -> None:
+        self.work = work
+        self.expected_version = expected_version or ""
+        self.client_version = ""
+        self.results: list[tuple[str, str, str]] = []
+        type(self).seen.append((str(work.path), self.expected_version))
+
+    def run_all(self) -> None:
+        if type(self).on_run is not None:
+            type(self).on_run(self)
+        self.client_version = type(self).client_versions.get(self.expected_version, self.expected_version)
+        self.results.append(("discovery", "PASS", f"kubectl {self.client_version}"))
+
+
+def _slot_gate(client_versions: dict[str, str] | None = None, on_run=None) -> type:
+    return type("SlotGateX", (SlotGate,), {"client_versions": dict(client_versions or {}), "seen": [],
+                                            "on_run": staticmethod(on_run) if on_run else None})
+
+
+def _fake_resolve(calls: list[str]):
+    def fake(explicit, plat=None, *, slot, stage_dir=None):
+        calls.append(slot)
+        return Path("/bin/true"), hashlib.sha256(slot.encode()).hexdigest()
+    return fake
 
 
 class TokenAndArgv(unittest.TestCase):
@@ -388,8 +474,17 @@ class DrainPdbSerialization(unittest.TestCase):
         pdb_unobserved: bool = False,
         rep1_prematurely_ready: bool = False,
         pdb_disruptions_nonzero: bool = False,
+        grace_immediate_delete: bool = False,
+        grace_skip_wait: bool = False,
+        grace_ignored: bool = False,
     ) -> str:
-        """Drive Gate.test_drain() end-to-end with a deterministic mocked kubectl/Popen."""
+        """Drive Gate.test_drain() end-to-end with a deterministic mocked kubectl/Popen.
+
+        The positive-grace victim `grace-1` (uid-grace-1) is evicted when the drain
+        starts; it stays Terminating under its finalizer until the gate releases it.
+        Bug knobs: `grace_immediate_delete` (uid vanishes at eviction, watch sees a bare
+        DELETED), `grace_skip_wait` (drain completes while the victim is still present),
+        `grace_ignored` (first Terminating state has deletionGracePeriodSeconds=0)."""
         with tempfile.TemporaryDirectory(prefix="rk-drain-sim-") as td:
             work = Path(td)
             state: dict = {
@@ -402,7 +497,33 @@ class DrainPdbSerialization(unittest.TestCase):
                 "drain_rc": None,
                 "stdout_f": None,
                 "stderr_f": None,
+                "drain_started": False,
+                "grace_released": False,
             }
+
+            def grace_obj(*, terminating: bool) -> dict:
+                o = pod("grace-1", g.WORKER_NODE, deleting=terminating)
+                o["spec"]["terminationGracePeriodSeconds"] = g.GRACE_PERIOD_S
+                if terminating:
+                    o["metadata"]["deletionGracePeriodSeconds"] = 0 if grace_ignored else g.GRACE_PERIOD_S
+                return o
+
+            class FakeWatch:
+                def events(self) -> list[dict]:
+                    evs = [{"type": "ADDED", "object": grace_obj(terminating=False)}]
+                    if state["drain_started"]:
+                        if grace_immediate_delete:
+                            evs.append({"type": "DELETED", "object": grace_obj(terminating=True)})
+                            return evs
+                        evs.append({"type": "MODIFIED", "object": grace_obj(terminating=True)})
+                        if state["grace_released"]:
+                            evs.append({"type": "DELETED", "object": grace_obj(terminating=True)})
+                    return evs
+
+                final_events = events
+
+                def stop(self) -> None:
+                    pass
 
             class FakeDrainProc:
                 def __init__(self, stdout, stderr) -> None:
@@ -410,6 +531,9 @@ class DrainPdbSerialization(unittest.TestCase):
                     self.returncode: int | None = None
                     state["stdout_f"] = stdout
                     state["stderr_f"] = stderr
+                    state["drain_started"] = True
+                    stdout.write(f"evicting pod {NS}/grace-1\n")
+                    stdout.flush()
                     stderr.write(f"Warning: ignoring DaemonSet-managed Pods: {NS}/node-agent-w\n")
                     stderr.write(f'error when evicting pods/"web-1" -n "{NS}" (will retry after 5s): {g.PDB_VIOLATION}\n')
                     stderr.write(f'error when evicting pods/"web-2" -n "{NS}" (will retry after 5s): {g.PDB_VIOLATION}\n')
@@ -432,12 +556,16 @@ class DrainPdbSerialization(unittest.TestCase):
                             se.write(f'error when evicting pods/"web-2" -n "{NS}" (will retry after 5s): {g.PDB_VIOLATION}\n')
                             se.flush()
                             return self.returncode
+                        if not (state["grace_released"] or grace_skip_wait):
+                            # kubectl drain is still waiting for the Terminating grace-1 uid.
+                            return self.returncode
                         so.write(
                             f"node/{g.WORKER_NODE} already cordoned\n"
                             f"evicting pod {NS}/web-1\n"
                             f"evicting pod {NS}/web-2\n"
                             "pod/web-1 evicted\n"
                             "pod/web-2 evicted\n"
+                            "pod/grace-1 evicted\n"
                             f"node/{g.WORKER_NODE} drained\n"
                         )
                         so.flush()
@@ -465,6 +593,11 @@ class DrainPdbSerialization(unittest.TestCase):
                     if args[:3] == ("patch", "pdb", "web-pdb"):
                         state["relaxed"] = True
                         return "poddisruptionbudget.policy/web-pdb patched\n"
+                    if args[:3] == ("patch", "pod", "grace-1"):
+                        if json.loads(args[-1]) != {"metadata": {"finalizers": None}}:
+                            raise AssertionError(f"unexpected grace-1 patch {args}")
+                        state["grace_released"] = True
+                        return "pod/grace-1 patched\n"
                     return ""
 
                 def run(self, *args: str, stdin: str | None = None, timeout: float = 60):
@@ -477,6 +610,13 @@ class DrainPdbSerialization(unittest.TestCase):
                     return subprocess.CompletedProcess(list(args), 0, "", "")
 
                 def pods(self, selector: str) -> list[dict]:
+                    if selector == f"app={g.GRACE_APP}":
+                        if not state["drain_started"]:
+                            return [grace_obj(terminating=False)]
+                        out = [pod("grace-rep", g.CP_NODE)]  # the ReplicaSet's replacement (new uid)
+                        if not (grace_immediate_delete or state["grace_released"]):
+                            out.append(grace_obj(terminating=True))
+                        return out
                     if not state["relaxed"]:
                         return [pod("web-1", g.WORKER_NODE), pod("web-2", g.WORKER_NODE)]
                     if concurrent_bug:
@@ -528,8 +668,11 @@ class DrainPdbSerialization(unittest.TestCase):
             gate = g.Gate(FakeKubectl(), work)  # type: ignore[arg-type]
             gate.DRAIN_POLL_INTERVAL_S = 0.0
             gate.DRAIN_BLOCKED_TIMEOUT_S = 0.05
+            gate.GRACE_HOLD_S = 0.05
             gate.original_web = {"web-1": "uid-web-1", "web-2": "uid-web-2"}
             gate.worker_ds = ("node-agent-w", "uid-node-agent-w")
+            gate.grace_pod = ("grace-1", "uid-grace-1")
+            gate.start_grace_watch = FakeWatch  # type: ignore[method-assign]
 
             def fake_popen(_argv, *, stdout, stderr, **_kw):
                 return FakeDrainProc(stdout, stderr)
@@ -547,6 +690,30 @@ class DrainPdbSerialization(unittest.TestCase):
         detail = self._run_mocked_drain(concurrent_bug=False)
         self.assertIn("serialized 1-by-1 eviction verified", detail)
         self.assertIn("node-agent-w", detail)
+        self.assertIn(f"grace-1 Terminating with deletionGracePeriodSeconds={g.GRACE_PERIOD_S}", detail)
+        self.assertIn("drain kept waiting", detail)
+
+    # -- R3 #3: positive-grace victim ------------------------------------------
+
+    def test_drain_e2e_immediate_deletion_of_grace_victim_fails(self) -> None:
+        """An implementation that deletes the evicted positive-grace Pod immediately
+        (never observable in Terminating) MUST fail the graceful-termination check."""
+        with self.assertRaises(g.InvariantError) as cm:
+            self._run_mocked_drain(grace_immediate_delete=True)
+        self.assertIn("deleted immediately", str(cm.exception))
+
+    def test_drain_e2e_skipped_wait_fails(self) -> None:
+        """kubectl drain completing while the Terminating original uid is still present
+        (skipped wait-for-removal) MUST fail."""
+        with self.assertRaises(g.InvariantError) as cm:
+            self._run_mocked_drain(grace_skip_wait=True)
+        self.assertIn("skipped waiting for its removal", str(cm.exception))
+
+    def test_drain_e2e_ignored_positive_grace_period_fails(self) -> None:
+        """Terminating with deletionGracePeriodSeconds=0 (positive grace ignored) MUST fail."""
+        with self.assertRaises(g.GateError) as cm:
+            self._run_mocked_drain(grace_ignored=True)
+        self.assertIn("positive grace period ignored", str(cm.exception))
 
     def test_drain_blocked_phase_fails_on_unobserved_pdb_generation(self) -> None:
         """P1-2 Astra case 1: unobserved PDB generation (observedGeneration != generation) MUST fail."""
@@ -602,10 +769,11 @@ class TeardownAndSignals(unittest.TestCase):
                     return self._rc
 
             class FakeCluster(g.Cluster):
-                def __init__(self, _bin_dir: Path, _kubectl: Path, work: Path) -> None:
-                    super().__init__(_bin_dir, _kubectl, work)
-                    self.agent = FakeProc("agent", raise_sig=signal.SIGTERM)  # type: ignore[assignment]
+                def __init__(self, _bin_dir: Path, _kubectl: Path, work, **kw) -> None:
+                    super().__init__(_bin_dir, _kubectl, work, **kw)
                     self.server = FakeProc("server", rc=0)  # type: ignore[assignment]
+                    self.agent = FakeProc("agent", raise_sig=signal.SIGTERM)  # type: ignore[assignment]
+                    self.procs = [self.server, self.agent]  # type: ignore[list-item]
 
                 def start(self):
                     return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
@@ -614,7 +782,7 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -665,10 +833,11 @@ class TeardownAndSignals(unittest.TestCase):
                     return 0
 
             class FakeCluster(g.Cluster):
-                def __init__(self, _bin_dir: Path, _kubectl: Path, work: Path) -> None:
-                    super().__init__(_bin_dir, _kubectl, work)
-                    self.agent = FakeProc("agent", send_sigterm=True)  # type: ignore[assignment]
+                def __init__(self, _bin_dir: Path, _kubectl: Path, work, **kw) -> None:
+                    super().__init__(_bin_dir, _kubectl, work, **kw)
                     self.server = FakeProc("server")  # type: ignore[assignment]
+                    self.agent = FakeProc("agent", send_sigterm=True)  # type: ignore[assignment]
+                    self.procs = [self.server, self.agent]  # type: ignore[list-item]
 
                 def start(self):
                     return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
@@ -677,7 +846,7 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -720,10 +889,11 @@ class TeardownAndSignals(unittest.TestCase):
                     return self._rc
 
             class FakeCluster(g.Cluster):
-                def __init__(self, _bin_dir: Path, _kubectl: Path, work: Path) -> None:
-                    super().__init__(_bin_dir, _kubectl, work)
-                    self.agent = FakeProc("agent", 0)  # type: ignore[assignment]
+                def __init__(self, _bin_dir: Path, _kubectl: Path, work, **kw) -> None:
+                    super().__init__(_bin_dir, _kubectl, work, **kw)
                     self.server = FakeProc("server", 1)  # type: ignore[assignment]
+                    self.agent = FakeProc("agent", 0)  # type: ignore[assignment]
+                    self.procs = [self.server, self.agent]  # type: ignore[list-item]
 
                 def start(self):
                     return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
@@ -732,7 +902,7 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -750,9 +920,10 @@ class TeardownAndSignals(unittest.TestCase):
             self.assertEqual(rep["status"], "FAIL")
             self.assertTrue(any("non-zero status 1" in e for e in rep["teardown_errors"]))
 
-    def test_sigterm_inside_write_report_atomic_marks_fail_and_exits_nonzero(self) -> None:
-        """P1-3 Astra exact test: SIGTERM arriving inside write_report_atomic MUST rewrite
-        reports to FAIL/cancelled=true and exit 128+SIGTERM."""
+    def test_sigterm_inside_report_staging_publishes_fail_once_and_exits_nonzero(self) -> None:
+        """P1-3 + R3 #6: SIGTERM arriving while the PASS verdict is being staged (before the
+        single publication) MUST publish --report-out exactly once, as FAIL/cancelled=true,
+        keep summary.json FAIL, and exit 128+SIGTERM."""
         with tempfile.TemporaryDirectory(prefix="rk-p13-rep-sig-") as td:
             root = Path(td)
             bin_dir = root / "bin"
@@ -771,34 +942,47 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
                     pass
 
-            real_write_report_atomic = g.write_report_atomic
+            real_write_all = g._write_all
+            real_stage_report = g.stage_report
+            staged_texts: list[str] = []
             calls = 0
 
-            def sigterm_on_first_write(dest: Path, text: str) -> None:
+            def sigterm_on_first_write(fd: int, data: bytes) -> None:
                 nonlocal calls
                 calls += 1
-                real_write_report_atomic(dest, text)
+                real_write_all(fd, data)
                 if calls == 1:
                     os.kill(os.getpid(), signal.SIGTERM)
+
+            def recording_stage_report(dest: Path, text: str):
+                staged_texts.append(json.loads(text)["status"])
+                return real_stage_report(dest, text)
 
             out_buf = io.StringIO()
             with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "e" * 64)), \
                  mock.patch.object(g, "Cluster", FakeCluster), \
                  mock.patch.object(g, "Gate", FakeGate), \
-                 mock.patch.object(g, "write_report_atomic", side_effect=sigterm_on_first_write), \
+                 mock.patch.object(g, "_write_all", side_effect=sigterm_on_first_write), \
+                 mock.patch.object(g, "stage_report", side_effect=recording_stage_report), \
+                 _count_report_publications(report_out) as publications, \
                  contextlib.redirect_stdout(out_buf), \
                  contextlib.redirect_stderr(io.StringIO()):
                 rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base),
                              "--report-out", str(report_out)])
 
             self.assertEqual(rc, 128 + signal.SIGTERM)
-            self.assertGreaterEqual(calls, 2)
+            # The PASS verdict was staged first (hidden temp), the signal landed during that
+            # write, so the stale PASS was discarded and FAIL was published, exactly once.
+            self.assertEqual(staged_texts, ["PASS", "FAIL"])
+            self.assertEqual(len(publications), 1)
+            self.assertEqual(publications[0]["status"], "FAIL")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["bin", "report.json", "work"])
             self.assertNotIn(f"PASS {g.GATE}", out_buf.getvalue())
             rep = json.loads(report_out.read_text())
             self.assertEqual(rep["status"], "FAIL")
@@ -829,7 +1013,7 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -880,7 +1064,7 @@ class TeardownAndSignals(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -967,8 +1151,11 @@ class ReportAndIsolation(unittest.TestCase):
             d2, id2 = g.create_run_dir(str(work_base))
             self.assertNotEqual(d1, d2)
             self.assertNotEqual(id1, id2)
-            self.assertEqual(stat.S_IMODE(os.lstat(d1).st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(os.lstat(d2).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(d1.path).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(d2.path).st_mode), 0o700)
+            for d in (d1, d2):
+                d.close()
+                d.parent.close()
 
             # Seed an old PASS at report_out, then run a failing invocation: stale PASS must be overwritten.
             g.write_report_atomic(report_out, json.dumps({"status": "PASS", "run_id": "old-run"}))
@@ -976,11 +1163,12 @@ class ReportAndIsolation(unittest.TestCase):
             fake_kubectl.write_text("#!/bin/sh\nexit 0\n")
             os.chmod(fake_kubectl, 0o755)
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base),
+                rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base), "--slot", "1.37",
                              "--kubectl", str(fake_kubectl), "--report-out", str(report_out)])
             self.assertEqual(rc, 1)
             rep = json.loads(report_out.read_text())
             self.assertEqual(rep["status"], "FAIL")
+            self.assertIn("does not match skew slot 1.37", rep["error"])
             self.assertNotEqual(rep["run_id"], "old-run")
             self.assertTrue(Path(rep["work_dir"]).is_dir())
             self.assertEqual(stat.S_IMODE(os.lstat(rep["work_dir"]).st_mode), 0o700)
@@ -1035,7 +1223,7 @@ class ReportAndIsolation(unittest.TestCase):
                     return ""
 
             class FakeGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("all steps", "PASS", "ok")]
 
                 def run_all(self) -> None:
@@ -1045,7 +1233,7 @@ class ReportAndIsolation(unittest.TestCase):
             with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "2" * 64)), \
                  mock.patch.object(g, "Cluster", FakeCluster), \
                  mock.patch.object(g, "Gate", FakeGate), \
-                 mock.patch.object(g, "write_report_atomic", side_effect=OSError("disk full")), \
+                 mock.patch.object(g, "stage_report", side_effect=OSError("disk full")), \
                  contextlib.redirect_stdout(out_buf), \
                  contextlib.redirect_stderr(io.StringIO()):
                 rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base),
@@ -1067,7 +1255,7 @@ class ReportAndIsolation(unittest.TestCase):
                 with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "3" * 64)), \
                      mock.patch.object(g, "Cluster", FakeCluster), \
                      mock.patch.object(g, "Gate", FakeGate), \
-                     mock.patch.object(g, "write_report_atomic", side_effect=OSError("disk full")), \
+                     mock.patch.object(g, "stage_report", side_effect=OSError("disk full")), \
                      contextlib.redirect_stdout(out_buf2), \
                      contextlib.redirect_stderr(io.StringIO()):
                     rc2 = g.main(["--bin-dir", str(bin_dir), "--report-out", str(report_out)])
@@ -1097,10 +1285,11 @@ class KubectlPinVerification(unittest.TestCase):
             fake = Path(td) / "kubectl"
             fake.write_bytes(b"#!/bin/sh\necho v1.37.3\n")
             os.chmod(fake, 0o755)
-            with self.assertRaises(g.GateError) as cm:
-                g.resolve_kubectl(str(fake))
-            self.assertIn("SHA-256", str(cm.exception))
-            self.assertIn(g.KUBECTL_VERSION, str(cm.exception))
+            for slot in g.SKEW_SLOTS.values():
+                with self.assertRaises(g.GateError) as cm:
+                    g.resolve_kubectl(str(fake), slot=slot)
+                self.assertIn("SHA-256", str(cm.exception))
+                self.assertIn(g.pinned_kubectl_version(slot), str(cm.exception))
 
     def test_pinned_kubectl_override_passes_when_digest_matches(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rk-p15-ok-") as td:
@@ -1110,7 +1299,7 @@ class KubectlPinVerification(unittest.TestCase):
             os.chmod(fake, 0o755)
             want = hashlib.sha256(payload).hexdigest()
             with mock.patch.object(g, "expected_kubectl_sha256", return_value=want):
-                path, got = g.resolve_kubectl(str(fake))
+                path, got = g.resolve_kubectl(str(fake), slot="1.37")
             self.assertTrue(path.is_absolute())
             self.assertEqual(path, fake.resolve())
             self.assertEqual(got, want)
@@ -1151,7 +1340,7 @@ class KubectlPinVerification(unittest.TestCase):
 
                 # 1. Direct resolve_kubectl("./kubectl") returns canonical absolute path.
                 with mock.patch.object(g, "expected_kubectl_sha256", return_value=want):
-                    resolved_path, got_sha = g.resolve_kubectl("./kubectl")
+                    resolved_path, got_sha = g.resolve_kubectl("./kubectl", slot="1.37")
                 self.assertTrue(resolved_path.is_absolute())
                 self.assertEqual(resolved_path, local_kubectl.resolve())
                 self.assertEqual(got_sha, want)
@@ -1176,7 +1365,7 @@ class KubectlPinVerification(unittest.TestCase):
                         return ""
 
                 class PassGate:
-                    def __init__(self, _k, _work: Path) -> None:
+                    def __init__(self, _k, _work, **_kw) -> None:
                         self.results = [("ok", "PASS", "ok")]
 
                     def run_all(self) -> None:
@@ -1187,7 +1376,7 @@ class KubectlPinVerification(unittest.TestCase):
                      mock.patch.object(g, "Gate", PassGate), \
                      contextlib.redirect_stdout(io.StringIO()), \
                      contextlib.redirect_stderr(io.StringIO()):
-                    rc = g.main(["--bin-dir", str(bin_dir), "--kubectl", "./kubectl",
+                    rc = g.main(["--bin-dir", str(bin_dir), "--slot", "1.37", "--kubectl", "./kubectl",
                                  "--report-out", str(report_out)])
             finally:
                 os.chdir(old_cwd)
@@ -1198,7 +1387,12 @@ class KubectlPinVerification(unittest.TestCase):
             self.assertTrue(os.path.isabs(seen_argv0[0]), f"argv[0] was not absolute: {seen_argv0[0]!r}")
             self.assertNotEqual(seen_argv0[0], "kubectl")
             self.assertEqual(seen_output, ["LOCAL_VERIFIED_KUBECTL"])
-            self.assertEqual(json.loads(report_out.read_text())["kubectl_sha256"], want)
+            rep = json.loads(report_out.read_text())
+            self.assertEqual([r["kubectl_sha256"] for r in rep["slots"]], [want])
+            self.assertEqual(rep["status"], "PASS")
+            # A single-slot run never counts for gate sign-off (n-1 / n+1 never ran).
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertTrue(any("missing skew slot 1.36" in b for b in rep["signoff_blockers"]))
 
 
 class BootstrapTokenSecurity(unittest.TestCase):
@@ -1222,7 +1416,7 @@ class BootstrapTokenSecurity(unittest.TestCase):
 
             class FakeProc:
                 def __init__(self, name: str, argv: list[str], log_path: Path, _env: dict[str, str],
-                             secrets_to_mask=()) -> None:
+                             secrets_to_mask=(), **_kw) -> None:
                     self.name = name
                     self.argv = list(argv)
                     self.log_path = log_path
@@ -1305,7 +1499,7 @@ class BootstrapTokenSecurity(unittest.TestCase):
             report_out = root / "fail-report.json"
 
             class FailingGate:
-                def __init__(self, _k, _work: Path) -> None:
+                def __init__(self, _k, _work, **_kw) -> None:
                     self.results = [("secret-step", "FAIL", f"failed with {dummy_token}")]
 
                 def run_all(self) -> None:
@@ -1385,6 +1579,695 @@ class BootstrapTokenSecurity(unittest.TestCase):
             self.assertIn("fatal [REDACTED]", tail)
             self.assertNotIn(dummy_token, tail)
             self.assertNotIn(dummy_token.encode("utf-8"), crash_log.read_bytes())
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 #3: positive-grace victim (pure checks; e2e is in DrainPdbSerialization)
+# ---------------------------------------------------------------------------
+
+
+def _ev(typ: str, uid: str = "u1", *, dts: str | None = None, dgps: int | None = None) -> dict:
+    md: dict = {"name": "grace-1", "namespace": NS, "uid": uid}
+    if dts:
+        md["deletionTimestamp"] = dts
+    if dgps is not None:
+        md["deletionGracePeriodSeconds"] = dgps
+    return {"type": typ, "object": {"kind": "Pod", "metadata": md}}
+
+
+class GracefulTermination(unittest.TestCase):
+    def test_grace_deployment_manifest(self) -> None:
+        d = g.deployment_doc(g.GRACE_APP, 1, grace_period=g.GRACE_PERIOD_S)
+        self.assertGreater(g.GRACE_PERIOD_S, 0)
+        self.assertEqual(d["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], g.GRACE_PERIOD_S)
+        self.assertEqual(g.deployment_doc("web", 2)["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 0)
+
+    def test_parse_watch_stream(self) -> None:
+        a, b = _ev("ADDED"), _ev("MODIFIED", dts="t", dgps=30)
+        text = json.dumps(a, indent=2) + "\n" + json.dumps(b) + "\n" + '{"type": "DELETED", "obj'
+        self.assertEqual(g.parse_watch_stream(text), [a, b])  # partial trailing doc ignored
+        self.assertEqual(g.parse_watch_stream(""), [])
+        self.assertEqual(g.parse_watch_stream('{"kind": "List"}\n'), [])
+
+    def test_graceful_termination_passes(self) -> None:
+        evs = [_ev("ADDED"), _ev("ADDED", uid="other"), _ev("MODIFIED", dts="t1", dgps=30),
+               _ev("MODIFIED", dts="t2", dgps=0), _ev("DELETED", dts="t2", dgps=0)]
+        out = g.check_graceful_termination(evs, "u1", 30)
+        self.assertEqual(out["deletionGracePeriodSeconds"], 30)
+
+    def test_immediate_deletion_fails(self) -> None:
+        for evs in ([_ev("ADDED"), _ev("DELETED")],
+                    [_ev("ADDED"), _ev("DELETED", dts="t", dgps=0)]):
+            with self.assertRaises(g.GateError) as cm:
+                g.check_graceful_termination(evs, "u1", 30)
+            self.assertIn("deleted immediately", str(cm.exception))
+
+    def test_ignored_grace_period_fails(self) -> None:
+        with self.assertRaises(g.GateError) as cm:
+            g.check_graceful_termination([_ev("ADDED"), _ev("MODIFIED", dts="t", dgps=0), _ev("DELETED")], "u1", 30)
+        self.assertIn("positive grace period ignored", str(cm.exception))
+
+    def test_never_terminating_or_never_removed_fails(self) -> None:
+        with self.assertRaises(g.GateError):
+            g.check_graceful_termination([_ev("ADDED")], "u1", 30)
+        with self.assertRaises(g.GateError) as cm:
+            g.check_graceful_termination([_ev("ADDED"), _ev("MODIFIED", dts="t", dgps=30)], "u1", 30)
+        self.assertIn("never removed", str(cm.exception))
+        with self.assertRaises(g.GateError):
+            g.check_graceful_termination([_ev("ADDED", uid="other")], "u1", 30)
+        with self.assertRaises(g.GateError):
+            g.check_graceful_termination([], "u1", 0)
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 #2: every kubectl skew slot runs, each against its own pin
+# ---------------------------------------------------------------------------
+
+
+class SkewSlots(unittest.TestCase):
+    VERSIONS = json.loads((g.SKEW_DIR / "versions.json").read_text())
+
+    def test_versions_json_pins_all_three_skew_slots(self) -> None:
+        self.assertEqual(g.SKEW_SLOTS, {"n-1": "1.36", "n": "1.37", "n+1": "1.38"})
+        for role, slot in g.SKEW_SLOTS.items():
+            want = self.VERSIONS["kubectl"][slot]["version"]
+            self.assertTrue(want.startswith(f"v{slot}."), (role, want))
+            self.assertEqual(g.pinned_kubectl_version(slot), want)
+            for plat in ("linux/amd64", "linux/arm64"):
+                self.assertEqual(g.expected_kubectl_sha256(plat, slot=slot),
+                                 self.VERSIONS["kubectl"][slot]["artifacts"][plat]["sha256"])
+        # Three distinct pins (a fixed 1.37.3 for every slot was the R3 bug).
+        self.assertEqual(len({g.pinned_kubectl_version(s) for s in g.SKEW_SLOTS.values()}), 3)
+        self.assertEqual(len({g.expected_kubectl_sha256("linux/amd64", slot=s) for s in g.SKEW_SLOTS.values()}), 3)
+
+    def test_missing_or_mismatched_slot_in_versions_json_fails(self) -> None:
+        missing = json.loads(json.dumps(self.VERSIONS))
+        del missing["kubectl"]["1.38"]
+        with self.assertRaises(g.GateError) as cm:
+            g.expected_kubectl_sha256("linux/amd64", slot="1.38", versions=missing)
+        self.assertIn("missing skew slot n+1", str(cm.exception))
+        wrong = json.loads(json.dumps(self.VERSIONS))
+        wrong["kubectl"]["1.36"]["version"] = "v1.37.3"
+        with self.assertRaises(g.GateError) as cm:
+            g.pinned_kubectl_version("1.36", versions=wrong)
+        self.assertIn("is not a v1.36.x build", str(cm.exception))
+        with self.assertRaises(g.GateError):
+            g.skew_slot_spec("1.35")
+
+    def test_slot_selection(self) -> None:
+        self.assertEqual(g.parse_slot_selection("all", None), ["1.36", "1.37", "1.38"])
+        self.assertEqual(g.parse_slot_selection(None, None), ["1.36", "1.37", "1.38"])
+        self.assertEqual(g.parse_slot_selection("1.38,1.36", None), ["1.36", "1.38"])
+        self.assertEqual(g.parse_slot_selection("all", ["1.37"]), ["1.37"])
+        for bad in ("1.35", "1.36,1.36", "", "latest"):
+            with self.assertRaises(g.GateError):
+                g.parse_slot_selection(bad, None)
+
+    def test_kubectl_overrides(self) -> None:
+        all_slots = ["1.36", "1.37", "1.38"]
+        self.assertEqual(g.parse_kubectl_overrides(["1.36=/a/kubectl", "1.38=/b=c"], all_slots),
+                         {"1.36": "/a/kubectl", "1.38": "/b=c"})
+        self.assertEqual(g.parse_kubectl_overrides(["/x/kubectl"], ["1.37"]), {"1.37": "/x/kubectl"})
+        with self.assertRaises(g.GateError):  # bare path is ambiguous with 3 slots
+            g.parse_kubectl_overrides(["/x/kubectl"], all_slots)
+        with self.assertRaises(g.GateError):  # override for an unselected slot
+            g.parse_kubectl_overrides(["1.38=/x"], ["1.37"])
+        with self.assertRaises(g.GateError):
+            g.parse_kubectl_overrides(["1.37=/x", "1.37=/y"], all_slots)
+
+    def _results(self, **over: dict) -> list[dict]:
+        out = []
+        for role, slot in g.SKEW_SLOTS.items():
+            v = g.pinned_kubectl_version(slot)
+            r = {"slot": slot, "role": role, "kubectl": v, "client_version": v, "status": "PASS"}
+            r.update(over.get(slot.replace(".", "_"), {}))
+            out.append(r)
+        return out
+
+    def test_gate_signoff_requires_every_slot_with_its_own_version(self) -> None:
+        ok, blockers = g.gate_signoff(self._results())
+        self.assertTrue(ok, blockers)
+        # Missing slot.
+        ok, blockers = g.gate_signoff([r for r in self._results() if r["slot"] != "1.38"])
+        self.assertFalse(ok)
+        self.assertIn("missing skew slot 1.38 (n+1)", blockers)
+        # Client-version mismatch (e.g. the 1.37.3 binary run in the 1.36 slot).
+        ok, blockers = g.gate_signoff(self._results(**{"1_36": {"client_version": "v1.37.3"}}))
+        self.assertFalse(ok)
+        self.assertTrue(any("client version 'v1.37.3' != pinned 'v1.36" in b for b in blockers), blockers)
+        # A failed slot.
+        ok, blockers = g.gate_signoff(self._results(**{"1_37": {"status": "FAIL"}}))
+        self.assertFalse(ok)
+        # Duplicate slot.
+        ok, _ = g.gate_signoff([*self._results(), self._results()[0]])
+        self.assertFalse(ok)
+
+    def test_gate_discovery_step_validates_each_slots_own_pin(self) -> None:
+        class FakeK:
+            def __init__(self, git_version: str) -> None:
+                self.git_version = git_version
+                self.secrets: list[str] = []
+
+            def ok(self, *args: str, **_kw) -> str:
+                if args[0] == "version":
+                    return json.dumps({"clientVersion": {"gitVersion": self.git_version}})
+                if args[:2] == ("get", "--raw"):
+                    return json.dumps({"resources": [{"name": "pods/eviction", "group": "policy",
+                                                      "version": "v1", "kind": "Eviction"}]})
+                if args[0] == "api-resources":
+                    return "poddisruptionbudgets.policy\n"
+                return ""
+
+            def apply(self, _doc: dict) -> None:
+                pass
+
+            def run(self, *args: str, **_kw):
+                return subprocess.CompletedProcess(list(args), 0, "", "")
+
+        with tempfile.TemporaryDirectory(prefix="rk-r4-slot-") as td:
+            pins = [g.pinned_kubectl_version(s) for s in g.SKEW_SLOTS.values()]
+            for want in pins:
+                gate = g.Gate(FakeK(want), Path(td), expected_version=want)  # type: ignore[arg-type]
+                self.assertIn(want, gate.test_versions_and_discovery())
+                self.assertEqual(gate.client_version, want)
+                for other in pins:
+                    if other == want:
+                        continue
+                    bad = g.Gate(FakeK(other), Path(td), expected_version=want)  # type: ignore[arg-type]
+                    with self.assertRaises(g.GateError) as cm:
+                        bad.test_versions_and_discovery()
+                    self.assertIn(f"!= this skew slot's pinned {want}", str(cm.exception))
+
+    def _main(self, argv: list[str], gate_cls: type, root: Path) -> tuple[int, dict, list[str]]:
+        calls: list[str] = []
+        report_out = root / "report.json"
+        with mock.patch.object(g, "resolve_kubectl", side_effect=_fake_resolve(calls)), \
+             mock.patch.object(g, "Cluster", PassCluster), \
+             mock.patch.object(g, "Gate", gate_cls), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = g.main(["--bin-dir", str(root), "--work-dir", str(root / "work"),
+                         "--report-out", str(report_out), *argv])
+        return rc, json.loads(report_out.read_text()), calls
+
+    def test_main_runs_all_three_slots_and_counts_for_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-all-") as td:
+            gate_cls = _slot_gate()
+            rc, rep, calls = self._main([], gate_cls, Path(td))
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, ["1.36", "1.37", "1.38"])
+            self.assertEqual(rep["status"], "PASS")
+            self.assertTrue(rep["counts_for_gate"], rep["signoff_blockers"])
+            self.assertEqual([(r["slot"], r["role"], r["status"]) for r in rep["slots"]],
+                             [("1.36", "n-1", "PASS"), ("1.37", "n", "PASS"), ("1.38", "n+1", "PASS")])
+            pins = [g.pinned_kubectl_version(s) for s in ("1.36", "1.37", "1.38")]
+            self.assertEqual([r["client_version"] for r in rep["slots"]], pins)
+            # Each slot ran against its own pin, in its own fresh per-slot work dir.
+            self.assertEqual([v for _w, v in gate_cls.seen], pins)
+            self.assertEqual(len({w for w, _v in gate_cls.seen}), 3)
+
+    def test_main_version_mismatch_never_counts_for_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-mm-") as td:
+            rc, rep, _ = self._main([], _slot_gate({g.pinned_kubectl_version("1.38"): "v1.37.3"}), Path(td))
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertTrue(any("1.38" in b and "client version 'v1.37.3'" in b for b in rep["signoff_blockers"]))
+            self.assertEqual(rc, 0)  # each slot's own Gate.step would FAIL first; sign-off is the backstop
+
+    def test_main_missing_slot_never_counts_for_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-sub-") as td:
+            rc, rep, calls = self._main(["--slots", "1.36,1.37"], _slot_gate(), Path(td))
+            self.assertEqual(calls, ["1.36", "1.37"])
+            self.assertEqual(rep["status"], "PASS")
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertIn("missing skew slot 1.38 (n+1)", rep["signoff_blockers"])
+            self.assertEqual(rc, 0)
+
+    def test_main_one_failed_slot_fails_run_and_signoff(self) -> None:
+        def fail_137(gate) -> None:
+            if gate.expected_version == g.pinned_kubectl_version("1.37"):
+                raise g.GateError("drain broke on 1.37")
+
+        with tempfile.TemporaryDirectory(prefix="rk-r4-f-") as td:
+            rc, rep, calls = self._main([], _slot_gate(on_run=fail_137), Path(td))
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls, ["1.36", "1.37", "1.38"])  # remaining slots still run
+            self.assertEqual([r["status"] for r in rep["slots"]], ["PASS", "FAIL", "PASS"])
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertIn("drain broke on 1.37", rep["error"])
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 #4: no child process group can be orphaned by SIGTERM / SIGINT
+# ---------------------------------------------------------------------------
+
+_SPAWN_DRIVER = r'''
+import contextlib, importlib.util, json, os, signal, subprocess, sys
+from pathlib import Path
+
+harness, mode, work = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+spec = importlib.util.spec_from_file_location("drain_gate_driver", harness)
+g = importlib.util.module_from_spec(spec)
+sys.modules["drain_gate_driver"] = g
+spec.loader.exec_module(g)
+g.SHIELD.install()
+if mode == "unshielded-control":
+    g.SHIELD.shielded = contextlib.nullcontext  # disable the fix: proves the test detects orphans
+pids = []
+real_popen = subprocess.Popen
+
+
+class BoundaryPopen(real_popen):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        pids.append(self.pid)
+        if mode in ("spawn-boundary", "unshielded-control"):
+            os.kill(os.getpid(), signal.SIGTERM)  # exactly at the spawn -> registration boundary
+
+
+g.subprocess.Popen = BoundaryPopen
+cluster = g.Cluster(Path("/nonexistent-bin"), Path("/bin/true"), work)
+child = [sys.executable, "-c", "import time; time.sleep(300)"]
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+outcome = "not-interrupted"
+try:
+    if mode == "teardown":
+        cluster._spawn("server", child, env)
+        cluster._spawn("agent", child, env)
+        real_stop = g.Proc.stop
+
+        def stop_with_sigterm(self, *a, **kw):
+            if self.name == "agent":
+                os.kill(os.getpid(), signal.SIGTERM)  # mid-teardown, before anything is reaped
+            return real_stop(self, *a, **kw)
+
+        g.Proc.stop = stop_with_sigterm
+        _errs, sig = cluster.stop()
+        outcome = f"teardown-deferred-{sig}"
+    else:
+        cluster._spawn("server", child, env)
+except g.Interrupted as e:
+    outcome = f"interrupted-{e.signum}"
+    cluster.stop()
+print(json.dumps({"outcome": outcome, "pids": pids, "registered": len(cluster.procs)}), flush=True)
+'''
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+    return state not in ("Z", "X")
+
+
+class SpawnSignalShield(unittest.TestCase):
+    def _drive(self, mode: str) -> dict:
+        flags = ["-O"] * sys.flags.optimize + (["-B"] if sys.flags.dont_write_bytecode else [])
+        with tempfile.TemporaryDirectory(prefix="rk-r4-spawn-") as td:
+            driver = Path(td) / "driver.py"
+            driver.write_text(_SPAWN_DRIVER)
+            work = Path(td) / "work"
+            work.mkdir(mode=0o700)
+            r = subprocess.run([sys.executable, *flags, str(driver), str(HERE / "test_kubectl_drain_cordon.py"),
+                                mode, str(work)], capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc")
+    def test_sigterm_at_spawn_to_registration_boundary_leaves_zero_children(self) -> None:
+        out = self._drive("spawn-boundary")
+        self.assertEqual(out["outcome"], f"interrupted-{int(signal.SIGTERM)}")
+        self.assertEqual(out["registered"], 1)  # registered BEFORE the deferred signal was raised
+        self.assertEqual(len(out["pids"]), 1)
+        survivors = [p for p in out["pids"] if _pid_alive(p)]
+        self.assertEqual(survivors, [], "child process group orphaned by SIGTERM at the spawn boundary")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc")
+    def test_control_without_shield_orphans_the_child(self) -> None:
+        """Negative control: with the shield disabled the very same SIGTERM orphans the
+        child, so the test above is sensitive to the bug it guards against."""
+        out = self._drive("unshielded-control")
+        try:
+            self.assertEqual(out["outcome"], f"interrupted-{int(signal.SIGTERM)}")
+            self.assertEqual(out["registered"], 0)
+            self.assertEqual([p for p in out["pids"] if _pid_alive(p)], out["pids"])
+        finally:
+            for p in out["pids"]:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p, signal.SIGKILL)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc")
+    def test_sigterm_during_teardown_still_reaps_every_child(self) -> None:
+        out = self._drive("teardown")
+        self.assertEqual(out["outcome"], f"teardown-deferred-{int(signal.SIGTERM)}")
+        self.assertEqual(out["registered"], 2)
+        self.assertEqual(len(out["pids"]), 2)
+        self.assertEqual([p for p in out["pids"] if _pid_alive(p)], [])
+
+    def test_shield_defers_and_reraises_after_registration(self) -> None:
+        shield = g.SignalShield()
+        order: list[str] = []
+        with self.assertRaises(g.Interrupted) as cm:
+            with shield.shielded():
+                shield.handler(signal.SIGTERM, None)
+                order.append("spawned")
+                with shield.shielded():  # nested (e.g. Cluster.stop inside teardown)
+                    shield.handler(signal.SIGINT, None)
+                order.append("registered")
+        self.assertEqual(order, ["spawned", "registered"])
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)  # first signal wins
+        self.assertIsNone(shield.pending)
+        with self.assertRaises(g.Interrupted):
+            shield.handler(signal.SIGTERM, None)  # unshielded: raises immediately
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 #5: work-dir confinement does not depend on a replaceable pathname
+# ---------------------------------------------------------------------------
+
+
+class WorkDirConfinement(unittest.TestCase):
+    def test_rejects_group_or_world_writable_non_sticky_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-ww-") as td:
+            root = Path(td)
+            ww = root / "shared"
+            ww.mkdir()
+            os.chmod(ww, 0o777)
+            with self.assertRaises(g.GateError) as cm:
+                g.create_run_dir(str(ww / "base"))
+            self.assertIn("untrusted directory", str(cm.exception))
+            self.assertIn("0777", str(cm.exception))
+            self.assertFalse((ww / "base").exists())  # nothing created below the untrusted parent
+            (ww / "pre").mkdir(mode=0o700)
+            with self.assertRaises(g.GateError):
+                g.create_run_dir(str(ww / "pre"))
+
+            gw = root / "group"
+            gw.mkdir()
+            os.chmod(gw, 0o770)
+            with self.assertRaises(g.GateError) as cm:
+                g.create_run_dir(str(gw / "base"))
+            self.assertIn("0770", str(cm.exception))
+
+            # The --work-dir itself being world-writable is rejected too.
+            wb = root / "wb"
+            wb.mkdir()
+            os.chmod(wb, 0o777)
+            with self.assertRaises(g.GateError):
+                g.create_run_dir(str(wb))
+
+            # Sticky + world-writable (/tmp-style) is trusted: others cannot rename our entries.
+            sticky = root / "sticky"
+            sticky.mkdir()
+            os.chmod(sticky, 0o1777)
+            d, _ = g.create_run_dir(str(sticky / "base"))
+            self.assertEqual(stat.S_IMODE(os.lstat(d.path).st_mode), 0o700)
+            d.close()
+            d.parent.close()
+
+            # main() fails closed with a FAIL report, never touching the untrusted tree.
+            report_out = root / "report.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = g.main(["--bin-dir", str(root), "--work-dir", str(ww / "base"), "--report-out", str(report_out)])
+            self.assertEqual(rc, 1)
+            rep = json.loads(report_out.read_text())
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertIn("untrusted directory", rep["error"])
+            self.assertFalse((ww / "base").exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root trusts every owner")
+    def test_rejects_directory_owned_by_another_user(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-owner-") as td:
+            other = os.getuid() + 4242
+            with mock.patch.object(g.os, "getuid", return_value=other):
+                with self.assertRaises(g.GateError) as cm:
+                    g.create_run_dir(str(Path(td) / "base"))
+            self.assertIn("owned by uid", str(cm.exception))
+            self.assertIn(f"need uid {other} or root", str(cm.exception))
+
+    def test_rejects_symlink_work_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-sym-") as td:
+            real = Path(td) / "real"
+            real.mkdir(mode=0o700)
+            link = Path(td) / "link"
+            link.symlink_to(real)
+            with self.assertRaises(g.GateError):
+                g.create_run_dir(str(link))
+            self.assertEqual(list(real.iterdir()), [])
+
+    def _swap(self, run_dir: Path, *, symlink: bool = False) -> tuple[Path, Path]:
+        moved = run_dir.with_name(run_dir.name + ".moved")
+        os.rename(run_dir, moved)
+        attacker = run_dir.with_name(run_dir.name + ".attacker")
+        attacker.mkdir(mode=0o700)
+        (attacker / "attacker-file").write_text("planted")
+        if symlink:
+            run_dir.symlink_to(attacker)
+        else:
+            os.rename(attacker, run_dir)
+            attacker = run_dir
+        return moved, attacker
+
+    def test_post_setup_directory_swap_is_detected_and_writes_stay_pinned(self) -> None:
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), tempfile.TemporaryDirectory(prefix="rk-r4-swap-") as td:
+                run_wd, _ = g.create_run_dir(str(Path(td) / "work"))
+                run_wd.verify()
+                src = Path(td) / "kubectl-src"
+                payload = b"#!/bin/sh\necho staged\n"
+                src.write_bytes(payload)
+                os.chmod(src, 0o755)
+                want = hashlib.sha256(payload).hexdigest()
+                with mock.patch.object(g, "expected_kubectl_sha256", return_value=want):
+                    staged, _ = g.resolve_kubectl(str(src), slot="1.37", stage_dir=run_wd)
+                cluster = g.Cluster(Path("/nonexistent"), staged, run_wd,
+                                    kubectl_identity=run_wd.entry_identity("kubectl"))
+                k = g.Kubectl(staged, run_wd.path / "kc", run_wd.path, guard=cluster.kubectl_guard)
+                self.assertEqual(k.argv("version")[0], str(staged))  # intact: allowed
+
+                orig = run_wd.path
+                moved, attacker = self._swap(orig, symlink=symlink)
+
+                with self.assertRaises(g.GateError) as cm:
+                    run_wd.verify()
+                self.assertIn("replaced after setup", str(cm.exception))
+                # Credential writes + staging go through the pinned FD: they land in the
+                # ORIGINAL (moved) directory, never in the attacker's replacement.
+                run_wd.write_new("bootstrap.kubeconfig", b"token: secret\n")
+                self.assertEqual((moved / "bootstrap.kubeconfig").read_text(), "token: secret\n")
+                self.assertFalse((attacker / "bootstrap.kubeconfig").exists())
+                self.assertTrue((moved / "kubectl").is_file())
+                self.assertFalse((attacker / "kubectl").exists())
+                # Staged kubectl execution and child spawns refuse the swapped pathname.
+                with self.assertRaises(g.GateError):
+                    k.argv("version")
+                with self.assertRaises(g.GateError):
+                    cluster._spawn("server", [sys.executable, "-c", "pass"], {})
+                self.assertEqual(cluster.procs, [])
+                # Cleanup refuses to remove the replacement.
+                with self.assertRaises(g.GateError) as cm:
+                    run_wd.remove_tree()
+                self.assertIn("refusing to remove", str(cm.exception))
+                self.assertEqual((attacker / "attacker-file").read_text(), "planted")
+                self.assertTrue(moved.is_dir())
+                run_wd.close()
+                run_wd.parent.close()
+
+    def test_staged_kubectl_swap_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-kswap-") as td:
+            run_wd, _ = g.create_run_dir(str(Path(td) / "work"))
+            src = Path(td) / "kubectl-src"
+            src.write_bytes(b"#!/bin/sh\nexit 0\n")
+            os.chmod(src, 0o755)
+            with mock.patch.object(g, "expected_kubectl_sha256",
+                                   return_value=hashlib.sha256(src.read_bytes()).hexdigest()):
+                staged, _ = g.resolve_kubectl(str(src), slot="1.36", stage_dir=run_wd)
+            self.assertEqual(stat.S_IMODE(os.lstat(staged).st_mode), 0o500)
+            cluster = g.Cluster(Path("/nonexistent"), staged, run_wd, kubectl_identity=run_wd.entry_identity("kubectl"))
+            cluster.kubectl_guard()
+            os.unlink(staged)
+            staged.write_bytes(b"#!/bin/sh\necho evil\n")
+            os.chmod(staged, 0o500)
+            with self.assertRaises(g.GateError) as cm:
+                cluster.kubectl_guard()
+            self.assertIn("replaced", str(cm.exception))
+            run_wd.close()
+            run_wd.parent.close()
+
+    def test_main_refuses_to_clean_up_a_swapped_run_dir(self) -> None:
+        swapped: dict[str, Path] = {}
+
+        def swap_run_dir(gate) -> None:
+            run_dir = gate.work.path.parent
+            swapped["moved"], swapped["attacker"] = self._swap(run_dir)
+
+        with tempfile.TemporaryDirectory(prefix="rk-r4-mswap-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+            try:
+                with mock.patch.object(g, "resolve_kubectl", side_effect=_fake_resolve([])), \
+                     mock.patch.object(g, "Cluster", PassCluster), \
+                     mock.patch.object(g, "Gate", _slot_gate(on_run=swap_run_dir)), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc = g.main(["--bin-dir", str(root), "--slot", "1.37", "--report-out", str(report_out)])
+                self.assertEqual(rc, 1)
+                rep = json.loads(report_out.read_text())
+                self.assertEqual(rep["status"], "FAIL")
+                self.assertTrue(any("refusing to remove" in e for e in rep["teardown_errors"]), rep)
+                self.assertEqual((swapped["attacker"] / "attacker-file").read_text(), "planted")
+                # summary.json went through the pinned FD into the ORIGINAL directory.
+                self.assertEqual(json.loads((swapped["moved"] / "summary.json").read_text())["status"], "FAIL")
+                self.assertFalse((swapped["attacker"] / "summary.json").exists())
+            finally:
+                for p in swapped.values():
+                    g.shutil.rmtree(p, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 #6: --report-out is published once, after every cleanup / teardown check
+# ---------------------------------------------------------------------------
+
+
+class ReportPublishedOnce(unittest.TestCase):
+    def _main(self, root: Path, argv: list[str], *patches) -> tuple[int, str]:
+        out_buf = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(g, "resolve_kubectl", side_effect=_fake_resolve([])))
+            stack.enter_context(mock.patch.object(g, "Cluster", PassCluster))
+            stack.enter_context(mock.patch.object(g, "Gate", _slot_gate()))
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(contextlib.redirect_stdout(out_buf))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            rc = g.main(["--bin-dir", str(root), *argv])
+        return rc, out_buf.getvalue()
+
+    def test_cleanup_failure_publishes_fail_once_after_cleanup_with_exit_1(self) -> None:
+        events: list[str] = []
+        retained: list[Path] = []
+        with tempfile.TemporaryDirectory(prefix="rk-r4-once-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+
+            def failing_rmtree(path, *a, **kw):
+                events.append("cleanup")
+                # No verdict may be visible before cleanup has finished.
+                if report_out.exists():
+                    raise AssertionError("--report-out published before work-dir cleanup")
+                raise PermissionError("permission denied")
+
+            def on_publish(rep: dict) -> None:
+                events.append("publish")
+                retained.append(Path(rep["work_dir"]))
+                # summary.json is already final when the report is published.
+                summary = json.loads((Path(rep["work_dir"]) / "summary.json").read_text())
+                self.assertEqual(summary["status"], "FAIL")
+
+            try:
+                with _count_report_publications(report_out, on_publish) as pubs:
+                    rc, out = self._main(root, ["--report-out", str(report_out)],
+                                         mock.patch.object(g.shutil, "rmtree", side_effect=failing_rmtree))
+                self.assertEqual(rc, 1)
+                self.assertEqual(events, ["cleanup", "publish"])
+                self.assertEqual(len(pubs), 1)
+                rep = json.loads(report_out.read_text())
+                self.assertEqual(rep, pubs[0])
+                self.assertEqual(rep["status"], "FAIL")
+                self.assertFalse(rep["counts_for_gate"])
+                self.assertTrue(any("failed removing work dir" in e for e in rep["teardown_errors"]))
+                self.assertNotIn(f"PASS {g.GATE}", out)
+                # No stray staged temp files next to the report.
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["report.json"])
+            finally:
+                for p in retained:
+                    g.shutil.rmtree(p, ignore_errors=True)
+
+    def test_pass_published_once_after_successful_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-pass-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+            removed: list[str] = []
+            real_rmtree = g.shutil.rmtree
+
+            def recording_rmtree(path, *a, **kw):
+                removed.append(os.fspath(path))
+                return real_rmtree(path, *a, **kw)
+
+            with _count_report_publications(report_out) as pubs:
+                rc, out = self._main(root, ["--report-out", str(report_out)],
+                                     mock.patch.object(g.shutil, "rmtree", side_effect=recording_rmtree))
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(pubs), 1)
+            self.assertEqual(len(removed), 1)
+            self.assertEqual(pubs[0]["status"], "PASS")
+            self.assertTrue(pubs[0]["counts_for_gate"])
+            self.assertFalse(Path(pubs[0]["work_dir"]).exists())
+            self.assertIn(f"PASS {g.GATE}", out)
+
+    def test_signal_at_commit_point_vetoes_pass(self) -> None:
+        real_commit = g.StagedReport.commit
+
+        def commit_after_sigterm(self, may_commit=None):
+            if json.loads(self.text)["status"] == "PASS":
+                os.kill(os.getpid(), signal.SIGTERM)  # deferred by the teardown shield
+            return real_commit(self, may_commit)
+
+        with tempfile.TemporaryDirectory(prefix="rk-r4-veto-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+            with _count_report_publications(report_out) as pubs:
+                rc, out = self._main(root, ["--work-dir", str(root / "work"), "--report-out", str(report_out)],
+                                     mock.patch.object(g.StagedReport, "commit", commit_after_sigterm))
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertEqual([p["status"] for p in pubs], ["FAIL"])
+            self.assertTrue(pubs[0]["cancelled"])
+            self.assertNotIn(f"PASS {g.GATE}", out)
+            summary = json.loads((Path(pubs[0]["work_dir"]) / "summary.json").read_text())
+            self.assertEqual(summary["status"], "FAIL")
+
+    def test_signal_after_publication_keeps_verdict_and_exit_consistent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-r4-late-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+            with _count_report_publications(report_out,
+                                            lambda _rep: os.kill(os.getpid(), signal.SIGTERM)) as pubs:
+                rc, out = self._main(root, ["--report-out", str(report_out)])
+            self.assertEqual([p["status"] for p in pubs], ["PASS"])
+            self.assertEqual(rc, 0)  # exit status matches the published verdict
+            self.assertIn("arrived after --report-out was published", out)
+
+    def test_staging_uses_full_write_loop_and_fsync(self) -> None:
+        real_write = os.write
+        fsyncs: list[int] = []
+        real_fsync = os.fsync
+
+        def short_write(fd, data):
+            return real_write(fd, bytes(data[:3]))
+
+        def recording_fsync(fd):
+            fsyncs.append(fd)
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory(prefix="rk-r4-short-") as td:
+            dest = Path(td) / "r.json"
+            text = json.dumps({"status": "PASS", "pad": "x" * 1000})
+            with mock.patch.object(g.os, "write", side_effect=short_write), \
+                 mock.patch.object(g.os, "fsync", side_effect=recording_fsync):
+                staged = g.stage_report(dest, text)
+                self.assertFalse(dest.exists())  # staged, not published
+                self.assertTrue(staged.commit())
+            self.assertEqual(dest.read_text(), text)
+            self.assertGreaterEqual(len(fsyncs), 2)  # file + directory
+            self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o600)
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["r.json"])
+            # A vetoed commit publishes nothing and leaves no temp file behind.
+            dest2 = Path(td) / "r2.json"
+            self.assertFalse(g.stage_report(dest2, text).commit(may_commit=lambda: False))
+            self.assertFalse(dest2.exists())
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["r.json"])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Phase-2 test-gate `test-kubectl-drain-cordon`: real, unmodified
-`kubectl v1.37.3` `cordon` / `uncordon` / `drain` against a real two-node
-RustKube cluster built from the SHIPPED release binaries:
+"""Phase-2 test-gate `test-kubectl-drain-cordon`: real, unmodified, SHA256-pinned
+`kubectl` `cordon` / `uncordon` / `drain` from EVERY configured skew slot
+(`tools/kubectl-skew-harness/versions.json`: `n-1` 1.36, `n` 1.37, `n+1` 1.38;
+each slot gets a fresh cluster and is validated against its own pinned client
+version) against a real two-node RustKube cluster built from the SHIPPED
+release binaries:
 
   * control plane + node `rk-drain-cp`: `rustkube-server-single server
     --single-node --fake-runtime --no-proxy --bootstrap-token-file <f>`
@@ -41,6 +44,16 @@ Exit criteria (docs/build-graph/graph.yaml `test-kubectl-drain-cordon`):
      skips the DaemonSet Pod (still running, same uid), and completes with
      `node/<n> drained`; the evicted Deployment Pods are re-created and
      running on the OTHER node, and the PDB is healthy again.
+  7. Graceful termination: a positive-grace victim
+     (`terminationGracePeriodSeconds: 30`, held by a finalizer) is evicted
+     into `Terminating` (the watch records its first terminating state with
+     `deletionGracePeriodSeconds == 30`, never an immediate DELETE), stays
+     present while `kubectl drain` keeps waiting, and drain only completes
+     after that original UID is actually removed.
+
+Gate sign-off (`counts_for_gate` in the report) requires every configured skew
+slot to have run and passed with its own pinned client version; `--slot` /
+`--slots` subsets are for development only and never count.
 
 Every check is an explicit `if ...: raise GateError` (never `assert`), so the
 gate is identical under `PYTHONOPTIMIZE=1`.
@@ -50,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -72,8 +86,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 
 GATE = "test-kubectl-drain-cordon"
-KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+# kubectl version-skew slots (role -> versions.json `kubectl` slot). Every slot
+# runs against its own fresh cluster and is validated against its own pin.
+SKEW_SLOTS: dict[str, str] = {"n-1": "1.36", "n": "1.37", "n+1": "1.38"}
+SLOT_ROLES: dict[str, str] = {slot: role for role, slot in SKEW_SLOTS.items()}
 
 CP_NODE = "rk-drain-cp"
 WORKER_NODE = "rk-drain-worker"
@@ -86,8 +102,20 @@ PDB_VIOLATION = "Cannot evict pod as it would violate the pod's disruption budge
 HOSTNAME_LABEL = "kubernetes.io/hostname"
 READINESS_GATE = "drain-gate.rustkube.io/ready"
 
-_EXCLUSIVE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-_READ_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+# Positive-grace drain victim: evicting it must leave the ORIGINAL uid present in
+# `Terminating` (deletionTimestamp set, deletionGracePeriodSeconds == the pod's
+# terminationGracePeriodSeconds) until the finalizer is released, and `kubectl drain`
+# must keep waiting for its removal before reporting the node drained.
+GRACE_APP = "grace"
+GRACE_PERIOD_S = 30
+GRACE_FINALIZER = "drain-gate.rustkube.io/hold-termination"
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_EXCLUSIVE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+_READ_NOFOLLOW_FLAGS = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC
+_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
 
 STARTUP_TIMEOUT_S = 90.0
 WAIT_S = 90.0
@@ -114,6 +142,71 @@ class Interrupted(BaseException):
     def __init__(self, signum: int) -> None:
         super().__init__(f"interrupted by signal {signum}")
         self.signum = signum
+
+
+class SignalShield:
+    """Process-wide SIGINT / SIGTERM / SIGHUP deferral.
+
+    The installed handler raises `Interrupted` only while no shield is active.
+    Inside `shielded()` (every child spawn + its registration, every child
+    stop / reap, and the whole of `main()`'s teardown) a signal is only recorded
+    in `pending`; leaving the outermost shield re-raises it as `Interrupted`, i.e.
+    strictly AFTER the child has been registered for teardown or reaped. Python
+    runs signal handlers between bytecodes of the main thread, so an `Interrupted`
+    can never land between `Popen()` returning and the handle being recorded.
+    (Deferral is done at the Python level on purpose: blocking the signals with
+    `pthread_sigmask` would be inherited by every spawned child.)"""
+
+    SIGNALS: tuple[int, ...] = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self._depth = 0
+        self.pending: int | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._depth > 0
+
+    def handler(self, signum: int, _frame: object) -> None:
+        if self._depth > 0:
+            if self.pending is None:
+                self.pending = signum
+            return
+        self.pending = None
+        raise Interrupted(signum)
+
+    def install(self) -> dict:
+        return {s: signal.signal(s, self.handler) for s in self.SIGNALS}
+
+    def reset(self) -> None:
+        self._depth = 0
+        self.pending = None
+
+    def enter(self) -> None:
+        self._depth += 1
+
+    def leave(self) -> None:
+        self._depth -= 1
+        if self._depth <= 0:
+            self._depth = 0
+            if self.pending is not None:
+                sig, self.pending = self.pending, None
+                raise Interrupted(sig)
+
+    def take_pending(self) -> int | None:
+        sig, self.pending = self.pending, None
+        return sig
+
+    @contextlib.contextmanager
+    def shielded(self):
+        self.enter()
+        try:
+            yield self
+        finally:
+            self.leave()
+
+
+SHIELD = SignalShield()
 
 
 def check(cond: object, msg: str) -> None:
@@ -363,7 +456,7 @@ def check_drain_availability(pods: list[dict], original_uids: set[str], *, min_a
 
 
 def verify_drain_output(parsed: dict, original_web: dict[str, str], worker_ds_name: str,
-                        worker_node: str = WORKER_NODE) -> int:
+                        worker_node: str = WORKER_NODE, extra_evicted: Iterable[str] = ()) -> int:
     """Validate parsed `kubectl drain --ignore-daemonsets --delete-emptydir-data` output.
 
     Note on warnings (real pinned `kubectl v1.37.3`, `pkg/drain/filters.go`):
@@ -375,11 +468,12 @@ def verify_drain_output(parsed: dict, original_web: dict[str, str], worker_ds_na
     """
     check(parsed["drained"] == [worker_node], f"no `node/{worker_node} drained`: {parsed['drained']!r}")
     check(not parsed["deleting"], f"drain fell back to DELETE instead of eviction: {parsed['deleting']}")
-    want = sorted(f"{NS}/{n}" for n in original_web)
+    names = sorted({*original_web, *extra_evicted})
+    want = sorted(f"{NS}/{n}" for n in names)
     mine = sorted({x for x in parsed["evicting"] if x.startswith(f"{NS}/")})
     check(mine == want, f"evicting {parsed['evicting']} != {want}")
-    check(sorted(set(parsed["evicted"])) == sorted(original_web),
-          f"evicted {parsed['evicted']} != {sorted(original_web)}")
+    check(sorted(set(parsed["evicted"])) == names,
+          f"evicted {parsed['evicted']} != {names}")
     ds_ref = f"{NS}/{worker_ds_name}"
     check(ds_ref in parsed["ignored_daemonset"],
           f"DaemonSet Pod {ds_ref} not reported as ignored: {parsed['ignored_daemonset']}")
@@ -456,24 +550,268 @@ def read_text_nofollow(path: Path) -> str:
         return f.read()
 
 
-def create_run_dir(base_work_dir: str | None) -> tuple[Path, str]:
-    """Create a fresh private 0700 per-run directory and return `(run_dir, run_id)`."""
+def _write_all(fd: int, data: bytes) -> None:
+    """`os.write` until every byte is written (short writes are retried)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(f"short write ({n}) on fd {fd}")
+        view = view[n:]
+
+
+def _check_entry_name(name: str) -> None:
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise GateError(f"invalid directory entry name: {name!r}")
+
+
+def check_trusted_dir_stat(st: os.stat_result, where: str) -> None:
+    """A directory is trusted against untrusted replacement of its entries iff it is
+    owned by the current uid or root AND it is not group/world-writable unless it has
+    the sticky bit (`/tmp`-style: other users cannot rename or unlink our entries)."""
+    if not stat.S_ISDIR(st.st_mode):
+        raise GateError(f"untrusted path {where}: not a directory")
+    uid = os.getuid()
+    if st.st_uid not in (uid, 0):
+        raise GateError(f"untrusted directory {where}: owned by uid {st.st_uid} (need uid {uid} or root), "
+                        "so another user could rename or replace its entries")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & (stat.S_IWGRP | stat.S_IWOTH) and not mode & stat.S_ISVTX:
+        raise GateError(f"untrusted directory {where}: mode {mode:04o} is group/world-writable without the "
+                        "sticky bit, so another user could rename or replace its entries")
+
+
+class SecureDir:
+    """A directory pinned by an `O_DIRECTORY|O_NOFOLLOW` FD plus its `(st_dev, st_ino)`.
+
+    `open_trusted()` walks the path from `/` one component at a time with
+    `O_NOFOLLOW` (`openat`), validating every directory on the way with
+    `check_trusted_dir_stat`, so no ancestor can be swapped by another user.
+    Every credential write, kubectl staging, log, summary and the final cleanup
+    then goes through the pinned FD (`dir_fd=`), never by re-resolving the
+    pathname; `verify()` re-resolves the pathname right before any child process
+    is handed it and requires the same `(st_dev, st_ino)`."""
+
+    def __init__(self, fd: int, path: Path, ident: tuple[int, int], *,
+                 parent: "SecureDir | None" = None, name: str = "") -> None:
+        self.fd: int | None = fd
+        self.path = path
+        self.ident = ident
+        self.parent = parent
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"SecureDir({str(self.path)!r}, dev={self.ident[0]}, ino={self.ident[1]})"
+
+    def __del__(self) -> None:  # safety net; main() closes explicitly
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def _fd(self) -> int:
+        if self.fd is None:
+            raise GateError(f"pinned directory {self.path} is already closed")
+        return self.fd
+
+    @classmethod
+    def open_trusted(cls, path: str | Path, *, create: bool = False, mode: int = 0o700) -> "SecureDir":
+        raw = Path(path)
+        if raw.is_symlink():
+            raise GateError(f"refusing symlink directory: {raw}")
+        absolute = Path(os.path.realpath(os.path.abspath(raw)))
+        fd = os.open("/", _DIR_NOFOLLOW_FLAGS)
+        try:
+            check_trusted_dir_stat(os.fstat(fd), "/")
+            cur = Path("/")
+            for name in absolute.parts[1:]:
+                cur = cur / name
+                try:
+                    nfd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise GateError(f"directory does not exist: {cur}") from None
+                    try:
+                        os.mkdir(name, mode, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    try:
+                        nfd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+                    except OSError as e:
+                        raise GateError(f"cannot open created directory {cur} without following symlinks: {e}") from e
+                except OSError as e:
+                    raise GateError(f"cannot open directory component {cur} without following symlinks: {e}") from e
+                os.close(fd)
+                fd = nfd
+                check_trusted_dir_stat(os.fstat(fd), str(cur))
+            st = os.fstat(fd)
+            return cls(fd, absolute, (st.st_dev, st.st_ino))
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def verify(self) -> None:
+        """Re-resolve the pathname (final component not followed) and require the pinned
+        `(st_dev, st_ino)`: detects any post-setup rename / replacement / symlink swap."""
+        fst = os.fstat(self._fd())
+        try:
+            st = os.stat(self.path, follow_symlinks=False)
+        except OSError as e:
+            raise GateError(f"pinned directory {self.path} no longer resolves: {e}") from e
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != self.ident or \
+                (fst.st_dev, fst.st_ino) != self.ident:
+            raise GateError(f"pinned directory {self.path} was replaced after setup "
+                            f"(now dev={st.st_dev} ino={st.st_ino}, pinned dev={self.ident[0]} ino={self.ident[1]})")
+
+    def mkdir_private(self, name: str) -> "SecureDir":
+        """Create a fresh private 0700 subdirectory (refusing any pre-existing entry) and pin it."""
+        _check_entry_name(name)
+        os.mkdir(name, 0o700, dir_fd=self._fd())
+        fd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=self._fd())
+        try:
+            os.fchmod(fd, 0o700)
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                raise GateError(f"per-run dir {self.path / name} is not a private 0700 directory")
+            return SecureDir(fd, self.path / name, (st.st_dev, st.st_ino), parent=self, name=name)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def mkdtemp_private(self, prefix: str) -> "SecureDir":
+        for _ in range(64):
+            try:
+                return self.mkdir_private(f"{prefix}{secrets.token_hex(6)}")
+            except FileExistsError:
+                continue
+        raise GateError(f"could not allocate a private directory in {self.path}")
+
+    def open_new(self, name: str, mode: str = "wb", perm: int = 0o600):
+        """Exclusively create `name` (`O_CREAT|O_EXCL|O_NOFOLLOW`) relative to the pinned FD."""
+        _check_entry_name(name)
+        try:
+            fd = os.open(name, _EXCLUSIVE_FLAGS, perm, dir_fd=self._fd())
+        except FileExistsError as e:
+            raise GateError(f"refusing pre-existing path: {self.path / name}") from e
+        except OSError as e:
+            raise GateError(f"cannot exclusively create {self.path / name}: {e}") from e
+        try:
+            os.fchmod(fd, perm)
+            if "b" in mode:
+                return os.fdopen(fd, mode)
+            return os.fdopen(fd, mode, encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def write_new(self, name: str, data: bytes, perm: int = 0o600) -> None:
+        with self.open_new(name, "wb", perm) as f:
+            _write_all(f.fileno(), data)
+            os.fsync(f.fileno())
+
+    def read_text(self, name: str) -> str:
+        _check_entry_name(name)
+        fd = os.open(name, _READ_NOFOLLOW_FLAGS, dir_fd=self._fd())
+        try:
+            f = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            return f.read()
+
+    def entry_identity(self, name: str) -> tuple[int, int]:
+        _check_entry_name(name)
+        st = os.stat(name, dir_fd=self._fd(), follow_symlinks=False)
+        return st.st_dev, st.st_ino
+
+    def write_atomic(self, name: str, text: str) -> None:
+        """Atomically (re)write `name` inside the pinned dir: exclusive 0600 temp +
+        full-write loop + fsync + `os.replace` (both via the pinned FD)."""
+        _check_entry_name(name)
+        fd_dir = self._fd()
+        try:
+            st = os.stat(name, dir_fd=fd_dir, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise GateError(f"refusing to replace non-regular file {self.path / name}")
+        tmp = None
+        try:
+            for _ in range(16):
+                cand = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+                try:
+                    fd = os.open(cand, _EXCLUSIVE_FLAGS, 0o600, dir_fd=fd_dir)
+                except FileExistsError:
+                    continue
+                tmp = cand
+                try:
+                    os.fchmod(fd, 0o600)
+                    _write_all(fd, text.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                break
+            else:
+                raise GateError(f"could not allocate exclusive temp file in {self.path}")
+            os.replace(tmp, name, src_dir_fd=fd_dir, dst_dir_fd=fd_dir)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp, dir_fd=fd_dir)
+                except OSError:
+                    pass
+
+    def remove_tree(self) -> None:
+        """Remove this directory via its parent's pinned FD, refusing if the entry at
+        `name` is no longer the pinned `(st_dev, st_ino)` (post-setup swap)."""
+        parent = self.parent
+        if parent is None or not self.name:
+            raise GateError(f"refusing to remove unparented directory {self.path}")
+        try:
+            got = parent.entry_identity(self.name)
+        except OSError as e:
+            raise GateError(f"cannot stat {self.path} for cleanup: {e}") from e
+        if got != self.ident:
+            raise GateError(f"refusing to remove {self.path}: it was replaced after setup "
+                            f"(now dev={got[0]} ino={got[1]}, pinned dev={self.ident[0]} ino={self.ident[1]})")
+        # Keep our FD open until removal succeeded: a failed cleanup retains the pinned
+        # directory (and its FD) for summary.json.
+        shutil.rmtree(self.name, dir_fd=parent._fd())
+        self.close()
+
+
+def as_secure_dir(work: "SecureDir | Path | str") -> SecureDir:
+    return work if isinstance(work, SecureDir) else SecureDir.open_trusted(work)
+
+
+def create_run_dir(base_work_dir: str | None) -> tuple[SecureDir, str]:
+    """Create a fresh private 0700 per-run directory and return `(run_dir, run_id)`.
+
+    The base (`--work-dir`, created if missing, or the system temp dir) and every
+    ancestor must be trusted (`check_trusted_dir_stat`); the per-run dir is pinned
+    by FD + `(st_dev, st_ino)` and its `parent` keeps the base pinned for cleanup."""
     run_id = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(6)}"
     if base_work_dir:
         base = Path(base_work_dir)
         if base.is_symlink():
             raise GateError(f"refusing symlink --work-dir: {base}")
-        base.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if base.is_symlink() or not base.is_dir():
-            raise GateError(f"--work-dir is not a real directory: {base}")
-        run_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(base)))
+        base_dir = SecureDir.open_trusted(base, create=True)
+        prefix = f"{run_id}-"
     else:
-        run_dir = Path(tempfile.mkdtemp(prefix=f"rk-drain-cordon-{run_id}-"))
-    os.chmod(run_dir, 0o700)
-    st = os.lstat(run_dir)
-    check(not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700,
-          f"per-run dir {run_dir} is not a private 0700 directory")
-    return run_dir, run_id
+        base_dir = SecureDir.open_trusted(tempfile.gettempdir())
+        prefix = f"rk-drain-cordon-{run_id}-"
+    try:
+        return base_dir.mkdtemp_private(prefix), run_id
+    except BaseException:
+        base_dir.close()
+        raise
 
 
 def validate_report_out_path(dest: Path) -> None:
@@ -484,42 +822,90 @@ def validate_report_out_path(dest: Path) -> None:
         raise GateError(f"--report-out destination is a directory: {dest}")
 
 
-def write_report_atomic(dest: Path, text: str) -> None:
-    """Atomically write `text` to `dest` via an exclusive 0600 temp file
-    (`O_CREAT|O_EXCL|O_NOFOLLOW`) + fsync + `os.replace()`, refusing symlink destinations."""
-    validate_report_out_path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp: Path | None = None
-    try:
-        for _ in range(16):
-            cand = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-            try:
-                fd = os.open(cand, _EXCLUSIVE_FLAGS, 0o600)
-            except FileExistsError:
-                continue
-            tmp = cand
-            try:
-                os.fchmod(fd, 0o600)
-                f = os.fdopen(fd, "w", encoding="utf-8")
-            except BaseException:
-                os.close(fd)
-                raise
-            with f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            break
-        else:
-            raise GateError(f"could not allocate exclusive temp file in {dest.parent}")
+class StagedReport:
+    """`--report-out` publication in two steps so it can happen exactly once, last.
+
+    Construction writes `text` into a hidden unique exclusive 0600 temp file
+    (`O_CREAT|O_EXCL|O_NOFOLLOW`) next to the destination with a full-write loop +
+    `fsync`; nothing is visible at `dest` yet. `commit()` is the single publication:
+    one `os.replace()` onto `dest` (via the pinned parent FD). `discard()` unlinks the
+    temp file. A `may_commit` callback lets the caller veto the publication at the
+    last moment (e.g. a signal arrived, so the staged verdict is stale)."""
+
+    def __init__(self, dest: Path, text: str) -> None:
         validate_report_out_path(dest)
-        os.replace(tmp, dest)
-        tmp = None
-    finally:
-        if tmp is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest = dest
+        self.text = text
+        self.committed = False
+        self._tmp: str | None = None
+        self._dir_fd: int | None = os.open(dest.parent, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        try:
+            for _ in range(16):
+                cand = f".{dest.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+                try:
+                    fd = os.open(cand, _EXCLUSIVE_FLAGS, 0o600, dir_fd=self._dir_fd)
+                except FileExistsError:
+                    continue
+                self._tmp = cand
+                try:
+                    os.fchmod(fd, 0o600)
+                    _write_all(fd, text.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                break
+            else:
+                raise GateError(f"could not allocate exclusive temp file in {dest.parent}")
+        except BaseException:
+            self.discard()
+            raise
+
+    def commit(self, may_commit: Callable[[], bool] | None = None) -> bool:
+        if self._tmp is None or self._dir_fd is None:
+            raise GateError(f"--report-out {self.dest} has no staged content")
+        try:
+            if may_commit is not None and not may_commit():
+                self.discard()
+                return False
             try:
-                tmp.unlink()
+                st = os.stat(self.dest.name, dir_fd=self._dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                st = None
+            if st is not None and (stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                raise GateError(f"refusing symlink/directory --report-out destination: {self.dest}")
+            os.replace(self._tmp, self.dest.name, src_dir_fd=self._dir_fd, dst_dir_fd=self._dir_fd)
+            self._tmp = None
+            self.committed = True
+            try:
+                os.fsync(self._dir_fd)
             except OSError:
                 pass
+            return True
+        finally:
+            self.discard()
+
+    def discard(self) -> None:
+        if self._tmp is not None and self._dir_fd is not None:
+            try:
+                os.unlink(self._tmp, dir_fd=self._dir_fd)
+            except OSError:
+                pass
+        self._tmp = None
+        fd, self._dir_fd = self._dir_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+def stage_report(dest: Path, text: str) -> StagedReport:
+    return StagedReport(dest, text)
+
+
+def write_report_atomic(dest: Path, text: str) -> None:
+    """Atomically write `text` to `dest` via an exclusive 0600 temp file
+    (`O_CREAT|O_EXCL|O_NOFOLLOW`) + full-write loop + fsync + `os.replace()`,
+    refusing symlink destinations."""
+    stage_report(dest, text).commit()
 
 
 def render_bootstrap_kubeconfig(server_url: str, ca_b64: str, token: str) -> str:
@@ -590,6 +976,156 @@ def discovery_has_eviction(core_v1: dict) -> bool:
     return False
 
 
+def parse_watch_stream(text: str) -> list[dict]:
+    """Watch events from `kubectl get --watch --output-watch-events -o json` output
+    (a stream of concatenated `{"type": ..., "object": {...}}` JSON documents). A
+    trailing partially-written document is ignored."""
+    dec = json.JSONDecoder()
+    out: list[dict] = []
+    i, n = 0, len(text)
+    while True:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict) and isinstance(obj.get("type"), str) and isinstance(obj.get("object"), dict):
+            out.append(obj)
+        i = end
+    return out
+
+
+def check_graceful_termination(events: list[dict], uid: str, grace_s: int) -> dict:
+    """Verify, from the watch event stream of the positive-grace victim, that the
+    ORIGINAL `uid` entered `Terminating` (a non-DELETED event carrying
+    `deletionTimestamp`) whose `deletionGracePeriodSeconds` equals the Pod's
+    positive `terminationGracePeriodSeconds`, BEFORE it was removed (DELETED).
+
+    Raises `GateError` for: no events for `uid`; an immediate deletion (DELETED with
+    no earlier terminating state); a terminating state whose grace period is not
+    `grace_s` (positive grace ignored); or a uid that was never removed."""
+    check(grace_s > 0, f"graceful-termination victim needs a positive grace period, got {grace_s}")
+    mine = [e for e in events if ((e.get("object") or {}).get("metadata") or {}).get("uid") == uid]
+    check(bool(mine), f"watch never observed the graceful-termination victim uid {uid}")
+    first_terminating: dict | None = None
+    deleted = False
+    for ev in mine:
+        obj = ev.get("object") or {}
+        md = obj.get("metadata") or {}
+        if ev.get("type") == "DELETED":
+            if first_terminating is None:
+                raise GateError(
+                    f"graceful-termination victim uid {uid} was deleted immediately: DELETED without ever being "
+                    "observed Terminating (deletionTimestamp set while still present)"
+                )
+            deleted = True
+            break
+        if md.get("deletionTimestamp") and first_terminating is None:
+            first_terminating = obj
+    check(first_terminating is not None, f"graceful-termination victim uid {uid} never entered Terminating")
+    md = (first_terminating or {}).get("metadata") or {}
+    dgps = md.get("deletionGracePeriodSeconds")
+    check(isinstance(dgps, int) and dgps == grace_s,
+          f"graceful-termination victim uid {uid} entered Terminating with deletionGracePeriodSeconds={dgps!r}, "
+          f"expected the Pod's terminationGracePeriodSeconds={grace_s} (positive grace period ignored)")
+    check(deleted, f"graceful-termination victim uid {uid} was never removed (no DELETED event)")
+    return {"deletionTimestamp": md.get("deletionTimestamp"), "deletionGracePeriodSeconds": dgps}
+
+
+# ---------------------------------------------------------------------------
+# kubectl skew slots
+# ---------------------------------------------------------------------------
+
+
+def skew_slot_spec(slot: str, versions: dict | None = None) -> dict:
+    """versions.json `kubectl[slot]`, validated: the slot is one of the configured
+    skew slots and pins a `v<slot>.x` build."""
+    if slot not in SLOT_ROLES:
+        raise GateError(f"unknown kubectl skew slot {slot!r}; configured slots: "
+                        + ", ".join(f"{r}={s}" for r, s in SKEW_SLOTS.items()))
+    if versions is None:
+        versions = _skew_install().load_versions()
+    spec = (versions.get("kubectl") or {}).get(slot)
+    check(isinstance(spec, dict), f"versions.json has no kubectl[{slot!r}] pin (missing skew slot {SLOT_ROLES[slot]})")
+    ver = spec.get("version")
+    check(isinstance(ver, str) and ver.startswith(f"v{slot}."),
+          f"versions.json kubectl[{slot!r}] version {ver!r} is not a v{slot}.x build")
+    return spec
+
+
+def pinned_kubectl_version(slot: str, versions: dict | None = None) -> str:
+    return str(skew_slot_spec(slot, versions)["version"])
+
+
+def parse_slot_selection(slots_arg: str | None, slot_list: list[str] | None) -> list[str]:
+    """`--slot X` (repeatable) wins over `--slots a,b|all`; result in canonical skew order."""
+    if slot_list:
+        raw = list(slot_list)
+    elif slots_arg is None or slots_arg.strip() == "all":
+        raw = list(SKEW_SLOTS.values())
+    else:
+        raw = [x.strip() for x in slots_arg.split(",") if x.strip()]
+    check(bool(raw), "no kubectl skew slot selected")
+    for s in raw:
+        if s not in SLOT_ROLES:
+            raise GateError(f"unknown kubectl skew slot {s!r}; configured slots: "
+                            + ", ".join(f"{r}={v}" for r, v in SKEW_SLOTS.items()))
+    check(len(set(raw)) == len(raw), f"duplicate kubectl skew slot in {raw}")
+    return [s for s in SKEW_SLOTS.values() if s in raw]
+
+
+_SLOT_OVERRIDE_RE = re.compile(r"^(\d+\.\d+)=(.+)$")
+
+
+def parse_kubectl_overrides(values: list[str], slots: list[str]) -> dict[str, str]:
+    """`--kubectl SLOT=PATH` (repeatable), or a bare `--kubectl PATH` when exactly one slot runs."""
+    out: dict[str, str] = {}
+    for v in values:
+        m = _SLOT_OVERRIDE_RE.match(v)
+        if m and m.group(1) in SLOT_ROLES:
+            slot, path = m.group(1), m.group(2)
+        else:
+            check(len(slots) == 1, f"bare --kubectl {v!r} is ambiguous with {len(slots)} skew slots; use SLOT=PATH")
+            slot, path = slots[0], v
+        check(slot in slots, f"--kubectl override for skew slot {slot} which is not selected ({slots})")
+        check(slot not in out, f"duplicate --kubectl override for skew slot {slot}")
+        out[slot] = path
+    return out
+
+
+def gate_signoff(slot_results: list[dict], versions: dict | None = None) -> tuple[bool, list[str]]:
+    """Full gate sign-off: EVERY configured skew slot ran exactly once, PASSed, and its
+    observed client `gitVersion` equals that slot's own pinned version."""
+    blockers: list[str] = []
+    for role, slot in SKEW_SLOTS.items():
+        rs = [r for r in slot_results if r.get("slot") == slot]
+        if not rs:
+            blockers.append(f"missing skew slot {slot} ({role})")
+            continue
+        if len(rs) > 1:
+            blockers.append(f"skew slot {slot} ({role}) ran {len(rs)} times")
+            continue
+        r = rs[0]
+        try:
+            want = pinned_kubectl_version(slot, versions)
+        except GateError as e:
+            blockers.append(str(e))
+            continue
+        if r.get("status") != "PASS":
+            blockers.append(f"skew slot {slot} ({role}) status {r.get('status')!r}")
+        if r.get("kubectl") != want:
+            blockers.append(f"skew slot {slot} ({role}) pinned kubectl {r.get('kubectl')!r} != versions.json {want!r}")
+        if r.get("client_version") != want:
+            blockers.append(f"skew slot {slot} ({role}) client version {r.get('client_version')!r} != pinned {want!r}")
+    extra = sorted({str(r.get("slot")) for r in slot_results} - set(SKEW_SLOTS.values()))
+    if extra:
+        blockers.append(f"unknown skew slot(s) {extra}")
+    return not blockers, blockers
+
+
 # ---------------------------------------------------------------------------
 # Manifests
 # ---------------------------------------------------------------------------
@@ -613,8 +1149,8 @@ def pinned_pod_doc(name: str, node: str) -> dict:
 
 
 def deployment_doc(name: str, replicas: int, *, emptydir: bool = False,
-                   readiness_gate: str | None = None) -> dict:
-    spec: dict = {"containers": [_container()], "terminationGracePeriodSeconds": 0}
+                   readiness_gate: str | None = None, grace_period: int = 0) -> dict:
+    spec: dict = {"containers": [_container()], "terminationGracePeriodSeconds": grace_period}
     if emptydir:
         spec["volumes"] = [{"name": "scratch", "emptyDir": {}}]
         spec["containers"][0]["volumeMounts"] = [{"name": "scratch", "mountPath": "/scratch"}]
@@ -665,16 +1201,20 @@ class Proc:
     _MAX_TAIL_CARRY: int = 512
 
     def __init__(self, name: str, argv: list[str], log_path: Path, env: dict[str, str],
-                 secrets_to_mask: Iterable[str] = ()) -> None:
+                 secrets_to_mask: Iterable[str] = (), *, log_dir: SecureDir | None = None) -> None:
         self.name = name
         self.argv = argv
         self.log_path = log_path
+        self._log_dir = log_dir
         self._secrets: list[str] = (
             secrets_to_mask if isinstance(secrets_to_mask, list) else list(secrets_to_mask)
         )
         self._log_lock = threading.Lock()
         self._log_closed = False
-        self._log = open_exclusive_private(log_path, "wb", 0o600)  # noqa: SIM115 - closed in stop()
+        if log_dir is not None:
+            self._log = log_dir.open_new(log_path.name, "wb", 0o600)  # noqa: SIM115 - closed in stop()
+        else:
+            self._log = open_exclusive_private(log_path, "wb", 0o600)  # noqa: SIM115 - closed in stop()
         try:
             self.p = subprocess.Popen(
                 argv,
@@ -762,7 +1302,11 @@ class Proc:
         if not self.alive() and self._reader.is_alive():
             self._reader.join(timeout=2.0)
         try:
-            return "\n".join(read_text_nofollow(self.log_path).splitlines()[-n:])
+            if self._log_dir is not None:
+                text = self._log_dir.read_text(self.log_path.name)
+            else:
+                text = read_text_nofollow(self.log_path)
+            return "\n".join(text.splitlines()[-n:])
         except (OSError, GateError):
             return ""
 
@@ -794,16 +1338,21 @@ class Proc:
 
 class Kubectl:
     def __init__(self, binary: Path, kubeconfig: Path, home: Path,
-                 secrets_to_mask: Iterable[str] = ()) -> None:
+                 secrets_to_mask: Iterable[str] = (), *, guard: Callable[[], None] | None = None) -> None:
         binary_path = Path(binary)
         check(binary_path.is_absolute(), f"kubectl binary path must be absolute: {binary!r}")
         self.binary = binary_path
+        # Called before EVERY argv is built for execution: re-checks that the pinned
+        # work dir and the staged, hash-verified kubectl were not swapped since setup.
+        self.guard = guard
         self.kubeconfig = kubeconfig
         self.secrets: list[str] = secrets_to_mask if isinstance(secrets_to_mask, list) else list(secrets_to_mask)
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "KUBECONFIG": str(kubeconfig),
                     "LANG": "C", "LC_ALL": "C"}
 
     def argv(self, *args: str) -> list[str]:
+        if self.guard is not None:
+            self.guard()
         return [str(self.binary), f"--kubeconfig={self.kubeconfig}", *args]
 
     def run(self, *args: str, stdin: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
@@ -862,14 +1411,45 @@ def consistently(desc: str, fn: Callable[[], bool], duration: float, interval: f
 
 
 class Cluster:
-    def __init__(self, bin_dir: Path, kubectl_bin: Path, work: Path) -> None:
+    def __init__(self, bin_dir: Path, kubectl_bin: Path, work: "SecureDir | Path",
+                 *, kubectl_identity: tuple[int, int] | None = None) -> None:
         self.bin_dir = bin_dir
         self.kubectl_bin = kubectl_bin
-        self.work = work
+        self.wd = as_secure_dir(work)
+        self.work = self.wd.path
+        # (st_dev, st_ino) of the staged, hash-verified kubectl (None: not staged by us).
+        self.kubectl_identity = kubectl_identity
+        # Every spawned child, registered under SHIELD in the same critical section as
+        # its spawn, so teardown can never miss (orphan) a process group.
+        self.procs: list[Proc] = []
         self.server: Proc | None = None
         self.agent: Proc | None = None
         self.k: Kubectl | None = None
         self.secrets: list[str] = []
+
+    def kubectl_guard(self) -> None:
+        """Before every kubectl exec: the pinned work dir and the staged kubectl must still
+        be the very inodes that were created / hash-verified (no post-setup swap)."""
+        self.wd.verify()
+        if self.kubectl_identity is not None:
+            try:
+                st = os.stat(self.kubectl_bin, follow_symlinks=False)
+            except OSError as e:
+                raise GateError(f"staged kubectl {self.kubectl_bin} vanished: {e}") from e
+            if (not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != self.kubectl_identity
+                    or stat.S_IMODE(st.st_mode) & 0o222):
+                raise GateError(f"staged kubectl {self.kubectl_bin} was replaced or made writable after "
+                                "SHA-256 verification")
+
+    def _spawn(self, name: str, argv: list[str], env: dict[str, str]) -> Proc:
+        """Spawn `name` in its own session and register it, with SIGINT/SIGTERM/SIGHUP
+        deferred across BOTH steps (a deferred signal is raised only once the child is
+        in `self.procs`, where `stop()` will find and reap it)."""
+        self.wd.verify()
+        with SHIELD.shielded():
+            proc = Proc(name, argv, self.work / f"{name}.log", env, secrets_to_mask=self.secrets, log_dir=self.wd)
+            self.procs.append(proc)
+        return proc
 
     def start(self) -> Kubectl:
         for b in ("rustkube-server-single", "rustkube"):
@@ -879,13 +1459,11 @@ class Cluster:
         token = make_bootstrap_token()
         self.secrets.append(token)
         token_file = self.work / "bootstrap-token"
-        with open_exclusive_private(token_file, "w", 0o600) as f:
-            f.write(f"# {GATE}\n{token}\n")
+        self.wd.write_new(token_file.name, f"# {GATE}\n{token}\n".encode())
         api_port, metrics_port = free_port(), free_port()
         data = self.work / "server"
         log(f"starting rustkube-server-single (node {CP_NODE}, https://127.0.0.1:{api_port}, agent-join)")
-        self.server = Proc("server", server_argv(self.bin_dir, data, api_port, metrics_port, token_file),
-                           self.work / "server.log", env, secrets_to_mask=self.secrets)
+        self.server = self._spawn("server", server_argv(self.bin_dir, data, api_port, metrics_port, token_file), env)
         kubeconfig = data / "admin.kubeconfig"
 
         def server_up() -> bool:
@@ -895,7 +1473,7 @@ class Cluster:
             return kubeconfig.is_file()
 
         wait_until("admin.kubeconfig", server_up, STARTUP_TIMEOUT_S, 0.25)
-        k = Kubectl(self.kubectl_bin, kubeconfig, self.work, secrets_to_mask=self.secrets)
+        k = Kubectl(self.kubectl_bin, kubeconfig, self.work, secrets_to_mask=self.secrets, guard=self.kubectl_guard)
         self.k = k
 
         def readyz() -> bool:
@@ -907,16 +1485,16 @@ class Cluster:
         log("apiserver /readyz = ok")
 
         # Write the worker bootstrap kubeconfig directly in Python (private 0600
-        # exclusive file; the bootstrap token never appears in any subprocess argv).
+        # exclusive file created through the pinned work-dir FD; the bootstrap token
+        # never appears in any subprocess argv).
         ca_b64 = k.ok("config", "view", "--raw", "--minify", "-o",
                       "jsonpath={.clusters[0].cluster.certificate-authority-data}").strip()
         bk = self.work / "bootstrap.kubeconfig"
         server_url = f"https://127.0.0.1:{api_port}"
-        write_bootstrap_kubeconfig(bk, server_url, ca_b64, token)
+        self.wd.write_new(bk.name, render_bootstrap_kubeconfig(server_url, ca_b64, token).encode())
 
         log(f"starting rustkube agent (node {WORKER_NODE}, CSR TLS bootstrap)")
-        self.agent = Proc("agent", agent_argv(self.bin_dir, self.work / "agent", bk), self.work / "agent.log",
-                          env, secrets_to_mask=self.secrets)
+        self.agent = self._spawn("agent", agent_argv(self.bin_dir, self.work / "agent", bk), env)
 
         def both_ready() -> bool:
             if not self.agent or not self.agent.alive():
@@ -936,33 +1514,40 @@ class Cluster:
         return k
 
     def stop(self) -> tuple[list[str], int | None]:
-        """Stop agent then server. Each child stop is wrapped in its own
-        `try/except BaseException` so a failure or `Interrupted` in one never
-        skips stopping the other. Returns `(teardown_errors, interrupted_signum)`."""
+        """Stop every registered child, most recently spawned first (agent, then server),
+        under SHIELD. Each child stop is wrapped in its own `try/except BaseException`
+        so a failure or `Interrupted` in one never skips stopping (reaping) the others.
+        Returns `(teardown_errors, interrupted_signum)`; a signal deferred during the
+        stops is reported as `interrupted_signum` instead of being raised."""
         errors: list[str] = []
         interrupted_sig: int | None = None
-        for p in (self.agent, self.server):
-            if p is None:
-                continue
-            try:
-                rc = p.stop()
-                if rc is not None and rc != 0:
-                    errors.append(f"{p.name} exited with non-zero status {rc} during shutdown")
-                elif getattr(p, "alive", lambda: False)():
-                    errors.append(f"{p.name} still alive after stop()")
-            except Interrupted as e:
+        SHIELD.enter()
+        try:
+            for p in reversed(self.procs):
+                try:
+                    rc = p.stop()
+                    if rc is not None and rc != 0:
+                        errors.append(f"{p.name} exited with non-zero status {rc} during shutdown")
+                    elif getattr(p, "alive", lambda: False)():
+                        errors.append(f"{p.name} still alive after stop()")
+                except Interrupted as e:
+                    if interrupted_sig is None:
+                        interrupted_sig = e.signum
+                    errors.append(f"{p.name} stop interrupted: {e}")
+                except BaseException as e:  # noqa: BLE001 - never skip stopping remaining children
+                    errors.append(f"{p.name} stop failed: {e}")
+        finally:
+            if SHIELD._depth == 1 and SHIELD.pending is not None:
+                sig = SHIELD.take_pending()
                 if interrupted_sig is None:
-                    interrupted_sig = e.signum
-                errors.append(f"{p.name} stop interrupted: {e}")
-            except BaseException as e:  # noqa: BLE001 - never skip stopping remaining children
-                errors.append(f"{p.name} stop failed: {e}")
+                    interrupted_sig = sig
+            SHIELD.leave()
         return errors, interrupted_sig
 
     def diagnostics(self) -> str:
         parts = []
-        for p in (self.server, self.agent):
-            if p is not None:
-                parts.append(f"--- {p.name} log tail ({p.log_path}) ---\n{redact_secrets(p.tail(), self.secrets)}")
+        for p in self.procs:
+            parts.append(f"--- {p.name} log tail ({p.log_path}) ---\n{redact_secrets(p.tail(), self.secrets)}")
         return "\n".join(parts)
 
 
@@ -971,14 +1556,84 @@ class Cluster:
 # ---------------------------------------------------------------------------
 
 
+class PodWatch:
+    """`kubectl get pods -l <selector> --watch --output-watch-events -o json` in its own
+    session (spawned + registered under SHIELD by `Gate.spawn_child`), stdout/stderr
+    captured into private exclusive files created through the pinned work-dir FD."""
+
+    def __init__(self, gate: "Gate", selector: str, name: str) -> None:
+        self.wd = gate.wd
+        self.out_name, self.err_name = f"{name}.watch.json", f"{name}.watch.err"
+        argv = gate.k.argv("get", "pods", "-n", NS, "-l", selector, "--watch", "--output-watch-events", "-o", "json")
+        with self.wd.open_new(self.out_name, "w") as fo, self.wd.open_new(self.err_name, "w") as fe:
+            self.p = gate.spawn_child(argv, stdout=fo, stderr=fe)
+        self._gate = gate
+
+    def events(self) -> list[dict]:
+        if self.p.poll() is not None:
+            raise GateError(f"pod watch exited rc={self.p.returncode}: {self.wd.read_text(self.err_name)[-1000:]!r}")
+        return parse_watch_stream(self.wd.read_text(self.out_name))
+
+    def final_events(self) -> list[dict]:
+        return parse_watch_stream(self.wd.read_text(self.out_name))
+
+    def stop(self) -> None:
+        self._gate.reap_child(self.p)
+
+
 class Gate:
     DRAIN_POLL_INTERVAL_S: float = 0.25
     DRAIN_BLOCKED_TIMEOUT_S: float = 60.0
+    # How long `kubectl drain` must demonstrably keep waiting on the Terminating
+    # positive-grace victim (every other Pod already evicted) before it is released.
+    GRACE_HOLD_S: float = 5.0
 
-    def __init__(self, k: Kubectl, work: Path) -> None:
+    def __init__(self, k: Kubectl, work: "SecureDir | Path", *, expected_version: str | None = None) -> None:
         self.k = k
-        self.work = work
+        self.wd = as_secure_dir(work)
+        self.work = self.wd.path
+        self.expected_version = expected_version
+        self.client_version = ""
         self.results: list[tuple[str, str, str]] = []
+        self.children: list[subprocess.Popen] = []
+        self.grace_pod: tuple[str, str] = ("", "")
+
+    # -- child processes (drain, watch) ---------------------------------------
+
+    def spawn_child(self, argv: list[str], **kw) -> subprocess.Popen:
+        """Spawn a kubectl child in its own session and register it for reaping, with
+        signals deferred across both steps (see `SignalShield`)."""
+        with SHIELD.shielded():
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=self.k.env, start_new_session=True, **kw)
+            self.children.append(p)
+        return p
+
+    def reap_child(self, p: subprocess.Popen) -> None:
+        with SHIELD.shielded():
+            try:
+                if p.poll() is None:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                p.wait()
+            finally:
+                if p in self.children:
+                    self.children.remove(p)
+
+    def reap_children(self) -> list[str]:
+        errors: list[str] = []
+        for p in list(self.children):
+            try:
+                self.reap_child(p)
+            except Interrupted:
+                raise
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"reaping kubectl child pid {p.pid} failed: {e}")
+        return errors
+
+    def start_grace_watch(self) -> PodWatch:
+        return PodWatch(self, f"app={GRACE_APP}", GRACE_APP)
 
     def step(self, name: str, fn: Callable[[], str]) -> None:
         t0 = time.monotonic()
@@ -1043,11 +1698,18 @@ class Gate:
     def pdb(self, name: str) -> dict:
         return pdb_status(self.k.json("get", "pdb", name, "-n", NS))
 
+    def grace_original(self) -> dict | None:
+        """The ORIGINAL positive-grace victim (by uid), Terminating or not; None once removed."""
+        _name, uid = self.grace_pod
+        return next((p for p in self.k.pods(f"app={GRACE_APP}") if (p.get("metadata") or {}).get("uid") == uid), None)
+
     # -- steps -------------------------------------------------------------
 
     def test_versions_and_discovery(self) -> str:
+        check(bool(self.expected_version), "no pinned kubectl version for this skew slot")
         cv = json.loads(self.k.ok("version", "--client", "-o", "json"))["clientVersion"]["gitVersion"]
-        check(cv == KUBECTL_VERSION, f"kubectl client {cv!r} != pinned {KUBECTL_VERSION}")
+        self.client_version = cv
+        check(cv == self.expected_version, f"kubectl client {cv!r} != this skew slot's pinned {self.expected_version}")
         core = json.loads(self.k.ok("get", "--raw", "/api/v1"))
         check(discovery_has_eviction(core), "discovery /api/v1 has no pods/eviction (policy/v1 Eviction) subresource")
         res = self.k.ok("api-resources", "--api-group=policy", "-o", "name")
@@ -1111,6 +1773,7 @@ class Gate:
         self.k.ok("cordon", CP_NODE)
         self.k.apply(daemonset_doc("node-agent"))
         self.k.apply(deployment_doc("web", 2, emptydir=True, readiness_gate=READINESS_GATE))
+        self.k.apply(deployment_doc(GRACE_APP, 1, grace_period=GRACE_PERIOD_S))
         self.k.apply(pdb_doc("web-pdb", "web", 2))
         web_running = self.wait_pods("app=web", 2, "2 web Pods Running on the worker",
                                      lambda ps: all(pod_node(x) == WORKER_NODE for x in ps),
@@ -1122,19 +1785,33 @@ class Gate:
         ds = self.wait_pods("app=node-agent", 2, "node-agent DaemonSet Pod Running on each node",
                             lambda ps: sorted(pod_node(x) for x in ps) == sorted([CP_NODE, WORKER_NODE]))
         check(all(owner_kind(p) == "DaemonSet" for p in ds), "node-agent Pods are not DaemonSet-controlled")
+        grace = self.wait_pods(f"app={GRACE_APP}", 1, f"{GRACE_APP} Pod Ready on the worker",
+                               lambda ps: pod_node(ps[0]) == WORKER_NODE)[0]
+        gname, guid = grace["metadata"]["name"], grace["metadata"]["uid"]
+        tgps = (grace.get("spec") or {}).get("terminationGracePeriodSeconds")
+        check(tgps == GRACE_PERIOD_S, f"{gname} terminationGracePeriodSeconds {tgps!r} != {GRACE_PERIOD_S}")
+        # The finalizer keeps the evicted ORIGINAL uid observable in Terminating until the
+        # gate releases it, so `kubectl drain`'s wait-for-removal is provable.
+        self.k.ok("patch", "pod", gname, "-n", NS, "--type=json", "-p",
+                  json.dumps([{"op": "add", "path": "/metadata/finalizers", "value": [GRACE_FINALIZER]}]))
+        held = self.k.json("get", "pod", gname, "-n", NS)
+        check(GRACE_FINALIZER in ((held.get("metadata") or {}).get("finalizers") or []),
+              f"{gname} finalizer {GRACE_FINALIZER} not persisted")
+        self.grace_pod = (gname, guid)
         self.k.ok("uncordon", CP_NODE)
         st = wait_until("web-pdb status observed (2 healthy, 0 disruptions allowed)",
                         lambda: (lambda s: s if s["observed"] and s["currentHealthy"] == 2 and s["desiredHealthy"] == 2
                                  and s["expectedPods"] == 2 and s["disruptionsAllowed"] == 0 else None)(self.pdb("web-pdb")))
         self.original_web = {p["metadata"]["name"]: p["metadata"]["uid"] for p in web}
         self.worker_ds = next((p["metadata"]["name"], p["metadata"]["uid"]) for p in ds if pod_node(p) == WORKER_NODE)
-        return f"web {sorted(self.original_web)} on {WORKER_NODE}; DaemonSet Pod {self.worker_ds[0]}; web-pdb {st}"
+        return (f"web {sorted(self.original_web)} on {WORKER_NODE}; DaemonSet Pod {self.worker_ds[0]}; "
+                f"positive-grace victim {gname} (terminationGracePeriodSeconds={GRACE_PERIOD_S}, "
+                f"finalizer {GRACE_FINALIZER}); web-pdb {st}")
 
     def test_eviction_429(self) -> str:
         victim = sorted(self.original_web)[0]
         body = self.work / "eviction.json"
-        with open_exclusive_private(body, "w", 0o600) as f:
-            f.write(json.dumps(eviction_body(NS, victim)))
+        self.wd.write_new(body.name, json.dumps(eviction_body(NS, victim)).encode())
         r = self.k.run("create", "--raw", f"/api/v1/namespaces/{NS}/pods/{victim}/eviction", "-f", str(body), "-v=6")
         check(r.returncode != 0, f"eviction against a blocking PDB succeeded: {r.stdout!r}")
         check(eviction_response_status(r.stderr, NS, victim) == "429 Too Many Requests",
@@ -1158,17 +1835,51 @@ class Gate:
         pods = live_pods(self.k.pods("app=web"))
         check({p["metadata"]["name"]: p["metadata"]["uid"] for p in pods} == self.original_web,
               "a refused drain changed the web Pods")
+        gp = self.grace_original()
+        check(gp is not None and not (gp.get("metadata") or {}).get("deletionTimestamp"),
+              f"a refused drain touched the positive-grace victim {self.grace_pod[0]}")
         check(node_unschedulable(self.k.node(WORKER_NODE)), "drain did not cordon the node before refusing")
         return "refused: DaemonSet-managed + local-storage Pods listed, node cordoned, 0 Pods evicted"
 
     def test_drain(self) -> str:
-        out_path, err_path = self.work / "drain.out", self.work / "drain.err"
+        out_name, err_name = "drain.out", "drain.err"
+        original_uids = set(self.original_web.values())
+        grace_name, grace_uid = self.grace_pod
+        check(bool(grace_uid), "setup did not record the positive-grace victim")
+
+        def drain_logs() -> tuple[str, str]:
+            return self.wd.read_text(out_name), self.wd.read_text(err_name)
+
+        def uid_of(e: dict) -> str:
+            return ((e.get("object") or {}).get("metadata") or {}).get("uid") or ""
+
+        # Watch the positive-grace victim from BEFORE the drain so its first Terminating
+        # state (deletionGracePeriodSeconds) and its removal are recorded exactly.
+        watch = self.start_grace_watch()
+        try:
+            wait_until(f"pod watch on app={GRACE_APP} established (ADDED {grace_name})",
+                       lambda: any(uid_of(e) == grace_uid for e in watch.events()), 30.0, self.DRAIN_POLL_INTERVAL_S)
+            rc, grace_hold_s = self._drain_with_grace_victim(out_name, err_name, drain_logs, original_uids)
+            # kubectl drain returned: the ORIGINAL positive-grace uid must already be gone.
+            check(self.grace_original() is None,
+                  f"kubectl drain completed while the positive-grace victim {grace_name} (uid {grace_uid}) "
+                  "was still present (drain did not wait for its removal)")
+            wait_until(f"watch to observe DELETED for {grace_name}",
+                       lambda: any(uid_of(e) == grace_uid and e.get("type") == "DELETED" for e in watch.events()),
+                       30.0, self.DRAIN_POLL_INTERVAL_S)
+        finally:
+            watch.stop()
+        grace_term = check_graceful_termination(watch.final_events(), grace_uid, GRACE_PERIOD_S)
+        stdout, stderr = drain_logs()
+        return self._verify_drained(rc, stdout, stderr, original_uids, grace_term, grace_hold_s)
+
+    def _drain_with_grace_victim(self, out_name: str, err_name: str, drain_logs: Callable[[], tuple[str, str]],
+                                 original_uids: set[str]) -> tuple[int, float]:
+        grace_name, grace_uid = self.grace_pod
         argv = self.k.argv("drain", WORKER_NODE, "--ignore-daemonsets", "--delete-emptydir-data",
                            f"--timeout={DRAIN_TIMEOUT_S}s")
-        original_uids = set(self.original_web.values())
-        with open_exclusive_private(out_path, "w", 0o600) as fo, open_exclusive_private(err_path, "w", 0o600) as fe:
-            drain = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=self.k.env,
-                                     text=True, start_new_session=True)
+        with self.wd.open_new(out_name, "w") as fo, self.wd.open_new(err_name, "w") as fe:
+            drain = self.spawn_child(argv, stdout=fo, stderr=fe, text=True)
             try:
                 # Phase 1: While PDB minAvailable=2 forbids disruption, require >= 2
                 # consecutive 429 rejections for the SAME Pod (proving kubectl actually
@@ -1177,9 +1888,9 @@ class Gate:
                     if drain.poll() is not None:
                         raise InvariantError(
                             f"drain exited rc={drain.returncode} while the PDB forbids eviction: "
-                            f"{read_text_nofollow(err_path)[-1500:]!r}"
+                            f"{drain_logs()[1][-1500:]!r}"
                         )
-                    parsed_now = parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))
+                    parsed_now = parse_drain_output(*drain_logs())
                     return has_same_pod_pdb_retry(parsed_now["retries"], min_attempts=2)
 
                 wait_until("kubectl drain to retry the same Pod after PDB 429",
@@ -1222,7 +1933,7 @@ class Gate:
                 rep1_name = rep1["metadata"]["name"]
                 rep1_uid = rep1["metadata"]["uid"]
                 baseline_429 = pdb_retry_counts_by_pod(
-                    parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))["retries"]
+                    parse_drain_output(*drain_logs())["retries"]
                 ).get(surviving_ref, 0)
 
                 # Phase 3: While holding rep1 unready, prove the second eviction stays
@@ -1239,7 +1950,7 @@ class Gate:
                             "(concurrent eviction)"
                         )
                     cur_429 = pdb_retry_counts_by_pod(
-                        parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))["retries"]
+                        parse_drain_output(*drain_logs())["retries"]
                     ).get(surviving_ref, 0)
                     snap = check_drain_availability(self.k.pods("app=web"), original_uids, min_available=1)
                     if surviving_uid not in {p["metadata"]["uid"] for p in snap["ready_originals"]}:
@@ -1302,26 +2013,60 @@ class Gate:
                 wait_until(f"first replacement {rep1_name} Ready on {CP_NODE}",
                            rep1_ready, WAIT_S, self.DRAIN_POLL_INTERVAL_S)
 
+                # Phase 5: graceful termination. Every web original is evicted; the ONLY
+                # thing `kubectl drain` may still be waiting for is the positive-grace
+                # victim, which must be present in Terminating (deletionTimestamp set) under
+                # its finalizer. drain exiting now == it skipped waiting for the removal;
+                # the uid vanishing now == the victim was deleted immediately.
+                def grace_terminating_drain_waiting() -> dict | None:
+                    snap = check_drain_availability(self.k.pods("app=web"), original_uids, min_available=1)
+                    gp = self.grace_original()
+                    rc_now = drain.poll()
+                    if gp is None:
+                        raise InvariantError(
+                            f"positive-grace victim {grace_name} (uid {grace_uid}) disappeared while its finalizer "
+                            "was held: it was deleted immediately instead of terminating gracefully"
+                        )
+                    if rc_now is not None:
+                        raise InvariantError(
+                            f"kubectl drain exited rc={rc_now} while the positive-grace victim {grace_name} "
+                            f"(uid {grace_uid}) was still present: drain skipped waiting for its removal"
+                        )
+                    if snap["surviving_originals"]:
+                        return None
+                    return gp if (gp.get("metadata") or {}).get("deletionTimestamp") else None
+
+                gp = wait_until(f"all web originals evicted + {grace_name} Terminating while kubectl drain waits",
+                                grace_terminating_drain_waiting, WAIT_S, self.DRAIN_POLL_INTERVAL_S)
+                hold_start = time.monotonic()
+                while time.monotonic() - hold_start < self.GRACE_HOLD_S:
+                    gp = grace_terminating_drain_waiting()
+                    if gp is None:
+                        raise InvariantError(f"positive-grace victim {grace_name} left Terminating while held")
+                    time.sleep(self.DRAIN_POLL_INTERVAL_S)
+                grace_hold_s = time.monotonic() - hold_start
+                # Release the finalizer: only now may the ORIGINAL uid be removed and drain finish.
+                self.k.ok("patch", "pod", grace_name, "-n", NS, "--type=merge", "-p",
+                          json.dumps({"metadata": {"finalizers": None}}))
+
                 def drain_done() -> int | None:
                     check_drain_availability(self.k.pods("app=web"), original_uids, min_available=1)
                     code = drain.poll()
                     return code if code is not None else None
 
-                rc = wait_until("kubectl drain to finish after first replacement became Ready",
+                rc = wait_until(f"kubectl drain to finish after {grace_name}'s finalizer was released",
                                 lambda: (lambda c: (True, c) if c is not None else None)(drain_done()),
                                 DRAIN_TIMEOUT_S + 30, self.DRAIN_POLL_INTERVAL_S)[1]
             finally:
-                if drain.poll() is None:
-                    try:
-                        os.killpg(drain.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    drain.wait()
+                self.reap_child(drain)
+        return rc, grace_hold_s
 
-        stdout, stderr = read_text_nofollow(out_path), read_text_nofollow(err_path)
+    def _verify_drained(self, rc: int, stdout: str, stderr: str, original_uids: set[str],
+                        grace_term: dict, grace_hold_s: float) -> str:
+        grace_name, _grace_uid = self.grace_pod
         check(rc == 0, f"kubectl drain rc={rc}: {stderr[-2000:]!r}")
         p = parse_drain_output(stdout, stderr)
-        n429 = verify_drain_output(p, self.original_web, self.worker_ds[0], WORKER_NODE)
+        n429 = verify_drain_output(p, self.original_web, self.worker_ds[0], WORKER_NODE, extra_evicted=[grace_name])
 
         # Post-state: evicted Pods re-created on CP_NODE; release the second replacement's
         # readiness gate and verify both replacements are Ready and healthy.
@@ -1347,7 +2092,9 @@ class Gate:
                         lambda: (lambda s: s if s["observed"] and s["currentHealthy"] == 2 and s["disruptionsAllowed"] == 1
                                  else None)(self.pdb("web-pdb")))
         return (f"{n429} PDB 429 retries (same-Pod retry + serialized 1-by-1 eviction verified), "
-                f"evicted {sorted(p['evicted'])} via pods/eviction; skipped DaemonSet Pod "
+                f"evicted {sorted(p['evicted'])} via pods/eviction; {grace_name} Terminating with "
+                f"deletionGracePeriodSeconds={grace_term['deletionGracePeriodSeconds']} and drain kept waiting "
+                f"{grace_hold_s:.1f}s until it was removed; skipped DaemonSet Pod "
                 f"{self.worker_ds[0]}; replacements {sorted(pods_by_node(web)[CP_NODE])} Running on {CP_NODE}; "
                 f"web-pdb {st}")
 
@@ -1362,10 +2109,12 @@ class Gate:
         return f"{pods[0]['metadata']['name']} scheduled onto {WORKER_NODE} again"
 
     def run_all(self) -> None:
-        self.step("discovery: kubectl v1.37.3, pods/eviction + PDB served", self.test_versions_and_discovery)
+        self.step(f"discovery: kubectl {self.expected_version}, pods/eviction + PDB served",
+                  self.test_versions_and_discovery)
         self.step("kubectl cordon blocks scheduling", self.test_cordon)
         self.step("kubectl uncordon re-enables scheduling", self.test_uncordon)
-        self.step("setup: Deployment + emptyDir + DaemonSet + blocking PDB on the worker", self.setup_drain_workload)
+        self.step("setup: Deployment + emptyDir + DaemonSet + positive-grace victim + blocking PDB on the worker",
+                  self.setup_drain_workload)
         self.step("pods/eviction honours the PDB with 429", self.test_eviction_429)
         self.step("kubectl drain refuses DaemonSet/emptyDir Pods without flags", self.test_drain_refuses_without_flags)
         self.step("kubectl drain --ignore-daemonsets --delete-emptydir-data", self.test_drain)
@@ -1381,17 +2130,13 @@ def _skew_install():
     return skew_install
 
 
-def expected_kubectl_sha256(plat: str | None = None) -> str:
-    """Return the pinned platform SHA-256 digest for `KUBECTL_VERSION` from versions.json."""
-    skew_install = _skew_install()
-    versions = skew_install.load_versions()
-    spec = versions["kubectl"][KUBECTL_SLOT]
-    check(spec.get("version") == KUBECTL_VERSION,
-          f"versions.json kubectl[{KUBECTL_SLOT!r}] version {spec.get('version')!r} != {KUBECTL_VERSION!r}")
-    target_plat = plat or skew_install.host_platform()
+def expected_kubectl_sha256(plat: str | None = None, *, slot: str, versions: dict | None = None) -> str:
+    """Return the pinned platform SHA-256 digest of skew slot `slot`'s kubectl from versions.json."""
+    spec = skew_slot_spec(slot, versions)
+    target_plat = plat or _skew_install().host_platform()
     art = (spec.get("artifacts") or {}).get(target_plat)
     check(art is not None and bool(art.get("sha256")),
-          f"no pinned kubectl {KUBECTL_VERSION} SHA-256 for platform {target_plat}")
+          f"no pinned kubectl {spec.get('version')} (skew slot {slot}) SHA-256 for platform {target_plat}")
     return str(art["sha256"])
 
 
@@ -1408,330 +2153,431 @@ def _canonical_kubectl_path(raw: str | Path) -> Path:
     return resolved
 
 
-def verify_kubectl_pin(path: Path, plat: str | None = None) -> str:
-    """Verify `path` is an executable regular file matching the pinned `KUBECTL_VERSION` SHA-256."""
+def _pin_mismatch(src: Path, got: str, expected: str, slot: str) -> GateError:
+    try:
+        want = pinned_kubectl_version(slot)
+    except GateError:
+        want = f"skew slot {slot}"
+    return GateError(f"kubectl binary {src} SHA-256 {got} does not match skew slot {slot} pinned {want} "
+                     f"digest {expected}")
+
+
+def verify_kubectl_pin(path: Path, plat: str | None = None, *, slot: str) -> str:
+    """Verify `path` is an executable regular file matching skew slot `slot`'s pinned SHA-256."""
     resolved = _canonical_kubectl_path(path)
-    expected = expected_kubectl_sha256(plat=plat)
+    expected = expected_kubectl_sha256(plat, slot=slot)
     got = _skew_install().sha256_file(resolved)
-    check(got == expected,
-          f"kubectl binary {resolved} SHA-256 {got} does not match pinned {KUBECTL_VERSION} digest {expected}")
+    if got != expected:
+        raise _pin_mismatch(resolved, got, expected, slot)
     return got
 
 
-def _stage_verified_kubectl(src: Path, stage_dir: Path, plat: str | None = None) -> tuple[Path, str]:
-    """Copy `src` into a private immutable 0500 file in `stage_dir` while computing
-    SHA-256 over the exact staged bytes, preventing TOCTOU and PATH lookup."""
-    expected = expected_kubectl_sha256(plat=plat)
-    staged = stage_dir / "kubectl"
+def _stage_verified_kubectl(src: Path, stage_dir: SecureDir, plat: str | None = None, *,
+                            slot: str) -> tuple[Path, str]:
+    """Copy `src` into a private immutable 0500 file created through the pinned
+    `stage_dir` FD while computing SHA-256 over the exact staged bytes (no TOCTOU, no
+    PATH lookup). Callers pin the staged inode with `stage_dir.entry_identity()`."""
+    expected = expected_kubectl_sha256(plat, slot=slot)
+    name = "kubectl"
     h = hashlib.sha256()
+    created = False
+
+    def unlink_staged() -> None:
+        if created and stage_dir.fd is not None:
+            try:
+                os.unlink(name, dir_fd=stage_dir.fd)
+            except OSError:
+                pass
+
     try:
-        with src.open("rb") as fin, open_exclusive_private(staged, "wb", 0o700) as fout:
-            while True:
-                buf = fin.read(65536)
-                if not buf:
-                    break
-                h.update(buf)
-                fout.write(buf)
-            fout.flush()
-            os.fsync(fout.fileno())
-            os.fchmod(fout.fileno(), 0o500)
+        with src.open("rb") as fin:
+            fout = stage_dir.open_new(name, "wb", 0o700)
+            created = True
+            with fout:
+                while True:
+                    buf = fin.read(65536)
+                    if not buf:
+                        break
+                    h.update(buf)
+                    _write_all(fout.fileno(), buf)
+                os.fsync(fout.fileno())
+                os.fchmod(fout.fileno(), 0o500)
     except BaseException:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError:
-            pass
+        unlink_staged()
         raise
     got = h.hexdigest()
     if got != expected:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise GateError(
-            f"kubectl binary {src} SHA-256 {got} does not match pinned {KUBECTL_VERSION} digest {expected}"
-        )
-    return staged.resolve(strict=True), got
+        unlink_staged()
+        raise _pin_mismatch(src, got, expected, slot)
+    return stage_dir.path / name, got
 
 
-def resolve_kubectl(explicit: str | None, plat: str | None = None,
-                    *, stage_dir: Path | None = None) -> tuple[Path, str]:
+def resolve_kubectl(explicit: str | None, plat: str | None = None, *, slot: str,
+                    stage_dir: "SecureDir | Path | None" = None) -> tuple[Path, str]:
+    skew_slot_spec(slot)
     if explicit:
         resolved = _canonical_kubectl_path(explicit)
     else:
         skew_install = _skew_install()
-        raw = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", KUBECTL_SLOT)
+        try:
+            raw = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", slot)
+        except SystemExit as e:  # UnsupportedPlatform / not installed: a gate failure, not an exit
+            raise GateError(f"cannot resolve pinned kubectl for skew slot {slot}: {e}") from None
         resolved = _canonical_kubectl_path(raw)
     if stage_dir is not None:
-        return _stage_verified_kubectl(resolved, stage_dir, plat=plat)
-    return resolved, verify_kubectl_pin(resolved, plat=plat)
+        return _stage_verified_kubectl(resolved, as_secure_dir(stage_dir), plat, slot=slot)
+    return resolved, verify_kubectl_pin(resolved, plat, slot=slot)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=f"{GATE}: kubectl cordon/uncordon/drain against release RustKube")
     ap.add_argument("--bin-dir", required=True, help="dir with release rustkube-server-single and rustkube")
-    ap.add_argument("--kubectl",
-                    help=f"kubectl binary (verified against pinned {KUBECTL_VERSION} platform SHA-256)")
+    ap.add_argument("--slots", default="all",
+                    help="comma-separated kubectl skew slots ("
+                         + ", ".join(f"{r}={s}" for r, s in SKEW_SLOTS.items())
+                         + ") or 'all' (default). Gate sign-off (counts_for_gate) needs every configured slot")
+    ap.add_argument("--slot", action="append",
+                    help="run only this kubectl skew slot (repeatable; overrides --slots; never counts for the gate "
+                         "unless every configured slot is selected)")
+    ap.add_argument("--kubectl", action="append", metavar="[SLOT=]PATH",
+                    help="kubectl binary for a skew slot (verified against that slot's pinned platform SHA-256); "
+                         "bare PATH only when exactly one slot runs")
     ap.add_argument("--work-dir",
-                    help="parent work dir (each invocation runs in a fresh private 0700 subdir inside it)")
+                    help="parent work dir (each invocation runs in a fresh private 0700 subdir inside it; the dir "
+                         "and every ancestor must be owned by you or root and not group/world-writable unless sticky)")
     ap.add_argument("--report-out",
-                    help="path to write final JSON summary atomically (0600 temp + os.replace; refuses symlinks)")
+                    help="path to publish the final JSON verdict exactly once, after all cleanup (0600 temp + fsync "
+                         "+ os.replace; refuses symlinks)")
     ap.add_argument("--keep", action="store_true", help="keep the per-run work dir")
     args = ap.parse_args(argv)
 
-    in_teardown = False
-    deferred_signal: int | None = None
-
-    def on_signal(signum: int, _frame: object) -> None:
-        nonlocal deferred_signal
-        if in_teardown:
-            if deferred_signal is None:
-                deferred_signal = signum
-            return
-        raise Interrupted(signum)
-
-    old = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    SHIELD.reset()
+    SHIELD.enter()  # a signal before the `try` below is deferred, then raised inside it
+    old_handlers = SHIELD.install()
     started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     report_out = Path(args.report_out) if args.report_out else None
     report_out_rejected = False
-    run_dir: Path | None = None
+    run_wd: SecureDir | None = None
     run_id = ""
-    kubectl_sha256 = ""
-    cluster: Cluster | None = None
-    gate: Gate | None = None
-    gate_ok = False
+    slots: list[str] = []
+    slot_results: list[dict] = []
+    active: dict = {"cluster": None, "gate": None}
+    secrets_seen: list[str] = []
     aborted_signum: int | None = None
     failure_reason: str | None = None
     teardown_errors: list[str] = []
-    diagnostics_printed = False
     ok = False
 
+    def stop_slot(cluster: Cluster | None, gate: Gate | None) -> list[str]:
+        """Reap the gate's kubectl children, then stop the cluster. MUST run under SHIELD;
+        an `Interrupted` reported by a child stop is turned back into a pending signal so
+        the enclosing shield re-raises it only after everything was reaped."""
+        errs: list[str] = []
+        if gate is not None and hasattr(gate, "reap_children"):
+            try:
+                errs.extend(gate.reap_children())
+            except Interrupted as e:
+                if SHIELD.pending is None:
+                    SHIELD.pending = e.signum
+            except BaseException as e:  # noqa: BLE001
+                errs.append(f"reaping kubectl children failed: {e}")
+        if cluster is not None:
+            try:
+                stop_errors, stop_sig = cluster.stop()
+                errs.extend(stop_errors)
+                if stop_sig is not None and SHIELD.pending is None:
+                    SHIELD.pending = stop_sig
+            except BaseException as e:  # noqa: BLE001
+                if isinstance(e, Interrupted) and SHIELD.pending is None:
+                    SHIELD.pending = e.signum
+                errs.append(f"cluster.stop() failed: {e}")
+            for sec in cluster.secrets:
+                if sec not in secrets_seen:
+                    secrets_seen.append(sec)
+        active["cluster"] = active["gate"] = None
+        return [redact_secrets(e, secrets_seen) for e in errs]
+
+    def run_slot(slot: str, bin_dir: Path, overrides: dict[str, str]) -> None:
+        role = SLOT_ROLES[slot]
+        res: dict = {"slot": slot, "role": role, "kubectl": "", "kubectl_sha256": "", "client_version": "",
+                     "status": "FAIL", "steps": [], "teardown_errors": [], "work_dir": ""}
+        slot_results.append(res)
+        cluster: Cluster | None = None
+        gate: Gate | None = None
+        slot_wd: SecureDir | None = None
+        gate_ok = False
+        log(f"=== kubectl skew slot {slot} ({role}) ===")
+        try:
+            res["kubectl"] = pinned_kubectl_version(slot)
+            if run_wd is None:
+                raise GateError("no per-run work dir")
+            slot_wd = run_wd.mkdir_private(f"slot-{slot}")
+            res["work_dir"] = str(slot_wd.path)
+            kubectl, sha = resolve_kubectl(overrides.get(slot), slot=slot, stage_dir=slot_wd)
+            res["kubectl_sha256"] = sha
+            ident = slot_wd.entry_identity(kubectl.name) if kubectl.parent == slot_wd.path else None
+            cluster = Cluster(bin_dir, kubectl, slot_wd, kubectl_identity=ident)
+            active["cluster"] = cluster
+            k = cluster.start()
+            gate = Gate(k, slot_wd, expected_version=res["kubectl"])
+            active["gate"] = gate
+            gate.run_all()
+            gate_ok = True
+        except Interrupted as e:
+            res["error"] = str(e)
+            raise
+        except (GateError, Fatal) as e:
+            res["error"] = redact_secrets(str(e), cluster.secrets if cluster is not None else ())
+            log(f"FAIL [kubectl {slot}]: {res['error']}")
+            if cluster is not None:
+                print(cluster.diagnostics(), file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            res["error"] = redact_secrets(f"{type(e).__name__}: {e}", cluster.secrets if cluster is not None else ())
+            log(f"FAIL [kubectl {slot}]: {res['error']}")
+            if cluster is not None:
+                print(cluster.diagnostics(), file=sys.stderr)
+        finally:
+            # Teardown + reap with signals deferred; a deferred signal is re-raised as
+            # `Interrupted` when the shield is left, i.e. only after every child is reaped.
+            with SHIELD.shielded():
+                if gate is not None:
+                    res["steps"] = [list(x) for x in gate.results]
+                    res["client_version"] = getattr(gate, "client_version", "") or ""
+                errs = stop_slot(cluster, gate)
+                res["teardown_errors"] = errs
+                for e in errs:
+                    teardown_errors.append(f"[kubectl {slot}] {e}")
+                    log(f"FAIL (teardown) [kubectl {slot}]: {e}")
+                if errs and gate_ok and cluster is not None:
+                    try:
+                        print(cluster.diagnostics(), file=sys.stderr)
+                    except Exception:  # noqa: BLE001
+                        pass
+                res["status"] = "PASS" if gate_ok and not errs and SHIELD.pending is None else "FAIL"
+                log(f"kubectl skew slot {slot} ({role}): {res['status']}")
+                if slot_wd is not None:
+                    slot_wd.close()
+
     try:
+        SHIELD.leave()
         if report_out is not None:
             try:
                 validate_report_out_path(report_out)
             except GateError:
                 report_out_rejected = True
                 raise
-        run_dir, run_id = create_run_dir(args.work_dir)
-        kubectl, kubectl_sha256 = resolve_kubectl(args.kubectl, stage_dir=run_dir)
-        cluster = Cluster(Path(args.bin_dir).resolve(), kubectl, run_dir)
-        k = cluster.start()
-        gate = Gate(k, run_dir)
-        gate.run_all()
-        gate_ok = True
-    except (GateError, Fatal) as e:
-        active_secrets = cluster.secrets if cluster is not None else ()
-        failure_reason = redact_secrets(str(e), active_secrets)
-        log(f"FAIL: {failure_reason}")
-        if cluster is not None:
-            print(cluster.diagnostics(), file=sys.stderr)
-            diagnostics_printed = True
+        slots = parse_slot_selection(args.slots, args.slot)
+        for s in slots:
+            skew_slot_spec(s)
+        overrides = parse_kubectl_overrides(args.kubectl or [], slots)
+        with SHIELD.shielded():
+            run_wd, run_id = create_run_dir(args.work_dir)
+        bin_dir = Path(args.bin_dir).resolve()
+        log("kubectl skew slots: " + ", ".join(f"{s} ({SLOT_ROLES[s]})" for s in slots))
+        for slot in slots:
+            run_slot(slot, bin_dir, overrides)
     except Interrupted as e:
         aborted_signum = e.signum
         failure_reason = str(e)
         log(f"ABORTED: {e}")
-    except Exception as e:
-        active_secrets = cluster.secrets if cluster is not None else ()
-        failure_reason = redact_secrets(f"{type(e).__name__}: {e}", active_secrets)
+    except (GateError, Fatal) as e:
+        failure_reason = redact_secrets(str(e), secrets_seen)
         log(f"FAIL: {failure_reason}")
-        if cluster is not None:
-            print(cluster.diagnostics(), file=sys.stderr)
-            diagnostics_printed = True
+    except Exception as e:  # noqa: BLE001
+        failure_reason = redact_secrets(f"{type(e).__name__}: {e}", secrets_seen)
+        log(f"FAIL: {failure_reason}")
     finally:
-        in_teardown = True
-        active_secrets = cluster.secrets if cluster is not None else ()
+        # Teardown: every SIGINT/SIGTERM/SIGHUP from here on is deferred (the shield is
+        # never left; the original handlers are restored at the very end).
+        SHIELD.enter()
+        try:
+            run_dir_removed = False
+            report_out_failed = False
+            report_committed = False
+            summary_failed = False
+            summary_written_text: str | None = None
+            staged: StagedReport | None = None
+            want_report = report_out is not None and not report_out_rejected
+            try:
+                versions: dict = _skew_install().load_versions()
+            except Exception:  # noqa: BLE001
+                versions = {}
 
-        def absorb_deferred_signal(phase: str) -> bool:
-            nonlocal aborted_signum, deferred_signal, ok
-            if deferred_signal is not None:
-                sig = deferred_signal
-                deferred_signal = None
+            def add_teardown_error(msg: str) -> None:
+                safe = redact_secrets(msg, secrets_seen)
+                teardown_errors.append(safe)
+                log(f"FAIL (teardown): {safe}")
+
+            def absorb(phase: str) -> bool:
+                nonlocal aborted_signum
+                sig = SHIELD.take_pending()
+                if sig is None:
+                    return False
                 if aborted_signum is None:
                     aborted_signum = sig
                 msg = f"interrupted by signal {sig} during {phase}"
                 if msg not in teardown_errors:
-                    teardown_errors.append(msg)
-                    log(f"FAIL (teardown): {msg}")
-                ok = False
+                    add_teardown_error(msg)
                 return True
-            return False
 
-        # 1. Stop every child process in its own isolated try/except.
-        if cluster is not None:
-            try:
-                stop_errors, stop_sig = cluster.stop()
-                for err in stop_errors:
-                    safe_err = redact_secrets(err, active_secrets)
-                    teardown_errors.append(safe_err)
-                    log(f"FAIL (teardown): {safe_err}")
-                if stop_sig is not None and aborted_signum is None:
-                    aborted_signum = stop_sig
-            except BaseException as e:  # noqa: BLE001
-                if isinstance(e, Interrupted) and aborted_signum is None:
-                    aborted_signum = e.signum
-                safe_err = redact_secrets(f"cluster.stop() failed: {e}", active_secrets)
-                teardown_errors.append(safe_err)
-                log(f"FAIL (teardown): {safe_err}")
+            def compute_ok() -> bool:
+                return (failure_reason is None and aborted_signum is None and not teardown_errors and bool(slots)
+                        and len(slot_results) == len(slots)
+                        and all(r.get("status") == "PASS" for r in slot_results))
 
-        # Capture any signal that arrived while stopping child processes.
-        absorb_deferred_signal("teardown")
+            # 1. Safety net: anything still registered is reaped / stopped.
+            if active["cluster"] is not None or active["gate"] is not None:
+                for err in stop_slot(active["cluster"], active["gate"]):
+                    add_teardown_error(err)
+            absorb("teardown")
+            finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-        ok = gate_ok and aborted_signum is None and not teardown_errors
-        if not ok and teardown_errors and cluster is not None and not diagnostics_printed:
-            try:
-                print(cluster.diagnostics(), file=sys.stderr)
-                diagnostics_printed = True
-            except Exception:
-                pass
+            def build_report_text() -> str:
+                nonlocal ok
+                ok = compute_ok()
+                signoff, blockers = gate_signoff(slot_results, versions)
+                if not ok:
+                    blockers = ["run status FAIL", *blockers]
+                red_slots = []
+                flat_steps = []
+                for r in slot_results:
+                    rr = {k: (redact_secrets(v, secrets_seen) if isinstance(v, str) else v) for k, v in r.items()}
+                    rr["steps"] = [{"name": n, "status": st, "detail": redact_secrets(d, secrets_seen)}
+                                   for n, st, d in r.get("steps") or []]
+                    rr["teardown_errors"] = [redact_secrets(e, secrets_seen) for e in r.get("teardown_errors") or []]
+                    red_slots.append(rr)
+                    flat_steps.extend({"slot": r["slot"], **x} for x in rr["steps"])
+                first_error = failure_reason or next((r.get("error") for r in slot_results if r.get("error")), None)
+                report_obj: dict = {
+                    "gate": GATE,
+                    "run_id": run_id,
+                    "work_dir": str(run_wd.path) if run_wd is not None else "",
+                    "started_at": started_at,
+                    "finished_at": finished_at,
+                    "skew_slots": dict(SKEW_SLOTS),
+                    "slots_requested": list(slots),
+                    "status": "PASS" if ok else "FAIL",
+                    "counts_for_gate": bool(ok and signoff),
+                    "signoff_blockers": blockers if not (ok and signoff) else [],
+                    "cancelled": aborted_signum is not None,
+                    "slots": red_slots,
+                    "steps": flat_steps,
+                    "teardown_errors": list(teardown_errors),
+                }
+                if first_error is not None:
+                    report_obj["error"] = redact_secrets(first_error, secrets_seen)
+                if aborted_signum is not None:
+                    report_obj["aborted_signal"] = aborted_signum
+                return json.dumps(report_obj, indent=2) + "\n"
 
-        finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        steps = gate.results if gate is not None else []
-        redacted_steps = [
-            {"name": n, "status": s, "detail": redact_secrets(d, active_secrets)}
-            for n, s, d in steps
-        ]
-        redacted_failure = redact_secrets(failure_reason, active_secrets) if failure_reason is not None else None
-
-        def build_report_text() -> str:
-            nonlocal ok
-            ok = gate_ok and aborted_signum is None and not teardown_errors
-            report_obj: dict = {
-                "gate": GATE,
-                "run_id": run_id,
-                "work_dir": str(run_dir) if run_dir is not None else "",
-                "started_at": started_at,
-                "finished_at": finished_at,
-                "kubectl": KUBECTL_VERSION,
-                "kubectl_sha256": kubectl_sha256,
-                "status": "PASS" if ok else "FAIL",
-                "cancelled": aborted_signum is not None,
-                "steps": redacted_steps,
-                "teardown_errors": list(teardown_errors),
-            }
-            if redacted_failure is not None:
-                report_obj["error"] = redacted_failure
-            if aborted_signum is not None:
-                report_obj["aborted_signal"] = aborted_signum
-            return json.dumps(report_obj, indent=2) + "\n"
-
-        report_out_written_text: str | None = None
-        report_out_failed = False
-        summary_created = False
-        summary_written_text: str | None = None
-        summary_failed = False
-        run_dir_removed = False
-
-        # 2. Publish --report-out before writing summary.json (so if --report-out fails,
-        # summary.json records FAIL instead of stale PASS, and run_dir is retained).
-        if report_out is not None and not report_out_rejected:
-            text = build_report_text()
-            try:
-                write_report_atomic(report_out, text)
-                report_out_written_text = text
-            except Exception as e:
-                report_out_failed = True
-                err_msg = redact_secrets(f"failed writing --report-out {report_out}: {e}", active_secrets)
-                teardown_errors.append(err_msg)
-                ok = False
-                log(f"FAIL (teardown): {err_msg}")
-            absorb_deferred_signal("report writing")
-
-        # 3. Run work-directory cleanup BEFORE finalizing PASS (when not keeping workdir).
-        # If cleanup fails (e.g. PermissionError) or a signal arrives during cleanup, fail
-        # the run, retain/report the work directory, and rewrite reports to FAIL below.
-        ok = gate_ok and aborted_signum is None and not teardown_errors
-        if run_dir is not None and ok and not args.keep and not args.work_dir:
-            try:
-                shutil.rmtree(run_dir)
-                run_dir_removed = True
-            except Exception as e:
-                err_msg = redact_secrets(f"failed removing work dir {run_dir}: {e}", active_secrets)
-                teardown_errors.append(err_msg)
-                ok = False
-                log(f"FAIL (teardown): {err_msg}")
-            absorb_deferred_signal("cleanup")
-
-        # 4. Write summary.json (if run_dir is retained) and converge both summary.json
-        # and --report-out so any failure or deferred signal during cleanup or report
-        # writing is reflected as status="FAIL" (with cancelled=true on signal).
-        for _ in range(3):
-            absorb_deferred_signal("teardown")
-            text = build_report_text()
-            changed = False
-
-            if run_dir is not None and not run_dir_removed and not summary_failed and run_dir.exists():
-                if summary_written_text != text:
-                    summary_path = run_dir / "summary.json"
+            def write_summary() -> None:
+                nonlocal summary_written_text, summary_failed
+                if run_wd is None or run_dir_removed or summary_failed:
+                    return
+                for _ in range(3):
+                    text = build_report_text()
+                    if summary_written_text == text:
+                        return
                     try:
-                        if not summary_created:
-                            with open_exclusive_private(summary_path, "w", 0o600) as f:
-                                f.write(text)
-                                f.flush()
-                                os.fsync(f.fileno())
-                            summary_created = True
+                        if summary_written_text is None:
+                            run_wd.write_new("summary.json", text.encode("utf-8"))
                         else:
-                            write_report_atomic(summary_path, text)
+                            run_wd.write_atomic("summary.json", text)
                         summary_written_text = text
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001
                         summary_failed = True
-                        err_msg = redact_secrets(f"failed writing summary.json: {e}", active_secrets)
-                        teardown_errors.append(err_msg)
-                        ok = False
-                        log(f"FAIL (teardown): {err_msg}")
-                        changed = True
-                    if absorb_deferred_signal("summary writing"):
-                        changed = True
+                        add_teardown_error(f"failed writing summary.json: {e}")
+                        return
+                    absorb("summary writing")
 
-            text = build_report_text()
-            if report_out is not None and not report_out_rejected and not report_out_failed:
-                if report_out_written_text != text:
+            # 2. Stage (do NOT publish) a PASS --report-out before the destructive cleanup,
+            #    so an unwritable destination still fails the run with the work dir retained.
+            ok = compute_ok()
+            if want_report and ok:
+                try:
+                    staged = stage_report(report_out, build_report_text())  # type: ignore[arg-type]
+                except Exception as e:  # noqa: BLE001
+                    report_out_failed = True
+                    add_teardown_error(f"failed writing --report-out {report_out}: {e}")
+                absorb("report staging")
+
+            # 3. Work-dir cleanup (pinned identity; refuses a swapped directory).
+            ok = compute_ok()
+            if run_wd is not None and ok and not args.keep and not args.work_dir:
+                try:
+                    run_wd.remove_tree()
+                    run_dir_removed = True
+                except Exception as e:  # noqa: BLE001
+                    add_teardown_error(f"failed removing work dir {run_wd.path}: {e}")
+                absorb("cleanup")
+
+            # 4. summary.json in a retained work dir, converged with the verdict.
+            write_summary()
+
+            # 5. Publish --report-out exactly once, after every cleanup / summary / teardown
+            #    check: one os.replace() of a fully written + fsynced temp. A signal pending
+            #    at the commit point vetoes a PASS publication (the verdict is rebuilt as FAIL).
+            if want_report and not report_out_failed:
+                for _ in range(4):
+                    absorb("report publication")
+                    write_summary()
+                    text = build_report_text()
+                    verdict_failed = not ok
                     try:
-                        write_report_atomic(report_out, text)
-                        report_out_written_text = text
-                    except Exception as e:
+                        if staged is None or staged.text != text:
+                            if staged is not None:
+                                staged.discard()
+                            staged = stage_report(report_out, text)  # type: ignore[arg-type]
+                        if staged.commit(may_commit=lambda: SHIELD.pending is None or verdict_failed):
+                            report_committed = True
+                            break
+                        staged = None
+                    except Exception as e:  # noqa: BLE001
+                        staged = None
                         report_out_failed = True
-                        err_msg = redact_secrets(f"failed writing --report-out {report_out}: {e}", active_secrets)
-                        teardown_errors.append(err_msg)
-                        ok = False
-                        log(f"FAIL (teardown): {err_msg}")
-                        changed = True
-                    if absorb_deferred_signal("report writing"):
-                        changed = True
+                        add_teardown_error(f"failed writing --report-out {report_out}: {e}")
+                        write_summary()
+                        break
+            if staged is not None and not staged.committed:
+                staged.discard()
 
-            if not changed and build_report_text() == text:
-                break
+            # 6. Signals after the verdict is final.
+            if report_committed:
+                late = SHIELD.take_pending()
+                if late is not None:
+                    log(f"signal {late} arrived after --report-out was published "
+                        f"({'PASS' if ok else 'FAIL'}); verdict and exit status left unchanged")
+            elif absorb("teardown"):
+                write_summary()
+                ok = compute_ok()
 
-        if run_dir is not None and not run_dir_removed:
-            log(f"work dir kept: {run_dir}")
+            if run_wd is not None and not run_dir_removed:
+                log(f"work dir kept: {run_wd.path}")
+            for d in (run_wd, run_wd.parent if run_wd is not None else None):
+                if d is not None:
+                    try:
+                        d.close()
+                    except OSError:
+                        pass
 
-        # Final deferred-signal check before restoring original signal handlers.
-        if absorb_deferred_signal("teardown"):
-            final_text = build_report_text()
-            if run_dir is not None and not run_dir_removed and not summary_failed and run_dir.exists():
+        finally:
+            # 7. Restore the original signal handlers.
+            for s, h in old_handlers.items():
                 try:
-                    write_report_atomic(run_dir / "summary.json", final_text)
-                except Exception:
+                    signal.signal(s, h)
+                except (OSError, ValueError):
                     pass
-            if report_out is not None and not report_out_rejected and not report_out_failed:
-                try:
-                    write_report_atomic(report_out, final_text)
-                except Exception:
-                    pass
-
-        ok = gate_ok and aborted_signum is None and not teardown_errors
-
-        # 5. Restore original signal handlers.
-        for s, h in old.items():
-            try:
-                signal.signal(s, h)
-            except (OSError, ValueError):
-                pass
+            SHIELD.reset()
 
     if aborted_signum is not None:
         return 128 + aborted_signum
     if ok:
-        log(f"PASS {GATE}: cordon, uncordon and drain (PDB 429, DaemonSet skip, rescheduling) green "
-            f"on release rustkube-server-single + rustkube agent with kubectl {KUBECTL_VERSION}")
+        signoff, blockers = gate_signoff(slot_results, versions)
+        scope = ("counts for gate sign-off (all skew slots)" if signoff
+                 else "PARTIAL run, does NOT count for gate sign-off: " + "; ".join(blockers))
+        log(f"PASS {GATE}: cordon, uncordon and drain (PDB 429, DaemonSet skip, graceful termination, "
+            f"rescheduling) green on release rustkube-server-single + rustkube agent with kubectl "
+            + ", ".join(f"{r['kubectl']} ({r['role']})" for r in slot_results) + f"; {scope}")
         return 0
     return 1
 

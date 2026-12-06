@@ -6,17 +6,22 @@
 # `rustkube` for `rustkube agent`), starts a real two-node cluster from them
 # (control plane + node `rk-drain-cp`, plus a worker `rk-drain-worker` that
 # joins through CSR TLS bootstrap) and drives it with the real, unmodified,
-# SHA256-pinned `kubectl v1.37.3`: cordon / uncordon, `pods/eviction` 429
-# under a blocking PodDisruptionBudget, and
-# `drain --ignore-daemonsets --delete-emptydir-data` (DaemonSet Pod skipped,
+# SHA256-pinned `kubectl` of EVERY skew slot in
+# tools/kubectl-skew-harness/versions.json (n-1 1.36, n 1.37, n+1 1.38; a fresh
+# cluster per slot, each validated against its own pinned client version):
+# cordon / uncordon, `pods/eviction` 429 under a blocking PodDisruptionBudget,
+# and `drain --ignore-daemonsets --delete-emptydir-data` (DaemonSet Pod skipped,
+# a positive-grace Pod observed Terminating while drain waits for its removal,
 # evicted Pods rescheduled onto the other node). See the docstring of
-# test_kubectl_drain_cordon.py for every exit criterion.
+# test_kubectl_drain_cordon.py for every exit criterion. Gate sign-off needs
+# `"counts_for_gate": true` in the --report-out JSON (all slots run and PASS);
+# `--slot 1.37` / `--slots ...` subsets are for development only.
 #
 # Unprivileged: both nodes use the in-memory container runtime.
 #
 # Environment knobs:
 #   RK_DRAIN_CORDON_BIN_DIR=<dir>  Use pre-built release binaries from <dir> (skips cargo)
-#   SKEW_HARNESS_CACHE=<dir>       Pinned kubectl cache directory
+#   SKEW_HARNESS_CACHE=<dir>       Pinned kubectl cache directory (all three slots)
 #
 # The gate only uses always-on checks, so it is also run with
 # `PYTHONOPTIMIZE=1 tools/kubectl-drain-cordon/run.sh`.
