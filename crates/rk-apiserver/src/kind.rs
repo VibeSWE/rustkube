@@ -1375,6 +1375,28 @@ fn csr_preserve_conditions(
         .extend(csr_conditions_of(old, type_).cloned());
 }
 
+/// Stamps missing/zero `lastUpdateTime` and `lastTransitionTime` on newly
+/// written CSR conditions (upstream `csrApprovalStrategy` / `csrStatusStrategy`
+/// `PrepareForUpdate`), preventing omitted timestamps from persisting as Go's
+/// zero time (`0001-01-01T00:00:00Z`) which the CSR cleaner treats as ancient.
+fn stamp_csr_condition_timestamps(
+    conditions: &mut [rk_api_certificates::CertificateSigningRequestCondition],
+    old: &CertificateSigningRequest,
+    now: rk_api_meta::Time,
+) {
+    for c in conditions {
+        if c.last_update_time.is_zero() {
+            c.last_update_time = now;
+        }
+        if c.last_transition_time.is_zero() {
+            let prev_same_status = old.status.conditions.iter().find(|o| {
+                o.type_ == c.type_ && o.status == c.status && !o.last_transition_time.is_zero()
+            });
+            c.last_transition_time = prev_same_status.map_or(now, |o| o.last_transition_time);
+        }
+    }
+}
+
 /// Upstream `validateConditions` (+ `validateCertificateSigningRequestOptions`
 /// status checks shared by create, `/status` and `/approval`).
 fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
@@ -1531,18 +1553,28 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
 
     /// `csrStatusStrategy.PrepareForUpdate`: everything but `status` is kept;
     /// the Approved / Denied conditions can only change through `/approval`.
+    /// Any condition with a missing/zero `lastUpdateTime` or
+    /// `lastTransitionTime` is stamped with the current UTC time.
     fn adopt_status(&mut self, new: &Self) {
         let old = self.clone();
         self.status.clone_from(&new.status);
+        let now = rk_api_meta::Time::from_system_time(std::time::SystemTime::now())
+            .truncate_to_seconds();
+        stamp_csr_condition_timestamps(&mut self.status.conditions, &old, now);
         csr_preserve_conditions(self, &old, CSR_APPROVED);
         csr_preserve_conditions(self, &old, CSR_DENIED);
     }
 
     /// `csrApprovalStrategy.PrepareForUpdate`: only the conditions change
-    /// (the certificate and the `Failed` condition are kept).
+    /// (the certificate and the `Failed` condition are kept). Any condition
+    /// with a missing/zero `lastUpdateTime` or `lastTransitionTime` is stamped
+    /// with the current UTC time.
     fn adopt_approval(&mut self, new: &Self) {
         let old = self.clone();
         self.status.conditions.clone_from(&new.status.conditions);
+        let now = rk_api_meta::Time::from_system_time(std::time::SystemTime::now())
+            .truncate_to_seconds();
+        stamp_csr_condition_timestamps(&mut self.status.conditions, &old, now);
         csr_preserve_conditions(self, &old, CSR_FAILED);
     }
 

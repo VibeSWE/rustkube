@@ -347,3 +347,140 @@ fn node_restriction_sees_the_owner_node_of_a_mirror_pod() {
         "{b}"
     );
 }
+
+/// R3a P1-5 (apiserver side): CSR `/approval` and `/status` writes that omit
+/// `lastUpdateTime` (or `lastTransitionTime`) must stamp a current non-zero
+/// UTC timestamp instead of persisting Go's year-one zero time, while
+/// preserving explicit caller-provided timestamps.
+#[test]
+fn r3a_p1_5_approval_and_status_stamp_missing_last_update_time() {
+    let api = api();
+    let (csr, _) = new_csr(&api, "stamp-times");
+
+    let before_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 2;
+
+    // 1. PUT /approval with omitted lastUpdateTime & lastTransitionTime.
+    let (code, approved_resp) = put_as(
+        &api,
+        "approver-exact",
+        &format!("{CSRS}/stamp-times/approval"),
+        &approved(csr),
+    );
+    assert_eq!(code, 200, "{approved_resp}");
+
+    let after_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 2;
+
+    // Verify both the PUT response and a fresh GET carry stamped non-zero times.
+    let (_, fetched) = json_of(call(
+        &api,
+        Method::Get,
+        &format!("{CSRS}/stamp-times"),
+        &Value::Null,
+    ));
+    for (label, doc) in [
+        ("approval PUT response", &approved_resp),
+        ("GET after approval", &fetched),
+    ] {
+        let cond = &doc["status"]["conditions"][0];
+        assert_eq!(cond["type"], "Approved", "{label}: {doc}");
+        let lut_str = cond["lastUpdateTime"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: lastUpdateTime must be stamped: {doc}"));
+        let ltt_str = cond["lastTransitionTime"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: lastTransitionTime must be stamped: {doc}"));
+        let lut = rk_api_meta::Time::parse(lut_str).expect("valid RFC3339 lastUpdateTime");
+        let ltt = rk_api_meta::Time::parse(ltt_str).expect("valid RFC3339 lastTransitionTime");
+        assert!(!lut.is_zero(), "{label}: lastUpdateTime must not be zero");
+        assert!(
+            !ltt.is_zero(),
+            "{label}: lastTransitionTime must not be zero"
+        );
+        assert!(
+            (before_unix..=after_unix).contains(&lut.unix_seconds()),
+            "{label}: lastUpdateTime {lut_str} outside [{before_unix}, {after_unix}]"
+        );
+        assert!(
+            (before_unix..=after_unix).contains(&ltt.unix_seconds()),
+            "{label}: lastTransitionTime {ltt_str} outside [{before_unix}, {after_unix}]"
+        );
+    }
+
+    // 2. PUT /status adding Failed=True with omitted lastUpdateTime & lastTransitionTime.
+    let mut with_failed = fetched.clone();
+    with_failed["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "SignerFailure",
+            "message": "failed without timestamps",
+        }));
+    let (code, status_resp) = put_as(
+        &api,
+        "signer-exact",
+        &format!("{CSRS}/stamp-times/status"),
+        &with_failed,
+    );
+    assert_eq!(code, 200, "{status_resp}");
+    let (_, fetched2) = json_of(call(
+        &api,
+        Method::Get,
+        &format!("{CSRS}/stamp-times"),
+        &Value::Null,
+    ));
+    let failed_cond = fetched2["status"]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Failed")
+        .expect("Failed condition persisted");
+    let failed_lut = rk_api_meta::Time::parse(
+        failed_cond["lastUpdateTime"]
+            .as_str()
+            .expect("Failed lastUpdateTime must be stamped"),
+    )
+    .expect("valid RFC3339");
+    let failed_ltt = rk_api_meta::Time::parse(
+        failed_cond["lastTransitionTime"]
+            .as_str()
+            .expect("Failed lastTransitionTime must be stamped"),
+    )
+    .expect("valid RFC3339");
+    assert!(!failed_lut.is_zero());
+    assert!(!failed_ltt.is_zero());
+    assert!(failed_lut.unix_seconds() >= before_unix);
+
+    // 3. Explicit non-zero timestamps are preserved verbatim.
+    let (csr_explicit, _) = new_csr(&api, "explicit-times");
+    let explicit = "2025-02-03T04:05:06Z";
+    let mut body = csr_explicit;
+    body["status"]["conditions"] = json!([{
+        "type": "Approved",
+        "status": "True",
+        "reason": "Manual",
+        "lastUpdateTime": explicit,
+        "lastTransitionTime": explicit,
+    }]);
+    let (code, resp) = put_as(
+        &api,
+        "approver-exact",
+        &format!("{CSRS}/explicit-times/approval"),
+        &body,
+    );
+    assert_eq!(code, 200, "{resp}");
+    assert_eq!(resp["status"]["conditions"][0]["lastUpdateTime"], explicit);
+    assert_eq!(
+        resp["status"]["conditions"][0]["lastTransitionTime"],
+        explicit
+    );
+}
