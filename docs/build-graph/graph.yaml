@@ -1985,7 +1985,7 @@
   title: APIService aggregation layer
   phase: 2
   track: '02'
-  status: todo
+  status: done
   reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): apiregistration.k8s.io/v1 is not in discovery."
   depends_on:
   - rk-apiserver-core
@@ -2147,7 +2147,7 @@
   title: One-way K3s to RustKube object mirror
   phase: 2
   track: ops
-  status: todo
+  status: done
   depends_on:
   - rk-client-remote
   - rk-informer
@@ -2287,7 +2287,7 @@
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
   phase: 2
   track: '06'
-  status: todo
+  status: done
   reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): the DaemonSet and StatefulSet controllers are not started (DaemonSet DESIRED 0, StatefulSet 0/1 with no pod after 20 s)."
   depends_on:
   - rk-controllers-core
