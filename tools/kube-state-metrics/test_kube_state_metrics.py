@@ -35,10 +35,20 @@ Phases:
      (checked on every poll: a single error fails the gate), and the KSM logs
      carry no reflector list/watch failures.
 
-Teardown always runs in `finally:`: created objects are deleted with UID
-preconditions (kubeconfig mode), cordons are undone, KSM and the owned server
-are stopped by process group, and the private work dir is removed. A dirty
-teardown fails the gate. A JSON report goes to `--report-out`.
+Both KSM instances read ONE immutable kubeconfig that the harness writes into
+its private work dir from the exact target the Python client validated
+(server URL, CA, client cert/key or token); proxy / exec / impersonation
+routing options are refused and proxy env vars are stripped from KSM.
+
+Teardown always runs in `finally:`: ambiguous creates are re-checked until a
+settle bound, created objects are deleted with UID preconditions (kubeconfig
+mode; namespaced objects and the namespace before cluster-scoped ones, so a
+claim is gone before its volume is awaited), cordons are undone, KSM and the
+owned server are stopped by process group (the leader stays unreaped until
+every group signal is sent), and the private work dir is removed through
+directory FDs. A dirty teardown fails the gate; SIGTERM/SIGINT during teardown
+is applied to the report (`interrupted`, exit 128+signum). A JSON report goes
+to `--report-out`.
 
 Verdicts never rely on Python `assert`, so the gate behaves identically under
 `python3 -O` / `-OO`.
@@ -51,6 +61,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime
+import errno
 import gzip
 import hashlib
 import http.client
@@ -96,8 +107,32 @@ VERDICT_EXIT = {
     "error": EXIT_ERROR,
     "refused": EXIT_REFUSED,
 }
+EXIT_SIGNAL_BASE = 128
 RUN_LABEL_KEY = "rustkube.io/gate-run"
 CLEAN_SIGTERM_RCS = (0, -int(signal.SIGTERM), 128 + int(signal.SIGTERM))
+# An ambiguous POST (lost response) can still commit until the API server's own
+# request timeout (60s upstream default) expires: absence only counts once this
+# long has passed since the POST was issued.
+CREATE_SETTLE_S = 75.0
+# Kubeconfig keys that would route or authenticate client-go differently from
+# the harness' own client: refused before anything is written.
+UNSUPPORTED_KUBECONFIG_KEYS = (
+    "proxy-url",
+    "tls-server-name",
+    "exec",
+    "auth-provider",
+    "tokenFile",
+    "username",
+    "password",
+    "as",
+    "as-uid",
+    "as-groups",
+    "as-user-extra",
+)
+# Environment client-go would consult for routing (the harness' client never does).
+KSM_STRIPPED_ENV = frozenset({"KUBECONFIG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
+PINNED_KUBECONFIG_NAME = "ksm.kubeconfig"
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 WORKDIR_PREFIX = "rk-ksm-"
 SERVER_BIN = "rustkube-server-single"
@@ -525,6 +560,15 @@ def build_ksm_argv(binary: str, kubeconfig: str, port: int, telemetry_port: int)
     ]
     validate_ksm_argv(argv)
     return argv
+
+
+def build_ksm_env(environ: dict[str, str] | Any) -> dict[str, str]:
+    """KSM's environment minus KUBECONFIG and every proxy variable client-go would honor.
+
+    The harness' own API client never uses an env proxy, so KSM must not either:
+    both reach exactly the server URL pinned in the materialized kubeconfig.
+    """
+    return {k: v for k, v in environ.items() if k.upper() not in KSM_STRIPPED_ENV}
 
 
 def validate_ksm_argv(argv: list[str]) -> None:
@@ -1380,7 +1424,19 @@ def _kc_single(text: str, key: str) -> str | None:
     return vals[0] if vals else None
 
 
+def _kc_has_key(text: str, key: str) -> bool:
+    """True if `key:` appears as a mapping key anywhere (with or without an inline value)."""
+    pat = re.compile(rf"""(?m)^[ \t-]*["']?{re.escape(key)}["']?[ \t]*:(?:[ \t]|$)""")
+    return bool(pat.search(text))
+
+
 def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
+    unsupported = [k for k in UNSUPPORTED_KUBECONFIG_KEYS if _kc_has_key(text, k)]
+    if unsupported:
+        raise GateError(
+            f"kubeconfig uses unsupported routing/auth options {unsupported}: kube-state-metrics (client-go) and "
+            "the harness client would reach the cluster differently; pass a plain single-cluster kubeconfig"
+        )
     server = _kc_single(text, "server")
     if not server:
         raise GateError("kubeconfig has no cluster server URL")
@@ -1469,6 +1525,47 @@ def build_ssl_context(info: KubeconfigInfo, tls_dir: pathlib.Path) -> ssl.SSLCon
     return ctx
 
 
+def render_pinned_kubeconfig(info: KubeconfigInfo) -> bytes:
+    """Single-cluster kubeconfig (JSON is valid YAML) carrying exactly the validated target.
+
+    Server URL, CA / insecure flag, client cert/key and token are materialized
+    inline, so client-go can neither re-resolve a context nor read other files.
+    """
+    name = "rk-ksm-pinned"
+    cluster: dict[str, Any] = {"server": info.server}
+    if info.insecure:
+        cluster["insecure-skip-tls-verify"] = True
+    elif info.ca_pem:
+        cluster["certificate-authority-data"] = base64.b64encode(info.ca_pem).decode("ascii")
+    user: dict[str, Any] = {}
+    if info.client_cert_pem or info.client_key_pem:
+        if not (info.client_cert_pem and info.client_key_pem):
+            raise GateError("kubeconfig has a client certificate without its key (or vice versa)")
+        user["client-certificate-data"] = base64.b64encode(info.client_cert_pem).decode("ascii")
+        user["client-key-data"] = base64.b64encode(info.client_key_pem).decode("ascii")
+    if info.token:
+        user["token"] = info.token
+    doc = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{"name": name, "cluster": cluster}],
+        "users": [{"name": name, "user": user}],
+        "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
+        "current-context": name,
+        "preferences": {},
+    }
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def materialize_pinned_kubeconfig(info: Any, target: Any) -> pathlib.Path:
+    """Write the immutable (0400) KSM kubeconfig into the pinned work dir via its FD."""
+    if info is None:
+        raise GateError("API client carries no validated kubeconfig target")
+    if not isinstance(target, PinnedWorkdir):
+        raise GateError(f"work dir {target!r} is not pinned: cannot materialize the KSM kubeconfig")
+    return write_pinned_file(target, PINNED_KUBECONFIG_NAME, render_pinned_kubeconfig(info), mode=0o400)
+
+
 class KubeApi:
     """Zero-dependency HTTPS client (mTLS or bearer token)."""
 
@@ -1479,12 +1576,15 @@ class KubeApi:
         ctx: ssl.SSLContext,
         token: str | None = None,
         base_path: str = "",
+        kubeconfig_info: KubeconfigInfo | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.ctx = ctx
         self.token = token
         self.base_path = _normalize_base_path(base_path)
+        # The exact validated target; KSM gets a kubeconfig materialized from it.
+        self.kubeconfig_info = kubeconfig_info
 
     def full_path(self, path: str) -> str:
         rel = path if path.startswith("/") else "/" + path
@@ -1603,6 +1703,7 @@ def _install_signal_handlers() -> Iterator[None]:
             return
         raise InterruptedBySignal(signum)
 
+    global _SIGNAL_DEFER_DEPTH
     _PENDING_SIGNAL = None
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
@@ -1611,9 +1712,60 @@ def _install_signal_handlers() -> Iterator[None]:
     try:
         yield
     finally:
-        _PENDING_SIGNAL = None
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
+        # A signal that lands while the handlers are being restored is kept
+        # pending (never raised here, never dropped): the caller applies it.
+        _SIGNAL_DEFER_DEPTH += 1
+        try:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+        finally:
+            _SIGNAL_DEFER_DEPTH -= 1
+
+
+def _take_pending_signal() -> int | None:
+    """Consume a SIGTERM/SIGINT that was deferred (e.g. during teardown)."""
+    global _PENDING_SIGNAL
+    sig = _PENDING_SIGNAL
+    _PENDING_SIGNAL = None
+    return sig
+
+
+def _peek_leader(proc: subprocess.Popen[Any]) -> tuple[bool, int | None]:
+    """`(exited, returncode)` of a child WITHOUT reaping it (`waitid(WNOWAIT)`).
+
+    An exited-but-unreaped leader is a zombie that still pins its PID and
+    therefore its process-group ID, so `killpg(proc.pid, ...)` stays safe.
+    `(True, None)` means it was reaped behind our back: its PGID may be reused.
+    """
+    if proc.returncode is not None:
+        return True, proc.returncode
+    try:
+        res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True, None
+    if res is None or res.si_pid == 0:
+        return False, None
+    rc = res.si_status if res.si_code == os.CLD_EXITED else -res.si_status
+    return True, rc
+
+
+def _wait_leader_exit(proc: subprocess.Popen[Any], timeout_s: float) -> bool:
+    """Wait up to `timeout_s` for the leader to exit, leaving it unreaped."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if _peek_leader(proc)[0]:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def _reap_leader(proc: subprocess.Popen[Any]) -> int | None:
+    """Final step only: reap the (already exited) leader so `returncode` is set."""
+    try:
+        return proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def stop_process_group(
@@ -1623,7 +1775,12 @@ def stop_process_group(
     require_alive: bool = False,
     require_graceful: bool = True,
 ) -> dict[str, Any]:
-    """SIGTERM the process group, SIGKILL after `grace_s`; always reaps.
+    """SIGTERM the process group, SIGKILL after `grace_s`; reaps the leader LAST.
+
+    The group leader is never reaped (`poll()`/`wait()`) before every group
+    signal (SIGTERM, SIGKILL, straggler SIGKILL) has been sent: a reaped
+    leader frees its PID, so `killpg(proc.pid, ...)` could hit an unrelated
+    group. A leader already reaped elsewhere is never signalled (`ok=False`).
 
     When `require_alive=True`, a process that already exited before SIGTERM
     fails the shutdown check (`ok=False`). When `require_graceful=True`
@@ -1633,9 +1790,22 @@ def stop_process_group(
     if proc is None:
         return {"stopped": True, "ok": True, "note": "never started"}
     out: dict[str, Any] = {"pid": proc.pid}
-    if proc.poll() is not None:
-        rc = proc.returncode
+    exited, peek_rc = _peek_leader(proc)
+    if exited and (proc.returncode is not None or peek_rc is None):
+        out.update(
+            stopped=True,
+            already_exited=True,
+            returncode=proc.returncode,
+            graceful=False,
+            group_signalled=False,
+            ok=False,
+            error="group leader was reaped before teardown: refusing to signal a possibly reused PGID",
+        )
+        return out
+    if exited:
+        # Unreaped zombie leader: its PGID is still pinned, so stragglers can be killed safely.
         _kill_group_quietly(proc.pid)
+        rc = _reap_leader(proc)
         out.update(stopped=True, already_exited=True, returncode=rc, graceful=False)
         if require_alive or rc != 0:
             out["ok"] = False
@@ -1647,15 +1817,12 @@ def stop_process_group(
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=grace_s)
+    if _wait_leader_exit(proc, grace_s):
         out["signal"] = "SIGTERM"
         out["graceful"] = True
-    except subprocess.TimeoutExpired:
+    else:
         _kill_group_quietly(proc.pid)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+        if not _wait_leader_exit(proc, 10):
             out.update(
                 stopped=False,
                 signal="SIGKILL",
@@ -1668,7 +1835,7 @@ def stop_process_group(
         out["signal"] = "SIGKILL"
         out["graceful"] = False
     _kill_group_quietly(proc.pid)
-    rc = proc.returncode
+    rc = _reap_leader(proc)
     out.update(stopped=True, returncode=rc)
     if out["signal"] == "SIGKILL":
         out["ok"] = not require_graceful
@@ -1700,6 +1867,8 @@ class PinnedWorkdir:
     parent_ino: int
     dev: int
     ino: int
+    # O_DIRECTORY|O_NOFOLLOW FD of the dir opened at creation (-1: reopen + verify).
+    fd: int = -1
 
 
 _MOUNT_OCTAL_RE = re.compile(rb"\\([0-7]{3})")
@@ -1733,25 +1902,120 @@ def has_mount_under(
 
 
 def make_workdir(base: str | None) -> PinnedWorkdir:
+    """Create the private 0700 `rk-ksm-*` work dir relative to an opened parent FD.
+
+    The returned pin keeps an `O_DIRECTORY|O_NOFOLLOW` FD of the created dir;
+    writes (`write_pinned_file`) and removal (`remove_workdir`) go through it.
+    """
     base_dir = pathlib.Path(base or tempfile.gettempdir())
     base_dir.mkdir(parents=True, exist_ok=True)
     parent = base_dir.resolve()
-    parent_st = os.lstat(parent)
-    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
-        raise GateError(f"work base {parent} is not a real directory")
-    path = pathlib.Path(tempfile.mkdtemp(prefix=WORKDIR_PREFIX, dir=str(parent)))
-    os.chmod(path, 0o700)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise GateError(f"created work dir {path} is not a real directory")
+    try:
+        pfd = os.open(parent, _DIR_OPEN_FLAGS)
+    except OSError as exc:
+        raise GateError(f"work base {parent} is not a real directory: {exc}") from exc
+    try:
+        parent_st = os.fstat(pfd)
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise GateError(f"work base {parent} is not a real directory")
+        name = ""
+        for _ in range(32):
+            candidate = f"{WORKDIR_PREFIX}{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=pfd)
+            except FileExistsError:
+                continue
+            name = candidate
+            break
+        if not name:
+            raise GateError(f"cannot create a unique {WORKDIR_PREFIX}* dir in {parent}")
+        fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=pfd)
+        try:
+            os.fchmod(fd, 0o700)
+            st = os.fstat(fd)
+            lst = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
+                raise GateError(f"created work dir {parent / name} changed under us")
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        os.close(pfd)
     return PinnedWorkdir(
-        path=path,
+        path=parent / name,
         parent_path=parent,
         parent_dev=parent_st.st_dev,
         parent_ino=parent_st.st_ino,
         dev=st.st_dev,
         ino=st.st_ino,
+        fd=fd,
     )
+
+
+def close_workdir_pin(target: Any) -> None:
+    if isinstance(target, PinnedWorkdir) and target.fd >= 0:
+        try:
+            os.close(target.fd)
+        except OSError:
+            pass
+
+
+def _open_pinned_dir(target: PinnedWorkdir) -> tuple[int, bool]:
+    """`(fd, owned)` of the pinned work dir, verified against its creation-time dev/ino."""
+    if target.fd >= 0:
+        cur = os.fstat(target.fd)
+        if (cur.st_dev, cur.st_ino) != (target.dev, target.ino):
+            raise GateError(f"work dir FD for {target.path} no longer matches its pinned dev/ino")
+        return target.fd, False
+    fd = os.open(target.path, _DIR_OPEN_FLAGS)
+    cur = os.fstat(fd)
+    if (cur.st_dev, cur.st_ino) != (target.dev, target.ino):
+        os.close(fd)
+        raise GateError(f"work dir {target.path} was replaced since creation")
+    return fd, True
+
+
+def write_pinned_file(target: PinnedWorkdir, name: str, data: bytes, mode: int = 0o400) -> pathlib.Path:
+    """Create `name` exclusively inside the pinned work dir via its FD (never via a path walk)."""
+    if "/" in name or name in ("", ".", ".."):
+        raise GateError(f"bad pinned file name {name!r}")
+    dfd, owned = _open_pinned_dir(target)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(name, flags, 0o600, dir_fd=dfd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.fchmod(fh.fileno(), mode)
+    finally:
+        if owned:
+            os.close(dfd)
+    return target.path / name
+
+
+def _rmtree_contents_fd(dfd: int, dev: int) -> None:
+    """Remove everything inside the directory open at `dfd`, strictly via `dir_fd`.
+
+    Never follows symlinks, never crosses onto another device (mountpoint),
+    and re-verifies each subdirectory's dev/ino after opening it.
+    """
+    for name in os.listdir(dfd):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_dev != dev:
+                raise OSError(errno.EXDEV, f"refusing to cross a mountpoint at {name!r}")
+            sub = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
+            try:
+                sst = os.fstat(sub)
+                if (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
+                    raise OSError(errno.ESTALE, f"{name!r} was replaced during removal")
+                _rmtree_contents_fd(sub, dev)
+            finally:
+                os.close(sub)
+            os.rmdir(name, dir_fd=dfd)
+        else:
+            os.unlink(name, dir_fd=dfd)
 
 
 def remove_workdir(
@@ -1759,6 +2023,14 @@ def remove_workdir(
     *,
     mounts_path: pathlib.Path = pathlib.Path("/proc/self/mounts"),
 ) -> dict[str, Any]:
+    """Remove the pinned work dir through directory FDs (never a path-based rmtree).
+
+    The parent is opened and checked against its pinned dev/ino, the work dir
+    is opened `O_NOFOLLOW` relative to it and checked against its creation-time
+    dev/ino and parent containment (`..`), mounts are scanned, the contents are
+    unlinked via `dir_fd` without crossing devices, and the (now empty) entry
+    is only unlinked from the parent if it is still the pinned directory.
+    """
     if target is None:
         return {"removed": True, "ok": True, "note": "never created"}
     if not isinstance(target, PinnedWorkdir):
@@ -1766,34 +2038,59 @@ def remove_workdir(
     path = target.path
     if not path.name.startswith(WORKDIR_PREFIX) or path.parent != target.parent_path:
         return {"removed": False, "ok": False, "error": f"refusing to remove {path}: not a {WORKDIR_PREFIX}* dir"}
+    name = path.name
+
+    def refuse(msg: str) -> dict[str, Any]:
+        return {"removed": False, "ok": False, "path": str(path), "error": msg}
+
     try:
-        pst = os.lstat(target.parent_path)
+        pfd = os.open(target.parent_path, _DIR_OPEN_FLAGS)
     except OSError as exc:
-        return {"removed": False, "ok": False, "error": f"cannot lstat parent {target.parent_path}: {exc}"}
-    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
-        return {"removed": False, "ok": False, "error": f"work dir parent {target.parent_path} is no longer a directory"}
-    if (pst.st_dev, pst.st_ino) != (target.parent_dev, target.parent_ino):
-        return {"removed": False, "ok": False, "error": f"work dir parent {target.parent_path} changed identity (dev/ino)"}
+        return refuse(f"work dir parent {target.parent_path} is no longer a directory: {exc}")
+    wfd = -1
     try:
-        st = os.lstat(path)
-    except OSError as exc:
-        return {"removed": False, "ok": False, "error": f"cannot lstat work dir {path}: {exc}"}
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return {"removed": False, "ok": False, "error": f"refusing to remove {path}: symlink or non-directory"}
-    if (st.st_dev, st.st_ino) != (target.dev, target.ino):
-        return {"removed": False, "ok": False, "error": f"refusing to remove {path}: dev/ino replaced since creation"}
-    try:
-        if has_mount_under(path, mounts_path=mounts_path):
-            return {"removed": False, "ok": False, "error": f"refusing to remove {path}: active mount under work dir"}
-    except OSError as exc:
-        return {"removed": False, "ok": False, "error": f"cannot inspect {mounts_path}: {exc}"}
-    try:
-        shutil.rmtree(path)
-    except OSError as exc:
-        return {"removed": False, "ok": False, "path": str(path), "error": f"rmtree {path} failed: {exc}"}
-    if os.path.lexists(path):
-        return {"removed": False, "ok": False, "path": str(path), "error": f"work dir {path} still exists after rmtree"}
-    return {"removed": True, "ok": True, "path": str(path)}
+        pst = os.fstat(pfd)
+        if (pst.st_dev, pst.st_ino) != (target.parent_dev, target.parent_ino):
+            return refuse(f"work dir parent {target.parent_path} changed identity (dev/ino)")
+        try:
+            wfd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=pfd)
+        except OSError as exc:
+            return refuse(f"refusing to remove {path}: symlink, non-directory or missing ({exc})")
+        st = os.fstat(wfd)
+        if (st.st_dev, st.st_ino) != (target.dev, target.ino):
+            return refuse(f"refusing to remove {path}: dev/ino replaced since creation")
+        up = os.stat("..", dir_fd=wfd, follow_symlinks=False)
+        if (up.st_dev, up.st_ino) != (pst.st_dev, pst.st_ino):
+            return refuse(f"refusing to remove {path}: no longer contained in {target.parent_path}")
+        try:
+            if has_mount_under(path, mounts_path=mounts_path):
+                return refuse(f"refusing to remove {path}: active mount under work dir")
+        except OSError as exc:
+            return refuse(f"cannot inspect {mounts_path}: {exc}")
+        try:
+            _rmtree_contents_fd(wfd, target.dev)
+        except OSError as exc:
+            return refuse(f"rmtree {path} failed: {exc}")
+        try:
+            final = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except OSError as exc:
+            return refuse(f"work dir entry {path} vanished during removal: {exc}")
+        if (final.st_dev, final.st_ino) != (target.dev, target.ino):
+            return refuse(f"refusing to unlink {path}: entry was replaced during removal")
+        try:
+            os.rmdir(name, dir_fd=pfd)
+        except OSError as exc:
+            return refuse(f"rmtree {path} failed: {exc}")
+        try:
+            os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            close_workdir_pin(target)
+            return {"removed": True, "ok": True, "path": str(path)}
+        return refuse(f"work dir {path} still exists after rmtree")
+    finally:
+        if wfd >= 0:
+            os.close(wfd)
+        os.close(pfd)
 
 
 def _create_exclusive_file(
@@ -2172,9 +2469,10 @@ def start_owned_server(
     try:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            exited, rc = _peek_leader(proc)  # never reap here: teardown signals the group first
+            if exited:
                 raise VerificationError(
-                    f"{SERVER_BIN} exited rc={proc.returncode} before writing its kubeconfig:\n{read_tail(log_path, 4096)}"
+                    f"{SERVER_BIN} exited rc={rc} before writing its kubeconfig:\n{read_tail(log_path, 4096)}"
                 )
             try:
                 text = kubeconfig.read_text(encoding="utf-8")
@@ -2209,7 +2507,8 @@ class KsmProcess:
         self.log_path = log_path
 
     def alive(self) -> bool:
-        return self.proc.poll() is None
+        # Non-reaping liveness check: the leader must stay unreaped until teardown signalled its group.
+        return not _peek_leader(self.proc)[0]
 
     def _get(self, url: str) -> str:
         # Loopback scrape: never through an HTTP(S)_PROXY from the environment.
@@ -2249,7 +2548,7 @@ def start_ksm_process(
     port, tport = pick_free_ports(2)
     argv = build_ksm_argv(str(binary), str(kubeconfig), port, tport)
     log_path = workdir / f"ksm-{label}.log"
-    env = {k: v for k, v in os.environ.items() if k not in ("KUBECONFIG",)}
+    env = build_ksm_env(os.environ)
     registered = False
     with open(log_path, "ab") as log_fh:
         with _defer_signals():
@@ -2265,7 +2564,7 @@ def start_ksm_process(
         while time.monotonic() < deadline:
             if not ksm.alive():
                 raise VerificationError(
-                    f"kube-state-metrics ({label}) exited rc={proc.returncode}:\n{read_tail(log_path, 4096)}"
+                    f"kube-state-metrics ({label}) exited rc={_peek_leader(proc)[1]}:\n{read_tail(log_path, 4096)}"
                 )
             try:
                 ksm.scrape_telemetry()
@@ -2303,6 +2602,7 @@ class GateConfig:
     converge_timeout: float = 90.0
     poll_interval: float = 0.5
     run_token: str | None = None
+    create_settle_timeout: float = CREATE_SETTLE_S
 
 
 class RealDeps:
@@ -2373,7 +2673,7 @@ class RealDeps:
         return stop_process_group(server.proc, grace_s=20.0, require_alive=True, require_graceful=True)
 
     def server_alive(self, server: OwnedServer) -> bool:
-        return server.proc.poll() is None
+        return not _peek_leader(server.proc)[0]
 
     def server_log(self, server: OwnedServer) -> str:
         return read_tail(server.log_path, 4096)
@@ -2389,7 +2689,7 @@ class RealDeps:
                 f"refusing non-loopback API server {info.host!r} (pass --allow-non-loopback for a throwaway sandbox)"
             )
         ctx = build_ssl_context(info, workdir / "tls")
-        return KubeApi(info.host, info.port, ctx, info.token, base_path=info.base_path)
+        return KubeApi(info.host, info.port, ctx, info.token, base_path=info.base_path, kubeconfig_info=info)
 
     def make_csr_pem(self, workdir: pathlib.Path, common_name: str) -> str:
         openssl = shutil.which("openssl")
@@ -2444,6 +2744,9 @@ class CreateIntent:
     name: str
     namespace: str | None
     owner_label: tuple[str, str]
+    # Monotonic time the POST was issued: a 404 only proves "never created"
+    # once `create_settle_timeout` has passed since then.
+    issued_at: float = 0.0
 
 
 @dataclasses.dataclass
@@ -2624,14 +2927,32 @@ def _record_created(state: RunState, resource: str, name: str, namespace: str | 
     return rec
 
 
-def _reconcile_intent(api: Any, state: RunState, intent: CreateIntent) -> dict[str, Any]:
-    """Reconcile an ambiguous POST via GET using our run-unique ownership label."""
+INTENT_RESOLVED = ("not_created", "discovered_owned", "foreign_object_left_alone")
+
+
+def _reconcile_intent(
+    api: Any,
+    state: RunState,
+    intent: CreateIntent,
+    *,
+    now: float | None = None,
+    settle_s: float | None = None,
+) -> dict[str, Any]:
+    """Reconcile an ambiguous POST via GET using our run-unique ownership label.
+
+    A 404 only resolves the intent once `settle_s` has elapsed since the POST
+    was issued (`now >= issued_at + settle_s`): before that the POST may still
+    commit, so the intent stays pending for teardown to re-check.
+    """
     path = object_path(intent.resource, intent.name, intent.namespace)
     status, data = api.request("GET", path)
-    if status == 404:
+    if status == 404 and now is not None and settle_s is not None and now >= intent.issued_at + settle_s:
         if intent in state.pending_creates:
             state.pending_creates.remove(intent)
         return {"ok": True, "status": 404, "outcome": "not_created"}
+    if status == 404:
+        return {"ok": False, "status": 404, "outcome": "absent_unsettled",
+                "error": f"{intent.resource}/{intent.name} absent but its POST may still commit"}
     if _ok(status) and isinstance(data, dict):
         meta = data.get("metadata") or {}
         labels = meta.get("labels") or {}
@@ -2676,12 +2997,17 @@ def _update_status(api: Any, state: RunState, obj: SeedObject, cur_obj: dict[str
     return data
 
 
-def _create(api: Any, state: RunState, obj: SeedObject) -> dict[str, Any]:
+def _create(
+    api: Any,
+    state: RunState,
+    obj: SeedObject,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
     labels = (obj.body.get("metadata") or {}).get("labels") or {}
     owner_val = labels.get(RUN_LABEL_KEY)
     if not isinstance(owner_val, str) or not owner_val:
         raise GateError(f"create {obj.resource}/{obj.name}: missing ownership label {RUN_LABEL_KEY}")
-    intent = CreateIntent(obj.resource, obj.name, obj.namespace, (RUN_LABEL_KEY, owner_val))
+    intent = CreateIntent(obj.resource, obj.name, obj.namespace, (RUN_LABEL_KEY, owner_val), issued_at=clock())
     state.pending_creates.append(intent)
     try:
         status, data = api.request("POST", collection_path(obj.resource, obj.namespace), obj.body)
@@ -2856,6 +3182,54 @@ def _delete_and_confirm(
         return {"ok": False, "status": status, "error": api_message(data)}
 
 
+def _settle_intent(api: Any, deps: Any, cfg: GateConfig, state: RunState, intent: CreateIntent) -> dict[str, Any]:
+    """Re-check an ambiguous create until it resolves or its settle bound passes.
+
+    Resolves when the object shows up (ours -> recorded for UID-preconditioned
+    deletion; foreign -> left alone) or is still absent after
+    `create_settle_timeout` since the POST was issued. Anything else (GET
+    errors through the whole window) is reported unresolved: never assumed gone.
+    """
+    settle = cfg.create_settle_timeout
+    deadline = intent.issued_at + settle
+    checks = 0
+    last: dict[str, Any] = {}
+    while True:
+        now = deps.monotonic()
+        checks += 1
+        try:
+            last = _reconcile_intent(api, state, intent, now=now, settle_s=settle)
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            last = {"ok": False, "outcome": "check_failed", "error": f"reconcile GET failed: {exc}"}
+        if last.get("outcome") in INTENT_RESOLVED:
+            return {**last, "ok": True, "checks": checks}
+        if now >= deadline:
+            return {
+                "ok": False,
+                "outcome": "unresolved",
+                "checks": checks,
+                "settle_s": settle,
+                "error": (
+                    f"ambiguous create of {intent.resource}/{intent.name} unresolved after {settle:.0f}s "
+                    f"({last.get('error') or last.get('outcome')}): it may exist on the cluster"
+                ),
+            }
+        deps.sleep(cfg.poll_interval)
+
+
+def teardown_delete_order(created: list[CreatedObject]) -> list[CreatedObject]:
+    """Dependency order for deleting run-owned objects.
+
+    Namespaced objects first (a PVC must be gone before its bound PV can drop
+    `kubernetes.io/pv-protection`), then the namespace (cascade), then the other
+    cluster-scoped objects; each group in reverse creation order.
+    """
+    namespaced = [c for c in reversed(created) if c.namespace is not None]
+    namespaces = [c for c in reversed(created) if c.namespace is None and c.resource == "namespaces"]
+    cluster = [c for c in reversed(created) if c.namespace is None and c.resource != "namespaces"]
+    return namespaced + namespaces + cluster
+
+
 def _delete(api: Any, deps: Any, cfg: GateConfig, state: RunState, obj: SeedObject) -> None:
     rec = _find_created(state, obj.resource, obj.name, obj.namespace)
     if rec is None:
@@ -2930,6 +3304,12 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
             deps.sleep(cfg.poll_interval)
         report["target"]["identity"] = verify_rustkube_identity(data, versions["rustkube_identity"])
         report["target"]["mode"] = "owned-server" if state.owned else "kubeconfig"
+        # One immutable kubeconfig, materialized from the exact target the client
+        # above validated, is the only one either KSM instance ever reads.
+        target_info = getattr(api, "kubeconfig_info", None)
+        ksm_kubeconfig = materialize_pinned_kubeconfig(target_info, state.workdir_pin)
+        report["target"]["server"] = getattr(target_info, "server", None)
+        report["target"]["ksm_kubeconfig"] = str(ksm_kubeconfig)
         ph["detail"] = f"RustKube {report['target']['identity'].get('gitVersion')}"
 
         # Node to observe (and, on an owned server, to cordon/uncordon).
@@ -2960,7 +3340,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
     csr_pem = deps.make_csr_pem(state.workdir, f"{run.prefix}-csr")
     plan = build_seed_plan(run, node_name, csr_pem)
     current: dict[Any, Expectation] = {e.key: e for e in build_seed_expectations(plan, node_name)}
-    kubeconfig_for_ksm = pathlib.Path(state.server.kubeconfig) if state.owned else pathlib.Path(cfg.kubeconfig or "")
+    kubeconfig_for_ksm = ksm_kubeconfig
 
     def _register_ksm(ksm: Any) -> None:
         if ksm not in state.ksms:
@@ -2979,7 +3359,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
 
     with _Phase(report, deps, "seed (create) via watch") as ph:
         for obj in plan:
-            _create(api, state, obj)
+            _create(api, state, obj, deps.monotonic)
         _poll(deps, cfg, [ksm_watch], "waiting for created objects in /metrics", cfg.converge_timeout,
               _expect_probe(list(current.values())), expected_types)
         ph["detail"] = f"{len(plan)} objects, {len(current)} family samples"
@@ -3125,19 +3505,26 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
 
     if state.pending_creates and api_usable and not state.owned:
         for intent in list(state.pending_creates):
-            step(
+            rec = step(
                 f"reconcile {intent.resource}/{intent.name}",
-                lambda intent=intent: _reconcile_intent(state.api, state, intent),
+                lambda intent=intent: _settle_intent(state.api, deps, cfg, state, intent),
             )
+            if not rec["ok"]:
+                out.setdefault("unresolved_creates", []).append(
+                    {"resource": intent.resource, "name": intent.name, "namespace": intent.namespace}
+                )
     elif state.pending_creates and not state.owned and not api_usable:
         step(
             "reconcile pending creates",
             lambda: {"ok": False, "error": f"{len(state.pending_creates)} create intents could not be reconciled"},
         )
+        out["unresolved_creates"] = [
+            {"resource": i.resource, "name": i.name, "namespace": i.namespace} for i in state.pending_creates
+        ]
 
     if state.created and api_usable and not state.owned:
-        # Cluster-scoped objects one by one, then the namespace (cascades).
-        for rec in [c for c in reversed(state.created) if c.namespace is None]:
+        # Namespaced objects (claims!), then the namespace, then cluster-scoped objects (volumes).
+        for rec in teardown_delete_order(state.created):
             step(
                 f"delete {rec.resource}/{rec.name}",
                 lambda rec=rec: _delete_and_confirm(
@@ -3171,6 +3558,7 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
             any_proc_stop_failed = True
 
     if cfg.keep_workdir and state.workdir is not None:
+        close_workdir_pin(state.workdir_pin)
         out["steps"].append({"name": "keep work dir", "ok": True, "path": str(state.workdir)})
     elif any_proc_stop_failed and state.workdir_pin is not None:
         step(
@@ -3188,6 +3576,24 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
     return out
 
 
+def apply_interrupt(report: dict[str, Any], signum: int, during: str) -> None:
+    """Record a SIGTERM/SIGINT: never a pass, never counted, exit 128+signum."""
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = f"SIG{signum}"
+    first = not report.get("interrupted")
+    report["interrupted"] = True
+    report.setdefault("interrupted_signals", []).append({"signal": name, "signum": signum, "during": during})
+    if first:
+        report["interrupted_signal"] = name
+        report["exit_code"] = EXIT_SIGNAL_BASE + signum
+    if report.get("verdict") in (VERDICT_PASS, VERDICT_PREP_PASS):
+        report["verdict"] = "error"
+    report["counts_for_gate"] = False
+    report["errors"].append(f"interrupted by {name} ({signum}) during {during}")
+
+
 def run_gate(cfg: GateConfig, deps: Any = None) -> dict[str, Any]:
     deps = deps or RealDeps()
     report = new_report(cfg)
@@ -3199,9 +3605,7 @@ def run_gate(cfg: GateConfig, deps: Any = None) -> dict[str, Any]:
             _finalize_success_verdict(report)
         except (KeyboardInterrupt, InterruptedBySignal) as exc:
             report["verdict"] = "error"
-            report["counts_for_gate"] = False
-            report["interrupted"] = True
-            report["errors"].append(str(exc) or "interrupted")
+            apply_interrupt(report, getattr(exc, "signum", int(signal.SIGINT)), "run")
         except TargetRefusedError as exc:
             report["verdict"] = "refused"
             report["counts_for_gate"] = False
@@ -3219,15 +3623,20 @@ def run_gate(cfg: GateConfig, deps: Any = None) -> dict[str, Any]:
             report["counts_for_gate"] = False
             report["errors"].append(f"{type(exc).__name__}: {exc}")
         finally:
+            # SIGTERM/SIGINT during teardown is deferred (cleanup always completes)
+            # and kept pending; it is applied to the report below, never dropped.
             with _defer_signals(raise_pending=False):
                 report["teardown"] = teardown(cfg, deps, state)
-            if not report["teardown"]["ok"]:
-                report["errors"].append("teardown was not clean")
-                if report["verdict"] in (VERDICT_PASS, VERDICT_PREP_PASS):
-                    report["verdict"] = "fail"
-            if report["verdict"] != VERDICT_PASS:
-                report["counts_for_gate"] = False
-            report["duration_s"] = round(deps.monotonic() - t0, 3)
+                if not report["teardown"]["ok"]:
+                    report["errors"].append("teardown was not clean")
+                    if report["verdict"] in (VERDICT_PASS, VERDICT_PREP_PASS):
+                        report["verdict"] = "fail"
+                if report["verdict"] != VERDICT_PASS:
+                    report["counts_for_gate"] = False
+    sig = _take_pending_signal()
+    if sig is not None:
+        apply_interrupt(report, sig, "teardown")
+    report["duration_s"] = round(deps.monotonic() - t0, 3)
     return report
 
 
@@ -3336,7 +3745,11 @@ def main(argv: list[str] | None = None, deps: Any = None) -> int:
     if report["verdict"] == VERDICT_PREP_PASS:
         missing = ", ".join(report.get("missing_criteria") or [])
         extra = f" (counts_for_gate=false; missing: {missing})"
+    if report.get("interrupted"):
+        extra += f" (interrupted by {report.get('interrupted_signal')}; counts_for_gate=false)"
     log(f"verdict: {report['verdict'].upper()}{extra} in {report['duration_s']:.1f}s")
+    if report.get("interrupted"):
+        return int(report.get("exit_code") or EXIT_SIGNAL_BASE + int(signal.SIGTERM))
     return VERDICT_EXIT.get(report["verdict"], EXIT_ERROR)
 
 
