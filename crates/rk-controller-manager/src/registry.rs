@@ -195,6 +195,11 @@ pub(crate) type ChangeHookFn = dyn Fn(&[(u64, ResourceInfo)], &[(u64, ResourceIn
 /// Internal change hook.
 pub(crate) type ChangeHook = Arc<ChangeHookFn>;
 
+/// Dynamic discovery subresource lookup checking whether a `GroupVersionResource`
+/// advertises the `/scale` subresource
+/// (`pkg/controller/disruption/disruption.go:411-432`).
+pub type ScaleLookup = Arc<dyn Fn(&GroupVersionResource) -> Option<bool> + Send + Sync>;
+
 #[derive(Clone, Debug)]
 struct ResourceEntry {
     id: u64,
@@ -230,6 +235,8 @@ struct RegistryState {
     source: Option<DiscoverySource>,
     /// Why the last [`ResourceRegistry::refresh`] could not read `source`.
     source_error: Option<String>,
+    /// Optional live discovery check for `/scale` subresource advertisement.
+    scale_lookup: Option<ScaleLookup>,
     /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
     /// installation, which removes its `id` when dropped.
     hooks: Vec<(u64, StoredHook)>,
@@ -245,6 +252,7 @@ impl Default for RegistryState {
             discovery_error: None,
             source: None,
             source_error: None,
+            scale_lookup: None,
             hooks: Vec::new(),
             next_hook_id: 0,
         }
@@ -322,6 +330,7 @@ impl core::fmt::Debug for RegistryState {
             .field("discovery_error", &self.discovery_error)
             .field("source", &self.source.is_some())
             .field("source_error", &self.source_error)
+            .field("scale_lookup", &self.scale_lookup.is_some())
             .field("hooks", &self.hooks.len())
             .finish()
     }
@@ -698,6 +707,23 @@ impl ResourceRegistry {
             .collect()
     }
 
+    /// Installs a live discovery check reporting whether a `GroupVersionResource`
+    /// serves the `/scale` subresource.
+    pub fn set_scale_lookup(&self, lookup: ScaleLookup) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scale_lookup = Some(lookup);
+    }
+
+    /// Builder form of [`Self::set_scale_lookup`].
+    #[must_use]
+    pub fn with_scale_lookup(self, lookup: ScaleLookup) -> Self {
+        self.set_scale_lookup(lookup);
+        self
+    }
+
     /// Resolves `(apiVersion, kind)` (RESTMapper equivalent).
     #[must_use]
     pub fn lookup_kind(&self, api_version: &str, kind: &str) -> Option<ResourceInfo> {
@@ -709,6 +735,20 @@ impl ResourceRegistry {
             .iter()
             .find(|r| r.info.kind == kind && r.info.gvr.api_version() == api_version)
             .map(|r| r.info.clone())
+    }
+
+    /// Reports whether `gvr` advertises a `/scale` subresource in live
+    /// discovery (`None` when no scale lookup is attached).
+    #[must_use]
+    pub fn implements_scale(&self, gvr: &GroupVersionResource) -> Option<bool> {
+        let lookup = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scale_lookup
+            .clone();
+        lookup.and_then(|f| f(gvr))
     }
 }
 

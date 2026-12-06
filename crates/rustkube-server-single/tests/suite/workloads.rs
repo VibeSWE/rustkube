@@ -1038,3 +1038,325 @@ async fn revoked_controller_manager_binding_does_not_block_startup() {
     assert!(!has_taint(&n, TAINT_NOT_READY, "NoSchedule"), "{n}");
     h2.shutdown().await.unwrap();
 }
+
+/// A2-W2-6: shipped-server verification of:
+/// 1. CRD WITH `/scale`: Disruption resolves the CR `/scale` owner through
+///    PR #7 discovery + loopback JSON fallback (`expectedPods=4, desiredHealthy=2`).
+/// 2. CRD WITHOUT `/scale`: `set_scale_lookup` wired in `start_core_controllers`
+///    distinguishes missing `/scale` (`disruption.go:394-401`) and emits a
+///    `Warning/CalculateExpectedPodCountFailed` Event citing `does not implement
+///    the scale subresource`.
+/// 3. PDB `UnmanagedPods` Warning Events are deduplicated by `EventCorrelator`
+///    into one `core/v1` Event with `count >= 2` and `series == null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_w2_6_crd_scale_lookup_and_pdb_event_dedup_in_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&h);
+
+    // 1. CRD WITH `/scale`.
+    admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "widgets.example.com"},
+                "spec": {
+                    "group": "example.com",
+                    "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                    "scope": "Namespaced",
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "subresources": {
+                            "scale": {
+                                "specReplicasPath": ".spec.replicas",
+                                "statusReplicasPath": ".status.replicas"
+                            }
+                        },
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {"type": "object", "properties": {"replicas": {"type": "integer"}}},
+                                    "status": {"type": "object", "properties": {"replicas": {"type": "integer"}}}
+                                }
+                            }
+                        }
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // 2. CRD WITHOUT `/scale`.
+    admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "noscales.example.com"},
+                "spec": {
+                    "group": "example.com",
+                    "names": {"plural": "noscales", "singular": "noscale", "kind": "NoScale"},
+                    "scope": "Namespaced",
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "schema": {"openAPIV3Schema": {"type": "object"}}
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    until(
+        "example.com/v1 discovery serves widgets/scale and noscales",
+        || async {
+            let r = admin.get("/apis/example.com/v1").await;
+            if r.code != 200 {
+                return None;
+            }
+            let rs = r.json["resources"].as_array()?;
+            (rs.iter().any(|x| x["name"] == "widgets/scale")
+                && rs.iter().any(|x| x["name"] == "noscales"))
+            .then_some(())
+        },
+    )
+    .await;
+
+    let w_uid = admin
+        .post(
+            "/apis/example.com/v1/namespaces/default/widgets",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1"},
+                "spec": {"replicas": 4}
+            }),
+        )
+        .await
+        .expect(201)
+        .json["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ns_uid = admin
+        .post(
+            "/apis/example.com/v1/namespaces/default/noscales",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "NoScale",
+                "metadata": {"name": "ns1"}
+            }),
+        )
+        .await
+        .expect(201)
+        .json["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Pod + PDB for Widget (with /scale).
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "w1-pod",
+                    "labels": {"app": "w1"},
+                    "ownerReferences": [{
+                        "apiVersion": "example.com/v1",
+                        "kind": "Widget",
+                        "name": "w1",
+                        "uid": w_uid,
+                        "controller": true
+                    }]
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "w1-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "w1"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // Pod + PDB for NoScale (without /scale).
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "ns1-pod",
+                    "labels": {"app": "ns1"},
+                    "ownerReferences": [{
+                        "apiVersion": "example.com/v1",
+                        "kind": "NoScale",
+                        "name": "ns1",
+                        "uid": ns_uid,
+                        "controller": true
+                    }]
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "ns1-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "ns1"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // Unmanaged pod + PDB to verify EventCorrelator deduplication.
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "unm-pod", "labels": {"app": "unm-dedup"}},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "unm-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "unm-dedup"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    until("Disruption resolves Widget /scale", || async {
+        let r = admin
+            .get("/apis/policy/v1/namespaces/default/poddisruptionbudgets/w1-pdb")
+            .await
+            .expect(200)
+            .json;
+        let s = &r["status"];
+        (s["expectedPods"] == 4
+            && s["desiredHealthy"] == 2
+            && s["conditions"]
+                .as_array()
+                .is_some_and(|cs| cs.iter().any(|c| c["reason"] == "InsufficientPods")))
+        .then_some(())
+    })
+    .await;
+
+    until(
+        "Disruption reports NoScaleSubresource for NoScale CRD",
+        || async {
+            let evs = admin
+                .get("/api/v1/namespaces/default/events")
+                .await
+                .expect(200)
+                .json;
+            evs["items"].as_array()?.iter().find_map(|e| {
+                (e["involvedObject"]["name"] == "ns1-pdb"
+                    && e["reason"] == "CalculateExpectedPodCountFailed"
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("does not implement the scale subresource")))
+                .then_some(())
+            })
+        },
+    )
+    .await;
+
+    // Trigger a second sync on unm-pdb so EventCorrelator deduplicates to count >= 2.
+    until("first UnmanagedPods event recorded", || async {
+        let evs = admin
+            .get("/api/v1/namespaces/default/events")
+            .await
+            .expect(200)
+            .json;
+        evs["items"].as_array()?.iter().find_map(|e| {
+            (e["involvedObject"]["name"] == "unm-pdb" && e["reason"] == "UnmanagedPods")
+                .then_some(())
+        })
+    })
+    .await;
+    let mut pdb = admin
+        .get("/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb")
+        .await
+        .expect(200)
+        .json;
+    pdb["metadata"]["annotations"] = json!({"resync": "1"});
+    admin
+        .put(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb",
+            &pdb,
+        )
+        .await
+        .expect(200);
+    let ev = until("UnmanagedPods event deduplicated to count >= 2", || async {
+        let evs = admin
+            .get("/api/v1/namespaces/default/events")
+            .await
+            .expect(200)
+            .json;
+        let matching: Vec<&Value> = evs["items"]
+            .as_array()?
+            .iter()
+            .filter(|e| {
+                e["involvedObject"]["name"] == "unm-pdb"
+                    && e["reason"] == "UnmanagedPods"
+                    && e["type"] == "Warning"
+            })
+            .collect();
+        (matching.len() == 1 && matching[0]["count"].as_i64().unwrap_or(0) >= 2)
+            .then(|| matching[0].clone())
+    })
+    .await;
+    assert!(
+        ev["series"].is_null(),
+        "legacy Event must not set series: {ev}"
+    );
+
+    h.shutdown().await.unwrap();
+}
