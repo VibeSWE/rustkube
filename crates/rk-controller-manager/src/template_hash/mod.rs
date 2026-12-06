@@ -36,16 +36,11 @@
 //! `time.Unix(..).Local()`. The input is the template's wire JSON, which
 //! carries exactly the information the protobuf form does.
 //!
-//! Known inexact corners (both need state that is not in the object):
-//!
-//! * a non-null `metav1.Time` inside the template (`metadata.creationTimestamp`
-//!   / `deletionTimestamp` / `managedFields[].time`): upstream's `loc` field
-//!   points at the KCM process's `time.Local`, whose spew rendering depends
-//!   on the host time zone database and on whether the process has already
-//!   initialised it. `wall`/`ext` are exact; `loc` is rendered as an
-//!   uninitialised `Local`.
-//! * `managedFields[].fieldsV1`: upstream hashes the raw bytes as originally
-//!   sent; this renders their compact, key-sorted re-encoding.
+//! * `metav1.Time` (`time_proto.go:74`): `time.Unix(p.Seconds, 0).Local()`
+//!   drops sub-second nanos (`wall = 0`) and points `loc` at the initialised
+//!   UTC `time.Local` (`time/zoneinfo_unix.go:68`).
+//! * `managedFields[].fieldsV1` (`apimachinery/pkg/apis/meta/v1/helpers.go:297`):
+//!   upstream preserves the raw bytes verbatim from [`rk_api_meta::FieldsV1::raw`].
 
 mod quantity;
 #[rustfmt::skip]
@@ -53,8 +48,10 @@ mod spew_table;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
+
 use rk_api_core::PodTemplateSpec;
-use rk_api_meta::Time;
+use rk_api_meta::{FieldsV1, ObjectMeta, Time};
 use serde_json::{Map, Value};
 
 use crate::util::{fnv32a, safe_encode_string};
@@ -132,26 +129,64 @@ pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) ->
     safe_encode_string(&h.to_string())
 }
 
+/// Collects non-empty `FieldsV1::raw()` byte slices from `template` in exact
+/// Go struct traversal order (`metadata.managedFields`, then
+/// `spec.volumes[*].ephemeral.volumeClaimTemplate.metadata.managedFields`).
+fn collect_fields_v1_raws(template: &PodTemplateSpec) -> VecDeque<&[u8]> {
+    fn push_meta<'a>(meta: &'a ObjectMeta, out: &mut VecDeque<&'a [u8]>) {
+        for entry in &meta.managed_fields {
+            if let Some(raw) = entry
+                .fields_v1
+                .as_ref()
+                .map(FieldsV1::raw)
+                .filter(|r| !r.is_empty())
+            {
+                out.push_back(raw);
+            }
+        }
+    }
+    let mut out = VecDeque::new();
+    push_meta(&template.metadata, &mut out);
+    for vol in &template.spec.volumes {
+        if let Some(vct) = vol
+            .volume_source
+            .ephemeral
+            .as_deref()
+            .and_then(|e| e.volume_claim_template.as_deref())
+        {
+            push_meta(&vct.metadata, &mut out);
+        }
+    }
+    out
+}
+
 /// Appends upstream `dump.ForHash(*template)` for `template` to `out`.
 pub fn render(template: &PodTemplateSpec, out: &mut String) {
     let mut wire = Vec::new();
     let value: Option<Value> = rk_wire::encode_json(template, &mut wire)
         .ok()
         .and_then(|()| serde_json::from_slice(&wire).ok());
-    render_json(value.as_ref(), out);
+    let mut fields_v1_raws = collect_fields_v1_raws(template);
+    render_json(value.as_ref(), &mut fields_v1_raws, out);
 }
 
-/// [`render`] over the template's wire JSON.
-fn render_json(template: Option<&Value>, out: &mut String) {
+/// [`render`] over the template's wire JSON and preserved `FieldsV1::raw()` bytes.
+fn render_json(template: Option<&Value>, fields_v1_raws: &mut VecDeque<&[u8]>, out: &mut String) {
     out.push_str("(v1.PodTemplateSpec)");
     write_struct(
         out,
         &spew_table::CORE_V1_POD_TEMPLATE_SPEC,
         template.and_then(Value::as_object),
+        fields_v1_raws,
     );
 }
 
-fn write_struct(out: &mut String, msg: &Msg, obj: Option<&Map<String, Value>>) {
+fn write_struct(
+    out: &mut String,
+    msg: &Msg,
+    obj: Option<&Map<String, Value>>,
+    fields_v1_raws: &mut VecDeque<&[u8]>,
+) {
     out.push('{');
     for (i, f) in msg.fields.iter().enumerate() {
         if i > 0 {
@@ -165,23 +200,28 @@ fn write_struct(out: &mut String, msg: &Msg, obj: Option<&Map<String, Value>>) {
         if f.inline {
             // Embedded struct: its JSON members live in the parent object.
             if let Kind::Msg(m) = f.kind {
-                write_struct(out, m, obj);
+                write_struct(out, m, obj, fields_v1_raws);
             }
             continue;
         }
         let v = obj.and_then(|o| o.get(f.json)).filter(|v| !v.is_null());
-        write_field(out, f, v);
+        write_field(out, f, v, fields_v1_raws);
     }
     out.push('}');
 }
 
 /// The field's value after its `(type)` prefix.
-fn write_field(out: &mut String, f: &Field, v: Option<&Value>) {
+fn write_field(
+    out: &mut String,
+    f: &Field,
+    v: Option<&Value>,
+    fields_v1_raws: &mut VecDeque<&[u8]>,
+) {
     match f.shape {
-        Shape::Value => write_bare(out, f.kind, v),
+        Shape::Value => write_bare(out, f.kind, v, fields_v1_raws),
         Shape::Ptr => match v {
             None => out.push_str(NIL),
-            Some(v) => write_bare(out, f.kind, Some(v)),
+            Some(v) => write_bare(out, f.kind, Some(v), fields_v1_raws),
         },
         // Protobuf decoding never yields an empty non-nil list or map.
         Shape::List => match v.and_then(Value::as_array).filter(|a| !a.is_empty()) {
@@ -192,7 +232,12 @@ fn write_field(out: &mut String, f: &Field, v: Option<&Value>) {
                     if i > 0 {
                         out.push(' ');
                     }
-                    write_bare(out, f.kind, Some(item).filter(|v| !v.is_null()));
+                    write_bare(
+                        out,
+                        f.kind,
+                        Some(item).filter(|v| !v.is_null()),
+                        fields_v1_raws,
+                    );
                 }
                 out.push(']');
             }
@@ -209,7 +254,12 @@ fn write_field(out: &mut String, f: &Field, v: Option<&Value>) {
                     }
                     out.push_str(k);
                     out.push(':');
-                    write_bare(out, f.kind, Some(val).filter(|v| !v.is_null()));
+                    write_bare(
+                        out,
+                        f.kind,
+                        Some(val).filter(|v| !v.is_null()),
+                        fields_v1_raws,
+                    );
                 }
                 out.push(']');
             }
@@ -218,7 +268,12 @@ fn write_field(out: &mut String, f: &Field, v: Option<&Value>) {
 }
 
 /// A value without its type prefix (`None` = Go zero value).
-fn write_bare(out: &mut String, kind: Kind, v: Option<&Value>) {
+fn write_bare(
+    out: &mut String,
+    kind: Kind,
+    v: Option<&Value>,
+    fields_v1_raws: &mut VecDeque<&[u8]>,
+) {
     match kind {
         Kind::Str => out.push_str(v.and_then(Value::as_str).unwrap_or_default()),
         Kind::Bool => out.push_str(if v.and_then(Value::as_bool).unwrap_or(false) {
@@ -227,7 +282,7 @@ fn write_bare(out: &mut String, kind: Kind, v: Option<&Value>) {
             "false"
         }),
         Kind::Int => out.push_str(&v.and_then(Value::as_i64).unwrap_or(0).to_string()),
-        Kind::Msg(m) => write_struct(out, m, v.and_then(Value::as_object)),
+        Kind::Msg(m) => write_struct(out, m, v.and_then(Value::as_object), fields_v1_raws),
         // A non-pointer quantity always crosses protobuf as `String()`, which
         // is "0" for the zero value.
         Kind::Quantity => match v {
@@ -252,7 +307,14 @@ fn write_bare(out: &mut String, kind: Kind, v: Option<&Value>) {
         Kind::Time => write_time(out, v.and_then(Value::as_str)),
         Kind::FieldsV1 => {
             out.push_str("{Raw:([]uint8)");
-            match v.and_then(|v| serde_json::to_vec(v).ok()) {
+            let fallback;
+            let raw_bytes: Option<&[u8]> = if let Some(raw) = fields_v1_raws.pop_front() {
+                Some(raw)
+            } else {
+                fallback = v.and_then(|v| serde_json::to_vec(v).ok());
+                fallback.as_deref()
+            };
+            match raw_bytes {
                 None => out.push_str(NIL),
                 Some(raw) => {
                     out.push('[');
@@ -270,10 +332,11 @@ fn write_bare(out: &mut String, kind: Kind, v: Option<&Value>) {
     }
 }
 
-/// `metav1.Time` as decoded from protobuf (`time_proto.go` `Unmarshal`):
+/// `metav1.Time` as decoded from protobuf (`time_proto.go:74` `Unmarshal`):
 /// the zero time for an absent value, else
-/// `time.Unix(sec, nsec).Local()` = `{wall: nsec, ext: sec + 62135596800,
-/// loc: &localLoc}` (see the module docs for `loc`).
+/// `time.Unix(sec, int64(0)).Local()` = `{wall: 0, ext: sec + 62135596800,
+/// loc: &localLoc}` where `localLoc` is initialised to UTC (`name: "UTC"`,
+/// `time/zoneinfo_unix.go:68`).
 fn write_time(out: &mut String, rfc3339: Option<&str>) {
     let t = rfc3339
         .and_then(|s| Time::parse(s).ok())
@@ -282,11 +345,10 @@ fn write_time(out: &mut String, rfc3339: Option<&str>) {
     match t {
         None => out.push_str("0 ext:(int64)0 loc:(*time.Location)<nil>}}"),
         Some(t) => {
-            out.push_str(&t.nanos().to_string());
-            out.push_str(" ext:(int64)");
+            out.push_str("0 ext:(int64)");
             out.push_str(&t.unix_seconds().saturating_add(62_135_596_800).to_string());
             out.push_str(
-                " loc:(*time.Location){name:(string) zone:([]time.zone)<nil> \
+                " loc:(*time.Location){name:(string)UTC zone:([]time.zone)<nil> \
                  tx:([]time.zoneTrans)<nil> extend:(string) cacheStart:(int64)0 \
                  cacheEnd:(int64)0 cacheZone:(*time.zone)<nil>}}}",
             );

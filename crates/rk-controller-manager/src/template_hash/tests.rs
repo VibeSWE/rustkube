@@ -252,6 +252,90 @@ fn hash_label_changes_hash() {
     assert_ne!(compute_hash(&t, None), h);
 }
 
+/// W2-8 P2: non-null `metav1.Time` (`creationTimestamp`) renders Go's
+/// initialised UTC `time.Local` (`name:(string)UTC`) with `wall:(uint64)0`
+/// (`time_proto.go:74`, `time/zoneinfo_unix.go:68`).
+#[test]
+fn non_null_creation_timestamp_uses_initialized_utc_location() {
+    let cases = golden();
+    let d1_v2 = cases
+        .iter()
+        .find(|c| {
+            c["template"]["spec"]["containers"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|ct| ct["env"].as_array())
+                .and_then(|e| e.first())
+                .is_some_and(|e| e["name"] == "V" && e["value"] == "v2")
+        })
+        .expect("d1 V=v2 case in golden corpus");
+    let base = decode(&d1_v2["template"]);
+    assert_eq!(compute_hash(&base, None), "c9458ddd9");
+
+    let mut with_ts = base.clone();
+    with_ts.metadata.creation_timestamp = rk_api_meta::Time::parse("2020-01-01T00:00:00Z").unwrap();
+    let mut dump = String::new();
+    render(&with_ts, &mut dump);
+    assert!(
+        dump.contains(
+            "CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)63713433600 \
+             loc:(*time.Location){name:(string)UTC zone:([]time.zone)<nil> \
+             tx:([]time.zoneTrans)<nil> extend:(string) cacheStart:(int64)0 \
+             cacheEnd:(int64)0 cacheZone:(*time.zone)<nil>}}}"
+        ),
+        "unexpected CreationTimestamp dump: {dump}"
+    );
+    assert_eq!(compute_hash(&with_ts, None), "78cb76687f");
+
+    // Protobuf `Time.Unmarshal` drops sub-second nanos (`time_proto.go:74`).
+    let mut with_nanos = base;
+    with_nanos.metadata.creation_timestamp =
+        rk_api_meta::Time::parse("2020-01-01T00:00:00.123456Z").unwrap();
+    assert_eq!(compute_hash(&with_nanos, None), "78cb76687f");
+}
+
+/// W2-8 P2: `FieldsV1` preserves verbatim `FieldsV1::raw()` bytes rather than
+/// re-sorting keys (`apimachinery/pkg/apis/meta/v1/helpers.go:297`).
+#[test]
+fn fields_v1_preserves_raw_byte_order() {
+    use rk_api_meta::{FieldsV1, ManagedFieldsEntry};
+
+    let raw_za = br#"{"f:z":{},"f:a":{}}"#;
+    let raw_az = br#"{"f:a":{},"f:z":{}}"#;
+
+    let make = |raw: &[u8]| {
+        let mut t = PodTemplateSpec::default();
+        t.metadata.managed_fields.push(ManagedFieldsEntry {
+            manager: "kubectl".to_owned(),
+            operation: "Update".to_owned(),
+            api_version: "apps/v1".to_owned(),
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(FieldsV1::new(raw.to_vec())),
+            ..ManagedFieldsEntry::default()
+        });
+        t
+    };
+
+    let t_za = make(raw_za);
+    let t_az = make(raw_az);
+    let mut dump_za = String::new();
+    let mut dump_az = String::new();
+    render(&t_za, &mut dump_za);
+    render(&t_az, &mut dump_az);
+
+    let expected_za: String = raw_za
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        dump_za.contains(&format!("{{Raw:([]uint8)[{expected_za}]}}")),
+        "FieldsV1 raw byte order lost: {dump_za}"
+    );
+    assert_ne!(dump_za, dump_az);
+    assert_ne!(compute_hash(&t_za, None), compute_hash(&t_az, None));
+}
+
 // ---------------------------------------------------------------------------
 // Generator: apigen IR -> spew_table.rs
 // ---------------------------------------------------------------------------

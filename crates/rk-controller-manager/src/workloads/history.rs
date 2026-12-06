@@ -10,14 +10,19 @@
 //!   `pkg/controller/statefulset/stateful_set_utils.go:552-571` and
 //!   int64-preserving JSON for DaemonSet `apimachinery/pkg/util/json` at
 //!   `pkg/controller/daemon/update.go:505-526`).
-//! * Revisions are matched by data equality ([`equal_data`]: byte-equal like
-//!   upstream `history.EqualRevision` / `FindEqualRevisions` at
-//!   `pkg/controller/history/controller_history.go:155-172`, or both patches
-//!   decode to equal `PodTemplateSpec`s like upstream
-//!   `setMatchesLatestExistingRevision` at
-//!   `pkg/controller/statefulset/stateful_set_control.go:238-262`), so a
-//!   revision written by another encoder or under an older name never
-//!   triggers a spurious rollout.
+//! * Revisions are matched by raw patch byte equality ([`equal_data`]:
+//!   `bytes.Equal(lhs.Data.Raw, rhs.Data.Raw)`, matching upstream
+//!   `history.EqualRevision` / `FindEqualRevisions` at
+//!   `pkg/controller/history/controller_history.go:155-172` and DaemonSet
+//!   `Match` at `pkg/controller/daemon/update.go:493-499`). StatefulSet also
+//!   applies upstream's latest-revision reconstruction fallback
+//!   ([`set_matches_latest_existing_revision`],
+//!   `pkg/controller/statefulset/stateful_set_control.go:238-262`): restore
+//!   the latest revision, apply pod-template defaults, re-encode, and compare
+//!   raw patch bytes, so legacy revisions with float64-rounded integers or
+//!   omitted newly-defaulted fields never trigger a spurious rollout while
+//!   syntactically different quantities (`1Gi` vs `1073741824`) do create a
+//!   new revision.
 //! * Names are `<parent>-<hash>` (with 223-byte prefix truncation for
 //!   StatefulSet per `ControllerRevisionName` at
 //!   `pkg/controller/history/controller_history.go:95-101`). StatefulSets
@@ -37,18 +42,21 @@
 
 use std::sync::Arc;
 
-use rk_api_apps::{ControllerRevision, StatefulSet};
-use rk_api_core::PodTemplateSpec;
+use rk_api_apps::{ControllerRevision, DaemonSet, StatefulSet};
+use rk_api_core::{Pod, PodTemplateSpec};
 use rk_api_meta::{RawExtension, write_json_float, write_json_string};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{
+    CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, ResourceObject, RkClient,
+    UpdateOptions,
+};
 use rk_controller_runtime::{ControllerError, WriteSink};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Value};
 
 use crate::resource::{ApiKind, Kube};
 use crate::util::{
-    ControllerContext, client_err, compute_hash, controller_ref, is_already_exists,
-    new_controller_ref, safe_encode_string,
+    ControllerContext, client_err, compute_hash, is_already_exists, new_controller_ref,
+    safe_encode_string,
 };
 use crate::workloads::common::{delete_with_uid, with_labels};
 
@@ -304,23 +312,37 @@ pub fn hash_of(cr: &ControllerRevision) -> &str {
         .unwrap_or_default()
 }
 
-/// `true` when `a` stores the same pod template as the patch `b`:
-/// byte-equal, or both decode to equal `PodTemplateSpec`s (key order,
-/// whitespace and other encoding differences are irrelevant).
+/// `true` when `a`'s raw patch bytes equal `b` (`bytes.Equal(lhs.Data.Raw, rhs.Data.Raw)`,
+/// upstream `history.EqualRevision` at `pkg/controller/history/controller_history.go:155-160`
+/// and DaemonSet `Match` at `pkg/controller/daemon/update.go:493-499`).
 #[must_use]
 pub fn equal_data(a: &ControllerRevision, b: &[u8]) -> bool {
-    matches_data(a, b, decode_patch(b).as_ref())
+    a.data.raw().unwrap_or_default() == b
 }
 
-/// [`equal_data`] with the already-decoded `canon` form of `b`.
-fn matches_data(a: &ControllerRevision, b: &[u8], canon: Option<&PodTemplateSpec>) -> bool {
-    let Some(raw) = a.data.raw() else {
+/// Upstream `setMatchesLatestExistingRevision`
+/// (`pkg/controller/statefulset/stateful_set_control.go:238-262`):
+/// restores `latest`'s patch, applies `PodTemplateSpec` defaults, re-encodes
+/// via [`revision_patch`], and compares raw bytes against `proposed_data`.
+///
+/// Only applied to the LATEST existing StatefulSet revision when raw-byte
+/// `FindEqualRevisions` finds no match.
+#[must_use]
+pub fn set_matches_latest_existing_revision(
+    proposed_data: &[u8],
+    latest: &ControllerRevision,
+) -> bool {
+    let Some(raw) = latest.data.raw() else {
         return false;
     };
-    raw == b || canon.is_some_and(|c| decode_patch(raw).as_ref() == Some(c))
+    let Some(mut restored) = decode_patch(raw) else {
+        return false;
+    };
+    rk_api_core::defaults::apply_defaults_pod_template_spec(&mut restored);
+    revision_patch(&restored).as_slice() == proposed_data
 }
 
-/// Result of [`sync_update_revision`].
+/// Result of [`sync_update_revision`] (StatefulSet).
 #[derive(Debug)]
 pub struct RevisionSync {
     /// The update revision (the one matching the current template).
@@ -329,6 +351,15 @@ pub struct RevisionSync {
     pub revisions: Vec<Arc<CrObj>>,
     /// `collisionCount` to persist in status.
     pub collision_count: i32,
+}
+
+/// Result of [`construct_daemon_history`] (DaemonSet).
+#[derive(Debug)]
+pub struct DaemonRevisionSync {
+    /// The current revision (matching the DaemonSet's pod template).
+    pub current: Arc<CrObj>,
+    /// Historical revisions that do not match the current template.
+    pub old: Vec<Arc<CrObj>>,
 }
 
 fn sort_revisions(revisions: &mut [Arc<CrObj>]) {
@@ -345,17 +376,13 @@ fn sort_revisions(revisions: &mut [Arc<CrObj>]) {
 }
 
 /// Upstream `getStatefulSetRevisions`
-/// (`pkg/controller/statefulset/stateful_set_control.go:270-332`) /
-/// `constructHistory` (`pkg/controller/daemon/update.go:299-354`): resolves
+/// (`pkg/controller/statefulset/stateful_set_control.go:270-332`): resolves
 /// (and if needed creates or rolls back) the revision matching `template`.
 ///
-/// Existing revisions are matched by data equality (byte-equal like
-/// `history.FindEqualRevisions` at
-/// `pkg/controller/history/controller_history.go:155-172`, or decoding to
-/// the same `PodTemplateSpec` like `setMatchesLatestExistingRevision` at
-/// `pkg/controller/statefulset/stateful_set_control.go:238-262`), never by
-/// name, so a revision created under a different hash/name is reused with
-/// zero pod churn.
+/// Existing revisions are matched strictly by raw patch bytes
+/// (`history.FindEqualRevisions`, `controller_history.go:155-172`). When no
+/// revision matches verbatim, the LATEST revision is checked via
+/// [`set_matches_latest_existing_revision`] (`stateful_set_control.go:247`).
 pub async fn sync_update_revision<C, S, O>(
     ctx: &ControllerContext<C, S>,
     owner: &O,
@@ -371,11 +398,8 @@ where
 {
     sort_revisions(&mut revisions);
     let data = naming.patch(template);
-    let canon = decode_patch(&data);
     let next = revisions.last().map_or(1, |r| r.revision.saturating_add(1));
-    let last_equal = revisions
-        .iter()
-        .rposition(|r| matches_data(r, &data, canon.as_ref()));
+    let last_equal = revisions.iter().rposition(|r| equal_data(r, &data));
     let update = match last_equal {
         Some(i) if i + 1 == revisions.len() => revisions.get(i).map(Arc::clone),
         Some(i) => match revisions.get(i) {
@@ -395,6 +419,10 @@ where
             }
             None => None,
         },
+        None if naming == RevisionNaming::StatefulSet => revisions
+            .last()
+            .filter(|latest| set_matches_latest_existing_revision(&data, latest))
+            .map(Arc::clone),
         None => None,
     };
     let (update, collision_count) = match update {
@@ -416,11 +444,12 @@ where
 }
 
 /// Upstream `realHistory.CreateControllerRevision`
-/// (`pkg/controller/history/controller_history.go:293-321`) /
-/// `DaemonSetsController.snapshot` (`pkg/controller/daemon/update.go:528-586`):
+/// (`pkg/controller/history/controller_history.go:126-129,293-321`):
 /// creates `<parent>-<hash>`; an existing DIFFERENT revision under that name
-/// is a hash collision (bump `collisionCount` and retry), an existing EQUAL
-/// one owned by `owner` is reused.
+/// is a hash collision (bump `collisionCount` and retry, updating ONLY the
+/// cloned revision's `name` while keeping the initial
+/// `controller.kubernetes.io/hash` label), an existing byte-EQUAL one is
+/// reused.
 async fn create_revision<C, S, O>(
     ctx: &ControllerContext<C, S>,
     owner: &O,
@@ -437,21 +466,24 @@ where
 {
     let meta = owner.meta();
     let label_key = naming.hash_label_key();
+    let initial_hash = naming.hash(template, &data, collision_count);
+    let mut base_cr = ControllerRevision::default();
+    base_cr.metadata.namespace.clone_from(&meta.namespace);
+    base_cr.metadata.labels = Some(with_labels(
+        template.metadata.labels.as_ref(),
+        &[(label_key, &initial_hash)],
+    ));
+    if let Some(ann) = meta.annotations.as_ref().filter(|m| !m.is_empty()) {
+        base_cr.metadata.annotations = Some(ann.clone());
+    }
+    base_cr.metadata.owner_references = vec![new_controller_ref(owner)];
+    base_cr.data = RawExtension::new(data.clone());
+    base_cr.revision = revision;
+
     for _ in 0..MAX_COLLISION_RETRIES {
         let hash = naming.hash(template, &data, collision_count);
-        let mut cr = ControllerRevision::default();
+        let mut cr = base_cr.clone();
         cr.metadata.name = naming.revision_name(&meta.name, &hash);
-        cr.metadata.namespace.clone_from(&meta.namespace);
-        cr.metadata.labels = Some(with_labels(
-            template.metadata.labels.as_ref(),
-            &[(label_key, &hash)],
-        ));
-        if let Some(ann) = meta.annotations.as_ref().filter(|m| !m.is_empty()) {
-            cr.metadata.annotations = Some(ann.clone());
-        }
-        cr.metadata.owner_references = vec![new_controller_ref(owner)];
-        cr.data = RawExtension::new(data.clone());
-        cr.revision = revision;
         let obj = Kube::new(cr);
         match ctx
             .sink
@@ -470,8 +502,7 @@ where
                     )
                     .await
                     .map_err(client_err)?;
-                let ours = controller_ref(&existing.metadata).is_some_and(|r| r.uid == meta.uid);
-                if ours && equal_data(&existing, &data) {
+                if equal_data(&existing, &data) {
                     return Ok((existing, collision_count.unwrap_or(0)));
                 }
                 collision_count = Some(collision_count.unwrap_or(0).saturating_add(1));
@@ -485,6 +516,238 @@ where
         meta.namespace,
         meta.name
     )))
+}
+
+/// Upstream `DaemonSetsController.constructHistory`
+/// (`pkg/controller/daemon/update.go:299-354`):
+///
+/// * ensures every claimed revision carries `controller-revision-hash`;
+/// * partitions revisions into current vs old strictly via raw-byte `Match`
+///   (`update.go:493-499`);
+/// * creates a new revision via [`daemon_snapshot`] when none match (which
+///   persists `status.collisionCount` and returns the `AlreadyExists` error
+///   on collision so the next sync retries, `update.go:564-584`);
+/// * deduplicates multiple matching current revisions via
+///   [`dedup_daemon_histories`] (relabelling pods in place and deleting the
+///   duplicates without replacing pods, `update.go:409-457`), and bumps the
+///   kept revision number if behind `maxRevision(old) + 1`.
+pub async fn construct_daemon_history<C, S>(
+    ctx: &ControllerContext<C, S>,
+    ds: &DaemonSet,
+    revisions: Vec<Arc<CrObj>>,
+    pods: &mut [Arc<Kube<Pod>>],
+) -> Result<DaemonRevisionSync, ControllerError>
+where
+    C: RkClient,
+    S: WriteSink,
+{
+    let patch = daemon_revision_patch(&ds.spec.template);
+    let mut current_histories: Vec<Arc<CrObj>> = Vec::new();
+    let mut old_histories: Vec<Arc<CrObj>> = Vec::new();
+
+    for cr in revisions {
+        let cr = if cr.metadata.label(CONTROLLER_REVISION_HASH_LABEL).is_none() {
+            let mut to_update = (*cr).clone();
+            let name = to_update.metadata.name.clone();
+            to_update.metadata.labels = Some(with_labels(
+                to_update.metadata.labels.as_ref(),
+                &[(CONTROLLER_REVISION_HASH_LABEL, &name)],
+            ));
+            let fresh = ctx
+                .sink
+                .update_typed(&ctx.request, &to_update, &UpdateOptions::default())
+                .await?;
+            Arc::new(fresh)
+        } else {
+            cr
+        };
+        if equal_data(&cr, &patch) {
+            current_histories.push(cr);
+        } else {
+            old_histories.push(cr);
+        }
+    }
+
+    let curr_revision = old_histories
+        .iter()
+        .map(|r| r.revision)
+        .max()
+        .unwrap_or(0)
+        .max(0)
+        .saturating_add(1);
+
+    let current = if current_histories.is_empty() {
+        daemon_snapshot(ctx, ds, patch, curr_revision).await?
+    } else {
+        let mut keep = dedup_daemon_histories(ctx, ds, current_histories, pods).await?;
+        if keep.revision < curr_revision {
+            let mut to_update = (*keep).clone();
+            to_update.revision = curr_revision;
+            let fresh = ctx
+                .sink
+                .update_typed(&ctx.request, &to_update, &UpdateOptions::default())
+                .await?;
+            keep = Arc::new(fresh);
+        }
+        keep
+    };
+
+    sort_revisions(&mut old_histories);
+    Ok(DaemonRevisionSync {
+        current,
+        old: old_histories,
+    })
+}
+
+/// Upstream `DaemonSetsController.dedupCurHistories`
+/// (`pkg/controller/daemon/update.go:409-457`): keeps the highest-revision
+/// duplicate, patches every DaemonSet pod carrying a different hash label in
+/// place to the kept hash, and deletes the duplicate revisions.
+async fn dedup_daemon_histories<C, S>(
+    ctx: &ControllerContext<C, S>,
+    ds: &DaemonSet,
+    mut cur_histories: Vec<Arc<CrObj>>,
+    pods: &mut [Arc<Kube<Pod>>],
+) -> Result<Arc<CrObj>, ControllerError>
+where
+    C: RkClient,
+    S: WriteSink,
+{
+    sort_revisions(&mut cur_histories);
+    let Some(keep_cur) = cur_histories.last().cloned() else {
+        return Err(ControllerError::reconcile(
+            "dedup_daemon_histories called with empty list",
+        ));
+    };
+    if cur_histories.len() == 1 {
+        return Ok(keep_cur);
+    }
+
+    let keep_hash = hash_of(&keep_cur).to_owned();
+    let patch_bytes = serde_json::to_vec(&serde_json::json!({
+        "metadata": {
+            "labels": {
+                CONTROLLER_REVISION_HASH_LABEL: keep_hash,
+            }
+        }
+    }))
+    .map_err(|e| ControllerError::reconcile(format!("encode pod relabel patch: {e}")))?;
+
+    for pod in pods.iter_mut() {
+        let cur_hash = pod
+            .metadata
+            .label(CONTROLLER_REVISION_HASH_LABEL)
+            .unwrap_or_default();
+        if cur_hash != keep_hash {
+            let raw = ctx
+                .sink
+                .patch_typed::<Kube<Pod>>(
+                    &ctx.request,
+                    NamespaceScope::namespaced(ds.metadata.namespace.clone()),
+                    &pod.metadata.name,
+                    PatchBody::merge_patch(patch_bytes.clone()),
+                    &PatchOptions::default(),
+                )
+                .await?;
+            let fresh = Kube::<Pod>::decode(&raw.body).map_err(client_err)?;
+            *pod = Arc::new(fresh);
+        }
+    }
+
+    for cur in &cur_histories {
+        if cur.metadata.name == keep_cur.metadata.name {
+            continue;
+        }
+        delete_with_uid::<C, S, ControllerRevision>(ctx, &cur.metadata).await?;
+    }
+
+    Ok(keep_cur)
+}
+
+/// Upstream `DaemonSetsController.snapshot`
+/// (`pkg/controller/daemon/update.go:528-586`): creates `<ds>-<hash>`; on
+/// `AlreadyExists` with different data, fetches the latest DaemonSet, verifies
+/// `status.collisionCount` is not stale, persists `status.collisionCount + 1`,
+/// and returns the `AlreadyExists` error so a subsequent sync retries.
+async fn daemon_snapshot<C, S>(
+    ctx: &ControllerContext<C, S>,
+    ds: &DaemonSet,
+    patch: Vec<u8>,
+    revision: i64,
+) -> Result<Arc<CrObj>, ControllerError>
+where
+    C: RkClient,
+    S: WriteSink,
+{
+    let hash = compute_hash(&ds.spec.template, ds.status.collision_count);
+    let name = format!("{}-{hash}", ds.metadata.name);
+    let mut cr = ControllerRevision::default();
+    cr.metadata.name.clone_from(&name);
+    cr.metadata.namespace.clone_from(&ds.metadata.namespace);
+    cr.metadata.labels = Some(with_labels(
+        ds.spec.template.metadata.labels.as_ref(),
+        &[(CONTROLLER_REVISION_HASH_LABEL, &hash)],
+    ));
+    if let Some(ann) = ds.metadata.annotations.as_ref().filter(|m| !m.is_empty()) {
+        cr.metadata.annotations = Some(ann.clone());
+    }
+    cr.metadata.owner_references = vec![new_controller_ref(ds)];
+    cr.data = RawExtension::new(patch.clone());
+    cr.revision = revision;
+
+    let obj = Kube::new(cr);
+    match ctx
+        .sink
+        .create_typed(&ctx.request, &obj, &CreateOptions::default())
+        .await
+    {
+        Ok(created) => Ok(Arc::new(created)),
+        Err(outer_err) if is_already_exists(&outer_err) => {
+            let existing: CrObj = ctx
+                .client
+                .get_typed(
+                    &ctx.request,
+                    NamespaceScope::namespaced(ds.metadata.namespace.clone()),
+                    &name,
+                    &GetOptions::default(),
+                )
+                .await
+                .map_err(client_err)?;
+            if equal_data(&existing, &patch) {
+                return Ok(Arc::new(existing));
+            }
+            let mut curr_ds: Kube<DaemonSet> = ctx
+                .client
+                .get_typed(
+                    &ctx.request,
+                    NamespaceScope::namespaced(ds.metadata.namespace.clone()),
+                    &ds.metadata.name,
+                    &GetOptions::default(),
+                )
+                .await
+                .map_err(client_err)?;
+            if curr_ds.status.collision_count != ds.status.collision_count {
+                return Err(ControllerError::reconcile(format!(
+                    "found a stale collision count ({}, expected {}) of DaemonSet {:?} while processing; will retry until it is updated",
+                    ds.status.collision_count.unwrap_or(0),
+                    curr_ds.status.collision_count.unwrap_or(0),
+                    ds.metadata.name,
+                )));
+            }
+            curr_ds.status.collision_count = Some(
+                curr_ds
+                    .status
+                    .collision_count
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
+            ctx.sink
+                .update_status(&ctx.request, &curr_ds, &UpdateOptions::default())
+                .await?;
+            Err(outer_err)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Upstream `truncateHistory`: deletes the oldest revisions that are not
@@ -644,27 +907,92 @@ mod tests {
         );
     }
 
-    /// Astra R1 P1-STS-5: a revision whose patch uses a different key order
-    /// / whitespace is still the same revision.
+    /// Upstream `history.EqualRevision` / DaemonSet `Match` compares raw patch
+    /// bytes strictly (`1Gi` vs `1073741824` and different key orders do NOT
+    /// match), while StatefulSet's `setMatchesLatestExistingRevision` restores
+    /// the latest revision, applies defaults, re-encodes, and compares raw
+    /// bytes (preserving `1Gi` != `1073741824`, while matching float64-rounded
+    /// `9007199254740993` and omitted defaulted fields).
     #[test]
-    fn revisions_compare_semantically() {
-        let mut t = PodTemplateSpec::default();
-        t.metadata.labels = Some([("app".to_owned(), "web".to_owned())].into());
-        t.spec.hostname = "h".to_owned();
-        let ours = revision_patch(&t);
-        let theirs = br#"{ "spec" : { "template" : { "spec": {"hostname":"h"}, "metadata": {"labels":{"app":"web"}}, "$patch":"replace" } } }"#;
-        assert_ne!(ours.as_slice(), theirs.as_slice());
-        let cr = ControllerRevision {
-            data: RawExtension::new(theirs.to_vec()),
+    fn revision_equality_and_latest_reconstruction_match_upstream() {
+        use rk_api_core::ResourceRequirements;
+        use rk_api_meta::Quantity;
+        use std::collections::BTreeMap;
+
+        let make_mem = |mem: &str| {
+            let mut t = PodTemplateSpec::default();
+            t.metadata.labels = Some([("app".to_owned(), "ss1".to_owned())].into());
+            t.spec.containers = Some(vec![Container {
+                name: "c".to_owned(),
+                image: "busybox:1.36".to_owned(),
+                resources: ResourceRequirements {
+                    requests: Some(BTreeMap::from([(
+                        "memory".to_owned(),
+                        Quantity::parse(mem).unwrap(),
+                    )])),
+                    ..ResourceRequirements::default()
+                },
+                ..Container::default()
+            }]);
+            rk_api_core::defaults::apply_defaults_pod_template_spec(&mut t);
+            t
+        };
+
+        let t_1gi = make_mem("1Gi");
+        let t_bytes = make_mem("1073741824");
+        let p_1gi = revision_patch(&t_1gi);
+        let p_bytes = revision_patch(&t_bytes);
+        assert_ne!(p_1gi, p_bytes);
+        let cr_1gi = ControllerRevision {
+            data: RawExtension::new(p_1gi.clone()),
             ..ControllerRevision::default()
         };
-        assert!(equal_data(&cr, &ours));
-        t.spec.hostname = "other".to_owned();
-        assert!(!equal_data(&cr, &revision_patch(&t)));
+        assert!(equal_data(&cr_1gi, &p_1gi));
+        assert!(!equal_data(&cr_1gi, &p_bytes));
+        assert!(!set_matches_latest_existing_revision(&p_bytes, &cr_1gi));
+
+        // Legacy revision with terminationGracePeriodSeconds: 9007199254740993
+        // (int64 exact) vs proposed float64-rounded patch (9007199254740992).
+        let mut t_big = PodTemplateSpec::default();
+        t_big.spec.termination_grace_period_seconds = Some(9_007_199_254_740_993);
+        rk_api_core::defaults::apply_defaults_pod_template_spec(&mut t_big);
+        let proposed_big = revision_patch(&t_big);
+        let legacy_big_raw = daemon_revision_patch(&t_big);
+        assert_ne!(proposed_big, legacy_big_raw);
+        let cr_big = ControllerRevision {
+            data: RawExtension::new(legacy_big_raw),
+            ..ControllerRevision::default()
+        };
+        assert!(!equal_data(&cr_big, &proposed_big));
+        assert!(set_matches_latest_existing_revision(&proposed_big, &cr_big));
+
+        // Legacy revision omitting defaulted fields (dnsPolicy, restartPolicy,
+        // terminationGracePeriodSeconds, imagePullPolicy, etc.).
+        let mut undefaulted = PodTemplateSpec::default();
+        undefaulted.metadata.labels = Some([("app".to_owned(), "web".to_owned())].into());
+        undefaulted.spec.containers = Some(vec![Container {
+            name: "c".to_owned(),
+            image: "nginx:1.27".to_owned(),
+            ..Container::default()
+        }]);
+        let legacy_omitted = ControllerRevision {
+            data: RawExtension::new(revision_patch(&undefaulted)),
+            ..ControllerRevision::default()
+        };
+        let mut defaulted = undefaulted;
+        rk_api_core::defaults::apply_defaults_pod_template_spec(&mut defaulted);
+        let proposed_defaulted = revision_patch(&defaulted);
+        assert!(!equal_data(&legacy_omitted, &proposed_defaulted));
+        assert!(set_matches_latest_existing_revision(
+            &proposed_defaulted,
+            &legacy_omitted
+        ));
+
         let junk = ControllerRevision {
             data: RawExtension::new(b"nope".to_vec()),
             ..ControllerRevision::default()
         };
-        assert!(!equal_data(&junk, &ours));
+        assert!(!equal_data(&junk, &p_1gi));
+        assert!(!set_matches_latest_existing_revision(&p_1gi, &junk));
     }
 }

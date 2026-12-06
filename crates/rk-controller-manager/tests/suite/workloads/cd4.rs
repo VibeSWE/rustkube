@@ -21,9 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use rk_api_apps::{ControllerRevision, Deployment, ReplicaSet, StatefulSet};
-use rk_api_core::{Pod, PodTemplateSpec};
-use rk_api_meta::{LabelSelector, ObjectMeta, RawExtension};
+use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_core::{Pod, PodTemplateSpec, ResourceRequirements};
+use rk_api_meta::{LabelSelector, ObjectMeta, Quantity, RawExtension};
 use rk_controller_manager::ControllerName;
 use rk_controller_manager::deployment::util::{POD_TEMPLATE_HASH_LABEL, REVISION_ANNOTATION};
 use rk_controller_manager::util::{compute_hash, fnv32a, safe_encode_string};
@@ -218,10 +218,10 @@ async fn cd4_restarted_daemonset_keeps_revision_with_legacy_hash() {
         cur.metadata.label(CONTROLLER_REVISION_HASH_LABEL),
         Some(legacy.as_str())
     );
-    // Rewrite the history into what an older RustKube wrote: legacy unsorted
+    // Rewrite the history into what an older RustKube wrote: same canonical
     // patch bytes, renamed/relabelled to the legacy hash, pods relabelled.
-    let legacy_data = legacy_revision_patch(&ds.spec.template);
-    assert_ne!(legacy_data.as_slice(), cur.data.raw().unwrap());
+    // Upstream DaemonSet `Match` compares raw patch bytes (`update.go:493`),
+    // never the revision name or hash label.
     let old = ControllerRevision {
         metadata: ObjectMeta {
             namespace: "ds".to_owned(),
@@ -233,7 +233,7 @@ async fn cd4_restarted_daemonset_keeps_revision_with_legacy_hash() {
             owner_references: cur.metadata.owner_references.clone(),
             ..ObjectMeta::default()
         },
-        data: RawExtension::new(legacy_data),
+        data: cur.data.clone(),
         revision: cur.revision,
         ..ControllerRevision::default()
     };
@@ -290,6 +290,7 @@ async fn cd4_restarted_statefulset_keeps_revision_with_legacy_hash() {
     let h = start(&server, base_config(&[ControllerName::StatefulSet])).await;
     let mut sts = statefulset("sts", "web", 3, "v1");
     sts.metadata.annotations = Some(labels(&[("example.com/note", "v1")]));
+    rk_api_apps::defaults::apply_defaults_stateful_set(&mut sts);
     let sts = server.create_now(sts);
     eventually(&server, "sts", "web pods up", || {
         sts_status(&server, "sts", "web").is_some_and(|s| {
@@ -423,15 +424,36 @@ async fn cd4_restarted_statefulset_keeps_revision_with_legacy_hash() {
     );
     assert_eq!(v2_cr.metadata.label(CONTROLLER_REVISION_HASH_LABEL), None);
 
-    // Rolling back to v1 reuses the legacy CR by bumping its revision to 3
-    // (upstream `getStatefulSetRevisions`, stateful_set_control.go:298-306).
+    // Rolling back to v1: because `legacy_cr` is no longer the latest revision
+    // and its raw patch bytes are non-canonical, upstream `FindEqualRevisions`
+    // (`controller_history.go:155-172`) does NOT match it — it creates the
+    // canonical `web-<new_hash>` revision at revision 3, and a subsequent
+    // rollback to v2 reuses `v2_cr` by exact raw byte match (revision 4).
     update_retry::<StatefulSet, _>(&server, "sts", "web", |s| {
         s.spec.template.spec.containers.as_mut().unwrap()[0].image = "v1".to_owned();
     });
-    eventually(&server, "sts", "rolled back onto legacy v1 CR", || {
+    let v1_canon_name = format!("web-{new_hash}");
+    eventually(&server, "sts", "rolled back to canonical v1 CR", || {
         sts_status(&server, "sts", "web").is_some_and(|s| {
-            s.current_revision == legacy_name
-                && s.update_revision == legacy_name
+            s.current_revision == v1_canon_name
+                && s.update_revision == v1_canon_name
+                && s.updated_replicas == 3
+                && s.ready_replicas == 3
+        })
+    })
+    .await;
+    let v1_canon_cr = server
+        .get::<ControllerRevision>("sts", &v1_canon_name)
+        .unwrap();
+    assert_eq!(v1_canon_cr.revision, 3);
+
+    update_retry::<StatefulSet, _>(&server, "sts", "web", |s| {
+        s.spec.template.spec.containers.as_mut().unwrap()[0].image = "v2".to_owned();
+    });
+    eventually(&server, "sts", "reused canonical v2 CR on rollback", || {
+        sts_status(&server, "sts", "web").is_some_and(|s| {
+            s.current_revision == v2_name
+                && s.update_revision == v2_name
                 && s.updated_replicas == 3
                 && s.ready_replicas == 3
         })
@@ -441,12 +463,14 @@ async fn cd4_restarted_statefulset_keeps_revision_with_legacy_hash() {
     let names_after: BTreeSet<String> = crs_after.iter().map(|c| c.metadata.name.clone()).collect();
     assert_eq!(
         names_after,
-        set_of(&[legacy_name.as_str(), v2_name.as_str()])
+        set_of(&[
+            legacy_name.as_str(),
+            v2_name.as_str(),
+            v1_canon_name.as_str()
+        ])
     );
-    let reused = server
-        .get::<ControllerRevision>("sts", &legacy_name)
-        .unwrap();
-    assert_eq!(reused.revision, 3);
+    let reused = server.get::<ControllerRevision>("sts", &v2_name).unwrap();
+    assert_eq!(reused.revision, 4);
     stop(h).await;
 }
 
@@ -514,5 +538,366 @@ async fn cd4_statefulset_reuses_equal_data_under_different_name() {
         },
     )
     .await;
+    stop(h).await;
+}
+
+/// W2-8 P1: changing memory request from `"1Gi"` to `"1073741824"` changes the
+/// raw patch bytes, so both StatefulSet (`stateful_set_control.go:247,292`) and
+/// DaemonSet (`update.go:493`) MUST create a new `ControllerRevision` rather
+/// than suppressing it via numeric `Quantity` equality.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cd4_quantity_1gi_to_bytes_creates_new_revision_sts_and_ds() {
+    let server = FakeServer::new();
+    make_ns(&server, "qrev").await;
+    server.create_now(node("n1", &[]));
+
+    let mut sts = statefulset("qrev", "ss1", 1, "busybox:1.36");
+    sts.spec.template.spec.containers.as_mut().unwrap()[0].resources = ResourceRequirements {
+        requests: Some(BTreeMap::from([(
+            "memory".to_owned(),
+            Quantity::parse("1Gi").unwrap(),
+        )])),
+        ..ResourceRequirements::default()
+    };
+    rk_api_apps::defaults::apply_defaults_stateful_set(&mut sts);
+    let sts = server.create_now(sts);
+
+    let mut ds = daemonset("qrev", "ds1", "busybox:1.36");
+    ds.spec.template.spec.containers.as_mut().unwrap()[0].resources = ResourceRequirements {
+        requests: Some(BTreeMap::from([(
+            "memory".to_owned(),
+            Quantity::parse("1Gi").unwrap(),
+        )])),
+        ..ResourceRequirements::default()
+    };
+    rk_api_apps::defaults::apply_defaults_daemon_set(&mut ds);
+    let ds = server.create_now(ds);
+
+    let h = start(
+        &server,
+        base_config(&[ControllerName::StatefulSet, ControllerName::DaemonSet]),
+    )
+    .await;
+
+    eventually(&server, "qrev", "ss1 and ds1 initial revisions", || {
+        owned_crs(&server, "qrev", &sts.metadata.uid).len() == 1
+            && owned_crs(&server, "qrev", &ds.metadata.uid).len() == 1
+            && sts_status(&server, "qrev", "ss1").is_some_and(|s| s.ready_replicas == 1)
+    })
+    .await;
+    let sts_rev1 = sts_status(&server, "qrev", "ss1").unwrap().update_revision;
+    let ds_rev1 = owned_crs(&server, "qrev", &ds.metadata.uid)[0]
+        .metadata
+        .name
+        .clone();
+
+    update_retry::<StatefulSet, _>(&server, "qrev", "ss1", |s| {
+        s.spec.template.spec.containers.as_mut().unwrap()[0]
+            .resources
+            .requests
+            .as_mut()
+            .unwrap()
+            .insert("memory".to_owned(), Quantity::parse("1073741824").unwrap());
+    });
+    update_retry::<DaemonSet, _>(&server, "qrev", "ds1", |d| {
+        d.spec.template.spec.containers.as_mut().unwrap()[0]
+            .resources
+            .requests
+            .as_mut()
+            .unwrap()
+            .insert("memory".to_owned(), Quantity::parse("1073741824").unwrap());
+    });
+
+    eventually(&server, "qrev", "ss1 and ds1 create rev 2", || {
+        owned_crs(&server, "qrev", &sts.metadata.uid).len() == 2
+            && owned_crs(&server, "qrev", &ds.metadata.uid).len() == 2
+            && sts_status(&server, "qrev", "ss1")
+                .is_some_and(|s| s.update_revision != sts_rev1 && s.current_revision != sts_rev1)
+    })
+    .await;
+    let ds_names: BTreeSet<String> = owned_crs(&server, "qrev", &ds.metadata.uid)
+        .into_iter()
+        .map(|c| c.metadata.name)
+        .collect();
+    assert_eq!(ds_names.len(), 2);
+    assert!(ds_names.contains(&ds_rev1));
+    stop(h).await;
+}
+
+/// W2-8 P1 upgrade safety: a StatefulSet whose latest existing revision holds
+/// `terminationGracePeriodSeconds: 9007199254740993` (int64 exact) or omits
+/// defaulted fields MUST NOT create a new revision or replace pods on restart
+/// (`stateful_set_control.go:247`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cd4_statefulset_upgrade_safety_int64_and_omitted_defaults_no_rollout() {
+    let server = FakeServer::new();
+    make_ns(&server, "sts-up").await;
+
+    let mut sts = statefulset("sts-up", "ss-big", 1, "busybox:1.36");
+    sts.spec.template.spec.termination_grace_period_seconds = Some(9_007_199_254_740_993);
+    rk_api_apps::defaults::apply_defaults_stateful_set(&mut sts);
+    let mut sts = server.create_now(sts);
+
+    // Seed legacy revision preserving exact int64 9007199254740993 (differs from
+    // Go float64-rounded 9007199254740992 emitted by `revision_patch`).
+    let legacy_raw = daemon_revision_patch(&sts.spec.template);
+    assert_ne!(legacy_raw, revision_patch(&sts.spec.template));
+    let legacy_name = "ss-big-legacy993".to_owned();
+    let legacy_cr = ControllerRevision {
+        metadata: ObjectMeta {
+            namespace: "sts-up".to_owned(),
+            name: legacy_name.clone(),
+            labels: Some(labels(&[
+                ("app", "ss-big"),
+                (CONTROLLER_HASH_LABEL, "legacy993"),
+            ])),
+            owner_references: vec![controller_ref_to(
+                "StatefulSet",
+                "apps/v1",
+                "ss-big",
+                &sts.metadata.uid,
+            )],
+            ..ObjectMeta::default()
+        },
+        data: RawExtension::new(legacy_raw),
+        revision: 1,
+        ..ControllerRevision::default()
+    };
+    server.create_now(legacy_cr);
+    let mut pod = rk_controller_manager::workloads::statefulset::new_set_pod(
+        &sts,
+        &sts.spec.template,
+        0,
+        &legacy_name,
+    )
+    .0;
+    pod.status.phase = "Running".to_owned();
+    pod.status.conditions = vec![rk_api_core::PodCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        ..rk_api_core::PodCondition::default()
+    }];
+    let pod = server.create_now(pod);
+    sts.status.current_revision.clone_from(&legacy_name);
+    sts.status.update_revision.clone_from(&legacy_name);
+    server.update_status_now(sts.clone());
+
+    let h = start(&server, base_config(&[ControllerName::StatefulSet])).await;
+    eventually(&server, "sts-up", "ss-big synced without rolling", || {
+        sts_status(&server, "sts-up", "ss-big").is_some_and(|s| {
+            s.observed_generation == sts.metadata.generation
+                && s.current_revision == legacy_name
+                && s.update_revision == legacy_name
+                && s.ready_replicas == 1
+        })
+    })
+    .await;
+    consistently(
+        "no new revision and pod UID preserved",
+        Duration::from_millis(600),
+        || {
+            owned_crs(&server, "sts-up", &sts.metadata.uid).len() == 1
+                && server
+                    .get::<Pod>("sts-up", "ss-big-0")
+                    .is_some_and(|p| p.metadata.uid == pod.metadata.uid)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// W2-8 P2: duplicate current DaemonSet revisions with identical patch bytes
+/// and different hash labels relabel existing pods in place (preserving UIDs)
+/// and delete the duplicate revision (`update.go:421`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cd4_daemonset_duplicate_current_revisions_relabels_pods_in_place() {
+    let server = FakeServer::new();
+    make_ns(&server, "ds-dedup").await;
+    let mut ds = daemonset("ds-dedup", "ds1", "busybox:1.36");
+    rk_api_apps::defaults::apply_defaults_daemon_set(&mut ds);
+    let ds = server.create_now(ds);
+    let patch = daemon_revision_patch(&ds.spec.template);
+
+    let cr_old = ControllerRevision {
+        metadata: ObjectMeta {
+            namespace: "ds-dedup".to_owned(),
+            name: "ds1-oldhash".to_owned(),
+            labels: Some(labels(&[
+                ("app", "ds1"),
+                (CONTROLLER_REVISION_HASH_LABEL, "oldhash"),
+            ])),
+            owner_references: vec![controller_ref_to(
+                "DaemonSet",
+                "apps/v1",
+                "ds1",
+                &ds.metadata.uid,
+            )],
+            ..ObjectMeta::default()
+        },
+        data: RawExtension::new(patch.clone()),
+        revision: 1,
+        ..ControllerRevision::default()
+    };
+    let cr_new = ControllerRevision {
+        metadata: ObjectMeta {
+            namespace: "ds-dedup".to_owned(),
+            name: "ds1-newhash".to_owned(),
+            labels: Some(labels(&[
+                ("app", "ds1"),
+                (CONTROLLER_REVISION_HASH_LABEL, "newhash"),
+            ])),
+            owner_references: vec![controller_ref_to(
+                "DaemonSet",
+                "apps/v1",
+                "ds1",
+                &ds.metadata.uid,
+            )],
+            ..ObjectMeta::default()
+        },
+        data: RawExtension::new(patch),
+        revision: 2,
+        ..ControllerRevision::default()
+    };
+    server.create_now(cr_old);
+    server.create_now(cr_new);
+
+    let mut pod = Pod {
+        metadata: ObjectMeta {
+            namespace: "ds-dedup".to_owned(),
+            name: "ds1-existing".to_owned(),
+            labels: Some(labels(&[
+                ("app", "ds1"),
+                (CONTROLLER_REVISION_HASH_LABEL, "oldhash"),
+            ])),
+            owner_references: vec![controller_ref_to(
+                "DaemonSet",
+                "apps/v1",
+                "ds1",
+                &ds.metadata.uid,
+            )],
+            ..ObjectMeta::default()
+        },
+        spec: ds.spec.template.spec.clone(),
+        ..Pod::default()
+    };
+    pod.spec.node_name = "fake-node".to_owned();
+    pod.status.phase = "Running".to_owned();
+    pod.status.conditions = vec![rk_api_core::PodCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        ..rk_api_core::PodCondition::default()
+    }];
+    let pod = server.create_now(pod);
+
+    let h = start(&server, base_config(&[ControllerName::DaemonSet])).await;
+    eventually(
+        &server,
+        "ds-dedup",
+        "pod relabeled in place and duplicate CR deleted",
+        || {
+            let crs = owned_crs(&server, "ds-dedup", &ds.metadata.uid);
+            let p = server.get::<Pod>("ds-dedup", "ds1-existing");
+            crs.len() == 1
+                && crs[0].metadata.name == "ds1-newhash"
+                && p.is_some_and(|p| {
+                    p.metadata.uid == pod.metadata.uid
+                        && p.metadata.label(CONTROLLER_REVISION_HASH_LABEL) == Some("newhash")
+                })
+        },
+    )
+    .await;
+    consistently("pod UID never replaced", Duration::from_millis(500), || {
+        let pods = pods_of(&server, "ds-dedup", "ds1");
+        pods.len() == 1 && pods[0].metadata.uid == pod.metadata.uid
+    })
+    .await;
+    stop(h).await;
+}
+
+/// W2-8 P2: StatefulSet collision keeps the initial `controller.kubernetes.io/hash`
+/// label and changes only the revision name on retry (`controller_history.go:299`);
+/// DaemonSet collision persists `status.collisionCount` and retries on a later
+/// sync (`update.go:570`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cd4_collision_semantics_sts_label_and_ds_status_retry() {
+    let server = FakeServer::new();
+    make_ns(&server, "col").await;
+
+    // StatefulSet collision: occupy probe-0 name with unrelated data.
+    let mut sts = statefulset("col", "ss1", 1, "busybox:1.36");
+    rk_api_apps::defaults::apply_defaults_stateful_set(&mut sts);
+    let sts_data = revision_patch(&sts.spec.template);
+    let sts_h0 = revision_hash(&sts_data, 0);
+    let sts_h1 = revision_hash(&sts_data, 1);
+    assert_ne!(sts_h0, sts_h1);
+    server.create_now(ControllerRevision {
+        metadata: ObjectMeta {
+            namespace: "col".to_owned(),
+            name: format!("ss1-{sts_h0}"),
+            ..ObjectMeta::default()
+        },
+        data: RawExtension::new(br#"{"spec":{"template":{"$patch":"replace"}}}"#.to_vec()),
+        revision: 1,
+        ..ControllerRevision::default()
+    });
+    let sts = server.create_now(sts);
+
+    // DaemonSet collision: occupy nil-probe name with unrelated data.
+    let mut ds = daemonset("col", "ds1", "busybox:1.36");
+    rk_api_apps::defaults::apply_defaults_daemon_set(&mut ds);
+    let ds_h0 = compute_hash(&ds.spec.template, None);
+    let ds_h1 = compute_hash(&ds.spec.template, Some(1));
+    assert_ne!(ds_h0, ds_h1);
+    server.create_now(ControllerRevision {
+        metadata: ObjectMeta {
+            namespace: "col".to_owned(),
+            name: format!("ds1-{ds_h0}"),
+            ..ObjectMeta::default()
+        },
+        data: RawExtension::new(br#"{"spec":{"template":{"$patch":"replace"}}}"#.to_vec()),
+        revision: 1,
+        ..ControllerRevision::default()
+    });
+    let ds = server.create_now(ds);
+
+    let h = start(
+        &server,
+        base_config(&[ControllerName::StatefulSet, ControllerName::DaemonSet]),
+    )
+    .await;
+
+    eventually(
+        &server,
+        "col",
+        "sts and ds resolve collisions with upstream names/labels/status",
+        || {
+            let sts_cr = server.get::<ControllerRevision>("col", &format!("ss1-{sts_h1}"));
+            let ds_cr = server.get::<ControllerRevision>("col", &format!("ds1-{ds_h1}"));
+            let ds_cc = server
+                .get::<DaemonSet>("col", "ds1")
+                .and_then(|d| d.status.collision_count);
+            let sts_cc = sts_status(&server, "col", "ss1").and_then(|s| s.collision_count);
+            sts_cr.is_some() && ds_cr.is_some() && ds_cc == Some(1) && sts_cc == Some(1)
+        },
+    )
+    .await;
+
+    let sts_cr = server
+        .get::<ControllerRevision>("col", &format!("ss1-{sts_h1}"))
+        .unwrap();
+    // Upstream `CreateControllerRevision` keeps the probe-0 hash in the label.
+    assert_eq!(
+        sts_cr.metadata.label(CONTROLLER_HASH_LABEL),
+        Some(sts_h0.as_str())
+    );
+    let ds_cr = server
+        .get::<ControllerRevision>("col", &format!("ds1-{ds_h1}"))
+        .unwrap();
+    assert_eq!(
+        ds_cr.metadata.label(CONTROLLER_REVISION_HASH_LABEL),
+        Some(ds_h1.as_str())
+    );
+    assert_eq!(owned_crs(&server, "col", &sts.metadata.uid).len(), 1);
+    assert_eq!(owned_crs(&server, "col", &ds.metadata.uid).len(), 1);
     stop(h).await;
 }
