@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "gate": "test-homelab-operator-stack",
+  "scope": "public-synthetic-operators",
+  "pinned_on": "2026-12-05",
+  "helm": {
+    "min_major": 3
+  },
+  "workload_image": "registry.k8s.io/pause:3.10",
+  "operators": [
+    {
+      "name": "cert-manager",
+      "short": "cm",
+      "release": "cert-manager",
+      "chart": {
+        "name": "cert-manager",
+        "version": "v1.21.3",
+        "app_version": "v1.21.3",
+        "url": "https://charts.jetstack.io/charts/cert-manager-v1.21.3.tgz",
+        "sha256": "9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17"
+      },
+      "values": {
+        "crds": {
+          "enabled": true,
+          "keep": false
+        },
+        "global": {
+          "leaderElection": {
+            "namespace": "@operator-namespace@"
+          }
+        }
+      },
+      "images": [
+        "quay.io/jetstack/cert-manager-controller:v1.21.3",
+        "quay.io/jetstack/cert-manager-webhook:v1.21.3",
+        "quay.io/jetstack/cert-manager-cainjector:v1.21.3",
+        "quay.io/jetstack/cert-manager-startupapicheck:v1.21.3"
+      ],
+      "crds": [
+        "certificaterequests.cert-manager.io",
+        "certificates.cert-manager.io",
+        "challenges.acme.cert-manager.io",
+        "clusterissuers.cert-manager.io",
+        "issuers.cert-manager.io",
+        "orders.acme.cert-manager.io"
+      ],
+      "deployments": [
+        "cert-manager",
+        "cert-manager-cainjector",
+        "cert-manager-webhook"
+      ],
+      "validating_webhooks": [
+        "cert-manager-webhook"
+      ],
+      "mutating_webhooks": [
+        "cert-manager-webhook"
+      ],
+      "apiservices": [],
+      "custom_resources": [
+        "certificates.cert-manager.io",
+        "issuers.cert-manager.io"
+      ],
+      "runtime_namespace_objects": [
+        "secrets/cert-manager-webhook-ca",
+        "leases.coordination.k8s.io/cert-manager-controller",
+        "leases.coordination.k8s.io/cert-manager-cainjector-leader-election"
+      ],
+      "webhook_probe_needle": "must be between 2048 and 8192"
+    },
+    {
+      "name": "keda",
+      "short": "keda",
+      "release": "keda",
+      "chart": {
+        "name": "keda",
+        "version": "2.21.1",
+        "app_version": "2.21.1",
+        "url": "https://kedacore.github.io/charts/keda-2.21.1.tgz",
+        "sha256": "76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e"
+      },
+      "values": {
+        "crds": {
+          "install": true
+        }
+      },
+      "images": [
+        "ghcr.io/kedacore/keda:2.21.1",
+        "ghcr.io/kedacore/keda-metrics-apiserver:2.21.1",
+        "ghcr.io/kedacore/keda-admission-webhooks:2.21.1"
+      ],
+      "crds": [
+        "cloudeventsources.eventing.keda.sh",
+        "clustercloudeventsources.eventing.keda.sh",
+        "clustertriggerauthentications.keda.sh",
+        "scaledjobs.keda.sh",
+        "scaledobjects.keda.sh",
+        "triggerauthentications.keda.sh"
+      ],
+      "deployments": [
+        "keda-admission-webhooks",
+        "keda-operator",
+        "keda-operator-metrics-apiserver"
+      ],
+      "validating_webhooks": [
+        "keda-admission"
+      ],
+      "mutating_webhooks": [],
+      "apiservices": [
+        "v1beta1.external.metrics.k8s.io"
+      ],
+      "custom_resources": [
+        "scaledobjects.keda.sh"
+      ],
+      "runtime_namespace_objects": [
+        "secrets/kedaorg-certs",
+        "leases.coordination.k8s.io/operator.keda.sh"
+      ],
+      "webhook_probe_needle": "is already managed by the"
+    },
+    {
+      "name": "external-secrets",
+      "short": "eso",
+      "release": "external-secrets",
+      "chart": {
+        "name": "external-secrets",
+        "version": "2.15.0",
+        "app_version": "v2.15.0",
+        "url": "https://github.com/external-secrets/external-secrets/releases/download/helm-chart-2.15.0/external-secrets-2.15.0.tgz",
+        "sha256": "ed94d41cc67e392ea45e370345eb491b0fdc21387f1aaaefcf8e2e6c85089e1d"
+      },
+      "values": {
+        "installCRDs": true
+      },
+      "images": [
+        "ghcr.io/external-secrets/external-secrets:v2.15.0"
+      ],
+      "crds": [
+        "acraccesstokens.generators.external-secrets.io",
+        "beyondtrustworkloadcredentialsdynamicsecrets.generators.external-secrets.io",
+        "cloudsmithaccesstokens.generators.external-secrets.io",
+        "clusterexternalsecrets.external-secrets.io",
+        "clustergenerators.generators.external-secrets.io",
+        "clusterpushsecrets.external-secrets.io",
+        "clustersecretstores.external-secrets.io",
+        "ecrauthorizationtokens.generators.external-secrets.io",
+        "externalsecrets.external-secrets.io",
+        "fakes.generators.external-secrets.io",
+        "gcraccesstokens.generators.external-secrets.io",
+        "generatorstates.generators.external-secrets.io",
+        "githubaccesstokens.generators.external-secrets.io",
+        "gitlabdeploytokens.generators.external-secrets.io",
+        "grafanas.generators.external-secrets.io",
+        "mfas.generators.external-secrets.io",
+        "passwords.generators.external-secrets.io",
+        "pushsecrets.external-secrets.io",
+        "quayaccesstokens.generators.external-secrets.io",
+        "secretstores.external-secrets.io",
+        "sshkeys.generators.external-secrets.io",
+        "stssessiontokens.generators.external-secrets.io",
+        "uuids.generators.external-secrets.io",
+        "vaultdynamicsecrets.generators.external-secrets.io",
+        "webhooks.generators.external-secrets.io"
+      ],
+      "deployments": [
+        "external-secrets",
+        "external-secrets-cert-controller",
+        "external-secrets-webhook"
+      ],
+      "validating_webhooks": [
+        "externalsecret-validate",
+        "secretstore-validate"
+      ],
+      "mutating_webhooks": [],
+      "apiservices": [],
+      "custom_resources": [
+        "externalsecrets.external-secrets.io",
+        "secretstores.external-secrets.io"
+      ],
+      "runtime_namespace_objects": [],
+      "webhook_probe_needle": "deletionPolicy"
+    }
+  ]
+}
