@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
+use crate::aggregation::IdentityHeaders;
 use crate::error::ApiError;
 
 /// Default kubelet port (`--kubelet-port`, `10250`).
@@ -147,6 +148,12 @@ pub struct NodeProxyConfig {
     /// (`address not allowed`); only single-host development and test
     /// clusters should set this.
     pub allow_non_global_unicast: bool,
+    /// Optional custom front-proxy request-header names and extra prefixes to
+    /// clear before proxying (in addition to standard `X-Remote-User`,
+    /// `X-Remote-Uid`, `X-Remote-Group`, `X-Remote-Extra-*` and any
+    /// `AggregationState` headers), matching upstream
+    /// `pkg/endpoints/filters/authentication.go:93-110`.
+    pub request_header_identity: Option<IdentityHeaders>,
 }
 
 impl Default for NodeProxyConfig {
@@ -163,6 +170,7 @@ impl Default for NodeProxyConfig {
             max_response_headers: 100,
             max_response_head_bytes: 64 * 1024,
             allow_non_global_unicast: false,
+            request_header_identity: None,
         }
     }
 }
