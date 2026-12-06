@@ -77,8 +77,8 @@ impl core::fmt::Display for CallError {
 /// Where one webhook call goes.
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint<'a> {
-    /// The resolved address dialed.
-    pub addr: SocketAddr,
+    /// Candidate resolved addresses to dial in order (must be non-empty).
+    pub addrs: &'a [SocketAddr],
     /// The TLS server name (and `Host`).
     pub server_name: &'a str,
     /// The request path (with leading `/`).
@@ -245,6 +245,17 @@ pub fn check_destination(ip: IpAddr, allow_loopback: bool) -> Result<(), CallErr
     }
 }
 
+fn host_header(server_name: &str, port: u16) -> String {
+    let bare = server_name.trim_matches(['[', ']']);
+    let is_v6 = bare.contains(':');
+    match (is_v6, port == 443) {
+        (true, true) => format!("[{bare}]"),
+        (true, false) => format!("[{bare}]:{port}"),
+        (false, true) => server_name.to_owned(),
+        (false, false) => format!("{server_name}:{port}"),
+    }
+}
+
 fn bundle_digest(bundle: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, bundle);
     let mut out = [0u8; 32];
@@ -320,16 +331,33 @@ impl WebhookClient {
         Ok((cfg, digest))
     }
 
-    fn take_idle(&self, key: &PoolKey) -> Option<Sender> {
+    fn take_idle_any(&self, addrs: &[SocketAddr], key: &mut PoolKey) -> Option<Sender> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = idle.get_mut(key)?;
-        while let Some(s) = list.pop() {
-            if !s.is_closed() {
-                return Some(s);
+        for &addr in addrs {
+            key.addr = addr;
+            let Some(list) = idle.get_mut(key) else {
+                continue;
+            };
+            while let Some(s) = list.pop() {
+                if !s.is_closed() {
+                    return Some(s);
+                }
             }
+            idle.remove(key);
         }
-        idle.remove(key);
         None
+    }
+
+    #[cfg(test)]
+    fn has_idle(&self, addr: SocketAddr, server_name: &str, ca_bundle: &[u8]) -> bool {
+        let key = PoolKey {
+            addr,
+            server_name: server_name.to_owned(),
+            bundle: bundle_digest(ca_bundle),
+        };
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.get(&key)
+            .is_some_and(|list| list.iter().any(|s| !s.is_closed()))
     }
 
     fn put_idle(&self, key: PoolKey, s: Sender) {
@@ -346,14 +374,49 @@ impl WebhookClient {
         }
     }
 
+    /// Dials candidate addresses in order until one TCP connection succeeds,
+    /// splitting remaining connect budget across remaining candidates so an
+    /// unresponsive first address cannot starve later addresses before
+    /// `deadline`.
+    async fn connect_tcp(
+        addrs: &[SocketAddr],
+        deadline: tokio::time::Instant,
+    ) -> Result<(SocketAddr, tokio::net::TcpStream), CallError> {
+        let mut last_err: Option<CallError> = None;
+        let total = addrs.len();
+        for (idx, &addr) in addrs.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err.unwrap_or_else(|| call("context deadline exceeded")));
+            }
+            let remaining_addrs = total.saturating_sub(idx);
+            let attempt_budget = if remaining_addrs > 1 {
+                let div = u32::try_from(remaining_addrs).unwrap_or(u32::MAX);
+                let split = remaining / div;
+                if split.is_zero() { remaining } else { split }
+            } else {
+                remaining
+            };
+            match tokio::time::timeout(attempt_budget, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => return Ok((addr, tcp)),
+                Ok(Err(e)) => {
+                    last_err = Some(call(format!("dial tcp {addr}: {e}")));
+                }
+                Err(_elapsed) => {
+                    last_err = Some(call(format!("dial tcp {addr}: i/o timeout")));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| call("webhook endpoint has no destination addresses")))
+    }
+
     async fn connect(
         cfg: Arc<rustls::ClientConfig>,
-        ep: &Endpoint<'_>,
+        addrs: &[SocketAddr],
         name: ServerName<'static>,
-    ) -> Result<Sender, CallError> {
-        let tcp = tokio::net::TcpStream::connect(ep.addr)
-            .await
-            .map_err(|e| call(format!("dial tcp {}: {e}", ep.addr)))?;
+        deadline: tokio::time::Instant,
+    ) -> Result<(SocketAddr, Sender), CallError> {
+        let (addr, tcp) = Self::connect_tcp(addrs, deadline).await?;
         let _nodelay = tcp.set_nodelay(true);
         let tls = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, tcp)
@@ -367,7 +430,7 @@ impl WebhookClient {
         tokio::spawn(async move {
             let _done = conn.await;
         });
-        Ok(sender)
+        Ok((addr, sender))
     }
 
     /// POSTs `body` to `ep` within `timeout`; returns the `2xx` response
@@ -375,15 +438,21 @@ impl WebhookClient {
     ///
     /// # Errors
     /// [`CallError::Trust`] for an unusable trust configuration (checked
-    /// before dialing), [`CallError::Call`] for a refused destination
-    /// ([`check_destination`], checked before dialing) and everything else.
+    /// before dialing), [`CallError::Call`] for an empty address list, a
+    /// refused destination ([`check_destination`], checked on every candidate
+    /// before dialing) and everything else.
     pub async fn post(
         &self,
         ep: &Endpoint<'_>,
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
-        check_destination(ep.addr.ip(), self.allow_loopback)?;
+        if ep.addrs.is_empty() {
+            return Err(call("webhook endpoint has no destination addresses"));
+        }
+        for addr in ep.addrs {
+            check_destination(addr.ip(), self.allow_loopback)?;
+        }
         let (cfg, bundle) = self.tls_config(ep.ca_bundle)?;
         let name = ServerName::try_from(ep.server_name.to_owned()).map_err(|e| {
             trust(format!(
@@ -391,13 +460,9 @@ impl WebhookClient {
                 ep.server_name
             ))
         })?;
-        let key = PoolKey {
-            addr: ep.addr,
-            server_name: ep.server_name.to_owned(),
-            bundle,
-        };
-        let fut = self.exchange(cfg, ep, name, key, Bytes::from(body));
-        match tokio::time::timeout(timeout, fut).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let fut = self.exchange(cfg, ep, name, bundle, Bytes::from(body), deadline);
+        match tokio::time::timeout_at(deadline, fut).await {
             Ok(r) => r,
             Err(_elapsed) => Err(call(format!(
                 "context deadline exceeded (timeout {}s)",
@@ -411,22 +476,31 @@ impl WebhookClient {
         cfg: Arc<rustls::ClientConfig>,
         ep: &Endpoint<'_>,
         name: ServerName<'static>,
-        key: PoolKey,
+        bundle: [u8; 32],
         body: Bytes,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<u8>, CallError> {
-        let mut sender = match self.take_idle(&key) {
+        let Some(&first_addr) = ep.addrs.first() else {
+            return Err(call("webhook endpoint has no destination addresses"));
+        };
+        let mut key = PoolKey {
+            addr: first_addr,
+            server_name: ep.server_name.to_owned(),
+            bundle,
+        };
+        let mut sender = match self.take_idle_any(ep.addrs, &mut key) {
             Some(s) => s,
-            None => Self::connect(cfg, ep, name).await?,
+            None => {
+                let (addr, s) = Self::connect(cfg, ep.addrs, name, deadline).await?;
+                key.addr = addr;
+                s
+            }
         };
         sender
             .ready()
             .await
             .map_err(|e| call(format!("connection closed: {e}")))?;
-        let host = if ep.addr.port() == 443 {
-            ep.server_name.to_owned()
-        } else {
-            format!("{}:{}", ep.server_name, ep.addr.port())
-        };
+        let host = host_header(ep.server_name, key.addr.port());
         let req = http::Request::post(ep.path)
             .header(http::header::HOST, host)
             .header(http::header::CONTENT_TYPE, "application/json")
@@ -555,5 +629,66 @@ mod tests {
         let c = WebhookClient::new(None, false);
         assert!(matches!(c.tls_config(b""), Err(CallError::Trust(_))));
         assert_eq!(c.cached_configs(), 0);
+    }
+
+    #[test]
+    fn host_header_formats_ipv4_ipv6_and_dns() {
+        assert_eq!(host_header("localhost", 443), "localhost");
+        assert_eq!(host_header("localhost", 8443), "localhost:8443");
+        assert_eq!(host_header("127.0.0.1", 8443), "127.0.0.1:8443");
+        assert_eq!(host_header("::1", 443), "[::1]");
+        assert_eq!(host_header("::1", 8443), "[::1]:8443");
+        assert_eq!(host_header("[::1]", 8443), "[::1]:8443");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_rejects_empty_and_disallowed_candidates_before_dialing() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let c_lo = WebhookClient::new(None, true);
+        let empty = Endpoint {
+            addrs: &[],
+            server_name: "localhost",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_lo
+            .post(&empty, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("no destination"), "{err}");
+
+        let ok_lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let meta = SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443));
+        let mixed = Endpoint {
+            addrs: &[ok_lo, meta],
+            server_name: "localhost",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_lo
+            .post(&mixed, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+
+        let c_strict = WebhookClient::new(None, false);
+        let pub_addr = SocketAddr::from((Ipv4Addr::new(10, 96, 0, 1), 443));
+        let v6_lo = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+        let mixed_strict = Endpoint {
+            addrs: &[pub_addr, v6_lo],
+            server_name: "hooks.webhooks.svc",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_strict
+            .post(&mixed_strict, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+        assert!(!c_lo.has_idle(ok_lo, "localhost", b""));
     }
 }

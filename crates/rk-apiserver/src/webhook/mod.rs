@@ -405,35 +405,34 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// Resolves a webhook target to `(address, TLS server name)`.
+    /// Resolves a webhook target to `(candidate addresses, TLS server name)`.
     ///
     /// Service references resolve to the Service's ClusterIP and the given
     /// port; `ExternalName` and headless Services are refused (never dialed
-    /// by DNS name). EVERY resolved address — and the address finally
+    /// by DNS name). EVERY resolved address — and EVERY address finally
     /// dialed, after the dial override — must pass the destination policy
     /// ([`client::check_destination`]): one disallowed address refuses the
     /// target before any connection is made.
     pub(crate) async fn webhook_address(
         &self,
         target: &WebhookTarget,
-    ) -> Result<(SocketAddr, String), CallError> {
+    ) -> Result<(Vec<SocketAddr>, String), CallError> {
         let allow_loopback = self.hooks.client.allows_loopback();
-        let addr = match target {
+        let resolved = match target {
             WebhookTarget::Url { host, port, .. } => {
                 if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                    client::check_destination(ip, allow_loopback)?;
-                    SocketAddr::new(ip, *port)
+                    vec![SocketAddr::new(ip, *port)]
                 } else {
                     let all: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), *port))
                         .await
                         .map_err(|e| CallError::Call(format!("dial tcp: lookup {host}: {e}")))?
                         .collect();
-                    for a in &all {
-                        client::check_destination(a.ip(), allow_loopback)?;
+                    if all.is_empty() {
+                        return Err(CallError::Call(format!(
+                            "dial tcp: lookup {host}: no such host"
+                        )));
                     }
-                    all.first().copied().ok_or_else(|| {
-                        CallError::Call(format!("dial tcp: lookup {host}: no such host"))
-                    })?
+                    all
                 }
             }
             WebhookTarget::Service {
@@ -453,14 +452,11 @@ impl<S: KvStore> ApiPipeline<S> {
                             "service \"{name}\" not found in namespace {namespace:?}"
                         ))
                     })?;
-                let a = service_addr(&svc, *port)?;
-                client::check_destination(a.ip(), allow_loopback)?;
-                a
+                vec![service_addr(&svc, *port)?]
             }
         };
-        let addr = self.hooks.dial.as_ref().map_or(addr, |f| f(addr));
-        client::check_destination(addr.ip(), allow_loopback)?;
-        Ok((addr, target.server_name()))
+        let addrs = finalize_addrs(resolved, self.hooks.dial.as_ref(), allow_loopback)?;
+        Ok((addrs, target.server_name()))
     }
 
     /// `ConfigMap` / `Secret` (core `v1`) or custom resource parameters of
@@ -629,6 +625,34 @@ fn selected(q: &ParamQuery, v: &Value) -> Result<bool, String> {
     }
 }
 
+/// Validates every resolved address under [`client::check_destination`],
+/// applies `dial` (if configured), re-validates every rewritten address, and
+/// deduplicates while preserving order. Fails closed if empty or if any
+/// candidate address before or after `dial` is disallowed.
+fn finalize_addrs(
+    resolved: Vec<SocketAddr>,
+    dial: Option<&DialOverride>,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, CallError> {
+    if resolved.is_empty() {
+        return Err(CallError::Call(
+            "webhook resolved to no destination addresses".to_owned(),
+        ));
+    }
+    for addr in &resolved {
+        client::check_destination(addr.ip(), allow_loopback)?;
+    }
+    let mut out = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        let mapped = dial.map_or(addr, |f| f(addr));
+        client::check_destination(mapped.ip(), allow_loopback)?;
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    Ok(out)
+}
+
 /// `ClusterIP:port` of a webhook Service.
 fn service_addr(svc: &Service, port: u16) -> Result<SocketAddr, CallError> {
     let name = &svc.metadata.name;
@@ -745,5 +769,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.kind(), "PodExecOptions");
+    }
+
+    #[test]
+    fn finalize_addrs_checks_every_address_before_and_after_dial() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        use std::sync::Arc;
+
+        use super::{DialOverride, finalize_addrs};
+
+        let a1 = SocketAddr::from((Ipv4Addr::new(10, 96, 0, 1), 443));
+        let a2 = SocketAddr::from((Ipv4Addr::new(10, 96, 0, 2), 443));
+        let meta = SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443));
+        let v4_lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let v6_lo = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+
+        // Empty list fails closed.
+        assert!(finalize_addrs(Vec::new(), None, true).is_err());
+
+        // Disallowed candidate in ANY position fails BEFORE invoking dial override.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let dial: DialOverride = Arc::new(move |addr| {
+            c.fetch_add(1, Ordering::SeqCst);
+            addr
+        });
+        let err = finalize_addrs(vec![a1, meta], Some(&dial), true).unwrap_err();
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let err = finalize_addrs(vec![a1, v6_lo], Some(&dial), false).unwrap_err();
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Post-override disallowed address in ANY position fails closed.
+        let bad_after: DialOverride = Arc::new(move |addr| if addr == a2 { meta } else { addr });
+        let err = finalize_addrs(vec![a1, a2], Some(&bad_after), true).unwrap_err();
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+
+        let loopback_after: DialOverride =
+            Arc::new(move |addr| if addr == a2 { v4_lo } else { addr });
+        let err = finalize_addrs(vec![a1, a2], Some(&loopback_after), false).unwrap_err();
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+
+        // Valid addresses preserve order and deduplicate both pre- and post-override.
+        let got = finalize_addrs(vec![v6_lo, v4_lo, v6_lo], None, true).unwrap();
+        assert_eq!(got, vec![v6_lo, v4_lo]);
+
+        let collapse: DialOverride = Arc::new(move |_| v4_lo);
+        let got = finalize_addrs(vec![a1, a2], Some(&collapse), true).unwrap();
+        assert_eq!(got, vec![v4_lo]);
     }
 }
