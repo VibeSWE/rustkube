@@ -1,0 +1,54 @@
+# HELP rk_shadow_mirror_creates_total Total target object creates replayed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_creates_total counter
+rk_shadow_mirror_creates_total 900
+# HELP rk_shadow_mirror_updates_total Total target object updates replayed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_updates_total counter
+rk_shadow_mirror_updates_total 4000
+# HELP rk_shadow_mirror_deletes_total Total target object deletes replayed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_deletes_total counter
+rk_shadow_mirror_deletes_total 20
+# HELP rk_shadow_mirror_status_updates_total Total target /status subresource updates replayed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_status_updates_total counter
+rk_shadow_mirror_status_updates_total 800
+# HELP rk_shadow_mirror_relists_total Total full relists performed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_relists_total counter
+rk_shadow_mirror_relists_total 50
+# HELP rk_shadow_mirror_orphan_prunes_total Total target orphan objects pruned after relist reconciliation.
+# TYPE rk_shadow_mirror_orphan_prunes_total counter
+rk_shadow_mirror_orphan_prunes_total 0
+# HELP rk_shadow_mirror_errors_total Total transient or replay errors observed by rk-shadow-mirror.
+# TYPE rk_shadow_mirror_errors_total counter
+rk_shadow_mirror_errors_total 3
+# HELP rk_shadow_mirror_source_gets_total Total read-only GET operations issued against the source cluster.
+# TYPE rk_shadow_mirror_source_gets_total counter
+rk_shadow_mirror_source_gets_total 1200
+# HELP rk_shadow_mirror_bookmarks_total Total watch BOOKMARK frames observed from the source cluster.
+# TYPE rk_shadow_mirror_bookmarks_total counter
+rk_shadow_mirror_bookmarks_total 300
+# HELP rk_shadow_mirror_owner_repairs_total Total owner-triggered dependent repairs executed by the dependent's single writer.
+# TYPE rk_shadow_mirror_owner_repairs_total counter
+rk_shadow_mirror_owner_repairs_total 0
+# HELP rk_shadow_mirror_held_retries_total Total relists run to re-evaluate held objects (separate from owner repairs).
+# TYPE rk_shadow_mirror_held_retries_total counter
+rk_shadow_mirror_held_retries_total 0
+# HELP rk_shadow_mirror_crds_mirrored Current number of CRDs mirrored and established on target.
+# TYPE rk_shadow_mirror_crds_mirrored gauge
+rk_shadow_mirror_crds_mirrored 7
+# HELP rk_shadow_mirror_synced_gvrs Current number of GVRs that completed initial synchronization.
+# TYPE rk_shadow_mirror_synced_gvrs gauge
+rk_shadow_mirror_synced_gvrs 42
+# HELP rk_shadow_mirror_active_watchers Current number of active per-GVR watch tasks.
+# TYPE rk_shadow_mirror_active_watchers gauge
+rk_shadow_mirror_active_watchers 42
+# HELP rk_shadow_mirror_pending_gvrs Failed discovery groups, GVRs missing on target, and watchers awaiting retry.
+# TYPE rk_shadow_mirror_pending_gvrs gauge
+rk_shadow_mirror_pending_gvrs 0
+# HELP rk_shadow_mirror_held_objects Objects held back (exclusion conflict, unmet excluded prerequisite, or pending subresource).
+# TYPE rk_shadow_mirror_held_objects gauge
+rk_shadow_mirror_held_objects 0
+# HELP rk_shadow_mirror_unhealthy_watchers Active per-GVR watchers unable to classify, watch, or relist their collection.
+# TYPE rk_shadow_mirror_unhealthy_watchers gauge
+rk_shadow_mirror_unhealthy_watchers 0
+# HELP rk_shadow_mirror_bootstrap_complete 1 when initial phased bootstrap has completed, 0 otherwise.
+# TYPE rk_shadow_mirror_bootstrap_complete gauge
+rk_shadow_mirror_bootstrap_complete 1
