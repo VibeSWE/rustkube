@@ -959,6 +959,7 @@ class Gate:
                 check(code == 101 and rh.get("sec-websocket-protocol") == proto,
                       f"WebSocket {proto} exec: {code} {rh} {body[:200]!r}")
                 chans = self.ws_exec_collect(s)
+                check(255 not in chans, f"WebSocket {proto} unexpected channel 255 frame: {chans}")
                 check(chans.get(1) == b"probe\n", f"WebSocket {proto} stdout {chans}")
             finally:
                 s.close()

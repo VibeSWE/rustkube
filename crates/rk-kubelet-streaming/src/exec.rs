@@ -1305,4 +1305,121 @@ mod tests {
         }
         assert_eq!(stdout_bytes, b"out-marker\n");
     }
+
+    async fn collect_ws_exec_no_255<R: AsyncRead + Unpin>(
+        client_io: &mut R,
+        ws: &mut rk_stream::ws::frame::WsCodec,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use bytes::BytesMut;
+        use rk_stream::channel::CLOSE_CHANNEL;
+        use rk_stream::ws::frame::Message;
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = BytesMut::new();
+        let (mut got_out, mut got_err, mut got_status, mut closed) =
+            (Vec::new(), Vec::new(), Vec::new(), false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !closed {
+                while let Some(msg) = ws.decode(&mut buf).unwrap() {
+                    match msg {
+                        Message::Binary(p) => {
+                            if let Some((&ch, body)) = p.split_first() {
+                                assert_ne!(
+                                    ch, CLOSE_CHANNEL,
+                                    "server must not emit channel 255 on v5 exec: {p:?}"
+                                );
+                                match ch {
+                                    1 => got_out.extend_from_slice(body),
+                                    2 => got_err.extend_from_slice(body),
+                                    3 => got_status.extend_from_slice(body),
+                                    _ => panic!("unexpected exec channel {ch}: {p:?}"),
+                                }
+                            }
+                        }
+                        Message::Close(_) => closed = true,
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    let n = client_io.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "EOF before Close");
+                }
+            }
+        })
+        .await
+        .expect("v5 ws exec did not close");
+        (got_out, got_err, got_status)
+    }
+
+    /// Regression for upstream `client-go/tools/remotecommand/websocket.go`:
+    /// direct kubelet WebSocket `v5.channel.k8s.io` exec honors client → server
+    /// `[255, 0]` stdin half-close while never emitting channel `255` frames
+    /// server → client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_v5_exec_never_emits_channel_255_while_accepting_stdin_close() {
+        use bytes::BytesMut;
+        use rk_stream::channel::{CLOSE_CHANNEL, status};
+        use rk_stream::ws::frame::{Message, WsCodec};
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat; echo out; echo err >&2; exit 3")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let proc_io = ProcessIo {
+            stdio: ProcessStdio::Pipes {
+                stdin: child.stdin.take().map(std::os::fd::OwnedFd::from),
+                stdout: child.stdout.take().map(std::os::fd::OwnedFd::from),
+                stderr: child.stderr.take().map(std::os::fd::OwnedFd::from),
+            },
+            exit: Box::pin(async move {
+                let st = tokio::task::spawn_blocking(move || child.wait())
+                    .await
+                    .expect("join")
+                    .expect("wait");
+                Ok(st.code().unwrap_or(-1))
+            }),
+        };
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(serve_websocket(
+            server_io,
+            StreamProtocol::V5,
+            opts,
+            proc_io,
+            1 << 20,
+        ));
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut out = BytesMut::new();
+        ws.encode(&Message::Binary(Bytes::from_static(b"\x00hi\n")), &mut out);
+        ws.encode(
+            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL, 0])),
+            &mut out,
+        );
+        client_io.write_all(&out).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let (got_out, got_err, got_status) = collect_ws_exec_no_255(&mut client_io, &mut ws).await;
+        assert_eq!(got_out, b"hi\nout\n");
+        assert_eq!(got_err, b"err\n");
+        assert_eq!(
+            status::parse(&got_status).unwrap(),
+            status::Outcome::ExitCode(3)
+        );
+        drop(client_io);
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("server task did not finish")
+            .unwrap()
+            .unwrap();
+    }
 }

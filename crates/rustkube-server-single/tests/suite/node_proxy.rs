@@ -252,6 +252,10 @@ async fn ws_collect(s: &mut Tls) -> [Vec<u8>; 5] {
                 8 => return,
                 1 | 2 => {
                     if let Some((&ch, data)) = p.split_first() {
+                        assert_ne!(
+                            ch, 255,
+                            "server must not emit v5 CLOSE channel 255 on exec/attach: {p:?}"
+                        );
                         if let Some(slot) = out.get_mut(usize::from(ch)) {
                             slot.extend_from_slice(data);
                         }
