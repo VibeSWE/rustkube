@@ -79,19 +79,54 @@ class SignalInterrupt(GateError):
         self.signum = signum
 
 
+_DEFER_DEPTH = 0
+_PENDING_SIGNAL: int | None = None
+
+
+def _handle_signal(signum: int, _frame: Any) -> None:
+    global _PENDING_SIGNAL
+    if _DEFER_DEPTH > 0:
+        if _PENDING_SIGNAL is None:
+            _PENDING_SIGNAL = signum
+        return
+    raise SignalInterrupt(signum)
+
+
+@contextlib.contextmanager
+def defer_signals(*, reraise: bool = True) -> Iterator[None]:
+    """Defer SIGTERM/SIGINT interruption across a critical section (such as spawning and
+    registering a child process in `Boot.start` or running teardown cleanup).
+
+    Uses handler-level deferral (never `SIG_BLOCK` across `Popen`, which would leave
+    `SIGTERM` blocked in the spawned server) so signals cannot interrupt between `Popen`
+    and `self.proc` registration or abort `Boot.kill()` / teardown.
+    """
+    global _DEFER_DEPTH, _PENDING_SIGNAL
+    _DEFER_DEPTH += 1
+    try:
+        yield
+    finally:
+        _DEFER_DEPTH -= 1
+        if _DEFER_DEPTH == 0 and reraise and _PENDING_SIGNAL is not None:
+            sig = _PENDING_SIGNAL
+            _PENDING_SIGNAL = None
+            raise SignalInterrupt(sig)
+
+
 @contextlib.contextmanager
 def install_signal_handlers() -> Iterator[None]:
     """Ensure SIGTERM and SIGINT raise SignalInterrupt so finally cleans up server pgrps."""
-    def _handle(signum: int, _frame: Any) -> None:
-        raise SignalInterrupt(signum)
-
-    prev_term = signal.signal(signal.SIGTERM, _handle)
-    prev_int = signal.signal(signal.SIGINT, _handle)
+    global _PENDING_SIGNAL
+    prev_pending = _PENDING_SIGNAL
+    _PENDING_SIGNAL = None
+    prev_term = signal.signal(signal.SIGTERM, _handle_signal)
+    prev_int = signal.signal(signal.SIGINT, _handle_signal)
     try:
         yield
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
+        _PENDING_SIGNAL = prev_pending
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -199,16 +234,17 @@ def _unescape_mountinfo(raw: str) -> str:
 
 
 def find_leaked_mounts(root: pathlib.Path, mountinfo: pathlib.Path = pathlib.Path("/proc/self/mountinfo")) -> list[str]:
-    """Return any mount points mounted at or underneath `root`."""
-    if not mountinfo.is_file():
-        return []
+    """Return any mount points mounted at or underneath `root`.
+    Raises GateError (fail closed) if the mount table cannot be inspected."""
+    try:
+        if not mountinfo.is_file():
+            raise GateError(f"mount table is not a readable file: {mountinfo}")
+        lines = mountinfo.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as e:
+        raise GateError(f"cannot read mount table {mountinfo}: {e}") from None
     resolved = os.path.realpath(str(root))
     prefix = resolved.rstrip("/") + "/"
     leaked: list[str] = []
-    try:
-        lines = mountinfo.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
     for line in lines:
         parts = line.split(" ")
         if len(parts) < 5:
@@ -217,6 +253,18 @@ def find_leaked_mounts(root: pathlib.Path, mountinfo: pathlib.Path = pathlib.Pat
         if mp == resolved or mp.startswith(prefix):
             leaked.append(mp)
     return sorted(leaked)
+
+
+def safe_rmtree(path: pathlib.Path, *, mountinfo: pathlib.Path = pathlib.Path("/proc/self/mountinfo")) -> None:
+    """Recursively remove `path` ONLY after verifying no mount exists at or underneath it.
+    Retains `path` and raises GateError if mount inspection fails or any mount is present."""
+    leaked = find_leaked_mounts(path, mountinfo=mountinfo)
+    if leaked:
+        raise GateError(f"refusing to remove {path}: leaked mounts detected: {leaked}")
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        raise GateError(f"failed to remove directory {path}: {e}") from None
 
 
 def pgrp_alive(pgid: int) -> bool:
@@ -452,8 +500,11 @@ class Boot:
     def start(self) -> None:
         log(f"[{self.label}] start {self.binary.name} on {self.data_dir}")
         with open(self.log_path, "ab") as f:
-            self.proc = subprocess.Popen(self.command(), stdout=f, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL, start_new_session=True)
+            with defer_signals():
+                if _PENDING_SIGNAL is not None:
+                    return
+                self.proc = subprocess.Popen(self.command(), stdout=f, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, start_new_session=True)
 
     def log_text(self) -> str:
         try:
@@ -513,32 +564,33 @@ class Boot:
     def kill(self) -> list[str]:
         """Terminate the entire server process group and fail closed if any process survives."""
         errs: list[str] = []
-        if self.proc is None:
-            return errs
-        pgid = self.proc.pid
-        if self.proc.poll() is None or pgrp_alive(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError as e:
-                errs.append(f"[{self.label}] killpg({pgid}, SIGKILL) failed: {e}")
-        if self.proc.poll() is None:
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                errs.append(f"[{self.label}] server pid {pgid} did not exit within 15s of SIGKILL")
-        deadline = time.monotonic() + 5.0
-        while pgrp_alive(pgid) and time.monotonic() < deadline:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                break
-            except OSError:
-                pass
-            time.sleep(0.05)
-        if pgrp_alive(pgid):
-            errs.append(f"[{self.label}] process group {pgid} still alive after SIGKILL")
+        with defer_signals(reraise=False):
+            if self.proc is None:
+                return errs
+            pgid = self.proc.pid
+            if self.proc.poll() is None or pgrp_alive(pgid):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    errs.append(f"[{self.label}] killpg({pgid}, SIGKILL) failed: {e}")
+            if self.proc.poll() is None:
+                try:
+                    self.proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    errs.append(f"[{self.label}] server pid {pgid} did not exit within 15s of SIGKILL")
+            deadline = time.monotonic() + 5.0
+            while pgrp_alive(pgid) and time.monotonic() < deadline:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            if pgrp_alive(pgid):
+                errs.append(f"[{self.label}] process group {pgid} still alive after SIGKILL")
         return errs
 
     def run_expect_refusal(self) -> tuple[int, str]:
@@ -881,17 +933,87 @@ class Fault:
     expect: tuple[str, ...]
 
 
+def verify_private_path(root: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+    """Verify `target` and every component from `root` down to `target` is symlink-free
+    and resolves strictly inside `root`."""
+    if root.is_symlink() or not root.is_dir():
+        raise GateError(f"private copy root must be a non-symlink directory: {root}")
+    root_real = root.resolve(strict=True)
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        raise GateError(f"fault target {target} is outside private copy {root}") from None
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise GateError(f"refusing symlink component inside private copy: {cur}")
+    try:
+        target_real = target.resolve(strict=True)
+    except OSError as e:
+        raise GateError(f"cannot resolve fault target {target}: {e}") from None
+    try:
+        target_real.relative_to(root_real)
+    except ValueError:
+        raise GateError(
+            f"fault target {target} resolves outside private copy {root_real}: {target_real}"
+        ) from None
+    if target_real == root_real:
+        raise GateError(f"fault target must be strictly inside private copy {root_real}")
+    return target_real
+
+
+def verify_private_store_copy(d: pathlib.Path) -> pathlib.Path:
+    """Verify `d/store`, its subdirectories, and every WAL/checkpoint entry contain no
+    symlinks and resolve strictly inside `d`."""
+    store = d / "store"
+    verify_private_path(d, store)
+    wal_dir = store / "wal"
+    verify_private_path(d, wal_dir)
+    if not wal_dir.is_dir():
+        raise GateError(f"copied WAL dir missing: {wal_dir}")
+    for entry in sorted(wal_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        verify_private_path(d, entry)
+    ck_dir = store / "checkpoints"
+    if ck_dir.exists() or ck_dir.is_symlink():
+        verify_private_path(d, ck_dir)
+        if ck_dir.is_dir():
+            for entry in sorted(ck_dir.iterdir()):
+                if entry.name.startswith("."):
+                    continue
+                verify_private_path(d, entry)
+    return store
+
+
 def faults() -> list[Fault]:
     def wal_future(d: pathlib.Path) -> None:
-        fi.rewrite_segment_header(fi.newest_segment_path(d / "store"), version=fi.WAL_FORMAT_VERSION + 1)
+        verify_private_store_copy(d)
+        try:
+            seg = fi.newest_segment_path(d / "store")
+        except fi.FormatError as e:
+            raise GateError(str(e)) from None
+        verify_private_path(d, seg)
+        fi.rewrite_segment_header(seg, version=fi.WAL_FORMAT_VERSION + 1)
 
     def ckpt_future(d: pathlib.Path) -> None:
-        cks = sorted((d / "store" / "checkpoints").glob("checkpoint-*.chk"))
+        verify_private_store_copy(d)
+        ck_dir = d / "store" / "checkpoints"
+        verify_private_path(d, ck_dir)
+        cks = sorted(ck_dir.glob("checkpoint-*.chk"))
         check(bool(cks), "no checkpoint to corrupt")
+        verify_private_path(d, cks[-1])
         fi.rewrite_checkpoint_header(cks[-1], version=fi.CHECKPOINT_WRITE_VERSION + 1)
 
     def wal_rot(d: pathlib.Path) -> None:
-        fi.rewrite_segment_header(fi.newest_segment_path(d / "store"), flip_epoch_bit=True, reseal=False)
+        verify_private_store_copy(d)
+        try:
+            seg = fi.newest_segment_path(d / "store")
+        except fi.FormatError as e:
+            raise GateError(str(e)) from None
+        verify_private_path(d, seg)
+        fi.rewrite_segment_header(seg, flip_epoch_bit=True, reseal=False)
 
     return [
         Fault("wal-segment-future-major", wal_future,
@@ -912,6 +1034,7 @@ def run_negative(args: argparse.Namespace, binary: pathlib.Path, final_dir: path
     for f in faults():
         d = work / f"neg-{f.name}"
         copy_data_dir(final_dir, d)
+        verify_private_store_copy(d)
         f.mutate(d)
         before = tree_digest(d)
         boot = Boot(f"neg:{f.name}", binary, d, port, work / f"server-neg-{f.name}.log", args)
@@ -926,7 +1049,7 @@ def run_negative(args: argparse.Namespace, binary: pathlib.Path, final_dir: path
         line = next((ln for ln in text.splitlines() if "unsupported-format" in ln or "corrupt" in ln), "")
         log(f"[{f.name}] refused: exit {rc}, data-dir byte-identical ({len(before)} entries): {line[:300]}")
         results.append({"fault": f.name, "exit": rc, "message": line[:500], "entries": len(before)})
-        shutil.rmtree(d)
+        safe_rmtree(d)
     return results
 
 
@@ -935,7 +1058,9 @@ def run_compatible_minor(args: argparse.Namespace, binary: pathlib.Path, final_d
                          boots: list[Boot] | None = None) -> dict[str, Any]:
     d = work / "compat-minor"
     copy_data_dir(final_dir, d)
+    verify_private_store_copy(d)
     for seg in sorted((d / "store" / "wal").glob("seg-*.wal")):
+        verify_private_path(d, seg)
         with open(seg, "rb") as fh:
             magic = fh.read(4)
         if magic == fi.SEGMENT_MAGIC:
@@ -952,7 +1077,7 @@ def run_compatible_minor(args: argparse.Namespace, binary: pathlib.Path, final_d
         kill_errs = boot.kill()
         if kill_errs and sys.exc_info()[1] is None:
             raise GateError("; ".join(kill_errs))
-    shutil.rmtree(d)
+    safe_rmtree(d)
     return {"minor": 1, "objects": len(want.objects)}
 
 
@@ -984,6 +1109,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     deleted: set[str] = set()
     boots: list[Boot] = []
     single_node_complete = False
+    run_exc: BaseException | None = None
     with install_signal_handlers():
         try:
             # ---- boot 1: N on a fresh data-dir ----
@@ -1086,28 +1212,76 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 report["result"] = "PASS"
             else:
                 report["result"] = "PASS_SCOPED"
-            atomic_write_json(work / "report.json", report)
-            if args.report_out is not None:
-                atomic_write_json(args.report_out, report)
             return report
+        except BaseException as exc:
+            run_exc = exc
+            raise
         finally:
+            global _PENDING_SIGNAL
             cleanup_errors: list[str] = []
-            for b in boots:
-                cleanup_errors.extend(b.kill())
-            leaked_mounts = find_leaked_mounts(work)
-            if leaked_mounts:
-                cleanup_errors.append(f"leaked mounts under {work}: {leaked_mounts}")
-            elif single_node_complete and not args.keep and not cleanup_errors:
+            teardown_sig: int | None = None
+            with defer_signals(reraise=False):
+                for b in boots:
+                    cleanup_errors.extend(b.kill())
+                mount_check_ok = False
                 try:
-                    shutil.rmtree(work)
-                except OSError as e:
-                    cleanup_errors.append(f"failed to remove work dir {work}: {e}")
-            else:
-                log(f"work dir kept: {work}")
-            if cleanup_errors:
-                for ce in cleanup_errors:
-                    log(f"CLEANUP ERROR: {ce}")
-                if sys.exc_info()[1] is None:
+                    leaked_mounts = find_leaked_mounts(work)
+                    if leaked_mounts:
+                        cleanup_errors.append(f"leaked mounts under {work}: {leaked_mounts}")
+                    else:
+                        mount_check_ok = True
+                except GateError as e:
+                    cleanup_errors.append(str(e))
+                if run_exc is None and _PENDING_SIGNAL is not None:
+                    teardown_sig = _PENDING_SIGNAL
+                    _PENDING_SIGNAL = None
+                if (
+                    run_exc is None
+                    and teardown_sig is None
+                    and mount_check_ok
+                    and single_node_complete
+                    and not args.keep
+                    and not cleanup_errors
+                ):
+                    try:
+                        safe_rmtree(work)
+                    except GateError as e:
+                        cleanup_errors.append(str(e))
+                else:
+                    log(f"work dir kept: {work}")
+                if cleanup_errors:
+                    for ce in cleanup_errors:
+                        log(f"CLEANUP ERROR: {ce}")
+                if run_exc is not None or teardown_sig is not None or cleanup_errors:
+                    report["result"] = "FAIL"
+                    report["counts_for_gate"] = False
+                    if run_exc is not None:
+                        report["error"] = str(run_exc)
+                    elif teardown_sig is not None:
+                        report["error"] = f"interrupted by signal {teardown_sig}"
+                    if cleanup_errors:
+                        report["cleanup_errors"] = list(cleanup_errors)
+                if work.exists():
+                    try:
+                        atomic_write_json(work / "report.json", report)
+                    except GateError as e:
+                        log(f"CLEANUP ERROR: {e}")
+                        cleanup_errors.append(str(e))
+                        report["result"] = "FAIL"
+                        report["counts_for_gate"] = False
+                        report["cleanup_errors"] = list(cleanup_errors)
+                if args.report_out is not None:
+                    if run_exc is None and teardown_sig is None:
+                        atomic_write_json(args.report_out, report)
+                    else:
+                        try:
+                            atomic_write_json(args.report_out, report)
+                        except GateError as e:
+                            log(f"CLEANUP ERROR: {e}")
+            if run_exc is None:
+                if teardown_sig is not None:
+                    raise SignalInterrupt(teardown_sig)
+                if cleanup_errors:
                     raise GateError("cleanup failed:\n  " + "\n  ".join(cleanup_errors))
 
 

@@ -665,7 +665,14 @@ impl<S: BlockStore> RaftCore<S> {
     ) -> Result<(Self, OpenReport)> {
         let cfg = cfg.validated()?;
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let loaded = load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes)?;
+        let loaded =
+            load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes).map_err(|e| {
+                if cfg.strict_checkpoint_recovery && e.kind() == ErrorKind::CheckpointIo {
+                    strict_refusal(e.to_string())
+                } else {
+                    e
+                }
+            })?;
         if cfg.strict_checkpoint_recovery {
             strict_newest_loaded(&loaded, cfg.required_checkpoint_index)?;
         }
@@ -692,7 +699,22 @@ impl<S: BlockStore> RaftCore<S> {
             chain_break: cfg.chain_break,
             compacted_index: floor,
         };
-        let wal = WalEngine::open(wal_store, opts).map_err(|e| wal_err("open WAL", e))?;
+        let mut format_err: Option<Error> = None;
+        let wal = WalEngine::open_checked(wal_store, opts, |rec| {
+            match check_single_entry_format(rec) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    format_err = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })
+        .map_err(|e| wal_err("open WAL", e))?;
+        let Some(wal) = wal else {
+            return Err(format_err.unwrap_or_else(|| {
+                err(ErrorKind::UnsupportedFormat, "unsupported WAL entry format")
+            }));
+        };
         if base.index > wal.durable_index() {
             return Err(err(
                 ErrorKind::Replay,
@@ -719,6 +741,12 @@ impl<S: BlockStore> RaftCore<S> {
         // Only now that the WAL accepted (its exclusive lock is held) and replayed is
         // the handle bound: a refused open never touched the live owner's binding.
         let mut bound = BindGuard::bind(ckpts, instance_id);
+        // Sweep any crash-left `.tmp` files only after checkpoint + WAL format checks
+        // succeeded under the store lock.
+        bound
+            .ckpts
+            .sweep_tmp()
+            .map_err(|e| io_err("sweep stale .tmp", e))?;
         // Drop corrupt checkpoints and those older than the retained window. One that
         // refuses removal stays at or above `floor`, keeping the invariant, and is
         // remembered as unverified so retention never counts it toward `retain`.
@@ -1453,6 +1481,24 @@ struct ReplayState {
     term: u64,
     compacted: Revision,
     failure: Option<Error>,
+}
+
+/// Pre-scrub format check run under the store lock before `rk-wal` prepares or scrubs
+/// any slot: surfaces CRC-valid future `RE` entries as [`ErrorKind::UnsupportedFormat`]
+/// with zero writes.
+fn check_single_entry_format(rec: RecordRef<'_>) -> Result<()> {
+    if rec.kind != WalRecordKind::Entry {
+        return Ok(());
+    }
+    match LogEntry::decode(rec.data) {
+        Err(e) if e.is_unsupported_format() => Err(codec_err(
+            ErrorKind::UnsupportedFormat,
+            "log entry was written in another on-disk format (a newer RustKube); refusing \
+             to start before any record is written: run the newer binary again",
+            e,
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> ControlFlow<()> {
@@ -2239,8 +2285,21 @@ mod tests {
         assert_eq!(report.last_replayed_index, durable);
         assert!(report.skipped_checkpoints.is_empty());
         drop(core);
-        // Lenient default: the same `EIO` is skipped (older checkpoint + WAL replay).
+        // Lenient default: a read error (`EIO`) still refuses open without pruning so an
+        // uninspected (potentially future-format) checkpoint is never deleted; genuine CRC
+        // corruption is still skipped via older checkpoint + WAL replay.
         ck.broken = vec![newest];
+        ck.removed.clear();
+        let e = RaftCore::open(&mut wal, &mut ck, cfg(2)).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert!(
+            ck.removed.is_empty(),
+            "EIO must not prune: {:?}",
+            ck.removed
+        );
+        assert!(ck.inner.list().unwrap().contains(&newest));
+        ck.broken.clear();
+        ck.inner.bytes_mut(newest).unwrap()[10] ^= 0x01;
         let (_core, lenient) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
         assert_eq!(lenient.skipped_checkpoints, vec![newest]);
         // No checkpoint at all: a strict open refuses before creating anything.
@@ -2800,6 +2859,127 @@ mod tests {
         assert!(
             took < std::time::Duration::from_secs(5),
             "aligning {N}-op batches took {took:?}"
+        );
+    }
+
+    /// Blocker 1 regression (single-voter): with `retain_checkpoints = 1`, a valid newer
+    /// checkpoint and an older CRC-valid v3 checkpoint above `max_checkpoint_bytes` — or
+    /// an older checkpoint returning a read error (`EIO`) — must refuse open and leave
+    /// every checkpoint file intact and the WAL untouched.
+    #[test]
+    fn open_refuses_oversize_v3_or_unreadable_stale_checkpoint_and_preserves_all_files() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (old_idx, new_idx) = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/big", &[b'x'; 512]);
+            let old_idx = core.checkpoint_sync(&mut ck).unwrap().index();
+            // Delete the large key so the newer checkpoint is much smaller than the older one.
+            let mut del = vec![Slot::new(Proposal::Txn(TxnRequest::delete("/big", None)))];
+            core.propose(&mut del, &mut ck);
+            let new_idx = core.checkpoint_sync(&mut ck).unwrap().index();
+            (old_idx, new_idx)
+        };
+        assert!(new_idx > old_idx);
+        let old_raw = ck.read(old_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        let new_raw = ck.read(new_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert!(old_raw.len() > new_raw.len() + 256);
+
+        // Turn the older (large) checkpoint into a CRC-valid v3 checkpoint.
+        let mut old_v3 = old_raw;
+        old_v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let body = old_v3.len() - 4;
+        let crc = rk_wal::crc32c(&old_v3[..body]);
+        old_v3[body..].copy_from_slice(&crc.to_le_bytes());
+        ck.publish(old_idx, &old_v3).unwrap();
+
+        let cap = u64::try_from(new_raw.len() + 64).unwrap();
+        let before_writes = wal.writes();
+        let tight = RaftConfig {
+            retain_checkpoints: 1,
+            max_checkpoint_bytes: cap,
+            ..cfg(1)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, tight).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(wal.writes(), before_writes, "WAL untouched");
+        let mut files = ck.list().unwrap();
+        files.sort_unstable();
+        assert_eq!(files, vec![old_idx, new_idx], "every checkpoint survives");
+        assert_eq!(
+            ck.read(old_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap(),
+            old_v3
+        );
+
+        // Read error (`EIO`) on the older checkpoint outside `retain_checkpoints = 1` also
+        // refuses open without pruning or writing the WAL.
+        let mut eio = EioCkpts {
+            inner: ck,
+            broken: vec![old_idx],
+            removed: Vec::new(),
+        };
+        let e = RaftCore::open(&mut wal, &mut eio, cfg(1)).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert!(eio.removed.is_empty(), "nothing pruned: {:?}", eio.removed);
+        assert_eq!(wal.writes(), before_writes, "WAL untouched on EIO");
+        let mut files = eio.inner.list().unwrap();
+        files.sort_unstable();
+        assert_eq!(files, vec![old_idx, new_idx]);
+    }
+
+    /// Blocker 3 regression (single-voter): under `TruncateToPrefix`, when the surviving
+    /// WAL prefix contains a CRC-valid future `RE` entry while another slot has a corrupt
+    /// header, open must detect `UnsupportedFormat` before preparing or scrubbing the WAL
+    /// (zero writes, every slot byte-identical).
+    #[test]
+    fn open_under_truncate_to_prefix_detects_future_entry_before_scrubbing() {
+        let mut wal = mem(2 * 4096, 4);
+        let mut ck = MemCheckpointStore::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+            put(&mut core, &mut ck, "/a", b"1");
+            put(&mut core, &mut ck, "/b", b"2");
+        }
+        // Replace slot 0's record (index 1, epoch 1, seq 1) with a CRC-valid future RE v2
+        // entry, and corrupt slot 1's header so `TruncateToPrefix` would otherwise scrub it.
+        let mut future_re = Vec::new();
+        LogEntry {
+            term: 1,
+            index: 1,
+            kind: EntryKind::Noop,
+        }
+        .encode_into(&mut future_re)
+        .unwrap();
+        future_re[2] = 2;
+        let body = future_re.len() - 4;
+        let ecrc = rk_wal::crc32c(&future_re[..body]);
+        future_re[body..].copy_from_slice(&ecrc.to_le_bytes());
+
+        let mut batch = BatchBuf::new();
+        assert!(batch.push(WalRecordKind::Entry, &future_re));
+        let mut frame = vec![0u8; rk_wal::frame::BLOCK];
+        rk_wal::frame::encode_frame(&mut frame, 1, 1, 1, 1, batch.as_bytes()).unwrap();
+        wal.image_mut(0).unwrap()[rk_wal::frame::BLOCK..2 * rk_wal::frame::BLOCK]
+            .copy_from_slice(&frame);
+        wal.image_mut(1).unwrap()[9] ^= 1;
+
+        let before_images = wal.images().to_vec();
+        let before_writes = wal.writes();
+        let trunc = RaftConfig {
+            chain_break: ChainBreakPolicy::TruncateToPrefix,
+            ..cfg(1)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, trunc).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+        assert_eq!(
+            wal.writes(),
+            before_writes,
+            "zero WAL writes before refusal"
+        );
+        assert_eq!(
+            wal.images(),
+            before_images.as_slice(),
+            "damaged slot must not be scrubbed"
         );
     }
 }

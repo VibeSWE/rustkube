@@ -596,6 +596,9 @@ impl Replica {
     ) -> Result<Option<u64>> {
         let needs_upgrade_snapshot = Self::finalize_base(cfg, base, rec)?;
         Self::validate_wal_limits(cfg, limits)?;
+        ckpts
+            .sweep_tmp()
+            .map_err(|e| io_err("sweep stale .tmp", e))?;
         for &bad in &base.skipped {
             drop(ckpts.remove(bad));
         }

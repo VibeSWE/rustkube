@@ -329,6 +329,31 @@ fn future_checkpoint_version_or_flag_refuses_and_keeps_every_file() {
         reseal_checkpoint(b);
     });
     assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+    // Blocker 5 regression: a crash-left canonical `.tmp` beside a future-format `.chk`
+    // must NOT be unlinked before format validation refuses Linux open.
+    let root = fixture_copy("format-golden-ckpt-v3-with-tmp");
+    let ck_rel = snapshot_files(&root)
+        .into_keys()
+        .find(|k| k.starts_with("ckpt/"))
+        .unwrap();
+    let ck_path = root.join(ck_rel);
+    let mut v3 = fs::read(&ck_path).unwrap();
+    v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+    reseal_checkpoint(&mut v3);
+    fs::write(&ck_path, &v3).unwrap();
+    let tmp_name = rk_raft_store::checkpoint::checkpoint_file_name(999_999, true);
+    let crash_tmp = root.join("ckpt").join(tmp_name);
+    fs::write(&crash_tmp, b"crash-left-partial-checkpoint").unwrap();
+    let before = snapshot_files(&root);
+    assert!(before.keys().any(|k| k.ends_with(".tmp")));
+    let e = open(&root).expect_err("future checkpoint with crash-left .tmp must refuse");
+    assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+    assert_eq!(
+        snapshot_files(&root),
+        before,
+        "Linux open must not unlink crash-left .tmp before checkpoint format refusal"
+    );
+    fs::remove_dir_all(&root).unwrap();
     // Bit rot (CRC mismatch) is still "corrupt", never "unsupported": skipped as before.
     let root = fixture_copy("format-golden-ckpt-rot");
     let ck = root.join(

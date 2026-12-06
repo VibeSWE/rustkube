@@ -101,6 +101,22 @@ impl HaEntry {
         Ok(HaEntry { term, index, raw })
     }
 
+    /// Validates `raw` without copying into a [`Bytes`] buffer (used for pre-scrub format
+    /// validation before WAL open prepares or scrubs any slot).
+    pub(crate) fn check_format(raw: &[u8]) -> Result<(), CodecError> {
+        match raw.get(..2) {
+            Some(m) if m == CONF_MAGIC => {
+                decode_conf(raw)?;
+                Ok(())
+            }
+            Some(_) => {
+                LogEntry::decode(raw)?;
+                Ok(())
+            }
+            None => Err(CodecError::Truncated),
+        }
+    }
+
     /// Decodes the payload (verifying the CRC again).
     pub fn payload(&self) -> Result<HaPayload, CodecError> {
         if self.raw.get(..2) == Some(CONF_MAGIC.as_slice()) {

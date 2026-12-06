@@ -228,11 +228,15 @@ def read_checkpoint(path: pathlib.Path) -> Checkpoint:
 
 def inspect_store(store_dir: pathlib.Path) -> StoreReport:
     """Validates `<store>/wal` + `<store>/checkpoints`; raises FormatError on any violation."""
+    if store_dir.is_symlink() or not store_dir.is_dir():
+        raise FormatError(f"{store_dir} missing or symlink")
     wal_dir, ck_dir = store_dir / "wal", store_dir / "checkpoints"
     if wal_dir.is_symlink() or not wal_dir.is_dir():
         # The committed rk-raft-store fixture uses `ckpt/`.
         raise FormatError(f"{wal_dir} missing or symlink")
-    if not ck_dir.exists() and (store_dir / "ckpt").is_dir():
+    if ck_dir.is_symlink():
+        raise FormatError(f"{ck_dir} must not be a symlink")
+    if not ck_dir.exists() and ((store_dir / "ckpt").exists() or (store_dir / "ckpt").is_symlink()):
         ck_dir = store_dir / "ckpt"
     if ck_dir.is_symlink():
         raise FormatError(f"{ck_dir} must not be a symlink")
@@ -296,8 +300,15 @@ def inspect_store(store_dir: pathlib.Path) -> StoreReport:
 
 
 def newest_segment_path(store_dir: pathlib.Path) -> pathlib.Path:
+    if store_dir.is_symlink() or not store_dir.is_dir():
+        raise FormatError(f"{store_dir} missing or symlink")
+    wal_dir = store_dir / "wal"
+    if wal_dir.is_symlink() or not wal_dir.is_dir():
+        raise FormatError(f"{wal_dir} missing or symlink")
     best: tuple[int, pathlib.Path] | None = None
-    for path in sorted((store_dir / "wal").glob("seg-*.wal")):
+    for path in sorted(wal_dir.glob("seg-*.wal")):
+        if path.is_symlink() or not path.is_file():
+            raise FormatError(f"unexpected WAL segment entry {path}")
         with open(path, "rb") as f:
             block = f.read(BLOCK)
         if block[:4] == SEGMENT_MAGIC:
@@ -309,11 +320,22 @@ def newest_segment_path(store_dir: pathlib.Path) -> pathlib.Path:
     return best[1]
 
 
+def _open_rw_nofollow(path: pathlib.Path) -> int:
+    if path.is_symlink():
+        raise FormatError(f"refusing to rewrite symlink {path}")
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, flags)
+    except OSError as e:
+        raise FormatError(f"cannot open {path} for rewrite: {e}") from None
+
+
 def rewrite_segment_header(path: pathlib.Path, *, version: int | None = None,
                            minor: int | None = None, reseal: bool = True,
                            flip_epoch_bit: bool = False) -> None:
     """Edits block 0 of a segment in place (fault injection for the negative boots)."""
-    with open(path, "r+b") as f:
+    fd = _open_rw_nofollow(path)
+    with os.fdopen(fd, "r+b") as f:
         block = bytearray(f.read(SEGMENT_HEADER_LEN))
         if version is not None:
             block[4] = version
@@ -331,13 +353,15 @@ def rewrite_segment_header(path: pathlib.Path, *, version: int | None = None,
 
 def rewrite_checkpoint_header(path: pathlib.Path, *, version: int | None = None,
                               flags: int | None = None) -> None:
-    raw = bytearray(path.read_bytes())
-    if version is not None:
-        struct.pack_into("<H", raw, 4, version)
-    if flags is not None:
-        struct.pack_into("<H", raw, 6, flags)
-    struct.pack_into("<I", raw, len(raw) - 4, crc32c(bytes(raw[:-4])))
-    with open(path, "r+b") as f:
+    fd = _open_rw_nofollow(path)
+    with os.fdopen(fd, "r+b") as f:
+        raw = bytearray(f.read())
+        if version is not None:
+            struct.pack_into("<H", raw, 4, version)
+        if flags is not None:
+            struct.pack_into("<H", raw, 6, flags)
+        struct.pack_into("<I", raw, len(raw) - 4, crc32c(bytes(raw[:-4])))
+        f.seek(0)
         f.write(raw)
         f.flush()
         os.fsync(f.fileno())

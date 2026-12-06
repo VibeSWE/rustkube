@@ -453,6 +453,52 @@ fn format_contract_crc_valid_unknown_record_kind_refuses_instead_of_truncating()
 }
 
 #[test]
+fn format_contract_orphan_after_gap_with_unknown_record_kind_refuses_without_writes() {
+    // 3 segments (one frame per segment): slot 0 = epoch 1, slot 1 = epoch 2, slot 2 = epoch 3.
+    // Corrupt slot 1's header so slot 2 becomes an orphan segment after a chain gap, and place
+    // a CRC-valid frame matching slot 2's own epoch/base with an unknown record kind (9) at
+    // block 1 of slot 2. Under both policies open must refuse with UnsupportedFormat and write
+    // zero bytes (never scrub slot 1 or slot 2).
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let pristine = eng.into_store();
+
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let mut store = pristine.clone();
+        // Corrupt slot 1's header (bit rot -> chain break before slot 2).
+        store.image_mut(1).unwrap()[9] ^= 1;
+        // Replace slot 2's first frame (epoch=3, seq=3, first_index=3) with unknown kind 9.
+        let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+        let mut frame = vec![0u8; BLOCK];
+        encode_frame(&mut frame, 3, 3, 3, 1, &payload).unwrap();
+        store.image_mut(2).unwrap()[BLOCK..2 * BLOCK].copy_from_slice(&frame);
+
+        let before = store.images().to_vec();
+        let before_writes = store.writes();
+        let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+        assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat, "{policy:?}");
+        assert_eq!(e.found_format_version(), None);
+        assert_eq!(
+            store.writes(),
+            before_writes,
+            "zero writes under {policy:?}"
+        );
+        assert_eq!(
+            store.images(),
+            &before[..],
+            "bytes untouched under {policy:?}"
+        );
+    }
+
+    // Positive control: with normal known records in the orphan segment, TruncateToPrefix
+    // still scrubs the damaged slot and orphan cleanly.
+    let mut rotted = pristine;
+    rotted.image_mut(1).unwrap()[9] ^= 1;
+    let eng = reopen_ref(&mut rotted, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(eng.recovery().records, 1);
+}
+
+#[test]
 fn split_respects_cap_and_record_boundaries() {
     let mut b = BatchBuf::new();
     for i in 0..10u64 {

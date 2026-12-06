@@ -518,9 +518,10 @@ impl RaftStore {
     /// re-`fsync`ed on every open whether the leaf was just created or already existed.
     ///
     /// Order matters: the WAL store opens first and takes `rk-wal`'s exclusive `flock`
-    /// (a second opener is refused before touching anything), and only then is the
-    /// checkpoint directory opened (stale `.tmp` files swept). Both directories get the
-    /// same volatile-filesystem policy ([`LinuxStoreConfig::allow_volatile`]).
+    /// (a second opener is refused before touching anything), the checkpoint directory is
+    /// opened read-only, and stale `.tmp` files are swept only after compatibility
+    /// validation succeeds under that lock. Both directories get the same
+    /// volatile-filesystem policy ([`LinuxStoreConfig::allow_volatile`]).
     pub fn open_linux(
         wal: LinuxStoreConfig,
         checkpoint_dir: impl Into<PathBuf>,

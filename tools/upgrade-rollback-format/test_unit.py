@@ -153,6 +153,14 @@ class GoldenFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(fi.FormatError, "unexpected checkpoint directory entry"):
             fi.inspect_store(self.store)
 
+    def test_store_root_symlink_is_rejected_by_inspector(self) -> None:
+        store_link = self.tmp / "store-link"
+        store_link.symlink_to(self.store)
+        with self.assertRaisesRegex(fi.FormatError, "missing or symlink"):
+            fi.inspect_store(store_link)
+        with self.assertRaisesRegex(fi.FormatError, "missing or symlink"):
+            fi.newest_segment_path(store_link)
+
 
 class ArgsTest(unittest.TestCase):
     def test_n1_defaults_to_n(self) -> None:
@@ -485,6 +493,243 @@ class GateHardeningTest(unittest.TestCase):
             with self.assertRaisesRegex(tur.GateError, "symlink"):
                 tur.run(args)
             self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_find_leaked_mounts_fails_closed_on_missing_or_unreadable_mountinfo(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            with self.assertRaisesRegex(tur.GateError, "mount table"):
+                tur.find_leaked_mounts(root, mountinfo=root / "does-not-exist")
+            # A directory path is not a readable mountinfo file.
+            with self.assertRaisesRegex(tur.GateError, "mount table"):
+                tur.find_leaked_mounts(root, mountinfo=root)
+            mi = root / "mountinfo"
+            mi.write_text("10 1 0:20 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+            with mock.patch.object(pathlib.Path, "read_text", side_effect=PermissionError("EACCES")):
+                with self.assertRaisesRegex(tur.GateError, "cannot read mount table"):
+                    tur.find_leaked_mounts(root, mountinfo=mi)
+
+    def test_safe_rmtree_retains_directory_on_leaked_mount_or_unreadable_mountinfo(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d).resolve()
+            target = root / "copy"
+            target.mkdir()
+            sentinel = target / "keep.txt"
+            sentinel.write_text("intact", encoding="utf-8")
+            mi = root / "mountinfo"
+            mi.write_text(
+                f"10 1 0:20 / / rw - ext4 /dev/sda1 rw\n"
+                f"11 10 0:21 / {target}/bind rw - ext4 /dev/sda2 rw\n",
+                encoding="utf-8",
+            )
+            with mock.patch("shutil.rmtree") as mock_rm:
+                with self.assertRaisesRegex(tur.GateError, "leaked mounts"):
+                    tur.safe_rmtree(target, mountinfo=mi)
+                mock_rm.assert_not_called()
+            self.assertTrue(sentinel.is_file())
+
+            with mock.patch("shutil.rmtree") as mock_rm:
+                with self.assertRaisesRegex(tur.GateError, "mount table"):
+                    tur.safe_rmtree(target, mountinfo=root / "missing-mountinfo")
+                mock_rm.assert_not_called()
+            self.assertTrue(sentinel.is_file())
+
+    def test_negative_and_compat_minor_never_rmtree_when_mount_check_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            final_dir = root / "final"
+            shutil.copytree(FIXTURE / "wal", final_dir / "store" / "wal")
+            shutil.copytree(FIXTURE / "ckpt", final_dir / "store" / "checkpoints")
+            args = tur.parse_args(["--bin-dir-n", d])
+            work = root / "work"
+            work.mkdir()
+            refusal_msg = "unsupported-format newer RustKube format v3 nothing modified"
+            for side_effect in (
+                lambda p, **kw: [f"{p}/bind"],
+                tur.GateError("cannot read mount table"),
+            ):
+                neg_work = root / f"work-neg-{id(side_effect)}"
+                neg_work.mkdir()
+                with (
+                    mock.patch.object(tur.Boot, "run_expect_refusal", return_value=(1, refusal_msg)),
+                    mock.patch.object(tur, "find_leaked_mounts", side_effect=side_effect),
+                    mock.patch("shutil.rmtree") as mock_rm,
+                ):
+                    with self.assertRaises(tur.GateError):
+                        tur.run_negative(args, pathlib.Path("/bin/false"), final_dir, neg_work, 0)
+                    mock_rm.assert_not_called()
+                self.assertTrue((neg_work / "neg-wal-segment-future-major").is_dir())
+
+                compat_work = root / f"work-compat-{id(side_effect)}"
+                compat_work.mkdir()
+                with (
+                    mock.patch.object(tur.Boot, "start"),
+                    mock.patch.object(tur.Boot, "wait_ready", return_value=mock.MagicMock()),
+                    mock.patch.object(tur.Boot, "stop_clean"),
+                    mock.patch.object(tur.Boot, "kill", return_value=[]),
+                    mock.patch.object(tur, "verify_state"),
+                    mock.patch.object(tur, "find_leaked_mounts", side_effect=side_effect),
+                    mock.patch("shutil.rmtree") as mock_rm,
+                ):
+                    with self.assertRaises(tur.GateError):
+                        tur.run_compatible_minor(
+                            args, pathlib.Path("/bin/false"), final_dir, compat_work, 0, tur.State()
+                        )
+                    mock_rm.assert_not_called()
+                self.assertTrue((compat_work / "compat-minor").is_dir())
+
+    def test_report_out_agrees_with_exit_status_on_cleanup_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            fake_bin = root / tur.SERVER_BIN
+            fake_bin.write_text("#!/bin/sh\necho rustkube-test\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            work_root = root / "work-root"
+            report_out = root / "final-report.json"
+
+            fake_client = mock.MagicMock()
+            fake_client.ok.return_value = {
+                "metadata": {"name": "cm", "resourceVersion": "50"},
+                "spec": {"color": "blue"},
+            }
+            rep1 = fi.StoreReport(
+                segments=[fi.Segment("seg-0000.wal", 0, 2, 0, 10, 1, 1, 4096, 1, 10, 2, 11)],
+                unused_slots=[],
+                checkpoints=[fi.Checkpoint("checkpoint-00000000000000000005.chk", 5, 2, 0, 1, 5, 5, 0, 1, 64)],
+            )
+            rep2 = fi.StoreReport(
+                segments=[fi.Segment("seg-0000.wal", 0, 2, 0, 10, 1, 1, 4096, 1, 20, 3, 21)],
+                unused_slots=[],
+                checkpoints=rep1.checkpoints,
+            )
+            rep3 = fi.StoreReport(
+                segments=[fi.Segment("seg-0000.wal", 0, 2, 0, 10, 1, 1, 4096, 1, 30, 4, 31)],
+                unused_slots=[],
+                checkpoints=rep1.checkpoints,
+            )
+            state1 = tur.State(objects={"/a": obj(rv="10")}, kinds={"/a": "configmap"}, crd=True)
+            state2 = tur.State(objects={"/a": obj(rv="20")}, kinds={"/a": "configmap"}, crd=True)
+            state3 = tur.State(objects={"/a": obj(rv="30")}, kinds={"/a": "configmap"}, crd=True)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(tur, "binary_identity", return_value={"path": str(fake_bin), "version": "0.1", "sha256": "a" * 64}),
+                mock.patch.object(tur.Boot, "start"),
+                mock.patch.object(tur.Boot, "wait_ready", return_value=fake_client),
+                mock.patch.object(tur.Boot, "stop_clean"),
+                mock.patch.object(tur.Boot, "kill", return_value=[]),
+                mock.patch.object(tur, "crd_api_served", return_value=True),
+                mock.patch.object(tur, "populate"),
+                mock.patch.object(tur, "list_rv", side_effect=["9", "19"]),
+                mock.patch.object(tur, "bump_configmap", side_effect=[10, 15, 20, 25]),
+                mock.patch.object(tur, "capture", side_effect=[state1, state2, state3]),
+                mock.patch.object(tur, "verify_state"),
+                mock.patch.object(tur, "check_watch_continuity"),
+                mock.patch.object(tur, "inspect", side_effect=[rep1, rep2, rep3, rep3]),
+                mock.patch.object(tur, "run_negative", return_value=[]),
+                mock.patch.object(tur, "run_compatible_minor", return_value={"minor": 1, "objects": 1}),
+                mock.patch.object(tur, "find_leaked_mounts", return_value=["/leaked/bind"]),
+                mock.patch("sys.stdout", buf),
+            ):
+                rc = tur.main([
+                    "--bin-dir-n", str(root),
+                    "--work-root", str(work_root),
+                    "--report-out", str(report_out),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertTrue(report_out.is_file(), "--report-out must be written after teardown")
+            persisted = json.loads(report_out.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["result"], "FAIL")
+            self.assertFalse(persisted["counts_for_gate"])
+            self.assertTrue(any("leaked mounts" in e for e in persisted.get("cleanup_errors", [])))
+            work_report = pathlib.Path(persisted["work_dir"]) / "report.json"
+            self.assertTrue(work_report.is_file())
+            self.assertEqual(json.loads(work_report.read_text(encoding="utf-8"))["result"], "FAIL")
+
+    def test_signal_during_boot_start_and_second_signal_during_kill_exits_pgrp(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            args = tur.parse_args(["--bin-dir-n", d])
+            boot = tur.Boot("sig-start", pathlib.Path(sys.executable), root / "data", 0, root / "sig.log", args)
+            child_cmd = [
+                sys.executable, "-c",
+                "import subprocess, sys, time; "
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "time.sleep(60)",
+            ]
+            real_popen = subprocess.Popen
+            real_killpg = os.killpg
+            spawned_pgid: list[int] = []
+            second_signal_sent = False
+
+            def popen_with_sigterm(cmd: Any, *pargs: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+                proc = real_popen(child_cmd, *pargs, **kwargs)
+                spawned_pgid.append(proc.pid)
+                # Deliver SIGTERM AFTER child exists but BEFORE `boot.proc = ...` completes.
+                os.kill(os.getpid(), signal.SIGTERM)
+                return proc
+
+            def killpg_with_second_sigterm(pgid: int, sig: int) -> None:
+                nonlocal second_signal_sent
+                if not second_signal_sent:
+                    second_signal_sent = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+                real_killpg(pgid, sig)
+
+            caught: list[int] = []
+            kill_errs: list[str] = ["not-run"]
+            with (
+                mock.patch.object(subprocess, "Popen", side_effect=popen_with_sigterm),
+                mock.patch.object(os, "killpg", side_effect=killpg_with_second_sigterm),
+                tur.install_signal_handlers(),
+            ):
+                try:
+                    boot.start()
+                except tur.SignalInterrupt as e:
+                    caught.append(e.signum)
+                finally:
+                    kill_errs = boot.kill()
+
+            self.assertEqual(caught, [int(signal.SIGTERM)])
+            self.assertTrue(second_signal_sent)
+            self.assertIsNotNone(boot.proc)
+            self.assertEqual(len(spawned_pgid), 1)
+            self.assertEqual(boot.proc.pid, spawned_pgid[0])  # type: ignore[union-attr]
+            self.assertEqual(kill_errs, [])
+            self.assertFalse(tur.pgrp_alive(spawned_pgid[0]))
+
+    def test_store_root_symlink_cannot_mutate_source_store(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            src_store = root / "real-store"
+            shutil.copytree(FIXTURE / "wal", src_store / "wal")
+            shutil.copytree(FIXTURE / "ckpt", src_store / "checkpoints")
+            before_src = tur.tree_digest(src_store)
+
+            final_dir = root / "final"
+            final_dir.mkdir()
+            (final_dir / "store").symlink_to(src_store)
+
+            args = tur.parse_args(["--bin-dir-n", d])
+            work = root / "work"
+            work.mkdir()
+
+            with self.assertRaisesRegex(tur.GateError, "symlink"):
+                tur.run_negative(args, pathlib.Path("/bin/false"), final_dir, work, 0)
+            self.assertEqual(tur.tree_digest(src_store), before_src)
+
+            with self.assertRaisesRegex(tur.GateError, "symlink"):
+                tur.run_compatible_minor(
+                    args, pathlib.Path("/bin/false"), final_dir, work, 0, tur.State()
+                )
+            self.assertEqual(tur.tree_digest(src_store), before_src)
+
+            # Direct fault mutation against a copied data-dir with store-root symlink also refuses.
+            direct_copy = root / "direct-copy"
+            tur.copy_data_dir(final_dir, direct_copy)
+            for f in tur.faults():
+                with self.assertRaisesRegex(tur.GateError, "symlink"):
+                    f.mutate(direct_copy)
+            self.assertEqual(tur.tree_digest(src_store), before_src)
 
 
 if __name__ == "__main__":
