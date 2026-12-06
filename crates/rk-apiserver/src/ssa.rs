@@ -622,19 +622,24 @@ pub(crate) fn track_scale<K: ApiKind>(
     manager: &str,
     now: Time,
 ) -> Option<Vec<ManagedFieldsEntry>> {
+    let ver = K::DEF.api_version();
     track_scale_at(
-        K::DEF.api_version(),
+        ver,
         &parent.meta().managed_fields,
         old_scale,
         new_scale,
         manager,
         now,
         PARENT_REPLICAS,
+        &[(ver, PARENT_REPLICAS)],
     )
 }
 
-/// [`track_scale`] for any parent (including custom resources with an
-/// arbitrary `specReplicasPath` segment slice `replicas`).
+/// [`track_scale`] for any parent (including multi-version custom resources
+/// whose served versions may declare different `specReplicasPath` paths in
+/// `parent_paths`, per `customresource_handler.go:708` and
+/// `scalehandler.go:62-162`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_scale_at(
     parent_version: &str,
     parent_managed: &[ManagedFieldsEntry],
@@ -643,9 +648,10 @@ pub(crate) fn track_scale_at(
     manager: &str,
     now: Time,
     replicas: &[&str],
+    parent_paths: &[(&str, &[&str])],
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let descriptor = crate::patch::descriptor::<Scale>()?;
-    let scale_managed = smd::scale_to_subresource(parent_managed, parent_version, replicas).ok()?;
+    let scale_managed = smd::scale_to_subresource_versions(parent_managed, parent_paths).ok()?;
     let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
         return None;
     };
@@ -671,11 +677,12 @@ pub(crate) fn track_scale_at(
         Tracked::Managed(m) => m,
         Tracked::Untouched => return None,
     };
-    smd::scale_from_subresource(
+    smd::scale_from_subresource_versions(
         parent_managed,
         &updated_scale_managed,
         parent_version,
         replicas,
+        parent_paths,
     )
     .ok()
 }
@@ -690,31 +697,35 @@ pub(crate) fn apply_scale<K: ApiKind>(
     scale: &Scale,
     req: &ApplyRequest<'_>,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
+    let ver = K::DEF.api_version();
     apply_scale_at(
-        K::DEF.api_version(),
+        ver,
         &parent.meta().managed_fields,
         scale,
         req,
         PARENT_REPLICAS,
+        &[(ver, PARENT_REPLICAS)],
     )
 }
 
-/// [`apply_scale`] for any parent (custom resources): `parent_version` is
-/// the parent's `apiVersion` and `replicas` the path of its replicas field
-/// (the CRD's `specReplicasPath` segments), whose owners become `Scale`
-/// `spec.replicas` managers and back.
+/// [`apply_scale`] for any parent (including multi-version custom resources):
+/// `parent_version` is the request `apiVersion`, `replicas` its
+/// `specReplicasPath` segments, and `parent_paths` maps every CRD version with
+/// a `/scale` subresource to its replicas path segments
+/// (`customresource_handler.go:708`, `scalehandler.go:62-162`).
 pub(crate) fn apply_scale_at(
     parent_version: &str,
     parent_managed: &[ManagedFieldsEntry],
     scale: &Scale,
     req: &ApplyRequest<'_>,
     replicas: &[&str],
+    parent_paths: &[(&str, &[&str])],
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
     let descriptor = crate::patch::descriptor::<Scale>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let to_api = |e: smd::SsaError| ApiError::from_status(e.into_status());
     let scale_managed =
-        smd::scale_to_subresource(parent_managed, parent_version, replicas).map_err(to_api)?;
+        smd::scale_to_subresource_versions(parent_managed, parent_paths).map_err(to_api)?;
     let empty = to_value(&Scale::default())?;
     let t = Target {
         descriptor,
@@ -734,9 +745,14 @@ pub(crate) fn apply_scale_at(
     };
     let out = apply_values(&t, &side, req)?;
     let applied: Scale = decode_applied(&out.json)?;
-    let parent_managed =
-        smd::scale_from_subresource(parent_managed, &out.managed, parent_version, replicas)
-            .map_err(to_api)?;
+    let parent_managed = smd::scale_from_subresource_versions(
+        parent_managed,
+        &out.managed,
+        parent_version,
+        replicas,
+        parent_paths,
+    )
+    .map_err(to_api)?;
     Ok(ApplyOutcome {
         obj: ScaleApplied {
             scale: applied,

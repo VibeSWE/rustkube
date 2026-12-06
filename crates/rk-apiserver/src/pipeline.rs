@@ -2980,11 +2980,11 @@ impl<S: KvStore> ApiPipeline<S> {
         for item in items {
             let (ins, name) = (item.meta().namespace.clone(), item.meta().name.clone());
             match Box::pin(self.delete::<K>(&ins, &name, opts, w)).await {
-                Ok(o) => {
-                    let mut o = o.into_inner();
-                    clear_type_meta(&mut o);
-                    out.push(o);
-                }
+                // Upstream `registry/generic/registry/store.go:1431`
+                // (`DeleteCollection`): return items as originally listed
+                // (snapshot RV <= list RV), keeping delete-revision stamping
+                // for named DELETE only.
+                Ok(_) => out.push(item),
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }

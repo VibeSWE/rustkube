@@ -1326,14 +1326,34 @@ pub fn scale_to_subresource(
     parent_api_version: &str,
     replicas: &[&str],
 ) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
+    scale_to_subresource_versions(parent, &[(parent_api_version, replicas)])
+}
+
+/// `ScaleHandler.ToSubresource` across every parent API version that declares
+/// a `/scale` subresource
+/// (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:62-90`,
+/// `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`):
+/// each parent manager whose `apiVersion` appears in `parent_paths` and owns
+/// that version's replicas path becomes a `Scale` manager owning
+/// `.spec.replicas` (same identity and time); every other entry is dropped.
+pub fn scale_to_subresource_versions(
+    parent: &[ManagedFieldsEntry],
+    parent_paths: &[(&str, &[&str])],
+) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
     let pm =
         decode(parent).map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
-    let path = path_of(replicas);
+    let mut version_paths: BTreeMap<&str, Vec<PathElement>> = BTreeMap::new();
+    for &(ver, segs) in parent_paths {
+        version_paths.insert(ver, path_of(segs));
+    }
     let mut scale_set = FieldSet::new();
     scale_set.insert(&path_of(&SCALE_REPLICAS));
     let mut out = Managed::new();
     for (id, o) in &pm {
-        if o.api_version != parent_api_version || !o.set.has(&path) {
+        let Some(path) = version_paths.get(o.api_version.as_str()) else {
+            continue;
+        };
+        if !o.set.has(path) {
             continue;
         }
         out.insert(
@@ -1373,31 +1393,75 @@ pub fn scale_from_subresource(
     parent_api_version: &str,
     replicas: &[&str],
 ) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
+    scale_from_subresource_versions(
+        parent,
+        scale,
+        parent_api_version,
+        replicas,
+        &[(parent_api_version, replicas)],
+    )
+}
+
+/// `ScaleHandler.ToParent` across every parent API version that declares a
+/// `/scale` subresource (`scalehandler.go:94-162`,
+/// `customresource_handler.go:708`): displaced owners lose their own
+/// version's replicas path from `parent_paths`, retained owners keep their
+/// existing versioned entry without duplication, and newly added `Scale`
+/// replicas owners are recorded under `parent_api_version` at `replicas`.
+pub fn scale_from_subresource_versions(
+    parent: &[ManagedFieldsEntry],
+    scale: &[ManagedFieldsEntry],
+    parent_api_version: &str,
+    replicas: &[&str],
+    parent_paths: &[(&str, &[&str])],
+) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
+    struct ParentScaleInfo {
+        time: Option<Time>,
+        kept_replicas: bool,
+    }
     let dec = |e: &[ManagedFieldsEntry]| {
         decode(e).map_err(|err| internal(format!("failed to decode managed fields: {err}")))
     };
     let pm = dec(parent)?;
     let sm = dec(scale)?;
-    let path = path_of(replicas);
+    let req_path = path_of(replicas);
     let scale_path = path_of(&SCALE_REPLICAS);
-    let mut replicas_set = FieldSet::new();
-    replicas_set.insert(&path);
+    let mut req_replicas_set = FieldSet::new();
+    req_replicas_set.insert(&req_path);
+    let mut version_paths: BTreeMap<&str, (Vec<PathElement>, FieldSet)> = BTreeMap::new();
+    for &(ver, segs) in parent_paths {
+        let p = path_of(segs);
+        let mut s = FieldSet::new();
+        s.insert(&p);
+        version_paths.insert(ver, (p, s));
+    }
+    version_paths
+        .entry(parent_api_version)
+        .or_insert_with(|| (req_path.clone(), req_replicas_set.clone()));
     let scale_present: BTreeSet<ScaleKey<'_>> = sm.keys().map(scale_key).collect();
-    let mut parent_times: BTreeMap<ScaleKey<'_>, Option<Time>> = BTreeMap::new();
+    let mut parent_info: BTreeMap<ScaleKey<'_>, ParentScaleInfo> = BTreeMap::new();
     let mut out = Managed::new();
     for (id, o) in &pm {
         let key = scale_key(id);
-        if o.api_version == parent_api_version {
-            parent_times.insert(key, o.time);
-        } else {
-            parent_times.entry(key).or_insert(o.time);
+        let is_req_ver = o.api_version == parent_api_version;
+        let info = parent_info.entry(key).or_insert(ParentScaleInfo {
+            time: o.time,
+            kept_replicas: false,
+        });
+        if is_req_ver {
+            info.time = o.time;
         }
         let mut o = o.clone();
-        if o.api_version == parent_api_version && o.set.has(&path) && !scale_present.contains(&key)
-        {
-            o.set = o.set.difference(&replicas_set);
-            if o.set.is_empty() {
-                continue;
+        if let Some((ver_path, ver_set)) = version_paths.get(o.api_version.as_str()) {
+            if o.set.has(ver_path) {
+                if !scale_present.contains(&key) {
+                    o.set = o.set.difference(ver_set);
+                    if o.set.is_empty() {
+                        continue;
+                    }
+                } else {
+                    info.kept_replicas = true;
+                }
             }
         }
         out.insert(id.clone(), o);
@@ -1407,6 +1471,10 @@ pub fn scale_from_subresource(
             continue;
         }
         let key = scale_key(id);
+        let info = parent_info.get(&key);
+        if info.is_some_and(|i| i.kept_replicas) {
+            continue;
+        }
         let target_id = ManagerId::new(
             &id.manager,
             &id.operation,
@@ -1415,17 +1483,17 @@ pub fn scale_from_subresource(
         );
         match out.get_mut(&target_id) {
             Some(existing) if existing.api_version == parent_api_version => {
-                if !existing.set.has(&path) {
-                    existing.set = existing.set.union(&replicas_set);
+                if !existing.set.has(&req_path) {
+                    existing.set = existing.set.union(&req_replicas_set);
                 }
             }
             _ => {
                 out.insert(
                     target_id,
                     Owned {
-                        set: replicas_set.clone(),
+                        set: req_replicas_set.clone(),
                         api_version: parent_api_version.to_owned(),
-                        time: parent_times.get(&key).copied().flatten(),
+                        time: info.and_then(|i| i.time),
                     },
                 );
             }

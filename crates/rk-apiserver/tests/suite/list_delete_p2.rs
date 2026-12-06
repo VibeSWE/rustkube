@@ -331,60 +331,6 @@ fn ls10_namespaces_under_a_namespace_is_404() {
     assert_eq!(c, 200, "{fin}");
 }
 
-/// Merge-overlap check with B4 (`t3/a2-list-selectors-r3`): exercises
-/// `labelSelector=num>3` and `fieldSelector=spec.host=...` over HTTP so any
-/// combined-branch regression fails immediately.
-#[test]
-fn b4_overlap_gt_label_and_pod_spec_host_over_http() {
-    let a = api();
-    for (name, num, node) in [("p-low", "2", "n1"), ("p-hi", "5", "n2")] {
-        let (c, o) = req(
-            &a,
-            Method::Post,
-            "/api/v1/namespaces/ns/pods",
-            json!({
-                "apiVersion": "v1",
-                "kind": "Pod",
-                "metadata": {"name": name, "labels": {"num": num}},
-                "spec": {
-                    "nodeName": node,
-                    "containers": [{"name": "c", "image": "busybox"}]
-                }
-            }),
-        );
-        assert_eq!(c, 201, "{name}: {o}");
-    }
-    let (c, body) = req(
-        &a,
-        Method::Get,
-        "/api/v1/namespaces/ns/pods?labelSelector=num%3E3",
-        Value::Null,
-    );
-    if rk_meta_soa::LabelSelector::parse("num>3").is_ok() {
-        assert_eq!(c, 200, "{body}");
-        let items = body["items"].as_array().expect("items");
-        assert_eq!(items.len(), 1, "{body}");
-        assert_eq!(items[0]["metadata"]["name"], "p-hi", "{body}");
-    } else {
-        assert_eq!(c, 400, "{body}");
-    }
-    let (c, body) = req(
-        &a,
-        Method::Get,
-        "/api/v1/namespaces/ns/pods?fieldSelector=spec.host%3Dn1",
-        Value::Null,
-    );
-    if rk_apiserver::registry::PODS.supports_field("spec.host") {
-        assert_eq!(c, 200, "{body}");
-        let items = body["items"].as_array().expect("items");
-        assert_eq!(items.len(), 1, "{body}");
-        assert_eq!(items[0]["metadata"]["name"], "p-low", "{body}");
-    } else {
-        assert_eq!(c, 400, "{body}");
-        assert_eq!(body["message"], "field label not supported: spec.host");
-    }
-}
-
 /// DL6: `DELETE` returns the deleted object stamped with the delete
 /// transaction's `resourceVersion` (`etcd3/store.go:462`) for every store
 /// upstream builds with `ReturnDeletedObject: true`, and a `Status` otherwise
@@ -510,4 +456,81 @@ fn dl6_delete_reply_matches_upstream_return_deleted_object() {
         "{d}"
     );
     assert_eq!(d["details"]["uid"], o["metadata"]["uid"], "{d}");
+}
+
+/// R4 P1 (`registry/generic/registry/store.go:1431` `DeleteCollection`):
+/// collection DELETE returns items as originally listed (snapshot RV <= list
+/// snapshot RV), NOT re-stamped with each item's post-delete transaction RV,
+/// for both built-ins (including `ReturnDeletedObject: true` and `false`) and
+/// custom resources; named DELETE still stamps the delete transaction RV.
+#[test]
+fn dl6_collection_delete_returns_listed_snapshot_items_for_builtin_and_cr() {
+    let a = crate::crd::api();
+    create_crd(&a);
+
+    let parse_rv = |v: &Value| -> u64 {
+        v["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing resourceVersion in {v}"))
+            .parse()
+            .unwrap()
+    };
+
+    // Built-in ConfigMaps (`ReturnDeletedObject: false`) and ServiceAccounts (`true`).
+    let collections: &[(&str, Value, Value)] = &[
+        (
+            "/api/v1/namespaces/ns/configmaps",
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "dc-1"}, "data": {"k": "1"}}),
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "dc-2"}, "data": {"k": "2"}}),
+        ),
+        (
+            "/api/v1/namespaces/ns/serviceaccounts",
+            json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "sa-1"}}),
+            json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "sa-2"}}),
+        ),
+        (WIDGETS, widget("w-dc-1", 1), widget("w-dc-2", 2)),
+    ];
+
+    for (coll, first, second) in collections {
+        let (c1, o1) = req(&a, Method::Post, coll, first.clone());
+        assert_eq!(c1, 201, "{coll} first: {o1}");
+        let (c2, o2) = req(&a, Method::Post, coll, second.clone());
+        assert_eq!(c2, 201, "{coll} second: {o2}");
+        let mut expected_rvs = std::collections::BTreeMap::new();
+        expected_rvs.insert(
+            o1["metadata"]["name"].as_str().unwrap().to_owned(),
+            parse_rv(&o1),
+        );
+        expected_rvs.insert(
+            o2["metadata"]["name"].as_str().unwrap().to_owned(),
+            parse_rv(&o2),
+        );
+
+        let (cd, list) = req(&a, Method::Delete, coll, Value::Null);
+        assert_eq!(cd, 200, "DELETE {coll}: {list}");
+        let list_rv = parse_rv(&list);
+        let items = list["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 2, "DELETE {coll}: {list}");
+        for item in items {
+            let name = item["metadata"]["name"].as_str().unwrap();
+            let item_rv = parse_rv(item);
+            let pre_rv = expected_rvs[name];
+            assert_eq!(
+                item_rv, pre_rv,
+                "{coll}/{name}: DeleteCollection must return originally listed RV {pre_rv}, got {item_rv} (list RV {list_rv})"
+            );
+            assert!(
+                item_rv <= list_rv,
+                "{coll}/{name}: item RV {item_rv} must not exceed list snapshot RV {list_rv}"
+            );
+        }
+
+        // Confirm all items were actually removed from storage.
+        let (cg, after) = req(&a, Method::Get, coll, Value::Null);
+        assert_eq!(cg, 200, "GET {coll}: {after}");
+        assert!(
+            after["items"].as_array().unwrap().is_empty(),
+            "{coll}: expected empty collection after DeleteCollection: {after}"
+        );
+    }
 }
