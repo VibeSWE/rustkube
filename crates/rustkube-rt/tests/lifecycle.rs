@@ -30,12 +30,18 @@ use rustkube_rt::supervise::MAX_ATTACH;
 use rustkube_rt::transport;
 
 fn stack(tag: &str, extra: &[&str]) -> Stack {
+    stack_with(tag, extra, false)
+}
+
+/// Like [`stack`], with `in_tree_anchor` (see [`Opts::in_tree_anchor`]).
+fn stack_with(tag: &str, extra: &[&str], in_tree_anchor: bool) -> Stack {
     Stack::start(
         tag,
         Opts {
             isolation: "none",
             extra_rt: extra.iter().map(|s| (*s).to_owned()).collect(),
             cgroup: false,
+            in_tree_anchor,
         },
     )
 }
@@ -1021,7 +1027,11 @@ fn reexec_kills_unacknowledged_exec() {
 /// later attach still delivers input; `stdinOnce` closes the parked writer
 /// too (the container sees EOF), and that close survives a restart.
 fn stdin_survives_rt_restart() {
-    let mut s = stack("stdin-restart", &[]);
+    // The anchor under test must be this tree's: a stale sibling
+    // `rustkube-anchor` binary rejects the 4-fd `Store` (`BAD_FDS`), rt then
+    // correctly falls back to not parking stdin, and the container would see
+    // EOF the moment rt dies.
+    let mut s = stack_with("stdin-restart", &[], true);
     let mut c = s.client();
     let pod = Stack::sandbox(&mut c, "p1", "p1");
     let multi = s.run_sh(
@@ -1066,6 +1076,19 @@ fn stdin_survives_rt_restart() {
     let at = c.attach_streams(once_before, true).unwrap();
     write(at.stdin.expect("first stdinOnce attach gets stdin"), b"x\n");
     Stack::wait_log(&mut c, once_before, "eof-before");
+    s.lines.mark();
+    let unparked: Vec<_> = s
+        .lines
+        .all
+        .iter()
+        .filter(|l| l.starts_with("RK rt anchor_stdin_unparked"))
+        .cloned()
+        .collect();
+    assert!(
+        unparked.is_empty(),
+        "the anchor ({}) refused to park the stdin writers: {unparked:?}",
+        s.anchor_bin
+    );
 
     s.kill_rt(&mut c);
     let mut c = s.client();
