@@ -7423,3 +7423,238 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     assert!(err.is_not_found(), "{err}");
     h.shutdown().await.unwrap();
 }
+
+async fn raw_https_method_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    content_type: &str,
+    body: &str,
+) -> (u16, String) {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .unwrap()
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY").unwrap();
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .header("accept", "application/json")
+        .header("content-type", content_type)
+        .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<(&str, &str)>) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/configmaps",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"a":"1"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"add","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"b":"9"}}}]"#,
+    )
+    .await;
+    assert_eq!(status, 422, "P1 expected 422, got {status}: {body}");
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
+    let (status, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cm["data"]["a"], "1", "P1 object must remain intact: {body}");
+    assert!(cm["data"].get("b").is_none(), "{body}");
+}
+
+async fn verify_a4_limitrange_defaults(addr: SocketAddr, ca_pem: &str, auth: Option<(&str, &str)>) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"audit-lr"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/serviceaccounts",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default"}}"#,
+    )
+    .await;
+    assert!(
+        status == 201 || status == 409,
+        "expected 201 or 409 for default SA, got {status}: {body}"
+    );
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/limitranges",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"lim"},"spec":{"limits":[{"type":"Container","max":{"cpu":"500m","memory":"256Mi"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let lr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lr["spec"]["limits"][0]["default"]["cpu"], "500m", "{body}");
+    assert_eq!(
+        lr["spec"]["limits"][0]["default"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert_eq!(
+        lr["spec"]["limits"][0]["defaultRequest"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        lr["spec"]["limits"][0]["defaultRequest"]["memory"], "256Mi",
+        "{body}"
+    );
+
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/pods?dryRun=All",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"schedulerName":"no-such-scheduler","containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "A4 expected 201, got {status}: {body}");
+    let pod: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["limits"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["limits"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["requests"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["requests"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert!(
+        pod["metadata"]["annotations"]["kubernetes.io/limit-ranger"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("LimitRanger plugin set:")),
+        "{body}"
+    );
+}
+
+async fn verify_w11_limitrange_validation(
+    addr: SocketAddr,
+    ca_pem: &str,
+    auth: Option<(&str, &str)>,
+) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/limitranges",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"badlr"},"spec":{"limits":[{"type":"Container","min":{"cpu":"1"},"max":{"cpu":"500m"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 422, "W11 expected 422, got {status}: {body}");
+    let lr_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lr_err["reason"], "Invalid", "{body}");
+    assert!(
+        lr_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("min value 1 is greater than max value 500m")),
+        "{body}"
+    );
+
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/audit-lr/limitranges/lim",
+        ca_pem,
+        auth,
+        "application/json",
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"lim","namespace":"audit-lr"},"spec":{"limits":[{"type":"Container","min":{"cpu":"2"},"max":{"cpu":"500m"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 422, "W11 update expected 422, got {status}: {body}");
+}
+
+/// Upstream audit batch 3 (P1, A4, W11) through the real shipped HTTPS server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let auth = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    verify_p1_json_patch_root(addr, &kc.ca_cert_pem, auth).await;
+    verify_a4_limitrange_defaults(addr, &kc.ca_cert_pem, auth).await;
+    verify_w11_limitrange_validation(addr, &kc.ca_cert_pem, auth).await;
+
+    handle.shutdown().await.unwrap();
+}

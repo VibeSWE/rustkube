@@ -13,8 +13,8 @@ use rk_api_core::core_v1::{
     Secret, Service, ServicePort, Volume, VolumeSource,
 };
 use rk_api_core::defaults::{
-    apply_defaults_config_map, apply_defaults_persistent_volume_claim, apply_defaults_pod,
-    apply_defaults_pod_status, apply_defaults_secret, apply_defaults_service,
+    apply_defaults_config_map, apply_defaults_limit_range, apply_defaults_persistent_volume_claim,
+    apply_defaults_pod, apply_defaults_pod_status, apply_defaults_secret, apply_defaults_service,
     apply_service_ip_family_policy_default,
 };
 use rk_api_meta::IntOrString;
@@ -336,4 +336,87 @@ fn persistent_volume_claim_defaults() {
     assert_eq!(pvc, once);
     let audit = wire::audit_defaults(&pvc, tables());
     assert!(audit.mismatches.is_empty(), "{:#?}", audit.mismatches);
+}
+
+#[test]
+fn limit_range_defaults() {
+    let mut lr = core_v1::LimitRange {
+        spec: core_v1::LimitRangeSpec {
+            limits: Some(vec![
+                // Container max-only: default <- max, defaultRequest <- default (== max).
+                core_v1::LimitRangeItem {
+                    type_: "Container".into(),
+                    max: Some(fixtures::resources(&[("cpu", "500m"), ("memory", "256Mi")])),
+                    ..core_v1::LimitRangeItem::default()
+                },
+                // Container with explicit default + min + sub-milli quantity:
+                // explicit values preserved; missing defaultRequest inherits default, then min.
+                core_v1::LimitRangeItem {
+                    type_: "Container".into(),
+                    max: Some(fixtures::resources(&[("cpu", "1")])),
+                    default: Some(fixtures::resources(&[("cpu", "250m")])),
+                    min: Some(fixtures::resources(&[("memory", "1500u")])),
+                    ..core_v1::LimitRangeItem::default()
+                },
+                // Pod item: never populates default/defaultRequest, still rounds sub-milli.
+                core_v1::LimitRangeItem {
+                    type_: "Pod".into(),
+                    max: Some(fixtures::resources(&[("cpu", "1500u")])),
+                    ..core_v1::LimitRangeItem::default()
+                },
+            ]),
+        },
+        ..core_v1::LimitRange::default()
+    };
+
+    apply_defaults_limit_range(&mut lr);
+    let items = lr.spec.limits.as_ref().expect("limits");
+    let c0 = &items[0];
+    assert_eq!(c0.default, c0.max);
+    assert_eq!(c0.default_request, c0.max);
+
+    let c1 = &items[1];
+    assert_eq!(
+        c1.default
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("250m")
+    );
+    assert_eq!(
+        c1.default_request
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("250m")
+    );
+    assert_eq!(
+        c1.default_request
+            .as_ref()
+            .and_then(|m| m.get("memory"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("2m")
+    );
+    assert!(
+        c1.default
+            .as_ref()
+            .is_none_or(|m| !m.contains_key("memory"))
+    );
+
+    let pod_item = &items[2];
+    assert!(pod_item.default.is_none());
+    assert!(pod_item.default_request.is_none());
+    assert_eq!(
+        pod_item
+            .max
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("2m")
+    );
+
+    // Idempotent.
+    let once = lr.clone();
+    apply_defaults_limit_range(&mut lr);
+    assert_eq!(lr, once);
 }

@@ -39,8 +39,9 @@ pub use rk_api_meta::validation::*;
 
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
-    validate_endpoints_update, validate_namespace, validate_namespace_update, validate_node,
-    validate_node_update, validate_secret, validate_secret_update, validate_service_account,
+    validate_endpoints_update, validate_limit_range, validate_limit_range_update,
+    validate_namespace, validate_namespace_update, validate_node, validate_node_update,
+    validate_secret, validate_secret_update, validate_service_account,
     validate_service_account_update, validate_taint_effect, validate_tolerations,
 };
 pub use self::pod::{

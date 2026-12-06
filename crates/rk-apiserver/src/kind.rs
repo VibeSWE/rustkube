@@ -1013,6 +1013,11 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
 });
 
 api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
+    defaults!(rk_api_core::defaults::apply_defaults_limit_range);
+    validators!(
+        rk_api_core::validation::validate_limit_range,
+        rk_api_core::validation::validate_limit_range_update
+    );
     default_table!();
 });
 

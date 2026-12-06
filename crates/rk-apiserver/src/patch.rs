@@ -190,6 +190,15 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.code(), 422);
+        // P1: empty root pointer `""` on `add` is rejected with 422 Invalid.
+        let e = apply::<ConfigMap>(
+            PatchKind::Json,
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"a":"1"}}"#,
+            br#"[{"op":"add","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"b":"9"}}}]"#,
+            Fv::Warn,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), 422);
     }
 
     #[test]

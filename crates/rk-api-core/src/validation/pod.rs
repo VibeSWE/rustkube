@@ -647,12 +647,12 @@ const STANDARD_RESOURCES: [&str; 20] = [
     "services.loadbalancers",
 ];
 
-fn is_huge_page(name: &str) -> bool {
+pub(super) fn is_huge_page(name: &str) -> bool {
     name.starts_with("hugepages-")
 }
 
 /// `helper.IsNativeResource`.
-fn is_native_resource(name: &str) -> bool {
+pub(super) fn is_native_resource(name: &str) -> bool {
     !name.contains('/') || name.contains("kubernetes.io/")
 }
 
@@ -665,7 +665,7 @@ fn is_extended_resource(name: &str) -> bool {
 
 /// `validateResourceName`: a qualified name, and a standard resource unless
 /// fully qualified.
-fn validate_resource_name(name: &str, path: &FieldPath) -> ErrorList {
+pub(super) fn validate_resource_name(name: &str, path: &FieldPath) -> ErrorList {
     let mut errs = invalid_each(path, name, is_qualified_name(name));
     if !errs.is_empty() {
         return errs;
@@ -685,7 +685,7 @@ fn validate_resource_name(name: &str, path: &FieldPath) -> ErrorList {
 }
 
 /// `ValidateContainerResourceName`.
-fn validate_container_resource_name(name: &str, path: &FieldPath) -> ErrorList {
+pub(super) fn validate_container_resource_name(name: &str, path: &FieldPath) -> ErrorList {
     let mut errs = validate_resource_name(name, path);
     if !name.contains('/') {
         if !(STANDARD_CONTAINER_RESOURCES.contains(&name) || is_huge_page(name)) {
