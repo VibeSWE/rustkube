@@ -22,7 +22,8 @@
 #   CNI_BIN_DIR=<dir>         Explicit (unverified) CNI plugins instead of the
 #                             pinned, sha256-verified containernetworking/plugins
 #   RK_NP_CACHE=<dir>         Download cache (default: ~/.cache/rustkube/apiserver-node-proxy)
-#   RK_NP_REPORT=<path>       JSON verdict report (default: <repo>/target/apiserver-node-proxy/report.json).
+#   RK_NP_REPORT=<path>       JSON verdict report (default: <repo>/target/apiserver-node-proxy/report.json;
+#                             a `--report <path>` argument overrides it).
 #                             Replaced first with an in-progress FAIL, so a stale
 #                             PASS never survives; any prerequisite failure here
 #                             publishes a FAIL (verdict, exit_code, error) to it.
@@ -35,7 +36,7 @@
 # The default temp work dir is removed on exit; pass `--work-dir` to keep it.
 #
 # Usage:
-#   tools/apiserver-node-proxy/run.sh [--node-ip <ip>] [--work-dir <dir>]
+#   tools/apiserver-node-proxy/run.sh [--node-ip <ip>] [--work-dir <dir>] [--report <path>]
 set -eEuo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -49,7 +50,32 @@ CNI_PLUGINS_SHA256_AMD64="58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc1277
 log() { printf '==> [apiserver-node-proxy] %s\n' "$*" >&2; }
 
 # ---- report first (R5 P1): before any prerequisite is checked ----
+# R6 P1: a CLI `--report` overrides RK_NP_REPORT, resolved here as the
+# harness's argparse does (`--report V` / `--report=V`, unambiguous prefixes
+# down to `--re`, last one wins, nothing after `--`), so every write -- the
+# in-progress placeholder, each prerequisite FAIL, the rootless re-exec and
+# the harness -- uses the one effective report. The `--report` options are
+# dropped from the forwarded arguments (`fwd`), which pass `--report "$report"`.
+# A relative path is anchored at $PWD as is (no lexical `..` collapsing).
 report="${RK_NP_REPORT:-$repo_root/target/apiserver-node-proxy/report.json}"
+is_report_opt() { [[ ${#1} -ge 4 && "--report" == "$1"* ]]; }
+fwd=()
+want_report=""
+while (( $# )); do
+    a=$1; shift
+    if [[ -n "$want_report" ]]; then
+        want_report=""
+        # argparse takes no option-like (`-x`) value: left for it to reject
+        if [[ "$a" != -?* ]]; then report=$a; continue; fi
+        fwd+=(--report)
+    fi
+    if [[ "$a" == -- ]]; then fwd+=("$a" "$@"); break; fi
+    if is_report_opt "$a"; then want_report=1; continue; fi
+    if [[ "$a" == --*=* ]] && is_report_opt "${a%%=*}"; then report=${a#*=}; continue; fi
+    fwd+=("$a")
+done
+[[ -z "$want_report" ]] || fwd+=(--report)  # no value: left for argparse to reject
+set -- ${fwd[@]+"${fwd[@]}"}
 [[ "$report" == /* ]] || report="$PWD/$report"
 
 json_str() { # JSON string literal of $1 (pure shell: python3 may be the missing prerequisite)

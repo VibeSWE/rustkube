@@ -864,18 +864,36 @@ def rt_run_dir(work: Path) -> Path:
 PATH_ARGS = ("server_bin", "work_dir", "report", "runtime_bin_dir", "busybox", "cni_tgz", "cni_bin_dir")
 
 
+def anchor_path(p: str) -> str:
+    """R6 P1: `p` made absolute against the invocation directory with the
+    kernel's traversal semantics, never `os.path.abspath`'s lexical `..`
+    collapsing: with `current -> release/bin`, `current/../report.json`
+    names `release/report.json`, not `./report.json`. The directory part
+    is resolved through the filesystem (`os.path.realpath`), so the result
+    holds no `.` / `..` (`rustkube-rt` rejects those); the leaf itself is kept
+    as named (a leaf symlink is not followed, so an atomic report replace
+    still lands in the named directory), unless it is `.` / `..` / empty,
+    which are resolved too."""
+    joined = os.path.join(os.getcwd(), p)  # an absolute `p` is kept as is
+    head, leaf = os.path.split(joined)
+    if leaf in ("", os.curdir, os.pardir):
+        return os.path.realpath(joined)
+    return os.path.join(os.path.realpath(head), leaf)
+
+
 def absolutize_paths(args: argparse.Namespace) -> argparse.Namespace:
     """R5 P1: resolves relative path arguments against the invocation
     directory before any server / inner real-runtime configuration is built
     from them (a relative `--work-dir` made the inner `--data-dir` relative).
+    R6 P1: through `anchor_path` (filesystem `..` semantics, not lexical).
     A `--kubectl` without a separator is a PATH lookup and stays as is."""
     for name in PATH_ARGS:
         value = getattr(args, name, None)
         if value:
-            setattr(args, name, os.path.abspath(value))
+            setattr(args, name, anchor_path(value))
     kubectl = getattr(args, "kubectl", None)
     if kubectl and os.sep in kubectl:
-        args.kubectl = os.path.abspath(kubectl)
+        args.kubectl = anchor_path(kubectl)
     return args
 
 
@@ -998,7 +1016,8 @@ class WorkDir:
         self.owned = path is None
         # R5 P1: always absolute -- the inner real-runtime server derives its
         # `--volume-root` from `--data-dir`, and `rustkube-rt` rejects a relative one.
-        self.path = Path(os.path.abspath(tempfile.mkdtemp(prefix="rk-np-gate-") if path is None else path))
+        # R6 P1: `..` follows the filesystem (`anchor_path`), never collapsed lexically.
+        self.path = Path(anchor_path(tempfile.mkdtemp(prefix="rk-np-gate-") if path is None else path))
         # Rootless real-runtime runs: `unshare --user <map>` prefix that can
         # remove files the namespaced runtime created (as first-pod does).
         self.rm_fallback: list[str] | None = None
@@ -3002,10 +3021,11 @@ class SelfTest(unittest.TestCase):
             self.assertEqual(gate.checks, [])
 
     def run_sh(self, env: dict[str, str], pre: Callable[[Path], None] | None = None,
+               argv: Callable[[Path], list[str]] | None = None,
                ) -> tuple[subprocess.CompletedProcess[str], Path]:
         """Runs run.sh with stub binaries and `python3` / `systemd-run` shims
         that record their argv instead of running the gate (`pre(d)` runs
-        first, e.g. to seed the report)."""
+        first, e.g. to seed the report; `argv(d)` is appended to the CLI)."""
         d = Path(tempfile.mkdtemp(prefix="rk-np-runsh-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "shims").mkdir()
@@ -3021,8 +3041,9 @@ class SelfTest(unittest.TestCase):
                 "BUSYBOX": "/opt/busybox", "RK_NP_REPORT": str(d / "report.json"), "RK_NP_RT_ISOLATION": "root"}
         if pre is not None:
             pre(d)
-        r = subprocess.run(["bash", str(SCRIPT_DIR / "run.sh"), "--work-dir", str(d / "w")], capture_output=True,
-                           text=True, timeout=60, env={**base, **env}, cwd=d)
+        extra = argv(d) if argv is not None else []
+        r = subprocess.run(["bash", str(SCRIPT_DIR / "run.sh"), "--work-dir", str(d / "w"), *extra],
+                           capture_output=True, text=True, timeout=60, env={**base, **env}, cwd=d)
         return r, d
 
     def test_run_sh_wires_the_real_runtime_phase(self) -> None:
@@ -3113,6 +3134,126 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"RK_NP_REPORT={d / 'report.json'}", (d / "systemd-run.argv").read_text().splitlines())
         self.assert_fail_report(d, None, "run in progress")
+
+    @staticmethod
+    def symlinked_release(d: Path) -> None:
+        """Astra R6 layout: `current -> release/bin`, so `current/..` is
+        `release` on the filesystem (but `.` lexically)."""
+        (d / "release" / "bin").mkdir(parents=True)
+        (d / "current").symlink_to(Path("release") / "bin")
+
+    def verdict_of(self, path: Path) -> str:
+        return json.loads(path.read_text())["verdict"]
+
+    def test_run_sh_cli_report_overrides_rk_np_report(self) -> None:
+        """R6 P1 (Astra's repro): a CLI `--report` is the report from the
+        first write on -- a prerequisite failure replaces its stale PASS (the
+        RK_NP_REPORT one is untouched) -- as argparse picks it: `--report V`,
+        `--report=V`, prefixes, last wins, nothing after `--`."""
+        def seed(*names: str) -> Callable[[Path], None]:
+            def pre(d: Path) -> None:
+                self.seed_pass(d)
+                for name in names:
+                    (d / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(d / "report.json", d / name)
+            return pre
+
+        missing = {"RK_SERVER_BIN": "/nonexistent/rss"}
+        r, d = self.run_sh(missing, seed("cli/report.json"), lambda d: ["--report", str(d / "cli" / "report.json")])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse((d / "python3.argv").exists())
+        self.assert_fail_report(d / "cli", 1, "server binary not found or not executable: /nonexistent/rss")
+        self.assertEqual(self.verdict_of(d / "report.json"), "PASS")  # RK_NP_REPORT not the report
+        # `=` form, an argparse prefix, last occurrence wins; a relative one is anchored at $PWD.
+        for form in (lambda d: ["--report", str(d / "a.json"), "--report=b.json"],
+                     lambda d: ["--report=a.json", "--rep", "b.json"],
+                     lambda d: ["--re=a.json", "--node-ip", "1.2.3.4", "--repo", str(d / "b.json")]):
+            r, d = self.run_sh(missing, seed("a.json", "b.json"), form)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual(json.loads((d / "b.json").read_text())["exit_code"], 1)
+            self.assertEqual(self.verdict_of(d / "b.json"), "FAIL")
+            self.assertEqual(self.verdict_of(d / "a.json"), "PASS")
+            self.assertEqual(self.verdict_of(d / "report.json"), "PASS")
+        # After `--` nothing is an option: RK_NP_REPORT stays the report.
+        r, d = self.run_sh(missing, seed("a.json"), lambda d: ["--", "--report", "a.json"])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.verdict_of(d / "report.json"), "FAIL")
+        self.assertEqual(self.verdict_of(d / "a.json"), "PASS")
+        # Handover: the harness and the rootless re-exec get the effective
+        # report once, the in-progress FAIL already in it.
+        r, d = self.run_sh({}, seed("cli.json"), lambda d: ["--report=cli.json", "--node-ip", "1.2.3.4"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        self.assertEqual([a for a in argv if a.startswith("--re")], ["--report"])
+        self.assertEqual(argv[argv.index("--report") + 1], str(d / "cli.json"))
+        self.assertEqual(argv[-4:], ["--work-dir", str(d / "w"), "--node-ip", "1.2.3.4"])
+        self.assertEqual(self.verdict_of(d / "cli.json"), "FAIL")
+        self.assertEqual(self.verdict_of(d / "report.json"), "PASS")
+        r, d = self.run_sh({"RK_NP_RT_ISOLATION": "rootless-auto"}, seed("cli.json"),
+                           lambda d: ["--report", "cli.json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        scope = (d / "systemd-run.argv").read_text().splitlines()
+        self.assertIn(f"RK_NP_REPORT={d / 'cli.json'}", scope)
+        self.assertNotIn("--report", scope)
+        self.assertEqual(self.verdict_of(d / "cli.json"), "FAIL")
+        # A relative `current/../report.json` follows the symlink (no lexical `..`).
+        def layout(d: Path) -> None:
+            self.symlinked_release(d)
+            self.seed_pass(d)
+            (d / "report.json").rename(d / "release" / "report.json")
+
+        r, d = self.run_sh(missing, layout, lambda d: ["--report", "current/../report.json"])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assert_fail_report(d / "release", 1, "server binary not found")
+        self.assertFalse((d / "report.json").exists())
+        r, d = self.run_sh({}, layout, lambda d: ["--report", "current/../report.json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        self.assertEqual(argv[argv.index("--report") + 1], f"{d}/current/../report.json")
+        self.assertEqual(self.verdict_of(d / "release" / "report.json"), "FAIL")
+        self.assertFalse((d / "report.json").exists())
+
+    def test_relative_paths_follow_symlinks_before_dotdot(self) -> None:
+        """R6 P1 (Astra's repro): `os.path.abspath` collapsed `current/..`
+        to `.`; with `current -> release/bin` the gate must write the FAIL of
+        a missing client to `release/report.json` (replacing its PASS) and use
+        `release/work`, creating neither `./report.json` nor `./work`."""
+        d = Path(os.path.realpath(tempfile.mkdtemp(prefix="rk-np-dotdot-")))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.symlinked_release(d)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(d)
+        rel = d / "release"
+        self.assertEqual(anchor_path("current/../report.json"), str(rel / "report.json"))
+        self.assertEqual(anchor_path("current/.."), str(rel))
+        self.assertEqual(anchor_path("current/../x/../work"), str(rel / "work"))  # `x` missing: lexical past it
+        self.assertEqual(anchor_path("current"), str(d / "current"))  # leaf symlink kept as named
+        self.assertEqual(anchor_path("./current/./rss"), str(rel / "bin" / "rss"))
+        self.assertEqual(anchor_path(str(d / "current" / ".." / "r.json")), str(rel / "r.json"))
+        _, args = parse_args(["--report", "current/../report.json", "--work-dir", "current/../work",
+                              "--server-bin", "current/rss", "--kubectl", "current/../kubectl"])
+        self.assertEqual((args.report, args.work_dir), (str(rel / "report.json"), str(rel / "work")))
+        self.assertEqual((args.server_bin, args.kubectl), (str(rel / "bin" / "rss"), str(rel / "kubectl")))
+        work = WorkDir("current/../wd").enter()
+        self.assertEqual(work, rel / "wd")
+        self.assertFalse((d / "wd").exists())
+        self.assertEqual(WorkDir("current/..").path, rel)
+        # The gate end to end (missing kubectl client), as Astra ran it.
+        (rel / "report.json").write_text(json.dumps({"gate": "apiserver-node-proxy", "verdict": "PASS",
+                                                     "exit_code": 0, "summary": "stale PASS"}))
+        r = subprocess.run([sys.executable, *["-O"] * sys.flags.optimize, str(SCRIPT_DIR / Path(__file__).name),
+                            "--server-bin", "current/rss", "--kubectl", str(d / "missing" / "kubectl"),
+                            "--node-ip", "127.0.0.1", "--report", "current/../report.json",
+                            "--work-dir", "current/../work"],
+                           capture_output=True, text=True, timeout=120, cwd=d)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        doc = json.loads((rel / "report.json").read_text())
+        self.assertEqual((doc["verdict"], doc["exit_code"]), ("FAIL", 1), doc)
+        self.assertIn("kubectl", doc["summary"])
+        self.assertFalse((d / "report.json").exists())
+        self.assertFalse((d / "work").exists())
+        self.assertTrue((rel / "work").is_dir())  # explicit --work-dir kept
 
     def test_relative_work_dir_gives_absolute_inner_paths(self) -> None:
         """R5 P1: a relative `--work-dir` (and the other path arguments) is
