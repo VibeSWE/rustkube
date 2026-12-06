@@ -37,7 +37,11 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                container logs to the API server (default: 0 = ephemeral;
                                upstream uses 10250)
-  --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
+  --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
+  --service-cluster-ip-range <CIDR[,CIDR]>
+                               Alias for --service-cidr (upstream kube-apiserver flag name)
+  --service-node-port-range <RANGE>
+                               Inclusive Service NodePort range, e.g. 30000-32767 (default: 30000-32767)
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
   --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
@@ -121,7 +125,27 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u16>()
                 .map_err(|e| err_config(format!("invalid --kubelet-port {value:?}: {e}")))?;
         }
-        "--service-cidr" => state.cfg.service_cidr = value.parse::<Ipv4Cidr>()?,
+        "--service-cidr" | "--service-cluster-ip-range" => {
+            let (primary, secondary) =
+                rk_apiserver::alloc::ServiceAllocConfig::parse_service_cidrs(&value)
+                    .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
+            match primary {
+                rk_apiserver::alloc::IpCidr::V4 { addr, prefix } => {
+                    state.cfg.service_cidr = Ipv4Cidr { addr, prefix };
+                    state.cfg.secondary_service_cidr = secondary;
+                }
+                rk_apiserver::alloc::IpCidr::V6 { .. } => {
+                    return Err(err_config(format!(
+                        "invalid {flag} {value:?}: primary Service CIDR must be IPv4 (use <v4>,<v6> for dual-stack)"
+                    )));
+                }
+            }
+        }
+        "--service-node-port-range" => {
+            state.cfg.service_node_port_range = value
+                .parse::<rk_apiserver::alloc::NodePortRange>()
+                .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
+        }
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
         "--cluster-dns" => {
             let ip = value

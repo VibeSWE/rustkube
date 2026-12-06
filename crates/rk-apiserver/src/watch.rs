@@ -102,6 +102,9 @@ pub struct KindWatch<K, W> {
     /// Some, not all, transitions of a live dual revision were delivered:
     /// a progress bookmark now would trail an already-delivered event.
     rev_open: bool,
+    /// Cluster-configured Service IP families for `defaultOnRead` decoration
+    /// (upstream `pkg/registry/core/service/storage/storage.go:124,227-326`).
+    service_ip_families: crate::alloc::ClusterIpFamilies,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -993,6 +996,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         hide_initial_end: bool,
         start: Option<Revision>,
         min_rev: Revision,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
     ) -> Self {
         Self {
             cursor,
@@ -1006,6 +1010,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
@@ -1017,6 +1022,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         hide_initial_end: bool,
         start: Option<Revision>,
         min_rev: Revision,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
     ) -> Self {
         Self {
             cursor: None,
@@ -1030,11 +1036,17 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
 
-    fn waiting_fresh(wait: WaitFresh<W>, sel: Selectors, p: &WatchParams) -> Self {
+    fn waiting_fresh(
+        wait: WaitFresh<W>,
+        sel: Selectors,
+        p: &WatchParams,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
+    ) -> Self {
         Self {
             cursor: None,
             dual: None,
@@ -1047,6 +1059,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: Revision(0),
             min_rev: Revision(0),
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
@@ -1064,6 +1077,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start,
             min_rev: Revision(0),
             rev_open: false,
+            service_ip_families: crate::alloc::ClusterIpFamilies::SingleV4,
             _kind: PhantomData,
         }
     }
@@ -1207,6 +1221,9 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     fn decode_at(&mut self, e: &KvEntry, rev: Revision) -> Result<K, WatchItem<K>> {
         match decode_stored::<K>(e) {
             Ok(mut o) => {
+                if let Some(svc) = o.service_mut() {
+                    crate::alloc::default_on_read_service(svc, self.service_ip_families);
+                }
                 o.meta_mut().resource_version = rv_string(rev);
                 o.stamp_type_meta();
                 Ok(o)
@@ -1340,6 +1357,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
 
+        let service_ip_families = self.service_alloc.ip_families();
         let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
             (Some(true), Some(r)) if r > self.store.current_revision() => {
                 let opener = Box::new(StoreWatchOpener {
@@ -1348,7 +1366,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p));
+                return Ok(KindWatch::waiting_fresh(wait, sel, p, service_ip_families));
             }
             (Some(true), None) if linear_rev.is_some_and(|r| r > self.store.current_revision()) => {
                 let target = linear_rev.unwrap_or(Revision(0));
@@ -1358,7 +1376,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p));
+                return Ok(KindWatch::waiting_fresh(wait, sel, p, service_ip_families));
             }
             (Some(true), _) => (true, !p.allow_bookmarks, None),
             (None, None) => (true, true, None),
@@ -1398,7 +1416,15 @@ impl<S: KvStore> ApiPipeline<S> {
                     let reader = Box::new(StoreReader(Arc::clone(&self.store)));
                     let dual =
                         DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist, min_rev);
-                    Ok(KindWatch::new_dual(dual, sel, p, hide_end, start, min_rev))
+                    Ok(KindWatch::new_dual(
+                        dual,
+                        sel,
+                        p,
+                        hide_end,
+                        start,
+                        min_rev,
+                        service_ip_families,
+                    ))
                 }
                 Err(e @ StoreError::Compacted { .. }) => {
                     Ok(KindWatch::failed(error_status(&e), fail_rev))
@@ -1424,9 +1450,15 @@ impl<S: KvStore> ApiPipeline<S> {
             .map(|(c, sub_from)| (c, Some(sub_from), req))
         };
         match opened {
-            Ok((c, start, min_rev)) => {
-                Ok(KindWatch::new(Some(c), sel, p, hide_end, start, min_rev))
-            }
+            Ok((c, start, min_rev)) => Ok(KindWatch::new(
+                Some(c),
+                sel,
+                p,
+                hide_end,
+                start,
+                min_rev,
+                service_ip_families,
+            )),
             Err(e @ StoreError::Compacted { .. }) => {
                 Ok(KindWatch::failed(error_status(&e), fail_rev))
             }
