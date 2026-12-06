@@ -2464,6 +2464,46 @@ fn w3_future_rv_watch_http_timeout_and_watchlist_error() {
             "{ev:?}"
         );
 
+        // 4. P1-7: WatchList with unreachable future RV and short timeoutSeconds=1
+        // must still deliver the 504 ResourceVersionTooLarge watch ERROR frame
+        // instead of closing with an empty body before WaitFresh resolves.
+        let short_started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=1"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(
+            short_started.elapsed() >= Duration::from_secs(2),
+            "WatchList with timeoutSeconds=1 closed too early ({:?})",
+            short_started.elapsed()
+        );
+        let text = String::from_utf8_lossy(&body);
+        let evs: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(evs.len(), 1, "expected 504 ERROR frame, got {text:?}");
+        assert_eq!(evs[0]["type"], "ERROR", "{evs:?}");
+        assert_eq!(evs[0]["object"]["code"], 504, "{evs:?}");
+        assert_eq!(
+            evs[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{evs:?}"
+        );
+
         srv.shutdown().await;
     });
 }

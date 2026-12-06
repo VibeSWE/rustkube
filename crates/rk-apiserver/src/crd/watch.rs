@@ -41,9 +41,9 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 use core::time::Duration;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use rk_api_apiextensions::CustomResourceDefinition;
@@ -61,8 +61,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, rv_string};
 use crate::rest::{RestWatch, WatchOut, encode_msg};
 use crate::watch::{
-    FreshOpener, INITIAL_EVENTS_END, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened, WatchParams,
-    error_status, subscribe_from_or_future,
+    FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
+    WatchParams, error_status, subscribe_from_or_future,
 };
 
 /// The negotiated encoding of watch events.
@@ -364,81 +364,6 @@ impl<W: WatchCursor> Binding<W> {
     }
 }
 
-/// State shared with a [`ThreadAlarm`] helper.
-#[derive(Default)]
-struct AlarmState {
-    /// When to wake [`Self::waker`] (`None`: disarmed).
-    at: Option<std::time::Instant>,
-    waker: Option<Waker>,
-    cancelled: bool,
-}
-
-/// Executor-agnostic, re-armable timed wake-up (never a tokio timer: a
-/// runtime built without `enable_time` panics on one, and the recovery is
-/// rare and off the hot path): one parked helper thread wakes the most recently registered
-/// [`Waker`] once the armed instant passes, and exits when the alarm is
-/// dropped (the recovery succeeded, gave up or the watch ended).
-pub(super) struct ThreadAlarm {
-    shared: Arc<(Mutex<AlarmState>, Condvar)>,
-}
-
-impl ThreadAlarm {
-    /// Starts the (disarmed) helper; `Err` when no thread could be spawned.
-    fn spawn() -> std::io::Result<Self> {
-        let shared = Arc::new((Mutex::new(AlarmState::default()), Condvar::new()));
-        let theirs = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("rk-crd-watch-alarm".to_owned())
-            .spawn(move || {
-                let (lock, cv) = &*theirs;
-                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                while !st.cancelled {
-                    let Some(at) = st.at else {
-                        st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
-                        continue;
-                    };
-                    let left = at.saturating_duration_since(std::time::Instant::now());
-                    if !left.is_zero() {
-                        st = match cv.wait_timeout(st, left) {
-                            Ok((g, _)) => g,
-                            Err(p) => p.into_inner().0,
-                        };
-                        continue;
-                    }
-                    st.at = None;
-                    if let Some(w) = st.waker.take() {
-                        drop(st);
-                        w.wake();
-                        st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-            })?;
-        Ok(Self { shared })
-    }
-
-    /// Wakes `waker` once `at` passes (replacing any earlier arming).
-    fn arm(&self, at: std::time::Instant, waker: &Waker) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        st.at = Some(at);
-        if !st.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            st.waker = Some(waker.clone());
-        }
-        drop(st);
-        cv.notify_all();
-    }
-}
-
-impl Drop for ThreadAlarm {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancelled = true;
-        cv.notify_all();
-    }
-}
-
 /// Encoded, selector-filtered custom resource watch.
 pub(crate) struct CrWatch<W> {
     r: CrRef,
@@ -732,8 +657,20 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 match self.binding.poll_state(cx) {
                     Bound::Serving => {}
                     // Re-reading the CRD after an overflow: no custom
-                    // resource event is delivered until it is confirmed.
-                    Bound::Recovering => return Poll::Pending,
+                    // resource event is delivered until it is confirmed,
+                    // but still poll any active `WaitFresh` deadline so a
+                    // stalled binding read never extends the 3s freshness
+                    // timeout to the 5s recovery window.
+                    Bound::Recovering => {
+                        if let Some(wait) = self.wait_fresh.as_mut() {
+                            if let Poll::Ready(status) = wait.poll_deadline(cx) {
+                                self.wait_fresh = None;
+                                self.pending_error = Some(status);
+                                continue;
+                            }
+                        }
+                        return Poll::Pending;
+                    }
                     // The serving CRD is gone / recreated / unserved this
                     // version: end the stream (clients re-list and
                     // re-watch).
@@ -812,6 +749,10 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
     fn initial_events_done(&self) -> bool {
         self.initial_done
     }
+
+    fn is_waiting_fresh(&self) -> bool {
+        self.wait_fresh.is_some()
+    }
 }
 
 impl<S: KvStore> ApiPipeline<S>
@@ -866,12 +807,27 @@ where
     }
 
     /// WATCH (or WatchList) of custom resources.
+    #[cfg(test)]
     pub(crate) fn cr_watch(
         &self,
         r: CrRef,
         ns: &str,
         p: &WatchParams,
         target: WatchTarget,
+    ) -> ApiResult<CrWatch<S::Watch>> {
+        self.cr_watch_with_min_rev(r, ns, p, target, None)
+    }
+
+    /// WATCH (or WatchList) of custom resources with an optional linearizable
+    /// `read_index()` revision obtained when `sendInitialEvents` is set and
+    /// `resourceVersion` is omitted (upstream `cacher.go:1313`).
+    pub(crate) fn cr_watch_with_min_rev(
+        &self,
+        r: CrRef,
+        ns: &str,
+        p: &WatchParams,
+        target: WatchTarget,
+        linear_rev: Option<Revision>,
     ) -> ApiResult<CrWatch<S::Watch>> {
         let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
         let mut prefix = r.crd.prefix();
@@ -881,29 +837,34 @@ where
         }
         let binding = self.bind_crd(&r)?;
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
-        if let (Some(true), Some(x)) = (p.send_initial_events, parsed_rv) {
-            if x > self.store.current_revision() {
-                let opener = Box::new(CrWatchOpener {
-                    store: Arc::clone(&self.store),
-                    prefix,
-                });
-                let wait = WaitFresh::new(x, opener, WATCH_FRESH_WAIT);
-                return Ok(CrWatch {
-                    r,
-                    cursor: None,
-                    wait_fresh: Some(Box::new(wait)),
-                    binding,
-                    sel,
-                    allow_bookmarks: p.allow_bookmarks,
-                    hide_initial_end: !p.allow_bookmarks,
-                    initial_done: false,
-                    pending_error: None,
-                    last_rev: Revision(0),
-                    min_rev: Revision(0),
-                    target,
-                    converting: None,
-                });
+        let fresh_target = match (p.send_initial_events, parsed_rv) {
+            (Some(true), Some(x)) if x > self.store.current_revision() => Some(x),
+            (Some(true), None) if linear_rev.is_some_and(|x| x > self.store.current_revision()) => {
+                linear_rev
             }
+            _ => None,
+        };
+        if let Some(x) = fresh_target {
+            let opener = Box::new(CrWatchOpener {
+                store: Arc::clone(&self.store),
+                prefix,
+            });
+            let wait = WaitFresh::new(x, opener, WATCH_FRESH_WAIT);
+            return Ok(CrWatch {
+                r,
+                cursor: None,
+                wait_fresh: Some(Box::new(wait)),
+                binding,
+                sel,
+                allow_bookmarks: p.allow_bookmarks,
+                hide_initial_end: !p.allow_bookmarks,
+                initial_done: false,
+                pending_error: None,
+                last_rev: Revision(0),
+                min_rev: Revision(0),
+                target,
+                converting: None,
+            });
         }
         let (opened, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
             (Some(true), _) => (
@@ -921,11 +882,17 @@ where
                 None,
             ),
             (Some(false), None) => {
-                let x = self.store.current_revision();
+                let x = linear_rev.unwrap_or_else(|| self.store.current_revision());
                 (
-                    self.store
-                        .subscribe(prefix.as_bytes(), x)
-                        .map(|c| (c, Some(x), x)),
+                    subscribe_from_or_future(
+                        || self.store.current_revision(),
+                        |from| {
+                            self.store
+                                .subscribe_prefixes_from_or_future(&[prefix.as_bytes()], from)
+                        },
+                        x,
+                    )
+                    .map(|(c, sub_from)| (c, Some(sub_from), x)),
                     false,
                     Some(x),
                 )
@@ -933,7 +900,10 @@ where
             (_, Some(x)) => (
                 subscribe_from_or_future(
                     || self.store.current_revision(),
-                    |from| self.store.subscribe(prefix.as_bytes(), from),
+                    |from| {
+                        self.store
+                            .subscribe_prefixes_from_or_future(&[prefix.as_bytes()], from)
+                    },
                     x,
                 )
                 .map(|(c, sub_from)| (c, Some(sub_from), x)),

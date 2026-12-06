@@ -138,6 +138,11 @@ pub trait RestWatch: Send {
     fn initial_events_done(&self) -> bool {
         true
     }
+    /// Whether the watch is waiting for the store to reach a requested future
+    /// `resourceVersion` (`WaitFresh`) before opening its WatchList snapshot.
+    fn is_waiting_fresh(&self) -> bool {
+        false
+    }
 }
 
 /// A streaming watch response.
@@ -700,6 +705,10 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
 
     fn initial_events_done(&self) -> bool {
         self.inner.initial_events_done()
+    }
+
+    fn is_waiting_fresh(&self) -> bool {
+        self.inner.is_waiting_fresh()
     }
 }
 
@@ -1325,7 +1334,7 @@ where
             (Verb::Get, "" | "status" | "approval") => self.get_reply::<K>(c, ns).await,
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
-            (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
+            (Verb::Watch, "") => self.watch_reply::<K>(c, ns).await,
             (Verb::Create, "") => Box::pin(self.create_reply::<K>(c, ns)).await,
             (Verb::Create, "binding" | "eviction") => Box::pin(self.pod_subresource(c, ns)).await,
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
@@ -1578,7 +1587,7 @@ where
         self.items_reply(c, n, meta, items)
     }
 
-    fn watch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn watch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Watch)?;
         let q = c.q();
         validate_watch(q)?;
@@ -1591,7 +1600,17 @@ where
             allow_bookmarks: q.allow_watch_bookmarks(),
         };
         let table = self.table_opts(c, n)?;
-        let inner = self.watch::<K>(ns, &p)?;
+        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(qr::<K>(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        let inner = self.watch_with_min_rev::<K>(ns, &p, linear_rev)?;
         let timeout = q
             .timeout_seconds()
             .and_then(|s| u64::try_from(s).ok())
@@ -1796,6 +1815,9 @@ where
         };
         let read_rv = rv_string(entry.mod_rev);
         let pinned = check_apply_rv(qr::<K>(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
+        if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
+            return Err(unconditional_update_invalid::<K>(c.name()));
+        }
         new.meta_mut().resource_version = read_rv;
         match self.update::<K>(ns, c.name(), new, mode, w).await {
             Ok((o, _)) => Ok(ApplyRound::Done(o, warnings, 200)),

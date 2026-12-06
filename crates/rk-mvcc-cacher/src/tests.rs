@@ -2427,3 +2427,50 @@ fn watch_probe_tracks_only_matching_commits() {
     assert!(!probe.is_dead());
     drop(w);
 }
+
+/// P1-5: `subscribe_prefixes_from_or_future` skips writes `<= from_rev` before
+/// queue accounting so an atomic batch larger than `watch_queue_capacity` below
+/// the requested future revision never overflows the cursor into `410 Gone`.
+#[test]
+fn subscribe_from_or_future_skips_oversized_batch_below_floor() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let floor = Revision(head.get() + 2);
+    let mut w = s
+        .subscribe_prefixes_from_or_future(&[b"/p/", b"/q/"], floor)
+        .unwrap();
+    // Atomic batch of 6 matching deltas (> queue_capacity = 2) strictly below `floor`.
+    let r1 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/0", "v"),
+            BatchOp::put("/p/1", "v"),
+            BatchOp::put("/p/2", "v"),
+            BatchOp::put("/q/0", "v"),
+            BatchOp::put("/q/1", "v"),
+            BatchOp::put("/q/2", "v"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r1.get(), head.get() + 1);
+    assert!(!w.is_failed());
+    assert_eq!(w.try_next().unwrap(), None);
+    // Commit at `floor`: still skipped before queueing.
+    let r2 = put(&s, "/p/at-floor", "v");
+    assert_eq!(r2, floor);
+    assert_eq!(w.try_next().unwrap(), None);
+    // First eligible commit `> floor` is delivered cleanly.
+    let r3 = put(&s, "/q/after", "ok");
+    assert_eq!(r3.get(), floor.get() + 1);
+    match w.try_next().unwrap() {
+        Some(WatchEvent::Added { entry }) => {
+            assert_eq!(entry.key.as_ref(), b"/q/after");
+            assert_eq!(entry.mod_rev, r3);
+        }
+        other => panic!("expected Added after floor, got {other:?}"),
+    }
+    assert_eq!(w.try_next().unwrap(), None);
+}

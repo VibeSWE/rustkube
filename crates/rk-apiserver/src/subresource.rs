@@ -219,7 +219,8 @@ impl<S: KvStore> ApiPipeline<S> {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             check_scale_uid(&obj, scale, name)?;
             let pinned =
-                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)?;
+                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
+                    .map_err(ApiError::storage_race)?;
             let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
@@ -261,6 +262,9 @@ impl<S: KvStore> ApiPipeline<S> {
             let read_rv = rv_string(entry.mod_rev);
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
+                return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
+            }
             let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());

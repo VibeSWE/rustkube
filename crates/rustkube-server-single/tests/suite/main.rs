@@ -7752,4 +7752,40 @@ async fn shipped_server_watch_and_rv_semantics_s2_s3_w3() {
             .any(|e| e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "w3-hit-3"),
         "expected w3-hit-3 after store passed RV {target}: {events:?}"
     );
+
+    // P1-7 (https.rs pump): WatchList with unreachable future RV and short
+    // timeoutSeconds=1 must deliver its 504 ResourceVersionTooLarge ERROR frame
+    // rather than closing empty at 1s.
+    let wl_started = Instant::now();
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "W3 WatchList future-RV must return 200: {body}");
+    assert!(
+        wl_started.elapsed() >= Duration::from_secs(2),
+        "W3 WatchList closed before WaitFresh elapsed ({:?})",
+        wl_started.elapsed()
+    );
+    let wl_events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        wl_events.len(),
+        1,
+        "expected 504 ERROR frame on short timeoutSeconds=1 WatchList, got {body:?}"
+    );
+    assert_eq!(wl_events[0]["type"], "ERROR", "{wl_events:?}");
+    assert_eq!(wl_events[0]["object"]["code"], 504, "{wl_events:?}");
+    assert_eq!(
+        wl_events[0]["object"]["details"]["causes"][0]["reason"], "ResourceVersionTooLarge",
+        "{wl_events:?}"
+    );
 }

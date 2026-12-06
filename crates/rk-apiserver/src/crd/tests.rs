@@ -1731,3 +1731,83 @@ fn a_retried_status_write_keeps_storage_only_members_of_list_items_whose_key_is_
         "the defaulted key AND the storage-only sibling are persisted: {stored}"
     );
 }
+
+#[test]
+fn r2_p2_crd_binding_recovery_polls_wait_fresh_deadline() {
+    use std::time::{Duration, Instant};
+
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+
+    // 1. Stalled binding read (5s recovery window) must NOT extend WaitFresh's
+    // 3s freshness deadline: the 504 ResourceVersionTooLarge ERROR arrives at ~3s.
+    let target = api.store.current_revision().get() + 1000;
+    let params = WatchParams {
+        resource_version: target.to_string(),
+        send_initial_events: Some(true),
+        allow_bookmarks: true,
+        ..WatchParams::default()
+    };
+    let mut w = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &params,
+            WatchTarget::Object,
+        )
+        .unwrap();
+    let stall: super::watch::ReadKey = std::sync::Arc::new(|_| Box::pin(core::future::pending()));
+    w.force_recovery(stall, super::watch::RecoveryPolicy::DEFAULT);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let out = next_out(&rt, &mut w, Duration::from_millis(4200))
+        .expect("WaitFresh 504 must fire before 5s recovery deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_millis(4200),
+        "expected ~3s WaitFresh expiry, got {elapsed:?}"
+    );
+    assert_eq!(out.event, rk_wire::EventType::Error);
+    let st: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(st["code"], 504, "expected 504 not 503 recovery error: {st}");
+    assert_eq!(
+        st["details"]["causes"][0]["reason"],
+        "ResourceVersionTooLarge"
+    );
+
+    // 2. If the store catches up to target WHILE binding recovery is pending,
+    // CR events must remain withheld until recovery confirms the CRD binding.
+    let target2 = api.store.current_revision().get() + 1;
+    let params2 = WatchParams {
+        resource_version: target2.to_string(),
+        send_initial_events: Some(true),
+        allow_bookmarks: true,
+        ..WatchParams::default()
+    };
+    let mut w2 = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &params2,
+            WatchTarget::Object,
+        )
+        .unwrap();
+    let stall2: super::watch::ReadKey = std::sync::Arc::new(|_| Box::pin(core::future::pending()));
+    w2.force_recovery(stall2, super::watch::RecoveryPolicy::DEFAULT);
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "held")).0,
+        201
+    );
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    assert!(
+        matches!(w2.poll_out(&mut cx), core::task::Poll::Pending),
+        "CR events must stay withheld while binding recovery is pending"
+    );
+}

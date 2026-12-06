@@ -930,6 +930,22 @@ pub trait KvStore: Send + Sync + 'static {
     fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
         self.watch_list(longest_common_prefix(prefixes))
     }
+
+    /// Like [`Self::subscribe_prefixes`], except when `from_rev > current_revision()`
+    /// the store registers at the current head while applying `from_rev` as a
+    /// skip floor before queue accounting so writes `<= from_rev` never charge
+    /// or overflow the bounded watch queue.
+    ///
+    /// The default falls back to [`Self::subscribe_prefixes`] at
+    /// `from_rev.min(self.current_revision())`.
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        let head = self.current_revision();
+        self.subscribe_prefixes(prefixes, from_rev.min(head))
+    }
 }
 
 /// Longest byte prefix shared by every element of `prefixes` (empty for none).

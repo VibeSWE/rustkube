@@ -868,6 +868,20 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
             pending: None,
         })
     }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self
+                .inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
+    }
 }
 
 /// A watch cursor decrypting `entry` and `prev` of every event.

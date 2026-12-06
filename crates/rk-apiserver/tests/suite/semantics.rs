@@ -3264,3 +3264,650 @@ mod events_dual_prefix {
         assert_eq!(names, vec!["ev-a", "ev-late"]);
     }
 }
+
+mod r2_audit_batch4 {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::Wake;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use rk_apiserver::ApiPipeline;
+    use rk_apiserver::rest::RestReply;
+    use rk_dst::block_on;
+    use rk_mvcc_cacher::{MvccCacher, MvccConfig, MvccWatch};
+    use rk_store_api::{
+        BatchOp, BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision,
+        StoreError, TxnOutcome, TxnRequest,
+    };
+    use rk_wire::{EventType, Method};
+    use serde_json::{Value, json};
+
+    use crate::common::{call, call_raw, json_of};
+
+    const DEPLOYS: &str = "/apis/apps/v1/namespaces/ns/deployments";
+    const CMS: &str = "/api/v1/namespaces/ns/configmaps";
+    const SECRETS: &str = "/api/v1/namespaces/ns/secrets";
+    const EVENTS: &str = "/api/v1/namespaces/ns/events";
+    const CRDS: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    const WIDGETS: &str = "/apis/example.com/v1/namespaces/ns/widgets";
+
+    fn widget_crd() -> Value {
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.example.com"},
+            "spec": {
+                "group": "example.com",
+                "names": {
+                    "plural": "widgets",
+                    "singular": "widget",
+                    "kind": "Widget",
+                    "listKind": "WidgetList"
+                },
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                        "spec": {"type": "object", "properties": {"n": {"type": "integer"}}}
+                    }}}
+                }]
+            }
+        })
+    }
+
+    /// Minimal non-Tokio executor backed by a Condvar so we can test `WaitFresh`
+    /// with zero Tokio runtime present on the thread.
+    struct SignalWaker(Mutex<bool>, Condvar);
+    impl Wake for SignalWaker {
+        fn wake(self: Arc<Self>) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_all();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_all();
+        }
+    }
+
+    fn poll_non_tokio<T>(
+        mut f: impl FnMut(&mut Context<'_>) -> Poll<T>,
+        limit: Duration,
+    ) -> Option<T> {
+        let sig = Arc::new(SignalWaker(Mutex::new(false), Condvar::new()));
+        let waker = Waker::from(Arc::clone(&sig));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Poll::Ready(v) = f(&mut cx) {
+                return Some(v);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let mut g = sig.0.lock().unwrap();
+            if !*g {
+                let (ng, _) = sig.1.wait_timeout(g, deadline - now).unwrap();
+                g = ng;
+            }
+            *g = false;
+        }
+    }
+
+    /// Store wrapper that injects a concurrent write on a chosen `get` call
+    /// (for P1-3 `/scale` PATCH race retry testing).
+    struct ScaleRaceStore {
+        inner: MvccCacher,
+        target_key: Vec<u8>,
+        armed: AtomicBool,
+        gets: AtomicUsize,
+        bump_on_get: usize,
+    }
+
+    impl KvStore for ScaleRaceStore {
+        type Watch = MvccWatch;
+
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        async fn read_index(&self) -> Result<Revision, StoreError> {
+            self.inner.read_index().await
+        }
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+            if at.is_none()
+                && self.armed.load(Ordering::SeqCst)
+                && key == self.target_key.as_slice()
+            {
+                let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == self.bump_on_get {
+                    // Simulate a concurrent controller update landing between
+                    // `merge_scale_patch` and `update_scale`.
+                    if let Ok((Some(entry), _)) = self.inner.get_sync(key, None) {
+                        self.inner
+                            .txn_sync(TxnRequest::put(entry.key.clone(), entry.value.clone()))
+                            .unwrap();
+                    }
+                }
+            }
+            self.inner.get(key, at).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            self.inner.txn(req).await
+        }
+        async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+            self.inner.batch_txn(req).await
+        }
+        async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+            self.inner.compact(rev).await
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<MvccWatch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<MvccWatch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<MvccWatch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+        fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
+            self.inner.watch_list_prefixes(prefixes)
+        }
+    }
+
+    #[test]
+    fn r2_p1_3_builtin_scale_patch_retries_storage_race() {
+        let store = ScaleRaceStore {
+            inner: MvccCacher::new(),
+            target_key: b"/registry/deployments/ns/web".to_vec(),
+            armed: AtomicBool::new(false),
+            gets: AtomicUsize::new(0),
+            bump_on_get: 2,
+        };
+        let a = ApiPipeline::new(store);
+        let deploy = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "web"}},
+                "template": {
+                    "metadata": {"labels": {"app": "web"}},
+                    "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+                }
+            }
+        });
+        let (c, created) = json_of(call(&a, Method::Post, DEPLOYS, &deploy));
+        assert_eq!(c, 201, "{created}");
+        let rv_before = created["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Arm the race: 1st get is `merge_scale_patch`, 2nd get is `update_scale`.
+        a.store().gets.store(0, Ordering::SeqCst);
+        a.store().armed.store(true, Ordering::SeqCst);
+        let (c, out) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &format!("{DEPLOYS}/web/scale"),
+            br#"{"spec":{"replicas":3}}"#,
+            "application/merge-patch+json",
+            "application/json",
+        ));
+        a.store().armed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            c, 200,
+            "unpinned /scale PATCH must retry concurrent storage race: {out}"
+        );
+        assert_eq!(out["spec"]["replicas"], 3);
+        assert!(
+            a.store().gets.load(Ordering::SeqCst) >= 3,
+            "expected retry after injected race"
+        );
+
+        // A genuinely stale client RV must still be rejected with 409 even after retry.
+        a.store().gets.store(0, Ordering::SeqCst);
+        a.store().armed.store(true, Ordering::SeqCst);
+        let stale_body =
+            json!({"metadata": {"resourceVersion": rv_before}, "spec": {"replicas": 5}})
+                .to_string();
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &format!("{DEPLOYS}/web/scale"),
+            stale_body.as_bytes(),
+            "application/merge-patch+json",
+            "application/json",
+        ));
+        a.store().armed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            c, 409,
+            "stale client RV on /scale PATCH must fail 409: {err}"
+        );
+    }
+
+    /// Store wrapper simulating a lagging Raft replica whose `read_index()`
+    /// returns a leader revision ahead of the local `current_revision()`.
+    struct LaggingReplicaStore {
+        inner: MvccCacher,
+        leader_ahead: AtomicU64,
+        read_index_calls: AtomicUsize,
+    }
+
+    impl KvStore for LaggingReplicaStore {
+        type Watch = MvccWatch;
+
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        async fn read_index(&self) -> Result<Revision, StoreError> {
+            self.read_index_calls.fetch_add(1, Ordering::SeqCst);
+            let local = self.inner.current_revision().get();
+            Ok(Revision(local + self.leader_ahead.load(Ordering::SeqCst)))
+        }
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+            self.inner.get(key, at).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            self.inner.txn(req).await
+        }
+        async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+            self.inner.batch_txn(req).await
+        }
+        async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+            self.inner.compact(rev).await
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<MvccWatch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<MvccWatch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<MvccWatch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+        fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
+            self.inner.watch_list_prefixes(prefixes)
+        }
+    }
+
+    #[test]
+    fn r2_p1_4_watchlist_empty_rv_uses_read_index_not_stale_local() {
+        let store = LaggingReplicaStore {
+            inner: MvccCacher::new(),
+            leader_ahead: AtomicU64::new(0),
+            read_index_calls: AtomicUsize::new(0),
+        };
+        let a = ApiPipeline::new(store).with_crds();
+        assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                CMS,
+                &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "old-cm"}}),
+            ))
+            .0,
+            201
+        );
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                WIDGETS,
+                &json!({"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "old-w"}}),
+            ))
+            .0,
+            201
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Built-in & CRD WatchList with empty RV (both with and without bookmarks)
+        // must call read_index() and wait until the lagging replica catches up.
+        for (path, obj_body, expected_name) in [
+            (
+                CMS,
+                json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "new-cm-nb"}}),
+                "new-cm-nb",
+            ),
+            (
+                WIDGETS,
+                json!({"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "new-w-nb"}}),
+                "new-w-nb",
+            ),
+        ] {
+            for allow_bm in [false, true] {
+                let name = if allow_bm {
+                    format!("{expected_name}-bm")
+                } else {
+                    expected_name.to_owned()
+                };
+                let mut body = obj_body.clone();
+                body["metadata"]["name"] = json!(name);
+
+                a.store().leader_ahead.store(1, Ordering::SeqCst);
+                let before_calls = a.store().read_index_calls.load(Ordering::SeqCst);
+                let bm_q = if allow_bm {
+                    "&allowWatchBookmarks=true"
+                } else {
+                    ""
+                };
+                let RestReply::Watch(mut w) = call(
+                    &a,
+                    Method::Get,
+                    &format!(
+                        "{path}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan{bm_q}"
+                    ),
+                    &Value::Null,
+                ) else {
+                    panic!("expected Watch for {path}");
+                };
+                assert!(
+                    a.store().read_index_calls.load(Ordering::SeqCst) > before_calls,
+                    "empty-RV WatchList must call read_index() (path={path}, bm={allow_bm})"
+                );
+                assert!(
+                    matches!(w.stream.poll_out(&mut cx), Poll::Pending),
+                    "must wait for lagging replica to reach read_index() before snapshot"
+                );
+                assert!(!w.stream.initial_events_done());
+
+                // Replica applies the leader write; now the snapshot opens and includes it!
+                a.store().leader_ahead.store(0, Ordering::SeqCst);
+                assert_eq!(json_of(call(&a, Method::Post, path, &body)).0, 201);
+
+                let mut names = Vec::new();
+                while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+                    if ev.event == EventType::Added {
+                        let o: Value = serde_json::from_slice(&ev.body).unwrap();
+                        names.push(o["metadata"]["name"].as_str().unwrap().to_owned());
+                    }
+                }
+                assert!(
+                    names.contains(&name),
+                    "snapshot must include object committed at read_index() ({name}): {names:?}"
+                );
+            }
+        }
+
+        // Explicit resourceVersion="0" must NOT call read_index() and serves local snapshot at once.
+        a.store().leader_ahead.store(5, Ordering::SeqCst);
+        let before_zero = a.store().read_index_calls.load(Ordering::SeqCst);
+        let RestReply::Watch(mut w0) = call(
+            &a,
+            Method::Get,
+            &format!(
+                "{CMS}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=0"
+            ),
+            &Value::Null,
+        ) else {
+            panic!("expected Watch for RV=0");
+        };
+        assert_eq!(
+            a.store().read_index_calls.load(Ordering::SeqCst),
+            before_zero,
+            "explicit RV=0 must not call read_index()"
+        );
+        let mut saw = 0usize;
+        while let Poll::Ready(Some(ev)) = w0.stream.poll_out(&mut cx) {
+            if ev.event == EventType::Added {
+                saw += 1;
+            }
+        }
+        assert!(
+            saw >= 1,
+            "RV=0 WatchList must stream local snapshot immediately"
+        );
+    }
+
+    #[test]
+    fn r2_p1_5_future_rv_watch_survives_oversized_batch_below_min_rev() {
+        let store = MvccCacher::with_config(MvccConfig {
+            watch_queue_capacity: 2,
+            ..MvccConfig::default()
+        });
+        let a = ApiPipeline::new(store).with_crds();
+        assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. Single-prefix (ConfigMap), 2. Dual-prefix (Event), 3. CRD (Widget).
+        let target = a.store().current_revision().get() + 2;
+
+        let RestReply::Watch(mut w_cm) = call(
+            &a,
+            Method::Get,
+            &format!("{CMS}?watch=true&resourceVersion={target}"),
+            &Value::Null,
+        ) else {
+            panic!("expected CM watch");
+        };
+        let RestReply::Watch(mut w_ev) = call(
+            &a,
+            Method::Get,
+            &format!("{EVENTS}?watch=true&resourceVersion={target}"),
+            &Value::Null,
+        ) else {
+            panic!("expected Event dual-prefix watch");
+        };
+        let RestReply::Watch(mut w_cr) = call(
+            &a,
+            Method::Get,
+            &format!("{WIDGETS}?watch=true&resourceVersion={target}"),
+            &Value::Null,
+        ) else {
+            panic!("expected CRD watch");
+        };
+
+        // Commit ONE atomic batch strictly below `target` (at `cur + 1`) with 5
+        // matching keys per prefix (> watch_queue_capacity = 2).
+        let mut ops = Vec::new();
+        for i in 0..5 {
+            ops.push(BatchOp::put(
+                Bytes::from(format!("/registry/configmaps/ns/pre-{i}")),
+                Bytes::from_static(b"{}"),
+            ));
+            ops.push(BatchOp::put(
+                Bytes::from(format!("/registry/events/ns/pre-{i}")),
+                Bytes::from_static(b"{}"),
+            ));
+            ops.push(BatchOp::put(
+                Bytes::from(format!("/registry/example.com/widgets/ns/pre-{i}")),
+                Bytes::from_static(b"{}"),
+            ));
+        }
+        let batch_res = block_on(a.store().batch_txn(BatchTxnRequest::new(ops))).unwrap();
+        assert!(batch_res.rev.get() < target);
+
+        // None of the watches may fail with 410 Gone!
+        assert!(matches!(w_cm.stream.poll_out(&mut cx), Poll::Pending));
+        assert!(matches!(w_ev.stream.poll_out(&mut cx), Poll::Pending));
+        assert!(matches!(w_cr.stream.poll_out(&mut cx), Poll::Pending));
+
+        // Advance to == target (still suppressed).
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                SECRETS,
+                &json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "at-target"}}),
+            ))
+            .0,
+            201
+        );
+        assert_eq!(a.store().current_revision().get(), target);
+
+        // Now commit one eligible write (> target) for each watch and confirm delivery.
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                CMS,
+                &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "after-cm"}}),
+            ))
+            .0,
+            201
+        );
+        let Poll::Ready(Some(cm_ev)) = w_cm.stream.poll_out(&mut cx) else {
+            panic!("CM watch should deliver eligible event after oversized pre-floor batch");
+        };
+        assert_eq!(cm_ev.event, EventType::Added);
+        let cm_o: Value = serde_json::from_slice(&cm_ev.body).unwrap();
+        assert_eq!(cm_o["metadata"]["name"], "after-cm");
+
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                EVENTS,
+                &json!({
+                    "apiVersion": "v1",
+                    "kind": "Event",
+                    "metadata": {"name": "after-ev"},
+                    "involvedObject": {"kind": "Pod", "name": "p", "namespace": "ns"},
+                    "message": "ok"
+                }),
+            ))
+            .0,
+            201
+        );
+        let Poll::Ready(Some(ev_ev)) = w_ev.stream.poll_out(&mut cx) else {
+            panic!(
+                "Event dual watch should deliver eligible event after oversized pre-floor batch"
+            );
+        };
+        assert_eq!(ev_ev.event, EventType::Added);
+        let ev_o: Value = serde_json::from_slice(&ev_ev.body).unwrap();
+        assert_eq!(ev_o["metadata"]["name"], "after-ev");
+
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                WIDGETS,
+                &json!({"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "after-w"}}),
+            ))
+            .0,
+            201
+        );
+        let Poll::Ready(Some(cr_ev)) = w_cr.stream.poll_out(&mut cx) else {
+            panic!("CRD watch should deliver eligible event after oversized pre-floor batch");
+        };
+        assert_eq!(cr_ev.event, EventType::Added);
+        let cr_o: Value = serde_json::from_slice(&cr_ev.body).unwrap();
+        assert_eq!(cr_o["metadata"]["name"], "after-w");
+    }
+
+    #[test]
+    fn r2_p1_6_wait_fresh_works_without_tokio_time_driver() {
+        // Part A: Tokio runtime built WITHOUT `.enable_time()` must NOT panic on WaitFresh.
+        let a = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let target = a.store().current_revision().get() + 1;
+        let RestReply::Watch(mut w) = call(
+            &a,
+            Method::Get,
+            &format!(
+                "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}"
+            ),
+            &Value::Null,
+        ) else {
+            panic!("expected WatchList");
+        };
+        let writer = Arc::clone(&a);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            // Write on an UNRELATED prefix so the watched prefix stays idle
+            // and WaitFresh must rely on its own alarm to observe the bump.
+            let _ = json_of(call(
+                &writer,
+                Method::Post,
+                SECRETS,
+                &json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "bump-no-time"}}),
+            ));
+        });
+        let rt_no_time = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ev = rt_no_time.block_on(core::future::poll_fn(|cx| w.stream.poll_out(cx)));
+        t.join().unwrap();
+        let ev = ev.expect("WaitFresh should emit bookmark once unrelated write reaches target");
+        assert_eq!(ev.event, EventType::Bookmark);
+        assert!(ev.initial_events_end);
+
+        // Part B: Pure non-Tokio executor (no Tokio runtime at all) must wake and
+        // resolve WaitFresh on an idle prefix without hanging!
+        let target2 = a.store().current_revision().get() + 1;
+        let RestReply::Watch(mut w2) = call(
+            &a,
+            Method::Get,
+            &format!(
+                "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target2}"
+            ),
+            &Value::Null,
+        ) else {
+            panic!("expected WatchList");
+        };
+        let writer2 = Arc::clone(&a);
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = json_of(call(
+                &writer2,
+                Method::Post,
+                SECRETS,
+                &json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "bump-non-tokio"}}),
+            ));
+        });
+        let ev2 = poll_non_tokio(|cx| w2.stream.poll_out(cx), Duration::from_secs(2))
+            .expect("WaitFresh must wake on a non-Tokio executor without hanging")
+            .expect("expected initial-events-end bookmark");
+        t2.join().unwrap();
+        assert_eq!(ev2.event, EventType::Bookmark);
+        assert!(ev2.initial_events_end);
+    }
+}

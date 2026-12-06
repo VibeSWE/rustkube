@@ -17,10 +17,10 @@
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -128,15 +128,91 @@ pub(crate) trait FreshOpener<W>: Send + Sync {
     fn open_watch_list(&self) -> Result<WatchListOpened<W>, StoreError>;
 }
 
+/// State shared with a [`ThreadAlarm`] helper.
+#[derive(Default)]
+struct AlarmState {
+    /// When to wake [`Self::waker`] (`None`: disarmed).
+    at: Option<Instant>,
+    waker: Option<Waker>,
+    cancelled: bool,
+}
+
+/// Executor-agnostic, re-armable timed wake-up (never a tokio timer: a
+/// runtime built without `enable_time` panics on one, and non-Tokio executors
+/// have no timer driver): one parked helper thread wakes the most recently
+/// registered [`Waker`] once the armed instant passes, and exits when the
+/// alarm is dropped.
+pub(crate) struct ThreadAlarm {
+    shared: Arc<(Mutex<AlarmState>, Condvar)>,
+}
+
+impl ThreadAlarm {
+    /// Starts the (disarmed) helper; `Err` when no thread could be spawned.
+    pub(crate) fn spawn() -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(AlarmState::default()), Condvar::new()));
+        let theirs = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("rk-watch-alarm".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*theirs;
+                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !st.cancelled {
+                    let Some(at) = st.at else {
+                        st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    };
+                    let left = at.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        st = match cv.wait_timeout(st, left) {
+                            Ok((g, _)) => g,
+                            Err(p) => p.into_inner().0,
+                        };
+                        continue;
+                    }
+                    st.at = None;
+                    if let Some(w) = st.waker.take() {
+                        drop(st);
+                        w.wake();
+                        st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            })?;
+        Ok(Self { shared })
+    }
+
+    /// Wakes `waker` once `at` passes (replacing any earlier arming).
+    pub(crate) fn arm(&self, at: Instant, waker: &Waker) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        st.at = Some(at);
+        if !st.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            st.waker = Some(waker.clone());
+        }
+        drop(st);
+        cv.notify_all();
+    }
+}
+
+impl Drop for ThreadAlarm {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled = true;
+        cv.notify_all();
+    }
+}
+
 /// Asynchronous wait-until-fresh state for a `sendInitialEvents=true` WatchList
 /// whose `resourceVersion` is ahead of the store (upstream
 /// `cacher.waitUntilWatchCacheFreshAndForceAllEvents`).
 pub(crate) struct WaitFresh<W> {
     target: Revision,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     opener: Box<dyn FreshOpener<W>>,
     wake: Option<W>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    alarm: Option<ThreadAlarm>,
+    spawn_alarm: fn() -> std::io::Result<ThreadAlarm>,
 }
 
 impl<W: WatchCursor> WaitFresh<W> {
@@ -145,11 +221,57 @@ impl<W: WatchCursor> WaitFresh<W> {
         let wake = opener.subscribe_wake(head).ok();
         Self {
             target,
-            deadline: tokio::time::Instant::now() + wait,
+            deadline: Instant::now() + wait,
             opener,
             wake,
-            sleep: None,
+            alarm: None,
+            spawn_alarm: ThreadAlarm::spawn,
         }
+    }
+
+    fn arm_alarm(&mut self, at: Instant, waker: &Waker) -> Result<(), Box<Status>> {
+        if self.alarm.is_none() {
+            match (self.spawn_alarm)() {
+                Ok(a) => self.alarm = Some(a),
+                Err(e) => {
+                    self.wake = None;
+                    let mut status = error_status(&StoreError::Transient(
+                        "failed to start watch freshness timer",
+                    ));
+                    status.message = format!("{}: {e}", status.message);
+                    return Err(status);
+                }
+            }
+        }
+        if let Some(alarm) = &self.alarm {
+            alarm.arm(at, waker);
+        }
+        Ok(())
+    }
+
+    /// Polls only the freshness deadline without opening the WatchList cursor
+    /// (used while CRD binding recovery is withholding custom-resource events).
+    /// Returns `Poll::Ready(status)` if the freshness deadline expires (or the
+    /// alarm thread cannot be started), and stays `Poll::Pending` otherwise.
+    pub(crate) fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<Box<Status>> {
+        let cur = self.opener.current_revision();
+        if cur >= self.target {
+            self.wake = None;
+            self.alarm = None;
+            return Poll::Pending;
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            self.wake = None;
+            self.alarm = None;
+            return Poll::Ready(Box::new(
+                ApiError::too_large_resource_version(self.target.get(), cur.get()).into_status(),
+            ));
+        }
+        if let Err(status) = self.arm_alarm(self.deadline, cx.waker()) {
+            return Poll::Ready(status);
+        }
+        Poll::Pending
     }
 
     pub(crate) fn poll(
@@ -160,13 +282,13 @@ impl<W: WatchCursor> WaitFresh<W> {
             let cur = self.opener.current_revision();
             if cur >= self.target {
                 self.wake = None;
-                self.sleep = None;
+                self.alarm = None;
                 return Poll::Ready(self.opener.open_watch_list().map_err(|e| error_status(&e)));
             }
-            let now = tokio::time::Instant::now();
+            let now = Instant::now();
             if now >= self.deadline {
                 self.wake = None;
-                self.sleep = None;
+                self.alarm = None;
                 return Poll::Ready(Err(Box::new(
                     ApiError::too_large_resource_version(self.target.get(), cur.get())
                         .into_status(),
@@ -186,26 +308,9 @@ impl<W: WatchCursor> WaitFresh<W> {
                     Poll::Pending => {}
                 }
             }
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let next = self.deadline.min(now + WATCH_FRESH_POLL);
-                let sleep = self
-                    .sleep
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(next)));
-                if sleep.as_mut().poll(cx).is_ready() {
-                    let cur = self.opener.current_revision();
-                    if cur >= self.target {
-                        continue;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if now >= self.deadline {
-                        continue;
-                    }
-                    let next = self.deadline.min(now + WATCH_FRESH_POLL);
-                    sleep.as_mut().reset(next);
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        continue;
-                    }
-                }
+            let next = self.deadline.min(now + WATCH_FRESH_POLL);
+            if let Err(status) = self.arm_alarm(next, cx.waker()) {
+                return Poll::Ready(Err(status));
             }
             return Poll::Pending;
         }
@@ -256,9 +361,10 @@ impl<S: KvStore> FreshOpener<S::Watch> for StoreWatchOpener<S> {
     }
 }
 
-/// Subscribes for live events after `requested`, falling back to the store's
-/// current revision when `requested` is in the future so the watch stays open
-/// until the store reaches `requested` (matching upstream `cacher.Watch`).
+/// Subscribes for live events after `requested`, passing `requested` straight
+/// through to [`KvStore::subscribe_prefixes_from_or_future`] so stores that
+/// support a future skip floor drop writes `<= requested` before queue
+/// accounting (and retrying if a fallback store compacted its head mid-call).
 pub(crate) fn subscribe_from_or_future<W>(
     current_rev: impl Fn() -> Revision,
     sub: impl Fn(Revision) -> Result<W, StoreError>,
@@ -266,16 +372,15 @@ pub(crate) fn subscribe_from_or_future<W>(
 ) -> Result<(W, Revision), StoreError> {
     for attempt in 0..3 {
         let head = current_rev();
-        let from = if requested > head { head } else { requested };
-        match sub(from) {
+        let from = requested.min(head);
+        match sub(requested) {
             Ok(c) => return Ok((c, from)),
             Err(StoreError::Compacted { .. }) if from < requested && attempt + 1 < 3 => continue,
             Err(e) => return Err(e),
         }
     }
-    let head = current_rev();
-    let from = if requested > head { head } else { requested };
-    sub(from).map(|c| (c, from))
+    let from = requested.min(current_rev());
+    sub(requested).map(|c| (c, from))
 }
 
 /// Logical step produced by [`DualWatch`] across a primary prefix and its
@@ -878,6 +983,12 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.initial_done
     }
 
+    /// Whether the watch is waiting for the store to reach a future RV before
+    /// opening its WatchList snapshot.
+    pub fn is_waiting_fresh(&self) -> bool {
+        self.wait_fresh.is_some()
+    }
+
     /// Polls the next event; `Ready(None)` once the watch has terminated.
     pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
         loop {
@@ -1089,6 +1200,18 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
+        self.watch_with_min_rev::<K>(ns, p, None)
+    }
+
+    /// WATCH with an optional linearizable `read_index()` revision obtained
+    /// when `sendInitialEvents` is set and `resourceVersion` is omitted
+    /// (upstream `cacher.go:1313`).
+    pub(crate) fn watch_with_min_rev<K: ApiKind>(
+        &self,
+        ns: &str,
+        p: &WatchParams,
+        linear_rev: Option<Revision>,
+    ) -> ApiResult<KindWatch<K, S::Watch>> {
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
@@ -1104,11 +1227,21 @@ impl<S: KvStore> ApiPipeline<S> {
                 let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
                 return Ok(KindWatch::waiting_fresh(wait, sel, p));
             }
+            (Some(true), None) if linear_rev.is_some_and(|r| r > self.store.current_revision()) => {
+                let target = linear_rev.unwrap_or(Revision(0));
+                let opener = Box::new(StoreWatchOpener {
+                    store: Arc::clone(&self.store),
+                    prefix,
+                    legacy_prefix,
+                });
+                let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
+                return Ok(KindWatch::waiting_fresh(wait, sel, p));
+            }
             (Some(true), _) => (true, !p.allow_bookmarks, None),
             (None, None) => (true, true, None),
             (Some(false), None) => {
-                // No snapshot: start at the current revision.
-                let r = self.store.current_revision();
+                // No snapshot: start at the linearizable (or current) revision.
+                let r = linear_rev.unwrap_or_else(|| self.store.current_revision());
                 (false, false, Some(r))
             }
             (_, Some(r)) => (false, false, Some(r)),
@@ -1129,7 +1262,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 let req = requested.unwrap_or(Revision(0));
                 subscribe_from_or_future(
                     || self.store.current_revision(),
-                    |from| self.store.subscribe_prefixes(&prefixes, from),
+                    |from| {
+                        self.store
+                            .subscribe_prefixes_from_or_future(&prefixes, from)
+                    },
                     req,
                 )
                 .map(|(c, sub_from)| (c, Some(sub_from), req))
@@ -1156,7 +1292,10 @@ impl<S: KvStore> ApiPipeline<S> {
             let req = requested.unwrap_or(Revision(0));
             subscribe_from_or_future(
                 || self.store.current_revision(),
-                |from| self.store.subscribe(prefix.as_bytes(), from),
+                |from| {
+                    self.store
+                        .subscribe_prefixes_from_or_future(&[prefix.as_bytes()], from)
+                },
                 req,
             )
             .map(|(c, sub_from)| (c, Some(sub_from), req))

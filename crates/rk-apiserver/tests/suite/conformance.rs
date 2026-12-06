@@ -1682,3 +1682,292 @@ fn w3_future_rv_watch_holds_open_and_delivers_once_store_catches_up() {
     );
     assert!(saw_end, "expected k8s.io/initial-events-end bookmark");
 }
+
+fn widget_scale_crd() -> Value {
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "names": {
+                "plural": "widgets",
+                "singular": "widget",
+                "kind": "Widget",
+                "listKind": "WidgetList"
+            },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "spec": {
+                                "type": "object",
+                                "properties": {
+                                    "replicas": {"type": "integer"},
+                                    "note": {"type": "string"}
+                                }
+                            },
+                            "status": {
+                                "type": "object",
+                                "properties": {
+                                    "replicas": {"type": "integer"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "subresources": {
+                    "status": {},
+                    "scale": {
+                        "specReplicasPath": ".spec.replicas",
+                        "statusReplicasPath": ".status.replicas"
+                    }
+                }
+            }]
+        }
+    })
+}
+
+const CRDS_PATH: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+const WIDGETS_PATH: &str = "/apis/example.com/v1/namespaces/ns/widgets";
+
+#[test]
+fn r2_p1_1_ssa_rv_zero_rejected_on_conditional_only_kinds() {
+    let a = api().with_crds();
+
+    // 1. Lease (unconditional_update = false): SSA with explicit RV "0" / "00"
+    // must be rejected with 422 Invalid, while omitted-RV SSA keeps working.
+    let lease_obj = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "l-ssa"},
+        "spec": {"holderIdentity": "h1"}
+    });
+    let (c, created) = req(&a, Method::Post, LEASES, lease_obj);
+    assert_eq!(c, 201, "{created}");
+
+    for zero in ["0", "00"] {
+        let body = format!(
+            "apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata:\n  name: l-ssa\n  resourceVersion: \"{zero}\"\nspec:\n  holderIdentity: h-zero\n"
+        );
+        let (c, err) = patch(
+            &a,
+            &format!("{LEASES}/l-ssa?fieldManager=ssa-test&force=true"),
+            "application/apply-patch+yaml",
+            &body,
+        );
+        assert_eq!(c, 422, "Lease SSA RV={zero} must fail 422: {err}");
+        assert!(
+            msg(&err).contains("must be specified for an update"),
+            "{err}"
+        );
+    }
+
+    // Omitted RV on Lease SSA still succeeds.
+    let omit_body = "apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata:\n  name: l-ssa\nspec:\n  holderIdentity: h2\n";
+    let (c, applied) = patch(
+        &a,
+        &format!("{LEASES}/l-ssa?fieldManager=ssa-test&force=true"),
+        "application/apply-patch+yaml",
+        omit_body,
+    );
+    assert_eq!(c, 200, "Lease SSA with omitted RV must succeed: {applied}");
+    assert_eq!(applied["spec"]["holderIdentity"], "h2");
+
+    // 2. Custom Resource (always conditional-update-only): SSA with explicit RV
+    // "0" / "00" must fail 422, while omitted-RV SSA keeps working.
+    let (c, b) = req(&a, Method::Post, CRDS_PATH, widget_scale_crd());
+    assert_eq!(c, 201, "{b}");
+    let widget = json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {"name": "w-ssa"},
+        "spec": {"replicas": 1, "note": "v1"}
+    });
+    let (c, created_w) = req(&a, Method::Post, WIDGETS_PATH, widget);
+    assert_eq!(c, 201, "{created_w}");
+
+    for zero in ["0", "00"] {
+        let body = format!(
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: w-ssa\n  resourceVersion: \"{zero}\"\nspec:\n  note: zero\n"
+        );
+        let (c, err) = patch(
+            &a,
+            &format!("{WIDGETS_PATH}/w-ssa?fieldManager=ssa-test&force=true"),
+            "application/apply-patch+yaml",
+            &body,
+        );
+        assert_eq!(c, 422, "CR SSA RV={zero} must fail 422: {err}");
+        assert!(
+            msg(&err).contains("must be specified for an update"),
+            "{err}"
+        );
+    }
+
+    let cr_omit =
+        "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: w-ssa\nspec:\n  note: v2\n";
+    let (c, applied_w) = patch(
+        &a,
+        &format!("{WIDGETS_PATH}/w-ssa?fieldManager=ssa-test&force=true"),
+        "application/apply-patch+yaml",
+        cr_omit,
+    );
+    assert_eq!(c, 200, "CR SSA with omitted RV must succeed: {applied_w}");
+    assert_eq!(applied_w["spec"]["note"], "v2");
+}
+
+#[test]
+fn r2_p1_2_cr_scale_rejects_explicit_zero_rv() {
+    let a = api().with_crds();
+    let (c, b) = req(&a, Method::Post, CRDS_PATH, widget_scale_crd());
+    assert_eq!(c, 201, "{b}");
+    let widget = json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {"name": "w-scale"},
+        "spec": {"replicas": 1}
+    });
+    let (c, created) = req(&a, Method::Post, WIDGETS_PATH, widget);
+    assert_eq!(c, 201, "{created}");
+    let scale_path = format!("{WIDGETS_PATH}/w-scale/scale");
+
+    // 1. PUT /scale with explicit "0" / "00" fails 422; omitted RV succeeds.
+    for zero in ["0", "00"] {
+        let body = json!({
+            "apiVersion": "autoscaling/v1",
+            "kind": "Scale",
+            "metadata": {"name": "w-scale", "namespace": "ns", "resourceVersion": zero},
+            "spec": {"replicas": 9}
+        });
+        let (c, err) = req(&a, Method::Put, &scale_path, body);
+        assert_eq!(c, 422, "CR PUT /scale RV={zero} must fail 422: {err}");
+        assert!(
+            msg(&err).contains("must be specified for an update"),
+            "{err}"
+        );
+    }
+    let put_omit = json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "Scale",
+        "metadata": {"name": "w-scale", "namespace": "ns"},
+        "spec": {"replicas": 2}
+    });
+    let (c, out) = req(&a, Method::Put, &scale_path, put_omit);
+    assert_eq!(c, 200, "CR PUT /scale with omitted RV must succeed: {out}");
+    assert_eq!(out["spec"]["replicas"], 2);
+
+    // 2. Merge PATCH /scale with explicit "0" / "00" fails 422; omitted RV succeeds.
+    for zero in ["0", "00"] {
+        let body =
+            json!({"metadata": {"resourceVersion": zero}, "spec": {"replicas": 9}}).to_string();
+        let (c, err) = patch(&a, &scale_path, "application/merge-patch+json", &body);
+        assert_eq!(
+            c, 422,
+            "CR merge PATCH /scale RV={zero} must fail 422: {err}"
+        );
+        assert!(
+            msg(&err).contains("must be specified for an update"),
+            "{err}"
+        );
+    }
+    let (c, out) = patch(
+        &a,
+        &scale_path,
+        "application/merge-patch+json",
+        r#"{"spec":{"replicas":3}}"#,
+    );
+    assert_eq!(
+        c, 200,
+        "CR merge PATCH /scale with omitted RV must succeed: {out}"
+    );
+    assert_eq!(out["spec"]["replicas"], 3);
+
+    // 3. JSON PATCH /scale setting explicit "0" fails 422.
+    let (c, err) = patch(
+        &a,
+        &scale_path,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"/metadata/resourceVersion","value":"0"},{"op":"replace","path":"/spec/replicas","value":9}]"#,
+    );
+    assert_eq!(c, 422, "CR JSON PATCH /scale RV=0 must fail 422: {err}");
+
+    // 4. SSA PATCH /scale with explicit "0" / "00" fails 422; omitted RV succeeds.
+    for zero in ["0", "00"] {
+        let body = format!(
+            "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\n  resourceVersion: \"{zero}\"\nspec:\n  replicas: 9\n"
+        );
+        let (c, err) = patch(
+            &a,
+            &format!("{scale_path}?fieldManager=scale-ssa&force=true"),
+            "application/apply-patch+yaml",
+            &body,
+        );
+        assert_eq!(c, 422, "CR SSA /scale RV={zero} must fail 422: {err}");
+        assert!(
+            msg(&err).contains("must be specified for an update"),
+            "{err}"
+        );
+    }
+    let ssa_omit = "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\nspec:\n  replicas: 4\n";
+    let (c, out) = patch(
+        &a,
+        &format!("{scale_path}?fieldManager=scale-ssa&force=true"),
+        "application/apply-patch+yaml",
+        ssa_omit,
+    );
+    assert_eq!(c, 200, "CR SSA /scale with omitted RV must succeed: {out}");
+    assert_eq!(out["spec"]["replicas"], 4);
+}
+
+#[test]
+fn r2_p3_malformed_and_overflow_rv_create_vs_update() {
+    let a = api().with_crds();
+    let (c, b) = req(&a, Method::Post, CRDS_PATH, widget_scale_crd());
+    assert_eq!(c, 201, "{b}");
+
+    // Built-in ConfigMap: malformed / overflowing RV on Create succeeds (upstream
+    // etcd3 store.go:297 ignores parse errors on Create), while Update rejects (400).
+    for (idx, bad_rv) in ["notanumber", "99999999999999999999999999"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("p3-cm-{idx}");
+        let mut obj = cm(&name);
+        obj["metadata"]["resourceVersion"] = json!(bad_rv);
+        let (c, created) = req(&a, Method::Post, CMS, obj);
+        assert_eq!(c, 201, "Create CM with RV={bad_rv} must succeed: {created}");
+        let assigned = created["metadata"]["resourceVersion"].as_str().unwrap();
+        assert!(assigned.parse::<u64>().is_ok_and(|v| v > 0), "{created}");
+
+        let mut upd = cm(&name);
+        upd["metadata"]["resourceVersion"] = json!(bad_rv);
+        let (c, err) = req(&a, Method::Put, &format!("{CMS}/{name}"), upd);
+        assert_eq!(c, 400, "Update CM with RV={bad_rv} must fail 400: {err}");
+
+        // Custom Resource: same contract.
+        let cr_name = format!("p3-w-{idx}");
+        let cr_obj = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {"name": cr_name, "resourceVersion": bad_rv},
+            "spec": {"replicas": 1}
+        });
+        let (c, created_cr) = req(&a, Method::Post, WIDGETS_PATH, cr_obj.clone());
+        assert_eq!(
+            c, 201,
+            "Create CR with RV={bad_rv} must succeed: {created_cr}"
+        );
+        let (c, err) = req(
+            &a,
+            Method::Put,
+            &format!("{WIDGETS_PATH}/{cr_name}"),
+            cr_obj,
+        );
+        assert_eq!(c, 400, "Update CR with RV={bad_rv} must fail 400: {err}");
+    }
+}
