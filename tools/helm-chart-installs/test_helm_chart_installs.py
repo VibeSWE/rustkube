@@ -4848,21 +4848,22 @@ class _defer_local_signals:
         self._pending.append((signum, frame))
 
     def _restore(self) -> None:
-        pending_exc: BaseException | None = None
-        for sig, prev in reversed(self._saved):
+        if not self._saved:
+            return
+        try:
+            sig, prev = self._saved[-1]
             try:
-                signal.signal(sig, prev)
+                if signal.getsignal(sig) != prev:
+                    signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
-            except BaseException as exc:
-                if pending_exc is None:
-                    pending_exc = exc
-                try:
-                    signal.signal(sig, prev)
-                except BaseException:
-                    pass
-        if pending_exc is not None:
-            raise pending_exc
+            if self._saved and self._saved[-1][0] == sig:
+                self._saved.pop()
+            if self._saved:
+                self._restore()
+        finally:
+            if self._saved:
+                self._restore()
 
     def __enter__(self) -> "_defer_local_signals":
         if threading.current_thread() is not threading.main_thread():
@@ -4879,8 +4880,11 @@ class _defer_local_signals:
             try:
                 self._restore()
             finally:
-                self._saved.clear()
-                self._pending.clear()
+                try:
+                    if self._saved:
+                        self._restore()
+                finally:
+                    self._pending.clear()
             raise
         self._active = True
         return self
@@ -4893,9 +4897,12 @@ class _defer_local_signals:
             self._restore()
         finally:
             self._active = False
-            self._saved.clear()
-            pending = list(self._pending)
-            self._pending.clear()
+            try:
+                if self._saved:
+                    self._restore()
+            finally:
+                pending = list(self._pending)
+                self._pending.clear()
         if exc_type is None and pending:
             for signum, frame in pending:
                 orig = saved_map.get(signum)
