@@ -2,6 +2,8 @@
 //! a mount boundary (used for orphan `..data` generation sweeping and volume
 //! teardown).
 
+#![forbid(unsafe_code)]
+
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, ResolveFlags};
 

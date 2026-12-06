@@ -156,6 +156,13 @@ pub struct PodVolumes {
     /// directory ([`VolumePlan::kubelet_managed`]): never `hostPath` or CSI.
     /// Their mounts carry [`Mount::kubelet_managed`].
     pub managed: BTreeSet<String>,
+    /// Volumes whose root the kubelet materialised itself beneath its own
+    /// pods directory (`emptyDir`, payload volumes, published CSI volumes):
+    /// only beneath these may a missing writable `subPath` be created
+    /// ([`Mount::create_missing_sub_path`]). A pod-supplied `hostPath` is
+    /// never listed, so the kubelet never writes beneath a host directory
+    /// the runtime has not authorised (`rustkube-rt --volume-root`).
+    pub kubelet_managed: BTreeSet<String>,
 }
 
 /// Volume materialisation boundary (synchronous, fd-only filesystem work).
@@ -997,6 +1004,7 @@ pub fn container_mounts(
                 read_only: vm.read_only || read_only.contains(&vm.name),
                 atomic_writer: read_only.contains(&vm.name),
                 kubelet_managed: vols.managed.contains(&vm.name),
+                create_missing_sub_path: vols.kubelet_managed.contains(&vm.name),
             })
         })
         .collect()
@@ -1256,6 +1264,7 @@ impl HostVolumeManager {
             })?;
             out.handles.insert(name.to_owned(), VolumeHandle::new(fd));
             out.paths.insert(name.to_owned(), path.clone());
+            out.kubelet_managed.insert(name.to_owned());
         }
         Ok(out)
     }
@@ -1625,6 +1634,11 @@ impl HostVolumeManager {
             out.handles.insert(name.clone(), VolumeHandle::new(fd));
             out.paths.insert(name, path);
         }
+        out.kubelet_managed = plans
+            .iter()
+            .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
+            .map(|p| p.name.clone())
+            .collect();
         Ok(out)
     }
 }

@@ -1986,8 +1986,8 @@ mod tests {
 
     /// Astra R1 P1 (rule 2): mapping a writable `hostPath` mount whose
     /// `subPath` is missing fails before the runtime is contacted and never
-    /// creates the directory on the host (a missing writable `subPath` is
-    /// never created on behalf of a pod-supplied `hostPath`).
+    /// creates the directory on the host (the kubelet only auto-creates
+    /// beneath kubelet-managed roots).
     #[test]
     fn host_path_mount_spec_never_creates_a_missing_sub_path() {
         let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-hp-{}", std::process::id()));
@@ -2007,6 +2007,7 @@ mod tests {
             read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
+            create_missing_sub_path: false,
         };
         let e = mount_spec(&m).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
@@ -2025,6 +2026,7 @@ mod tests {
             read_only: true,
             atomic_writer: false,
             kubelet_managed: false,
+            create_missing_sub_path: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");

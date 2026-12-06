@@ -3787,7 +3787,7 @@ async fn port_forward_ws_v4_clean_eof_and_per_port_isolation_and_write_error() {
         let mut got1 = Vec::new();
         let mut eof1 = false;
         tokio::time::timeout(Duration::from_secs(8), async {
-            while !(eof1 && !err0.is_empty()) {
+            while !eof1 || err0.is_empty() {
                 if let Some(msg) = ws.decode(&mut rbuf).unwrap() {
                     match msg {
                         Message::Binary(payload) => {

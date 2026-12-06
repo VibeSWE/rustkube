@@ -52,7 +52,7 @@ use crate::runtime::{
     PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
     TeardownHold, fnv1a64, parse_attempt,
 };
-use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
+use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -2667,6 +2667,11 @@ impl VolumeManager for FakeVolumes {
             managed: plans
                 .iter()
                 .filter(|p| p.kubelet_managed())
+                .map(|p| p.name.clone())
+                .collect(),
+            kubelet_managed: plans
+                .iter()
+                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
                 .map(|p| p.name.clone())
                 .collect(),
             paths: plans

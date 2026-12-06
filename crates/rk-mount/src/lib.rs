@@ -13,10 +13,13 @@
 //! | `fsGroup` | [`apply_fs_group`]: `fchownat(AT_SYMLINK_NOFOLLOW)` on `O_PATH \| O_NOFOLLOW` pinned inodes, `OnRootMismatch` aware |
 //! | Teardown / orphan sweep | [`remove_tree_at`]: `unlinkat` + `O_NOFOLLOW` directory fds |
 //!
-//! Built on [`rustix`] so this crate is `#![forbid(unsafe_code)]`. Every
+//! Built on [`rustix`]: every module is `#![forbid(unsafe_code)]` except the
+//! single audited kernel adapter `mkdir.rs`, whose one `unshare(CLONE_FS)`
+//! call (a thread-private umask for exact-mode directory creation) may
+//! `#[allow(unsafe_code)]` (`unsafe_code = "deny"` at package level). Every
 //! failure is fail-closed: there is no fallback to string-path syscalls.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),
@@ -27,8 +30,10 @@
     )
 )]
 
+mod acl;
 mod error;
 mod fsgroup;
+mod mkdir;
 mod mount;
 mod resolve;
 mod tree;
@@ -44,9 +49,10 @@ pub use mount::{
     mount_flags_from_statvfs, mount_id, mount_tmpfs,
 };
 pub use resolve::{
-    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath,
-    open_beneath_no_symlinks, open_beneath_no_xdev, open_in_root, resolve_internal_in_root,
-    resolve_subpath_beneath, resolve_subpath_beneath_strict, validate_relative_path,
+    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, ensure_dir_beneath_strict,
+    open_beneath, open_beneath_no_symlinks, open_beneath_no_xdev, open_in_root,
+    resolve_internal_in_root, resolve_subpath_beneath, resolve_subpath_beneath_strict,
+    validate_relative_path,
 };
 pub use tree::{remove_dir_contents, remove_tree_at};
 

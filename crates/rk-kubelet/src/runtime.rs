@@ -263,6 +263,33 @@ pub struct Mount {
     /// the root (`RESOLVE_BENEATH`). Every other volume — anything a
     /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
     pub atomic_writer: bool,
+    /// The kubelet may create a missing writable `subPath` beneath this
+    /// volume root ([`Mount::open_source`]). Set **only** for roots the
+    /// kubelet materialised itself under its own pods directory (`emptyDir`,
+    /// published CSI volumes) — never for a pod-supplied `hostPath`, whose
+    /// root the out-of-process runtime may still refuse (`--volume-root`):
+    /// the kubelet never writes beneath a host directory before the runtime
+    /// authorised the mount.
+    pub create_missing_sub_path: bool,
+}
+
+/// Permission bits a created `subPath` component inherits from its volume
+/// root: rwx for user/group/other **plus `setgid`** (`0o2000`), so the
+/// group inheritance of a volume prepared as `02770` (e.g. `fsGroup`)
+/// survives on every nested component.
+pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o2777;
+
+/// Mode of a created `subPath` component for a volume root mode `root_mode`:
+/// the root's [`SUB_PATH_INHERITED_MODE_BITS`], falling back to `0o750`
+/// when the root grants no permission at all.
+#[must_use]
+pub const fn sub_path_dir_mode(root_mode: u32) -> u32 {
+    let inherited = root_mode & SUB_PATH_INHERITED_MODE_BITS;
+    if inherited & 0o777 == 0 {
+        0o750
+    } else {
+        inherited
+    }
 }
 
 impl Mount {
@@ -271,8 +298,14 @@ impl Mount {
     /// RESOLVE_NO_MAGICLINKS` (any symlink, `..` or escape fails; only
     /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
     /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
-    /// binds via `open_tree` / `/proc/self/fd`. The out-of-process runtime
-    /// re-applies exactly this policy at launch time.
+    /// binds via `open_tree` / `/proc/self/fd`. For writable non-atomic-writer
+    /// mounts on a kubelet-managed root (`!read_only && !atomic_writer &&
+    /// create_missing_sub_path`), a missing `subPath` (`ENOENT`) is created
+    /// safely beneath the pinned root via [`rk_mount::ensure_dir_beneath_strict`]
+    /// (never following symlinks, inheriting the volume root's permission
+    /// and `setgid` bits — [`sub_path_dir_mode`]). A `hostPath` root is never
+    /// written to: a missing `subPath` there fails like any other. The
+    /// out-of-process runtime re-applies the strict open policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -299,7 +332,35 @@ impl Mount {
         let resolved = if self.atomic_writer {
             rk_mount::resolve_subpath_beneath(root, &self.sub_path)
         } else {
-            rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path)
+            match rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path) {
+                Ok(r) => Ok(r),
+                Err(rk_mount::Error::Sys {
+                    errno: rk_mount::Errno::NOENT,
+                    ..
+                }) if !self.read_only && self.create_missing_sub_path => {
+                    // Upstream `pkg/kubelet/kubelet_pods.go` (`makeMounts` ->
+                    // `SafeMakeDir`): create a missing `subPath` directory
+                    // beneath a writable kubelet-managed volume root,
+                    // inheriting the root's permission + `setgid` bits
+                    // (falling back to `0o750`), without ever following
+                    // symlinks or escaping `root`.
+                    rk_mount::rustix::fs::fstat(root)
+                        .map_err(|errno| rk_mount::Error::Sys {
+                            op: "fstat(volume root)",
+                            errno,
+                        })
+                        .and_then(|st| {
+                            rk_mount::ensure_dir_beneath_strict(
+                                root,
+                                &self.sub_path,
+                                rk_mount::rustix::fs::Mode::from_raw_mode(sub_path_dir_mode(
+                                    st.st_mode,
+                                )),
+                            )
+                        })
+                }
+                Err(e) => Err(e),
+            }
         };
         resolved.map(rk_mount::Resolved::into_fd).map_err(|e| {
             err(

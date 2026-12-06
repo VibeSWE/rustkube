@@ -2001,6 +2001,7 @@ impl<E: KubeletEnv> Worker<E> {
                     atomic_writer: false,
                     // Rendered by the kubelet into its pod directory.
                     kubelet_managed: true,
+                    create_missing_sub_path: false,
                 });
             }
         }

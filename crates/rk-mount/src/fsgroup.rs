@@ -26,6 +26,8 @@
 //!   and must share the root's `st_dev`: a nested mount (another filesystem
 //!   *or* a same-filesystem bind mount) is never chowned or descended into.
 
+#![forbid(unsafe_code)]
+
 use std::os::fd::AsRawFd;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};

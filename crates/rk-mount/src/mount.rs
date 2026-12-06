@@ -26,6 +26,8 @@
 //! OR-ed with the requested ones, so attributes can only ever be *tightened*
 //! (the atime policy and `nosymfollow` of the source are preserved too).
 
+#![forbid(unsafe_code)]
+
 use std::os::fd::AsRawFd;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};

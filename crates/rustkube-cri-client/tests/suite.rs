@@ -1000,6 +1000,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             atomic_writer: false,
             // A kubelet-materialised volume beneath the private root.
             kubelet_managed: true,
+            create_missing_sub_path: true,
         }],
         security: SecurityConfig {
             uid: 1000,
