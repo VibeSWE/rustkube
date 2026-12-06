@@ -1026,7 +1026,16 @@ def ensure_cni_plugins(work_dir: pathlib.Path, cni_bin_override: pathlib.Path | 
     return cni_dir
 
 
-def write_cni_config(work_dir: pathlib.Path, bridge: str = DEFAULT_CNI_BRIDGE) -> tuple[pathlib.Path, pathlib.Path]:
+def write_cni_config(
+    work_dir: pathlib.Path, bridge: str = DEFAULT_CNI_BRIDGE, ip_masq: bool = False
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Write the single-node ptp CNI config.
+
+    `ip_masq` turns on the plugin's source NAT for traffic leaving the node.
+    Without it pods reach Services and other pods but nothing off-node, so
+    CoreDNS cannot forward a non-cluster name to the node's upstream resolver
+    and such a lookup stalls until the client's resolver gives up.
+    """
     del bridge  # ptp routes every pod veth through host L3 + conntrack (no L2 bridge bypass)
     conf_dir = work_dir / "cni" / "net.d"
     ipam_dir = work_dir / "cni" / "ipam"
@@ -1038,7 +1047,7 @@ def write_cni_config(work_dir: pathlib.Path, bridge: str = DEFAULT_CNI_BRIDGE) -
         "plugins": [
             {
                 "type": "ptp",
-                "ipMasq": False,
+                "ipMasq": ip_masq,
                 "ipam": {
                     "type": "host-local",
                     "dataDir": str(ipam_dir),
