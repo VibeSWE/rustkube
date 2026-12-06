@@ -24,7 +24,7 @@ use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
-use rk_scheduler::{Scheduler, SchedulerOptions};
+use rk_scheduler::{Scheduler, SchedulerOptions, VolumeBindingOptions};
 use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
@@ -587,8 +587,14 @@ impl SingleNodeServer {
         // Agent-join mode: joined `rustkube agent` Nodes are binding candidates
         // too (the node controller still cordons nothing but abandoned names
         // in single-node mode).
+        // `VolumeBinding` + `NodeVolumeLimits` (rk-controllers-storage): the
+        // server serves `storage.k8s.io/v1`, so a pod's claims are matched
+        // against PV node affinity, and `WaitForFirstConsumer` claims are
+        // bound to the selected node in PreBind (completed by the in-process
+        // PV binder) before the pod is bound.
         let sched_opts = SchedulerOptions {
             allowed_node: (!agent_join).then(|| config.node_name.clone()),
+            volume_binding: Some(VolumeBindingOptions::default()),
             ..SchedulerOptions::default()
         };
         let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {

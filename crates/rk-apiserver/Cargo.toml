@@ -27,6 +27,8 @@ rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
+# Served-surface group: `storage.k8s.io/v1`.
+rk-api-storage.workspace = true
 # Dynamic admission configuration types (webhooks, admission policies).
 rk-api-admissionregistration.workspace = true
 # Opt-in `apiextensions.k8s.io/v1` CRDs + the dynamic custom-resource engine.
@@ -82,7 +84,6 @@ rk-api-internal.workspace = true
 rk-api-lifecycle.workspace = true
 rk-api-node.workspace = true
 rk-api-resource.workspace = true
-rk-api-storage.workspace = true
 rk-api-storagemigration.workspace = true
 # Real kubelet `:10250` mTLS server for the `node_proxy` end-to-end suite (Tier 2
 # dev-only edge; never linked into the shipped apiserver).

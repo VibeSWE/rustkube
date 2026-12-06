@@ -38,6 +38,7 @@ SOURCES = {
     "apis__policy__v1_openapi.json": "21d1bc36490cee723d1785f265de69d98228f1c51522b10f5c6e4c7d213ebb0b",
     "apis__rbac.authorization.k8s.io__v1_openapi.json": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0",
     "apis__scheduling.k8s.io__v1_openapi.json": "c95d06aaea2dbf186b67bd7d1854ee7d06b0be37a8441eb264c6d5db05c33259",
+    "apis__storage.k8s.io__v1_openapi.json": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe",
 }
 
 # Definition-name prefixes of the packages rk-apiserver generates schemas for
@@ -54,6 +55,7 @@ PACKAGES = (
     "io.k8s.api.policy.v1.",
     "io.k8s.api.rbac.v1.",
     "io.k8s.api.scheduling.v1.",
+    "io.k8s.api.storage.v1.",
 )
 
 OUT = os.path.join(

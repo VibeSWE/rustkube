@@ -49,6 +49,10 @@ pub mod types {
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
     pub use rk_api_scheduling::PriorityClass;
+    pub use rk_api_storage::{
+        CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment,
+        VolumeAttributesClass,
+    };
 }
 
 use types::*;
@@ -2075,6 +2079,146 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
             .iter()
             .any(|(n, _)| *n == self.metadata.name)
             .then(|| "this is a system priority class and cannot be deleted".to_owned())
+    }
+});
+
+// ---------------------------------------------------------------------------
+// storage.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+api_kind!(StorageClass, rk_api_storage::StorageClassList, STORAGECLASSES {
+    defaults!(rk_api_storage::defaults::apply_defaults_storage_class);
+    validators!(
+        rk_api_storage::validation::validate_storage_class,
+        rk_api_storage::validation::validate_storage_class_update
+    );
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::storage_class(items, list, opts)
+    }
+});
+
+api_kind!(CSIDriver, rk_api_storage::CSIDriverList, CSIDRIVERS {
+    defaults!(rk_api_storage::defaults::apply_defaults_csi_driver);
+    validators!(
+        rk_api_storage::validation::validate_csi_driver,
+        rk_api_storage::validation::validate_csi_driver_update
+    );
+
+    /// `csiDriverStrategy.PrepareForUpdate`: a spec change bumps
+    /// `metadata.generation` (which create leaves unset, like upstream).
+    fn prepare_for_update(&mut self, old: &Self) {
+        if self.spec != old.spec {
+            self.metadata.generation = old.metadata.generation + 1;
+        }
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::csi_driver(items, list, opts)
+    }
+});
+
+api_kind!(CSINode, rk_api_storage::CSINodeList, CSINODES {
+    validators!(
+        rk_api_storage::validation::validate_csi_node,
+        rk_api_storage::validation::validate_csi_node_update
+    );
+
+    /// `csiNodeStrategy.PrepareForCreate`: the status is reset.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `csiNodeStrategy.PrepareForUpdate`: the status is kept.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `csiNodeStatusStrategy.PrepareForUpdate`: metadata and `spec` are
+    /// kept; `status.storageHealth` is dropped unless already in use
+    /// (`CSIVolumeHealth` is off by default).
+    fn adopt_status(&mut self, new: &Self) {
+        let in_use = !self.status.storage_health.is_empty();
+        self.status.clone_from(&new.status);
+        if !in_use {
+            self.status.storage_health.clear();
+        }
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_storage::validation::validate_csi_node_status_update(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::csi_node(items, list, opts)
+    }
+});
+
+api_kind!(
+    CSIStorageCapacity,
+    rk_api_storage::CSIStorageCapacityList,
+    CSISTORAGECAPACITIES {
+    validators!(
+        rk_api_storage::validation::validate_csi_storage_capacity,
+        rk_api_storage::validation::validate_csi_storage_capacity_update
+    );
+    default_table!();
+});
+
+api_kind!(
+    VolumeAttachment,
+    rk_api_storage::VolumeAttachmentList,
+    VOLUMEATTACHMENTS {
+    validators!(
+        rk_api_storage::validation::validate_volume_attachment,
+        rk_api_storage::validation::validate_volume_attachment_update
+    );
+
+    // `volumeAttachmentStrategy`: the status is reset on create, kept on
+    // main updates; `/status` keeps metadata and `spec`.
+    status_kind!(reset);
+
+    /// `volumeAttachmentStatusStrategy.ValidateUpdate`.
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_storage::validation::validate_volume_attachment_update(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::volume_attachment(items, list, opts)
+    }
+});
+
+api_kind!(
+    VolumeAttributesClass,
+    rk_api_storage::VolumeAttributesClassList,
+    VOLUMEATTRIBUTESCLASSES {
+    validators!(
+        rk_api_storage::validation::validate_volume_attributes_class,
+        rk_api_storage::validation::validate_volume_attributes_class_update
+    );
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::volume_attributes_class(items, list, opts)
     }
 });
 
