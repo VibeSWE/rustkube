@@ -479,8 +479,8 @@ pub(crate) struct FakeServer {
     create_faults: Arc<Mutex<Vec<String>>>,
     /// Kind keys whose updates (incl. patches) fail with `500`.
     update_faults: Arc<Mutex<Vec<String>>>,
-    /// `(kind key, object name)` pairs whose updates/status updates fail with `403`.
-    named_update_faults: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(kind key, object name, status_only)` pairs whose updates fail with `403`.
+    named_update_faults: Arc<Mutex<Vec<(String, String, bool)>>>,
     /// One-shot `(kind key, name)` hooks run when a DELETE or PATCH of that
     /// object arrives, before it is applied (models a concurrent writer
     /// racing the controller between its read and its write).
@@ -1486,11 +1486,23 @@ impl FakeServer {
     /// Makes updates/status updates of one specific `group/resource` object
     /// `name` fail with `403 Forbidden`, or clears it.
     pub(crate) fn fail_update_of(&self, group: &str, resource: &str, name: &str, on: bool) {
-        let pair = (gvr_key(group, resource), name.to_owned());
+        let entry = (gvr_key(group, resource), name.to_owned(), false);
         let mut f = self.named_update_faults.lock().unwrap();
-        f.retain(|p| *p != pair);
+        f.retain(|p| *p != entry);
         if on {
-            f.push(pair);
+            f.push(entry);
+        }
+    }
+
+    /// Makes ONLY `/status` updates of one specific `group/resource` object
+    /// `name` fail with `403 Forbidden` (leaving main spec/taint updates
+    /// allowed), or clears it.
+    pub(crate) fn fail_status_update_of(&self, group: &str, resource: &str, name: &str, on: bool) {
+        let entry = (gvr_key(group, resource), name.to_owned(), true);
+        let mut f = self.named_update_faults.lock().unwrap();
+        f.retain(|p| *p != entry);
+        if on {
+            f.push(entry);
         }
     }
 
@@ -2111,7 +2123,11 @@ impl FakeServer {
             .lock()
             .unwrap()
             .iter()
-            .any(|(k, n)| *k == key && n == &target.name)
+            .any(|(k, n, status_only)| {
+                *k == key
+                    && n == &target.name
+                    && (!*status_only || matches!(sub, Some(Subresource::Status)))
+            })
         {
             return Err(status_err(
                 403,

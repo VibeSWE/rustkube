@@ -320,6 +320,33 @@ pub fn equal_data(a: &ControllerRevision, b: &[u8]) -> bool {
     a.data.raw().unwrap_or_default() == b
 }
 
+/// `true` when `cr` matches the DaemonSet's current `patch`
+/// (`pkg/controller/daemon/update.go:493-499`), also retaining revisions
+/// persisted by pre-W2-8 RustKube (`bb42f904`) whose raw JSON used Rust
+/// struct field order (`"name"` before `"image"`) rather than Go's sorted-key
+/// `json.Marshal` output.
+///
+/// Exact raw byte equality is checked first; on mismatch, `cr.data` is
+/// re-serialized through the same int64-preserving sorted-key Go-JSON writer
+/// used by [`daemon_revision_patch`]. This prevents spurious pod rollouts on
+/// upgrade while still distinguishing raw `Quantity` spellings (`"1Gi"` vs
+/// `"1073741824"`), distinct `int64` values, and explicit vs omitted fields.
+#[must_use]
+pub fn equal_daemon_data(cr: &ControllerRevision, patch: &[u8]) -> bool {
+    if equal_data(cr, patch) {
+        return true;
+    }
+    let Some(raw) = cr.data.raw() else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    let mut canon = Vec::with_capacity(raw.len());
+    write_go_json_value(&val, true, false, &mut canon);
+    canon.as_slice() == patch
+}
+
 /// Upstream `setMatchesLatestExistingRevision`
 /// (`pkg/controller/statefulset/stateful_set_control.go:238-262`):
 /// restores `latest`'s patch, applies `PodTemplateSpec` defaults, re-encodes
@@ -502,7 +529,11 @@ where
                     )
                     .await
                     .map_err(client_err)?;
-                if equal_data(&existing, &data) {
+                let matched = match naming {
+                    RevisionNaming::DaemonSet => equal_daemon_data(&existing, &data),
+                    RevisionNaming::StatefulSet => equal_data(&existing, &data),
+                };
+                if matched {
                     return Ok((existing, collision_count.unwrap_or(0)));
                 }
                 collision_count = Some(collision_count.unwrap_or(0).saturating_add(1));
@@ -561,7 +592,7 @@ where
         } else {
             cr
         };
-        if equal_data(&cr, &patch) {
+        if equal_daemon_data(&cr, &patch) {
             current_histories.push(cr);
         } else {
             old_histories.push(cr);

@@ -1664,3 +1664,193 @@ async fn r5_p1_stable_partial_disruption_zone_keeps_zero_qps_on_size_growth() {
     );
     stop(h).await;
 }
+
+/// W2-6 R7 P1 #2 (rule 3): A failed taint write (403 Forbidden) on node `a`
+/// MUST NOT abort the sorted Phase 3 pass before node `b`'s user `NoExecute`
+/// taint triggers pod eviction (`tainteviction/taint_eviction.go:463`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_failed_taint_write_on_one_node_does_not_block_other_nodes_eviction() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r7err").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+
+    // Node `a` (sorts first) is NotReady so Phase 3 attempts a taint write on `a`,
+    // which is injected to fail with 403 Forbidden.
+    seed_node_with_ready(&server, "a", &[(ZONE, "z1")], "False", t0);
+    // Node `b` (sorts after `a`) is Ready and carries a user NoExecute taint.
+    seed_node_with_ready(&server, "b", &[(ZONE, "z1")], "True", t0);
+    update_retry::<Node, _>(&server, "", "b", |n| {
+        n.spec.taints.push(Taint {
+            key: "example.com/drain".to_owned(),
+            value: "now".to_owned(),
+            effect: NO_EXECUTE.to_owned(),
+            time_added: Some(t0),
+        });
+    });
+    server.create_now(pod_on_node("r7err", "victim-b", "b", None));
+    server.fail_update_of("", "nodes", "a", true);
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(600),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    eventually(
+        &server,
+        "r7err",
+        "victim-b evicted despite 403 taint write on node a",
+        || server.get::<Pod>("r7err", "victim-b").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// W2-6 R7 P1 #3 (rule 3): When the cluster enters full disruption mode
+/// (`all_full`), managed `NoExecute` taints MUST be removed from EVERY node —
+/// including a short-circuited node `b` whose `nodes/b/status` PUT returned
+/// 403 as the last healthy node `a` goes NotReady
+/// (`node_lifecycle_controller.go:1092`). The pod on `b` must NOT be evicted
+/// at toleration expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_full_disruption_removes_managed_taints_from_short_circuited_node() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r7full").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+
+    // Node `a` is the sole healthy node; node `b` is NotReady with a pod that
+    // tolerates `not-ready:NoExecute` for 30s.
+    seed_node_with_ready(&server, "a", &[(ZONE, "z1")], "True", t0);
+    seed_node_with_ready(&server, "b", &[(ZONE, "z1")], "False", t0);
+    server.create_now(pod_on_node("r7full", "pod-b", "b", Some(30)));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(20),
+        eviction_rate: 10.0,
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    // Wait for `b` to receive `node.kubernetes.io/not-ready:NoExecute` while `a` is Ready.
+    eventually(&server, "r7full", "b receives not-ready:NoExecute", || {
+        server
+            .get::<Node>("", "b")
+            .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+    })
+    .await;
+
+    // Fail ONLY `nodes/b/status` PUT with 403 (leaving main spec/taint PUTs allowed),
+    // then advance past grace_period (21s < 30s toleration) so `a` transitions to
+    // Unknown while `b` short-circuits on status PUT 403.
+    server.fail_status_update_of("", "nodes", "b", true);
+    clock.advance(Duration::from_secs(21));
+
+    // Full disruption must strip `not-ready:NoExecute` from `b` too.
+    eventually(
+        &server,
+        "r7full",
+        "full disruption removes not-ready:NoExecute from short-circuited node b",
+        || {
+            server.get::<Node>("", "a").is_some_and(|n| {
+                n.status
+                    .conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+            }) && server
+                .get::<Node>("", "b")
+                .is_some_and(|n| !has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+        },
+    )
+    .await;
+
+    // Advance well past the 30s toleration expiry: `pod-b` MUST survive.
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        server
+            .get::<Pod>("r7full", "pod-b")
+            .is_some_and(|p| p.metadata.deletion_timestamp.is_none()),
+        "pod-b must NOT be evicted at toleration expiry after full disruption"
+    );
+    stop(h).await;
+}
+
+/// W2-6 R7 P1 #4 (rule 3): A terminating Node (carrying `deletionTimestamp`
+/// because a finalizer keeps it in the lister) MUST still have its user
+/// `NoExecute` taints enforced for pod eviction
+/// (`tainteviction/taint_eviction.go:533`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p1_terminating_node_still_evicts_pods_for_user_no_execute_taint() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r7term").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+
+    // Create node `term-n` held alive by a finalizer, carrying a user NoExecute taint.
+    let mut n = node("term-n", &[(ZONE, "z1")]);
+    n.metadata.finalizers = vec!["example.com/hold-node".to_owned()];
+    n.spec.taints.push(Taint {
+        key: "example.com/evict".to_owned(),
+        value: "true".to_owned(),
+        effect: NO_EXECUTE.to_owned(),
+        time_added: Some(t0),
+    });
+    let mut created = server.create_now(n);
+    created.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: t0,
+        last_transition_time: t0,
+        ..NodeCondition::default()
+    }];
+    server.update_status_now(created);
+
+    // Delete the node so `deletionTimestamp` is set while the finalizer keeps it present.
+    server.delete_now::<Node>("", "term-n");
+    let term = server
+        .get::<Node>("", "term-n")
+        .expect("finalizer holds node");
+    assert!(
+        term.metadata.deletion_timestamp.is_some(),
+        "node must have deletionTimestamp set"
+    );
+
+    server.create_now(pod_on_node("r7term", "term-victim", "term-n", None));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(600),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    eventually(
+        &server,
+        "r7term",
+        "pod on terminating Node evicted by user NoExecute taint",
+        || server.get::<Pod>("r7term", "term-victim").is_none(),
+    )
+    .await;
+    stop(h).await;
+}

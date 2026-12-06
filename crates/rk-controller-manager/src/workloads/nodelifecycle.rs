@@ -722,6 +722,15 @@ enum TaintStep {
     RetryAfter(Duration),
 }
 
+/// Result of Phase 3 processing for a single node.
+#[derive(Default)]
+struct Phase3Outcome {
+    evict_wake: Option<Duration>,
+    retry_wake: Option<Duration>,
+    unhealthy: bool,
+    err: Option<ControllerError>,
+}
+
 /// Outcome of the live Lease read guarding an `Unknown` decision.
 enum LeaseCheck {
     /// Live Lease is ahead of (or deleted vs) the informer cache: trip the
@@ -1091,15 +1100,18 @@ where
     }
 
     /// Upstream `MarkPodsNotReady` for a node whose `Ready` is not `True`.
+    /// Continues past per-pod errors so one failing pod status update does not
+    /// block marking the remaining pods on the node.
     async fn mark_pods_not_ready(
         &self,
         node: &Node,
         pods: &[Arc<PodObj>],
-    ) -> Result<(), ControllerError> {
+    ) -> Option<ControllerError> {
         if node_condition(node, "Ready").is_none_or(|c| c.status == "True") {
-            return Ok(());
+            return None;
         }
         let now = self.ctx.now();
+        let mut first_err: Option<ControllerError> = None;
         for pod in pods
             .iter()
             .filter(|p| is_pod_ready(p) && p.metadata.deletion_timestamp.is_none())
@@ -1122,10 +1134,12 @@ where
             {
                 Ok(_) => {}
                 Err(e) if crate::util::is_not_found(&e) || crate::util::is_conflict(&e) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        first_err
     }
 
     /// Phase 2 (`handleDisruption`, `node_lifecycle_controller.go:1050-1138`):
@@ -1304,6 +1318,25 @@ where
         (taints != node.spec.taints).then_some(taints)
     }
 
+    /// Mirrors `NoSchedule` taints when a node's health pass was
+    /// short-circuited; when the cluster is in control-plane full-disruption
+    /// mode (`all_full`), also strips managed `NoExecute` taints
+    /// (`node.kubernetes.io/not-ready`, `node.kubernetes.io/unreachable`) from
+    /// EVERY node — including short-circuited nodes whose status PUT failed
+    /// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:1092`).
+    fn plan_short_circuited_taints(&self, node: &Node, all_full: bool) -> Option<Vec<Taint>> {
+        let mut taints = self
+            .plan_no_schedule_only(node)
+            .unwrap_or_else(|| node.spec.taints.clone());
+        if all_full {
+            taints.retain(|t| {
+                !(t.effect == NO_EXECUTE
+                    && (t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE))
+            });
+        }
+        (taints != node.spec.taints).then_some(taints)
+    }
+
     /// Computes the node's desired taints; returns the new list (if
     /// different), the rate-limiter retry, and any consumed zone token so the
     /// caller can restore it if the write conflicts.
@@ -1394,14 +1427,16 @@ where
     }
 
     /// Taint-manager pass: deletes pods whose toleration ran out; returns
-    /// the earliest future eviction.
+    /// the earliest future eviction and the first pod-eviction error (if any)
+    /// without blocking remaining pods (`tainteviction/taint_eviction.go:463`).
     async fn evict(
         &self,
         node: &Node,
         pods: &[Arc<PodObj>],
-    ) -> Result<Option<Duration>, ControllerError> {
+    ) -> (Option<Duration>, Option<ControllerError>) {
         let now = self.ctx.now();
         let mut next: Option<Duration> = None;
+        let mut first_err: Option<ControllerError> = None;
         for pod in pods {
             let uid = pod.metadata.uid.as_str();
             if pod.metadata.deletion_timestamp.is_some() {
@@ -1420,14 +1455,18 @@ where
                 TolerationBound::Seconds(s) => self.deadlines.schedule(uid, time_add_secs(now, s)),
             };
             if at <= now {
-                self.evict_pod(pod).await?;
-                self.deadlines.cancel(uid);
+                match self.evict_pod(pod).await {
+                    Ok(()) => self.deadlines.cancel(uid),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
             } else {
                 let d = until(now, at).max(Duration::from_secs(1));
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
         }
-        Ok(next)
+        (next, first_err)
     }
 
     /// Upstream `addConditionAndDeletePod`: `DisruptionTarget=True`
@@ -1464,16 +1503,22 @@ where
             .collect()
     }
 
-    /// Phase 3 helper: applies NoSchedule-only taints on short-circuited nodes,
-    /// or full `MarkPodsNotReady` + taints + taint-eviction on evaluated nodes.
+    /// Phase 3 helper: applies NoSchedule-only (plus full-disruption managed
+    /// `NoExecute` cleanup, `node_lifecycle_controller.go:1092`) on
+    /// short-circuited nodes, or full `MarkPodsNotReady` + taints +
+    /// taint-eviction on evaluated nodes. Per-node write errors are captured
+    /// and returned alongside eviction results so they never block taint
+    /// eviction on this node or on unrelated nodes
+    /// (`tainteviction/taint_eviction.go:463`).
     async fn apply_node_phase3(
         &self,
         mut node: Arc<NodeObj>,
         short_circuited: bool,
         all_full: bool,
-    ) -> Result<(Option<Duration>, Option<Duration>, bool), ControllerError> {
+    ) -> Phase3Outcome {
+        let mut out = Phase3Outcome::default();
         if short_circuited {
-            if let Some(taints) = self.plan_no_schedule_only(&node) {
+            if let Some(taints) = self.plan_short_circuited_taints(&node, all_full) {
                 let mut updated = (*node).clone();
                 updated.spec.taints = taints;
                 match self
@@ -1483,8 +1528,10 @@ where
                     .await
                 {
                     Ok(fresh) => node = Arc::new(fresh),
-                    Err(e) if is_not_found(&e) => return Ok((None, None, false)),
-                    Err(e) => return Err(e),
+                    Err(e) if is_not_found(&e) => return out,
+                    Err(e) => {
+                        out.err.get_or_insert(e);
+                    }
                 }
             }
             // Upstream `tainteviction/taint_eviction.go:463`: taint-based
@@ -1492,11 +1539,17 @@ where
             // consistency gate, so pods on nodes carrying `NoExecute` taints
             // must still be evicted even while a node's health pass is gated.
             let pods = self.pods_on(&node.metadata.name);
-            let evict_wake = self.evict(&node, &pods).await?;
-            return Ok((evict_wake, None, false));
+            let (evict_wake, evict_err) = self.evict(&node, &pods).await;
+            out.evict_wake = evict_wake;
+            if let Some(e) = evict_err {
+                out.err.get_or_insert(e);
+            }
+            return out;
         }
         let pods = self.pods_on(&node.metadata.name);
-        self.mark_pods_not_ready(&node, &pods).await?;
+        if let Some(e) = self.mark_pods_not_ready(&node, &pods).await {
+            out.err.get_or_insert(e);
+        }
         let (planned, step, consumed_token) = self.plan_taints(&node, all_full);
         if let Some(taints) = planned {
             let mut updated = (*node).clone();
@@ -1512,22 +1565,67 @@ where
                     if let Some(guard) = consumed_token.as_ref() {
                         self.restore_token(guard);
                     }
-                    return Ok((None, None, false));
+                    return Phase3Outcome::default();
                 }
                 Err(e) => {
                     if let Some(guard) = consumed_token.as_ref() {
                         self.restore_token(guard);
                     }
-                    return Err(e);
+                    out.err.get_or_insert(e);
                 }
             }
         }
-        let evict_wake = self.evict(&node, &pods).await?;
-        let retry_wake = match step {
+        let (evict_wake, evict_err) = self.evict(&node, &pods).await;
+        out.evict_wake = evict_wake;
+        if let Some(e) = evict_err {
+            out.err.get_or_insert(e);
+        }
+        out.retry_wake = match step {
             TaintStep::Done => None,
             TaintStep::RetryAfter(d) => Some(d),
         };
-        Ok((evict_wake, retry_wake, desired_no_execute(&node).is_some()))
+        out.unhealthy = desired_no_execute(&node).is_some();
+        out
+    }
+
+    /// Runs Phase 3 across all `observed` and `terminating` nodes without
+    /// aborting on per-node errors (`tainteviction/taint_eviction.go:463,533`).
+    async fn run_phase3(
+        &self,
+        observed: Vec<Arc<NodeObj>>,
+        terminating: Vec<Arc<NodeObj>>,
+        short_circuited: &HashSet<String>,
+        all_full: bool,
+    ) -> Phase3Outcome {
+        let mut total = Phase3Outcome::default();
+        for node in observed {
+            let is_sc = short_circuited.contains(&node.metadata.name);
+            let res = self.apply_node_phase3(node, is_sc, all_full).await;
+            if let Some(d) = res.evict_wake {
+                total.evict_wake = Some(total.evict_wake.map_or(d, |w| w.min(d)));
+            }
+            if let Some(d) = res.retry_wake {
+                total.retry_wake = Some(total.retry_wake.map_or(d, |w| w.min(d)));
+            }
+            total.unhealthy |= res.unhealthy;
+            if let Some(e) = res.err {
+                total.err.get_or_insert(e);
+            }
+        }
+        // Upstream `tainteviction/taint_eviction.go:533`: terminating Nodes
+        // still present in the lister (held by a finalizer) continue to have
+        // their `NoExecute` taints enforced for pod eviction.
+        for node in terminating {
+            let pods = self.pods_on(&node.metadata.name);
+            let (ew, err) = self.evict(&node, &pods).await;
+            if let Some(d) = ew {
+                total.evict_wake = Some(total.evict_wake.map_or(d, |w| w.min(d)));
+            }
+            if let Some(e) = err {
+                total.err.get_or_insert(e);
+            }
+        }
+        total
     }
 
     /// Upstream `doNoScheduleTaintingPass` (`node_lifecycle_controller.go:467`):
@@ -1585,14 +1683,19 @@ where
         }
 
         // Phase 1: collect ALL node health results before any disruption or
-        // tainting decision (`node_lifecycle_controller.go:788`).
+        // tainting decision (`node_lifecycle_controller.go:788`). Terminating
+        // nodes (still present in the lister because of a finalizer) skip
+        // health/disruption tracking but are kept for Phase 3 taint eviction
+        // (`tainteviction/taint_eviction.go:533`).
         let mut observed: Vec<Arc<NodeObj>> = Vec::with_capacity(nodes.len());
+        let mut terminating: Vec<Arc<NodeObj>> = Vec::new();
         let mut short_circuited: HashSet<String> = HashSet::new();
         let mut grace_wake: Option<Duration> = None;
         let mut gate_tripped = !self.lease_gate_ready();
 
         for node in nodes {
             if node.metadata.deletion_timestamp.is_some() {
+                terminating.push(node);
                 continue;
             }
             if gate_tripped {
@@ -1639,31 +1742,25 @@ where
         };
 
         // Phase 3: mark pods NotReady, apply taints, and run taint eviction
-        // separately after Phase 2.
-        let mut evict_wake: Option<Duration> = None;
-        let mut retry_wake: Option<Duration> = None;
-        let mut any_unhealthy = false;
-        for node in observed {
-            let is_sc = short_circuited.contains(&node.metadata.name);
-            let (ew, rw, unhealthy) = self.apply_node_phase3(node, is_sc, all_full).await?;
-            if let Some(d) = ew {
-                evict_wake = Some(evict_wake.map_or(d, |w| w.min(d)));
-            }
-            if let Some(d) = rw {
-                retry_wake = Some(retry_wake.map_or(d, |w| w.min(d)));
-            }
-            any_unhealthy |= unhealthy;
-        }
+        // separately after Phase 2. Never abort the sorted pass on one node's
+        // write error (`tainteviction/taint_eviction.go:463`).
+        let p3 = self
+            .run_phase3(observed, terminating, &short_circuited, all_full)
+            .await;
 
-        let monitor = (any_unhealthy || gate_tripped || !short_circuited.is_empty())
-            .then_some(NODE_MONITOR_PERIOD);
-        let wake = [grace_wake, evict_wake, retry_wake, monitor]
+        let monitor =
+            (p3.unhealthy || gate_tripped || !short_circuited.is_empty() || p3.err.is_some())
+                .then_some(NODE_MONITOR_PERIOD);
+        let wake = [grace_wake, p3.evict_wake, p3.retry_wake, monitor]
             .into_iter()
             .flatten()
             .min();
         if let Some(d) = wake {
             self.timer
                 .schedule_after(ObjectKey::cluster(CLUSTER_MONITOR_KEY), d);
+        }
+        if let Some(err) = p3.err {
+            return Err(err);
         }
         Ok(ReconcileAction::Done)
     }
