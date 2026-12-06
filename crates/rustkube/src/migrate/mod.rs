@@ -14,6 +14,12 @@
 //! checkpoint (its SHA-256 is reported, also by `--dry-run`), so a re-import is
 //! idempotent and an etcd snapshot and a kine database holding the same history yield
 //! the same store.
+//!
+//! Every write is fail-safe: the checkpoint must fit the server's own
+//! `max_checkpoint_bytes`, a non-forced import never replaces a `store/` (even one
+//! that appears concurrently), a forced one never deletes the previous store, and a
+//! fresh data dir (with every directory created on the way to it) is `fsync`ed before
+//! success is reported (see [`write`]).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +30,7 @@ use crate::{help, usage_or_json, wants_json};
 
 pub mod bolt;
 pub mod bundle;
+pub mod hpa;
 pub mod plan;
 pub mod source;
 pub mod sqlite;
@@ -344,6 +351,11 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .num(
             "checkpoint_bytes",
             u64::try_from(o.encoded.bytes.len()).unwrap_or(u64::MAX),
+        )
+        .str("bootstrap_marker", &r.bootstrap_marker)
+        .raw(
+            "preserved_markers",
+            &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
         )
         .raw("replaced_store", &replaced)
         .bool(

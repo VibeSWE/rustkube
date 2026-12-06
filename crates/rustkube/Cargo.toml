@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 bytes.workspace = true
 ring = "0.17"
+rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true
 rk-api-meta.workspace = true
 rk-apiserver.workspace = true

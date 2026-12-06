@@ -2384,6 +2384,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "ring",
+ "rk-api-autoscaling",
  "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",

@@ -5,6 +5,17 @@
 //! Every offset is bounds-checked; a malformed file is [`ErrorKind::Corrupt`], never
 //! a panic. The tree walk is depth-bounded and refuses to visit a page twice, so a
 //! cyclic or self-referencing page graph terminates.
+//!
+//! The file must be either an exact, page-aligned bbolt database or one followed by a
+//! complete, matching 32-byte SHA-256 trailer (`etcdctl snapshot save`); any other
+//! number of trailing bytes (a truncated or extended trailer) is corrupt.
+//!
+//! The head and compaction revisions follow etcd's own recovery
+//! (`server/storage/mvcc/kvstore.go` `restore`): the head is the highest of the
+//! newest surviving key revision, `finishedCompactRev` and `scheduledCompactRev`
+//! (compaction may have removed the newest revisions, e.g. a trailing tombstone), and
+//! the compaction floor is the higher of the two compaction revisions (a scheduled
+//! one is resumed at open) — never lowered to the newest surviving key revision.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -305,10 +316,19 @@ fn decode_kv(d: &[u8]) -> Option<SourceKv> {
     (i == d.len()).then_some(kv)
 }
 
-/// Verifies an `etcdctl snapshot save` SHA-256 trailer (when present).
+/// Verifies an `etcdctl snapshot save` SHA-256 trailer: `Ok(None)` for an exact,
+/// page-aligned raw database, the verification note for a complete matching trailer,
+/// and corrupt for anything else (a truncated, extended or mismatching trailer).
 fn check_trailer(data: &[u8], page_size: usize) -> Result<Option<String>, Error> {
-    if data.len() % page_size != SHA_TRAILER {
-        return Ok(None);
+    match data.len().checked_rem(page_size) {
+        Some(0) => return Ok(None),
+        Some(SHA_TRAILER) => {}
+        Some(r) => {
+            return Err(corrupt(format!(
+                "{r} bytes after the last {page_size}-byte page: neither a page-aligned database nor one with a complete 32-byte SHA-256 trailer (truncated or extended snapshot)"
+            )));
+        }
+        None => return Err(corrupt("zero page size")),
     }
     let split = data.len() - SHA_TRAILER;
     let (db, want) = data.split_at(split);
@@ -340,23 +360,42 @@ pub fn read_etcd(data: &[u8]) -> Result<Source, Error> {
     let mut live: BTreeMap<Vec<u8>, SourceKv> = BTreeMap::new();
     let mut head: u64 = 0;
     db.walk_root(kroot, kinline, &mut |e| apply_rev(&e, &mut live, &mut head))?;
-    let mut compacted = 0;
+    let (mut finished, mut scheduled) = (0, 0);
     if let Some((mroot, minline)) = db.bucket(meta.root, None, b"meta")? {
         db.walk_root(mroot, minline, &mut |e| {
-            if e.key == b"finishedCompactRev" {
-                compacted = u64_be(e.value, 0).unwrap_or(0);
-            }
+            let slot = match e.key {
+                b"finishedCompactRev" => &mut finished,
+                b"scheduledCompactRev" => &mut scheduled,
+                _ => return Ok(()),
+            };
+            *slot = u64_be(e.value, 0).ok_or_else(|| {
+                corrupt(format!(
+                    "malformed `{}` in the `meta` bucket",
+                    String::from_utf8_lossy(e.key)
+                ))
+            })?;
             Ok(())
         })?;
     }
+    let (head_rev, compacted_rev) = recovered_revisions(head, finished, scheduled);
     Ok(Source {
         format: Format::Etcd,
         kvs: live.into_values().collect(),
-        head_rev: head,
-        compacted_rev: compacted.min(head),
+        head_rev,
+        compacted_rev,
         rejects: Vec::new(),
         notes,
     })
+}
+
+/// `(head, compaction floor)` exactly as etcd recovers them (`kvstore.go`
+/// `restore`): `currentRev` is raised to `finishedCompactRev` and then to
+/// `scheduledCompactRev` (whose compaction is resumed), so the head never moves
+/// below either, and the floor is never clamped below `finishedCompactRev`.
+#[must_use]
+pub fn recovered_revisions(highest_key_rev: u64, finished: u64, scheduled: u64) -> (u64, u64) {
+    let compacted = finished.max(scheduled);
+    (highest_key_rev.max(compacted), compacted)
 }
 
 /// Applies one `key`-bucket revision entry (ascending revision order).
@@ -389,4 +428,70 @@ fn apply_rev(
         live.insert(kv.key.clone(), kv);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    #[test]
+    fn compaction_never_moves_the_head_backwards() {
+        // Plain: the newest key revision leads.
+        assert_eq!(recovered_revisions(16, 4, 4), (16, 4));
+        // Compaction removed the newest (tombstone) revisions.
+        assert_eq!(recovered_revisions(16, 20, 20), (20, 20));
+        // A scheduled compaction above the finished one (resumed at open).
+        assert_eq!(recovered_revisions(16, 20, 22), (22, 22));
+        assert_eq!(recovered_revisions(30, 20, 22), (30, 22));
+        assert_eq!(recovered_revisions(0, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn only_exact_pages_or_a_complete_trailer_are_accepted() {
+        let ps = 512;
+        let db = vec![7u8; ps * 2];
+        assert!(check_trailer(&db, ps).unwrap().is_none());
+        let mut with = db.clone();
+        with.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &db).as_ref());
+        assert!(
+            check_trailer(&with, ps)
+                .unwrap()
+                .unwrap()
+                .contains("verified")
+        );
+        // Truncated by one byte: 31 trailing bytes.
+        let cut = &with[..with.len() - 1];
+        let e = check_trailer(cut, ps).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt);
+        assert!(e.to_string().contains("31 bytes"), "{e}");
+        // Extended by one byte: 33 trailing bytes.
+        let mut ext = with.clone();
+        ext.push(0);
+        assert_eq!(
+            check_trailer(&ext, ps).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+        // Every partial trailer length.
+        for r in (1..SHA_TRAILER).chain([SHA_TRAILER + 1, ps - 1]) {
+            let mut v = db.clone();
+            v.resize(ps * 2 + r, 0);
+            assert_eq!(
+                check_trailer(&v, ps).unwrap_err().kind(),
+                ErrorKind::Corrupt,
+                "r={r}"
+            );
+        }
+        // A complete trailer that does not match.
+        let mut bad = with;
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(
+            check_trailer(&bad, ps)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+    }
 }

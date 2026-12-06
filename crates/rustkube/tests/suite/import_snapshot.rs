@@ -341,6 +341,12 @@ fn meta_page(id: u64, root: u64, total: u64, txid: u64) -> Vec<u8> {
 }
 
 fn etcd_snapshot(h: &[Ev]) -> Vec<u8> {
+    etcd_snapshot_compacted(h, COMPACTED, COMPACTED)
+}
+
+/// An etcd snapshot of `h` whose `meta` bucket records the given
+/// `finishedCompactRev` / `scheduledCompactRev`.
+fn etcd_snapshot_compacted(h: &[Ev], finished: u64, scheduled: u64) -> Vec<u8> {
     let mut revs: Vec<BoltElem> = Vec::new();
     replay(h, |e, prev| match &e.op {
         Op::Put(v) => {
@@ -364,11 +370,11 @@ fn etcd_snapshot(h: &[Ev]) -> Vec<u8> {
     let key_root = b.tree(&revs, 3);
     let meta_entries = vec![
         (0, b"consistentIndex".to_vec(), 99u64.to_be_bytes().to_vec()),
-        (0, b"finishedCompactRev".to_vec(), rev_key(COMPACTED, false)),
+        (0, b"finishedCompactRev".to_vec(), rev_key(finished, false)),
         (
             0,
             b"scheduledCompactRev".to_vec(),
-            rev_key(COMPACTED, false),
+            rev_key(scheduled, false),
         ),
     ];
     let mut inline = vec![0u8; 16];
@@ -979,12 +985,363 @@ fn a_source_already_in_rustkube_revision_space_keeps_its_revisions() {
 
 #[test]
 fn bootstrap_marker_matches_the_server() {
+    use rustkube_server_single::{authz, node_role};
+    assert_eq!(BOOTSTRAP_MARKER_KEY, authz::KEY_BOOTSTRAP_MARKER);
+    assert_eq!(BOOTSTRAP_MARKER_IN_PROGRESS, authz::MARKER_IN_PROGRESS);
     assert_eq!(
-        BOOTSTRAP_MARKER_KEY,
-        rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER
+        plan::SERVER_MARKER_KEYS,
+        [
+            authz::KEY_BOOTSTRAP_MARKER,
+            authz::KEY_RBAC_MIGRATION_MARKER,
+            authz::KEY_KUBELET_CLIENT_RBAC_MIGRATION,
+            authz::KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            node_role::KEY_NODE_ROLE_MIGRATION_MARKER,
+        ]
+    );
+}
+
+fn skv(key: &[u8], rev: u64, value: Vec<u8>) -> SourceKv {
+    SourceKv {
+        key: key.to_vec(),
+        value,
+        create_rev: rev,
+        mod_rev: rev,
+        version: 1,
+        lease: 0,
+    }
+}
+
+fn source(kvs: Vec<SourceKv>) -> Source {
+    let head_rev = kvs.iter().map(|kv| kv.mod_rev).max().unwrap_or(0);
+    Source {
+        format: Format::Etcd,
+        kvs,
+        head_rev,
+        compacted_rev: 0,
+        rejects: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+fn plan_value(p: &plan::Plan, key: &[u8]) -> Option<(Vec<u8>, u64)> {
+    p.entries
+        .iter()
+        .find(|e| &e.key[..] == key)
+        .map(|e| (e.value.to_vec(), e.mod_rev.get()))
+}
+
+#[test]
+fn a_completed_rustkube_source_keeps_its_bootstrap_and_migration_markers() {
+    use rustkube_server_single::authz::{self, BootstrapMarker, BootstrapPlan};
+    use rustkube_server_single::node_role;
+    let base = INITIAL_REVISION + 100;
+    let cm = || {
+        skv(
+            b"/registry/configmaps/demo/cm1",
+            base,
+            configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006"),
+        )
+    };
+    let p = plan::plan(&source(vec![
+        cm(),
+        skv(
+            authz::KEY_BOOTSTRAP_MARKER,
+            base + 1,
+            authz::MARKER_V3_COMPLETE.to_vec(),
+        ),
+        skv(
+            authz::KEY_RBAC_MIGRATION_MARKER,
+            base + 2,
+            authz::MIGRATION_V7_STORAGE_PROTECTION.to_vec(),
+        ),
+        skv(
+            node_role::KEY_NODE_ROLE_MIGRATION_MARKER,
+            base + 3,
+            node_role::NODE_ROLE_V1_VOLUME_ATTACHMENTS.to_vec(),
+        ),
+        skv(
+            b"/registry/rustkube.internal/other",
+            base + 4,
+            b"x".to_vec(),
+        ),
+    ]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.revision_offset, 0);
+    let marker = plan_value(&p, BOOTSTRAP_MARKER_KEY).unwrap();
+    assert_eq!(marker, (authz::MARKER_V3_COMPLETE.to_vec(), base + 1));
+    assert_eq!(p.report.bootstrap_marker, "v3-complete");
+    assert_eq!(
+        plan_value(&p, authz::KEY_RBAC_MIGRATION_MARKER),
+        Some((authz::MIGRATION_V7_STORAGE_PROTECTION.to_vec(), base + 2))
     );
     assert_eq!(
-        BOOTSTRAP_MARKER_IN_PROGRESS,
-        rustkube_server_single::authz::MARKER_IN_PROGRESS
+        plan_value(&p, node_role::KEY_NODE_ROLE_MIGRATION_MARKER),
+        Some((
+            node_role::NODE_ROLE_V1_VOLUME_ATTACHMENTS.to_vec(),
+            base + 3
+        ))
+    );
+    assert!(plan_value(&p, b"/registry/rustkube.internal/other").is_none());
+    assert_eq!(p.report.preserved_markers.len(), 3);
+    // The server reads the preserved marker as completed: Steady, so the default
+    // bindings an administrator deleted on the source (`system:basic-user`) stay
+    // deleted.
+    let m = authz::parse_bootstrap_marker(&marker.0);
+    assert_eq!(m, BootstrapMarker::Complete);
+    assert_eq!(BootstrapPlan::decide(Some(m), 1), BootstrapPlan::Steady);
+
+    // A K3s source (no marker) and an interrupted RustKube first boot get
+    // `in-progress`: the full, idempotent bootstrap.
+    let k3s = vec![skv(
+        b"/registry/configmaps/demo/cm1",
+        6,
+        configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006"),
+    )];
+    let interrupted = vec![
+        cm(),
+        skv(
+            authz::KEY_BOOTSTRAP_MARKER,
+            base + 1,
+            authz::MARKER_IN_PROGRESS.to_vec(),
+        ),
+    ];
+    for kvs in [k3s, interrupted] {
+        let p = plan::plan(&source(kvs));
+        let (v, _) = plan_value(&p, BOOTSTRAP_MARKER_KEY).unwrap();
+        assert_eq!(v, BOOTSTRAP_MARKER_IN_PROGRESS);
+        assert_eq!(p.report.bootstrap_marker, "in-progress");
+        assert_eq!(
+            BootstrapPlan::decide(Some(authz::parse_bootstrap_marker(&v)), 1),
+            BootstrapPlan::Full
+        );
+    }
+}
+
+#[test]
+fn only_the_exact_health_probe_key_is_skipped() {
+    let group = "healthcare.gcp.upbound.io";
+    let p = plan::plan(&source(vec![
+        skv(
+            b"/registry/apiextensions.k8s.io/customresourcedefinitions/consentstores.healthcare.gcp.upbound.io",
+            2,
+            crd(
+                group,
+                "consentstores",
+                "ConsentStore",
+                true,
+                &[("v1beta1", true)],
+                "c0000000-0000-4000-8000-0000000000c1",
+            ),
+        ),
+        skv(
+            b"/registry/healthcare.gcp.upbound.io/consentstores/default/c1",
+            3,
+            cr(
+                "healthcare.gcp.upbound.io/v1beta1",
+                "ConsentStore",
+                Some("default"),
+                "c1",
+                "b0000000-0000-4000-8000-0000000000c1",
+                json!({"size": 1}),
+                None,
+            ),
+        ),
+        skv(b"/registry/health", 4, br#"{"health":"true"}"#.to_vec()),
+    ]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.custom_resources, 1);
+    assert!(
+        plan_value(
+            &p,
+            b"/registry/crds/healthcare.gcp.upbound.io/consentstores/default/c1"
+        )
+        .is_some()
+    );
+    let skipped: Vec<&str> = p.report.skipped.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(skipped, ["/registry/health"]);
+}
+
+#[test]
+fn compacted_snapshot_never_moves_the_head_backwards() {
+    let root = test_dir("import-compacted");
+    let h = history(false);
+    // Compaction removed the newest revisions (head 16 survives): finished 20, and a
+    // scheduled compaction at 22 that etcd resumes at open.
+    for (finished, scheduled, want) in [(20, 20, 20), (20, 22, 22)] {
+        let bytes = etcd_snapshot_compacted(&h, finished, scheduled);
+        let src = rustkube::migrate::bolt::read_etcd(&bytes).unwrap();
+        assert_eq!((src.head_rev, src.compacted_rev), (want, want));
+        let snap = write_fixture(&root, &format!("etcd-{scheduled}.db"), &bytes);
+        let dd = root.join(format!("data-{scheduled}"));
+        let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 0, "{v} {err}");
+        assert_eq!(v["source_head_rev"], want);
+        assert_eq!(v["head_rev"], INITIAL_REVISION + want);
+        assert_eq!(v["compacted_rev"], INITIAL_REVISION + want);
+        let store = open_imported(&dd);
+        let (head, m) = entries(&store);
+        assert_eq!(head, rv(want));
+        assert_eq!(store.compacted_rev(), rv(want));
+        assert_eq!(m.len(), 11);
+        store.shutdown();
+    }
+}
+
+#[test]
+fn partial_or_extended_sha_trailers_are_corrupt() {
+    let root = test_dir("import-trailer");
+    let full = etcd_snapshot(&history(false));
+    let mut extended = full.clone();
+    extended.push(0);
+    let cases = [
+        ("cut1", full[..full.len() - 1].to_vec()),
+        ("cut31", full[..full.len() - 31].to_vec()),
+        ("extra1", extended),
+    ];
+    for (name, bytes) in cases {
+        let snap = write_fixture(&root, name, &bytes);
+        let (code, v, _) = import(&[s(&snap), "--data-dir", s(&root.join(name)), "--dry-run"]);
+        assert_eq!(code, 3, "{name}: {v}");
+        assert_eq!(v["error"]["kind"], "corrupt", "{name}: {v}");
+    }
+    // Exactly the database without its trailer is a valid (unchecksummed) snapshot.
+    let snap = write_fixture(&root, "raw.db", &full[..full.len() - 32]);
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&root.join("raw")), "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["notes"], json!([]));
+}
+
+const HPA_UID: &str = "a0000000-0000-4000-8000-0000000000a1";
+
+fn hpa_meta() -> Value {
+    json!({"name": "web", "namespace": "demo", "uid": HPA_UID,
+        "creationTimestamp": "2026-01-02T03:04:05Z", "labels": {"app": "web"}})
+}
+
+/// An HPA as upstream stores it (`autoscaling/v2`, its storage version).
+fn hpa_v2() -> Value {
+    json!({"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+        "metadata": hpa_meta(),
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "minReplicas": 2, "maxReplicas": 9,
+            "metrics": [
+                {"type": "Resource", "resource": {"name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": 70}}},
+                {"type": "Pods", "pods": {"metric": {"name": "packets-per-second"},
+                    "target": {"type": "AverageValue", "averageValue": "1k"}}}],
+            "behavior": {
+                "scaleUp": {"stabilizationWindowSeconds": 0, "selectPolicy": "Max",
+                    "policies": [{"type": "Pods", "value": 4, "periodSeconds": 15}]},
+                "scaleDown": {"stabilizationWindowSeconds": 300, "selectPolicy": "Max",
+                    "policies": [{"type": "Percent", "value": 100, "periodSeconds": 15}]}}},
+        "status": {"currentReplicas": 2, "desiredReplicas": 3,
+            "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu",
+                "current": {"averageUtilization": 55, "averageValue": "120m"}}}],
+            "conditions": [{"type": "AbleToScale", "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z", "reason": "ReadyForNewScale",
+                "message": "recommended size matches current size"}]}})
+}
+
+#[test]
+fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
+    use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HpaV2;
+    use rk_apiserver::kind::types::HorizontalPodAutoscaler as HpaV1;
+    let key = "/registry/horizontalpodautoscalers/demo/web";
+    let json_v2 = serde_json::to_vec(&hpa_v2()).unwrap();
+    let mut w = Vec::new();
+    let typed: HpaV2 =
+        rk_wire::decode_json(&json_v2, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+    let mut pb_v2 = Vec::new();
+    rk_wire::encode_protobuf(&typed, &mut pb_v2).unwrap();
+    assert!(pb_v2.starts_with(b"k8s\0"));
+    let json_v1 = serde_json::to_vec(&json!({"apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler", "metadata": hpa_meta(),
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "minReplicas": 2, "maxReplicas": 9, "targetCPUUtilizationPercentage": 70},
+        "status": {"currentReplicas": 2, "desiredReplicas": 3}}))
+    .unwrap();
+    let cases = [
+        ("protobuf autoscaling/v2", pb_v2, true),
+        ("JSON autoscaling/v2", json_v2, true),
+        ("JSON autoscaling/v1", json_v1, false),
+    ];
+    for (label, value, v2) in cases {
+        let p = plan::plan(&source(vec![skv(key.as_bytes(), 7, value)]));
+        assert!(
+            p.report.rejects.is_empty(),
+            "{label}: {:?}",
+            p.report.rejects
+        );
+        assert_eq!(
+            p.report
+                .resources
+                .get("horizontalpodautoscalers.autoscaling"),
+            Some(&1),
+            "{label}"
+        );
+        let (stored, _) = plan_value(&p, key.as_bytes()).unwrap();
+        assert!(stored.starts_with(b"k8s\0"), "{label}");
+        let hpa =
+            <HpaV1 as ApiKind>::decode_from_storage(&stored, &rk_wire::DecodeOptions::default())
+                .unwrap();
+        assert_eq!(hpa.metadata.uid, HPA_UID, "{label}");
+        assert_eq!(hpa.spec.scale_target_ref.name, "web");
+        assert_eq!(
+            (
+                hpa.spec.min_replicas,
+                hpa.spec.max_replicas,
+                hpa.spec.target_cpu_utilization_percentage
+            ),
+            (Some(2), 9, Some(70)),
+            "{label}"
+        );
+        assert_eq!(hpa.status.desired_replicas, 3, "{label}");
+        if !v2 {
+            continue;
+        }
+        assert_eq!(hpa.status.current_cpu_utilization_percentage, Some(55));
+        let ann = hpa.metadata.annotations.as_ref().unwrap();
+        assert_eq!(
+            ann["autoscaling.alpha.kubernetes.io/metrics"],
+            r#"[{"type":"Pods","pods":{"metricName":"packets-per-second","targetAverageValue":"1k"}}]"#,
+            "{label}"
+        );
+        assert!(
+            ann["autoscaling.alpha.kubernetes.io/current-metrics"].contains(
+                r#""name":"cpu","currentAverageUtilization":55,"currentAverageValue":"120m""#
+            ),
+            "{label}: {ann:?}"
+        );
+        let behavior = &ann["autoscaling.alpha.kubernetes.io/behavior"];
+        assert!(
+            behavior.starts_with(r#"{"ScaleUp":{"StabilizationWindowSeconds":"#)
+                && behavior
+                    .contains(r#""Policies":[{"Type":"Pods","Value":4,"PeriodSeconds":15}]"#)
+                && behavior.contains(
+                    r#""ScaleDown":{"StabilizationWindowSeconds":300,"SelectPolicy":"Max","Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]"#
+                ),
+            "{label}: {behavior}"
+        );
+        assert!(
+            ann["autoscaling.alpha.kubernetes.io/conditions"]
+                .contains(r#""type":"AbleToScale","status":"True""#),
+            "{label}: {ann:?}"
+        );
+    }
+
+    // `kubectl get hpa -A -o json` prints `autoscaling/v2`: a bundle carries it too.
+    let mut item = hpa_v2();
+    item["metadata"]["resourceVersion"] = json!("7");
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [item]});
+    let src =
+        rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    assert!(src.rejects.is_empty(), "{:?}", src.rejects);
+    let p = plan::plan(&src);
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(
+        p.report
+            .resources
+            .get("horizontalpodautoscalers.autoscaling"),
+        Some(&1)
     );
 }

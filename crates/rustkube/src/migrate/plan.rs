@@ -19,14 +19,25 @@
 //!   (another RustKube) keeps them verbatim. `uid`, labels, spec and status are the
 //!   source bytes.
 //! * Service ClusterIP / NodePort reservations are synthesized for every imported
-//!   Service (owner token `<namespace>/<uid>`), and the server-private bootstrap
-//!   marker is seeded as `in-progress`, so the first boot runs the full, idempotent
-//!   bootstrap (creating RustKube's own roles next to the imported ones).
+//!   Service (owner token `<namespace>/<uid>`).
+//! * **Bootstrap state.** A K3s / upstream source (or a RustKube one whose first
+//!   boot never completed) gets the server-private bootstrap marker `in-progress`, so
+//!   the first boot runs the full, idempotent bootstrap (creating RustKube's own roles
+//!   next to the imported ones). A RustKube source that already carries a bootstrap
+//!   marker past `in-progress` (`v3-complete`, …) keeps it — and its one-time RBAC
+//!   migration markers ([`SERVER_MARKER_KEYS`]) — verbatim, so the server plans
+//!   exactly what it would have planned on the source and never recreates default
+//!   roles or bindings an administrator deleted (e.g. `system:basic-user`).
+//! * `HorizontalPodAutoscaler`s stored as upstream's `autoscaling/v2` storage
+//!   version are converted to RustKube's `autoscaling/v1` storage form exactly like
+//!   upstream's v1 conversion (metrics, current metrics, behavior and conditions
+//!   kept in the round-trip annotations; see [`super::hpa`]).
 //!
 //! Keys that are not portable are **skipped** with a reason (Events and other
-//! lease-bound keys, allocator state, server-owned `default/kubernetes`, built-in
-//! resources this build does not serve, K3s bootstrap data); anything else that
-//! cannot be imported faithfully is a **reject**.
+//! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
+//! etcd health probe key, built-in resources this build does not serve, K3s
+//! bootstrap data); anything else that cannot be imported faithfully is a
+//! **reject**.
 
 use std::collections::BTreeMap;
 
@@ -56,6 +67,23 @@ use super::source::{Source, SourceKv};
 pub const BOOTSTRAP_MARKER_KEY: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
 /// `rustkube_server_single::authz::MARKER_IN_PROGRESS` (pinned by a test).
 pub const BOOTSTRAP_MARKER_IN_PROGRESS: &[u8] = b"in-progress";
+
+/// The server-private one-shot markers a RustKube source carries over verbatim: the
+/// bootstrap marker ([`BOOTSTRAP_MARKER_KEY`]) and every one-time RBAC migration
+/// marker (`rustkube_server_single::authz::{KEY_RBAC_MIGRATION_MARKER,
+/// KEY_KUBELET_CLIENT_RBAC_MIGRATION, KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER}`,
+/// `node_role::KEY_NODE_ROLE_MIGRATION_MARKER`; pinned by a test). Each records a
+/// grant applied once; dropping it would re-apply the grant on first boot.
+pub const SERVER_MARKER_KEYS: [&[u8]; 5] = [
+    BOOTSTRAP_MARKER_KEY,
+    b"/registry/rustkube.internal/single-node-rbac-migration",
+    b"/registry/rustkube.internal/single-node-kubelet-client-rbac-migration",
+    b"/registry/rustkube.internal/single-node-bootstrap-rbac-migration",
+    b"/registry/rustkube.internal/single-node-node-role-migration",
+];
+
+/// The exact key of the API server's etcd health probe (`<prefix>/health`).
+pub const HEALTH_PROBE_KEY: &str = "/registry/health";
 
 /// Upstream keys of the server-owned `default/kubernetes` objects.
 const SERVER_OWNED: [&str; 3] = [
@@ -98,6 +126,11 @@ pub struct Report {
     pub rejects: Vec<Item>,
     /// Added to every source revision.
     pub revision_offset: u64,
+    /// The bootstrap marker payload written (`in-progress`, or a RustKube source's
+    /// own completed marker, preserved).
+    pub bootstrap_marker: String,
+    /// Server-private markers carried over verbatim from a RustKube source.
+    pub preserved_markers: Vec<String>,
 }
 
 /// The planned keyspace.
@@ -131,7 +164,7 @@ fn storage_opts() -> DecodeOptions {
 
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 7] = [
+    const RULES: [(&str, &str); 6] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -153,10 +186,14 @@ fn static_skip(key: &str) -> Option<&'static str> {
             "/registry/apiregistration.k8s.io/",
             "APIService registrations are re-created by the server (re-register aggregated APIs)",
         ),
-        ("/registry/health", "etcd health probe key"),
     ];
     if !key.starts_with("/registry/") {
         return Some("not a Kubernetes API object key (e.g. K3s bootstrap data)");
+    }
+    // Exactly the probe key: `/registry/healthcare.gcp.upbound.io/…` is a real
+    // custom resource.
+    if key == HEALTH_PROBE_KEY {
+        return Some("etcd health probe key");
     }
     if SERVER_OWNED.contains(&key) {
         return Some("server-owned `default/kubernetes` object (re-created by the server)");
@@ -297,7 +334,10 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::IpAddresses => go!(IPAddress),
         ResourceId::ServiceCidrs => go!(ServiceCIDR),
         ResourceId::PodDisruptionBudgets => go!(PodDisruptionBudget),
-        ResourceId::HorizontalPodAutoscalers => go!(HorizontalPodAutoscaler),
+        ResourceId::HorizontalPodAutoscalers => match super::hpa::v2_as_v1_json(raw)? {
+            Some(v1) => decode_typed::<HorizontalPodAutoscaler>(&v1).map(|(_, d)| d),
+            None => go!(HorizontalPodAutoscaler),
+        },
         ResourceId::PriorityClasses => go!(PriorityClass),
         ResourceId::CertificateSigningRequests => go!(CertificateSigningRequest),
         ResourceId::Jobs => go!(Job),
@@ -357,6 +397,8 @@ struct Planner {
     offset: u64,
     crds: Crds,
     reservations: Reservations,
+    /// Server-private markers of a RustKube source, by key.
+    markers: BTreeMap<Vec<u8>, SourceKv>,
     entries: Vec<KvEntry>,
     report: Report,
 }
@@ -572,6 +614,7 @@ pub fn plan(src: &Source) -> Plan {
         offset,
         crds: Crds::new(),
         reservations: Reservations::new(),
+        markers: BTreeMap::new(),
         entries: Vec::with_capacity(src.kvs.len() + 1),
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
@@ -590,7 +633,9 @@ pub fn plan(src: &Source) -> Plan {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
         };
-        if let Some(reason) = static_skip(key) {
+        if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
+            p.markers.insert(kv.key.clone(), kv.clone());
+        } else if let Some(reason) = static_skip(key) {
             p.report.skipped.push(Item {
                 key: key.to_owned(),
                 reason: reason.to_owned(),
@@ -614,6 +659,53 @@ pub fn plan(src: &Source) -> Plan {
     finish(p, src)
 }
 
+/// `true` when a bootstrap marker payload records a bootstrap past `in-progress`
+/// (`v3-complete`, `v2-complete`, `v2-upgrade-pending`, a legacy version marker):
+/// the server never runs the full bootstrap again for it.
+#[must_use]
+pub fn bootstrap_marker_completed(payload: &[u8]) -> bool {
+    payload.trim_ascii() != BOOTSTRAP_MARKER_IN_PROGRESS
+}
+
+/// Writes the bootstrap marker (and a RustKube source's migration markers).
+fn seed_markers(p: &mut Planner, head: u64) {
+    let completed = p
+        .markers
+        .get(BOOTSTRAP_MARKER_KEY)
+        .is_some_and(|kv| bootstrap_marker_completed(&kv.value));
+    let markers = core::mem::take(&mut p.markers);
+    for (key, kv) in markers {
+        if key == BOOTSTRAP_MARKER_KEY && !completed {
+            continue;
+        }
+        let (c, m, v) = map_revs(&kv, p.offset)
+            .unwrap_or_else(|_| (Revision(head), Revision(head), kv.version.max(1)));
+        let (c, m) = if m.get() > head {
+            (Revision(head), Revision(head))
+        } else {
+            (c, m)
+        };
+        p.report
+            .preserved_markers
+            .push(String::from_utf8_lossy(&key).into_owned());
+        if key == BOOTSTRAP_MARKER_KEY {
+            p.report.bootstrap_marker = String::from_utf8_lossy(&kv.value).into_owned();
+        }
+        p.entries.push(entry(key, kv.value, c, m, v));
+    }
+    if !completed {
+        p.report.bootstrap_marker =
+            String::from_utf8_lossy(BOOTSTRAP_MARKER_IN_PROGRESS).into_owned();
+        p.entries.push(entry(
+            BOOTSTRAP_MARKER_KEY.to_vec(),
+            BOOTSTRAP_MARKER_IN_PROGRESS.to_vec(),
+            Revision(head),
+            Revision(head),
+            1,
+        ));
+    }
+}
+
 fn finish(mut p: Planner, src: &Source) -> Plan {
     let max_mod = p.entries.iter().map(|e| e.mod_rev.get()).max().unwrap_or(0);
     let head = src
@@ -626,13 +718,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
             .push(entry(k.into_bytes(), owner.into_bytes(), c, m, 1));
         p.report.reservations += 1;
     }
-    p.entries.push(entry(
-        BOOTSTRAP_MARKER_KEY.to_vec(),
-        BOOTSTRAP_MARKER_IN_PROGRESS.to_vec(),
-        Revision(head),
-        Revision(head),
-        1,
-    ));
+    seed_markers(&mut p, head);
     p.entries.sort_by(|a, b| a.key.cmp(&b.key));
     p.entries.dedup_by(|a, b| a.key == b.key);
     p.report.skipped.sort_by(|a, b| a.key.cmp(&b.key));

@@ -27,7 +27,12 @@ zero rejects; re-import is idempotent. Proven against the shipped release binari
      schema validation, the status and scale subresources, ClusterIP / NodePort
      reservations and the garbage collector all honour the imported state; fresh
      CRUD (CRs, built-ins, a new CRD) works and lands after the imported revisions;
-     a restart preserves everything.
+     a restart preserves everything: the exact `(namespace, name, uid)` set of every
+     imported resource after the restart equals the set recorded before the GC check
+     minus exactly the deleted owner and its dependent (nothing else lost, nothing
+     deleted reappears).
+  5. Boot the release `rustkube-server-single` on the JSON-bundle import as well and
+     read every CRD, custom resource and built-in object back through `kubectl`.
 
 Runtime verdicts never rely on Python `assert` (safe under `PYTHONOPTIMIZE=1`).
 `--self-test` checks the fixture generator and this gate's helpers without any
@@ -238,7 +243,7 @@ class Server:
         self.data = data
         self.volatile = volatile
         self.proc: subprocess.Popen[bytes] | None = None
-        self.log_path = data.parent / "server.log"
+        self.log_path = data.parent / f"server-{data.name}.log"
 
     def start(self, timeout: float) -> None:
         port, mport = free_port(), free_port()
@@ -458,7 +463,9 @@ def cr_path(c: fixture.CrdSpec, ns: str, name: str, ver: str | None = None) -> s
     return f"/apis/{c.group}/{ver or c.preferred}/" + (f"namespaces/{ns}/" if c.namespaced else "") + f"{c.plural}/{name}"
 
 
-def verify_behaviour(k: Kubectl, fx: Fixture) -> None:
+def verify_behaviour(k: Kubectl, fx: Fixture) -> tuple[Idents, Idents]:
+    """Returns the exact pre-GC identities and the owner + dependent the GC check
+    deleted (see `verify_restart`)."""
     head = INITIAL_REVISION + fx.head
     # Schema validation still enforced on imported CRDs.
     c = fx.crds[0]
@@ -535,24 +542,109 @@ def verify_behaviour(k: Kubectl, fx: Fixture) -> None:
     c = first(fx, lambda c: c.namespaced and (c.name, "team-a", f"{c.kind.lower()}-1") in fx.expected
               and "ownerReferences" in fx.expected[(c.name, "team-a", f"{c.kind.lower()}-1")].obj["metadata"])
     owner, dep = f"{c.kind.lower()}-0", f"{c.kind.lower()}-1"
+    pre = live_idents(k, fx)
+    d = ident_diff(expected_idents(fx), pre)
+    expect(d is None, f"before the GC check, imported objects differ from the source: {d}")
+    removed: Idents = {c.name: set()}
+    for name in (owner, dep):
+        m = k.json("get", c.name, "-n", "team-a", name)["metadata"]
+        removed[c.name].add((m["namespace"], m["name"], m["uid"]))
+    expect(removed[c.name] <= pre[c.name] and len(removed[c.name]) == 2, f"GC subjects {removed} not among {c.name}")
     k.ok("delete", c.name, "-n", "team-a", owner, "--cascade=background")
     wait_until(f"GC of {dep} after its imported owner {owner} is deleted",
                lambda: "not found" in k.raw("get", c.name, "-n", "team-a", dep).stderr.lower(), 60)
-    log("PASS garbage collector collects a dependent of a deleted imported owner (uid match)")
+    d = ident_diff(after_removal(pre, removed), live_idents(k, fx))
+    expect(d is None, f"after the GC check: {d}")
+    log("PASS garbage collector collects exactly the dependent of a deleted imported owner (uid match); nothing else changed")
+    return pre, removed
 
 
-def verify_restart(k: Kubectl, fx: Fixture) -> None:
+Ident = tuple[str, str, str]  # (namespace, name, uid)
+Idents = dict[str, set[Ident]]  # per kubectl resource
+
+
+def imported_names(fx: Fixture) -> dict[str, set[tuple[str, str]]]:
+    out: dict[str, set[tuple[str, str]]] = {}
+    for ex in fx.expected.values():
+        out.setdefault(ex.resource, set()).add((ex.namespace, ex.name))
+    return out
+
+
+def expected_idents(fx: Fixture) -> Idents:
+    """The exact `(namespace, name, uid)` set of every imported resource."""
+    out: Idents = {}
+    for ex in fx.expected.values():
+        out.setdefault(ex.resource, set()).add((ex.namespace, ex.name, ex.obj["metadata"]["uid"]))
+    return out
+
+
+def idents_of(items: list[dict[str, Any]], names: set[tuple[str, str]] | None) -> set[Ident]:
+    """`(namespace, name, uid)` of listed objects; with `names`, only those objects
+    (a built-in resource where controllers may add objects of their own, e.g.
+    `kube-root-ca.crt`), every object otherwise (an imported CRD's resource)."""
+    ids = {(o["metadata"].get("namespace", ""), o["metadata"]["name"], o["metadata"].get("uid", "")) for o in items}
+    return ids if names is None else {i for i in ids if (i[0], i[1]) in names}
+
+
+def live_idents(k: Kubectl, fx: Fixture) -> Idents:
+    crds = {c.name for c in fx.crds}
+    out: Idents = {}
+    for res, names in sorted(imported_names(fx).items()):
+        out[res] = idents_of(k.json("get", res, "-A")["items"], None if res in crds else names)
+    return out
+
+
+def after_removal(pre: Idents, removed: Idents) -> Idents:
+    return {res: ids - removed.get(res, set()) for res, ids in pre.items()}
+
+
+def ident_diff(want: Idents, got: Idents) -> str | None:
+    """`None` when both hold exactly the same identities per resource."""
+    for res in sorted(set(want) | set(got)):
+        w, g = want.get(res, set()), got.get(res, set())
+        if w != g:
+            return f"{res}: missing {sorted(w - g)}, unexpected {sorted(g - w)}"
+    return None
+
+
+def restart_verdict(pre: Idents, removed: Idents, after: Idents) -> str | None:
+    """Exactly the GC-deleted owner and dependent are gone; every other imported
+    `(namespace, name, uid)` survived unchanged; nothing deleted reappears."""
+    for res, ids in removed.items():
+        if not ids or not ids <= pre.get(res, set()):
+            return f"{res}: removed {sorted(ids)} not recorded before the GC check"
+    return ident_diff(after_removal(pre, removed), after)
+
+
+def verify_restart(k: Kubectl, fx: Fixture, pre: Idents, removed: Idents) -> None:
     cm = k.json("get", "configmap", "-n", "team-a", "fresh")
     expect(cm["data"] == {"a": "b"}, "fresh configmap lost across restart")
     stable = next(ex for ex in fx.expected.values() if ex.rv_stable and ex.resource == "secrets")
     o = k.json("get", "secret", "-n", stable.namespace, stable.name)
     expect(o["metadata"]["resourceVersion"] == rv(stable.mod_rev) and o["metadata"]["uid"] == stable.obj["metadata"]["uid"], "imported secret changed across restart")
-    for c in fx.crds:
-        want = sum(1 for (res, _, _) in fx.expected if res == c.name)
-        got = len(k.json("get", c.name, "-A")["items"])
-        # One owner (and its dependent) was deleted by the GC check.
-        expect(got in (want, want - 2), f"{c.name}: {got} objects after restart, want {want}")
-    log("PASS restart preserves imported and fresh state")
+    d = restart_verdict(pre, removed, live_idents(k, fx))
+    expect(d is None, f"after restart: {d}")
+    n = sum(len(v) for v in pre.values())
+    log(f"PASS restart preserves imported and fresh state: {n - 2} imported identities exact, the GC-deleted owner + dependent stay deleted")
+
+
+def verify_bundle_server(server_bin: Path, data: Path, volatile: bool, fx: Fixture, timeout: float, work: Path) -> None:
+    """Boots the shipped server on the JSON-bundle import and reads it back."""
+    server = Server(server_bin, data, volatile)
+    try:
+        server.start(timeout)
+        log("server ready on the bundle-imported data dir")
+        k = Kubectl(server.kubeconfig, work)
+        verify_crds(k, fx)
+        verify_objects(k, fx)
+        d = ident_diff(expected_idents(fx), live_idents(k, fx))
+        expect(d is None, f"bundle import: {d}")
+    except GateError:
+        log("bundle server log tail:\n" + server.tail())
+        raise
+    finally:
+        server.stop()
+    log("PASS the JSON-bundle import boots in the shipped server: every CRD, custom resource and built-in object reads back via kubectl")
 
 
 # --------------------------------------------------------------------------- gate
@@ -598,12 +690,13 @@ def run_gate(args: argparse.Namespace) -> int:
         k = Kubectl(server.kubeconfig, work)
         verify_crds(k, fx)
         verify_objects(k, fx)
-        verify_behaviour(k, fx)
+        pre, removed = verify_behaviour(k, fx)
         server.stop()
         server.start(args.startup_timeout)
-        verify_restart(k, fx)
+        verify_restart(k, fx, pre, removed)
         server.stop()
         server = None
+        verify_bundle_server(server_bin, work / "data-bundle", volatile, fx, args.startup_timeout, work)
         ok = True
         print(json.dumps({
             "gate": "tool-import-snapshot", "ok": True, "kubectl": KUBECTL_VERSION, "crds": fixture.CRD_COUNT,
@@ -719,9 +812,55 @@ def self_test() -> int:
         raise SystemExit("expect() did not raise")
     except GateError:
         pass
+    self_test_restart_verdict(fx)
     print(json.dumps({"self_test": "ok", "crds": 28, "objects": len(fx.expected), "writes": len(fx.events),
                       "optimize": sys.flags.optimize}))
     return 0
+
+
+def self_test_restart_verdict(fx: Fixture) -> None:
+    """The restart gate fails on any unrelated loss or any reappearance."""
+    pre = expected_idents(fx)
+    c = next(c for c in fx.crds if c.namespaced and (c.name, "team-a", f"{c.kind.lower()}-1") in fx.expected
+             and "ownerReferences" in fx.expected[(c.name, "team-a", f"{c.kind.lower()}-1")].obj["metadata"])
+    owner = next(i for i in pre[c.name] if i[1] == f"{c.kind.lower()}-0")
+    dep = next(i for i in pre[c.name] if i[1] == f"{c.kind.lower()}-1")
+    removed: Idents = {c.name: {owner, dep}}
+    good = after_removal(pre, removed)
+    expect(restart_verdict(pre, removed, good) is None, "exact survivors must pass")
+    expect(len(good[c.name]) == len(pre[c.name]) - 2, "two removed")
+
+    def variant(res: str, change: Any) -> Idents:
+        v = {r: set(ids) for r, ids in good.items()}
+        change(v[res])
+        return v
+
+    # Losing ANY unrelated object fails (the old `want - 2` count rule let two go).
+    other_crd = next(r for r in pre if r != c.name and r.endswith("import.rk.test") and pre[r])
+    for res in (c.name, other_crd, "configmaps", "secrets", "namespaces"):
+        victim = sorted(good[res])[0]
+        d = restart_verdict(pre, removed, variant(res, lambda ids, v=victim: ids.discard(v)))
+        expect(d is not None and "missing" in d, f"unrelated loss in {res} passed: {d}")
+    two_lost = variant(other_crd, lambda ids: [ids.discard(i) for i in sorted(ids)[:2]])
+    expect(len(two_lost[other_crd]) == len(pre[other_crd]) - 2, "two unrelated lost")
+    expect(restart_verdict(pre, removed, two_lost) is not None, "two unrelated losses passed")
+    # The deleted owner / dependent reappearing fails, also under a new uid.
+    for back in (owner, dep, (owner[0], owner[1], "new-uid")):
+        d = restart_verdict(pre, removed, variant(c.name, lambda ids, b=back: ids.add(b)))
+        expect(d is not None and "unexpected" in d, f"reappearance of {back} passed: {d}")
+    # A survivor whose uid changed (recreated) fails.
+    victim = sorted(good["configmaps"])[0]
+    swapped = variant("configmaps", lambda ids: (ids.discard(victim), ids.add((victim[0], victim[1], "other"))))
+    expect(restart_verdict(pre, removed, swapped) is not None, "uid change passed")
+    # A removed identity that was never recorded is refused.
+    expect(restart_verdict(pre, {c.name: {("team-a", "ghost", "u")}}, good) is not None, "unrecorded removal passed")
+    # Listing filters: an imported CRD's resource keeps every object; a built-in only the imported ones.
+    items = [{"metadata": {"namespace": "team-a", "name": "settings-0", "uid": "u0"}},
+             {"metadata": {"namespace": "team-a", "name": "kube-root-ca.crt", "uid": "u1"}}]
+    expect(idents_of(items, None) == {("team-a", "settings-0", "u0"), ("team-a", "kube-root-ca.crt", "u1")}, "CRD listing")
+    expect(idents_of(items, {("team-a", "settings-0")}) == {("team-a", "settings-0", "u0")}, "built-in listing")
+    cluster = [{"metadata": {"name": "n1", "uid": "u2"}}]
+    expect(idents_of(cluster, None) == {("", "n1", "u2")}, "cluster-scoped listing")
 
 
 def main(argv: list[str] | None = None) -> int:
