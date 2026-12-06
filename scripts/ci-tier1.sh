@@ -246,6 +246,10 @@ run_step "apiserver-aggregation syntax check" env PYTHONPYCACHEPREFIX="$py_cache
 run_step "apiserver-aggregation self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
+run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
+run_step "sonobuoy-quick unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+run_step "sonobuoy-quick unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
