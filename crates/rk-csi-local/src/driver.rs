@@ -412,6 +412,15 @@ fn not_owned(abs: &Path, why: &str) -> Status {
     )
 }
 
+struct OpenedLocalPath<'a> {
+    root: &'a ConfinedRoot,
+    _fd: OwnedFd,
+    canon: PathBuf,
+    identity: InodeId,
+    fsid: u64,
+    subvol_uuid: Option<String>,
+}
+
 impl Inner {
     pub(crate) fn tables(&self) -> MutexGuard<'_, Tables> {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
@@ -726,22 +735,12 @@ impl Inner {
         )
     }
 
-    /// Adopts an existing directory `abs` (beneath a configured local-path
-    /// root) in place as volume `id`. Nothing is copied or modified: only a
-    /// record carrying the directory's identity is written.
-    ///
-    /// Serialized by the adoption lock and exclusive: the directory must
-    /// not be (or overlap — be an ancestor or descendant of) the directory
-    /// of any other volume, nor overlap the driver's storage root. The
-    /// record stores the canonical, symlink-free path of the pinned inode.
-    pub(crate) fn adopt(
-        &self,
-        id: &str,
-        abs: &Path,
-        capacity_bytes: u64,
-        from_scan: bool,
-    ) -> Result<VolumeRecord, Status> {
-        validate_id("volume id", id)?;
+    /// Opens and verifies a candidate `rancher.io/local-path` directory `abs`
+    /// strictly beneath one of the configured `local_path_roots` (without
+    /// following escapes or touching the driver's own storage root), returning
+    /// its pinned root, open fd, canonical path, persistent identity, and
+    /// btrfs subvolume UUID (if any).
+    fn open_local_path_source(&self, abs: &Path) -> Result<OpenedLocalPath<'_>, Status> {
         if !abs.is_absolute()
             || abs.components().any(|c| {
                 matches!(
@@ -797,6 +796,40 @@ impl Inner {
                 ),
             ));
         }
+        Ok(OpenedLocalPath {
+            root,
+            _fd: fd,
+            canon,
+            identity,
+            fsid,
+            subvol_uuid,
+        })
+    }
+
+    /// Adopts an existing directory `abs` (beneath a configured local-path
+    /// root) in place as volume `id`. Nothing is copied or modified: only a
+    /// record carrying the directory's identity is written.
+    ///
+    /// Serialized by the adoption lock and exclusive: the directory must
+    /// not be (or overlap — be an ancestor or descendant of) the directory
+    /// of any other volume, nor overlap the driver's storage root. The
+    /// record stores the canonical, symlink-free path of the pinned inode.
+    pub(crate) fn adopt(
+        &self,
+        id: &str,
+        abs: &Path,
+        capacity_bytes: u64,
+        from_scan: bool,
+    ) -> Result<VolumeRecord, Status> {
+        validate_id("volume id", id)?;
+        let OpenedLocalPath {
+            root,
+            _fd,
+            canon,
+            identity,
+            fsid,
+            subvol_uuid,
+        } = self.open_local_path_source(abs)?;
         let _adopting = self
             .adopt_lock
             .lock()
@@ -834,6 +867,7 @@ impl Inner {
             claim_uid: None,
             pv_uid: None,
             uncommitted: false,
+            publish_attempted: false,
         };
         self.store.put_volume(&rec)?;
         let was_retained = {
@@ -926,11 +960,69 @@ impl Inner {
     /// Volume `id` from the tables, or lazily adopted from a node call's
     /// `volume_context` (`local.csi.rustkube.io/path` beneath a local-path
     /// root) for statically migrated PVs.
+    ///
+    /// When `local.csi.rustkube.io/origin == "local-path"`, the requested
+    /// directory is ALWAYS opened under an allowed local-path root and its
+    /// canonical path + persistent identity verified against any existing
+    /// record for `id`, so a restored same-name PV pointing to directory B
+    /// can never silently mount retained directory A.
     pub(crate) fn resolve_volume(
         &self,
         id: &str,
         ctx: &BTreeMap<String, String>,
     ) -> Result<VolumeRecord, Status> {
+        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
+        if origin == Some("local-path") {
+            let Some(path) = ctx.get(crate::local_path::CTX_PATH) else {
+                return Err(error::invalid(format!(
+                    "local-path volume {id} requires {}",
+                    crate::local_path::CTX_PATH
+                )));
+            };
+            let OpenedLocalPath {
+                canon,
+                identity,
+                fsid,
+                subvol_uuid,
+                ..
+            } = self.open_local_path_source(Path::new(path))?;
+            if let Some(rec) = self.tables().volumes.get(id).cloned() {
+                return match rec.phase {
+                    Phase::Ready => {
+                        let same_inode = identity.matches_persistent(fsid, rec.identity, rec.fsid);
+                        let same_subvol = rec.subvol_uuid == subvol_uuid;
+                        if !rec.origin.is_adopted()
+                            || rec.path != canon
+                            || !same_inode
+                            || !same_subvol
+                        {
+                            return Err(error::status(
+                                Code::FailedPrecondition,
+                                format!(
+                                    "volume {id} is already recorded at {} (origin {}, identity {:?}), \
+                                     refusing to publish requested local-path {} (identity {:?})",
+                                    rec.path.display(),
+                                    rec.origin.as_str(),
+                                    rec.identity,
+                                    canon.display(),
+                                    identity
+                                ),
+                            ));
+                        }
+                        Ok(rec)
+                    }
+                    Phase::Creating | Phase::Deleting => Err(error::status(
+                        Code::Aborted,
+                        format!("volume {id} is being created or deleted"),
+                    )),
+                };
+            }
+            let cap = ctx
+                .get(crate::local_path::CTX_CAPACITY)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            return self.adopt(id, Path::new(path), cap, false);
+        }
         if let Some(rec) = self.tables().volumes.get(id).cloned() {
             return match rec.phase {
                 Phase::Ready => Ok(rec),
@@ -940,17 +1032,7 @@ impl Inner {
                 )),
             };
         }
-        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
-        match (ctx.get(crate::local_path::CTX_PATH), origin) {
-            (Some(path), Some("local-path")) => {
-                let cap = ctx
-                    .get(crate::local_path::CTX_CAPACITY)
-                    .and_then(|c| c.parse().ok())
-                    .unwrap_or(0);
-                self.adopt(id, Path::new(path), cap, false)
-            }
-            _ => Err(error::not_found(format!("volume {id} does not exist"))),
-        }
+        Err(error::not_found(format!("volume {id} does not exist")))
     }
 
     /// Persists the current publication table.

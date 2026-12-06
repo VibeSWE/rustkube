@@ -30,12 +30,12 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rk_csi_node::Status;
-use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
+use rk_mount::rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use rk_mount::rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +165,16 @@ pub struct VolumeRecord {
     /// recovery.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub uncommitted: bool,
+    /// `true` once the provisioner is about to attempt (or has attempted)
+    /// creating the corresponding PersistentVolume in the API server, before
+    /// `pv_uid` has been durably committed. Distinguishes definitely
+    /// unpublished allocations (`publish_attempted == false`, safe to roll
+    /// back if no PV exists) from allocations whose PV may have been
+    /// published (e.g., lost create acknowledgement or failed owner commit on
+    /// a `Retain` PV, which recovery must preserve when a live PV `GET`
+    /// returns `404`). Cleared when `pv_uid` is committed.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub publish_attempted: bool,
 }
 
 impl VolumeRecord {
@@ -470,14 +480,25 @@ impl ConflictRecord {
 }
 
 /// The on-disk record store.
+///
+/// Every subdirectory FD is pinned at open time (`O_PATH | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`) and all record reads, writes, renames, unlinks,
+/// and `fsync`s execute strictly relative to those pinned FDs so a post-open
+/// directory swap or symlink replacement can never escape confinement.
 #[derive(Debug)]
 pub struct StateStore {
     dir: PathBuf,
+    dir_fd: OwnedFd,
     volumes: PathBuf,
+    volumes_fd: OwnedFd,
     snapshots: PathBuf,
+    snapshots_fd: OwnedFd,
     retained: PathBuf,
+    retained_fd: OwnedFd,
     quarantine: PathBuf,
+    quarantine_fd: OwnedFd,
     conflicts: PathBuf,
+    conflicts_fd: OwnedFd,
 }
 
 /// Everything loaded from a store.
@@ -491,15 +512,66 @@ pub struct Loaded {
     pub corrupt: Vec<(PathBuf, String)>,
 }
 
-/// `fsync` of a directory (durable renames / creates / unlinks).
+/// `fsync` of a directory (durable renames / creates / unlinks), without
+/// following a final symlink.
 ///
 /// # Errors
 /// Open / `fsync` failures (never discarded: a rename is not durable
 /// until its directory is).
 pub fn sync_dir(dir: &Path) -> Result<(), Status> {
-    std::fs::File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| error::io(&format!("fsync {}", dir.display()), &e))
+    let fd = rfs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| error::io(&format!("fsync {}", dir.display()), &e.into()))?;
+    rfs::fsync(&fd).map_err(|e| error::io(&format!("fsync {}", dir.display()), &e.into()))
+}
+
+fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
+    let rd = rfs::openat(
+        dir_fd,
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))?;
+    rfs::fsync(&rd).map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))
+}
+
+fn read_publications_at(
+    dir_fd: BorrowedFd<'_>,
+    dir_path: &Path,
+) -> Result<Vec<PublicationRecord>, Status> {
+    let path = dir_path.join("publications.json");
+    let fd = match rfs::openat(
+        dir_fd,
+        "publications.json",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT)
+            if matches!(
+                rfs::statat(dir_fd, "publications.json", AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(Errno::LOOP) => {
+            return Err(error::internal(
+                "read publications",
+                format!("{} is a symlink; refusing to follow it", path.display()),
+            ));
+        }
+        Err(e) => return Err(error::io("read publications", &e.into())),
+    };
+    let mut b = Vec::new();
+    std::fs::File::from(fd)
+        .read_to_end(&mut b)
+        .map_err(|e| error::io("read publications", &e))?;
+    serde_json::from_slice(&b).map_err(|e| error::internal("decode publications", e))
 }
 
 /// Reads `<state_dir>/publications.json` without creating or touching
@@ -570,16 +642,19 @@ impl StateStore {
 
     fn open_pinned(state_fd: BorrowedFd<'_>) -> Result<Self, Status> {
         let mode = Mode::from_raw_mode(0o755);
-        for sub in [
-            "volumes",
-            "snapshots",
-            "retained",
-            "quarantine",
-            "conflicts",
-        ] {
-            drop(ensure_dir_no_follow(state_fd, sub, mode)?);
-        }
-        let dir = crate::confine::real_path_unhooked(state_fd)?;
+        let dir_fd = rfs::openat(
+            state_fd,
+            c".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| error::io("pin state directory", &e.into()))?;
+        let volumes_fd = ensure_dir_no_follow(dir_fd.as_fd(), "volumes", mode)?;
+        let snapshots_fd = ensure_dir_no_follow(dir_fd.as_fd(), "snapshots", mode)?;
+        let retained_fd = ensure_dir_no_follow(dir_fd.as_fd(), "retained", mode)?;
+        let quarantine_fd = ensure_dir_no_follow(dir_fd.as_fd(), "quarantine", mode)?;
+        let conflicts_fd = ensure_dir_no_follow(dir_fd.as_fd(), "conflicts", mode)?;
+        let dir = crate::confine::real_path_unhooked(dir_fd.as_fd())?;
         Ok(Self {
             volumes: dir.join("volumes"),
             snapshots: dir.join("snapshots"),
@@ -587,35 +662,93 @@ impl StateStore {
             quarantine: dir.join("quarantine"),
             conflicts: dir.join("conflicts"),
             dir,
+            dir_fd,
+            volumes_fd,
+            snapshots_fd,
+            retained_fd,
+            quarantine_fd,
+            conflicts_fd,
         })
     }
 
-    /// `write tmp → fsync → rename → fsync dir`. The temporary starts with
+    /// `openat(O_CREAT | O_EXCL | O_NOFOLLOW) → write → fsync → renameat → fsync dir`
+    /// strictly relative to the pinned directory FD. The temporary starts with
     /// `.` (skipped and cleaned by [`Self::load`]).
-    fn write_atomic(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), Status> {
-        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed) % 1000;
-        let tmp = dir.join(format!(".{name}.tmp{nonce}"));
-        let dst = dir.join(name);
+    fn write_atomic(
+        dir_fd: BorrowedFd<'_>,
+        dir_path: &Path,
+        name: &str,
+        value: &impl Serialize,
+    ) -> Result<(), Status> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(error::invalid(format!(
+                "state record name {name:?} must be a single path segment"
+            )));
+        }
+        let dst = dir_path.join(name);
         let bytes =
             serde_json::to_vec_pretty(value).map_err(|e| error::internal("encode record", e))?;
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
+        let tmp_flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let tmp_mode = Mode::from_raw_mode(0o600);
+        let mut created: Option<(String, OwnedFd)> = None;
+        for _ in 0..32 {
+            let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed) % 1000;
+            let tmp_name = format!(".{name}.tmp{nonce}");
+            match rfs::openat(dir_fd, tmp_name.as_str(), tmp_flags, tmp_mode) {
+                Ok(fd) => {
+                    created = Some((tmp_name, fd));
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(e) => {
+                    return Err(error::io(&format!("persist {}", dst.display()), &e.into()));
+                }
+            }
+        }
+        let Some((tmp_name, fd)) = created else {
+            return Err(error::io(
+                &format!("persist {}", dst.display()),
+                &std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exhausted temporary record names",
+                ),
+            ));
+        };
+        let write_and_rename = || -> std::io::Result<()> {
+            let mut f = std::fs::File::from(fd);
             f.write_all(&bytes)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &dst)
+            drop(f);
+            rfs::renameat(dir_fd, tmp_name.as_str(), dir_fd, name).map_err(std::io::Error::from)
         };
-        if let Err(e) = write() {
-            drop(std::fs::remove_file(&tmp));
+        if let Err(e) = write_and_rename() {
+            rfs::unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty()).ok();
             return Err(error::io(&format!("persist {}", dst.display()), &e));
         }
-        sync_dir(dir)
+        sync_dir_fd(dir_fd, dir_path)
     }
 
-    fn remove(dir: &Path, name: &str) -> Result<(), Status> {
-        match std::fs::remove_file(dir.join(name)) {
-            Ok(()) => sync_dir(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(error::io("remove record", &e)),
+    fn remove(dir_fd: BorrowedFd<'_>, dir_path: &Path, name: &str) -> Result<(), Status> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(error::invalid(format!(
+                "state record name {name:?} must be a single path segment"
+            )));
+        }
+        match rfs::unlinkat(dir_fd, name, AtFlags::empty()) {
+            Ok(()) => sync_dir_fd(dir_fd, dir_path),
+            Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(error::io("remove record", &e.into())),
         }
     }
 
@@ -628,7 +761,12 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn put_volume(&self, rec: &VolumeRecord) -> Result<(), Status> {
-        Self::write_atomic(&self.volumes, &Self::file(&rec.id), rec)
+        Self::write_atomic(
+            self.volumes_fd.as_fd(),
+            &self.volumes,
+            &Self::file(&rec.id),
+            rec,
+        )
     }
 
     /// Removes the record of volume `id`.
@@ -636,7 +774,7 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn remove_volume(&self, id: &str) -> Result<(), Status> {
-        Self::remove(&self.volumes, &Self::file(id))
+        Self::remove(self.volumes_fd.as_fd(), &self.volumes, &Self::file(id))
     }
 
     /// Persists `rec`.
@@ -644,7 +782,12 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn put_snapshot(&self, rec: &SnapshotRecord) -> Result<(), Status> {
-        Self::write_atomic(&self.snapshots, &Self::file(&rec.id), rec)
+        Self::write_atomic(
+            self.snapshots_fd.as_fd(),
+            &self.snapshots,
+            &Self::file(&rec.id),
+            rec,
+        )
     }
 
     /// Removes the record of snapshot `id`.
@@ -652,7 +795,7 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn remove_snapshot(&self, id: &str) -> Result<(), Status> {
-        Self::remove(&self.snapshots, &Self::file(id))
+        Self::remove(self.snapshots_fd.as_fd(), &self.snapshots, &Self::file(id))
     }
 
     /// Persists the node's active publications (the whole set, atomically).
@@ -660,7 +803,7 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn put_publications(&self, pubs: &[PublicationRecord]) -> Result<(), Status> {
-        Self::write_atomic(&self.dir, "publications.json", &pubs)
+        Self::write_atomic(self.dir_fd.as_fd(), &self.dir, "publications.json", &pubs)
     }
 
     /// Loads the persisted publications (empty when none were saved).
@@ -668,7 +811,7 @@ impl StateStore {
     /// # Errors
     /// Unreadable / corrupt file.
     pub fn load_publications(&self) -> Result<Vec<PublicationRecord>, Status> {
-        read_publications(&self.dir)
+        read_publications_at(self.dir_fd.as_fd(), &self.dir)
     }
 
     /// Records a `Retain`-released adopted directory.
@@ -676,7 +819,12 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn put_retained(&self, rec: &RetainedRecord) -> Result<(), Status> {
-        Self::write_atomic(&self.retained, &Self::file(&rec.id), rec)
+        Self::write_atomic(
+            self.retained_fd.as_fd(),
+            &self.retained,
+            &Self::file(&rec.id),
+            rec,
+        )
     }
 
     /// Clears the retained marker of `id`.
@@ -684,7 +832,7 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn remove_retained(&self, id: &str) -> Result<(), Status> {
-        Self::remove(&self.retained, &Self::file(id))
+        Self::remove(self.retained_fd.as_fd(), &self.retained, &Self::file(id))
     }
 
     /// Every retained marker.
@@ -694,7 +842,12 @@ impl StateStore {
     pub fn load_retained(&self) -> Result<Vec<RetainedRecord>, Status> {
         let mut out = Vec::new();
         let mut corrupt = Vec::new();
-        Self::load_dir(&self.retained, &mut out, &mut corrupt)?;
+        Self::load_dir(
+            self.retained_fd.as_fd(),
+            &self.retained,
+            &mut out,
+            &mut corrupt,
+        )?;
         Ok(out.into_iter().map(|(_, r)| r).collect())
     }
 
@@ -707,7 +860,7 @@ impl StateStore {
         let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let (secs, nanos) = crate::driver::now();
         let name = format!("conflict-{secs}-{nanos:09}-{nonce}.json");
-        Self::write_atomic(&self.conflicts, &name, rec)?;
+        Self::write_atomic(self.conflicts_fd.as_fd(), &self.conflicts, &name, rec)?;
         Ok(self.conflicts.join(name))
     }
 
@@ -721,7 +874,12 @@ impl StateStore {
     pub fn load_conflicts(&self) -> Result<Vec<ConflictRecord>, Status> {
         let mut out = Vec::new();
         let mut corrupt = Vec::new();
-        Self::load_dir(&self.conflicts, &mut out, &mut corrupt)?;
+        Self::load_dir(
+            self.conflicts_fd.as_fd(),
+            &self.conflicts,
+            &mut out,
+            &mut corrupt,
+        )?;
         if let Some((p, e)) = corrupt.first() {
             return Err(error::status(
                 rk_csi_node::Code::FailedPrecondition,
@@ -741,39 +899,75 @@ impl StateStore {
     /// # Errors
     /// I/O failures.
     pub fn quarantine(&self, file: &Path) -> Result<PathBuf, Status> {
-        let name = file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            return Err(error::invalid(format!(
+                "quarantine target {} has no valid file name",
+                file.display()
+            )));
+        };
         let kind = file
             .parent()
             .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().into_owned())
+            .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let dst = self
-            .quarantine
-            .join(format!("{kind}-{}-{name}", crate::driver::now().0));
-        std::fs::rename(file, &dst).map_err(|e| error::io("quarantine record", &e))?;
-        sync_dir(&self.quarantine)?;
-        if let Some(parent) = file.parent() {
-            sync_dir(parent)?;
-        }
-        Ok(dst)
+        let (src_fd, src_dir) = match kind {
+            "volumes" => (self.volumes_fd.as_fd(), &self.volumes),
+            "snapshots" => (self.snapshots_fd.as_fd(), &self.snapshots),
+            "retained" => (self.retained_fd.as_fd(), &self.retained),
+            "conflicts" => (self.conflicts_fd.as_fd(), &self.conflicts),
+            _ => {
+                return Err(error::invalid(format!(
+                    "quarantine target {} is not inside a known state subdirectory",
+                    file.display()
+                )));
+            }
+        };
+        let dst_name = format!("{kind}-{}-{name}", crate::driver::now().0);
+        rfs::renameat(src_fd, name, self.quarantine_fd.as_fd(), dst_name.as_str())
+            .map_err(|e| error::io("quarantine record", &e.into()))?;
+        sync_dir_fd(self.quarantine_fd.as_fd(), &self.quarantine)?;
+        sync_dir_fd(src_fd, src_dir)?;
+        Ok(self.quarantine.join(dst_name))
     }
 
-    /// Loads every record file of `dir`. Listing is all-or-nothing: an
+    /// Loads every record file of `dir_fd`. Listing is all-or-nothing: an
     /// error opening the directory *or* reading any entry fails the load
     /// (never a silently shorter list — a skipped conflict record would let
     /// recovery replay the deletes it guards against).
     fn load_dir<T: for<'de> Deserialize<'de>>(
-        dir: &Path,
+        dir_fd: BorrowedFd<'_>,
+        dir_path: &Path,
         out: &mut Vec<(PathBuf, T)>,
         corrupt: &mut Vec<(PathBuf, String)>,
     ) -> Result<(), Status> {
-        let rd = std::fs::read_dir(dir)
-            .map_err(|e| error::io(&format!("read state dir {}", dir.display()), &e))?;
-        let paths = Self::list_entries(dir, rd.map(|e| e.map(|e| e.path())))?;
-        Self::load_paths(paths, out, corrupt);
+        let scan_fd = rfs::openat(
+            dir_fd,
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| error::io(&format!("read state dir {}", dir_path.display()), &e.into()))?;
+        let mut dir = rfs::Dir::new(scan_fd)
+            .map_err(|e| error::io(&format!("read state dir {}", dir_path.display()), &e.into()))?;
+        let mut raw_entries: Vec<std::io::Result<PathBuf>> = Vec::new();
+        while let Some(entry) = dir.read() {
+            match entry {
+                Ok(e) => {
+                    let name = e.file_name();
+                    if name == c"." || name == c".." {
+                        continue;
+                    }
+                    let name = name.to_string_lossy();
+                    raw_entries.push(Ok(dir_path.join(name.as_ref())));
+                }
+                Err(e) => {
+                    raw_entries.push(Err(e.into()));
+                    break;
+                }
+            }
+        }
+        let paths = Self::list_entries(dir_path, raw_entries)?;
+        Self::load_paths_at(dir_fd, paths, out, corrupt);
         Ok(())
     }
 
@@ -793,7 +987,8 @@ impl StateStore {
         Ok(paths)
     }
 
-    fn load_paths<T: for<'de> Deserialize<'de>>(
+    fn load_paths_at<T: for<'de> Deserialize<'de>>(
+        dir_fd: BorrowedFd<'_>,
         paths: Vec<PathBuf>,
         out: &mut Vec<(PathBuf, T)>,
         corrupt: &mut Vec<(PathBuf, String)>,
@@ -803,16 +998,27 @@ impl StateStore {
             if name.starts_with('.') {
                 // Torn temporary from a crash mid-write: the rename never
                 // happened, so the previous record (if any) is authoritative.
-                drop(std::fs::remove_file(&p));
+                rfs::unlinkat(dir_fd, name, AtFlags::empty()).ok();
                 continue;
             }
             if !name.ends_with(".json") {
                 continue;
             }
-            match std::fs::read(&p)
-                .map_err(|e| e.to_string())
-                .and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()))
-            {
+            let read = rfs::openat(
+                dir_fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| std::io::Error::from(e).to_string())
+            .and_then(|fd| {
+                let mut b = Vec::new();
+                std::fs::File::from(fd)
+                    .read_to_end(&mut b)
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_slice::<T>(&b).map_err(|e| e.to_string())
+            });
+            match read {
                 Ok(v) => out.push((p, v)),
                 Err(e) => corrupt.push((p, e)),
             }
@@ -826,8 +1032,18 @@ impl StateStore {
     /// in [`Loaded::corrupt`] instead).
     pub fn load(&self) -> Result<Loaded, Status> {
         let mut loaded = Loaded::default();
-        Self::load_dir(&self.volumes, &mut loaded.volumes, &mut loaded.corrupt)?;
-        Self::load_dir(&self.snapshots, &mut loaded.snapshots, &mut loaded.corrupt)?;
+        Self::load_dir(
+            self.volumes_fd.as_fd(),
+            &self.volumes,
+            &mut loaded.volumes,
+            &mut loaded.corrupt,
+        )?;
+        Self::load_dir(
+            self.snapshots_fd.as_fd(),
+            &self.snapshots,
+            &mut loaded.snapshots,
+            &mut loaded.corrupt,
+        )?;
         Ok(loaded)
     }
 }
@@ -858,6 +1074,7 @@ mod tests {
             claim_uid: None,
             pv_uid: None,
             uncommitted: false,
+            publish_attempted: false,
         }
     }
 
@@ -1040,5 +1257,49 @@ mod tests {
         assert!(!tmp.path().join("volumes/.pvc-c.json.tmp").exists());
         let json = std::fs::read_to_string(tmp.path().join("volumes/pvc-a.json")).unwrap();
         assert!(json.contains("\"kind\": \"localPath\""), "{json}");
+    }
+
+    /// Astra R2 P1-4: state writes stay confined to the pinned directory FDs
+    /// even if `state/volumes` is renamed and replaced by a symlink after open,
+    /// and exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` temp creation never
+    /// follows a planted symlink at a temporary filename.
+    #[test]
+    fn post_open_symlink_replacement_and_temp_symlinks_never_escape_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+
+        let store = StateStore::open(&state_dir).unwrap();
+        let orig_volumes = state_dir.join("volumes.orig");
+        std::fs::rename(state_dir.join("volumes"), &orig_volumes).unwrap();
+        std::os::unix::fs::symlink(&outside, state_dir.join("volumes")).unwrap();
+
+        // Subsequent record write stays anchored to the pinned original FD;
+        // `outside` is completely untouched.
+        store.put_volume(&rec("pvc-confined")).unwrap();
+        assert!(orig_volumes.join("pvc-confined.json").is_file());
+        assert!(!outside.join("pvc-confined.json").exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+
+        // Plant symlinks at multiple `.tmp` names inside the pinned directory:
+        // exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` skips them and never writes
+        // through to `outside`.
+        let next = TMP_NONCE.load(Ordering::Relaxed) % 1000;
+        for offset in 0..4 {
+            let n = (next + offset) % 1000;
+            std::os::unix::fs::symlink(
+                &sentinel,
+                orig_volumes.join(format!(".pvc-tmp-guard.json.tmp{n}")),
+            )
+            .unwrap();
+        }
+        store.put_volume(&rec("pvc-tmp-guard")).unwrap();
+        assert!(orig_volumes.join("pvc-tmp-guard.json").is_file());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     }
 }

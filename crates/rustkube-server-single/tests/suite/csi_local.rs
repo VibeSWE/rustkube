@@ -757,6 +757,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
 /// Astra R1 P1-6: an existing bound Rancher `local-path` (`hostPath` / `local`)
 /// PV/PVC pair is adopted in place and mounted without copy (same inode)
 /// through shipped `rk-kubelet` + `SingleNodeServer`.
+#[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubelet() {
     use rk_kubelet::downward::PodRuntimeFacts;
@@ -865,6 +866,126 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
         .await
         .unwrap()
         .expect("teardown");
+
+    // Astra R2 P1-5: a restored same-name PV pointing to a different directory
+    // B under the local-path root MUST NOT mount retained directory A.
+    let dir_b = lp_root.join("pvc-legacy-rancher_default_restored-b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_b.join("restored.txt"), b"from-dir-B").unwrap();
+    let mut pv_b = get::<LcPvObj>(&remote, "pvc-legacy-rancher")
+        .await
+        .unwrap()
+        .0;
+    pv_b.spec.persistent_volume_source.host_path =
+        Some(Box::new(rk_api_core::HostPathVolumeSource {
+            path: dir_b.to_string_lossy().into_owned(),
+            type_: Some("DirectoryOrCreate".to_owned()),
+        }));
+    let csi_b = match rk_kubelet::volumes::claim_source("pvc-legacy-rancher", &pv_b) {
+        rk_kubelet::volumes::ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi adoption for restored PV, got {other:?}"),
+    };
+    let plans_b = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: VolumeKind::Csi(Box::new(csi_b)),
+    }];
+    let m = Arc::clone(&mgr);
+    let err = tokio::task::spawn_blocking(move || m.setup("pod-legacy-b", &plans_b))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("refusing to publish")
+            || err.to_string().contains("FailedPrecondition")
+            || err.to_string().contains("failed_precondition")
+            || err.to_string().contains("already recorded"),
+        "restored same-name PV pointing to dir B must fail instead of mounting dir A: {err}"
+    );
+
+    // Astra R2 P1-2: verify the live HTTP API server enforces the
+    // `local.csi.rustkube.io/reclaim-in-progress` transition on PersistentVolumes.
+    let mut rel_pv = LcPvObj(PersistentVolume {
+        type_meta: PersistentVolume::type_meta(),
+        metadata: ObjectMeta {
+            name: "pv-api-reclaim-guard".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            capacity: Some(BTreeMap::from([(
+                "storage".to_owned(),
+                Quantity::new(16 << 20, Format::BinarySI),
+            )])),
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: "other.csi.example.com".to_owned(),
+                    volume_handle: "h-guard".to_owned(),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            persistent_volume_reclaim_policy: "Delete".to_owned(),
+            claim_ref: Some(Box::new(ObjectReference {
+                kind: "PersistentVolumeClaim".to_owned(),
+                namespace: NS.to_owned(),
+                name: "gone-guard".to_owned(),
+                uid: "33333333-3333-3333-3333-333333333333".to_owned(),
+                ..ObjectReference::default()
+            })),
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    });
+    create(&remote, &rel_pv).await;
+    let r = &remote;
+    let released = eventually("pv-api-reclaim-guard Released", move || async move {
+        get::<LcPvObj>(r, "pv-api-reclaim-guard")
+            .await
+            .filter(|v| v.0.status.phase == "Released")
+    })
+    .await;
+    // Mark reclaim-in-progress on Released Delete PV -> succeeds.
+    rel_pv = released;
+    rel_pv
+        .0
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            rustkube_server_single::csi_provisioner::ANN_RECLAIM_IN_PROGRESS.to_owned(),
+            "test-node:1".to_owned(),
+        );
+    let locked = remote
+        .update_typed(&admin(), &rel_pv, &UpdateOptions::default())
+        .await
+        .expect("reclaim-in-progress transition succeeds on Released Delete PV");
+    // Conflicting Retain update MUST be rejected by the live API server!
+    let mut flip_retain = locked.clone();
+    flip_retain.0.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    let retain_err = remote
+        .update_typed(&admin(), &flip_retain, &UpdateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        retain_err.status().map(|s| s.code),
+        Some(422),
+        "live API server must reject Retain change while reclaim is in progress: {retain_err}"
+    );
+    // Stripping the marker MUST also be rejected by the live API server!
+    let mut stripped = locked;
+    if let Some(a) = stripped.0.metadata.annotations.as_mut() {
+        a.remove(rustkube_server_single::csi_provisioner::ANN_RECLAIM_IN_PROGRESS);
+    }
+    let strip_err = remote
+        .update_typed(&admin(), &stripped, &UpdateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        strip_err.status().map(|s| s.code),
+        Some(422),
+        "live API server must reject removing reclaim-in-progress: {strip_err}"
+    );
+
     node_csi.shutdown();
     handle.shutdown().await.unwrap();
 }

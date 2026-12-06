@@ -992,6 +992,86 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
     }
 });
 
+/// Annotation marking an API-enforced, irreversible reclaim transition on a
+/// `Delete`-policy `PersistentVolume`. Once persisted, `reclaimPolicy` cannot
+/// be changed (e.g. to `Retain`) and the marker cannot be cleared; conversely,
+/// the marker can only be set on a `Delete` PV that is `Released` or deleting.
+pub const PV_RECLAIM_IN_PROGRESS_ANNOTATION: &str = "local.csi.rustkube.io/reclaim-in-progress";
+
+fn has_pv_reclaim_in_progress(meta: &ObjectMeta) -> bool {
+    meta.annotations
+        .as_ref()
+        .and_then(|a| a.get(PV_RECLAIM_IN_PROGRESS_ANNOTATION))
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Validates `PersistentVolume` creation: `PV_RECLAIM_IN_PROGRESS_ANNOTATION`
+/// cannot be set on create.
+#[must_use]
+pub fn validate_pv_create(pv: &PersistentVolume) -> ErrorList {
+    let mut errs = validate_meta::<PersistentVolume>(&pv.metadata);
+    if has_pv_reclaim_in_progress(&pv.metadata) {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("metadata").child("annotations"),
+            "local.csi.rustkube.io/reclaim-in-progress cannot be set on create",
+        ));
+    }
+    errs
+}
+
+/// Validates `PersistentVolume` main updates: makes `Delete` reclaim an
+/// API-enforced transition so either a `Retain` policy update wins (blocking
+/// reclaim) or reclaim wins (rejecting any subsequent `Retain` policy change
+/// or marker removal).
+#[must_use]
+pub fn validate_pv_update(new: &PersistentVolume, old: &PersistentVolume) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let old_reclaiming = has_pv_reclaim_in_progress(&old.metadata);
+    let new_reclaiming = has_pv_reclaim_in_progress(&new.metadata);
+    if !old_reclaiming && new_reclaiming {
+        let eligible = old.spec.persistent_volume_reclaim_policy == "Delete"
+            && new.spec.persistent_volume_reclaim_policy == "Delete"
+            && (old.status.phase == "Released" || old.metadata.deletion_timestamp.is_some());
+        if !eligible {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("metadata").child("annotations"),
+                "local.csi.rustkube.io/reclaim-in-progress can only be set on a Released or deleting Delete-policy PersistentVolume",
+            ));
+        }
+    } else if old_reclaiming {
+        if !new_reclaiming {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("metadata").child("annotations"),
+                "local.csi.rustkube.io/reclaim-in-progress cannot be removed once reclaim has started",
+            ));
+        }
+        if new.spec.persistent_volume_reclaim_policy != old.spec.persistent_volume_reclaim_policy {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("spec").child("persistentVolumeReclaimPolicy"),
+                "persistentVolumeReclaimPolicy is immutable while reclaim is in progress",
+            ));
+        }
+    }
+    errs
+}
+
+/// Validates `PersistentVolume` `/status` updates: metadata stays writable
+/// under `STATUS_RESET`, so `/status` must never add or remove
+/// `PV_RECLAIM_IN_PROGRESS_ANNOTATION`.
+#[must_use]
+pub fn validate_pv_status_update(new: &PersistentVolume, old: &PersistentVolume) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if has_pv_reclaim_in_progress(&new.metadata) != has_pv_reclaim_in_progress(&old.metadata) {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("metadata").child("annotations"),
+            "local.csi.rustkube.io/reclaim-in-progress cannot be added or removed via /status",
+        ));
+    }
+    errs
+}
+
 api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES {
     defaults!(rk_api_core::defaults::apply_defaults_persistent_volume);
     validators!(
@@ -1003,6 +1083,18 @@ api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES
 
     /// `persistentvolumeStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn validate(&self) -> ErrorList {
+        validate_pv_create(self)
+    }
+
+    fn validate_update(&self, old: &Self) -> ErrorList {
+        validate_pv_update(self, old)
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_pv_status_update(self, old)
+    }
 
     fn prepare_for_create(&mut self) {
         self.status = rk_api_core::PersistentVolumeStatus {
@@ -3132,5 +3224,64 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "dedup took {elapsed:?}"
         );
+    }
+
+    /// Astra R2 P1-2: `PersistentVolume` reclaim transition is API-enforced.
+    #[test]
+    fn pv_reclaim_in_progress_transition_is_api_enforced() {
+        let mut base = PersistentVolume::default();
+        base.metadata.name = "pv-1".to_owned();
+        base.metadata.resource_version = "10".to_owned();
+        base.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+        base.status.phase = "Released".to_owned();
+
+        // Cannot set reclaim-in-progress on create.
+        let mut on_create = base.clone();
+        on_create.metadata.annotations = Some(BTreeMap::from([(
+            PV_RECLAIM_IN_PROGRESS_ANNOTATION.to_owned(),
+            "n1:1".to_owned(),
+        )]));
+        assert!(!validate_pv_create(&on_create).is_empty());
+
+        // Cannot set reclaim-in-progress on a Bound PV or a Retain PV.
+        let mut bound = base.clone();
+        bound.status.phase = "Bound".to_owned();
+        let mut bound_marked = bound.clone();
+        bound_marked.metadata.annotations = on_create.metadata.annotations.clone();
+        assert!(!validate_pv_update(&bound_marked, &bound).is_empty());
+
+        let mut retain = base.clone();
+        retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        let mut retain_marked = retain.clone();
+        retain_marked.metadata.annotations = on_create.metadata.annotations.clone();
+        assert!(!validate_pv_update(&retain_marked, &retain).is_empty());
+
+        // Allowed: Released Delete PV transitions into reclaim-in-progress.
+        let mut reclaiming = base.clone();
+        reclaiming.metadata.annotations = Some(BTreeMap::from([(
+            PV_RECLAIM_IN_PROGRESS_ANNOTATION.to_owned(),
+            "n1:1".to_owned(),
+        )]));
+        assert!(validate_pv_update(&reclaiming, &base).is_empty());
+
+        // Allowed: retry refreshes the reclaim token while keeping policy Delete.
+        let mut retry = reclaiming.clone();
+        retry.metadata.annotations = Some(BTreeMap::from([(
+            PV_RECLAIM_IN_PROGRESS_ANNOTATION.to_owned(),
+            "n1:2".to_owned(),
+        )]));
+        assert!(validate_pv_update(&retry, &reclaiming).is_empty());
+
+        // Rejected: changing reclaimPolicy to Retain once reclaim has started.
+        let mut flip_retain = reclaiming.clone();
+        flip_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        assert!(!validate_pv_update(&flip_retain, &reclaiming).is_empty());
+
+        // Rejected: removing the reclaim-in-progress marker (via main or /status).
+        let mut stripped = reclaiming.clone();
+        stripped.metadata.annotations = None;
+        assert!(!validate_pv_update(&stripped, &reclaiming).is_empty());
+        assert!(!validate_pv_status_update(&stripped, &reclaiming).is_empty());
+        assert!(!validate_pv_status_update(&reclaiming, &base).is_empty());
     }
 }

@@ -88,14 +88,26 @@ impl<C, S> core::fmt::Debug for PersistentVolumeController<C, S> {
     }
 }
 
-/// `checkVolumeSatisfyClaim`: capacity, class, access modes, volume mode
-/// and `VolumeAttributesClass` (a user pre-binding skips the selector).
+/// Whether `pv`'s labels satisfy `pvc.spec.selector` (always `true` when the
+/// claim carries no selector; an invalid selector matches nothing).
+fn claim_selector_matches(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
+    let Some(sel) = pvc.spec.selector.as_deref() else {
+        return true;
+    };
+    let empty = std::collections::BTreeMap::new();
+    let labels = pv.metadata.labels.as_ref().unwrap_or(&empty);
+    sel.matches(labels).unwrap_or(false)
+}
+
+/// `checkVolumeSatisfyClaim`: capacity, class, access modes, volume mode,
+/// `VolumeAttributesClass`, and label selector.
 fn volume_satisfies_claim(pv: &PersistentVolume, pvc: &PersistentVolumeClaim) -> bool {
     pv_capacity_nanos(pv) >= claim_request_nanos(pvc)
         && pv_class(pv) == claim_class(pvc)
         && access_modes_satisfied(pvc, pv)
         && !volume_mode_mismatch(pvc, pv)
         && attributes_class_matches(pvc, pv)
+        && claim_selector_matches(pvc, pv)
 }
 
 /// Binding mode of a claim's class as far as the caches know it.
@@ -262,8 +274,31 @@ where
         &self,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
+        let (class, mode) = self.class_of(pvc);
+        // RetroactiveDefaultStorageClass: persist the resolved unique default
+        // StorageClass onto unbound claims created with omitted
+        // `spec.storageClassName` (both unnamed and named `spec.volumeName`
+        // claims) so matching, scheduling and provisioning all agree on the
+        // class name, while explicit `Some("")` stays opted out.
+        let assigned;
+        let pvc = if claim_wants_default_class(pvc) {
+            if let Some(sc) = class.as_deref() {
+                let mut c = pvc.clone();
+                c.spec.storage_class_name = Some(sc.metadata.name.clone());
+                assigned = self
+                    .ctx
+                    .sink
+                    .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
+                    .await?
+                    .0;
+                &assigned
+            } else {
+                pvc
+            }
+        } else {
+            pvc
+        };
         if pvc.spec.volume_name.is_empty() {
-            let (class, mode) = self.class_of(pvc);
             if mode == ClassMode::Unknown {
                 // The class (or its mode) is not known yet: binding now
                 // could bind a `WaitForFirstConsumer` claim immediately.
@@ -271,28 +306,6 @@ where
                 self.set_claim_phase(pvc, CLAIM_PENDING).await?;
                 return Ok(ReconcileAction::RequeueAfter(PENDING_CLAIM_RESYNC));
             }
-            // RetroactiveDefaultStorageClass: persist the resolved unique
-            // default StorageClass onto claims created with omitted
-            // `spec.storageClassName` so matching, scheduling and provisioning
-            // all agree on the class name.
-            let assigned;
-            let pvc = if claim_wants_default_class(pvc) {
-                if let Some(sc) = class.as_deref() {
-                    let mut c = pvc.clone();
-                    c.spec.storage_class_name = Some(sc.metadata.name.clone());
-                    assigned = self
-                        .ctx
-                        .sink
-                        .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
-                        .await?
-                        .0;
-                    &assigned
-                } else {
-                    pvc
-                }
-            } else {
-                pvc
-            };
             let delay = mode == ClassMode::Delay;
             debug_assert_eq!(delay, is_delay_binding_mode(class.as_deref().map(|c| &c.0)));
             let pvs = self.pvs.list_all();
@@ -310,10 +323,11 @@ where
             self.set_claim_phase(pvc, CLAIM_PENDING).await?;
             return Ok(ReconcileAction::Done);
         };
-        let bindable = match pv.spec.claim_ref.as_deref() {
-            None => volume_satisfies_claim(&pv, pvc),
-            Some(_) => is_volume_bound_to_claim(&pv, pvc),
-        };
+        let bindable = claim_selector_matches(pvc, &pv)
+            && match pv.spec.claim_ref.as_deref() {
+                None => volume_satisfies_claim(&pv, pvc),
+                Some(_) => is_volume_bound_to_claim(&pv, pvc),
+            };
         if bindable {
             self.bind(&pv, pvc).await
         } else {
