@@ -307,7 +307,7 @@ fn requirement() -> impl Strategy<Value = Requirement> {
     )
         .prop_map(|(k, op, vals)| {
             let vals: Vec<&str> = match op {
-                SelOp::Eq | SelOp::NotEq => vec![vals[0]],
+                SelOp::Eq | SelOp::NotEq | SelOp::Gt | SelOp::Lt => vec![vals[0]],
                 SelOp::In | SelOp::NotIn => vals,
                 SelOp::Exists | SelOp::DoesNotExist => vec![],
             };

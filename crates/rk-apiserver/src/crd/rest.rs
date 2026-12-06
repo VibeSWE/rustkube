@@ -54,8 +54,9 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
+    ApiPipeline, CONTINUE_EXPIRED, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts,
+    apply_gc_finalizers, encode_continue, encode_inconsistent_continue, mark_as_deleting, parse_rv,
+    rel_key, rv_string, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -1422,6 +1423,7 @@ where
         let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
         let prefix = r.collection(ns);
         let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let is_continuation = start_after.is_some();
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let mut items = Vec::new();
         let mut pinned = at;
@@ -1441,7 +1443,22 @@ where
                     pinned,
                 )
                 .await
-                .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+                .map_err(|e| {
+                    if let (true, rk_store_api::StoreError::Compacted { .. }) =
+                        (is_continuation, &e)
+                    {
+                        let rel = start_after
+                            .as_deref()
+                            .map(|b| rel_key(b, &prefix))
+                            .unwrap_or_default();
+                        ApiError::expired_with_continue(
+                            CONTINUE_EXPIRED,
+                            encode_inconsistent_continue(&rel),
+                        )
+                    } else {
+                        ApiError::store(r.gr(), "", &e)
+                    }
+                })?;
             pinned = Some(page.rev);
             let mut last_key: Option<Bytes> = None;
             let n = page.entries.len();

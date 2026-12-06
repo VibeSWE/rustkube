@@ -276,11 +276,13 @@ macro_rules! def {
 }
 
 // ---- core/v1 ---------------------------------------------------------------
+// `pkg/apis/core/v1/conversion.go:34-55`: Pod field label conversion accepts
+// `status.podIPs` and legacy alias `spec.host` (mapped to `spec.nodeName`).
 def!(PODS, Pods, "", "v1", "pods", "pod", "Pod", "PodList", ns = true, prefix = "/registry/pods/",
     sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION | SUB_EPHEMERAL_CONTAINERS, gen = true, ret = true, cou = false, uu = true, ttl = 0,
     short = ["po"], fields = ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName",
     "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP",
-    "status.nominatedNodeName"]);
+    "status.podIPs", "status.nominatedNodeName", "spec.host"]);
 def!(SERVICES, Services, "", "v1", "services", "service", "Service", "ServiceList", ns = true,
     prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true,
     ttl = 0, short = ["svc"], fields = ["spec.clusterIP", "spec.type"]);

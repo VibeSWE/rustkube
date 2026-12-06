@@ -2316,11 +2316,12 @@ impl<S: KvStore> ApiPipeline<S> {
                 let legacy_start = start_rel
                     .as_deref()
                     .map(|r| format!("{legacy_prefix}{r}").into_bytes());
+                let continue_rel = is_continuation.then_some(start_rel.as_deref()).flatten();
                 let probe = self
                     .store
                     .list_page(legacy_prefix.as_bytes(), legacy_start.as_deref(), limit, at)
                     .await
-                    .map_err(|e| list_store_error::<K>(&e))?;
+                    .map_err(|e| list_store_error::<K>(&e, continue_rel))?;
                 if !probe.entries.is_empty() {
                     let rev = at.unwrap_or(probe.rev);
                     let merged = self
@@ -2336,7 +2337,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         .await;
                     match merged {
                         Err(e) if e.reprobes(at, &mut fresh_retries) => continue 'fresh,
-                        other => return other.map_err(MergedListError::into_api::<K>),
+                        other => return other.map_err(|e| e.into_api::<K>(continue_rel)),
                     }
                 }
                 snapshot = Some(at.unwrap_or(probe.rev));
@@ -2373,7 +2374,14 @@ impl<S: KvStore> ApiPipeline<S> {
                         fresh_retries += 1;
                         continue 'fresh;
                     }
-                    Err(e) => return Err(list_store_error::<K>(&e)),
+                    Err(e) => {
+                        return Err(list_page_error::<K>(
+                            &e,
+                            is_continuation,
+                            start_after.as_deref(),
+                            &prefix,
+                        ));
+                    }
                 };
                 first_page = false;
                 pinned = Some(page.rev);
@@ -2406,18 +2414,32 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             break 'fresh (pinned, cont, items);
         };
+        let count_remaining = sel.is_everything() && !(legacy_prefix.is_some() && is_continuation);
+        let meta = self
+            .finish_list_meta(&prefix, pinned, cont, count_remaining)
+            .await?;
+        Ok((meta, items))
+    }
+
+    async fn finish_list_meta(
+        &self,
+        prefix: &str,
+        pinned: Option<Revision>,
+        cont: Option<String>,
+        count_remaining: bool,
+    ) -> ApiResult<ListMeta> {
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = ListMeta {
             resource_version: rv_string(rev),
             ..ListMeta::default()
         };
         if let Some(start) = cont {
-            if sel.is_everything() && !(legacy_prefix.is_some() && is_continuation) {
-                meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
+            if count_remaining {
+                meta.remaining_item_count = self.count_after(prefix, &start, rev).await?;
             }
             meta.continue_ = encode_continue(rev, &start);
         }
-        Ok((meta, items))
+        Ok(meta)
     }
 
     /// Upgrade-safe bounded two-way sorted merge `LIST` across the unified
@@ -2554,10 +2576,19 @@ impl<S: KvStore> ApiPipeline<S> {
                 ));
             }
             let (rev, rel) = decode_continue(&p.continue_token)?;
-            if rev < self.store.compacted_revision() {
-                return Err(ApiError::expired(CONTINUE_EXPIRED));
+            if let Some(r) = rev {
+                if r < self.store.compacted_revision() {
+                    return Err(ApiError::expired_with_continue(
+                        CONTINUE_EXPIRED,
+                        encode_inconsistent_continue(&rel),
+                    ));
+                }
+            } else {
+                // `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:380-384`:
+                // continueRV < 0 requests an inconsistent continuation at the latest RV.
+                self.read_barrier("").await?;
             }
-            return Ok((Some(rev), Some(format!("{prefix}{rel}").into_bytes())));
+            return Ok((rev, Some(format!("{prefix}{rel}").into_bytes())));
         }
         let at = match (p.resource_version.as_str(), p.resource_version_match) {
             ("", _) => {
@@ -2642,16 +2673,37 @@ pub const CONTINUE_EXPIRED: &str = "The provided continue parameter is too old t
 /// before the primary read could be pinned at it.
 const FRESH_LIST_RETRIES: u8 = 3;
 
-fn list_store_error<K: ApiKind>(e: &StoreError) -> ApiError {
+fn list_page_error<K: ApiKind>(
+    e: &StoreError,
+    is_continuation: bool,
+    start_after: Option<&[u8]>,
+    prefix: &str,
+) -> ApiError {
+    let rel = is_continuation
+        .then(|| start_after.map(|b| rel_key(b, prefix)))
+        .flatten();
+    list_store_error::<K>(e, rel.as_deref())
+}
+
+/// Maps a storage error from a LIST page read, attaching a resumable
+/// inconsistent continue token (`rv = -1`) when a paginated continuation is
+/// compacted (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/errors.go:66-89`).
+fn list_store_error<K: ApiKind>(e: &StoreError, continue_rel: Option<&str>) -> ApiError {
     match e {
         StoreError::Compacted {
             requested,
             compacted,
-        } => ApiError::expired(format!(
-            "too old resource version: {} ({})",
-            requested.get(),
-            compacted.get()
-        )),
+        } => {
+            if let Some(rel) = continue_rel {
+                ApiError::expired_with_continue(CONTINUE_EXPIRED, encode_inconsistent_continue(rel))
+            } else {
+                ApiError::expired(format!(
+                    "too old resource version: {} ({})",
+                    requested.get(),
+                    compacted.get()
+                ))
+            }
+        }
         other => ApiError::store(qr::<K>(), "", other),
     }
 }
@@ -2713,9 +2765,9 @@ impl MergedListError {
         retry
     }
 
-    fn into_api<K: ApiKind>(self) -> ApiError {
+    fn into_api<K: ApiKind>(self, continue_rel: Option<&str>) -> ApiError {
         match self {
-            MergedListError::Store(e) => list_store_error::<K>(&e),
+            MergedListError::Store(e) => list_store_error::<K>(&e, continue_rel),
             MergedListError::Api(e) => e,
         }
     }
@@ -2831,22 +2883,57 @@ fn merge_primary_and_legacy(
     merged
 }
 
-/// Opaque `continue` token (`storage.EncodeContinue`).
-#[must_use]
-pub fn encode_continue(rev: Revision, rel_key: &str) -> String {
+fn encode_continue_rv(rv: impl core::fmt::Display, rel_key: &str) -> String {
     let mut start = String::with_capacity(rel_key.len() + 1);
     start.push_str(rel_key);
     start.push('\u{0}');
     let start = serde_json::Value::String(start).to_string();
-    let json = format!(
-        r#"{{"v":"meta.k8s.io/v1","rv":{},"start":{start}}}"#,
-        rev.get()
-    );
+    let json = format!(r#"{{"v":"meta.k8s.io/v1","rv":{rv},"start":{start}}}"#);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
 }
 
-/// Inverse of [`encode_continue`].
-pub fn decode_continue(token: &str) -> ApiResult<(Revision, String)> {
+/// Opaque `continue` token (`storage.EncodeContinue`,
+/// `staging/src/k8s.io/apiserver/pkg/storage/continue.go:83-93`).
+#[must_use]
+pub fn encode_continue(rev: Revision, rel_key: &str) -> String {
+    encode_continue_rv(rev.get(), rel_key)
+}
+
+/// Resumable inconsistent `continue` token (`rv = -1`) returned in
+/// `Status.metadata.continue` when a paginated continuation is compacted
+/// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/errors.go:77-89`).
+#[must_use]
+pub fn encode_inconsistent_continue(rel_key: &str) -> String {
+    encode_continue_rv(-1_i64, rel_key)
+}
+
+/// Mirrors Go's `path.Clean` path-traversal guard in `storage.DecodeContinue`
+/// (`staging/src/k8s.io/apiserver/pkg/storage/continue.go:68-76`), returning
+/// `cleaned[1:]` (without leading `/`) when `raw` is already clean.
+fn clean_continue_start(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('/').unwrap_or(raw);
+    if rest.is_empty() {
+        return (raw == "/").then_some("");
+    }
+    if rest.ends_with('/') {
+        return None;
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// Inverse of [`encode_continue`] (`storage.DecodeContinue`,
+/// `staging/src/k8s.io/apiserver/pkg/storage/continue.go:47-80` and
+/// `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:380-386`).
+///
+/// Returns `(Some(rev), rel_key)` when `rv > 0` and `(None, rel_key)` when
+/// `rv < 0` (inconsistent continuation at the latest revision); `rv == 0` is
+/// rejected with `400`.
+pub fn decode_continue(token: &str) -> ApiResult<(Option<Revision>, String)> {
     let bad = |why: &str| ApiError::bad_request(format!("continue key is not valid: {why}"));
     let trimmed = token.trim_end_matches('=');
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -2858,19 +2945,18 @@ pub fn decode_continue(token: &str) -> ApiResult<(Revision, String)> {
     }
     let rv = v
         .get("rv")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|r| *r > 0)
+        .and_then(serde_json::Value::as_i64)
+        .filter(|r| *r != 0)
         .ok_or_else(|| bad("incorrect encoded start resourceVersion (version meta.k8s.io/v1)"))?;
-    let start = v
+    let raw_start = v
         .get("start")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("encoded start key empty (version meta.k8s.io/v1)"))?;
-    let start = start.strip_suffix('\u{0}').unwrap_or(start);
-    if start.starts_with('/') || start.split('/').any(|seg| seg == "..") {
-        return Err(bad("path traversal attempt detected"));
-    }
-    Ok((Revision(rv), start.to_owned()))
+    let cleaned = clean_continue_start(raw_start).ok_or_else(|| bad(raw_start))?;
+    let start = cleaned.strip_suffix('\u{0}').unwrap_or(cleaned);
+    let rev = u64::try_from(rv).ok().map(Revision);
+    Ok((rev, start.to_owned()))
 }
 
 /// `rest.EnsureObjectNamespaceMatchesRequestNamespace`.
@@ -3345,12 +3431,37 @@ mod tests {
         let t = encode_continue(Revision(1_000_000_000_042), "ns/b");
         assert_eq!(
             decode_continue(&t).unwrap(),
-            (Revision(1_000_000_000_042), "ns/b".to_owned())
+            (Some(Revision(1_000_000_000_042)), "ns/b".to_owned())
         );
         assert!(decode_continue("!!").is_err());
         let evil = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"v":"meta.k8s.io/v1","rv":5,"start":"../x"}"#);
         assert!(decode_continue(&evil).is_err());
+
+        // LS1: rv = -1 inconsistent continue token + upstream leading-slash start key.
+        let inc = encode_inconsistent_continue("c02");
+        assert_eq!(decode_continue(&inc).unwrap(), (None, "c02".to_owned()));
+        let upstream_inc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode("{\"v\":\"meta.k8s.io/v1\",\"rv\":-1,\"start\":\"/c02\\u0000\"}");
+        assert_eq!(
+            decode_continue(&upstream_inc).unwrap(),
+            (None, "c02".to_owned())
+        );
+        let root = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"v":"meta.k8s.io/v1","rv":1,"start":"/"}"#);
+        assert_eq!(
+            decode_continue(&root).unwrap(),
+            (Some(Revision(1)), String::new())
+        );
+        for bad_json in [
+            r#"{"v":"meta.k8s.io/v1","rv":0,"start":"c02"}"#,
+            r#"{"v":"meta.k8s.io/v1","rv":1,"start":"./x"}"#,
+            r#"{"v":"meta.k8s.io/v1","rv":1,"start":"a//b"}"#,
+            r#"{"v":"meta.k8s.io/v1","rv":1,"start":"a/"}"#,
+        ] {
+            let tok = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bad_json);
+            assert!(decode_continue(&tok).is_err(), "{bad_json}");
+        }
     }
 
     #[test]
