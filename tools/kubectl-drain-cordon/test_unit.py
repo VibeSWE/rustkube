@@ -126,6 +126,8 @@ class Predicates(unittest.TestCase):
                                              "desiredHealthy": 1, "expectedPods": 2})
         stale = {"metadata": {"generation": 2}, "status": {"observedGeneration": 1}}
         self.assertFalse(g.pdb_status(stale)["observed"])
+        ahead = {"metadata": {"generation": 2}, "status": {"observedGeneration": 3}}
+        self.assertFalse(g.pdb_status(ahead)["observed"])
         self.assertFalse(g.pdb_status({"metadata": {}, "status": {}})["observed"])
 
     def test_condition(self) -> None:
@@ -379,13 +381,21 @@ class DrainPdbSerialization(unittest.TestCase):
         self.assertEqual(len(snap2["surviving_originals"]), 0)
         self.assertEqual(len(snap2["ready_replacements"]), 1)
 
-    def _run_mocked_drain(self, *, concurrent_bug: bool) -> str:
+    def _run_mocked_drain(
+        self,
+        *,
+        concurrent_bug: bool = False,
+        pdb_unobserved: bool = False,
+        rep1_prematurely_ready: bool = False,
+        pdb_disruptions_nonzero: bool = False,
+    ) -> str:
         """Drive Gate.test_drain() end-to-end with a deterministic mocked kubectl/Popen."""
         with tempfile.TemporaryDirectory(prefix="rk-drain-sim-") as td:
             work = Path(td)
             state: dict = {
                 "stage": "blocked_initial",
                 "relaxed": False,
+                "relaxed_polls": 0,
                 "rep1_ready": False,
                 "rep2_ready": False,
                 "poll_ticks": 0,
@@ -417,6 +427,11 @@ class DrainPdbSerialization(unittest.TestCase):
                         se.write(f'error when evicting pods/"web-2" -n "{NS}" (will retry after 5s): {g.PDB_VIOLATION}\n')
                         se.flush()
                     elif state["relaxed"] and not concurrent_bug and state["rep1_ready"] and self.returncode is None:
+                        if rep1_prematurely_ready:
+                            # Emit a 429 on web-2 AFTER rep1 already became Ready prematurely.
+                            se.write(f'error when evicting pods/"web-2" -n "{NS}" (will retry after 5s): {g.PDB_VIOLATION}\n')
+                            se.flush()
+                            return self.returncode
                         so.write(
                             f"node/{g.WORKER_NODE} already cordoned\n"
                             f"evicting pod {NS}/web-1\n"
@@ -467,6 +482,12 @@ class DrainPdbSerialization(unittest.TestCase):
                     if concurrent_bug:
                         # Bug: both web-1 and web-2 vanished before rep1 became Ready!
                         return [pod("web-rep1", g.CP_NODE, ready=False), pod("web-rep2", g.CP_NODE, ready=False)]
+                    state["relaxed_polls"] += 1
+                    if rep1_prematurely_ready and state["relaxed_polls"] >= 2:
+                        # Phase 2 saw rep1 unready on poll 1; by Phase 3 (before web-2's next
+                        # 429 is checked), rep1 is already Ready without releasing the gate!
+                        state["rep1_ready"] = True
+                        return [pod("web-2", g.WORKER_NODE, ready=True), pod("web-rep1", g.CP_NODE, ready=True)]
                     if not state["rep1_ready"]:
                         return [pod("web-2", g.WORKER_NODE, ready=True), pod("web-rep1", g.CP_NODE, ready=False)]
                     if state["rep2_ready"]:
@@ -479,9 +500,14 @@ class DrainPdbSerialization(unittest.TestCase):
                             return {"metadata": {"generation": 1},
                                     "status": {"observedGeneration": 1, "disruptionsAllowed": 0,
                                                "currentHealthy": 2, "desiredHealthy": 2, "expectedPods": 2}}
+                        if pdb_unobserved:
+                            return {"metadata": {"generation": 2},
+                                    "status": {"observedGeneration": 1, "disruptionsAllowed": 0,
+                                               "currentHealthy": 1, "desiredHealthy": 1, "expectedPods": 2}}
                         if not state["rep1_ready"]:
                             return {"metadata": {"generation": 2},
-                                    "status": {"observedGeneration": 2, "disruptionsAllowed": 0,
+                                    "status": {"observedGeneration": 2,
+                                               "disruptionsAllowed": 1 if pdb_disruptions_nonzero else 0,
                                                "currentHealthy": 1, "desiredHealthy": 1, "expectedPods": 2}}
                         return {"metadata": {"generation": 2},
                                 "status": {"observedGeneration": 2, "disruptionsAllowed": 1,
@@ -501,6 +527,7 @@ class DrainPdbSerialization(unittest.TestCase):
 
             gate = g.Gate(FakeKubectl(), work)  # type: ignore[arg-type]
             gate.DRAIN_POLL_INTERVAL_S = 0.0
+            gate.DRAIN_BLOCKED_TIMEOUT_S = 0.05
             gate.original_web = {"web-1": "uid-web-1", "web-2": "uid-web-2"}
             gate.worker_ds = ("node-agent-w", "uid-node-agent-w")
 
@@ -520,6 +547,24 @@ class DrainPdbSerialization(unittest.TestCase):
         detail = self._run_mocked_drain(concurrent_bug=False)
         self.assertIn("serialized 1-by-1 eviction verified", detail)
         self.assertIn("node-agent-w", detail)
+
+    def test_drain_blocked_phase_fails_on_unobserved_pdb_generation(self) -> None:
+        """P1-2 Astra case 1: unobserved PDB generation (observedGeneration != generation) MUST fail."""
+        with self.assertRaises(g.GateError) as cm:
+            self._run_mocked_drain(pdb_unobserved=True)
+        self.assertNotIsInstance(cm.exception, g.InvariantError)
+        self.assertIn("timed out", str(cm.exception))
+
+    def test_drain_blocked_phase_fails_if_first_replacement_ready_before_next_429(self) -> None:
+        """P1-2 Astra case 2: first replacement already Ready before surviving Pod's next 429 MUST fail."""
+        with self.assertRaises(g.InvariantError) as cm:
+            self._run_mocked_drain(rep1_prematurely_ready=True)
+        self.assertIn("became Ready before its readiness gate was released", str(cm.exception))
+
+    def test_drain_blocked_phase_fails_if_disruptions_allowed_nonzero_while_unready(self) -> None:
+        with self.assertRaises(g.InvariantError) as cm:
+            self._run_mocked_drain(pdb_disruptions_nonzero=True)
+        self.assertIn("disruptionsAllowed=1 != 0", str(cm.exception))
 
 
 class TeardownAndSignals(unittest.TestCase):
@@ -705,6 +750,167 @@ class TeardownAndSignals(unittest.TestCase):
             self.assertEqual(rep["status"], "FAIL")
             self.assertTrue(any("non-zero status 1" in e for e in rep["teardown_errors"]))
 
+    def test_sigterm_inside_write_report_atomic_marks_fail_and_exits_nonzero(self) -> None:
+        """P1-3 Astra exact test: SIGTERM arriving inside write_report_atomic MUST rewrite
+        reports to FAIL/cancelled=true and exit 128+SIGTERM."""
+        with tempfile.TemporaryDirectory(prefix="rk-p13-rep-sig-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            work_base = root / "work"
+            report_out = root / "report.json"
+
+            class FakeCluster(g.Cluster):
+                def start(self):
+                    return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
+
+                def stop(self):
+                    return [], None
+
+                def diagnostics(self) -> str:
+                    return ""
+
+            class FakeGate:
+                def __init__(self, _k, _work: Path) -> None:
+                    self.results = [("all steps", "PASS", "ok")]
+
+                def run_all(self) -> None:
+                    pass
+
+            real_write_report_atomic = g.write_report_atomic
+            calls = 0
+
+            def sigterm_on_first_write(dest: Path, text: str) -> None:
+                nonlocal calls
+                calls += 1
+                real_write_report_atomic(dest, text)
+                if calls == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            out_buf = io.StringIO()
+            with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "e" * 64)), \
+                 mock.patch.object(g, "Cluster", FakeCluster), \
+                 mock.patch.object(g, "Gate", FakeGate), \
+                 mock.patch.object(g, "write_report_atomic", side_effect=sigterm_on_first_write), \
+                 contextlib.redirect_stdout(out_buf), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base),
+                             "--report-out", str(report_out)])
+
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertGreaterEqual(calls, 2)
+            self.assertNotIn(f"PASS {g.GATE}", out_buf.getvalue())
+            rep = json.loads(report_out.read_text())
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertTrue(rep["cancelled"])
+            self.assertEqual(rep["aborted_signal"], signal.SIGTERM)
+            summary = json.loads((Path(rep["work_dir"]) / "summary.json").read_text())
+            self.assertEqual(summary["status"], "FAIL")
+            self.assertTrue(summary["cancelled"])
+            self.assertEqual(summary["aborted_signal"], signal.SIGTERM)
+
+    def test_sigterm_inside_workdir_cleanup_marks_fail_and_exits_nonzero(self) -> None:
+        """P1-3: SIGTERM arriving during work-directory cleanup MUST rewrite --report-out
+        to FAIL/cancelled=true and exit 128+SIGTERM."""
+        with tempfile.TemporaryDirectory(prefix="rk-p13-rm-sig-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            report_out = root / "report.json"
+
+            class FakeCluster(g.Cluster):
+                def start(self):
+                    return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
+
+                def stop(self):
+                    return [], None
+
+                def diagnostics(self) -> str:
+                    return ""
+
+            class FakeGate:
+                def __init__(self, _k, _work: Path) -> None:
+                    self.results = [("all steps", "PASS", "ok")]
+
+                def run_all(self) -> None:
+                    pass
+
+            real_rmtree = g.shutil.rmtree
+
+            def sigterm_during_rmtree(path, *args, **kwargs):
+                real_rmtree(path, *args, **kwargs)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            out_buf = io.StringIO()
+            with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "f" * 64)), \
+                 mock.patch.object(g, "Cluster", FakeCluster), \
+                 mock.patch.object(g, "Gate", FakeGate), \
+                 mock.patch.object(g.shutil, "rmtree", side_effect=sigterm_during_rmtree), \
+                 contextlib.redirect_stdout(out_buf), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = g.main(["--bin-dir", str(bin_dir), "--report-out", str(report_out)])
+
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertNotIn(f"PASS {g.GATE}", out_buf.getvalue())
+            rep = json.loads(report_out.read_text())
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertTrue(rep["cancelled"])
+            self.assertEqual(rep["aborted_signal"], signal.SIGTERM)
+
+    def test_rmtree_permission_error_fails_run_and_updates_report_out(self) -> None:
+        """P1-5 Astra exact test: shutil.rmtree raising PermissionError MUST fail main()
+        with non-zero exit code, FAIL verdict in --report-out & summary.json, and report
+        the retained work directory."""
+        real_rmtree = g.shutil.rmtree
+        retained_dir: Path | None = None
+        with tempfile.TemporaryDirectory(prefix="rk-p15-rmerr-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            report_out = root / "report.json"
+
+            class FakeCluster(g.Cluster):
+                def start(self):
+                    return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
+
+                def stop(self):
+                    return [], None
+
+                def diagnostics(self) -> str:
+                    return ""
+
+            class FakeGate:
+                def __init__(self, _k, _work: Path) -> None:
+                    self.results = [("all steps", "PASS", "ok")]
+
+                def run_all(self) -> None:
+                    pass
+
+            out_buf = io.StringIO()
+            try:
+                with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "1" * 64)), \
+                     mock.patch.object(g, "Cluster", FakeCluster), \
+                     mock.patch.object(g, "Gate", FakeGate), \
+                     mock.patch.object(g.shutil, "rmtree", side_effect=PermissionError("permission denied")), \
+                     contextlib.redirect_stdout(out_buf), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc = g.main(["--bin-dir", str(bin_dir), "--report-out", str(report_out)])
+
+                self.assertEqual(rc, 1)
+                self.assertNotIn(f"PASS {g.GATE}", out_buf.getvalue())
+                rep = json.loads(report_out.read_text())
+                self.assertEqual(rep["status"], "FAIL")
+                self.assertTrue(any("failed removing work dir" in e for e in rep["teardown_errors"]))
+                retained_dir = Path(rep["work_dir"])
+                self.assertTrue(retained_dir.is_dir())
+                self.assertIn(f"work dir kept: {retained_dir}", out_buf.getvalue())
+                summary = json.loads((retained_dir / "summary.json").read_text())
+                self.assertEqual(summary["status"], "FAIL")
+                self.assertTrue(any("failed removing work dir" in e for e in summary["teardown_errors"]))
+            finally:
+                if retained_dir is not None and retained_dir.exists():
+                    real_rmtree(retained_dir, ignore_errors=True)
+
 
 class ReportAndIsolation(unittest.TestCase):
     """P1-4: atomic 0600 --report-out, symlink refusal, private 0700 per-run isolation."""
@@ -808,9 +1014,83 @@ class ReportAndIsolation(unittest.TestCase):
                 g.open_exclusive_private(sym_sum, "w", 0o600)
             self.assertEqual(victim.read_text(), "secret-target")
 
+    def test_report_out_oserror_records_fail_in_summary_json(self) -> None:
+        """P1-4: if writing --report-out raises OSError, summary.json MUST record FAIL
+        with the publication error (never stale PASS), and main() must exit 1."""
+        with tempfile.TemporaryDirectory(prefix="rk-p14-puberr-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            work_base = root / "work"
+            report_out = root / "out" / "report.json"
+
+            class FakeCluster(g.Cluster):
+                def start(self):
+                    return g.Kubectl(Path("/bin/true"), self.work / "k", self.work)
+
+                def stop(self):
+                    return [], None
+
+                def diagnostics(self) -> str:
+                    return ""
+
+            class FakeGate:
+                def __init__(self, _k, _work: Path) -> None:
+                    self.results = [("all steps", "PASS", "ok")]
+
+                def run_all(self) -> None:
+                    pass
+
+            out_buf = io.StringIO()
+            with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "2" * 64)), \
+                 mock.patch.object(g, "Cluster", FakeCluster), \
+                 mock.patch.object(g, "Gate", FakeGate), \
+                 mock.patch.object(g, "write_report_atomic", side_effect=OSError("disk full")), \
+                 contextlib.redirect_stdout(out_buf), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = g.main(["--bin-dir", str(bin_dir), "--work-dir", str(work_base),
+                             "--report-out", str(report_out)])
+
+            self.assertEqual(rc, 1)
+            self.assertNotIn(f"PASS {g.GATE}", out_buf.getvalue())
+            run_dirs = [p for p in work_base.iterdir() if p.is_dir()]
+            self.assertEqual(len(run_dirs), 1)
+            summary = json.loads((run_dirs[0] / "summary.json").read_text())
+            self.assertEqual(summary["status"], "FAIL")
+            self.assertTrue(any("failed writing --report-out" in e and "disk full" in e
+                                for e in summary["teardown_errors"]))
+
+            # Also verify without --work-dir/--keep: run_dir is retained with FAIL summary.json.
+            out_buf2 = io.StringIO()
+            kept_dir: Path | None = None
+            try:
+                with mock.patch.object(g, "resolve_kubectl", return_value=(Path("/bin/true"), "3" * 64)), \
+                     mock.patch.object(g, "Cluster", FakeCluster), \
+                     mock.patch.object(g, "Gate", FakeGate), \
+                     mock.patch.object(g, "write_report_atomic", side_effect=OSError("disk full")), \
+                     contextlib.redirect_stdout(out_buf2), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc2 = g.main(["--bin-dir", str(bin_dir), "--report-out", str(report_out)])
+                self.assertEqual(rc2, 1)
+                self.assertNotIn(f"PASS {g.GATE}", out_buf2.getvalue())
+                for line in out_buf2.getvalue().splitlines():
+                    if "work dir kept: " in line:
+                        kept_dir = Path(line.split("work dir kept: ", 1)[1].strip())
+                self.assertIsNotNone(kept_dir)
+                if kept_dir is None:  # pragma: no cover
+                    self.fail("expected work dir kept line in stdout")
+                summary2 = json.loads((kept_dir / "summary.json").read_text())
+                self.assertEqual(summary2["status"], "FAIL")
+                self.assertTrue(any("failed writing --report-out" in e and "disk full" in e
+                                    for e in summary2["teardown_errors"]))
+            finally:
+                if kept_dir is not None and kept_dir.exists():
+                    g.shutil.rmtree(kept_dir, ignore_errors=True)
+
 
 class KubectlPinVerification(unittest.TestCase):
-    """P1-5: --kubectl override must match pinned v1.37.3 platform SHA-256."""
+    """P1-1 / P1-5: --kubectl override must resolve to canonical absolute path and match
+    pinned v1.37.3 platform SHA-256."""
 
     def test_unpinned_kubectl_override_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rk-p15-") as td:
@@ -831,8 +1111,94 @@ class KubectlPinVerification(unittest.TestCase):
             want = hashlib.sha256(payload).hexdigest()
             with mock.patch.object(g, "expected_kubectl_sha256", return_value=want):
                 path, got = g.resolve_kubectl(str(fake))
-            self.assertEqual(path, fake)
+            self.assertTrue(path.is_absolute())
+            self.assertEqual(path, fake.resolve())
             self.assertEqual(got, want)
+
+    def test_relative_dot_slash_kubectl_resolves_to_absolute_argv0(self) -> None:
+        """P1-1: passing `--kubectl ./kubectl` must resolve to an absolute canonical path
+        BEFORE hashing (and stage privately in run_dir in main()) so argv[0] is ALWAYS an
+        absolute path and never bare `"kubectl"` searching PATH."""
+        with tempfile.TemporaryDirectory(prefix="rk-p11-rel-") as td:
+            root = Path(td)
+            local_kubectl = root / "kubectl"
+            payload = b"#!/bin/sh\necho LOCAL_VERIFIED_KUBECTL\n"
+            local_kubectl.write_bytes(payload)
+            os.chmod(local_kubectl, 0o755)
+            want = hashlib.sha256(payload).hexdigest()
+
+            decoy_dir = root / "decoy-bin"
+            decoy_dir.mkdir()
+            decoy_kubectl = decoy_dir / "kubectl"
+            decoy_kubectl.write_bytes(b"#!/bin/sh\necho DECOY_PATH_KUBECTL\n")
+            os.chmod(decoy_kubectl, 0o755)
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            report_out = root / "report.json"
+
+            # Direct Kubectl() also refuses relative binary paths.
+            with self.assertRaises(g.GateError):
+                g.Kubectl(Path("./kubectl"), root / "kc", root)
+
+            old_cwd = os.getcwd()
+            old_path = os.environ.get("PATH", "")
+            seen_argv0: list[str] = []
+            seen_output: list[str] = []
+            try:
+                os.chdir(root)
+                os.environ["PATH"] = f"{decoy_dir}:{old_path}"
+
+                # 1. Direct resolve_kubectl("./kubectl") returns canonical absolute path.
+                with mock.patch.object(g, "expected_kubectl_sha256", return_value=want):
+                    resolved_path, got_sha = g.resolve_kubectl("./kubectl")
+                self.assertTrue(resolved_path.is_absolute())
+                self.assertEqual(resolved_path, local_kubectl.resolve())
+                self.assertEqual(got_sha, want)
+                k_direct = g.Kubectl(resolved_path, root / "kc", root)
+                self.assertTrue(Path(k_direct.argv("version")[0]).is_absolute())
+                self.assertNotEqual(k_direct.argv("version")[0], "kubectl")
+
+                # 2. Full main(["--kubectl", "./kubectl", ...]) stages immutable copy & uses
+                #    that exact absolute path as argv[0], never searching PATH.
+                class CapturingCluster(g.Cluster):
+                    def start(self):
+                        k = g.Kubectl(self.kubectl_bin, self.work / "admin.kubeconfig", self.work)
+                        argv0 = k.argv("version")[0]
+                        seen_argv0.append(argv0)
+                        seen_output.append(k.ok("version").strip())
+                        return k
+
+                    def stop(self):
+                        return [], None
+
+                    def diagnostics(self) -> str:
+                        return ""
+
+                class PassGate:
+                    def __init__(self, _k, _work: Path) -> None:
+                        self.results = [("ok", "PASS", "ok")]
+
+                    def run_all(self) -> None:
+                        pass
+
+                with mock.patch.object(g, "expected_kubectl_sha256", return_value=want), \
+                     mock.patch.object(g, "Cluster", CapturingCluster), \
+                     mock.patch.object(g, "Gate", PassGate), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc = g.main(["--bin-dir", str(bin_dir), "--kubectl", "./kubectl",
+                                 "--report-out", str(report_out)])
+            finally:
+                os.chdir(old_cwd)
+                os.environ["PATH"] = old_path
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_argv0), 1)
+            self.assertTrue(os.path.isabs(seen_argv0[0]), f"argv[0] was not absolute: {seen_argv0[0]!r}")
+            self.assertNotEqual(seen_argv0[0], "kubectl")
+            self.assertEqual(seen_output, ["LOCAL_VERIFIED_KUBECTL"])
+            self.assertEqual(json.loads(report_out.read_text())["kubectl_sha256"], want)
 
 
 class BootstrapTokenSecurity(unittest.TestCase):
@@ -855,11 +1221,15 @@ class BootstrapTokenSecurity(unittest.TestCase):
             work.mkdir(mode=0o700)
 
             class FakeProc:
-                def __init__(self, name: str, argv: list[str], log_path: Path, _env: dict[str, str]) -> None:
+                def __init__(self, name: str, argv: list[str], log_path: Path, _env: dict[str, str],
+                             secrets_to_mask=()) -> None:
                     self.name = name
                     self.argv = list(argv)
                     self.log_path = log_path
+                    self.secrets_to_mask = list(secrets_to_mask)
                     captured_argvs.append(list(argv))
+                    if dummy_token not in self.secrets_to_mask:
+                        raise AssertionError(f"Proc({name}) did not receive bootstrap token in secrets_to_mask")
                     if name == "server":
                         srv_dir = log_path.parent / "server"
                         srv_dir.mkdir(parents=True, exist_ok=True)
@@ -957,6 +1327,64 @@ class BootstrapTokenSecurity(unittest.TestCase):
             self.assertEqual(rep["status"], "FAIL")
             self.assertIn("[REDACTED]", rep["error"])
             self.assertNotIn(dummy_token, (Path(rep["work_dir"]) / "summary.json").read_text())
+
+    def test_real_proc_redacts_credentials_before_hitting_log_file(self) -> None:
+        """P1-6: real (unmocked) Proc streams child stdout/stderr through a redactor pipe
+        into a 0600 log file so credentials NEVER appear in retained log file bytes."""
+        dummy_token = "tok999.secret1122334455"
+        bearer_sec = "eyJ.super-secret-bearer.sig"
+        flag_sec = "flag-secret-987654"
+        pass_sec = "pw-secret-abcdef"
+        yaml_sec = "yaml-secret-xyz789"
+        child_script = (
+            "import sys\n"
+            f"print('bootstrapping agent with {dummy_token}', flush=True)\n"
+            f"print('Authorization: Bearer {bearer_sec}', file=sys.stderr, flush=True)\n"
+            f"print('args --token={flag_sec} --password {pass_sec}', flush=True)\n"
+            f"print('token: {yaml_sec}', file=sys.stderr, flush=True)\n"
+            f"sys.stdout.write('no-newline-tail {dummy_token}')\n"
+            "sys.stdout.flush()\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="rk-p16-realproc-") as td:
+            log_path = Path(td) / "agent.log"
+            proc = g.Proc(
+                "agent",
+                [sys.executable, "-c", child_script],
+                log_path,
+                dict(os.environ),
+                secrets_to_mask=[dummy_token],
+            )
+            proc.p.wait(timeout=5.0)
+            rc = proc.stop(grace=5.0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(os.lstat(log_path).st_mode), 0o600)
+            raw_bytes = log_path.read_bytes()
+            for secret in (dummy_token, bearer_sec, flag_sec, pass_sec, yaml_sec):
+                self.assertNotIn(secret.encode("utf-8"), raw_bytes,
+                                 f"secret {secret!r} leaked into retained log file bytes")
+            text = raw_bytes.decode("utf-8")
+            self.assertIn("bootstrapping agent with [REDACTED]", text)
+            self.assertIn("Authorization: Bearer [REDACTED]", text)
+            self.assertIn("--token=[REDACTED]", text)
+            self.assertIn("--password [REDACTED]", text)
+            self.assertIn("token: [REDACTED]", text)
+            self.assertIn("no-newline-tail [REDACTED]", text)
+
+            # Early-exit child: tail() called BEFORE stop() still drains & redacts output.
+            crash_log = Path(td) / "server.log"
+            crash_proc = g.Proc(
+                "server",
+                [sys.executable, "-c", f"import sys; print('fatal {dummy_token}', file=sys.stderr); sys.exit(2)"],
+                crash_log,
+                dict(os.environ),
+                secrets_to_mask=[dummy_token],
+            )
+            crash_proc.p.wait(timeout=5.0)
+            tail = crash_proc.tail()
+            crash_proc.stop()
+            self.assertIn("fatal [REDACTED]", tail)
+            self.assertNotIn(dummy_token, tail)
+            self.assertNotIn(dummy_token.encode("utf-8"), crash_log.read_bytes())
 
 
 if __name__ == "__main__":
