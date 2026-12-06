@@ -594,10 +594,11 @@ fn term_ownership(term: &NodeSelectorTerm, node: &str) -> TermOwnership {
             "Exists" | "Gt" | "Lt" => {
                 present_keys.insert(req.key.as_str());
             }
+            // Satisfiable by any node lacking the label (the scheduler's
+            // `MatchNodeSelectorTerms` never assumes `kubernetes.io/hostname`
+            // is set), so it is only `Empty` when the same term also requires
+            // the key to be present (`In`/`Exists`/`Gt`/`Lt`, checked below).
             "DoesNotExist" => {
-                if req.key == LABEL_HOSTNAME {
-                    return TermOwnership::Empty;
-                }
                 absent_keys.insert(req.key.as_str());
             }
             _ => return TermOwnership::Empty,
@@ -643,10 +644,14 @@ fn term_ownership(term: &NodeSelectorTerm, node: &str) -> TermOwnership {
             let admits_local = set.contains(node);
             excludes_local |= !admits_local;
             pins_local |= admits_local && set.len() == 1;
-        } else if *id != KEY_TOPOLOGY && c.excluded.contains(node) {
+        } else if *id != KEY_TOPOLOGY
+            && (id.0 || !absent_keys.contains(id.1))
+            && c.excluded.contains(node)
+        {
             // `NotIn` alone only excludes `node` for keys every node is
-            // guaranteed to carry (`metadata.name`, and the kubelet-set
-            // hostname label); an absent topology label satisfies it.
+            // expected to carry (`metadata.name`, and the kubelet-set
+            // hostname label); an absent topology label satisfies it, as
+            // does a hostname this term requires to be absent.
             excludes_local = true;
         }
     }
@@ -4115,6 +4120,132 @@ mod tests {
         let own = our_pv("Released", "Delete", "pvc-1");
         assert_eq!(pv_node_ownership(&own, "n1"), NodeOwnership::ExclusiveLocal);
         assert_eq!(pv_node_ownership(&own, "n2"), NodeOwnership::OtherNode);
+    }
+
+    /// Astra R4 P1 (Rule 1): `metadata.name In [n1]` OR `kubernetes.io/hostname
+    /// DoesNotExist` — the scheduler admits n1 AND every node missing the
+    /// hostname label, so the second term is satisfiable (never discarded as
+    /// empty) and reclaim / finalizer removal must never treat the PV as
+    /// `ExclusiveLocal(n1)`. Only a truly contradictory term is `Empty`.
+    #[test]
+    fn hostname_does_not_exist_term_is_satisfiable_never_exclusive() {
+        use rk_volume_binding::pv_node_affinity_matches;
+
+        let name_term = NodeSelectorTerm {
+            match_expressions: Vec::new(),
+            match_fields: vec![node_req("metadata.name", "In", &["n1"])],
+        };
+        let absent_term = NodeSelectorTerm {
+            match_expressions: vec![node_req(LABEL_HOSTNAME, "DoesNotExist", &[])],
+            match_fields: Vec::new(),
+        };
+        let astra = pv_with_terms(vec![name_term.clone(), absent_term]);
+
+        // Scheduler: n1 and a label-less n2 both match; a labelled n3 does not.
+        let no_labels = BTreeMap::new();
+        let n3_labels = BTreeMap::from([(LABEL_HOSTNAME.to_owned(), "n3".to_owned())]);
+        assert!(pv_node_affinity_matches(&astra, &no_labels, "n1"));
+        assert!(pv_node_affinity_matches(&astra, &no_labels, "n2"));
+        assert!(!pv_node_affinity_matches(&astra, &n3_labels, "n3"));
+
+        // Provisioner: never exclusive to n1, never "other node" for n2.
+        assert_eq!(pv_node_ownership(&astra, "n1"), NodeOwnership::NotExclusive);
+        assert_eq!(pv_node_ownership(&astra, "n2"), NodeOwnership::NotExclusive);
+        assert_eq!(
+            decide_volume(&astra, "n1"),
+            VolumeDecision::Forged("pvc-1".to_owned()),
+            "a PV the scheduler can place on other nodes must never be reclaimed"
+        );
+        let mut deleting = astra;
+        deleting.metadata.deletion_timestamp = Some(now());
+        deleting.metadata.finalizers = vec![PV_DELETION_FINALIZER.to_owned()];
+        assert!(!matches!(
+            decide_volume(&deleting, "n1"),
+            VolumeDecision::Delete(_) | VolumeDecision::ReleaseFinalizer
+        ));
+        let mut retain = deleting;
+        retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        assert_eq!(decide_volume(&retain, "n1"), VolumeDecision::Skip);
+
+        // A hostname `NotIn [n1]` inside a term that also requires the label
+        // absent never excludes n1 (n1 may lack the label).
+        let absent_not_in = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![
+                node_req(LABEL_HOSTNAME, "DoesNotExist", &[]),
+                node_req(LABEL_HOSTNAME, "NotIn", &["n1"]),
+            ],
+            match_fields: Vec::new(),
+        }]);
+        assert!(pv_node_affinity_matches(&absent_not_in, &no_labels, "n1"));
+        assert_eq!(
+            pv_node_ownership(&absent_not_in, "n1"),
+            NodeOwnership::NotExclusive
+        );
+
+        // Every other operator that can admit another node keeps n1 shared.
+        let other_ops = [
+            node_req(LABEL_HOSTNAME, "Exists", &[]),
+            node_req(LABEL_HOSTNAME, "NotIn", &["n1"]),
+            node_req(LABEL_HOSTNAME, "Gt", &["0"]),
+            node_req(LABEL_HOSTNAME, "Lt", &["9"]),
+            node_req("example.com/rack", "DoesNotExist", &[]),
+            node_req("example.com/rack", "NotIn", &["r1"]),
+        ];
+        for req in other_ops {
+            let op = format!("{} {}", req.key, req.operator);
+            let pv = pv_with_terms(vec![
+                name_term.clone(),
+                NodeSelectorTerm {
+                    match_expressions: vec![req],
+                    match_fields: Vec::new(),
+                },
+            ]);
+            assert_eq!(
+                pv_node_ownership(&pv, "n1"),
+                NodeOwnership::NotExclusive,
+                "{op}"
+            );
+        }
+
+        // Truly unsatisfiable second terms (scheduler admits only n1) are
+        // still discarded, so `metadata.name In [n1]` stays exclusive.
+        let contradictory = [
+            vec![
+                node_req(LABEL_HOSTNAME, "In", &["a"]),
+                node_req(LABEL_HOSTNAME, "In", &["b"]),
+            ],
+            vec![
+                node_req(LABEL_HOSTNAME, "DoesNotExist", &[]),
+                node_req(LABEL_HOSTNAME, "Exists", &[]),
+            ],
+            vec![
+                node_req(LABEL_HOSTNAME, "DoesNotExist", &[]),
+                node_req(LABEL_HOSTNAME, "In", &["n2"]),
+            ],
+        ];
+        for exprs in contradictory {
+            let pv = pv_with_terms(vec![
+                name_term.clone(),
+                NodeSelectorTerm {
+                    match_expressions: exprs,
+                    match_fields: Vec::new(),
+                },
+            ]);
+            for (labels, node) in [
+                (no_labels.clone(), "n2"),
+                (
+                    BTreeMap::from([(LABEL_HOSTNAME.to_owned(), "n2".to_owned())]),
+                    "n2",
+                ),
+                (
+                    BTreeMap::from([(LABEL_HOSTNAME.to_owned(), "a".to_owned())]),
+                    "n2",
+                ),
+            ] {
+                assert!(!pv_node_affinity_matches(&pv, &labels, node));
+            }
+            assert_eq!(pv_node_ownership(&pv, "n1"), NodeOwnership::ExclusiveLocal);
+        }
     }
 
     fn claim_named(name: &str, uid: &str) -> PersistentVolumeClaim {

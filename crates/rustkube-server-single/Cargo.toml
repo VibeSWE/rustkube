@@ -85,6 +85,7 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 prost = "0.13"
 rk-client-api = { workspace = true, features = ["testutil"] }
 rk-client-remote.workspace = true
+rk-volume-binding.workspace = true
 # The runtime's real CRI log writer and wire protocol (tested by log-follower
 # and node-stream tests against real files/rotations and wire frames).
 rustkube-rt.workspace = true
