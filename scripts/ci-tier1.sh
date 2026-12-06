@@ -219,6 +219,11 @@ run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.s
 run_step "controllers-workloads self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
 run_step "controllers-workloads self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
 run_step "controllers-workloads run.sh syntax check" bash -n tools/controllers-workloads/run.sh
+run_step "metrics-server-apiservice run.sh syntax check" bash -n tools/metrics-server-apiservice/run.sh
+run_step "metrics-server-apiservice syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/metrics-server-apiservice/test_metrics_server_apiservice.py tools/metrics-server-apiservice/test_unit.py tools/metrics-server-apiservice/mutation_check.py
+run_step "metrics-server-apiservice unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
+run_step "metrics-server-apiservice unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
+run_step "metrics-server-apiservice mutation check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/metrics-server-apiservice/mutation_check.py
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh

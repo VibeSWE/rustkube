@@ -1098,6 +1098,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason,
+                access_review: c.access_review,
             }
         }
         None => {
@@ -1120,6 +1121,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason: outcome.reason,
+                access_review: None,
             }
         }
     };

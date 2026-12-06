@@ -56,7 +56,8 @@ pub mod server;
 pub mod storage_protection;
 
 pub use audit::{
-    AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
+    AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,
+    AuditingLoopback,
 };
 pub use config::{
     APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,

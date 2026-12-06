@@ -2220,6 +2220,7 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         status_code: 200,
         duration: Duration::from_micros(42),
         reason: String::new(),
+        access_review: None,
     });
     assert_eq!(
         err_sink.write_errors(),

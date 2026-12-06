@@ -61,6 +61,72 @@ impl AuditDecision {
     }
 }
 
+/// The reviewed subject, attributes and verdict of an access review
+/// (`SubjectAccessReview`, `LocalSubjectAccessReview`,
+/// `SelfSubjectAccessReview`) evaluated while serving the audited `create`
+/// request. Lets an audit consumer prove WHICH identity a delegating backend
+/// (e.g. an aggregated API server running delegated authorization for a
+/// front-proxy-forwarded `X-Remote-User`) asked about, not only that it asked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditAccessReview {
+    /// Reviewed username (`spec.user`; the caller for self reviews).
+    pub user: String,
+    /// Reviewed groups.
+    pub groups: Vec<String>,
+    /// `true` for `resourceAttributes`, `false` for `nonResourceAttributes`.
+    pub resource_request: bool,
+    /// Reviewed verb.
+    pub verb: String,
+    /// Reviewed API group.
+    pub api_group: String,
+    /// Reviewed plural resource.
+    pub resource: String,
+    /// Reviewed subresource.
+    pub subresource: String,
+    /// Reviewed namespace.
+    pub namespace: String,
+    /// Reviewed object name.
+    pub name: String,
+    /// Reviewed non-resource path.
+    pub path: String,
+    /// `status.allowed` of the review.
+    pub allowed: bool,
+}
+
+impl AuditAccessReview {
+    fn from_attrs(attrs: &AuthzAttributes<'_>, allowed: bool) -> Self {
+        Self {
+            user: attrs.identity.username.clone(),
+            groups: attrs.identity.groups.clone(),
+            resource_request: attrs.resource_request,
+            verb: attrs.verb.to_owned(),
+            api_group: attrs.api_group.to_owned(),
+            resource: attrs.resource.to_owned(),
+            subresource: attrs.subresource.to_owned(),
+            namespace: attrs.namespace.to_owned(),
+            name: attrs.name.to_owned(),
+            path: attrs.path.to_owned(),
+            allowed,
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "user": self.user,
+            "groups": self.groups,
+            "resourceRequest": self.resource_request,
+            "verb": self.verb,
+            "apiGroup": self.api_group,
+            "resource": self.resource,
+            "subresource": self.subresource,
+            "namespace": self.namespace,
+            "name": self.name,
+            "path": self.path,
+            "allowed": self.allowed,
+        })
+    }
+}
+
 /// One structured audit record captured on completion of an API or non-resource
 /// request (HTTPS or `Loopback`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,13 +163,16 @@ pub struct AuditRecord {
     pub duration_us: u64,
     /// Optional denial or failure reason.
     pub reason: String,
+    /// Access-review subject + verdict when the request created an access
+    /// review (emitted as `accessReview`; omitted otherwise).
+    pub access_review: Option<AuditAccessReview>,
 }
 
 impl AuditRecord {
     /// Encodes this record as one compact JSON line (no trailing newline).
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "seq": self.seq,
             "timestampUnixMs": self.timestamp_unix_ms,
             "user": {
@@ -123,6 +192,9 @@ impl AuditRecord {
             "durationUs": self.duration_us,
             "reason": self.reason,
         });
+        if let (Some(review), Some(obj)) = (self.access_review.as_ref(), v.as_object_mut()) {
+            obj.insert("accessReview".to_owned(), review.to_json());
+        }
         v.to_string()
     }
 }
@@ -158,6 +230,8 @@ pub struct AuditCompletion {
     pub duration: Duration,
     /// Denial / error detail.
     pub reason: String,
+    /// Access-review subject + verdict (see [`AuditAccessReview`]).
+    pub access_review: Option<AuditAccessReview>,
 }
 
 /// Captured authorization step within a tracked HTTPS or Loopback request.
@@ -175,6 +249,7 @@ pub(crate) struct CapturedAuthz {
     pub(crate) path: String,
     pub(crate) decision: AuditDecision,
     pub(crate) reason: String,
+    pub(crate) access_review: Option<AuditAccessReview>,
 }
 
 tokio::task_local! {
@@ -214,6 +289,7 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         path: attrs.path.to_owned(),
                         decision: dec,
                         reason,
+                        access_review: None,
                     });
                 }
                 Some(existing)
@@ -234,6 +310,7 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         path: attrs.path.to_owned(),
                         decision: dec,
                         reason,
+                        access_review: None,
                     };
                 }
                 Some(existing) => {
@@ -263,6 +340,39 @@ struct SinkInner {
     capacity: usize,
     file: Option<File>,
     last_write_error: Option<String>,
+}
+
+const ACCESS_REVIEW_RESOURCES: [&str; 3] = [
+    "subjectaccessreviews",
+    "localsubjectaccessreviews",
+    "selfsubjectaccessreviews",
+];
+
+/// Attaches the FIRST access-review evaluation (`explain_authz`) made while
+/// serving an allowed `create` of an `authorization.k8s.io` access review to
+/// that request's single completion record. Any other scoped request, or an
+/// evaluation of the outer request itself, is left untouched.
+fn capture_access_review_if_scoped(attrs: &AuthzAttributes<'_>, allowed: bool) {
+    let _ignored = REQUEST_AUTHZ_CAPTURE.try_with(|slot| {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(existing) = guard.as_mut() else {
+            return;
+        };
+        let is_review_create = existing.resource_request
+            && existing.verb == "create"
+            && existing.api_group == "authorization.k8s.io"
+            && existing.subresource.is_empty()
+            && ACCESS_REVIEW_RESOURCES.contains(&existing.resource.as_str())
+            && existing.decision == AuditDecision::Allow;
+        let is_outer_request = attrs.resource_request
+            && attrs.verb == "create"
+            && attrs.api_group == "authorization.k8s.io"
+            && attrs.resource == existing.resource
+            && attrs.identity.username == existing.username;
+        if is_review_create && !is_outer_request && existing.access_review.is_none() {
+            existing.access_review = Some(AuditAccessReview::from_attrs(attrs, allowed));
+        }
+    });
 }
 
 /// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink
@@ -408,6 +518,7 @@ impl AuditSink {
             status_code: item.status_code,
             duration_us,
             reason: item.reason,
+            access_review: item.access_review,
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -457,6 +568,7 @@ impl AuditSink {
             status_code,
             duration: Duration::ZERO,
             reason,
+            access_review: None,
         });
     }
 
@@ -522,7 +634,9 @@ impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     }
 
     fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> rk_authz::AuthorizerResult {
-        self.inner.explain_authz(attrs)
+        let result = self.inner.explain_authz(attrs);
+        capture_access_review_if_scoped(attrs, result.decision == rk_authz::Decision::Allow);
+        result
     }
 
     fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
@@ -615,6 +729,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    access_review: c.access_review,
                 }
             }
             None => {
@@ -634,6 +749,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    access_review: None,
                 }
             }
         };
@@ -759,6 +875,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    access_review: c.access_review,
                 }
             }
             None => {
@@ -778,6 +895,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    access_review: None,
                 }
             }
         };
@@ -1246,5 +1364,191 @@ impl RkClient for AuditingLoopback {
             ),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKEND: &str = "system:serviceaccount:kube-system:metrics-server";
+    const FORWARDED: &str = "system:serviceaccount:gate:metrics-scoped";
+
+    /// Allows the delegating backend to create reviews, and the forwarded
+    /// identity to list `pods.metrics.k8s.io` in `kube-system` only.
+    struct DelegatedRbac;
+
+    impl Authorizer for DelegatedRbac {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            let backend_review = a.identity.username == BACKEND
+                && a.verb == "create"
+                && a.api_group == "authorization.k8s.io";
+            let scoped_read = a.identity.username == FORWARDED
+                && a.api_group == "metrics.k8s.io"
+                && a.resource == "pods"
+                && a.namespace == "kube-system";
+            if backend_review || scoped_read {
+                Decision::Allow
+            } else {
+                Decision::Deny("no rule".to_owned())
+            }
+        }
+    }
+
+    fn attrs<'a>(
+        identity: &'a Identity,
+        verb: &'a str,
+        api_group: &'a str,
+        resource: &'a str,
+        namespace: &'a str,
+    ) -> AuthzAttributes<'a> {
+        AuthzAttributes {
+            identity,
+            verb,
+            resource_request: true,
+            api_group,
+            resource,
+            subresource: "",
+            namespace,
+            name: "",
+            path: "",
+        }
+    }
+
+    fn completion(c: CapturedAuthz, status_code: u16) -> AuditCompletion {
+        AuditCompletion {
+            username: c.username,
+            groups: c.groups,
+            verb: c.verb,
+            resource_request: c.resource_request,
+            api_group: c.api_group,
+            resource: c.resource,
+            subresource: c.subresource,
+            namespace: c.namespace,
+            name: c.name,
+            path: c.path,
+            decision: c.decision,
+            status_code,
+            duration: Duration::ZERO,
+            reason: c.reason,
+            access_review: c.access_review,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_review_records_reviewed_subject_and_verdict() {
+        let sink = Arc::new(AuditSink::new(8, None).expect("sink"));
+        let authz = AuditingAuthorizer::new(DelegatedRbac, Arc::clone(&sink));
+        let backend = Identity::new(BACKEND);
+        let mut forwarded = Identity::new(FORWARDED);
+        forwarded.groups = vec!["system:authenticated".to_owned()];
+        let ((), captured) = scope_audit_capture(async {
+            let outer = attrs(
+                &backend,
+                "create",
+                "authorization.k8s.io",
+                "subjectaccessreviews",
+                "",
+            );
+            assert_eq!(authz.authorize(&outer), Decision::Allow);
+            let reviewed = attrs(&forwarded, "list", "metrics.k8s.io", "pods", "kube-system");
+            assert!(authz.explain_authz(&reviewed).decision == rk_authz::Decision::Allow);
+            // Only the first evaluation is recorded; a later one never overwrites it.
+            let other = attrs(&backend, "list", "metrics.k8s.io", "nodes", "");
+            assert!(authz.explain_authz(&other).decision != rk_authz::Decision::Allow);
+        })
+        .await;
+        let captured = captured.expect("captured");
+        let review = captured.access_review.clone().expect("access review");
+        assert_eq!(review.user, FORWARDED);
+        assert_eq!(review.groups, vec!["system:authenticated".to_owned()]);
+        assert_eq!(
+            (
+                review.verb.as_str(),
+                review.api_group.as_str(),
+                review.resource.as_str(),
+                review.namespace.as_str()
+            ),
+            ("list", "metrics.k8s.io", "pods", "kube-system")
+        );
+        assert!(review.allowed);
+        assert_eq!(captured.username, BACKEND);
+
+        sink.record_completion(completion(captured, 201));
+        let line = sink.snapshot().first().expect("record").to_json_line();
+        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(v["user"]["username"], BACKEND);
+        assert_eq!(v["resource"], "subjectaccessreviews");
+        assert_eq!(v["statusCode"], 201);
+        assert_eq!(v["accessReview"]["user"], FORWARDED);
+        assert_eq!(v["accessReview"]["resource"], "pods");
+        assert_eq!(v["accessReview"]["namespace"], "kube-system");
+        assert_eq!(v["accessReview"]["verb"], "list");
+        assert_eq!(v["accessReview"]["allowed"], true);
+    }
+
+    #[tokio::test]
+    async fn denied_review_and_non_review_requests() {
+        let sink = Arc::new(AuditSink::new(8, None).expect("sink"));
+        let authz = AuditingAuthorizer::new(DelegatedRbac, Arc::clone(&sink));
+        let backend = Identity::new(BACKEND);
+        let forwarded = Identity::new(FORWARDED);
+
+        // A denied review records `allowed: false`.
+        let ((), captured) = scope_audit_capture(async {
+            let outer = attrs(
+                &backend,
+                "create",
+                "authorization.k8s.io",
+                "subjectaccessreviews",
+                "",
+            );
+            assert_eq!(authz.authorize(&outer), Decision::Allow);
+            let reviewed = attrs(&forwarded, "list", "metrics.k8s.io", "nodes", "");
+            assert!(authz.explain_authz(&reviewed).decision != rk_authz::Decision::Allow);
+        })
+        .await;
+        let review = captured
+            .expect("captured")
+            .access_review
+            .expect("access review");
+        assert_eq!((review.user.as_str(), review.allowed), (FORWARDED, false));
+
+        // A non-review request never carries an access review, and its JSON
+        // line has no `accessReview` key.
+        let ((), captured) = scope_audit_capture(async {
+            let outer = attrs(&forwarded, "list", "metrics.k8s.io", "pods", "kube-system");
+            assert_eq!(authz.authorize(&outer), Decision::Allow);
+            let _result = authz.explain_authz(&outer);
+        })
+        .await;
+        let captured = captured.expect("captured");
+        assert!(captured.access_review.is_none());
+        sink.record_completion(completion(captured, 200));
+        let line = sink.snapshot().first().expect("record").to_json_line();
+        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert!(v.get("accessReview").is_none());
+
+        // A review create that authorization denied records no subject.
+        let denied_caller = Identity::new("system:serviceaccount:gate:metrics-denied");
+        let ((), captured) = scope_audit_capture(async {
+            let outer = attrs(
+                &denied_caller,
+                "create",
+                "authorization.k8s.io",
+                "subjectaccessreviews",
+                "",
+            );
+            assert!(authz.authorize(&outer) != Decision::Allow);
+            let _result = authz.explain_authz(&attrs(
+                &forwarded,
+                "list",
+                "metrics.k8s.io",
+                "pods",
+                "kube-system",
+            ));
+        })
+        .await;
+        assert!(captured.expect("captured").access_review.is_none());
     }
 }
