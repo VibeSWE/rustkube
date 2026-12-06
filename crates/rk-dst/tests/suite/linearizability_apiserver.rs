@@ -5518,6 +5518,16 @@ enum R7ProxyMode {
     /// after 300ms; resumed connection negotiates JSON and sends ONLY a fence
     /// bookmark covering `sentinel_rv`.
     ResumedProtobufWatchDowngradesToJson { sentinel_rv: Arc<AtomicU64> },
+    /// R10 P1-4: Captures the drain sentinel ConfigMap returned by upstream
+    /// POST (UID A), delivers a watch ADDED event for that exact ConfigMap with
+    /// contradicting UID B at the same RV, waits for the watch client to close,
+    /// then fails all 3 attempts of the final quorum List with HTTP 503 while
+    /// allowing cleanup DELETE/GET/LIST to succeed normally.
+    WatchUidConflictThenFinalList503 {
+        drain_cm_json: Arc<Mutex<Option<Vec<u8>>>>,
+        watch_consumed: Arc<AtomicBool>,
+        final_list_failures: Arc<AtomicUsize>,
+    },
 }
 
 struct R7Proxy {
@@ -5897,6 +5907,96 @@ async fn handle_r8_resumed_protobuf_downgrade_watch(
     Ok(true)
 }
 
+async fn handle_r10_watch_uid_conflict(
+    client: &mut tokio::net::TcpStream,
+    drain_cm_json: &Mutex<Option<Vec<u8>>>,
+    watch_consumed: &AtomicBool,
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    client
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    client.flush().await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let raw_cm = loop {
+        let maybe_body = drain_cm_json.lock().ok().and_then(|g| g.clone());
+        if let Some(body) = maybe_body {
+            break body;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            client.write_all(b"0\r\n\r\n").await?;
+            client.flush().await?;
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    if let Ok(mut cm_val) = serde_json::from_slice::<serde_json::Value>(&raw_cm) {
+        if let Some(meta) = cm_val
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            meta.insert(
+                "uid".to_owned(),
+                serde_json::Value::String("uid-watch-contradiction-r10".to_owned()),
+            );
+        }
+        let ev = serde_json::json!({
+            "type": "ADDED",
+            "object": cm_val,
+        });
+        if let Ok(mut frame) = serde_json::to_vec(&ev) {
+            frame.push(b'\n');
+            fault_injected.store(true, Ordering::SeqCst);
+            write_frame(client, &frame, true).await?;
+        }
+    }
+    // Wait until the driver's watch task has decoded the tampered ADDED event,
+    // recorded the UID conflict, reached `sentinel_rv`, and closed its socket.
+    let mut tmp = [0u8; 16];
+    drop(tokio::time::timeout(Duration::from_secs(2), client.read(&mut tmp)).await);
+    watch_consumed.store(true, Ordering::SeqCst);
+    drop(client.write_all(b"0\r\n\r\n").await);
+    drop(client.flush().await);
+    Ok(true)
+}
+
+async fn handle_r10_capture_drain_cm(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    req_body: &[u8],
+    drain_cm_json: &Mutex<Option<Vec<u8>>>,
+) -> std::io::Result<bool> {
+    let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+    let status_line = extract_status_line(&hdrs);
+    if status_line.starts_with("201") {
+        if let Ok(mut slot) = drain_cm_json.lock() {
+            *slot = Some(body.clone());
+        }
+    }
+    write_json_response(client, &status_line, &body).await?;
+    Ok(true)
+}
+
+async fn handle_r10_fail_final_list(
+    client: &mut tokio::net::TcpStream,
+    attempt: usize,
+    watch_consumed: &AtomicBool,
+) -> std::io::Result<bool> {
+    if attempt == 2 {
+        let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !watch_consumed.load(Ordering::SeqCst) && tokio::time::Instant::now() < wait_until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let err_body = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"injected final list 503","reason":"ServiceUnavailable","code":503}"#;
+    write_json_response(client, "503 Service Unavailable", err_body).await?;
+    Ok(true)
+}
+
 async fn handle_r7_non_watch(
     client: &mut tokio::net::TcpStream,
     upstream: SocketAddr,
@@ -6057,6 +6157,31 @@ async fn handle_r7_non_watch(
             ))
             .await;
         }
+        R7ProxyMode::WatchUidConflictThenFinalList503 { drain_cm_json, .. }
+            if first_line.starts_with("POST ") && req_body.windows(5).any(|w| w == b"drain") =>
+        {
+            return Box::pin(handle_r10_capture_drain_cm(
+                client,
+                upstream,
+                req_headers,
+                req_body,
+                drain_cm_json,
+            ))
+            .await;
+        }
+        R7ProxyMode::WatchUidConflictThenFinalList503 {
+            drain_cm_json,
+            watch_consumed,
+            final_list_failures,
+        } if first_line.starts_with("GET ")
+            && first_line.contains("labelSelector=")
+            && drain_cm_json.lock().is_ok_and(|g| g.is_some()) =>
+        {
+            let attempt = final_list_failures.fetch_add(1, Ordering::SeqCst);
+            if attempt < 3 {
+                return Box::pin(handle_r10_fail_final_list(client, attempt, watch_consumed)).await;
+            }
+        }
         _ => {}
     }
     Ok(false)
@@ -6174,6 +6299,19 @@ async fn handle_r7_watch(
                 client,
                 req_idx,
                 sentinel_rv,
+                fault_injected,
+            ))
+            .await;
+        }
+        R7ProxyMode::WatchUidConflictThenFinalList503 {
+            drain_cm_json,
+            watch_consumed,
+            ..
+        } if req_idx == 0 => {
+            return Box::pin(handle_r10_watch_uid_conflict(
+                client,
+                drain_cm_json,
+                watch_consumed,
                 fault_injected,
             ))
             .await;
@@ -7272,4 +7410,91 @@ fn r9_p1_7_p1_8_release_smoke_report_validator_rejects_bad_wire_formats() {
             "self-test case {case} missing from output: {stderr}"
         );
     }
+}
+
+// R10 P1-4: a Create response records UID A for `<drain>@rv`, then a watch
+// event records contradicting UID B for `<drain>@rv`, and then the final quorum
+// List exhausts its transport retries (`FinalRead`). The driver must resolve
+// the recorded UID conflict on the common return path (CLI exit 1, NOT exit 2),
+// retain the `FinalRead` transport failure as secondary detail, and still run
+// cleanup to purge all owned ConfigMaps.
+#[test]
+fn r10_p1_4_uid_conflict_before_final_list_transport_failure_exits_1_and_runs_cleanup() {
+    let bin = env!("CARGO_BIN_EXE_rk-linearizability");
+    rt().block_on(async {
+        let store = Arc::new(MvccCacher::new());
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let drain_cm_json = Arc::new(Mutex::new(None));
+        let watch_consumed = Arc::new(AtomicBool::new(false));
+        let final_list_failures = Arc::new(AtomicUsize::new(0));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::WatchUidConflictThenFinalList503 {
+                drain_cm_json: Arc::clone(&drain_cm_json),
+                watch_consumed: Arc::clone(&watch_consumed),
+                final_list_failures: Arc::clone(&final_list_failures),
+            },
+        )
+        .await;
+
+        let output = tokio::task::spawn_blocking({
+            let url = proxy.url();
+            move || {
+                Command::new(bin)
+                    .args([
+                        "--url",
+                        &url,
+                        "--format",
+                        "json",
+                        "--workers",
+                        "0",
+                        "--ops-per-worker",
+                        "0",
+                        "--watches",
+                        "1",
+                    ])
+                    .output()
+                    .expect("run rk-linearizability")
+            }
+        })
+        .await
+        .expect("join");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have injected contradicting watch UID; stderr: {stderr}"
+        );
+        assert!(
+            final_list_failures.load(Ordering::SeqCst) >= 3,
+            "all 3 final quorum List attempts must have failed; stderr: {stderr}"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "recorded UID contradiction must override FinalRead for CLI exit 1, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("uid-watch-contradiction-r10"),
+            "stderr must include recorded UID contradiction, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("FinalRead") && stderr.contains("final quorum list failed"),
+            "stderr must retain FinalRead transport failure as secondary detail, got: {stderr}"
+        );
+
+        // Cleanup MUST still have deleted both seed and drain ConfigMaps.
+        let remaining = store
+            .list_page(b"/registry/configmaps/default/", None, 100, None)
+            .await
+            .expect("list backing store");
+        assert!(
+            remaining.entries.is_empty(),
+            "cleanup MUST purge all owned ConfigMaps even after UID conflict + FinalRead, remaining={}",
+            remaining.entries.len()
+        );
+
+        proxy.shutdown();
+        server.shutdown().await;
+    });
 }

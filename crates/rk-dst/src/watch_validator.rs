@@ -689,6 +689,15 @@ impl WatchValidator {
             summaries.push(summary);
         }
 
+        if !timed_out && deadline_expired(ctx.deadline) {
+            timed_out = true;
+            push_search_timeout(
+                &mut violations,
+                summaries.first().map_or(0, |s| s.watch_id),
+                None,
+            );
+        }
+
         let crud_mutations_verified = if timed_out {
             0
         } else {
@@ -1518,6 +1527,12 @@ impl WatchValidator {
         terminal_incomplete_reported: &BTreeSet<usize>,
         violations: &mut Vec<WatchViolation>,
     ) -> usize {
+        let default_wid = summaries.first().map_or(0, |s| s.watch_id);
+        if deadline_expired(ctx.deadline) {
+            push_search_timeout(violations, default_wid, None);
+            return 0;
+        }
+
         // Build global prefix-max bookmark RV floor across all streams (P1-5):
         // any mutation invoked strictly after a bookmark receipt at RV B MUST
         // commit at RV > B.
@@ -1528,7 +1543,11 @@ impl WatchValidator {
         raw_bm_floors.sort_by_key(|&(t, rv)| (t, rv));
         let mut global_bm_floor: Vec<(u64, u64)> = Vec::new();
         let mut running_bm_max = 0u64;
-        for (t, rv) in raw_bm_floors {
+        for (bm_idx, (t, rv)) in raw_bm_floors.into_iter().enumerate() {
+            if (bm_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
+                return 0;
+            }
             if rv > running_bm_max {
                 running_bm_max = rv;
                 if let Some(last) = global_bm_floor.last_mut() {
@@ -1557,7 +1576,11 @@ impl WatchValidator {
         // `final_list_call_ns` must have committed by `final_rv`.
         let mut final_list_return_ns: Option<u64> = None;
         let mut final_list_call_ns: Option<u64> = None;
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
+            if (op_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
+                return 0;
+            }
             match (&op.input, &op.output) {
                 (KvInput::Get { key, .. }, KvOutput::Found { value, rv })
                 | (
@@ -1587,7 +1610,11 @@ impl WatchValidator {
                                 Some(final_list_call_ns.map_or(op.call, |t| t.max(op.call)));
                         }
                     }
-                    for (k, e) in items {
+                    for (item_idx, (k, e)) in items.iter().enumerate() {
+                        if (item_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                            push_search_timeout(violations, default_wid, None);
+                            return 0;
+                        }
                         read_confirmed_rvs
                             .entry((k.clone(), e.value.clone()))
                             .or_default()
@@ -1602,7 +1629,11 @@ impl WatchValidator {
         // `Created`/`Updated` ops, plus how many `Unknown` Create/Update ops
         // carry each `(key, value)` (R6 finding 10).
         let mut claimed_definite_rvs: HashMap<(String, String), BTreeSet<u64>> = HashMap::new();
-        for (k, e) in initial_live {
+        for (init_idx, (k, e)) in initial_live.iter().enumerate() {
+            if (init_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
+                return 0;
+            }
             claimed_definite_rvs
                 .entry((k.clone(), e.value.clone()))
                 .or_default()
@@ -1612,7 +1643,11 @@ impl WatchValidator {
         let mut unknown_update_counts: HashMap<(String, String), usize> = HashMap::new();
         // Earliest invocation of any ambiguous writer of each `(key, value)`.
         let mut unknown_earliest_call: HashMap<(String, String), u64> = HashMap::new();
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
+            if (op_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
+                return 0;
+            }
             if let (
                 KvInput::Create { key, value } | KvInput::Update { key, value, .. },
                 KvOutput::Unknown { .. },
@@ -1662,21 +1697,15 @@ impl WatchValidator {
         let mut committed_deletes: Vec<CommittedDelete> = Vec::new();
         let mut mutations: Vec<CrudMutation> = Vec::new();
 
-        // R9 P1-4: index the unclaimed read-confirmed RVs of every ambiguously
-        // written `(key, value)` ONCE (O(R)) and share the set across all of
-        // its writers, instead of rebuilding it per ambiguous write (O(U * R)).
+        // R9 P1-4 / R10 P1-3: index the unclaimed read-confirmed RVs of every
+        // ambiguously written `(key, value)` ONCE (O(R)) and share the set
+        // across all of its writers, with periodic deadline checks inside both
+        // the pair and per-pair RV loops.
         let mut unclaimed_by_pair: HashMap<(String, String), Option<Arc<BTreeSet<u64>>>> =
             HashMap::new();
         for (pair_idx, (pair, all)) in read_confirmed_rvs.iter().enumerate() {
-            if (pair_idx & 63) == 0 && ctx.deadline.is_some_and(|d| Instant::now() >= d) {
-                violations.push(WatchViolation {
-                    kind: WatchViolationKind::SearchBudgetExhausted,
-                    watch_id: summaries.first().map_or(0, |s| s.watch_id),
-                    event_index: None,
-                    key: None,
-                    rv: None,
-                    message: "watch validation exceeded checker timeout".to_owned(),
-                });
+            if (pair_idx & 63) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
                 return 0;
             }
             let total_unk = unknown_create_counts.get(pair).copied().unwrap_or(0)
@@ -1685,11 +1714,16 @@ impl WatchValidator {
                 continue;
             }
             let claimed = claimed_definite_rvs.get(pair);
-            let unclaimed: BTreeSet<u64> = all
-                .iter()
-                .copied()
-                .filter(|rv| claimed.is_none_or(|c| !c.contains(rv)))
-                .collect();
+            let mut unclaimed = BTreeSet::new();
+            for (rv_idx, &rv) in all.iter().enumerate() {
+                if (rv_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                    push_search_timeout(violations, default_wid, None);
+                    return 0;
+                }
+                if claimed.is_none_or(|c| !c.contains(&rv)) {
+                    unclaimed.insert(rv);
+                }
+            }
             let allowed = (!unclaimed.is_empty() && unclaimed.len() >= total_unk)
                 .then(|| Arc::new(unclaimed));
             unclaimed_by_pair.insert(pair.clone(), allowed);
@@ -1885,15 +1919,22 @@ impl WatchValidator {
                     _ => {}
                 }
             };
-            let default_wid = summaries.first().map_or(0, |s| s.watch_id);
             if let Some(final_uids) = ctx.final_uids {
-                for (k, entry) in final_live {
+                for (fin_idx, (k, entry)) in final_live.iter().enumerate() {
+                    if (fin_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                        push_search_timeout(violations, default_wid, None);
+                        return committed_writes.len() + committed_deletes.len();
+                    }
                     if let Some(uid) = final_uids.get(k) {
                         record_uid(k, entry.rv, uid, "final List", default_wid);
                     }
                 }
             }
-            for op in ops {
+            for (op_idx, op) in ops.iter().enumerate() {
+                if (op_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                    push_search_timeout(violations, default_wid, None);
+                    return committed_writes.len() + committed_deletes.len();
+                }
                 let Some(uid) = op_uids.get(&op.id) else {
                     continue;
                 };
@@ -1919,6 +1960,10 @@ impl WatchValidator {
                 }
             }
             for s in summaries {
+                if deadline_expired(ctx.deadline) {
+                    push_search_timeout(violations, s.watch_id, None);
+                    return committed_writes.len() + committed_deletes.len();
+                }
                 if !s.send_initial_events {
                     for (k, entry) in initial_live {
                         if let Some(uid) = s.base_uids.get(k) {
@@ -1926,7 +1971,11 @@ impl WatchValidator {
                         }
                     }
                 }
-                for ev in &s.live_events {
+                for (ev_idx, ev) in s.live_events.iter().enumerate() {
+                    if (ev_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                        push_search_timeout(violations, s.watch_id, None);
+                        return committed_writes.len() + committed_deletes.len();
+                    }
                     if matches!(ev.kind, WatchEventKind::Added | WatchEventKind::Modified) {
                         if let Some(uid) = ev.uid.as_deref() {
                             record_uid(&ev.key, ev.rv, uid, "watch event", s.watch_id);
@@ -1936,22 +1985,44 @@ impl WatchValidator {
             }
         }
 
-        // R9 P1-2: every definite Delete acknowledged before the final quorum
-        // List was invoked committed at some `d <= final_rv`, and strictly above
-        // every RV the cluster had provably reached before the Delete was
-        // invoked (and above its predecessor). A final-List version `k@r` with
-        // `r` at or below that floor was live throughout `[r, final_rv]`, so the
-        // Delete would have removed it: such a stale survivor is a violation
-        // regardless of any bookmark the stream received in between.
+        // Build sorted prefix-max `(time, rv)` evidence once when definite
+        // Deletes exist, shared by `check_post_fence_deletes_reflected`,
+        // in-window Delete bounds, and standalone late-commit search (R9 P1-2,
+        // R10 P1-2).
+        let pre_call_evidence = if committed_deletes.is_empty() {
+            Vec::new()
+        } else {
+            let Some(ev) = build_pre_call_rv_evidence(
+                ops,
+                summaries,
+                self.config.check_realtime_causality,
+                ctx.deadline,
+            ) else {
+                push_search_timeout(violations, default_wid, (final_rv > 0).then_some(final_rv));
+                return committed_writes.len() + committed_deletes.len();
+            };
+            ev
+        };
+
+        // R9 P1-2 / R10 P1-2: every definite Delete acknowledged before the
+        // final quorum List was invoked committed strictly above its pre-call
+        // floor (and baseline/predecessor) and at or before `final_rv`. A
+        // final-List entry whose unbroken incarnation (tracing CAS Updates back
+        // to its birth) started at or below `floor + 1` leaves no revision for
+        // that Delete and is a violation regardless of later bookmarks.
         if final_rv > 0 {
             if let Some(final_call) = final_list_call_ns {
                 if !self.check_post_fence_deletes_reflected(
-                    ops,
                     summaries,
                     &committed_deletes,
+                    &mutations,
+                    initial_rv,
+                    initial_live,
                     final_rv,
                     final_live,
                     final_call,
+                    final_list_return_ns,
+                    &pre_call_evidence,
                     ctx.deadline,
                     violations,
                 ) {
@@ -1964,15 +2035,8 @@ impl WatchValidator {
         // definite write proves that one of the `Unknown` writes of `(key, value)`
         // committed at THAT RV, so watches covering it must deliver it (R6 finding 10).
         for (pair_idx, (pair, all_rvs)) in read_confirmed_rvs.iter().enumerate() {
-            if (pair_idx & 63) == 0 && ctx.deadline.is_some_and(|d| Instant::now() >= d) {
-                violations.push(WatchViolation {
-                    kind: WatchViolationKind::SearchBudgetExhausted,
-                    watch_id: summaries.first().map_or(0, |s| s.watch_id),
-                    event_index: None,
-                    key: None,
-                    rv: None,
-                    message: "watch validation exceeded checker timeout".to_owned(),
-                });
+            if (pair_idx & 63) == 0 && deadline_expired(ctx.deadline) {
+                push_search_timeout(violations, default_wid, None);
                 return committed_writes.len() + committed_deletes.len();
             }
             let claimed = claimed_definite_rvs.get(pair);
@@ -1987,7 +2051,11 @@ impl WatchValidator {
                 _ => None,
             };
             let earliest_call = unknown_earliest_call.get(pair).copied().unwrap_or(0);
-            for &rv in all_rvs {
+            for (rv_idx, &rv) in all_rvs.iter().enumerate() {
+                if (rv_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                    push_search_timeout(violations, default_wid, None);
+                    return committed_writes.len() + committed_deletes.len();
+                }
                 if claimed.is_none_or(|c| !c.contains(&rv)) {
                     committed_writes.push((
                         kind_filter,
@@ -2007,7 +2075,13 @@ impl WatchValidator {
                 .iter()
                 .find(|s| !s.bookmark_floors.is_empty())
                 .map_or(0, |s| s.watch_id);
-            for (kind_opt, key, value, _uid, rv, call_ns) in &committed_writes {
+            for (cw_idx, (kind_opt, key, value, _uid, rv, call_ns)) in
+                committed_writes.iter().enumerate()
+            {
+                if (cw_idx & 255) == 0 && deadline_expired(ctx.deadline) {
+                    push_search_timeout(violations, bm_watch_id, None);
+                    return committed_writes.len() + committed_deletes.len();
+                }
                 let floor = bm_floor_before(&global_bm_floor, *call_ns);
                 if floor > 0 && *rv <= floor {
                     let kind_label = kind_opt.map_or("WRITE", |k| match k {
@@ -2214,6 +2288,7 @@ impl WatchValidator {
                         || d.prev_rv.is_some_and(|pr| pr >= s.effective_start_rv)
                         || d.precondition_rv
                             .is_some_and(|pr| pr >= s.effective_start_rv)
+                        || rv_reached_before(&pre_call_evidence, d.call_ns) >= s.effective_start_rv
                         || s.watchlist_end_recv_ns
                             .is_some_and(|t| t > 0 && d.call_ns > t);
                     let before_end = (s.completed_cleanly
@@ -2509,6 +2584,11 @@ impl WatchValidator {
                                 }))
                                 .min();
                             match self.late_commits_explain_final_state(
+                                s.effective_start_rv,
+                                initial_rv,
+                                s.watchlist_end_recv_ns,
+                                &s.live_events,
+                                &pre_call_evidence,
                                 s.max_rv,
                                 final_rv,
                                 &reconstructed,
@@ -2562,34 +2642,31 @@ impl WatchValidator {
         committed_writes.len() + committed_deletes.len()
     }
 
-    /// R9 P1-2: rejects a final quorum List that still holds a version a
-    /// definite Delete acknowledged before that List must have removed (see
-    /// the call site). Returns `false` if `deadline` expired (after recording
-    /// [`WatchViolationKind::SearchBudgetExhausted`]).
+    /// R9 P1-2 / R10 P1-2: rejects a final quorum List that still holds a
+    /// version whose unbroken incarnation cannot coexist with a definite Delete
+    /// acknowledged before that List. Returns `false` if `deadline` expired
+    /// (after recording [`WatchViolationKind::SearchBudgetExhausted`]).
     #[allow(clippy::too_many_arguments)]
     fn check_post_fence_deletes_reflected(
         &self,
-        ops: &[Operation<KvInput, KvOutput>],
         summaries: &[StreamSummary],
         committed_deletes: &[CommittedDelete],
+        mutations: &[CrudMutation],
+        initial_rv: u64,
+        initial_live: &BTreeMap<String, LiveEntry>,
         final_rv: u64,
         final_live: &BTreeMap<String, LiveEntry>,
         final_list_call_ns: u64,
+        final_list_return_ns: Option<u64>,
+        pre_call_evidence: &[(u64, u64)],
         deadline: Option<Instant>,
         violations: &mut Vec<WatchViolation>,
     ) -> bool {
         let wid = summaries.first().map_or(0, |s| s.watch_id);
-        let timed_out = |violations: &mut Vec<WatchViolation>| {
-            violations.push(WatchViolation {
-                kind: WatchViolationKind::SearchBudgetExhausted,
-                watch_id: wid,
-                event_index: None,
-                key: None,
-                rv: Some(final_rv),
-                message: "watch validation exceeded checker timeout".to_owned(),
-            });
-            false
-        };
+        if deadline_expired(deadline) {
+            push_search_timeout(violations, wid, Some(final_rv));
+            return false;
+        }
         let relevant: Vec<&CommittedDelete> = committed_deletes
             .iter()
             .filter(|d| {
@@ -2601,71 +2678,47 @@ impl WatchValidator {
         if relevant.is_empty() {
             return true;
         }
-        // `(time, rv)`: the cluster had provably reached `rv` by `time`.
-        let mut evidence: Vec<(u64, u64)> = Vec::new();
-        if self.config.check_realtime_causality {
-            for (op_idx, op) in ops.iter().enumerate() {
-                if (op_idx & 255) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
-                    return timed_out(violations);
-                }
-                if op.return_ == 0 {
-                    continue;
-                }
-                let rv = match &op.output {
-                    KvOutput::Created { rv }
-                    | KvOutput::Updated { rv }
-                    | KvOutput::Found { rv, .. }
-                    | KvOutput::Deleted {
-                        prev_rv: Some(rv), ..
-                    } => *rv,
-                    KvOutput::ListOk { list_rv, .. } => *list_rv,
-                    _ => continue,
-                };
-                if rv > 0 {
-                    evidence.push((op.return_, rv));
-                }
+        let relevant_keys: BTreeSet<&str> = relevant.iter().map(|d| d.key.as_str()).collect();
+        let mut writers_by_key: HashMap<&str, Vec<&CrudMutation>> = HashMap::new();
+        for (m_idx, m) in mutations.iter().enumerate() {
+            if (m_idx & 255) == 0 && deadline_expired(deadline) {
+                push_search_timeout(violations, wid, Some(final_rv));
+                return false;
             }
-            for s in summaries {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return timed_out(violations);
-                }
-                evidence.extend(
-                    s.live_events
-                        .iter()
-                        .filter(|ev| ev.recv_ns > 0 && ev.rv > 0)
-                        .map(|ev| (ev.recv_ns, ev.rv)),
-                );
-                evidence.extend(s.bookmark_floors.iter().copied());
-                if let (Some(t), Some(rv)) = (s.watchlist_end_recv_ns, s.watchlist_end_rv) {
-                    if t > 0 {
-                        evidence.push((t, rv));
-                    }
-                }
-            }
-            evidence.sort_unstable();
-            let mut running = 0u64;
-            for entry in &mut evidence {
-                running = running.max(entry.1);
-                entry.1 = running;
+            if matches!(m.kind, WatchEventKind::Added | WatchEventKind::Modified)
+                && relevant_keys.contains(m.key.as_str())
+            {
+                writers_by_key.entry(m.key.as_str()).or_default().push(m);
             }
         }
+        let mut birth_memos: HashMap<&str, BTreeMap<u64, u64>> = HashMap::new();
         for (d_idx, d) in relevant.into_iter().enumerate() {
-            if (d_idx & 63) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return timed_out(violations);
+            if (d_idx & 63) == 0 && deadline_expired(deadline) {
+                push_search_timeout(violations, wid, Some(final_rv));
+                return false;
             }
             let Some(fin) = final_live.get(&d.key) else {
                 continue;
             };
-            // Largest RV committed strictly before the Delete was invoked.
-            let pos = evidence.partition_point(|&(t, _)| t < d.call_ns);
-            let reached = pos
-                .checked_sub(1)
-                .and_then(|p| evidence.get(p))
-                .map_or(0, |&(_, rv)| rv);
+            let reached = rv_reached_before(pre_call_evidence, d.call_ns);
             let floor = reached
+                .max(initial_rv)
                 .max(d.prev_rv.unwrap_or(0))
                 .max(d.precondition_rv.unwrap_or(0));
-            if floor > 0 && fin.rv <= floor {
+            let writers = writers_by_key
+                .get(d.key.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            let memo = birth_memos.entry(d.key.as_str()).or_default();
+            let birth_rv = incarnation_birth_rv(
+                &d.key,
+                fin.rv,
+                Some(fin.value.as_str()),
+                initial_live,
+                writers,
+                final_list_return_ns,
+                memo,
+            );
+            if birth_rv <= floor.saturating_add(1) {
                 violations.push(WatchViolation {
                     kind: WatchViolationKind::FinalStateMismatch,
                     watch_id: wid,
@@ -2673,7 +2726,7 @@ impl WatchValidator {
                     key: Some(d.key.clone()),
                     rv: Some(final_rv),
                     message: format!(
-                        "definite DELETE of {:?} (call={}ns, return={}ns) committed above rv={floor} and by final List call {final_list_call_ns}ns, yet final quorum List at rv={final_rv} still holds {:?}@{}",
+                        "definite DELETE of {:?} (call={}ns, return={}ns) committed above rv={floor} and by final List call {final_list_call_ns}ns, yet final quorum List at rv={final_rv} still holds {:?}@{} (continuously live since rv={birth_rv})",
                         d.key, d.call_ns, d.return_ns, fin.value, fin.rv
                     ),
                 });
@@ -2959,6 +3012,11 @@ impl WatchValidator {
     )]
     fn late_commits_explain_final_state(
         &self,
+        effective_start_rv: u64,
+        initial_rv: u64,
+        watchlist_end_recv_ns: Option<u64>,
+        live_events: &[LiveWatchEvent],
+        pre_call_evidence: &[(u64, u64)],
         max_rv: u64,
         final_rv: u64,
         reconstructed: &BTreeMap<String, LiveEntry>,
@@ -2980,7 +3038,7 @@ impl WatchValidator {
         event_adj: &mut Vec<(usize, Vec<usize>)>,
         matched_by_mut: &mut [Option<usize>],
     ) -> LateChainOutcome {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if deadline_expired(deadline) {
             return LateChainOutcome::BudgetExhausted;
         }
         for (k, fin_entry) in final_live {
@@ -3011,15 +3069,18 @@ impl WatchValidator {
             .unwrap_or(0);
 
         // Identify mandatory commits in `(max_rv, rv_cap]` and their occupied
-        // revisions (R7 P1-6, R8 P1-2, R8 P1-3):
+        // revisions (R7 P1-6, R8 P1-2, R8 P1-3, R10 P1-2):
         //  - Every definite Create/Update with singleton RV in `(max_rv, rv_cap]`
         //  - Every read-confirmed Unknown write RV in `(max_rv, rv_cap]` (matched
         //    per `(key, value)` so a definite write on another key never masks a
         //    conflicting duplicate RV assignment!)
-        //  - Every definite Delete proven strictly inside `(max_rv, rv_cap]` by
-        //    predecessor RV, live survivor version at `max_rv`, or real-time
-        //    invocation after `max_rv` and acknowledgement before final List.
+        //  - Every definite Delete acknowledged before the final List whose
+        //    timing/predecessor places it after `max_rv`, OR whose timing places
+        //    it after `effective_start_rv` with no compatible `DELETED` event in
+        //    `live_events` (or more such Deletes than distinct compatible events).
         let mut mandatory_muts_by_key: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut stream_or_late_deletes_by_key: BTreeMap<&str, Vec<(usize, Vec<usize>)>> =
+            BTreeMap::new();
         let mut mandatory_read_confirmed_by_key: BTreeMap<&str, Vec<(String, u64)>> =
             BTreeMap::new();
         let mut definite_mandatory_rvs: BTreeMap<u64, (&str, Option<&str>)> = BTreeMap::new();
@@ -3039,20 +3100,55 @@ impl WatchValidator {
                             .push(m_idx);
                     }
                 } else if m.kind == WatchEventKind::Deleted {
+                    let before_final =
+                        final_list_call_ns.is_some_and(|fc| m.return_ns > 0 && m.return_ns < fc);
+                    if !before_final {
+                        continue;
+                    }
+                    let del_floor = rv_reached_before(pre_call_evidence, m.call_ns)
+                        .max(initial_rv)
+                        .max(m.expected_prev_rv.unwrap_or(0));
                     let after_fence = m.expected_prev_rv.is_some_and(|pr| pr > max_rv)
                         || m.expected_prev_rv.is_some_and(|pr| {
                             reconstructed.get(&m.key).is_some_and(|e| e.rv == pr)
                         })
+                        || del_floor >= max_rv
                         || (self.config.check_realtime_causality
                             && m.call_ns > 0
                             && min_time_at_or_above_max_rv.is_some_and(|t| m.call_ns > t));
-                    let before_final =
-                        final_list_call_ns.is_some_and(|fc| m.return_ns > 0 && m.return_ns < fc);
-                    if after_fence && before_final {
+                    if after_fence {
                         mandatory_muts_by_key
                             .entry(m.key.as_str())
                             .or_default()
                             .push(m_idx);
+                    } else {
+                        let after_stream_start = effective_start_rv <= initial_rv
+                            || del_floor >= effective_start_rv
+                            || watchlist_end_recv_ns.is_some_and(|t| t > 0 && m.call_ns > t);
+                        if after_stream_start {
+                            let compat_events: Vec<usize> = event_adj
+                                .iter()
+                                .filter_map(|(ev_pos, cands)| {
+                                    if !cands.contains(&m_idx) {
+                                        return None;
+                                    }
+                                    let ev = live_events.get(*ev_pos)?;
+                                    (ev.kind == WatchEventKind::Deleted && ev.rv > del_floor)
+                                        .then_some(*ev_pos)
+                                })
+                                .collect();
+                            if compat_events.is_empty() {
+                                mandatory_muts_by_key
+                                    .entry(m.key.as_str())
+                                    .or_default()
+                                    .push(m_idx);
+                            } else {
+                                stream_or_late_deletes_by_key
+                                    .entry(m.key.as_str())
+                                    .or_default()
+                                    .push((m_idx, compat_events));
+                            }
+                        }
                     }
                 }
             }
@@ -3082,6 +3178,15 @@ impl WatchValidator {
             }
         }
 
+        let mut stream_delete_deficits: BTreeMap<&str, usize> = BTreeMap::new();
+        for (&key, dels) in &stream_or_late_deletes_by_key {
+            let matched = max_bipartite_match_count(dels, live_events.len());
+            let deficit = dels.len().saturating_sub(matched);
+            if deficit > 0 {
+                stream_delete_deficits.insert(key, deficit);
+            }
+        }
+
         let search_keys: BTreeSet<&str> = reconstructed
             .keys()
             .filter(|k| !final_live.contains_key(*k))
@@ -3094,6 +3199,7 @@ impl WatchValidator {
             )
             .chain(mandatory_muts_by_key.keys().copied())
             .chain(mandatory_read_confirmed_by_key.keys().copied())
+            .chain(stream_delete_deficits.keys().copied())
             .collect();
         if search_keys.is_empty() {
             return LateChainOutcome::Found;
@@ -3132,6 +3238,10 @@ impl WatchValidator {
             let mandatory_read_confirmed = mandatory_read_confirmed_by_key
                 .remove(key)
                 .unwrap_or_default();
+            let stream_or_late_deletes = stream_or_late_deletes_by_key
+                .remove(key)
+                .unwrap_or_default();
+            let delete_deficit = stream_delete_deficits.get(key).copied().unwrap_or(0);
             if mandatory_muts
                 .iter()
                 .any(|m_idx| !candidates.contains(m_idx))
@@ -3149,7 +3259,7 @@ impl WatchValidator {
             let target = final_live.get(key);
             let state_changed = reconstructed.get(key) != target;
             let min_links = usize::from(state_changed)
-                .max(mandatory_muts.len() + mandatory_read_confirmed.len())
+                .max(mandatory_muts.len() + mandatory_read_confirmed.len() + delete_deficit)
                 .max(1);
             total_min_links += min_links;
             specs.push(KeySearchSpec {
@@ -3158,6 +3268,7 @@ impl WatchValidator {
                 candidates,
                 mandatory_muts,
                 mandatory_read_confirmed,
+                stream_or_late_deletes,
                 min_links,
             });
         }
@@ -3179,6 +3290,7 @@ impl WatchValidator {
             budget_exhausted: false,
             event_adj,
             matched_by_mut,
+            num_live_events: live_events.len(),
         };
         let first_survivor = search.specs[0].survivor;
         let mut links = Vec::new();
@@ -3379,6 +3491,202 @@ impl WatchValidator {
     }
 }
 
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+fn push_search_timeout(violations: &mut Vec<WatchViolation>, watch_id: usize, rv: Option<u64>) {
+    violations.push(WatchViolation {
+        kind: WatchViolationKind::SearchBudgetExhausted,
+        watch_id,
+        event_index: None,
+        key: None,
+        rv,
+        message: "watch validation exceeded checker timeout".to_owned(),
+    });
+}
+
+fn build_pre_call_rv_evidence(
+    ops: &[Operation<KvInput, KvOutput>],
+    summaries: &[StreamSummary],
+    check_realtime_causality: bool,
+    deadline: Option<Instant>,
+) -> Option<Vec<(u64, u64)>> {
+    let mut evidence: Vec<(u64, u64)> = Vec::new();
+    if !check_realtime_causality {
+        return Some(evidence);
+    }
+    for (op_idx, op) in ops.iter().enumerate() {
+        if (op_idx & 255) == 0 && deadline_expired(deadline) {
+            return None;
+        }
+        if op.return_ == 0 {
+            continue;
+        }
+        let rv = match &op.output {
+            KvOutput::Created { rv }
+            | KvOutput::Updated { rv }
+            | KvOutput::Found { rv, .. }
+            | KvOutput::Deleted {
+                prev_rv: Some(rv), ..
+            } => *rv,
+            KvOutput::ListOk { list_rv, .. } => *list_rv,
+            _ => continue,
+        };
+        if rv > 0 {
+            evidence.push((op.return_, rv));
+        }
+    }
+    for s in summaries {
+        if deadline_expired(deadline) {
+            return None;
+        }
+        for (ev_idx, ev) in s.live_events.iter().enumerate() {
+            if (ev_idx & 255) == 0 && deadline_expired(deadline) {
+                return None;
+            }
+            if ev.recv_ns > 0 && ev.rv > 0 {
+                evidence.push((ev.recv_ns, ev.rv));
+            }
+        }
+        evidence.extend(s.bookmark_floors.iter().copied());
+        if let (Some(t), Some(rv)) = (s.watchlist_end_recv_ns, s.watchlist_end_rv) {
+            if t > 0 {
+                evidence.push((t, rv));
+            }
+        }
+    }
+    evidence.sort_unstable();
+    let mut running = 0u64;
+    for entry in &mut evidence {
+        running = running.max(entry.1);
+        entry.1 = running;
+    }
+    Some(evidence)
+}
+
+fn rv_reached_before(evidence: &[(u64, u64)], call_ns: u64) -> u64 {
+    if evidence.is_empty() || call_ns == 0 {
+        return 0;
+    }
+    let pos = evidence.partition_point(|&(t, _)| t < call_ns);
+    pos.checked_sub(1)
+        .and_then(|p| evidence.get(p))
+        .map_or(0, |&(_, rv)| rv)
+}
+
+/// Latest possible revision at which the incarnation carrying `key` at
+/// `target_rv` could have been born (by a `Create` or at baseline).
+///
+/// Walks backward through `Modified` (CAS `Update`) preconditions whenever
+/// every admissible mutation that could have produced `(key, target_rv)` is a
+/// `Modified` update with a known `expected_prev_rv < target_rv`.
+fn incarnation_birth_rv(
+    key: &str,
+    target_rv: u64,
+    target_val: Option<&str>,
+    initial_live: &BTreeMap<String, LiveEntry>,
+    writers: &[&CrudMutation],
+    final_list_return_ns: Option<u64>,
+    memo: &mut BTreeMap<u64, u64>,
+) -> u64 {
+    if target_val.is_none() {
+        if let Some(&cached) = memo.get(&target_rv) {
+            return cached;
+        }
+    }
+    if initial_live
+        .get(key)
+        .is_some_and(|e| e.rv == target_rv && target_val.is_none_or(|v| e.value == v))
+    {
+        if target_val.is_none() {
+            memo.insert(target_rv, target_rv);
+        }
+        return target_rv;
+    }
+    // A definite mutation with singleton `target_rv` uniquely owns that RV.
+    let definite_owner = writers
+        .iter()
+        .copied()
+        .find(|m| m.definite && m.singleton_rv() == Some(target_rv));
+    let mut prev_rvs: Vec<u64> = Vec::new();
+    let mut saw_any = false;
+    let mut could_be_born_here = false;
+    let mut inspect = |m: &CrudMutation| {
+        if !final_list_return_ns.is_none_or(|t| m.call_ns <= t) {
+            return;
+        }
+        if let Some(val) = target_val {
+            if m.value.as_deref() != Some(val) {
+                return;
+            }
+        }
+        if m.allowed_rvs
+            .as_ref()
+            .is_some_and(|rvs| !rvs.contains(&target_rv))
+        {
+            return;
+        }
+        saw_any = true;
+        match m.kind {
+            WatchEventKind::Added => {
+                could_be_born_here = true;
+            }
+            WatchEventKind::Modified => {
+                if let Some(pr) = m.expected_prev_rv.filter(|&pr| pr < target_rv) {
+                    if !prev_rvs.contains(&pr) {
+                        prev_rvs.push(pr);
+                    }
+                } else {
+                    could_be_born_here = true;
+                }
+            }
+            _ => {}
+        }
+    };
+    if let Some(owner) = definite_owner {
+        inspect(owner);
+    } else {
+        for &m in writers {
+            inspect(m);
+        }
+    }
+    let result = if !saw_any || could_be_born_here || prev_rvs.is_empty() {
+        target_rv
+    } else {
+        let mut latest_birth = 0u64;
+        for pr in prev_rvs {
+            let b = incarnation_birth_rv(
+                key,
+                pr,
+                None,
+                initial_live,
+                writers,
+                final_list_return_ns,
+                memo,
+            );
+            latest_birth = latest_birth.max(b);
+        }
+        latest_birth
+    };
+    if target_val.is_none() {
+        memo.insert(target_rv, result);
+    }
+    result
+}
+
+fn max_bipartite_match_count(adj: &[(usize, Vec<usize>)], num_targets: usize) -> usize {
+    let mut matched_by_target: Vec<Option<usize>> = vec![None; num_targets];
+    let mut count = 0usize;
+    for idx in 0..adj.len() {
+        let mut seen = vec![false; num_targets];
+        if augment_match(idx, adj, &mut matched_by_target, &mut seen) {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn bm_floor_before(global_bm_floor: &[(u64, u64)], call_ns: u64) -> u64 {
     if global_bm_floor.is_empty() || call_ns == 0 {
         return 0;
@@ -3493,6 +3801,7 @@ struct KeySearchSpec<'a> {
     candidates: Vec<usize>,
     mandatory_muts: Vec<usize>,
     mandatory_read_confirmed: Vec<(String, u64)>,
+    stream_or_late_deletes: Vec<(usize, Vec<usize>)>,
     min_links: usize,
 }
 
@@ -3583,6 +3892,7 @@ struct JointLateSearch<'a> {
     budget_exhausted: bool,
     event_adj: &'a mut Vec<(usize, Vec<usize>)>,
     matched_by_mut: &'a mut [Option<usize>],
+    num_live_events: usize,
 }
 
 impl<'a> JointLateSearch<'a> {
@@ -3636,7 +3946,20 @@ impl<'a> JointLateSearch<'a> {
             return LateChainOutcome::BudgetExhausted;
         }
         let target = self.specs[key_idx].target;
+        let stream_deletes_ok = if self.specs[key_idx].stream_or_late_deletes.is_empty() {
+            true
+        } else {
+            let remaining: Vec<(usize, Vec<usize>)> = self.specs[key_idx]
+                .stream_or_late_deletes
+                .iter()
+                .filter(|(m_idx, _)| !self.used_mut[*m_idx])
+                .cloned()
+                .collect();
+            remaining.is_empty()
+                || max_bipartite_match_count(&remaining, self.num_live_events) == remaining.len()
+        };
         let mandatory_ok = key_links.len() >= self.specs[key_idx].min_links
+            && stream_deletes_ok
             && self.specs[key_idx]
                 .mandatory_muts
                 .iter()
@@ -7885,5 +8208,419 @@ mod tests {
                 "only a budget timeout may fail this valid history: {errs:?}"
             );
         }
+    }
+
+    // R10 P1-2: a successful CAS Update `x@2 -> x@6` overlapping a status-only
+    // Delete of `x` (after fence RV 5), followed by watch delivery of the
+    // update + bookmark 8 and a final quorum List at RV 9 still containing
+    // `x@6`, has no valid ordering without an intervening Create and MUST be
+    // rejected; a valid delete-then-recreate control MUST pass.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_p1_2_standalone_watch_rejects_dropped_overlapping_status_delete_and_allows_recreate() {
+        let initial: BTreeMap<String, LiveEntry> = BTreeMap::from([(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v0".to_owned(),
+                rv: 2,
+            },
+        )]);
+        let drain = LiveEntry {
+            value: "d".to_owned(),
+            rv: 5,
+        };
+        let stream_bad = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 4,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: vec![
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("drain".to_owned()),
+                    value: Some("d".to_owned()),
+                    rv: 5,
+                    recv_ns: 12,
+                    ..Default::default()
+                },
+                // Watch delivers the CAS update AFTER the status-only Delete returned.
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Modified,
+                    key: Some("x".to_owned()),
+                    value: Some("v1".to_owned()),
+                    rv: 6,
+                    recv_ns: 26,
+                    ..Default::default()
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Bookmark,
+                    rv: 8,
+                    recv_ns: 27,
+                    ..Default::default()
+                },
+            ],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+        let final_bad = BTreeMap::from([
+            ("drain".to_owned(), drain.clone()),
+            (
+                "x".to_owned(),
+                LiveEntry {
+                    value: "v1".to_owned(),
+                    rv: 6,
+                },
+            ),
+        ]);
+        let ops_bad = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 5 },
+                return_: 15,
+            },
+            Operation {
+                id: 1,
+                client_id: 1,
+                input: KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 2,
+                    value: "v1".to_owned(),
+                },
+                call: 18,
+                output: KvOutput::Updated { rv: 6 },
+                return_: 28,
+            },
+            Operation {
+                id: 2,
+                client_id: 2,
+                input: KvInput::Delete {
+                    key: "x".to_owned(),
+                    precondition_rv: None,
+                },
+                call: 20,
+                output: KvOutput::Deleted {
+                    prev_rv: None,
+                    prev_value: None,
+                },
+                return_: 25,
+            },
+            Operation {
+                id: 3,
+                client_id: 0,
+                input: KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                call: 30,
+                output: KvOutput::ListOk {
+                    list_rv: 9,
+                    items: final_bad.clone(),
+                },
+                return_: 35,
+            },
+        ];
+
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&stream_bad),
+                &ops_bad,
+                4,
+                &initial,
+                9,
+                &final_bad,
+            )
+            .expect_err("overlapping status-only Delete + CAS x@2->x@6 cannot leave x@6 in final List at rv=9");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+
+        // Even with zero watch streams, the unbroken CAS lineage x@2 -> x@6
+        // leaves no revision for the post-fence Delete.
+        let errs_no_watch = WatchValidator::default()
+            .validate_with_baseline(&[], &ops_bad, 4, &initial, 9, &final_bad)
+            .expect_err("zero-stream validation must also reject dropped post-fence Delete");
+        assert!(
+            errs_no_watch
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch with zero streams, got {errs_no_watch:?}"
+        );
+
+        // Valid control 1: Delete at rv=6, then Create x=v1@7 (both seen by watch
+        // before bookmark 8), final quorum List at rv=9 holds x=v1@7.
+        let stream_recreate_in_watch = WatchStreamRecord {
+            events: vec![
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("drain".to_owned()),
+                    value: Some("d".to_owned()),
+                    rv: 5,
+                    recv_ns: 12,
+                    ..Default::default()
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Deleted,
+                    key: Some("x".to_owned()),
+                    value: Some("v0".to_owned()),
+                    rv: 6,
+                    recv_ns: 24,
+                    ..Default::default()
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("x".to_owned()),
+                    value: Some("v1".to_owned()),
+                    rv: 7,
+                    recv_ns: 26,
+                    ..Default::default()
+                },
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Bookmark,
+                    rv: 8,
+                    recv_ns: 27,
+                    ..Default::default()
+                },
+            ],
+            ..stream_bad.clone()
+        };
+        let final_recreate_in_watch = BTreeMap::from([
+            ("drain".to_owned(), drain.clone()),
+            (
+                "x".to_owned(),
+                LiveEntry {
+                    value: "v1".to_owned(),
+                    rv: 7,
+                },
+            ),
+        ]);
+        let ops_recreate_in_watch = vec![
+            ops_bad[0].clone(),
+            ops_bad[2].clone(),
+            Operation {
+                id: 4,
+                client_id: 1,
+                input: KvInput::Create {
+                    key: "x".to_owned(),
+                    value: "v1".to_owned(),
+                },
+                call: 21,
+                output: KvOutput::Created { rv: 7 },
+                return_: 28,
+            },
+            Operation {
+                id: 5,
+                client_id: 0,
+                input: KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                call: 30,
+                output: KvOutput::ListOk {
+                    list_rv: 9,
+                    items: final_recreate_in_watch.clone(),
+                },
+                return_: 35,
+            },
+        ];
+        let res_in_watch = WatchValidator::default().validate_with_baseline(
+            &[stream_recreate_in_watch],
+            &ops_recreate_in_watch,
+            4,
+            &initial,
+            9,
+            &final_recreate_in_watch,
+        );
+        assert!(
+            res_in_watch.is_ok(),
+            "valid delete-then-recreate in watch window must pass: {res_in_watch:?}"
+        );
+
+        // Valid control 2: CAS Update x@2->x@6 + bookmark 8 in watch, then
+        // overlapping status-only Delete commits at rv=9 and Create x=v2@10
+        // commits before final quorum List at rv=10.
+        let final_recreate_late = BTreeMap::from([
+            ("drain".to_owned(), drain),
+            (
+                "x".to_owned(),
+                LiveEntry {
+                    value: "v2".to_owned(),
+                    rv: 10,
+                },
+            ),
+        ]);
+        let ops_recreate_late = vec![
+            ops_bad[0].clone(),
+            ops_bad[1].clone(),
+            ops_bad[2].clone(),
+            Operation {
+                id: 4,
+                client_id: 3,
+                input: KvInput::Create {
+                    key: "x".to_owned(),
+                    value: "v2".to_owned(),
+                },
+                call: 26,
+                output: KvOutput::Created { rv: 10 },
+                return_: 29,
+            },
+            Operation {
+                id: 5,
+                client_id: 0,
+                input: KvInput::List {
+                    mode: ListRvMode::Quorum,
+                },
+                call: 30,
+                output: KvOutput::ListOk {
+                    list_rv: 10,
+                    items: final_recreate_late.clone(),
+                },
+                return_: 35,
+            },
+        ];
+        let res_late = WatchValidator::default().validate_with_baseline(
+            &[stream_bad],
+            &ops_recreate_late,
+            4,
+            &initial,
+            10,
+            &final_recreate_late,
+        );
+        assert!(
+            res_late.is_ok(),
+            "valid post-bookmark delete-then-recreate must pass: {res_late:?}"
+        );
+    }
+
+    // R10 P1-3: with zero streams and an already-expired deadline, a large
+    // single-pair history (plus a large List) must report SearchBudgetExhausted
+    // immediately instead of building both CRUD indexes; and an active tight
+    // budget inside the per-pair RV loop must also terminate promptly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_p1_3_crud_indexing_large_single_pair_respects_expired_budget() {
+        let n = 10_000usize;
+        let initial: BTreeMap<String, LiveEntry> = BTreeMap::from([(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v0".to_owned(),
+                rv: 1,
+            },
+        )]);
+        let mut ops = Vec::with_capacity(2 * n + 1);
+        for i in 0..n {
+            ops.push(Operation {
+                id: i,
+                client_id: 0,
+                input: KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 1,
+                    value: "v".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Unknown {
+                    detail: "timeout".to_owned(),
+                },
+                return_: 20,
+            });
+        }
+        for i in 0..n {
+            ops.push(r9_get(n + i, "x", "v", (i as u64) + 2, 30 + (i as u64)));
+        }
+        let mut big_items = BTreeMap::new();
+        for i in 0..n {
+            big_items.insert(
+                format!("k{i}"),
+                LiveEntry {
+                    value: "v".to_owned(),
+                    rv: (i as u64) + 2,
+                },
+            );
+        }
+        ops.push(Operation {
+            id: 2 * n,
+            client_id: 0,
+            input: KvInput::List {
+                mode: ListRvMode::Any,
+            },
+            call: 50,
+            output: KvOutput::ListOk {
+                list_rv: (n as u64) + 2,
+                items: big_items,
+            },
+            return_: 60,
+        });
+
+        // 1. Zero streams + already-expired deadline: must return immediately
+        //    with SearchBudgetExhausted without building CRUD indexes.
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let started = Instant::now();
+        let errs = WatchValidator::default()
+            .validate_with_context(
+                &[],
+                &ops,
+                1,
+                &initial,
+                0,
+                &BTreeMap::new(),
+                WatchValidationContext {
+                    deadline: Some(expired),
+                    ..WatchValidationContext::default()
+                },
+            )
+            .expect_err("expired deadline with zero streams must report SearchBudgetExhausted");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "already-expired deadline overran indexing: elapsed={elapsed:?}"
+        );
+        assert!(
+            errs.iter()
+                .all(|e| e.kind == WatchViolationKind::SearchBudgetExhausted)
+                && !errs.is_empty(),
+            "expected only SearchBudgetExhausted, got {errs:?}"
+        );
+
+        // 2. Direct validate_against_crud entry with already-expired deadline
+        //    also exits immediately before indexing any op or RV.
+        let started_direct = Instant::now();
+        let mut direct_violations = Vec::new();
+        let verified = WatchValidator::default().validate_against_crud(
+            &[],
+            &ops,
+            1,
+            &initial,
+            0,
+            &BTreeMap::new(),
+            WatchValidationContext {
+                deadline: Some(expired),
+                ..WatchValidationContext::default()
+            },
+            &BTreeSet::new(),
+            &mut direct_violations,
+        );
+        let elapsed_direct = started_direct.elapsed();
+        assert_eq!(verified, 0);
+        assert!(
+            elapsed_direct < std::time::Duration::from_millis(20),
+            "validate_against_crud overran already-expired deadline: elapsed={elapsed_direct:?}"
+        );
+        assert!(
+            direct_violations
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::SearchBudgetExhausted),
+            "expected SearchBudgetExhausted from validate_against_crud, got {direct_violations:?}"
+        );
     }
 }

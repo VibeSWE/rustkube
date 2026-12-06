@@ -418,7 +418,13 @@ impl KvState {
 
     /// Pins a pending key's unknown commit RV to `exact_rv`, updating `live`,
     /// `rev`, and (when enabled) the snapshot chain consistently.
-    fn pin_pending_key(&mut self, key: &str, exact_rv: u64, track_snapshots: bool) -> bool {
+    fn pin_pending_key(
+        &mut self,
+        key: &str,
+        exact_rv: u64,
+        track_snapshots: bool,
+        first_mutation_idx: usize,
+    ) -> bool {
         let Some((lo, hi, snap_idx)) = self.pending_rv_bounds.remove(key) else {
             return self.live.get(key).is_some_and(|e| e.rv == exact_rv);
         };
@@ -439,15 +445,14 @@ impl KvState {
                 if let Some(target_snap) = chain.get_mut(si) {
                     target_snap.rev_lo = target_snap.rev_lo.max(exact_rv);
                     target_snap.rev_hi = target_snap.rev_hi.min(exact_rv);
+                    if target_snap.rev_lo > target_snap.rev_hi {
+                        return false;
+                    }
                 }
                 rewrite_placeholder_rv(&mut chain, si, key, lo, &old_val, exact_rv);
-                if !propagate_snapshot_bounds(&mut chain) {
+                if !self.apply_snapshot_chain(chain, first_mutation_idx) {
                     return false;
                 }
-                if let Some(last) = chain.last() {
-                    self.rev = self.rev.max(last.rev_lo);
-                }
-                self.snapshots = Arc::new(chain);
             }
         }
         true
@@ -463,12 +468,13 @@ impl KvState {
         new_lo: u64,
         new_hi: u64,
         track_snapshots: bool,
+        first_mutation_idx: usize,
     ) -> bool {
         if new_lo > new_hi {
             return false;
         }
         if new_lo == new_hi {
-            return self.pin_pending_key(key, new_lo, track_snapshots);
+            return self.pin_pending_key(key, new_lo, track_snapshots, first_mutation_idx);
         }
         let Some(&(lo, hi, snap_idx)) = self.pending_rv_bounds.get(key) else {
             return false;
@@ -482,27 +488,26 @@ impl KvState {
         let old_val = entry.value.clone();
         entry.rv = new_lo;
         self.rev = self.rev.max(new_lo);
+        self.pending_rv_bounds
+            .insert(key.to_owned(), (new_lo, new_hi, snap_idx));
         if track_snapshots {
             if let Some(si) = snap_idx {
                 let mut chain = (*self.snapshots).clone();
                 if let Some(target_snap) = chain.get_mut(si) {
                     target_snap.rev_lo = target_snap.rev_lo.max(new_lo);
                     target_snap.rev_hi = target_snap.rev_hi.min(new_hi);
+                    if target_snap.rev_lo > target_snap.rev_hi {
+                        return false;
+                    }
                 }
                 if new_lo != lo {
                     rewrite_placeholder_rv(&mut chain, si, key, lo, &old_val, new_lo);
                 }
-                if !propagate_snapshot_bounds(&mut chain) {
+                if !self.apply_snapshot_chain(chain, first_mutation_idx) {
                     return false;
                 }
-                if let Some(last) = chain.last() {
-                    self.rev = self.rev.max(last.rev_lo);
-                }
-                self.snapshots = Arc::new(chain);
             }
         }
-        self.pending_rv_bounds
-            .insert(key.to_owned(), (new_lo, new_hi, snap_idx));
         true
     }
 
@@ -554,27 +559,15 @@ impl KvState {
         self.tighten_snapshot_bounds(snap_idx, min_rv, u64::MAX, first_mutation_idx)
     }
 
-    /// Narrows `snapshots[snap_idx]` to `[min_rv, max_rv]` (intersected with
-    /// its current bounds) and resynchronizes the branch (see
-    /// [`Self::enforce_snapshot_min_rv`]).
-    fn tighten_snapshot_bounds(
+    /// Propagates strict monotonic revision bounds across `chain` and
+    /// synchronizes `pending_rv_bounds`, `live`, `rev`, and every historical
+    /// hidden-write placeholder (R8 P0-1, R9 P0-1, R10 P0-1).
+    fn apply_snapshot_chain(
         &mut self,
-        snap_idx: usize,
-        min_rv: u64,
-        max_rv: u64,
+        mut chain: Vec<SnapshotEntry>,
         first_mutation_idx: usize,
     ) -> bool {
-        let mut chain = (*self.snapshots).clone();
-        let Some(target) = chain.get_mut(snap_idx) else {
-            return false;
-        };
-        if target.rev_lo < min_rv {
-            target.rev_lo = min_rv;
-        }
-        if target.rev_hi > max_rv {
-            target.rev_hi = max_rv;
-        }
-        if target.rev_lo > target.rev_hi || !propagate_snapshot_bounds(&mut chain) {
+        if !propagate_snapshot_bounds(&mut chain) {
             return false;
         }
         let mut newly_pinned = Vec::new();
@@ -604,9 +597,9 @@ impl KvState {
         for key in newly_pinned {
             self.pending_rv_bounds.remove(&key);
         }
-        // R9 P0-1: a hidden write whose key is no longer pending (e.g. an
-        // unguarded Delete dropped it) still owns the placeholder RV its
-        // snapshots carry; it must follow the tightened commit bound too.
+        // R9 P0-1 / R10 P0-1: a hidden write whose key is no longer pending
+        // (e.g. an unguarded Delete dropped it) still owns the placeholder RV
+        // its snapshots carry; it must follow the tightened commit bound too.
         resync_hidden_placeholders(&mut chain, &mut self.live, first_mutation_idx);
         if let Some(last) = chain.last() {
             self.rev = self.rev.max(last.rev_lo);
@@ -615,9 +608,40 @@ impl KvState {
         true
     }
 
+    /// Narrows `snapshots[snap_idx]` to `[min_rv, max_rv]` (intersected with
+    /// its current bounds) and resynchronizes the branch (see
+    /// [`Self::enforce_snapshot_min_rv`]).
+    fn tighten_snapshot_bounds(
+        &mut self,
+        snap_idx: usize,
+        min_rv: u64,
+        max_rv: u64,
+        first_mutation_idx: usize,
+    ) -> bool {
+        let mut chain = (*self.snapshots).clone();
+        let Some(target) = chain.get_mut(snap_idx) else {
+            return false;
+        };
+        if target.rev_lo < min_rv {
+            target.rev_lo = min_rv;
+        }
+        if target.rev_hi > max_rv {
+            target.rev_hi = max_rv;
+        }
+        if target.rev_lo > target.rev_hi {
+            return false;
+        }
+        self.apply_snapshot_chain(chain, first_mutation_idx)
+    }
+
     /// Tightens the latest snapshot's upper bound to `<= observed_rv` (e.g. on
     /// a quorum `List` proving all prior mutations committed by `observed_rv`).
-    fn cap_latest_snapshot_hi(&mut self, observed_rv: u64, track_snapshots: bool) -> bool {
+    fn cap_latest_snapshot_hi(
+        &mut self,
+        observed_rv: u64,
+        track_snapshots: bool,
+        first_mutation_idx: usize,
+    ) -> bool {
         if !track_snapshots {
             return observed_rv >= self.rev;
         }
@@ -627,20 +651,56 @@ impl KvState {
                 return false;
             }
             last.rev_hi = last.rev_hi.min(observed_rv);
-            if !propagate_snapshot_bounds(&mut chain) {
+            if !self.apply_snapshot_chain(chain, first_mutation_idx) {
                 return false;
             }
-            if let Some(tail) = chain.last() {
-                self.rev = self.rev.max(tail.rev_lo).max(observed_rv);
-            }
-            self.snapshots = Arc::new(chain);
+            self.rev = self.rev.max(observed_rv);
         }
         true
     }
 
+    /// Verifies that `chain[snap_idx]` matches every entry in `items`,
+    /// enforcing each item's introducing-snapshot RV bounds (`[rev_lo, rev_hi]`
+    /// for mutation snapshots, exact RV for baseline snapshots) and collecting
+    /// any unpinned introducing snapshots that must be pinned to `obs.rv`
+    /// (R10 P0-1).
+    fn collect_snapshot_item_pins(
+        chain: &[SnapshotEntry],
+        snap_idx: usize,
+        items: &BTreeMap<String, LiveEntry>,
+        first_mutation: usize,
+    ) -> Option<Vec<(usize, u64)>> {
+        let snap = chain.get(snap_idx)?;
+        if snap.live.len() != items.len() {
+            return None;
+        }
+        let mut pins = Vec::new();
+        for (key, obs) in items {
+            let snap_entry = snap.live.get(key)?;
+            if snap_entry.value != obs.value {
+                return None;
+            }
+            let si = introducing_snapshot(chain, snap_idx, key);
+            let intro = chain.get(si)?;
+            if si < first_mutation {
+                if snap_entry.rv != obs.rv {
+                    return None;
+                }
+            } else {
+                if obs.rv < intro.rev_lo || obs.rv > intro.rev_hi {
+                    return None;
+                }
+                if intro.rev_lo != intro.rev_hi {
+                    pins.push((si, obs.rv));
+                }
+            }
+        }
+        Some(pins)
+    }
+
     /// Computes all valid successor states consistent with observing snapshot
     /// `items` at revision `target_rv`, tightening `[rev_lo, rev_hi]` intervals
-    /// consistently across the snapshot chain.
+    /// and resynchronizing pending/historical entries across the snapshot chain.
     fn match_snapshot_at(
         &self,
         target_rv: u64,
@@ -680,12 +740,13 @@ impl KvState {
             return;
         }
 
-        // Check every modeled snapshot `i` whose live map equals `items` and can
-        // consistently be active at `target_rv` (`rev(i) <= target_rv < rev(i+1)`).
+        let first_mutation = model.first_mutation_snapshot_idx();
+
+        // Check every modeled snapshot `i` whose live map matches `items`
+        // (enforcing each item's introducing-snapshot RV bounds and pinning
+        // unpinned hidden writes) and can consistently be active at `target_rv`
+        // (`rev(i) <= target_rv < rev(i+1)`).
         for (i, snap) in chain.iter().enumerate() {
-            if *snap.live != *items {
-                continue;
-            }
             if snap.rev_lo > target_rv {
                 continue;
             }
@@ -694,22 +755,36 @@ impl KvState {
                     continue;
                 }
             }
+            let Some(pins) = Self::collect_snapshot_item_pins(chain, i, items, first_mutation)
+            else {
+                continue;
+            };
             let mut next_chain = chain.clone();
             next_chain[i].rev_hi = next_chain[i].rev_hi.min(target_rv);
             if let Some(next_snap) = next_chain.get_mut(i + 1) {
                 next_snap.rev_lo = next_snap.rev_lo.max(target_rv.saturating_add(1));
             }
-            if !propagate_snapshot_bounds(&mut next_chain) {
+            let mut pins_ok = true;
+            for (si, exact_rv) in pins {
+                if let Some(intro) = next_chain.get_mut(si) {
+                    intro.rev_lo = intro.rev_lo.max(exact_rv);
+                    intro.rev_hi = intro.rev_hi.min(exact_rv);
+                    if intro.rev_lo > intro.rev_hi {
+                        pins_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !pins_ok {
                 continue;
             }
             let mut next = self.clone();
-            if let Some(tail) = next_chain.last() {
-                next.rev = next.rev.max(tail.rev_lo);
-                if i + 1 == next_chain.len() {
-                    next.rev = next.rev.max(target_rv);
-                }
+            if !next.apply_snapshot_chain(next_chain, first_mutation) {
+                continue;
             }
-            next.snapshots = Arc::new(next_chain);
+            if i + 1 == next.snapshots.len() {
+                next.rev = next.rev.max(target_rv);
+            }
             out.push(next);
         }
     }
@@ -1115,7 +1190,10 @@ impl KvModel {
         let first_mutation = self.first_mutation_snapshot_idx();
         let mut seen = BTreeSet::new();
         for (j, snap) in chain.iter().enumerate() {
-            if snap.live.get(key) != Some(target) {
+            let Some(snap_entry) = snap.live.get(key) else {
+                continue;
+            };
+            if snap_entry.value != target.value {
                 continue;
             }
             let si = introducing_snapshot(chain, j, key);
@@ -1125,7 +1203,14 @@ impl KvModel {
             let Some(intro) = chain.get(si) else {
                 continue;
             };
-            if si < first_mutation || (intro.rev_lo == intro.rev_hi && intro.rev_lo == target.rv) {
+            if si < first_mutation {
+                if snap_entry.rv == target.rv {
+                    out.push(state.clone());
+                    return;
+                }
+                continue;
+            }
+            if intro.rev_lo == intro.rev_hi && intro.rev_lo == target.rv {
                 out.push(state.clone());
                 return;
             }
@@ -1138,7 +1223,7 @@ impl KvModel {
                 .get(key)
                 .is_some_and(|&(_, _, p_si)| p_si == Some(si))
             {
-                next.pin_pending_key(key, target.rv, self.track_snapshots)
+                next.pin_pending_key(key, target.rv, self.track_snapshots, first_mutation)
             } else {
                 next.tighten_snapshot_bounds(si, target.rv, target.rv, first_mutation)
             };
@@ -1966,13 +2051,25 @@ impl KvModel {
         }
         if expected_rv > lo {
             let mut below = state.clone();
-            if below.restrict_pending_key(key, lo, expected_rv - 1, self.track_snapshots) {
+            if below.restrict_pending_key(
+                key,
+                lo,
+                expected_rv - 1,
+                self.track_snapshots,
+                self.first_mutation_snapshot_idx(),
+            ) {
                 out.push(below);
             }
         }
         if expected_rv < hi {
             let mut above = state.clone();
-            if above.restrict_pending_key(key, expected_rv + 1, hi, self.track_snapshots) {
+            if above.restrict_pending_key(
+                key,
+                expected_rv + 1,
+                hi,
+                self.track_snapshots,
+                self.first_mutation_snapshot_idx(),
+            ) {
                 out.push(above);
             }
         }
@@ -2299,7 +2396,12 @@ impl KvModel {
         match exact_prev {
             Some(rv) => {
                 !base.pending_rv_bounds.contains_key(key)
-                    || base.pin_pending_key(key, rv, self.track_snapshots)
+                    || base.pin_pending_key(
+                        key,
+                        rv,
+                        self.track_snapshots,
+                        self.first_mutation_snapshot_idx(),
+                    )
             }
             None => {
                 base.pending_rv_bounds.remove(key);
@@ -2704,7 +2806,12 @@ impl KvModel {
                                 if cur.value == *value {
                                     if state.pending_rv_bounds.contains_key(key) {
                                         let mut next = state.clone();
-                                        if next.pin_pending_key(key, *rv, self.track_snapshots) {
+                                        if next.pin_pending_key(
+                                            key,
+                                            *rv,
+                                            self.track_snapshots,
+                                            self.first_mutation_snapshot_idx(),
+                                        ) {
                                             out.push(next);
                                         }
                                     } else if cur.rv == *rv {
@@ -2725,7 +2832,12 @@ impl KvModel {
                             cur.value == *value && state.pending_rv_bounds.contains_key(key)
                         }) {
                             let mut next = state.clone();
-                            if next.pin_pending_key(key, *rv, self.track_snapshots) {
+                            if next.pin_pending_key(
+                                key,
+                                *rv,
+                                self.track_snapshots,
+                                self.first_mutation_snapshot_idx(),
+                            ) {
                                 out.push(next);
                             }
                         } else if *rv > 0
@@ -2790,12 +2902,17 @@ impl KvModel {
                         if state.pending_rv_bounds.is_empty() {
                             if *items == state.live {
                                 let mut next = state.clone();
-                                if next.cap_latest_snapshot_hi(*list_rv, self.track_snapshots) {
+                                if next.cap_latest_snapshot_hi(
+                                    *list_rv,
+                                    self.track_snapshots,
+                                    self.first_mutation_snapshot_idx(),
+                                ) {
                                     next.rev = next.rev.max(*list_rv);
                                     out.push(next);
                                 }
                             }
                         } else {
+                            let first_mutation = self.first_mutation_snapshot_idx();
                             let mut next = state.clone();
                             let mut all_ok = true;
                             for (k, obs) in items {
@@ -2808,7 +2925,12 @@ impl KvModel {
                                     break;
                                 }
                                 if next.pending_rv_bounds.contains_key(k) {
-                                    if !next.pin_pending_key(k, obs.rv, self.track_snapshots) {
+                                    if !next.pin_pending_key(
+                                        k,
+                                        obs.rv,
+                                        self.track_snapshots,
+                                        first_mutation,
+                                    ) {
                                         all_ok = false;
                                         break;
                                     }
@@ -2819,7 +2941,11 @@ impl KvModel {
                             }
                             if all_ok
                                 && *list_rv >= next.rev
-                                && next.cap_latest_snapshot_hi(*list_rv, self.track_snapshots)
+                                && next.cap_latest_snapshot_hi(
+                                    *list_rv,
+                                    self.track_snapshots,
+                                    first_mutation,
+                                )
                             {
                                 next.rev = next.rev.max(*list_rv);
                                 out.push(next);
@@ -2880,7 +3006,12 @@ impl KvModel {
                         if expected_rv >= lo && expected_rv <= hi && *rv > expected_rv {
                             let mut base = state.clone();
                             if base.pending_rv_bounds.contains_key(key)
-                                && !base.pin_pending_key(key, expected_rv, self.track_snapshots)
+                                && !base.pin_pending_key(
+                                    key,
+                                    expected_rv,
+                                    self.track_snapshots,
+                                    self.first_mutation_snapshot_idx(),
+                                )
                             {
                                 return;
                             }
@@ -2933,7 +3064,12 @@ impl KvModel {
                     if expected_rv >= lo && expected_rv <= hi {
                         let mut base = state.clone();
                         if base.pending_rv_bounds.contains_key(key)
-                            && !base.pin_pending_key(key, expected_rv, self.track_snapshots)
+                            && !base.pin_pending_key(
+                                key,
+                                expected_rv,
+                                self.track_snapshots,
+                                self.first_mutation_snapshot_idx(),
+                            )
                         {
                             return;
                         }
@@ -5845,5 +5981,101 @@ mod tests {
             res_ok.is_linearizable(),
             "hidden Update at RV 11 explains both the retry-exhausted 409 and the read: {res_ok:?}"
         );
+    }
+
+    // R10 P0-1: historical Lists (`Exact(10)` returning `old@2` and `Exact(12)`
+    // returning `new@obs_rv`) must enforce each returned item's introducing-
+    // snapshot RV bounds and pin/synchronize hidden entries in BOTH observation
+    // orders: `new@3` is rejected in both orders while `new@11` passes.
+    #[test]
+    fn r10_p0_1_historical_list_rejects_write_below_proven_commit_rv_in_both_orders() {
+        let initial = r4_live(&[("x", "old", 2)]);
+        let build = |exact10_first: bool, new_rv: u64, with_post_delete: bool| {
+            let list_10 = |id: usize, call: u64, ret: u64| {
+                r4_op(
+                    id,
+                    KvInput::List {
+                        mode: ListRvMode::Exact(10),
+                    },
+                    call,
+                    KvOutput::ListOk {
+                        list_rv: 10,
+                        items: r4_live(&[("x", "old", 2)]),
+                    },
+                    ret,
+                )
+            };
+            let list_12 = |id: usize, call: u64, ret: u64| {
+                r4_op(
+                    id,
+                    KvInput::List {
+                        mode: ListRvMode::Exact(12),
+                    },
+                    call,
+                    KvOutput::ListOk {
+                        list_rv: 12,
+                        items: r4_live(&[("x", "new", new_rv)]),
+                    },
+                    ret,
+                )
+            };
+            let mut ops = vec![
+                // Ambiguous CAS update writing `new`.
+                r4_op(0, r4_update("x", 2, "new"), 10, r4_unknown(), 20),
+                // Second ambiguous writer of `new` with an impossible precondition
+                // keeps op 0's hidden-write branch alive despite read hints.
+                r4_op(1, r4_update("x", 999, "new"), 25, r4_unknown(), 30),
+            ];
+            let mut next_id = 2usize;
+            if with_post_delete {
+                ops.push(r4_op(
+                    next_id,
+                    r4_delete("x", None),
+                    32,
+                    KvOutput::Deleted {
+                        prev_rv: None,
+                        prev_value: None,
+                    },
+                    36,
+                ));
+                next_id += 1;
+            }
+            if exact10_first {
+                ops.push(list_10(next_id, 40, 50));
+                ops.push(list_12(next_id + 1, 60, 70));
+            } else {
+                ops.push(list_12(next_id, 40, 50));
+                ops.push(list_10(next_id + 1, 60, 70));
+            }
+            ops
+        };
+        let check = |ops: &[Operation<KvInput, KvOutput>]| {
+            let model = KvModel::with_initial(2, initial.clone()).with_history_hints(ops, &[]);
+            check_operations(&model, ops, &CheckConfig::default())
+        };
+
+        for with_post_delete in [false, true] {
+            for exact10_first in [true, false] {
+                let order = if exact10_first {
+                    "Exact(10) then Exact(12)"
+                } else {
+                    "Exact(12) then Exact(10)"
+                };
+                let ops_bad = build(exact10_first, 3, with_post_delete);
+                let res_bad = check(&ops_bad);
+                assert!(
+                    res_bad.is_illegal(),
+                    "{order} (post_delete={with_post_delete}): List Exact(10)=old@2 and Exact(12)=new@3 must be illegal: {res_bad:?}"
+                );
+
+                // Valid control: `new` committed at RV 11.
+                let ops_ok = build(exact10_first, 11, with_post_delete);
+                let res_ok = check(&ops_ok);
+                assert!(
+                    res_ok.is_linearizable(),
+                    "{order} (post_delete={with_post_delete}): List Exact(10)=old@2 and Exact(12)=new@11 must be linearizable: {res_ok:?}"
+                );
+            }
+        }
     }
 }

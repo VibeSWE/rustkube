@@ -1004,11 +1004,7 @@ impl SharedState {
     /// violation: the contradiction is kept in
     /// [`SharedState::version_uid_conflicts`], never silently dropped (R9 P1-6).
     fn record_version_uid(&self, key: &str, rv: u64, uid: &str) {
-        if let Err(detail) = self.observe_version_uid(key, rv, uid) {
-            if let Ok(mut conflicts) = self.version_uid_conflicts.lock() {
-                conflicts.push(detail);
-            }
-        }
+        drop(self.observe_version_uid(key, rv, uid));
     }
 
     /// Every `(key, rv)` UID contradiction recorded so far (R9 P1-6).
@@ -1019,23 +1015,36 @@ impl SharedState {
             .unwrap_or_default()
     }
 
-    /// Records `(key, rv) -> uid` and returns `Err` if a different non-empty UID
-    /// was already observed for the exact same `(key, rv)` (R8 P1-10).
+    /// Records `(key, rv) -> uid`, keeping any contradiction in
+    /// [`SharedState::version_uid_conflicts`] and returning `Err` if a
+    /// different non-empty UID was already observed for the exact same
+    /// `(key, rv)` (R8 P1-10, R9 P1-6, R10 P1-4/P1-5).
     fn observe_version_uid(&self, key: &str, rv: u64, uid: &str) -> Result<(), String> {
         if rv == 0 || uid.is_empty() {
             return Ok(());
         }
-        if let Ok(mut map) = self.version_uids.lock() {
+        let conflict = if let Ok(mut map) = self.version_uids.lock() {
             let k = (key.to_owned(), rv);
             if let Some(prev) = map.get(&k) {
                 if prev != uid {
-                    return Err(format!(
+                    Some(format!(
                         "UID {uid:?} at {key:?}@rv={rv} conflicts with previously observed UID {prev:?}"
-                    ));
+                    ))
+                } else {
+                    None
                 }
             } else {
                 map.insert(k, uid.to_owned());
+                None
             }
+        } else {
+            None
+        };
+        if let Some(detail) = conflict {
+            if let Ok(mut conflicts) = self.version_uid_conflicts.lock() {
+                conflicts.push(detail.clone());
+            }
+            return Err(detail);
         }
         Ok(())
     }
@@ -1382,7 +1391,54 @@ pub async fn run_http_linearizability(
         }
     }
 
+    resolve_recorded_uid_conflicts(&mut res, &shared);
     res
+}
+
+/// Resolves any `(key, rv)` UID contradiction recorded during the run or
+/// cleanup on the common return path (R9 P1-6, R10 P1-4, R10 P1-5).
+///
+/// A proved UID contradiction MUST surface as a protocol violation (CLI exit 1)
+/// instead of being hidden behind a passing/inconclusive report or a later
+/// transport/driver error such as `FinalRead` (CLI exit 2). Any prior driver
+/// error is retained as secondary detail and cleanup results are preserved.
+fn resolve_recorded_uid_conflicts(
+    res: &mut Result<LinearizabilityRunReport, DriverError>,
+    shared: &SharedState,
+) {
+    let uid_conflicts = shared.version_uid_conflicts();
+    if uid_conflicts.is_empty() {
+        return;
+    }
+    let conflict_msg = format!(
+        "contradicting metadata.uid for the same (key, resourceVersion): {}",
+        uid_conflicts.join("; ")
+    );
+    match res {
+        Ok(report) if report.verdict() == RunVerdict::Violation => {}
+        Ok(report) => {
+            let cleanup_error = report.cleanup_error.take();
+            let cleanup_unconfirmed = report.cleanup_unconfirmed.take();
+            *res = Err(DriverError {
+                kind: DriverErrorKind::ProtocolViolation,
+                message: conflict_msg,
+                cleanup_error,
+                cleanup_unconfirmed,
+            });
+        }
+        Err(err)
+            if matches!(
+                err.kind,
+                DriverErrorKind::ProtocolViolation | DriverErrorKind::BaselineMismatch
+            ) => {}
+        Err(err) => {
+            let prev_kind = err.kind;
+            let prev_msg = std::mem::take(&mut err.message);
+            err.kind = DriverErrorKind::ProtocolViolation;
+            err.message =
+                format!("{conflict_msg}; secondary driver error ({prev_kind:?}): {prev_msg}");
+        }
+    }
 }
 
 #[allow(
@@ -2081,22 +2137,6 @@ async fn run_http_linearizability_inner(
         cleanup_unconfirmed: None,
     };
 
-    // Every `(key, rv)` UID contradiction observed by a Create/Update/Delete
-    // response, a watch event, or the baseline is a protocol violation of the
-    // server under test (R9 P1-6). The checkers above usually prove it in
-    // detail (e.g. a watch event's UID against the CRUD response); when they
-    // did not, the recorded contradiction itself fails the run instead of
-    // being discarded.
-    let uid_conflicts = shared.version_uid_conflicts();
-    if !uid_conflicts.is_empty() && report.verdict() != RunVerdict::Violation {
-        return Err(fail(
-            DriverErrorKind::ProtocolViolation,
-            format!(
-                "contradicting metadata.uid for the same (key, resourceVersion): {}",
-                uid_conflicts.join("; ")
-            ),
-        ));
-    }
     Ok(report)
 }
 
@@ -2204,7 +2244,9 @@ async fn cleanup_owned_objects(
     //    and succeed harmlessly.
     let proven = shared.proven_uids();
     for (key, uid) in &proven {
-        if let Err(err) = delete_proven_object(admin_client, &ctx, namespace, key, uid).await {
+        if let Err(err) =
+            delete_proven_object(admin_client, &ctx, namespace, key, uid, shared).await
+        {
             errors.push(err);
             failed_uids.insert(uid.clone());
         }
@@ -2239,15 +2281,20 @@ async fn cleanup_owned_objects(
             name.to_owned(),
         );
         match cleanup_get_live_uid(admin_client, &ctx, &target).await {
-            Ok(Some(live_uid)) if shared.is_proven(name, &live_uid) => {
-                if !failed_uids.contains(&live_uid) {
+            Ok(Some((live_uid, live_rv))) => {
+                // R10 P1-5: validate `(name, live_rv) -> live_uid` against the
+                // shared UID map before accepting a different UID as a
+                // replacement object.
+                if let Err(detail) = shared.observe_version_uid(name, live_rv, &live_uid) {
+                    errors.push(format!("post-cleanup verification of {name:?}: {detail}"));
+                } else if shared.is_proven(name, &live_uid) && !failed_uids.contains(&live_uid) {
                     reported_survivor_uids.insert(live_uid.clone());
                     errors.push(format!(
                         "{name:?} (uid={live_uid}) is still present after its delete was acknowledged"
                     ));
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(err) => {
                 errors.push(format!("post-cleanup verification of {name:?}: {err}"));
             }
@@ -2318,17 +2365,17 @@ async fn cleanup_owned_objects(
 }
 
 /// Quorum GET by object name with bounded retries of transient errors for
-/// post-cleanup survivor verification (R6 finding 2).
+/// post-cleanup survivor verification (R6 finding 2, R10 P1-5).
 async fn cleanup_get_live_uid(
     admin_client: &RemoteClient,
     ctx: &RequestContext,
     target: &ObjectRef,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, u64)>, String> {
     let mut attempt = 0usize;
     loop {
         attempt += 1;
         match live_object_uid(admin_client, ctx, target).await {
-            Ok(uid) => return Ok(uid),
+            Ok(identity) => return Ok(identity),
             Err(e)
                 if !is_hard_client_error(&e)
                     && e.kind() != ClientErrorKind::Codec
@@ -2446,6 +2493,7 @@ async fn delete_proven_object(
     namespace: &str,
     key: &str,
     uid: &str,
+    shared: &SharedState,
 ) -> Result<(), String> {
     let target = ObjectRef::namespaced(
         GroupVersionResource::core_v1("configmaps"),
@@ -2476,16 +2524,29 @@ async fn delete_proven_object(
                 // A 409 is the UID precondition failing (our object is gone
                 // and another holds the name) OR the server giving up on a
                 // contended delete while our object is still live. Only a
-                // read can tell the two apart.
+                // read can tell the two apart; validate `(key, cur_rv)` before
+                // accepting any replacement UID (R10 P1-5).
                 match live_object_uid(admin_client, ctx, &target).await {
                     Ok(None) => return Ok(()),
-                    Ok(Some(cur_uid)) if cur_uid != uid => return Ok(()),
-                    Ok(Some(_)) => (
-                        format!(
-                            "delete {key:?} (uid={uid}) answered 409 Conflict while that UID is still live: {e}"
-                        ),
-                        true,
-                    ),
+                    Ok(Some((cur_uid, cur_rv))) => {
+                        if let Err(detail) = shared.observe_version_uid(key, cur_rv, &cur_uid) {
+                            (
+                                format!(
+                                    "delete {key:?} (uid={uid}) answered 409 Conflict and follow-up read contradicted UID: {detail}"
+                                ),
+                                false,
+                            )
+                        } else if cur_uid != uid {
+                            return Ok(());
+                        } else {
+                            (
+                                format!(
+                                    "delete {key:?} (uid={uid}) answered 409 Conflict while that UID is still live: {e}"
+                                ),
+                                true,
+                            )
+                        }
+                    }
                     Err(read_err) => (
                         format!(
                             "delete {key:?} (uid={uid}) answered 409 Conflict and the follow-up read failed: {read_err}"
@@ -2513,16 +2574,18 @@ async fn delete_proven_object(
     }
 }
 
-/// UID of the object currently stored at `target` (`None` when absent).
+/// `(uid, rv)` of the object currently stored at `target` (`None` when absent).
 ///
 /// Requires the returned ConfigMap to identify the exact requested `(name, namespace)`
-/// with a non-empty `metadata.uid`; any mismatch or empty UID fails with a codec
-/// error so cleanup can never certify a surviving object as gone (R7 P1-2).
+/// with a non-empty `metadata.uid` and a valid positive `metadata.resourceVersion`;
+/// any mismatch, empty UID, or invalid RV fails with a codec error so cleanup can
+/// never certify a surviving object as gone or skip UID consistency checks
+/// (R7 P1-2, R10 P1-5).
 async fn live_object_uid(
     client: &RemoteClient,
     ctx: &RequestContext,
     target: &ObjectRef,
-) -> Result<Option<String>, ClientError> {
+) -> Result<Option<(String, u64)>, ClientError> {
     match client.get(ctx, target, &GetOptions::default()).await {
         Ok(raw) => {
             let cm: ConfigMap = decode_kube_message(&raw.body)?;
@@ -2552,7 +2615,19 @@ async fn live_object_uid(
                     target.name
                 )));
             }
-            Ok(Some(cm.metadata.uid))
+            let rv = cm
+                .metadata
+                .resource_version
+                .parse::<u64>()
+                .ok()
+                .filter(|&r| r > 0)
+                .ok_or_else(|| {
+                    ClientError::codec(format!(
+                        "cleanup GET {:?} returned invalid metadata.resourceVersion {:?}",
+                        target.name, cm.metadata.resource_version
+                    ))
+                })?;
+            Ok(Some((cm.metadata.uid, rv)))
         }
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e),
@@ -5746,5 +5821,252 @@ mod tests {
                 .iter()
                 .all(|c| c.contains("uid-b") && c.contains("uid-a"))
         );
+    }
+
+    // R10 P1-4: a recorded `(key, rv)` UID contradiction must override a later
+    // `FinalRead` transport error on the common return path (so CLI exits 1),
+    // retaining the transport error as secondary detail and preserving cleanup
+    // results.
+    #[test]
+    fn r10_p1_4_recorded_uid_conflict_overrides_final_read_and_retains_secondary_detail() {
+        let shared = test_shared_state();
+        shared.record_version_uid("p-k0", 7, "uid-a");
+        shared.record_version_uid("p-k0", 7, "uid-b");
+
+        let mut res: Result<LinearizabilityRunReport, DriverError> = Err(DriverError {
+            kind: DriverErrorKind::FinalRead,
+            message: "final quorum list failed: transport reset".to_owned(),
+            cleanup_error: None,
+            cleanup_unconfirmed: None,
+        });
+        resolve_recorded_uid_conflicts(&mut res, &shared);
+        let resolved = res.expect_err("UID conflict must fail");
+        assert_eq!(
+            resolved.kind,
+            DriverErrorKind::ProtocolViolation,
+            "recorded UID conflict must promote FinalRead to ProtocolViolation: {resolved}"
+        );
+        assert!(
+            resolved.message.contains("uid-a")
+                && resolved.message.contains("uid-b")
+                && resolved.message.contains("rv=7"),
+            "primary UID conflict details missing: {}",
+            resolved.message
+        );
+        assert!(
+            resolved.message.contains("FinalRead")
+                && resolved
+                    .message
+                    .contains("final quorum list failed: transport reset"),
+            "secondary transport error details missing: {}",
+            resolved.message
+        );
+        assert!(resolved.cleanup_error.is_none());
+        assert!(resolved.cleanup_unconfirmed.is_none());
+
+        // Control: without any recorded UID conflict, FinalRead is preserved.
+        let clean_shared = test_shared_state();
+        clean_shared.record_version_uid("p-k0", 7, "uid-a");
+        let mut clean_res: Result<LinearizabilityRunReport, DriverError> = Err(DriverError::new(
+            DriverErrorKind::FinalRead,
+            "final quorum list failed: timeout",
+        ));
+        resolve_recorded_uid_conflicts(&mut clean_res, &clean_shared);
+        let preserved = clean_res.expect_err("FinalRead must remain Err");
+        assert_eq!(preserved.kind, DriverErrorKind::FinalRead);
+    }
+
+    /// Minimal HTTP/1.1 mock server for cleanup verification tests: answers
+    /// DELETE with 200 Status Success, single-object GET with `get_body`, and
+    /// collection List with `list_body`.
+    async fn r10_serve_cleanup_mock(
+        get_body: String,
+        list_body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let get_body = get_body.clone();
+                let list_body = list_body.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let hdr_end = loop {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(req.get(..hdr_end).unwrap_or_default());
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let first_line = hdr_str.lines().next().unwrap_or("").to_owned();
+                    while req.len() < hdr_end.saturating_add(content_len) {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    let body = if first_line.starts_with("DELETE ") {
+                        r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Success","code":200}"#
+                            .to_owned()
+                    } else if first_line.contains("/configmaps/") {
+                        get_body
+                    } else {
+                        list_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                    drop(sock.shutdown().await);
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    // R10 P1-5: cleanup verification GET must check `(name, rv) -> uid` against
+    // the shared UID map before accepting a different UID as a replacement.
+    // A contradicting UID at RV 7 fails cleanup and records a protocol conflict;
+    // a legitimate replacement at a later RV (12) passes cleanly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_p1_5_cleanup_verification_get_rejects_same_rv_uid_contradiction_and_allows_later_rv() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let collection = CollectionRef::namespaced(
+                GroupVersionResource::core_v1("configmaps"),
+                "default".to_owned(),
+            );
+            let selector = format!("{RUN_LABEL_KEY}=r-x");
+            let empty_list = serde_json::json!({
+                "kind": "ConfigMapList",
+                "apiVersion": "v1",
+                "metadata": {"resourceVersion": "12"},
+                "items": [],
+            })
+            .to_string();
+
+            // 1. Contradiction at RV 7: run proved p-k0@7 had uid-a, but
+            //    verification GET after DELETE returns p-k0@7 with uid-b.
+            let mut bad_cm =
+                build_configmap("default", "p-k0", "v", "r-x", "a-test", None, Some(7));
+            bad_cm.metadata.uid = "uid-b".to_owned();
+            let bad_body = String::from_utf8(
+                encode_kube_message(&bad_cm, ContentFormat::Json)
+                    .expect("encode")
+                    .bytes
+                    .to_vec(),
+            )
+            .expect("utf8");
+            let (bad_url, bad_server) = r10_serve_cleanup_mock(bad_body, empty_list.clone()).await;
+            let bad_client = TargetConfig::plain_url(bad_url)
+                .build_client(WirePreference::JsonOnly)
+                .expect("client");
+
+            let shared_bad = test_shared_state();
+            let nonce = shared_bad.begin_create("p-k0");
+            shared_bad.finish_create(&nonce, CreateOutcome::Created, Some("uid-a"), None);
+            shared_bad.record_version_uid("p-k0", 7, "uid-a");
+
+            let bad_outcome = cleanup_owned_objects(
+                &bad_client,
+                &collection,
+                "default",
+                "p-",
+                "r-x",
+                &selector,
+                &shared_bad,
+                Duration::ZERO,
+            )
+            .await;
+            let err_msg = bad_outcome
+                .error
+                .as_deref()
+                .expect("contradictory verification GET at rv=7 must fail cleanup");
+            assert!(
+                err_msg.contains("uid-b") && err_msg.contains("uid-a") && err_msg.contains("rv=7"),
+                "cleanup error must report UID contradiction at rv=7, got: {err_msg}"
+            );
+            assert!(
+                !shared_bad.version_uid_conflicts().is_empty(),
+                "contradictory verification GET must record conflict in shared UID map"
+            );
+            bad_server.abort();
+
+            // 2. Legitimate replacement at later RV 12: run proved p-k0@7 had
+            //    uid-a; after DELETE, verification GET returns p-k0@12 with
+            //    uid-b and scoped cleanup List is empty -> clean teardown.
+            let mut repl_cm =
+                build_configmap("default", "p-k0", "v", "r-other", "a-other", None, Some(12));
+            repl_cm.metadata.uid = "uid-b".to_owned();
+            let repl_body = String::from_utf8(
+                encode_kube_message(&repl_cm, ContentFormat::Json)
+                    .expect("encode")
+                    .bytes
+                    .to_vec(),
+            )
+            .expect("utf8");
+            let (repl_url, repl_server) = r10_serve_cleanup_mock(repl_body, empty_list).await;
+            let repl_client = TargetConfig::plain_url(repl_url)
+                .build_client(WirePreference::JsonOnly)
+                .expect("client");
+
+            let shared_ok = test_shared_state();
+            let nonce_ok = shared_ok.begin_create("p-k0");
+            shared_ok.finish_create(&nonce_ok, CreateOutcome::Created, Some("uid-a"), None);
+            shared_ok.record_version_uid("p-k0", 7, "uid-a");
+
+            let ok_outcome = cleanup_owned_objects(
+                &repl_client,
+                &collection,
+                "default",
+                "p-",
+                "r-x",
+                &selector,
+                &shared_ok,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(
+                ok_outcome.error.is_none(),
+                "legitimate replacement at later rv=12 must pass cleanup: {:?}",
+                ok_outcome.error
+            );
+            assert!(
+                ok_outcome.unconfirmed.is_none(),
+                "legitimate out-of-scope replacement must leave no unconfirmed objects: {:?}",
+                ok_outcome.unconfirmed
+            );
+            assert!(
+                shared_ok.version_uid_conflicts().is_empty(),
+                "legitimate replacement at rv=12 must not record a UID conflict"
+            );
+            repl_server.abort();
+        });
     }
 }
