@@ -63,8 +63,8 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::{
-    CreateOptions, GroupVersionResource, Identity, NamespaceScope, RequestContext, ResourceObject,
-    RkClient,
+    CreateOptions, GroupVersionResource, Identity, NamespaceScope, PatchBody, PatchOptions,
+    RequestContext, ResourceObject, RkClient,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
@@ -94,7 +94,10 @@ use crate::storage::{
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
     PvcObj, PvcProtectionController,
 };
-use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};
+use crate::util::{
+    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder, RecordedEvent,
+    is_not_found,
+};
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
@@ -1162,15 +1165,20 @@ where
 }
 
 /// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
-/// or every sender is dropped. Cancels any in-flight Event write promptly when
-/// `stop` fires so a slow or hanging Event sink never stalls manager shutdown.
+/// or every sender is dropped, deduplicating repeated identical events into a
+/// single server-side `Event` via [`EventCorrelator`] (`client-go/tools/record`
+/// `event.go:294-352`, `events_cache.go:327-387`). Cancels any in-flight Event
+/// write promptly when `stop` fires so a slow or hanging Event sink never
+/// stalls manager shutdown.
 async fn run_event_recorder<S: WriteSink>(
     sink: S,
     request: RequestContext,
     mut rx: tokio::sync::mpsc::Receiver<RecordedEvent>,
     mut stop: ShutdownSignal,
 ) {
-    let opts = CreateOptions::default();
+    let create_opts = CreateOptions::default();
+    let patch_opts = PatchOptions::default();
+    let mut correlator = EventCorrelator::new();
     loop {
         tokio::select! {
             biased;
@@ -1178,12 +1186,47 @@ async fn run_event_recorder<S: WriteSink>(
             maybe_ev = rx.recv() => {
                 let Some(rec) = maybe_ev else { return; };
                 let req = rec.request.as_ref().unwrap_or(&request);
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => return,
-                    res = sink.create_typed(req, &rec.event, &opts) => {
-                        drop(res);
+                let mut correlated = correlator.correlate(rec.event.0);
+                let saved = if let Some(patch_bytes) = correlated.patch {
+                    let ns = NamespaceScope::namespaced(correlated.event.metadata.namespace.clone());
+                    let name = correlated.event.metadata.name.clone();
+                    let patch_res = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        res = sink.patch_typed::<Kube<rk_api_core::Event>>(
+                            req,
+                            ns,
+                            &name,
+                            PatchBody::merge_patch(patch_bytes),
+                            &patch_opts,
+                        ) => res,
+                    };
+                    match patch_res {
+                        Ok(raw) => Kube::<rk_api_core::Event>::decode(&raw.body)
+                            .map_err(|e| ControllerError::reconcile(e.to_string())),
+                        // Upstream `event.go:343`: if the cached Event was
+                        // deleted / TTL-expired, clear RV and re-create it.
+                        Err(e) if is_not_found(&e) => {
+                            correlated.event.metadata.resource_version.clear();
+                            let obj = Kube::new(correlated.event);
+                            tokio::select! {
+                                biased;
+                                () = stop.cancelled() => return,
+                                res = sink.create_typed(req, &obj, &create_opts) => res,
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
+                } else {
+                    let obj = Kube::new(correlated.event);
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        res = sink.create_typed(req, &obj, &create_opts) => res,
+                    }
+                };
+                if let Ok(ev) = saved {
+                    correlator.update_state(correlated.key, &ev.0);
                 }
             }
         }

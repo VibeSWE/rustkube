@@ -16,7 +16,9 @@ use rk_controller_manager::workloads::disruption::{
     DISRUPTION_TARGET_CONDITION, REASON_TERMINATION_BY_KUBELET, REASON_UNMANAGED_PODS,
     STALE_POD_DISRUPTION_TIMEOUT,
 };
-use rk_controller_manager::workloads::history::CONTROLLER_REVISION_HASH_LABEL;
+use rk_controller_manager::workloads::history::{
+    CONTROLLER_HASH_LABEL, CONTROLLER_REVISION_HASH_LABEL,
+};
 use rk_controller_manager::workloads::nodelifecycle::{
     LEGACY_ZONE_LABEL, NODE_MONITOR_PERIOD, NodeLifecycleConfig,
 };
@@ -727,11 +729,63 @@ async fn p2_a_unmanaged_pod_emits_warning_event_and_empty_condition_message() {
         "condition message must be empty, got {:?}",
         cond.message
     );
+
+    // Trigger a second sync (updating an unrelated PDB annotation) after
+    // advancing the clock: upstream `EventCorrelator` patches the SAME Event
+    // object (`count >= 2`, `series == None`, `firstTimestamp < lastTimestamp`)
+    // instead of creating duplicate Event objects.
+    clock.advance(Duration::from_secs(5));
+    update_retry::<PodDisruptionBudget, _>(&server, "p2a", "u-pdb", |p| {
+        p.metadata.annotations = Some(BTreeMap::from([("resync".to_owned(), "2".to_owned())]));
+    });
+    eventually(
+        &server,
+        "p2a",
+        "UnmanagedPods warning event patched to count >= 2 without duplicates",
+        || {
+            let matching: Vec<Event> = server
+                .list::<Event>(Some("p2a"))
+                .into_iter()
+                .filter(|e| {
+                    e.involved_object.name == "u-pdb"
+                        && e.involved_object.kind == "PodDisruptionBudget"
+                        && e.type_ == "Warning"
+                        && e.reason == REASON_UNMANAGED_PODS
+                })
+                .collect();
+            matching.len() == 1 && matching[0].count >= 2
+        },
+    )
+    .await;
+    let matching: Vec<Event> = server
+        .list::<Event>(Some("p2a"))
+        .into_iter()
+        .filter(|e| {
+            e.involved_object.name == "u-pdb"
+                && e.involved_object.kind == "PodDisruptionBudget"
+                && e.type_ == "Warning"
+                && e.reason == REASON_UNMANAGED_PODS
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "must deduplicate into one Event object");
+    assert!(matching[0].count >= 2, "count={}", matching[0].count);
+    assert!(
+        matching[0].series.is_none(),
+        "legacy v1 Event uses count, not series"
+    );
+    assert!(
+        matching[0].last_timestamp >= matching[0].first_timestamp,
+        "first={:?} last={:?}",
+        matching[0].first_timestamp,
+        matching[0].last_timestamp
+    );
     stop(h).await;
 }
 
 /// P1-2: DaemonSet created revision name & `controller-revision-hash` label
-/// match upstream Go `DeepHashObject` / `fnv32a` (`controller_utils.go:1395`).
+/// match upstream Go `DeepHashObject` / `fnv32a` (`controller_utils.go:1395`),
+/// carrying ONLY `controller-revision-hash` (never StatefulSet's
+/// `controller.kubernetes.io/hash`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p1_2_daemonset_controller_revision_uses_upstream_deep_hash() {
     let clock = manual_clock();
@@ -746,6 +800,7 @@ async fn p1_2_daemonset_controller_revision_uses_upstream_deep_hash() {
         crs.len() == 1
             && crs[0].metadata.name == format!("ds-{want_hash}")
             && crs[0].metadata.label(CONTROLLER_REVISION_HASH_LABEL) == Some(want_hash.as_str())
+            && crs[0].metadata.label(CONTROLLER_HASH_LABEL).is_none()
     })
     .await;
     // Also verify pods get the same hash label and NO pod-template-generation.

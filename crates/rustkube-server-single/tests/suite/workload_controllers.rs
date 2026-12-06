@@ -1177,3 +1177,217 @@ async fn p1_1_discovery_backed_registry_resolves_crd_scale_for_disruption() {
         .await
         .unwrap();
 }
+
+/// R3: Shipped server end-to-end verification of:
+/// 1. DaemonSet pod label `pod-template-generation` emitted whenever
+///    `deprecated.daemonset.template.generation` is seeded (and omitted when
+///    absent), plus controller-specific ControllerRevision hash labels
+///    (`controller-revision-hash` only on DS, `controller.kubernetes.io/hash`
+///    only on STS).
+/// 2. PDB `UnmanagedPods` Warning Event deduplicated by `EventCorrelator` into
+///    a single Event object with `count >= 2`, `series == null`, and
+///    `firstTimestamp`/`lastTimestamp` across repeated syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_daemonset_pod_template_generation_annotation_and_event_dedup() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    api.create(
+        "/api/v1/namespaces",
+        &serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "r3"}}),
+    )
+    .await;
+
+    // 1a. DaemonSet WITH deprecated.daemonset.template.generation seeded.
+    api.create(
+        "/apis/apps/v1/namespaces/r3/daemonsets",
+        &serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {
+                "name": "ds-ann",
+                "annotations": {"deprecated.daemonset.template.generation": "3"}
+            },
+            "spec": {
+                "selector": {"matchLabels": {"app": "ds-ann"}},
+                "template": pod_template("ds-ann")
+            }
+        }),
+    )
+    .await;
+    api.until(
+        "ds-ann pod gets pod-template-generation=3",
+        "/api/v1/namespaces/r3/pods",
+        |list| {
+            list["items"].as_array().and_then(|items| {
+                items.iter().find(|p| {
+                    p["metadata"]["labels"]["app"] == "ds-ann"
+                        && p["metadata"]["labels"]["pod-template-generation"] == "3"
+                        && p["metadata"]["labels"]["controller-revision-hash"].is_string()
+                })
+            })?;
+            Some(())
+        },
+    )
+    .await;
+
+    // 1b. DaemonSet WITHOUT the annotation omits pod-template-generation.
+    api.create(
+        "/apis/apps/v1/namespaces/r3/daemonsets",
+        &serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": "ds-plain"},
+            "spec": {
+                "selector": {"matchLabels": {"app": "ds-plain"}},
+                "template": pod_template("ds-plain")
+            }
+        }),
+    )
+    .await;
+    let plain_pod = api
+        .until(
+            "ds-plain pod created without pod-template-generation",
+            "/api/v1/namespaces/r3/pods",
+            |list| {
+                list["items"]
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|p| p["metadata"]["labels"]["app"] == "ds-plain")
+                    })
+                    .cloned()
+            },
+        )
+        .await;
+    assert!(
+        plain_pod["metadata"]["labels"]["pod-template-generation"].is_null(),
+        "ds-plain pod must omit pod-template-generation: {plain_pod}"
+    );
+
+    // 1c. ControllerRevision label exclusivity (DS: controller-revision-hash only;
+    //     STS: controller.kubernetes.io/hash only).
+    api.create(
+        "/apis/apps/v1/namespaces/r3/statefulsets",
+        &serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "sts-lbl"},
+            "spec": {
+                "serviceName": "sts-lbl",
+                "replicas": 0,
+                "selector": {"matchLabels": {"app": "sts-lbl"}},
+                "template": pod_template("sts-lbl")
+            }
+        }),
+    )
+    .await;
+    api.until(
+        "both DS and STS ControllerRevisions carry exclusive hash labels",
+        "/apis/apps/v1/namespaces/r3/controllerrevisions",
+        |list| {
+            let items = list["items"].as_array()?;
+            let ds_cr = items.iter().find(|c| {
+                c["metadata"]["ownerReferences"]
+                    .as_array()
+                    .is_some_and(|rs| rs.iter().any(|r| r["kind"] == "DaemonSet"))
+            })?;
+            let sts_cr = items.iter().find(|c| {
+                c["metadata"]["ownerReferences"]
+                    .as_array()
+                    .is_some_and(|rs| rs.iter().any(|r| r["kind"] == "StatefulSet"))
+            })?;
+            (ds_cr["metadata"]["labels"]["controller-revision-hash"].is_string()
+                && ds_cr["metadata"]["labels"]["controller.kubernetes.io/hash"].is_null()
+                && sts_cr["metadata"]["labels"]["controller.kubernetes.io/hash"].is_string()
+                && sts_cr["metadata"]["labels"]["controller-revision-hash"].is_null())
+            .then_some(())
+        },
+    )
+    .await;
+
+    // 2. PDB UnmanagedPods Warning Event deduplication across repeated syncs.
+    api.create(
+        "/api/v1/namespaces/r3/pods",
+        &serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "unmanaged", "labels": {"app": "r3-pdb"}},
+            "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+        }),
+    )
+    .await;
+    api.create(
+        "/apis/policy/v1/namespaces/r3/poddisruptionbudgets",
+        &serde_json::json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": "r3-pdb"},
+            "spec": {
+                "minAvailable": "50%",
+                "selector": {"matchLabels": {"app": "r3-pdb"}}
+            }
+        }),
+    )
+    .await;
+    api.until(
+        "initial UnmanagedPods Warning event recorded",
+        "/api/v1/namespaces/r3/events",
+        |list| {
+            list["items"]
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().any(|e| {
+                        e["involvedObject"]["name"] == "r3-pdb"
+                            && e["reason"] == "UnmanagedPods"
+                            && e["type"] == "Warning"
+                    })
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    // Trigger an additional sync of the PDB via an annotation patch.
+    api.merge_patch(
+        "/apis/policy/v1/namespaces/r3/poddisruptionbudgets/r3-pdb",
+        &serde_json::json!({"metadata": {"annotations": {"resync": "1"}}}),
+    )
+    .await;
+    let ev = api
+        .until(
+            "deduplicated UnmanagedPods Event reaches count >= 2",
+            "/api/v1/namespaces/r3/events",
+            |list| {
+                let matching: Vec<&Value> = list["items"]
+                    .as_array()?
+                    .iter()
+                    .filter(|e| {
+                        e["involvedObject"]["name"] == "r3-pdb"
+                            && e["reason"] == "UnmanagedPods"
+                            && e["type"] == "Warning"
+                    })
+                    .collect();
+                (matching.len() == 1 && matching[0]["count"].as_i64().unwrap_or(0) >= 2)
+                    .then(|| matching[0].clone())
+            },
+        )
+        .await;
+    assert!(
+        ev["series"].is_null(),
+        "legacy Event must not set series: {ev}"
+    );
+    assert!(
+        ev["firstTimestamp"].is_string(),
+        "missing firstTimestamp: {ev}"
+    );
+    assert!(
+        ev["lastTimestamp"].is_string(),
+        "missing lastTimestamp: {ev}"
+    );
+
+    h.shutdown().await.unwrap();
+}
