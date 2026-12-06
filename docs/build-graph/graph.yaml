@@ -2685,7 +2685,7 @@
   title: Kubelet conformance and diagnostics fixes (hostname, subPath, observedGeneration, NodeInfo, controller logs)
   phase: 2
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-mount
