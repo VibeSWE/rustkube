@@ -1,0 +1,2618 @@
+//! REST handlers of custom resources (upstream `crdHandler` +
+//! `customresource` strategy): CRUD, deletecollection, list (label /
+//! field selectors, `limit` / `continue`), watch (WatchList, bookmarks),
+//! `dryRun`, JSON / merge patch and server-side apply, `/status`, `/scale`,
+//! server-side Tables from `additionalPrinterColumns` and `None`-strategy
+//! multi-version conversion. JSON only.
+//!
+//! Every write (create / update / patch / apply / `/status` / `/scale` /
+//! delete / deletecollection) runs the configured admission chain and
+//! plugins (mutating before validation, validating after it) with the
+//! caller, operation, subresource, old object and `dryRun`. Server-side
+//! apply that would create additionally requires `create` permission.
+//! Every store write is ONE batch transaction fenced on the CRD's storage
+//! key still being at the exact `mod_revision` it was resolved from
+//! ([`ApiPipeline::cr_put`]): deletion marking, a storage-version switch or
+//! a delete + recreate of the CRD commits a new revision of that key, so a
+//! racing write never lands on a stale definition. `/status`, `/scale` and
+//! deletion marking splice into the stored object
+//! ([`super::object::splice_storage`]).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rk_admission::{AdmissionObject, AdmissionOperation, CustomObject};
+use rk_api_apiextensions::CustomResourceDefinition;
+use rk_api_autoscaling::Scale;
+use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
+use rk_api_meta::{DeleteOptions, ObjectMeta, TypeMeta};
+use rk_client_api::Identity;
+use rk_crd::table::{TableListMeta, TableOpts};
+use rk_crd::{CompiledCrd, CompiledVersion};
+use rk_meta_soa::LabelSelector;
+use rk_store_api::{
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
+    WriteOp,
+};
+use rk_wire::{
+    EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
+    WireFormat,
+};
+use serde_json::{Map, Value};
+
+use super::convert_ctx::with_conversions;
+use super::object::{
+    Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage, field_of,
+    get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
+    status_replays, stored_meta, validate,
+};
+use super::terminating_error;
+use super::watch::WatchTarget;
+use crate::admission::{Admit, Gvr};
+use crate::auth::{AuthzAttributes, check};
+use crate::error::{ApiError, ApiResult};
+use crate::patch::{self, PatchKind};
+use crate::pipeline::{
+    ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
+    encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
+};
+use crate::rest::{
+    Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
+    check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
+    list_options_invalid, list_params, named_watch_info, named_watch_selector, patch_kind,
+    request_dry_run, validate_watch, with_warnings,
+};
+use crate::selector::FieldSelector;
+use crate::ssa::{
+    ApplyRequest, CrLive, CrTarget, Tracking, check_patch_options, check_write_options, cr_apply,
+    cr_track, manager_or_user_agent,
+};
+use crate::watch::WatchParams;
+use crate::webhook::dispatch::CrVersions;
+
+const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
+    return_prev: false,
+    return_current: false,
+};
+
+/// Re-resolutions of one write after the CRD moved on under it.
+const FENCE_RETRIES: usize = 3;
+
+/// How a fenced write ([`ApiPipeline::cr_put`]) reacts to the CRD's
+/// `mod_revision` having moved on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// A create: reload the CRD; `405` once it is terminating.
+    Create,
+    /// Any other client write: reload the CRD and re-encode.
+    Write,
+    /// The cleanup controller: never reload, report the race (`Ok(None)`).
+    Strict,
+}
+
+/// What one cleanup pass ([`ApiPipeline::delete_all_custom_resources`])
+/// left behind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cleanup {
+    /// Instances still held by finalizers.
+    pub(crate) remaining: usize,
+    /// The CRD or an instance changed after it was read: the pass stopped
+    /// at the first fenced write that did not commit.
+    pub(crate) raced: bool,
+}
+
+/// `415` body of a strategic merge patch on a custom resource (checked
+/// before anything is read).
+const NO_STRATEGIC_MERGE: &str = "the body of the request was in an unknown format - accepted media types include: application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml";
+
+/// Whether one JSON patch operation writes `metadata.resourceVersion`.
+fn json_op_pins_rv(op: &Value) -> bool {
+    let carries_rv = |meta: Option<&Value>| {
+        meta.and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .is_some_and(|rv| !rv.is_empty())
+    };
+    let value = op.get("value");
+    let (direct, copied) = match op.get("op").and_then(Value::as_str) {
+        Some("add" | "replace") => (true, false),
+        Some("copy" | "move") => (false, true),
+        _ => return false,
+    };
+    match op.get("path").and_then(Value::as_str) {
+        Some("/metadata/resourceVersion") => true,
+        Some("/metadata") => copied || direct && carries_rv(value),
+        Some("" | "/") => copied || direct && carries_rv(value.and_then(|v| v.get("metadata"))),
+        _ => false,
+    }
+}
+
+/// The custom resource a request addresses.
+#[derive(Clone)]
+pub(crate) struct CrRef {
+    pub(crate) crd: Arc<CompiledCrd>,
+    pub(crate) ver: Arc<CompiledVersion>,
+}
+
+impl CrRef {
+    fn key(&self, ns: &str, name: &str) -> String {
+        let mut k = self.crd.prefix();
+        if self.crd.namespaced {
+            k.push_str(ns);
+            k.push('/');
+        }
+        k.push_str(name);
+        k
+    }
+
+    fn collection(&self, ns: &str) -> String {
+        let mut k = self.crd.prefix();
+        if self.crd.namespaced && !ns.is_empty() {
+            k.push_str(ns);
+            k.push('/');
+        }
+        k
+    }
+
+    fn gr(&self) -> rk_api_meta::GroupResource<'_> {
+        cr_gr(&self.crd)
+    }
+
+    fn ssa(&self) -> CrTargetOwned {
+        CrTargetOwned {
+            api_version: self.crd.api_version(&self.ver.name),
+        }
+    }
+
+    fn target<'a>(&'a self, o: &'a CrTargetOwned) -> CrTarget<'a> {
+        CrTarget {
+            reg: &self.ver.ssa,
+            api_version: &o.api_version,
+            kind: &self.crd.names.kind,
+            status: self.ver.status,
+        }
+    }
+
+    fn deprecation_warning(&self) -> Option<String> {
+        if !self.ver.deprecated {
+            return None;
+        }
+        Some(self.ver.deprecation_warning.clone().unwrap_or_else(|| {
+            format!(
+                "{}/{} {} is deprecated",
+                self.crd.group, self.ver.name, self.crd.names.kind
+            )
+        }))
+    }
+}
+
+/// Owned strings a [`CrTarget`] borrows.
+struct CrTargetOwned {
+    api_version: String,
+}
+
+/// How a custom resource write runs.
+#[derive(Clone, Copy)]
+pub(crate) struct CrWrite<'a> {
+    pub(crate) dry_run: bool,
+    pub(crate) tracking: Tracking<'a>,
+    /// The caller, for admission (`None`: the in-process CRD finalization
+    /// controller, whose instance deletes are not admitted).
+    pub(crate) identity: Option<&'a Identity>,
+}
+
+impl<'a> CrWrite<'a> {
+    const fn opts(&self, identity: &'a Identity) -> WriteOpts<'a> {
+        WriteOpts {
+            identity,
+            dry_run: self.dry_run,
+            tracking: Tracking::Off,
+        }
+    }
+}
+
+/// What a fenced custom resource write stores (`None` at the call site: a
+/// delete).
+#[derive(Clone, Copy)]
+enum Encode<'a> {
+    /// The whole object (main resource writes).
+    Full(&'a Value),
+    /// Only `part` of `obj` spliced into the stored bytes `raw`.
+    Splice {
+        raw: &'a [u8],
+        obj: &'a Value,
+        part: Splice,
+    },
+}
+
+impl Encode<'_> {
+    fn bytes(self, crd: &CompiledCrd, ver: &CompiledVersion) -> ApiResult<Vec<u8>> {
+        match self {
+            Self::Full(o) => encode_storage(o, crd),
+            Self::Splice { raw, obj, part } => splice_storage(raw, obj, part, crd, (ver, ver)),
+        }
+    }
+}
+
+/// A write retried against the live CRD ([`ApiPipeline::cr_put`]): the
+/// re-pruned, re-defaulted and re-validated object at the request version,
+/// and — for a subresource splice — the exact storage bytes of the full
+/// candidate that was validated (committed verbatim).
+struct Redone {
+    obj: Value,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Redone {
+    /// The storage bytes this retry commits.
+    fn bytes(&self, crd: &CompiledCrd) -> ApiResult<Vec<u8>> {
+        match &self.bytes {
+            Some(b) => Ok(b.clone()),
+            None => encode_storage(&self.obj, crd),
+        }
+    }
+}
+
+/// A committed fenced write ([`ApiPipeline::cr_put`]).
+pub(crate) struct Put {
+    /// The commit revision.
+    pub(crate) rev: Revision,
+    /// The object as re-pruned / re-defaulted and re-validated against the
+    /// live CRD when the write was retried after the CRD moved on (`None`:
+    /// committed as submitted).
+    pub(crate) obj: Option<Value>,
+}
+
+/// The object of a write retried against the live CRD `crd`: pruned and
+/// defaulted by the live schema of its request version `ver`, then
+/// validated again (metadata, structural schema with ratcheting and CEL
+/// with `oldSelf` against `old`, the stored bytes it replaces at `expect`).
+fn revalidate(
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    obj: &Value,
+    old: Option<&[u8]>,
+    expect: ExpectRev,
+) -> ApiResult<Value> {
+    let fresh = convert(obj.clone(), crd, ver)?;
+    let meta = stored_meta(&fresh)?;
+    let old = match old {
+        Some(raw) => {
+            let rv = match expect {
+                ExpectRev::Exact(rev) => rv_string(rev),
+                ExpectRev::Any | ExpectRev::Absent => String::new(),
+            };
+            let o = decode_storage(raw, crd, ver, &rv)?;
+            let m = stored_meta(&o)?;
+            Some((o, m))
+        }
+        None => None,
+    };
+    validate(crd, ver, &fresh, &meta, old.as_ref().map(|(o, m)| (o, m)))?;
+    Ok(fresh)
+}
+
+/// The full candidate of a subresource write (`/status`, `/scale`) retried
+/// against the live CRD `crd`: `part` of the request-version `obj` is
+/// spliced into the stored bytes `raw` it replaces ([`splice_storage`],
+/// prepared at `r.ver`, written through the live request version `ver`),
+/// and the **whole** resulting object — every stored field the live
+/// version declares, including ones the version the request was prepared
+/// with hid — is pruned, defaulted and validated (structural schema with
+/// ratcheting, CEL with `oldSelf` against `raw`) before exactly those bytes
+/// are committed.
+///
+/// The subresource must still exist on the live request version (`404`
+/// otherwise, as for a fresh request). A `/status` write overwrites only
+/// the members both the prepared and the live version declare, and is
+/// `409` when it changed a member the live version no longer declares
+/// ([`status_replays`]). A `/scale` write is `409` unless the request
+/// version's `specReplicasPath`, the storage destination it is written to
+/// and the replica count read back through the live `/scale` projection
+/// are all unchanged: never a silent ack at a path nobody reads.
+fn revalidate_splice(
+    r: &CrRef,
+    name: &str,
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    (raw, obj, part): (&[u8], &Value, Splice),
+    expect: ExpectRev,
+) -> ApiResult<Redone> {
+    match part {
+        Splice::Status if !ver.status => return Err(ApiError::route_not_found()),
+        Splice::Status if !status_replays(raw, obj, crd, &r.ver, ver)? => {
+            return Err(ApiError::conflict_modified(r.gr(), name));
+        }
+        Splice::Scale if ver.scale.is_none() => return Err(ApiError::route_not_found()),
+        Splice::Scale if !scale_destination_kept(r, crd, ver) => {
+            return Err(ApiError::conflict_modified(r.gr(), name));
+        }
+        _ => {}
+    }
+    let rv = match expect {
+        ExpectRev::Exact(rev) => rv_string(rev),
+        ExpectRev::Any | ExpectRev::Absent => String::new(),
+    };
+    let bytes = splice_storage(raw, obj, part, crd, (&r.ver, ver))?;
+    let candidate = decode_storage(&bytes, crd, ver, &rv)?;
+    if part == Splice::Scale {
+        let requested = r
+            .ver
+            .scale
+            .as_ref()
+            .and_then(|p| get_path(obj, &p.spec_replicas_path));
+        let read_back = ver
+            .scale
+            .as_ref()
+            .and_then(|p| get_path(&candidate, &p.spec_replicas_path));
+        if requested.is_none() || requested != read_back {
+            return Err(ApiError::conflict_modified(r.gr(), name));
+        }
+    }
+    let old = decode_storage(raw, crd, ver, &rv)?;
+    let (meta, ometa) = (stored_meta(&candidate)?, stored_meta(&old)?);
+    validate(crd, ver, &candidate, &meta, Some((&old, &ometa)))?;
+    Ok(Redone {
+        obj: candidate,
+        bytes: Some(bytes),
+    })
+}
+
+/// Whether a retried `/scale` write still lands where it was aimed: the
+/// live request version `ver` reads replicas at the same
+/// `specReplicasPath` as the prepared `r.ver`, and the live storage version
+/// stores them at the same destination as the CRD the request resolved.
+fn scale_destination_kept(r: &CrRef, crd: &CompiledCrd, ver: &CompiledVersion) -> bool {
+    fn path(v: &CompiledVersion) -> Option<&str> {
+        v.scale.as_ref().map(|s| s.spec_replicas_path.as_str())
+    }
+    // `splice_storage`: the storage version's path, else the request's.
+    fn dest<'a>(c: &'a CompiledCrd, v: &'a CompiledVersion) -> Option<&'a str> {
+        c.storage().and_then(|s| path(s)).or_else(|| path(v))
+    }
+    path(ver).is_some() && path(ver) == path(&r.ver) && dest(crd, ver) == dest(&r.crd, &r.ver)
+}
+
+/// The dynamic-admission view of a custom resource request: every served
+/// version of the CRD is a candidate for `matchPolicy: Equivalent`.
+fn cr_hook_request<S: KvStore>(
+    p: &ApiPipeline<S>,
+    r: &CrRef,
+    a: &Admit<'_>,
+    w: &WriteOpts<'_>,
+) -> rk_admission::policy::RequestAttrs {
+    let mut req = p.hook_request(gvr(r), &r.crd.names.kind, a, w);
+    req.served_versions = CrVersions { crd: &r.crd }.served();
+    req
+}
+
+/// `(group, version, resource)` of `r` for the admission attributes.
+fn gvr(r: &CrRef) -> Gvr<'_> {
+    (&r.crd.group, &r.ver.name, &r.crd.names.plural)
+}
+
+/// The admission view of a custom resource (`metadata` typed, the rest as
+/// JSON).
+fn custom_admission(r: &CrRef, obj: &Value, meta: &ObjectMeta) -> ApiResult<AdmissionObject> {
+    let mut content = obj.as_object().cloned().unwrap_or_default();
+    content.remove("apiVersion");
+    content.remove("kind");
+    content.remove("metadata");
+    let content_json = serde_json::to_string(&Value::Object(content))
+        .map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))?;
+    Ok(AdmissionObject::custom(CustomObject {
+        api_version: r.crd.api_version(&r.ver.name),
+        kind: r.crd.names.kind.clone(),
+        metadata: meta.clone(),
+        content_json,
+    }))
+}
+
+/// The complete JSON object (`apiVersion`, `kind`, `metadata`) handed to
+/// admission webhooks and policies.
+fn full_object(r: &CrRef, obj: &Value, meta: &ObjectMeta) -> ApiResult<Value> {
+    let mut full = obj.clone();
+    if let Some(o) = full.as_object_mut() {
+        o.insert(
+            "apiVersion".to_owned(),
+            Value::from(r.crd.api_version(&r.ver.name)),
+        );
+        o.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+    }
+    set_meta(&mut full, meta)?;
+    Ok(full)
+}
+
+/// The object a mutating admission plugin produced, pruned and defaulted
+/// again by the request version's structural schema.
+#[cold]
+#[inline(never)]
+fn from_custom_admission(r: &CrRef, ao: &AdmissionObject) -> ApiResult<(Value, ObjectMeta)> {
+    let Some(c) = ao.as_custom() else {
+        return Err(ApiError::internal(
+            "mutating admission replaced the custom resource with another kind of object",
+        ));
+    };
+    let content: Value = serde_json::from_str(&c.content_json).map_err(|e| {
+        ApiError::internal(format!("mutating admission produced invalid JSON: {e}"))
+    })?;
+    let Value::Object(mut m) = content else {
+        return Err(ApiError::internal(
+            "mutating admission produced a non-object custom resource",
+        ));
+    };
+    m.insert(
+        "apiVersion".to_owned(),
+        Value::from(r.crd.api_version(&r.ver.name)),
+    );
+    m.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+    let mut obj = Value::Object(m);
+    set_meta(&mut obj, &c.metadata)?;
+    let mut obj = convert(obj, &r.crd, &r.ver)?;
+    set_meta(&mut obj, &c.metadata)?;
+    Ok((obj, c.metadata.clone()))
+}
+
+/// Whether a JSON / merge patch payload itself sets
+/// `metadata.resourceVersion` (upstream: only then is the write pinned to
+/// it; otherwise a lost race re-applies the patch to the fresh object).
+fn patch_pinned_rv(kind: PatchKind, body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    match kind {
+        PatchKind::Merge => v
+            .get("metadata")
+            .and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .is_some_and(|rv| !rv.is_empty()),
+        // Any write op reaching `metadata.resourceVersion`: the field
+        // itself, `/metadata` with a value carrying one, or the whole
+        // document with a `metadata.resourceVersion` (a `copy` / `move`
+        // onto those targets has an unknown value: pinned).
+        PatchKind::Json => v
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(json_op_pins_rv)),
+        PatchKind::Strategic => false,
+    }
+}
+
+/// Label + field selectors over unstructured objects.
+#[derive(Default)]
+pub(crate) struct CrSelectors {
+    labels: Option<LabelSelector>,
+    fields: FieldSelector,
+}
+
+impl CrSelectors {
+    pub(crate) fn parse(ver: &CompiledVersion, label: &str, field: &str) -> ApiResult<Self> {
+        let labels = if label.trim().is_empty() {
+            None
+        } else {
+            let sel = LabelSelector::parse(label)
+                .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
+            (!sel.is_everything()).then_some(sel)
+        };
+        let fields = FieldSelector::parse(field)?;
+        for t in &fields.terms {
+            let ok = matches!(t.field.as_str(), "metadata.name" | "metadata.namespace")
+                || ver.selectable_fields.contains(&t.field);
+            if !ok {
+                return Err(ApiError::bad_request(format!(
+                    "field label not supported: {}",
+                    t.field
+                )));
+            }
+        }
+        Ok(Self { labels, fields })
+    }
+
+    pub(crate) fn is_everything(&self) -> bool {
+        self.labels.is_none() && self.fields.is_empty()
+    }
+
+    pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        let labels = obj.get("metadata").and_then(|m| m.get("labels"));
+        let label_ok = self.labels.as_ref().is_none_or(|l| {
+            l.matches_with(|k: &str| labels.and_then(|m| m.get(k)).and_then(Value::as_str))
+        });
+        label_ok
+            && self.fields.terms.iter().all(|t| {
+                let v = field_of(ver, obj, &t.field);
+                (v.as_deref() == Some(t.value.as_str())) != t.negate
+            })
+    }
+}
+
+/// JSON-only content negotiation of a custom resource endpoint.
+fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    rk_wire::negotiate_output(
+        accept,
+        &NegotiationContext {
+            served: ServedFormats::JSON_ONLY,
+            endpoint,
+            tables: true,
+        },
+    )
+    .map_err(|e| ApiError::wire(&e))
+}
+
+fn json(v: &Value, pretty: bool) -> ApiResult<Vec<u8>> {
+    let r = if pretty {
+        serde_json::to_vec_pretty(v)
+    } else {
+        serde_json::to_vec(v)
+    };
+    r.map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))
+}
+
+fn rv_of(obj: &Value) -> String {
+    obj.get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// `meta.k8s.io` `PartialObjectMetadata` of `obj` (metadata only).
+pub(crate) fn partial(obj: &Value, meta_api_version: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("kind".into(), Value::from("PartialObjectMetadata"));
+    m.insert("apiVersion".into(), Value::from(meta_api_version));
+    m.insert(
+        "metadata".into(),
+        obj.get("metadata")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    );
+    Value::Object(m)
+}
+
+fn list_meta_json(meta: &TableListMeta) -> Value {
+    let mut lm = Map::new();
+    lm.insert(
+        "resourceVersion".into(),
+        Value::from(meta.resource_version.clone()),
+    );
+    if !meta.continue_.is_empty() {
+        lm.insert("continue".into(), Value::from(meta.continue_.clone()));
+    }
+    if let Some(n) = meta.remaining_item_count {
+        lm.insert("remainingItemCount".into(), Value::from(n));
+    }
+    Value::Object(lm)
+}
+
+/// `rest.EnsureObjectNamespaceMatchesRequestNamespace`.
+fn ensure_ns(crd: &CompiledCrd, ns: &str, meta: &mut ObjectMeta) -> ApiResult<()> {
+    if !crd.namespaced {
+        meta.namespace.clear();
+        return Ok(());
+    }
+    if meta.namespace.is_empty() {
+        ns.clone_into(&mut meta.namespace);
+    } else if meta.namespace != ns {
+        return Err(ApiError::bad_request(
+            "the namespace of the provided object does not match the namespace sent on the request",
+        ));
+    }
+    Ok(())
+}
+
+/// `storage.Preconditions.Check`.
+fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> ApiResult<()> {
+    let Some(p) = opts.preconditions.as_deref() else {
+        return Ok(());
+    };
+    if let Some(uid) = p.uid.as_deref().filter(|u| *u != meta.uid) {
+        return Err(ApiError::precondition_uid(
+            &c.crd.group,
+            &c.crd.names.kind,
+            &meta.name,
+            uid,
+            &meta.uid,
+        ));
+    }
+    if let Some(rv) = p
+        .resource_version
+        .as_deref()
+        .filter(|r| *r != meta.resource_version)
+    {
+        return Err(ApiError::precondition_rv(
+            &c.crd.group,
+            &c.crd.names.kind,
+            &meta.name,
+            rv,
+            &meta.resource_version,
+        ));
+    }
+    Ok(())
+}
+
+/// The `Scale` of a custom resource (`scaleFromCustomResource`); `strict`
+/// (GET) fails when the `specReplicasPath` field does not exist, a write
+/// reads it as `0`.
+fn scale_of(c: &CrRef, obj: &Value, strict: bool) -> ApiResult<Scale> {
+    let mut s = Scale {
+        type_meta: TypeMeta::new("autoscaling/v1", "Scale"),
+        ..Scale::default()
+    };
+    if let Ok(meta) = stored_meta(obj) {
+        s.metadata.name = meta.name;
+        s.metadata.namespace = meta.namespace;
+        s.metadata.uid = meta.uid;
+        s.metadata.resource_version = meta.resource_version;
+        s.metadata.creation_timestamp = meta.creation_timestamp;
+    }
+    if let Some(p) = c.ver.scale.as_ref() {
+        if strict && get_path(obj, &p.spec_replicas_path).is_none() {
+            return Err(missing_replicas(&p.spec_replicas_path));
+        }
+        let int = |path: &str| {
+            get_path(obj, path)
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        s.spec.replicas = int(&p.spec_replicas_path);
+        s.status.replicas = int(&p.status_replicas_path);
+        if let Some(ls) = p.label_selector_path.as_deref() {
+            s.status.selector = get_path(obj, ls)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+        }
+    }
+    Ok(s)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_replicas(path: &str) -> ApiError {
+    ApiError::internal(format!("the spec replicas field \"{path}\" does not exist"))
+}
+
+fn validate_scale(c: &CrRef, s: &Scale) -> ApiResult<()> {
+    if s.spec.replicas >= 0 {
+        return Ok(());
+    }
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("spec").child("replicas"),
+        i64::from(s.spec.replicas),
+        "must be greater than or equal to 0",
+    ));
+    let _ = c;
+    Err(ApiError::invalid(
+        "autoscaling",
+        "Scale",
+        &s.metadata.name,
+        &errs,
+    ))
+}
+
+impl<S: KvStore> ApiPipeline<S>
+where
+    S::Watch: 'static,
+{
+    /// Serves one custom resource request (`crdHandler.ServeHTTP`).
+    pub(crate) async fn cr_resource(
+        &self,
+        info: &RequestInfo<'_>,
+        req: &RestRequest<'_>,
+        c: CrRef,
+    ) -> ApiResult<RestReply> {
+        let sub_ok = match info.subresource {
+            "" => true,
+            "status" => c.ver.status,
+            "scale" => c.ver.scale.is_some(),
+            _ => false,
+        };
+        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+        let scope_ok = if c.crd.namespaced {
+            collection || !info.namespace.is_empty()
+        } else {
+            info.namespace.is_empty()
+        };
+        if !sub_ok || !scope_ok {
+            return Err(ApiError::route_not_found());
+        }
+        let mut qbuf = Vec::new();
+        let watch_info;
+        let info = match named_watch_info(info, req.target, &mut qbuf)? {
+            Some(w) => {
+                watch_info = w;
+                &watch_info
+            }
+            None => info,
+        };
+        let verb = info.verb;
+        let not_allowed = match verb {
+            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
+            _ => false,
+        };
+        if not_allowed {
+            return Err(ApiError::method_not_supported(c.gr(), verb.as_str()));
+        }
+        let ns = if c.crd.namespaced { info.namespace } else { "" };
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity: req.identity,
+                verb: verb.as_str(),
+                resource_request: true,
+                api_group: &c.crd.group,
+                resource: &c.crd.names.plural,
+                subresource: info.subresource,
+                namespace: ns,
+                name: &info.name,
+                path: info.path,
+            },
+        )?;
+        let call = Call {
+            info,
+            req,
+            ns,
+            verb,
+            manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
+        };
+        let out = Box::pin(self.cr_dispatch(&call, &c)).await;
+        let mutating = matches!(
+            verb,
+            Verb::Create | Verb::Update | Verb::Patch | Verb::Delete | Verb::DeleteCollection
+        );
+        // A dry run (query or DELETE body) changed nothing finalization
+        // could be waiting on.
+        if mutating && c.crd.terminating && out.is_ok() && !request_dry_run(info, req) {
+            // Finalization waits on these objects: re-check now.
+            let _ignored = Box::pin(self.reconcile_crds()).await;
+        }
+        match c.deprecation_warning() {
+            Some(w) => with_warnings(out, vec![w]),
+            None => out,
+        }
+    }
+
+    async fn cr_dispatch(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let ns = c.ns;
+        match (c.verb, c.info.subresource) {
+            (Verb::Get, "" | "status") => {
+                let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                self.read_barrier(c.q().resource_version).await?;
+                let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
+                self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
+            }
+            (Verb::Get, "scale") => {
+                let n = negotiate(c.req.accept, EndpointKind::Other)?;
+                let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
+                scale_reply(c, n, 200, &scale_of(r, &obj, true)?)
+            }
+            (Verb::List, "") => self.cr_list_reply(c, r).await,
+            (Verb::Watch, "") => self.cr_watch_reply(c, r).await,
+            (Verb::Create, "") => self.cr_create_reply(c, r).await,
+            (Verb::Update, "" | "status") => self.cr_update_reply(c, r).await,
+            (Verb::Update, "scale") => self.cr_put_scale_reply(c, r).await,
+            (Verb::Patch, "" | "status") => self.cr_patch_reply(c, r).await,
+            (Verb::Patch, "scale") => self.cr_patch_scale_reply(c, r).await,
+            (Verb::Delete, "") => self.cr_delete_reply(c, r).await,
+            (Verb::DeleteCollection, "") => self.cr_delete_collection_reply(c, r).await,
+            (verb, _) => Err(ApiError::method_not_supported(r.gr(), verb.as_str())),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Storage primitives
+    // -----------------------------------------------------------------------
+
+    async fn cr_entry(&self, r: &CrRef, key: &str, name: &str) -> ApiResult<Option<KvEntry>> {
+        self.fetch(key)
+            .await
+            .map_err(|e| ApiError::store(r.gr(), name, &e))
+    }
+
+    /// The stored object `ns/name` at the request version.
+    async fn cr_fetch(&self, r: &CrRef, ns: &str, name: &str) -> ApiResult<(KvEntry, Value)> {
+        let entry = self
+            .cr_entry(r, &r.key(ns, name), name)
+            .await?
+            .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
+        let rv = rv_string(entry.mod_rev);
+        let obj = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
+        Ok((entry, obj))
+    }
+
+    fn put(value: Vec<u8>) -> WriteOp {
+        WriteOp::Put {
+            value: Bytes::from(value),
+            ttl_secs: None,
+            rv_offset: None,
+        }
+    }
+
+    /// The fenced write of a custom resource: ONE atomic batch puts the
+    /// object (or, with `enc == None`, deletes it) under `expect` **and**
+    /// compares the CRD's storage key against exactly the `mod_revision`
+    /// the request resolved it at ([`CompiledCrd::mod_rev`]). `Ok(None)` is
+    /// a compare-and-swap conflict on the object itself.
+    ///
+    /// When the CRD key moved on (deletion marking, a storage-version
+    /// switch, a delete + recreate, any spec / status write) nothing was
+    /// written; the pipeline is marked for reconcile and, except for the
+    /// cleanup controller ([`Fence::Strict`], which reports the race), the
+    /// live CRD is reloaded: a create on a terminating CRD is `405`, a
+    /// request version the live CRD no longer serves is `404`, and the
+    /// object is pruned, defaulted and validated (schema + CEL, `422`)
+    /// against the live version's schema again ([`revalidate`], `old`: the
+    /// stored bytes an update replaces) before it is re-encoded at the
+    /// (possibly new) storage version and retried against the new revision.
+    /// A subresource splice validates the full stored candidate instead
+    /// ([`revalidate_splice`]): fields the request's version hid but the
+    /// live version declares take part in the schema and CEL rules.
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_put(
+        &self,
+        r: &CrRef,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        enc: Option<Encode<'_>>,
+        old: Option<&[u8]>,
+        mode: Fence,
+    ) -> ApiResult<Option<Put>> {
+        let mut crd = Arc::clone(&r.crd);
+        let mut ver = Arc::clone(&r.ver);
+        let mut redone: Option<Redone> = None;
+        for _ in 0..FENCE_RETRIES {
+            let op = match (enc, &redone) {
+                (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
+                (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
+                (None, _) => WriteOp::Delete,
+            };
+            let ops = vec![
+                BatchOp {
+                    key: Bytes::copy_from_slice(key.as_bytes()),
+                    op,
+                    expect,
+                },
+                BatchOp::check(
+                    Bytes::copy_from_slice(crd.key.as_bytes()),
+                    ExpectRev::Exact(Revision(crd.mod_rev)),
+                ),
+            ];
+            let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+            match self.store.batch_txn(req).await {
+                Ok(resp) => {
+                    return Ok(Some(Put {
+                        rev: resp.rev,
+                        obj: redone.map(|d| d.obj),
+                    }));
+                }
+                Err(StoreError::Conflict { .. }) => {}
+                Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
+            }
+            if mode == Fence::Strict {
+                return Ok(None);
+            }
+            let (live, _) = self
+                .store
+                .get(crd.key.as_bytes(), None)
+                .await
+                .map_err(|e| ApiError::store(r.gr(), name, &e))?;
+            if live.is_some_and(|e| e.mod_rev == Revision(crd.mod_rev)) {
+                return Ok(None);
+            }
+            crd = self.reload_crd(r, &crd, name, mode).await?;
+            // The live CRD must still serve the request version, and the
+            // object must be valid under the live schema of that version.
+            ver = crd
+                .served_version(&r.ver.name)
+                .cloned()
+                .ok_or_else(ApiError::route_not_found)?;
+            redone = match enc {
+                Some(Encode::Full(o)) => Some(Redone {
+                    obj: with_conversions(|| revalidate(&crd, &ver, o, old, expect)).await?,
+                    bytes: None,
+                }),
+                Some(Encode::Splice { raw, obj, part }) if part != Splice::Metadata => Some(
+                    with_conversions(|| {
+                        revalidate_splice(r, name, &crd, &ver, (raw, obj, part), expect)
+                    })
+                    .await?,
+                ),
+                // Metadata-only bookkeeping is never schema-validated.
+                Some(Encode::Splice { .. }) | None => None,
+            };
+        }
+        Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+    }
+
+    /// The live CRD behind a stale snapshot entry, re-pointed at its
+    /// current `mod_revision` (recompiled only when its definition changed;
+    /// the pipeline is marked for reconcile: its snapshot is behind). A CRD
+    /// that is gone or was recreated under a new uid fails the write; a
+    /// create on a terminating CRD is `405`.
+    #[cold]
+    #[inline(never)]
+    async fn reload_crd(
+        &self,
+        r: &CrRef,
+        stale: &CompiledCrd,
+        name: &str,
+        mode: Fence,
+    ) -> ApiResult<Arc<CompiledCrd>> {
+        if let Some(st) = &self.crds {
+            st.mark_dirty();
+        }
+        let stored = self
+            .lookup::<CustomResourceDefinition>("", &stale.name)
+            .await?
+            .filter(|c| c.metadata.uid == stale.uid);
+        let Some(stored) = stored else {
+            return Err(if mode == Fence::Create {
+                terminating_error(stale, "create")
+            } else {
+                ApiError::conflict_modified(r.gr(), name)
+            });
+        };
+        let reserved = self.crd_reserved_names();
+        let fresh = match super::refresh_compiled(stale, &stored, reserved) {
+            Some(c) => c,
+            None => {
+                let mut c = super::compile_served(&stored, reserved).map_err(|e| {
+                    ApiError::internal(format!(
+                        "failed to compile custom resource definition {}: {e:?}",
+                        stale.name
+                    ))
+                })?;
+                if let Some(st) = &self.crds {
+                    st.registry.attach_conversion(&mut c);
+                }
+                c
+            }
+        };
+        if mode == Fence::Create {
+            Self::check_not_terminating(&fresh, "create")?;
+        }
+        if fresh.storage().is_none() {
+            return Err(ApiError::conflict_modified(r.gr(), name));
+        }
+        Ok(Arc::new(fresh))
+    }
+
+    /// `create` permission for a server-side apply that would create
+    /// (checked on its own: `patch` alone never creates, dry run or not).
+    fn authorize_cr_create(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: "create",
+                resource_request: true,
+                api_group: &r.crd.group,
+                resource: &r.crd.names.plural,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+            },
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Admission
+    // -----------------------------------------------------------------------
+
+    /// Mutating admission of a custom resource write: a changed object is
+    /// re-pruned and re-defaulted, then replaces `obj` / `meta`.
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_admit_mutate(
+        &self,
+        r: &CrRef,
+        a: &Admit<'_>,
+        obj: &mut Value,
+        meta: &mut ObjectMeta,
+        old: Option<(&Value, &ObjectMeta)>,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        if self.static_admits() {
+            let mut ao = custom_admission(r, obj, meta)?;
+            let before = ao.clone();
+            let old_ao = match old {
+                Some((o, m)) => Some(custom_admission(r, o, m)?),
+                None => None,
+            };
+            self.admit_mutate_gvr(gvr(r), a, &mut ao, old_ao.as_ref(), &w.opts(id))
+                .await?;
+            if ao != before {
+                let (o, m) = from_custom_admission(r, &ao)?;
+                *obj = o;
+                *meta = m;
+            }
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, a, &w.opts(id));
+            let mut full = full_object(r, obj, meta)?;
+            let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            if Box::pin(self.hooks_mutate(&req, &mut full, old_full.as_ref(), versions)).await? {
+                let m = stored_meta(&full)?;
+                let mut o = with_conversions(|| convert(full.clone(), &r.crd, &r.ver)).await?;
+                set_meta(&mut o, &m)?;
+                *obj = o;
+                *meta = m;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validating admission of a custom resource write.
+    async fn cr_admit_validate(
+        &self,
+        r: &CrRef,
+        a: &Admit<'_>,
+        obj: &Value,
+        meta: &ObjectMeta,
+        old: Option<(&Value, &ObjectMeta)>,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        if self.static_admits() {
+            let ao = custom_admission(r, obj, meta)?;
+            let old_ao = match old {
+                Some((o, m)) => Some(custom_admission(r, o, m)?),
+                None => None,
+            };
+            self.admit_validate_gvr(gvr(r), a, &ao, old_ao.as_ref(), &w.opts(id))
+                .await?;
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, a, &w.opts(id));
+            let full = full_object(r, obj, meta)?;
+            let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            Box::pin(self.hooks_validate(&req, Some(&full), old_full.as_ref(), versions)).await?;
+        }
+        Ok(())
+    }
+
+    /// DELETE admission (mutate + validate) of the stored object.
+    async fn cr_admit_delete(
+        &self,
+        r: &CrRef,
+        name: &str,
+        obj: &Value,
+        meta: &ObjectMeta,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        let a = Admit {
+            op: AdmissionOperation::Delete,
+            ns: &meta.namespace,
+            name,
+            sub: "",
+        };
+        let opts = w.opts(id);
+        if self.static_admits() {
+            let old = custom_admission(r, obj, meta)?;
+            let mut cur = old.clone();
+            self.admit_mutate_gvr(gvr(r), &a, &mut cur, Some(&old), &opts)
+                .await?;
+            self.admit_validate_gvr(gvr(r), &a, &old, Some(&old), &opts)
+                .await?;
+        }
+        if self.hooks.active() {
+            let req = cr_hook_request(self, r, &a, &opts);
+            let old_full = full_object(r, obj, meta)?;
+            let versions = Some(CrVersions { crd: &r.crd });
+            Box::pin(self.hooks_delete(&req, &old_full, versions)).await?;
+        }
+        Ok(())
+    }
+
+    /// Admission of a `/scale` write on the full `Scale` objects (old and
+    /// proposed: `spec.replicas`, `status.replicas`, `status.selector`;
+    /// subresource `scale`), like the built-in scalable kinds, in upstream
+    /// order: the built-in mutating chain, then the dynamic mutating hooks,
+    /// and only then static validation and the dynamic validating hooks (on
+    /// the final, post-mutation `Scale`). The hooks see every served
+    /// version of the CRD that exposes `/scale` (`matchPolicy: Equivalent`
+    /// on another such version's `/scale`; a version without `/scale` can
+    /// neither match nor, through an exclusion, suppress enforcement). Returns the admitted `Scale` (its
+    /// `spec.replicas` is what gets written).
+    async fn cr_admit_scale(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        old: &Scale,
+        new: &Scale,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Scale> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(new.clone());
+        };
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+        };
+        let old_ao = AdmissionObject::scale(old.clone());
+        let opts = w.opts(id);
+        let mut scale = new.clone();
+        if self.static_admits() {
+            let mut ao = AdmissionObject::scale(scale);
+            self.admit_mutate_gvr(gvr(r), &a, &mut ao, Some(&old_ao), &opts)
+                .await?;
+            scale = crate::subresource::scale_of_admission(&ao)?;
+        }
+        let hooks = self.hooks.active().then(|| {
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            // `Equivalent` candidates: only served versions exposing
+            // `/scale` (a rule or exclusion naming a version WITHOUT
+            // `/scale` can neither match nor suppress this request).
+            req.served_versions = r
+                .crd
+                .served_versions()
+                .into_iter()
+                .filter(|v| v.scale.is_some())
+                .map(|v| v.name.clone())
+                .collect();
+            "Scale".clone_into(&mut req.kind);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            req
+        });
+        let ov = match &hooks {
+            Some(_) => Some(crate::subresource::scale_value(old)?),
+            None => None,
+        };
+        if let Some(req) = &hooks {
+            let mut v = crate::subresource::scale_value(&scale)?;
+            Box::pin(self.hooks_mutate(req, &mut v, ov.as_ref(), None)).await?;
+            scale = crate::webhook::dispatch::from_value(&v).map_err(|e| {
+                ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
+            })?;
+        }
+        if self.static_admits() {
+            let ao = AdmissionObject::scale(scale);
+            self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
+                .await?;
+            scale = crate::subresource::scale_of_admission(&ao)?;
+        }
+        if let Some(req) = &hooks {
+            let v = crate::subresource::scale_value(&scale)?;
+            Box::pin(self.hooks_validate(req, Some(&v), ov.as_ref(), None)).await?;
+        }
+        Ok(scale)
+    }
+
+    // -----------------------------------------------------------------------
+    // Replies
+    // -----------------------------------------------------------------------
+
+    fn cr_table_opts<'m>(&self, c: &Call<'_, '_>, n: Negotiated) -> TableOpts<'m> {
+        TableOpts {
+            meta_api_version: n.meta_version.api_version(),
+            include_object: c.q().include_object,
+            no_headers: false,
+            now_unix: self.now().unix_seconds(),
+        }
+    }
+
+    fn cr_object_reply(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+        n: Negotiated,
+        code: u16,
+        obj: &Value,
+        warnings: Vec<String>,
+    ) -> ApiResult<RestReply> {
+        let pretty = c.pretty(n);
+        let body = match n.target {
+            Target::Object => json(obj, pretty)?,
+            Target::Table => {
+                let t = rk_crd::table::table(
+                    &r.ver,
+                    core::iter::once(obj),
+                    &TableListMeta::default(),
+                    &self.cr_table_opts(c, n),
+                );
+                json(&t, pretty)?
+            }
+            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+                json(&partial(obj, n.meta_version.api_version()), pretty)?
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code,
+            content_type: n.content_type(),
+            body,
+            warnings,
+            resource_version: rv_of(obj),
+            is_status: false,
+            headers: Vec::new(),
+        }))
+    }
+
+    fn cr_items_reply(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+        n: Negotiated,
+        meta: &TableListMeta,
+        items: Vec<Value>,
+    ) -> ApiResult<RestReply> {
+        if c.req.raw_items {
+            let mut raw = Vec::with_capacity(items.len());
+            for it in &items {
+                raw.push(RawItem {
+                    body: json(it, false)?,
+                    resource_version: rv_of(it),
+                });
+            }
+            let lm = rk_api_meta::ListMeta {
+                resource_version: meta.resource_version.clone(),
+                continue_: meta.continue_.clone(),
+                remaining_item_count: meta.remaining_item_count,
+                ..rk_api_meta::ListMeta::default()
+            };
+            return Ok(RestReply::List(RawList {
+                format: WireFormat::Json,
+                meta: lm,
+                items: raw,
+            }));
+        }
+        let pretty = c.pretty(n);
+        let body = match n.target {
+            Target::Object => {
+                let mut l = Map::new();
+                l.insert(
+                    "apiVersion".into(),
+                    Value::from(r.crd.api_version(&r.ver.name)),
+                );
+                l.insert("kind".into(), Value::from(r.crd.names.list_kind.clone()));
+                l.insert("metadata".into(), list_meta_json(meta));
+                l.insert("items".into(), Value::Array(items));
+                json(&Value::Object(l), pretty)?
+            }
+            Target::Table => {
+                let t = rk_crd::table::table(&r.ver, &items, meta, &self.cr_table_opts(c, n));
+                json(&t, pretty)?
+            }
+            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+                let mav = n.meta_version.api_version();
+                let mut l = Map::new();
+                l.insert("kind".into(), Value::from("PartialObjectMetadataList"));
+                l.insert("apiVersion".into(), Value::from(mav));
+                l.insert("metadata".into(), list_meta_json(meta));
+                l.insert(
+                    "items".into(),
+                    Value::Array(items.iter().map(|o| partial(o, mav)).collect()),
+                );
+                json(&Value::Object(l), pretty)?
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code: 200,
+            content_type: n.content_type(),
+            body,
+            ..RestResponse::default()
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // LIST / WATCH
+    // -----------------------------------------------------------------------
+
+    /// LIST of custom resources at the request version.
+    pub(crate) async fn cr_list(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        p: &ListParams,
+    ) -> ApiResult<(TableListMeta, Vec<Value>)> {
+        validate_list_params(p)?;
+        let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
+        let prefix = r.collection(ns);
+        let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let limit = usize::try_from(p.limit).unwrap_or(0);
+        let mut items = Vec::new();
+        let mut pinned = at;
+        let mut cont: Option<String> = None;
+        loop {
+            let page_limit = if limit == 0 {
+                0
+            } else {
+                (limit - items.len()).max(1)
+            };
+            let page = self
+                .store
+                .list_page(
+                    prefix.as_bytes(),
+                    start_after.as_deref(),
+                    page_limit,
+                    pinned,
+                )
+                .await
+                .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+            pinned = Some(page.rev);
+            let mut last_key: Option<Bytes> = None;
+            let n = page.entries.len();
+            // One conversion pass per page: a cross-version page of a
+            // `strategy: Webhook` CRD is ONE ConversionReview.
+            let objs = with_conversions(|| {
+                page.entries
+                    .iter()
+                    .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
+                    .collect::<ApiResult<Vec<_>>>()
+            })
+            .await?;
+            for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
+                last_key = Some(e.key.clone());
+                if sel.matches(&r.ver, &obj) {
+                    items.push(obj);
+                    if limit > 0 && items.len() >= limit {
+                        if i + 1 < n || page.continue_after.is_some() {
+                            cont = Some(rel_key(&e.key, &prefix));
+                        }
+                        break;
+                    }
+                }
+            }
+            if cont.is_some()
+                || page.continue_after.is_none()
+                || (limit > 0 && items.len() >= limit)
+            {
+                break;
+            }
+            start_after = page
+                .continue_after
+                .map(|b| b.to_vec())
+                .or_else(|| last_key.map(|b| b.to_vec()));
+        }
+        let rev = pinned.unwrap_or_else(|| self.store.current_revision());
+        let mut meta = TableListMeta {
+            resource_version: rv_string(rev),
+            ..TableListMeta::default()
+        };
+        if let Some(start) = cont {
+            if sel.is_everything() {
+                meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
+            }
+            meta.continue_ = encode_continue(rev, &start);
+        }
+        let _ = REMAINING_COUNT_BUDGET;
+        Ok((meta, items))
+    }
+
+    async fn cr_list_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::List)?;
+        if c.q().send_initial_events().is_some() {
+            let mut errs = ErrorList::new();
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("sendInitialEvents"),
+                "sendInitialEvents is forbidden for list",
+            ));
+            return Err(list_options_invalid(&errs));
+        }
+        let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
+        self.cr_items_reply(c, r, n, &meta, items)
+    }
+
+    async fn cr_watch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Watch)?;
+        let q = c.q();
+        validate_watch(q)?;
+        let field_selector = named_watch_selector(c.name(), q)?;
+        let p = WatchParams {
+            label_selector: q.label_selector.to_owned(),
+            field_selector,
+            resource_version: q.resource_version.to_owned(),
+            send_initial_events: q.send_initial_events(),
+            allow_bookmarks: q.allow_watch_bookmarks(),
+        };
+        let target = match n.target {
+            Target::Object => WatchTarget::Object,
+            Target::Table => {
+                let o = self.cr_table_opts(c, n);
+                WatchTarget::Table(o.include_object, o.now_unix, n.meta_version.api_version())
+            }
+            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+                WatchTarget::Partial(n.meta_version.api_version())
+            }
+        };
+        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(r.gr(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        let stream = self.cr_watch_with_min_rev(r.clone(), c.ns, &p, target, linear_rev)?;
+        let timeout = q
+            .timeout_seconds()
+            .and_then(|s| u64::try_from(s).ok())
+            .map(Duration::from_secs);
+        Ok(RestReply::Watch(WatchResponse {
+            content_type: n.content_type(),
+            format: WireFormat::Json,
+            stream: Box::new(stream),
+            timeout,
+            warnings: Vec::new(),
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // CREATE
+    // -----------------------------------------------------------------------
+
+    async fn cr_create_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("CreateOptions", c.q().field_manager)?;
+        Self::check_not_terminating(&r.crd, "create")?;
+        let fv = c.q().field_validation;
+        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        check_gvk(&obj, &r.crd, &r.ver)?;
+        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Update(&c.manager),
+            identity: Some(c.req.identity),
+        };
+        let out = self.cr_create(r, c.ns, obj, meta, w).await?;
+        self.cr_object_reply(c, r, n, 201, &out, warnings)
+    }
+
+    /// CREATE: mutating admission, `BeforeCreate`, validation, validating
+    /// admission and the fenced `RetryGenerateName` store write.
+    pub(crate) async fn cr_create(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        Self::check_not_terminating(&r.crd, "create")?;
+        ensure_ns(&r.crd, ns, &mut meta)?;
+        if !meta.resource_version.is_empty() {
+            if crate::rest::parse_rv_u64(&meta.resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            meta.resource_version.clear();
+        }
+        let name = meta.name.clone();
+        let a = Admit {
+            op: AdmissionOperation::Create,
+            ns,
+            name: &name,
+            sub: "",
+        };
+        self.cr_admit_mutate(r, &a, &mut obj, &mut meta, None, w)
+            .await?;
+        ensure_ns(&r.crd, ns, &mut meta)?;
+        let now = self.now();
+        meta.resource_version.clear();
+        meta.deletion_timestamp = None;
+        meta.deletion_grace_period_seconds = None;
+        meta.self_link.clear();
+        if !w.tracking.is_on() {
+            meta.managed_fields.clear();
+        }
+        if r.ver.status {
+            put_status(&mut obj, None);
+        }
+        meta.creation_timestamp = now;
+        meta.uid = self.new_uid();
+        meta.generation = 1;
+        let generated = meta.name.is_empty() && !meta.generate_name.is_empty();
+        if generated {
+            meta.name = self.generate_name(&meta.generate_name);
+        }
+        set_meta(&mut obj, &meta)?;
+        if let Tracking::Update(manager) = w.tracking {
+            let o = r.ssa();
+            if let Some(m) = cr_track(
+                &r.target(&o),
+                None,
+                &obj,
+                &meta.managed_fields,
+                manager,
+                "",
+                now,
+            ) {
+                meta.managed_fields = m;
+                set_meta(&mut obj, &meta)?;
+            }
+        }
+        validate(&r.crd, &r.ver, &obj, &meta, None)?;
+        self.cr_admit_validate(r, &a, &obj, &meta, None, w).await?;
+        for _ in 0..8 {
+            let key = r.key(&meta.namespace, &meta.name);
+            if w.dry_run {
+                if self.cr_entry(r, &key, &meta.name).await?.is_some() {
+                    return Err(ApiError::already_exists(r.gr(), &meta.name));
+                }
+                return Ok(obj);
+            }
+            match self
+                .cr_put(
+                    r,
+                    &meta.name,
+                    &key,
+                    ExpectRev::Absent,
+                    Some(Encode::Full(&obj)),
+                    None,
+                    Fence::Create,
+                )
+                .await?
+            {
+                Some(put) => {
+                    if let Some(o) = put.obj {
+                        obj = o;
+                    }
+                    set_rv(&mut obj, &rv_string(put.rev));
+                    return Ok(obj);
+                }
+                None if generated => {
+                    meta.name = self.generate_name(&meta.generate_name);
+                    set_meta(&mut obj, &meta)?;
+                }
+                None => return Err(ApiError::already_exists(r.gr(), &meta.name)),
+            }
+        }
+        Err(ApiError::already_exists(r.gr(), &meta.name))
+    }
+
+    // -----------------------------------------------------------------------
+    // UPDATE
+    // -----------------------------------------------------------------------
+
+    async fn cr_update_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("UpdateOptions", c.q().field_manager)?;
+        let fv = c.q().field_validation;
+        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        check_gvk(&obj, &r.crd, &r.ver)?;
+        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Update(&c.manager),
+            identity: Some(c.req.identity),
+        };
+        let out = self
+            .cr_update(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
+            .await?;
+        self.cr_object_reply(c, r, n, 200, &out, warnings)
+    }
+
+    /// PUT on the main resource, `/status` or (internally) `/scale`:
+    /// mutating admission on the submitted object, the strategy (status /
+    /// spec reset, generation), validation, validating admission, then the
+    /// fenced write (`/status` and `/scale` splice into the stored object).
+    /// `/scale` writes were admitted on their `Scale` objects already.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) async fn cr_update(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        mut nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        ensure_ns(&r.crd, ns, &mut nmeta)?;
+        if nmeta.name != name {
+            return Err(ApiError::bad_request(format!(
+                "the name of the object ({}) does not match the name on the URL ({name})",
+                nmeta.name
+            )));
+        }
+        let Some(want) = parse_rv(&nmeta.resource_version)? else {
+            return Err(cr_unconditional_update_invalid(r, name));
+        };
+        let key = r.key(ns, name);
+        let entry = self
+            .cr_entry(r, &key, name)
+            .await?
+            .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
+        if entry.mod_rev != want {
+            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
+        let rv = rv_string(entry.mod_rev);
+        let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
+        let ometa = stored_meta(&old)?;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub,
+        };
+        let (mut new, mut nmeta) = (new, nmeta);
+        if sub != "scale" {
+            self.cr_admit_mutate(r, &a, &mut new, &mut nmeta, Some((&old, &ometa)), w)
+                .await?;
+            nmeta.resource_version = rv_string(entry.mod_rev);
+        }
+        let now = self.now();
+        let (mut obj, mut meta) = if sub == "status" {
+            let mut o = old.clone();
+            put_status(&mut o, new.get("status").cloned());
+            let mut m = ometa.clone();
+            m.managed_fields.clone_from(&nmeta.managed_fields);
+            m.resource_version.clone_from(&nmeta.resource_version);
+            (o, m)
+        } else {
+            let mut o = new;
+            if r.ver.status {
+                put_status(&mut o, old.get("status").cloned());
+            }
+            let mut m = nmeta;
+            m.generation = ometa.generation;
+            if spec_view(&o, r.ver.status) != spec_view(&old, r.ver.status) {
+                m.generation = ometa.generation.saturating_add(1);
+            }
+            (o, m)
+        };
+        // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
+        if meta.uid.is_empty() {
+            meta.uid.clone_from(&ometa.uid);
+        }
+        meta.creation_timestamp = ometa.creation_timestamp;
+        meta.deletion_timestamp = ometa.deletion_timestamp;
+        if meta.deletion_grace_period_seconds.is_none() {
+            meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
+        }
+        meta.self_link.clear();
+        match w.tracking {
+            Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
+            Tracking::Applied => {}
+            Tracking::Update(manager) => {
+                set_meta(&mut obj, &meta)?;
+                let o = r.ssa();
+                let live = CrLive {
+                    obj: &old,
+                    managed: &ometa.managed_fields,
+                    uid: &ometa.uid,
+                };
+                match cr_track(
+                    &r.target(&o),
+                    Some(&live),
+                    &obj,
+                    &meta.managed_fields,
+                    manager,
+                    sub,
+                    now,
+                ) {
+                    Some(m) => meta.managed_fields = m,
+                    None if meta.managed_fields.is_empty() => {
+                        meta.managed_fields.clone_from(&ometa.managed_fields);
+                    }
+                    None => {}
+                }
+            }
+        }
+        set_meta(&mut obj, &meta)?;
+        validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)))?;
+        if sub != "scale" {
+            self.cr_admit_validate(r, &a, &obj, &meta, Some((&old, &ometa)), w)
+                .await?;
+        }
+        let expect = ExpectRev::Exact(entry.mod_rev);
+        let delete_now = meta.finalizers.is_empty()
+            && ometa.deletion_timestamp.is_some()
+            && ometa.deletion_grace_period_seconds.is_none_or(|g| g == 0);
+        if delete_now {
+            if !w.dry_run
+                && self
+                    .cr_put(r, name, &key, expect, None, None, Fence::Write)
+                    .await?
+                    .is_none()
+            {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
+            set_rv(&mut obj, &rv_string(entry.mod_rev));
+            return Ok(obj);
+        }
+        if w.dry_run {
+            set_rv(&mut obj, &rv_string(entry.mod_rev));
+            return Ok(obj);
+        }
+        let enc = match sub {
+            "status" => Encode::Splice {
+                raw: &entry.value,
+                obj: &obj,
+                part: Splice::Status,
+            },
+            "scale" => Encode::Splice {
+                raw: &entry.value,
+                obj: &obj,
+                part: Splice::Scale,
+            },
+            _ => Encode::Full(&obj),
+        };
+        if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
+            return Ok(old);
+        }
+        let Some(put) = self
+            .cr_put(
+                r,
+                name,
+                &key,
+                expect,
+                Some(enc),
+                Some(&entry.value),
+                Fence::Write,
+            )
+            .await?
+        else {
+            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        };
+        if let Some(o) = put.obj {
+            obj = o;
+        }
+        set_rv(&mut obj, &rv_string(put.rev));
+        Ok(obj)
+    }
+
+    // -----------------------------------------------------------------------
+    // PATCH / APPLY
+    // -----------------------------------------------------------------------
+
+    async fn cr_patch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let kind = patch_kind(c.req.content_type)?;
+        if kind == Some(PatchKind::Strategic) {
+            // Before anything is read: an absent object is `415`, not `404`.
+            return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
+        }
+        check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
+        match kind {
+            Some(kind) => self.cr_merge_patch(c, r, n, kind).await,
+            None => self.cr_apply(c, r, n).await,
+        }
+    }
+
+    async fn cr_merge_patch(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+        n: Negotiated,
+        kind: PatchKind,
+    ) -> ApiResult<RestReply> {
+        let fv = c.q().field_validation;
+        let ns = c.ns;
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Update(&c.manager),
+            identity: Some(c.req.identity),
+        };
+        let pinned = patch_pinned_rv(kind, c.req.body);
+        for _ in 0..MAX_RETRIES {
+            let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
+            let cur_json = json(&cur, false)?;
+            let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
+            let (submitted_av, submitted_kind) = inspect_cr_patch_type_meta(&patched, c.req.body)?;
+            let decode_ver = if c.info.subresource == "status" {
+                resolve_status_patch_version(&r.crd, &submitted_av, c.req.body)?
+            } else {
+                r.ver.as_ref()
+            };
+            let (mut obj, w2) = decode_body(decode_ver, &patched, fv).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
+            })?;
+            warnings.extend(w2);
+            let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
+            })?;
+            if c.info.subresource == "status" {
+                if decode_ver.name != r.ver.name {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+                    }
+                    // Upstream `patch.go` converts the patched object while
+                    // decoding it, so any conversion failure is a `422`
+                    // decode error citing only the submitted patch bytes —
+                    // never a `500`, and never webhook-returned text (which
+                    // may quote stored field values).
+                    obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver))
+                        .await
+                        .map_err(|_conversion_err| {
+                            crate::rest::patch_decode_invalid(
+                                c.req.body,
+                                STATUS_PATCH_CONVERT_FAILED,
+                            )
+                        })?;
+                } else {
+                    stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
+                }
+            } else {
+                check_cr_patch_gvk(&submitted_av, &submitted_kind, &r.crd, &r.ver, c.req.body)?;
+            }
+            let read_rv = rv_string(entry.mod_rev);
+            let matched = check_apply_rv(
+                r.gr(),
+                c.name(),
+                Some(&meta.resource_version),
+                entry.mod_rev,
+            )?;
+            if matched {
+                meta.resource_version = read_rv;
+            } else {
+                meta.resource_version.clear();
+            }
+            match self
+                .cr_update(r, ns, c.name(), obj, meta, c.info.subresource, w)
+                .await
+            {
+                Ok(out) => return self.cr_object_reply(c, r, n, 200, &out, warnings),
+                Err(e) if e.is_storage_race() && !pinned => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), c.name()))
+    }
+
+    /// Server-side apply (`application/apply-patch+yaml`).
+    async fn cr_apply(&self, c: &Call<'_, '_>, r: &CrRef, n: Negotiated) -> ApiResult<RestReply> {
+        let ns = c.ns;
+        let name = c.name();
+        let sub = c.info.subresource;
+        let o = r.ssa();
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Applied,
+            identity: Some(c.req.identity),
+        };
+        let mut create_ok = false;
+        for _ in 0..MAX_RETRIES {
+            let key = r.key(ns, name);
+            let live = match self.cr_entry(r, &key, name).await? {
+                Some(e) => {
+                    let rv = rv_string(e.mod_rev);
+                    let v =
+                        with_conversions(|| decode_storage(&e.value, &r.crd, &r.ver, &rv)).await?;
+                    Some((e.mod_rev, v))
+                }
+                None => None,
+            };
+            if live.is_none() && !sub.is_empty() {
+                return Err(ApiError::not_found(r.gr(), name));
+            }
+            if live.is_none() && !create_ok {
+                // Apply-create is a create: `patch` permission alone is
+                // not enough (dry run included).
+                self.authorize_cr_create(r, ns, name, c.req.identity)?;
+                create_ok = true;
+            }
+            let live_meta = match &live {
+                Some((_, v)) => Some(stored_meta(v)?),
+                None => None,
+            };
+            let req = ApplyRequest {
+                body: c.req.body,
+                manager: &c.manager,
+                force: c.q().force() == Some(true),
+                validation: c.q().field_validation,
+                sub,
+                now: self.now(),
+            };
+            let applied = {
+                let lv = live
+                    .as_ref()
+                    .zip(live_meta.as_ref())
+                    .map(|((_, v), m)| CrLive {
+                        obj: v,
+                        managed: &m.managed_fields,
+                        uid: &m.uid,
+                    });
+                cr_apply(&r.target(&o), lv.as_ref(), &req)?
+            };
+            let obj: Value = serde_json::from_slice(&applied.json)
+                .map_err(|e| ApiError::internal(format!("failed to decode applied object: {e}")))?;
+            let mut obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+            check_gvk(&obj, &r.crd, &r.ver)?;
+            let mut meta = stored_meta(&obj)?;
+            meta.managed_fields = applied.managed;
+            if meta.name.is_empty() {
+                name.clone_into(&mut meta.name);
+            }
+            if meta.name != name {
+                return Err(ApiError::bad_request(format!(
+                    "the name of the object ({}) does not match the name on the URL ({name})",
+                    meta.name
+                )));
+            }
+            set_meta(&mut obj, &meta)?;
+            let Some((rev, _)) = live else {
+                check_create_uid(r.gr(), name, &meta.uid)?;
+                meta.uid.clear();
+                meta.resource_version.clear();
+                match self.cr_create(r, ns, obj, meta, w).await {
+                    Ok(out) => return self.cr_object_reply(c, r, n, 201, &out, applied.warnings),
+                    Err(e) if e.code() == 409 && e.reason() == "AlreadyExists" => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let pinned = check_apply_rv(r.gr(), name, applied.pinned.as_deref(), rev)?;
+            if applied.pinned.is_some() && !pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
+            meta.resource_version = rv_string(rev);
+            match self.cr_update(r, ns, name, obj, meta, sub, w).await {
+                Ok(out) => return self.cr_object_reply(c, r, n, 200, &out, applied.warnings),
+                Err(e) if e.is_storage_race() && !pinned => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    // -----------------------------------------------------------------------
+    // SCALE
+    // -----------------------------------------------------------------------
+
+    async fn cr_put_scale_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("UpdateOptions", c.q().field_manager)?;
+        let (scale, warnings) = decode_typed::<Scale>(c.req, c.q())?;
+        let out = self.cr_write_scale(c, r, &scale, None).await?;
+        with_warnings(scale_reply(c, n, 200, &out), warnings)
+    }
+
+    async fn cr_patch_scale_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let kind = patch_kind(c.req.content_type)?;
+        if kind == Some(PatchKind::Strategic) {
+            return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
+        }
+        check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
+        let Some(kind) = kind else {
+            return self.cr_apply_scale(c, r, n).await;
+        };
+        let fv = c.q().field_validation;
+        let opts = rk_wire::DecodeOptions::with_validation(fv);
+        let pinned = patch_pinned_rv(kind, c.req.body);
+        for _ in 0..MAX_RETRIES {
+            let (entry, obj) = self.cr_fetch(r, c.ns, c.name()).await?;
+            let cur = scale_of(r, &obj, false)?;
+            let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
+            let (patched, mut warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
+            let mut scale: Scale = crate::rest::decode_patched_typed(
+                kind,
+                &patched,
+                c.req.body,
+                &opts,
+                &mut warnings,
+                |s: &mut Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
+                crate::rest::MissingApiVersionPolicy::StampCanonical,
+            )?;
+            if !pinned {
+                scale.metadata.resource_version.clear();
+            }
+            match self.cr_write_scale(c, r, &scale, Some((entry, obj))).await {
+                Ok(out) => return with_warnings(scale_reply(c, n, 200, &out), warnings),
+                Err(e) if e.is_storage_race() && !pinned => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), c.name()))
+    }
+
+    /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
+    /// `base`, the object the scale was computed from, when given).
+    async fn cr_write_scale(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+        scale: &Scale,
+        base: Option<(KvEntry, Value)>,
+    ) -> ApiResult<Scale> {
+        validate_scale(r, scale)?;
+        let Some(paths) = r.ver.scale.as_ref() else {
+            return Err(ApiError::route_not_found());
+        };
+        let (entry, mut obj) = match base {
+            Some(b) => b,
+            None => self.cr_fetch(r, c.ns, c.name()).await?,
+        };
+        let rv = rv_string(entry.mod_rev);
+        let pinned = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
+        if !scale.metadata.resource_version.is_empty() && !pinned {
+            return Err(cr_unconditional_update_invalid(r, c.name()));
+        }
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Update(&c.manager),
+            identity: Some(c.req.identity),
+        };
+        let old = scale_of(r, &obj, false)?;
+        let mut proposed = scale.clone();
+        proposed.status = old.status.clone();
+        if proposed.metadata.resource_version.is_empty() {
+            proposed.metadata.resource_version.clone_from(&rv);
+        }
+        let admitted = self
+            .cr_admit_scale(r, c.ns, c.name(), &old, &proposed, w)
+            .await?;
+        let scale = &admitted;
+        validate_scale(r, scale)?;
+        let post_pinned = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
+        if !scale.metadata.resource_version.is_empty() && !post_pinned {
+            return Err(cr_unconditional_update_invalid(r, c.name()));
+        }
+        set_path(
+            &mut obj,
+            &paths.spec_replicas_path,
+            Value::from(scale.spec.replicas),
+        );
+        let meta = stored_meta(&obj)?;
+        let out = self
+            .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
+            .await?;
+        scale_of(r, &out, false)
+    }
+
+    /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:
+    /// the owners of the CRD's `specReplicasPath` become `Scale`
+    /// `spec.replicas` managers, the apply runs in `Scale` space (conflicts,
+    /// `force`), and the resulting ownership maps back onto that path.
+    async fn cr_apply_scale(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+        n: Negotiated,
+    ) -> ApiResult<RestReply> {
+        let Some(paths) = r.ver.scale.as_ref() else {
+            return Err(ApiError::route_not_found());
+        };
+        let segs: Vec<&str> = paths
+            .spec_replicas_path
+            .trim_start_matches('.')
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let api_version = r.crd.api_version(&r.ver.name);
+        let name = c.name();
+        let req = ApplyRequest {
+            body: c.req.body,
+            manager: &c.manager,
+            force: c.q().force() == Some(true),
+            validation: c.q().field_validation,
+            sub: "scale",
+            now: self.now(),
+        };
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Applied,
+            identity: Some(c.req.identity),
+        };
+        for _ in 0..MAX_RETRIES {
+            let (entry, mut obj) = self.cr_fetch(r, c.ns, name).await?;
+            let mut meta = stored_meta(&obj)?;
+            let mut live = scale_of(r, &obj, false)?;
+            live.metadata.managed_fields.clear();
+            let out =
+                crate::ssa::apply_scale_at(&api_version, &meta.managed_fields, &live, &req, &segs)?;
+            let scale = &out.obj.scale;
+            validate_scale(r, scale)?;
+            if !scale.metadata.name.is_empty() && scale.metadata.name != name {
+                return Err(ApiError::bad_request(format!(
+                    "the name of the object ({}) does not match the name on the URL ({name})",
+                    scale.metadata.name
+                )));
+            }
+            let pinned = check_apply_rv(r.gr(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            if out.pinned.is_some() && !pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
+            let mut proposed = scale.clone();
+            proposed.status = live.status.clone();
+            proposed
+                .metadata
+                .resource_version
+                .clone_from(&rv_string(entry.mod_rev));
+            let scale = &self
+                .cr_admit_scale(r, c.ns, name, &live, &proposed, w)
+                .await?;
+            validate_scale(r, scale)?;
+            let post_pinned = check_apply_rv(
+                r.gr(),
+                name,
+                Some(&scale.metadata.resource_version),
+                entry.mod_rev,
+            )?;
+            if !scale.metadata.resource_version.is_empty() && !post_pinned {
+                return Err(cr_unconditional_update_invalid(r, name));
+            }
+            set_path(
+                &mut obj,
+                &paths.spec_replicas_path,
+                Value::from(scale.spec.replicas),
+            );
+            meta.managed_fields = out.obj.parent_managed;
+            meta.resource_version = rv_string(entry.mod_rev);
+            set_meta(&mut obj, &meta)?;
+            match self.cr_update(r, c.ns, name, obj, meta, "scale", w).await {
+                Ok(written) => {
+                    let s = scale_of(r, &written, false)?;
+                    return with_warnings(scale_reply(c, n, 200, &s), out.warnings);
+                }
+                Err(e) if !pinned && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    // -----------------------------------------------------------------------
+    // DELETE
+    // -----------------------------------------------------------------------
+
+    /// DELETE of one custom resource: `(object, deleted)` (`false` =
+    /// finalizers pending). `identity` is the admitted caller (`None`: the
+    /// finalization controller).
+    pub(crate) async fn cr_delete(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        dry_run: bool,
+        identity: Option<&Identity>,
+    ) -> ApiResult<(Value, bool)> {
+        let key = r.key(ns, name);
+        let w = CrWrite {
+            dry_run,
+            tracking: Tracking::Off,
+            identity,
+        };
+        for _ in 0..MAX_RETRIES {
+            let (entry, mut obj) = self.cr_fetch(r, ns, name).await?;
+            let mut meta = stored_meta(&obj)?;
+            check_preconditions(r, &meta, opts)?;
+            self.cr_admit_delete(r, name, &obj, &meta, w).await?;
+            let gc_changed = apply_gc_finalizers(&mut meta, opts, false);
+            if !meta.finalizers.is_empty() {
+                let was_deleting = meta.deletion_timestamp.is_some();
+                mark_as_deleting(&mut meta, self.now());
+                set_meta(&mut obj, &meta)?;
+                if (gc_changed || !was_deleting) && !dry_run {
+                    let enc = Encode::Splice {
+                        raw: &entry.value,
+                        obj: &obj,
+                        part: Splice::Metadata,
+                    };
+                    let expect = ExpectRev::Exact(entry.mod_rev);
+                    match self
+                        .cr_put(
+                            r,
+                            name,
+                            &key,
+                            expect,
+                            Some(enc),
+                            Some(&entry.value),
+                            Fence::Write,
+                        )
+                        .await?
+                    {
+                        Some(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                        None => continue,
+                    }
+                }
+                return Ok((obj, false));
+            }
+            if !dry_run
+                && self
+                    .cr_put(
+                        r,
+                        name,
+                        &key,
+                        ExpectRev::Exact(entry.mod_rev),
+                        None,
+                        None,
+                        Fence::Write,
+                    )
+                    .await?
+                    .is_none()
+            {
+                continue;
+            }
+            return Ok((obj, true));
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    async fn cr_delete_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let opts = delete_options(c.req, c.q())?;
+        let (obj, deleted) = self
+            .cr_delete(
+                r,
+                c.ns,
+                c.name(),
+                &opts,
+                !opts.dry_run.is_empty(),
+                Some(c.req.identity),
+            )
+            .await?;
+        let code = if !deleted && opts.orphan_dependents == Some(false) {
+            202
+        } else {
+            200
+        };
+        self.cr_object_reply(c, r, n, code, &obj, Vec::new())
+    }
+
+    async fn cr_delete_collection_reply(
+        &self,
+        c: &Call<'_, '_>,
+        r: &CrRef,
+    ) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::List)?;
+        let opts = delete_options(c.req, c.q())?;
+        let dry_run = !opts.dry_run.is_empty();
+        let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let m = stored_meta(&it)?;
+            match self
+                .cr_delete(
+                    r,
+                    &m.namespace,
+                    &m.name,
+                    &opts,
+                    dry_run,
+                    Some(c.req.identity),
+                )
+                .await
+            {
+                Ok((o, _)) => out.push(o),
+                Err(e) if e.code() == 404 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.cr_items_reply(c, r, n, &meta, out)
+    }
+
+    /// Whether any custom resource is stored under `crd`'s own isolated
+    /// prefix ([`isolated_prefix`]; one key is read): the finalization
+    /// controller's probe of a CRD that is not `Established` now. The prefix
+    /// comes from the immutable `spec.group` / `spec.names.plural` (a revoked
+    /// CRD's `status.acceptedNames` may differ), and every failure — a prefix
+    /// the CRD cannot own, a store error — propagates (the reconcile fails
+    /// and stays dirty) instead of reading as "nothing stored".
+    pub(crate) async fn has_custom_resources(&self, crd: &CompiledCrd) -> ApiResult<bool> {
+        let prefix = isolated_prefix(crd)?;
+        let page = self
+            .store
+            .list_page(prefix.as_bytes(), None, 1, None)
+            .await
+            .map_err(|e| ApiError::store(cr_gr(crd), "", &e))?;
+        Ok(!page.entries.is_empty())
+    }
+
+    /// The finalization controller's `deleteInstances`: deletes every
+    /// listed custom resource of `crd` (all namespaces), honouring their
+    /// finalizers. Refuses to touch a prefix the CRD does not own
+    /// ([`rk_crd::owns_prefix`]) or that overlaps any built-in storage
+    /// prefix.
+    ///
+    /// Every delete (or deletion marking) is ONE transaction comparing the
+    /// instance at exactly its **listed** `mod_revision` and the CRD key at
+    /// exactly `crd.mod_rev` (the terminating revision the controller read)
+    /// — nothing is ever re-fetched by name, so an instance of a CRD that
+    /// was deleted and recreated meanwhile is never touched: the pass stops
+    /// with [`Cleanup::raced`]. Store errors propagate (the reconcile fails
+    /// and stays dirty).
+    pub(crate) async fn delete_all_custom_resources(
+        &self,
+        crd: &Arc<CompiledCrd>,
+    ) -> ApiResult<Cleanup> {
+        let mut out = Cleanup::default();
+        let Some(storage) = crd.storage().cloned() else {
+            return Ok(out);
+        };
+        let prefix = isolated_prefix(crd)?;
+        let r = CrRef {
+            crd: Arc::clone(crd),
+            ver: storage,
+        };
+        let (entries, _) = self
+            .list_entries(&prefix, None)
+            .await
+            .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+        let opts = DeleteOptions::default();
+        for e in entries {
+            let rv = rv_string(e.mod_rev);
+            let mut obj =
+                with_conversions(|| decode_storage(&e.value, &r.crd, &r.ver, &rv)).await?;
+            let mut m = stored_meta(&obj)?;
+            if m.deletion_timestamp.is_some() && !m.finalizers.is_empty() {
+                out.remaining += 1;
+                continue;
+            }
+            let Ok(key) = core::str::from_utf8(&e.key) else {
+                continue;
+            };
+            let expect = ExpectRev::Exact(e.mod_rev);
+            apply_gc_finalizers(&mut m, &opts, false);
+            let committed = if m.finalizers.is_empty() {
+                self.cr_put(&r, &m.name, key, expect, None, None, Fence::Strict)
+                    .await?
+            } else {
+                mark_as_deleting(&mut m, self.now());
+                set_meta(&mut obj, &m)?;
+                out.remaining += 1;
+                let enc = Encode::Splice {
+                    raw: &e.value,
+                    obj: &obj,
+                    part: Splice::Metadata,
+                };
+                self.cr_put(&r, &m.name, key, expect, Some(enc), None, Fence::Strict)
+                    .await?
+            };
+            if committed.is_none() {
+                out.raced = true;
+                return Ok(out);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The storage prefix of `crd`'s custom resources, refused unless it is
+/// exactly the isolated `/registry/crds/<spec.group>/<spec.names.plural>/`
+/// of the CRD named `<spec.names.plural>.<spec.group>`
+/// ([`rk_crd::owns_prefix`]) and overlaps no built-in storage prefix. Only
+/// the immutable spec names are used: the served `status.acceptedNames` of
+/// a revoked CRD may differ from them.
+fn isolated_prefix(crd: &CompiledCrd) -> ApiResult<String> {
+    let prefix = crd.prefix();
+    let named = crd
+        .name
+        .strip_prefix(crd.spec_plural.as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
+        == Some(crd.group.as_str());
+    if !named
+        || !rk_crd::owns_prefix(&prefix, &crd.group, &crd.spec_plural)
+        || super::overlaps_builtin_storage(&prefix)
+    {
+        return Err(foreign_prefix(&prefix, &crd.name));
+    }
+    Ok(prefix)
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_prefix(prefix: &str, crd: &str) -> ApiError {
+    ApiError::internal(format!(
+        "refusing to delete custom resources under {prefix}: not owned by custom resource definition {crd}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn cr_unconditional_update_invalid(r: &CrRef, name: &str) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("metadata").child("resourceVersion"),
+        "",
+        "must be specified for an update",
+    ));
+    ApiError::invalid(&r.crd.group, &r.crd.names.kind, name, &errs)
+}
+
+/// Validates that `av` is a non-empty `<version>` or `<group>/<version>`
+/// (matching upstream `schema.ParseGroupVersion` non-empty version rules).
+fn is_valid_cr_api_version(av: &str) -> bool {
+    match av.split_once('/') {
+        None => !av.is_empty(),
+        Some((group, ver)) => !group.is_empty() && !ver.is_empty() && !ver.contains('/'),
+    }
+}
+
+/// Validates the patched custom-resource document's root object shape and
+/// `TypeMeta` (`kind` and `apiVersion` types and non-emptiness) before
+/// schema pruning/defaulting, returning `(apiVersion, kind)` without ever
+/// echoing merged-document values into `422` diagnostics.
+fn inspect_cr_patch_type_meta(
+    patched: &[u8],
+    submitted_patch: &[u8],
+) -> ApiResult<(String, String)> {
+    let raw: Value = serde_json::from_slice(patched).map_err(|_decode_err| {
+        crate::rest::patch_decode_invalid(submitted_patch, "failed to decode patched object")
+    })?;
+    let Some(map) = raw.as_object() else {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            "the patched object must be a JSON object",
+        ));
+    };
+    let kind = match map.get("kind") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'kind' must be a string",
+            ));
+        }
+    };
+    let api_version = match map.get("apiVersion") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => {
+            if !is_valid_cr_api_version(s) {
+                return Err(crate::rest::patch_decode_invalid(
+                    submitted_patch,
+                    "failed to decode patched object: invalid 'apiVersion'",
+                ));
+            }
+            s.clone()
+        }
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'apiVersion' must be a string",
+            ));
+        }
+    };
+    Ok((api_version, kind))
+}
+
+/// Fixed `422` detail for a `/status` PATCH whose patched `apiVersion` is
+/// not a declared group/version of the CRD (upstream `converter.go`
+/// `request to convert CR from an invalid group/version`). The submitted
+/// `apiVersion` is deliberately not quoted: a JSON patch may have copied it
+/// from a stored field.
+const STATUS_PATCH_UNDECLARED_VERSION: &str =
+    "failed to decode patched object: request to convert CR from an invalid group/version";
+
+/// Fixed `422` detail for a failed cross-version `/status` PATCH conversion
+/// (never echoes the conversion webhook's message).
+const STATUS_PATCH_CONVERT_FAILED: &str =
+    "failed to decode patched object: conversion to the requested version failed";
+
+/// Resolves the declared CRD version matching the patched `apiVersion` for
+/// `/status` PATCH decoding/defaulting. Like upstream's CR converter
+/// (`validVersions` holds every `spec.versions[*]`, served or not), any
+/// declared version of the CRD's own group is accepted; any other
+/// group/version (wrong group, undeclared version, group-less) is a
+/// `422 Invalid` decode error raised before anything is written.
+fn resolve_status_patch_version<'a>(
+    crd: &'a CompiledCrd,
+    submitted_av: &str,
+    submitted_patch: &[u8],
+) -> ApiResult<&'a CompiledVersion> {
+    submitted_av
+        .split_once('/')
+        .filter(|(group, _)| *group == crd.group)
+        .and_then(|(_, ver_name)| crd.version(ver_name))
+        .map(AsRef::as_ref)
+        .ok_or_else(|| {
+            crate::rest::patch_decode_invalid(submitted_patch, STATUS_PATCH_UNDECLARED_VERSION)
+        })
+}
+
+/// Stamps the endpoint's canonical `apiVersion` / `kind` onto a patched CR
+/// object (used for `/status` PATCH, where upstream preserves the stored
+/// object's TypeMeta and updates only status).
+fn stamp_cr_gvk(obj: &mut Value, crd: &CompiledCrd, ver: &CompiledVersion) {
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "apiVersion".to_owned(),
+            Value::from(crd.api_version(&ver.name)),
+        );
+        map.insert("kind".to_owned(), Value::from(crd.names.kind.clone()));
+    }
+}
+
+/// Validates `apiVersion` / `kind` of a patched main custom resource without
+/// ever echoing merged-document field values into the `422` response.
+fn check_cr_patch_gvk(
+    av: &str,
+    kind: &str,
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    submitted_patch: &[u8],
+) -> ApiResult<()> {
+    let want_av = crd.api_version(&ver.name);
+    if av != want_av {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!("patched object apiVersion does not match expected \"{want_av}\""),
+        ));
+    }
+    if kind != crd.names.kind {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!(
+                "patched object kind does not match expected \"{}\"",
+                crd.names.kind
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps post-patch custom-resource decode errors (`400 BadRequest` from
+/// `decode_body` or `meta_of`) to `422 Invalid` citing only the submitted
+/// patch bytes and a static error class (never forwarding merged-document
+/// values or keys from `err.message()`).
+#[cold]
+#[inline(never)]
+fn map_cr_patch_decode_err(
+    submitted_patch: &[u8],
+    detail: &'static str,
+    err: ApiError,
+) -> ApiError {
+    if err.code() == 400 {
+        crate::rest::patch_decode_invalid(submitted_patch, detail)
+    } else {
+        err
+    }
+}
+
+fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {
+    Ok(RestReply::Response(RestResponse {
+        code,
+        content_type: n.content_type(),
+        body: encode_msg(s, WireFormat::Json, c.pretty(n))?,
+        resource_version: s.metadata.resource_version.clone(),
+        ..RestResponse::default()
+    }))
+}

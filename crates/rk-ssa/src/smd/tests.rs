@@ -30,6 +30,7 @@ fn cm_target(manager: &str) -> Target<'_> {
         scope: FieldScope::All,
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn deploy_target<'a>(manager: &'a str, sub: &'a str) -> Target<'a> {
         },
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
@@ -490,6 +492,7 @@ fn svc_target(manager: &str) -> Target<'_> {
         scope: FieldScope::Exclude(&["status"]),
         now: NOW,
         empty: None,
+        registry: None,
     }
 }
 
@@ -1658,4 +1661,46 @@ fn last_applied_updater_enforces_exact_256kib_boundary_and_bounded_budget() {
         super::managed::encode_last_applied_bounded(&empty_cfg, small_json_len).unwrap();
     assert_eq!(encoded_exact.len(), small_json_len + 1);
     assert!(encoded_exact.ends_with('\n'));
+}
+
+#[test]
+fn empty_manager_defaults_to_unknown_like_upstream_build_manager_info() {
+    // Upstream `buildmanagerinfo.go:70-72`: an empty manager on Update or Apply
+    // defaults to `"unknown"` and formats SSA conflicts against `"unknown"`.
+    let created = cm(r#"{"a":"1"}"#);
+    let input = UpdateInput {
+        live: &v("{}"),
+        live_managed: &[],
+        live_uid: "",
+        new: &created,
+        new_managed: &[],
+    };
+    let Tracked::Managed(mf) = track_update(&cm_target(""), &input) else {
+        panic!("expected tracked managedFields");
+    };
+    assert_eq!(mf.len(), 1);
+    assert_eq!(mf[0].manager, "unknown");
+    assert_eq!(mf[0].operation, "Update");
+    assert_eq!(mf[0].api_version, "v1");
+    assert_eq!(mf[0].time, Some(NOW));
+
+    let live_with_uid = v(
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns","uid":"u1"},"data":{"a":"1"}}"#,
+    );
+    let patch = cm(r#"{"a":"2"}"#);
+    let err = apply(&cm_target("other"), &live_with_uid, &mf, &patch, false).unwrap_err();
+    assert_eq!(err.code(), 409);
+    assert!(
+        err.status()
+            .message
+            .contains(r#"conflict with "unknown" using v1: .data.a"#),
+        "unexpected conflict message: {}",
+        err.status().message
+    );
+
+    // Direct `apply` with empty manager also defaults to `"unknown"`.
+    let applied = apply(&cm_target(""), &v("{}"), &[], &created, false).unwrap();
+    assert_eq!(applied.managed_fields.len(), 1);
+    assert_eq!(applied.managed_fields[0].manager, "unknown");
+    assert_eq!(applied.managed_fields[0].operation, "Apply");
 }

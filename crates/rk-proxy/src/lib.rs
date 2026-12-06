@@ -30,7 +30,7 @@ pub use rk_proxy_nft;
 pub use controller::{
     DEFAULT_MAX_SYNC_DELAY, DEFAULT_MIN_SYNC_PERIOD, DEFAULT_RETRY_BASE_DELAY,
     DEFAULT_RETRY_MAX_DELAY, DEFAULT_SUBSCRIPTION_CAPACITY, ProxyController, ProxyControllerConfig,
-    ProxyHandle,
+    ProxyHandle, ProxyRunOutcome,
 };
 pub use error::{ProxyError, ProxyErrorKind};
 pub use healthcheck::{

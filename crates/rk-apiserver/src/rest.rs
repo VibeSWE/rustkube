@@ -108,6 +108,9 @@ pub struct RawItem {
 /// LIST result in [`RestRequest::raw_items`] mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawList {
+    /// Wire format of each item's body (JSON for JSON-only resources such as
+    /// custom resources even when the caller prefers Protobuf).
+    pub format: WireFormat,
     /// List metadata.
     pub meta: ListMeta,
     /// Items.
@@ -134,9 +137,33 @@ pub trait RestWatch: Send {
     /// A progress `BOOKMARK` at the last delivered revision (when
     /// `allowWatchBookmarks=true`).
     fn progress_bookmark(&mut self) -> Option<WatchOut>;
+    /// The frame for a periodic progress tick, given the store's
+    /// [`KvStore::watch_progress_revision`] `progress` sampled by the caller
+    /// **before** this call: an event that is already queued (it may be at or
+    /// below `progress`) is returned first; once the stream is drained the
+    /// `BOOKMARK` advances at most to the revision the underlying cursor
+    /// explicitly confirms drained via [`WatchCursor::confirmed_progress`]
+    /// (etcd `progress_notify` / watch-cache bookmark semantics: an idle
+    /// collection's bookmark keeps up with the store head, so a resume after
+    /// compaction does not `410`, while buffering cursors that cannot confirm
+    /// progress retain event-only bookmarks).
+    ///
+    /// When `allowWatchBookmarks=false` or the initial snapshot is still in
+    /// progress, returns `None` without consuming queued events.
+    ///
+    /// The default ignores `progress` (event-only progress).
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        let _ = progress;
+        self.progress_bookmark()
+    }
     /// Whether the initial snapshot (if any) has been fully delivered.
     fn initial_events_done(&self) -> bool {
         true
+    }
+    /// Whether the watch is waiting for the store to reach a requested future
+    /// `resourceVersion` (`WaitFresh`) before opening its WatchList snapshot.
+    fn is_waiting_fresh(&self) -> bool {
+        false
     }
 }
 
@@ -150,6 +177,8 @@ pub struct WatchResponse {
     pub stream: Box<dyn RestWatch>,
     /// `timeoutSeconds`.
     pub timeout: Option<Duration>,
+    /// `Warning` headers of the response.
+    pub warnings: Vec<String>,
 }
 
 impl core::fmt::Debug for WatchResponse {
@@ -219,7 +248,7 @@ pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiR
     negotiate(accept, endpoint)
 }
 
-fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
@@ -251,7 +280,7 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
     }
 }
 
-fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
+pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
     RestReply::Response(RestResponse {
         code,
         content_type: ct,
@@ -284,7 +313,12 @@ fn message_reply<M: Message>(
     }))
 }
 
-fn status_reply(n: Negotiated, pretty: bool, code: u16, s: &Status) -> ApiResult<RestReply> {
+pub(crate) fn status_reply(
+    n: Negotiated,
+    pretty: bool,
+    code: u16,
+    s: &Status,
+) -> ApiResult<RestReply> {
     let mut r = message_reply(n, pretty, code, s)?;
     if let RestReply::Response(resp) = &mut r {
         resp.is_status = true;
@@ -293,7 +327,7 @@ fn status_reply(n: Negotiated, pretty: bool, code: u16, s: &Status) -> ApiResult
 }
 
 /// `Status{status: Success}` returned by `pods/binding` / `pods/eviction`.
-fn created_status() -> Status {
+pub(crate) fn created_status() -> Status {
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
         status: "Success".to_owned(),
@@ -309,7 +343,7 @@ pub(crate) fn decode_body_for_review<M: Message>(
     decode_body(req, q)
 }
 
-fn decode_body<M: Message>(
+pub(crate) fn decode_body<M: Message>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(M, Vec<String>)> {
@@ -365,6 +399,162 @@ fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
     Ok(())
 }
 
+/// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", submitted, detail)})`
+/// (upstream `patch.go`: cite only the submitted patch bytes, never the merged
+/// stored object, so unrelated stored fields such as Secret `data` cannot leak
+/// in `422` diagnostics).
+#[cold]
+#[inline(never)]
+pub(crate) fn patch_decode_invalid(submitted_patch: &[u8], detail: impl Into<String>) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("patch"),
+        String::from_utf8_lossy(submitted_patch).into_owned(),
+        detail,
+    ));
+    ApiError::invalid("", "", "", &errs)
+}
+
+/// How [`decode_patched_typed`] handles a missing/empty `apiVersion` in the
+/// patched document for JSON and merge patches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingApiVersionPolicy {
+    /// Built-in typed resource endpoints (including built-in `/scale`):
+    /// missing/empty/null `apiVersion` returns `422 Invalid` under
+    /// `fieldValidation=Strict` and `400 BadRequest` under `Warn` / `Ignore`.
+    Reject,
+    /// Custom-resource `/scale` endpoints: missing/empty/null `apiVersion`
+    /// is accepted and stamped with canonical `autoscaling/v1`.
+    StampCanonical,
+}
+
+/// Maps a wire-decode failure on a merged/patched JSON document to an
+/// [`ApiError`] without echoing merged-document field values or keys
+/// (`TooLarge` stays `413`; all other decode errors become `422 Invalid`
+/// citing only `submitted_patch`).
+#[cold]
+#[inline(never)]
+fn map_wire_patch_err(submitted_patch: &[u8], err: &rk_wire::WireError) -> ApiError {
+    match err.kind() {
+        rk_wire::WireErrorKind::TooLarge => ApiError::wire(err),
+        rk_wire::WireErrorKind::StrictDecoding => {
+            patch_decode_invalid(submitted_patch, "strict decoding error in patched object")
+        }
+        rk_wire::WireErrorKind::TooDeep => patch_decode_invalid(
+            submitted_patch,
+            "patched object exceeds maximum JSON nesting depth",
+        ),
+        _ => patch_decode_invalid(submitted_patch, "failed to decode patched object"),
+    }
+}
+
+/// Decodes the JSON document produced by applying a JSON / merge / strategic
+/// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
+/// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
+/// missing/empty/null `apiVersion` -> `422 Invalid` under `Strict` or
+/// `400 BadRequest` under `Warn`/`Ignore`, or stamped on CR `/scale`;
+/// missing/empty/null `kind` -> `200 OK`; non-empty mismatch -> `422 Invalid`
+/// without echoing merged field values), ignores top-level `TypeMeta`
+/// mismatches on strategic merge patches (upstream
+/// `smpPatcher.applyPatchToCurrentObject` in `patch.go:457`), stamps the
+/// canonical target GVK, and maps patched-object decode failures to
+/// `422 Invalid` citing only `submitted_patch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_patched_typed<M: Message>(
+    patch_kind: PatchKind,
+    patched: &[u8],
+    submitted_patch: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+    type_meta_mut: impl FnOnce(&mut M) -> &mut TypeMeta,
+    expected_gvk: (&str, &str),
+    missing_api_version: MissingApiVersionPolicy,
+) -> ApiResult<M> {
+    let (expected_api_version, expected_kind) = expected_gvk;
+    let mut obj: M = rk_wire::decode_json(patched, opts, warnings)
+        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let tm = type_meta_mut(&mut obj);
+    if patch_kind != PatchKind::Strategic {
+        if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!(
+                    "patched object apiVersion does not match expected \"{expected_api_version}\""
+                ),
+            ));
+        }
+        if !tm.kind.is_empty() && tm.kind != expected_kind {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!("patched object kind does not match expected \"{expected_kind}\""),
+            ));
+        }
+        if tm.api_version.is_empty() && missing_api_version == MissingApiVersionPolicy::Reject {
+            if opts.validation == rk_wire::FieldValidation::Strict {
+                return Err(patch_decode_invalid(
+                    submitted_patch,
+                    "Object 'apiVersion' is missing in patch",
+                ));
+            }
+            return Err(ApiError::bad_request(
+                "Object 'apiVersion' is missing in patch",
+            ));
+        }
+    }
+    if tm.api_version != expected_api_version {
+        expected_api_version.clone_into(&mut tm.api_version);
+    }
+    if tm.kind != expected_kind {
+        expected_kind.clone_into(&mut tm.kind);
+    }
+    Ok(obj)
+}
+
+/// Decodes a patched document for a served [`ApiKind`], honouring supported
+/// cohabiting cross-version conversions (such as `events.k8s.io/v1` `Event`
+/// at the core `v1` Events endpoint) before falling back to
+/// [`decode_patched_typed`].
+fn decode_patched_kind<K: ApiKind>(
+    patch_kind: PatchKind,
+    patched: &[u8],
+    submitted_patch: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+) -> ApiResult<K> {
+    if patch_kind != PatchKind::Strategic && K::SUPPORTS_ALTERNATE_JSON {
+        let peek_opts = DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            ..*opts
+        };
+        let mut ignored = Vec::new();
+        if let Ok(peek_tm) = rk_wire::decode_json::<TypeMeta>(patched, &peek_opts, &mut ignored) {
+            if !peek_tm.api_version.is_empty() && peek_tm.api_version != K::DEF.api_version() {
+                if let Some(res) = K::decode_alternate_json(
+                    &peek_tm.api_version,
+                    &peek_tm.kind,
+                    patched,
+                    opts,
+                    warnings,
+                ) {
+                    let mut obj = res.map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+                    obj.stamp_type_meta();
+                    return Ok(obj);
+                }
+            }
+        }
+    }
+    decode_patched_typed(
+        patch_kind,
+        patched,
+        submitted_patch,
+        opts,
+        warnings,
+        K::type_meta_mut,
+        (K::DEF.api_version(), K::DEF.kind),
+        MissingApiVersionPolicy::Reject,
+    )
+}
+
 fn query_verbose(target: &str) -> bool {
     target.split_once('?').is_some_and(|(_, q)| {
         q.split('&')
@@ -372,7 +562,7 @@ fn query_verbose(target: &str) -> bool {
     })
 }
 
-fn list_params(q: &QueryOptions<'_>) -> ListParams {
+pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
     ListParams {
         label_selector: q.label_selector.to_owned(),
         field_selector: q.field_selector.to_owned(),
@@ -383,30 +573,24 @@ fn list_params(q: &QueryOptions<'_>) -> ListParams {
     }
 }
 
-fn list_options_invalid(errs: &ErrorList) -> ApiError {
+pub(crate) fn list_options_invalid(errs: &ErrorList) -> ApiError {
     ApiError::invalid("meta.k8s.io", "ListOptions", "", errs)
 }
 
-/// `ValidateListOptions` for watches (KEP-3157 constraints): bookmarks are
-/// mandatory only for an explicit `sendInitialEvents=true` (the
-/// initial-events-end marker is a bookmark) — a legacy initial snapshot
-/// (`sendInitialEvents` unset) never requires them — and
-/// `resourceVersionMatch` is forbidden together with `continue`
-/// (`apimachinery/pkg/apis/meta/internalversion/validation`).
-fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
+/// `ValidateListOptions` for watches (KEP-3157 constraints, matching upstream
+/// `apimachinery/pkg/apis/meta/internalversion/validation/validation.go`):
+/// `sendInitialEvents` requires `resourceVersionMatch=NotOlderThan` (while
+/// `allowWatchBookmarks=false` is permitted and simply omits the synthetic
+/// `k8s.io/initial-events-end` bookmark), and `resourceVersionMatch` is
+/// forbidden without `sendInitialEvents` or together with `continue`.
+pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     let mut errs = ErrorList::new();
     match q.send_initial_events() {
-        Some(sie) => {
+        Some(_) => {
             if q.resource_version_match != ResourceVersionMatch::NotOlderThan {
                 errs.push(FieldError::forbidden(
                     &FieldPath::new("resourceVersionMatch"),
                     "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
-                ));
-            }
-            if sie && !q.allow_watch_bookmarks() {
-                errs.push(FieldError::forbidden(
-                    &FieldPath::new("allowWatchBookmarks"),
-                    "sendInitialEvents requires setting allowWatchBookmarks to true",
                 ));
             }
         }
@@ -431,8 +615,35 @@ fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     }
 }
 
+/// Whether `info` / `req` asks for a dry run: `?dryRun=All`, **or** — for
+/// DELETE / deletecollection — `dryRun` in the body `DeleteOptions` (JSON
+/// or Protobuf, exactly what [`delete_options`] will honour). Decides
+/// whether a request may run the writing CRD controllers; a body that does
+/// not decode counts as a dry run (read-only: the request fails anyway).
+pub(crate) fn request_dry_run(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> bool {
+    if info.query.dry_run() {
+        return true;
+    }
+    if req.body.is_empty() || !matches!(info.verb, Verb::Delete | Verb::DeleteCollection) {
+        return false;
+    }
+    body_dry_run(req, &info.query)
+}
+
+#[cold]
+#[inline(never)]
+fn body_dry_run(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> bool {
+    match decode_body::<DeleteOptions>(req, q) {
+        Ok((o, _)) => !o.dry_run.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// Merges query parameters into body `DeleteOptions` and validates them.
-fn delete_options(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> ApiResult<DeleteOptions> {
+pub(crate) fn delete_options(
+    req: &RestRequest<'_>,
+    q: &QueryOptions<'_>,
+) -> ApiResult<DeleteOptions> {
     let mut o = if req.body.is_empty() {
         DeleteOptions::default()
     } else {
@@ -573,7 +784,7 @@ fn encode_event<M: Message>(
     }
 }
 
-fn error_out(e: &ApiError) -> WatchOut {
+pub(crate) fn error_out(e: &ApiError) -> WatchOut {
     WatchOut {
         event: EventType::Error,
         body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
@@ -675,8 +886,27 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
         }))
     }
 
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        if !self.inner.can_observe_progress() {
+            return self.progress_bookmark();
+        }
+        // The pump re-polls with its own waker right after the tick.
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.inner.poll_item(&mut cx) {
+            Poll::Ready(Some(item)) => return Some(self.encode_item(item)),
+            Poll::Ready(None) => return None,
+            Poll::Pending => {}
+        }
+        self.inner.observe_progress(progress);
+        self.progress_bookmark()
+    }
+
     fn initial_events_done(&self) -> bool {
         self.inner.initial_events_done()
+    }
+
+    fn is_waiting_fresh(&self) -> bool {
+        self.inner.is_waiting_fresh()
     }
 }
 
@@ -689,6 +919,7 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "binding" => def.has(registry::SUB_BINDING),
         "eviction" => def.has(registry::SUB_EVICTION),
         "finalize" => def.has(registry::SUB_FINALIZE),
+        "approval" => def.has(registry::SUB_APPROVAL),
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
@@ -773,7 +1004,7 @@ fn has_valid_escapes(raw: &str) -> bool {
 /// percent-escape in the key or value are dropped (never a watch intent),
 /// then the first remaining `watch` value that is not `0` / `false` routes
 /// the request as a watch (upstream `NewRequestInfo` fallback).
-fn query_routes_watch(raw: &str) -> bool {
+pub(crate) fn query_routes_watch(raw: &str) -> bool {
     raw.split('&')
         .filter(|p| !p.is_empty())
         .filter_map(|pair| {
@@ -797,7 +1028,7 @@ fn query_routes_watch(raw: &str) -> bool {
 /// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
 /// watch intent is present, an invalid watch option is the request's error
 /// (`400`) — it never falls back to a plain GET.
-fn named_watch_info<'a>(
+pub(crate) fn named_watch_info<'a>(
     info: &RequestInfo<'a>,
     target: &'a str,
     buf: &'a mut Vec<u8>,
@@ -924,26 +1155,26 @@ pub(crate) fn apf_request_info(
 }
 
 /// Per-request context passed through the typed handlers.
-struct Call<'r, 'a> {
-    info: &'r RequestInfo<'a>,
-    req: &'r RestRequest<'r>,
-    ns: &'r str,
+pub(crate) struct Call<'r, 'a> {
+    pub(crate) info: &'r RequestInfo<'a>,
+    pub(crate) req: &'r RestRequest<'r>,
+    pub(crate) ns: &'r str,
     /// Verb (`info.verb`; kept separately for the dispatch match).
-    verb: Verb,
+    pub(crate) verb: Verb,
     /// `managerOrUserAgent(fieldManager, User-Agent)`.
-    manager: String,
+    pub(crate) manager: String,
 }
 
 impl Call<'_, '_> {
-    fn q(&self) -> &QueryOptions<'_> {
+    pub(crate) fn q(&self) -> &QueryOptions<'_> {
         &self.info.query
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.info.name
     }
 
-    fn pretty(&self, n: Negotiated) -> bool {
+    pub(crate) fn pretty(&self, n: Negotiated) -> bool {
         n.pretty() || self.info.query.pretty()
     }
 
@@ -957,15 +1188,181 @@ impl Call<'_, '_> {
     }
 }
 
+/// Outcome of pre-body request authorization ([`ApiPipeline::authorize_request`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreBodyDecision {
+    /// Request is authorized and may proceed to read the request body before
+    /// [`ApiPipeline::handle`].
+    Allow,
+    /// Request is an authorized public probe (`/healthz`, `/livez`, `/readyz`,
+    /// `/version`, and their subpaths) that never consumes a request body;
+    /// skip body collection completely and dispatch with an empty body.
+    SkipBody,
+}
+
+const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
+    matches!(info.kind, RequestKind::NonResource)
+        && matches!(
+            info.non_resource,
+            NonResourcePath::Healthz
+                | NonResourcePath::Livez
+                | NonResourcePath::Readyz
+                | NonResourcePath::Version
+        )
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
 {
+    /// Pre-authorizes `method` + `target` for `identity` before the HTTP
+    /// listener buffers the request body, using the exact same URL router,
+    /// named-watch classification, and scope resolution as [`Self::handle`].
+    ///
+    /// Returns [`PreBodyDecision::SkipBody`] for authorized public probe routes
+    /// (`/healthz`, `/livez`, `/readyz`, `/version`, and their subpaths) using
+    /// the percent-decoded router classification so percent-encoded probe paths
+    /// never block waiting for a request body.
+    pub async fn authorize_request(
+        &self,
+        method: Method,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreBodyDecision> {
+        self.ensure_rbac_fresh().await?;
+        let mut scratch = UrlScratch::new();
+        let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+        let mut path_only_fallback = false;
+        let info = match rk_wire::parse_request(method, target, &mut scratch) {
+            Ok(info) => info,
+            Err(e) => {
+                let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+                scratch.reset();
+                path_only_fallback = true;
+                match rk_wire::parse_request(method, raw_path, &mut scratch) {
+                    Ok(info) => info,
+                    Err(_) => return Err(ApiError::wire(&e)),
+                }
+            }
+        };
+        if !info.is_resource_request() {
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity,
+                    verb: info.verb.as_str(),
+                    resource_request: false,
+                    api_group: "",
+                    resource: "",
+                    subresource: "",
+                    namespace: "",
+                    name: "",
+                    path: info.path,
+                },
+            )?;
+            return Ok(if is_public_probe_route(&info) {
+                PreBodyDecision::SkipBody
+            } else {
+                PreBodyDecision::Allow
+            });
+        }
+
+        let mut qbuf = Vec::new();
+        let watch_info;
+        let info = match named_watch_info(&info, target, &mut qbuf)? {
+            Some(w) => {
+                watch_info = w;
+                &watch_info
+            }
+            None => &info,
+        };
+        let mut verb = info.verb;
+        if path_only_fallback
+            && info.subresource.is_empty()
+            && matches!(verb, Verb::Get | Verb::List)
+            && no_frag
+                .split_once('?')
+                .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
+        {
+            verb = Verb::Watch;
+        }
+        let namespaced = if let Some(ns) = matches!(
+            info.api_group,
+            "authentication.k8s.io" | "authorization.k8s.io"
+        )
+        .then(|| {
+            self.catalog
+                .snapshot()
+                .resource(info.api_group, info.api_version, info.resource)
+                .map(|r| r.namespaced)
+        })
+        .flatten()
+        {
+            ns
+        } else if let Some(def) = registry::lookup_opt(
+            info.api_group,
+            info.api_version,
+            info.resource,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+        ) {
+            def.namespaced
+        } else if self.serves_builtin_metrics_resource(
+            info.api_group,
+            info.api_version,
+            info.resource,
+        ) {
+            info.resource == "pods"
+        } else if let Some((crd, _)) = self.crds.as_ref().and_then(|st| {
+            st.registry
+                .load()
+                .resolve(info.api_group, info.api_version, info.resource)
+        }) {
+            crd.namespaced
+        } else {
+            !info.namespace.is_empty()
+        };
+
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: verb.as_str(),
+                resource_request: true,
+                api_group: info.api_group,
+                resource: info.resource,
+                subresource: info.subresource,
+                namespace: if namespaced { info.namespace } else { "" },
+                name: &info.name,
+                path: info.path,
+            },
+        )?;
+        Ok(PreBodyDecision::Allow)
+    }
+
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();
         let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
-            Ok(info) => self.dispatch(&info, req).await,
+            Ok(info) => {
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed) reload
+                    // only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` request only loads
+                    // (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = request_dry_run(&info, req);
+                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+                    }
+                }
+                if self.hooks.active() {
+                    let (r, warnings) =
+                        Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
+                    with_warnings(r, warnings)
+                } else {
+                    self.dispatch(&info, req).await
+                }
+            }
             Err(e) => Err(ApiError::wire(&e)),
         };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
@@ -977,6 +1374,38 @@ where
         reply
     }
 
+    /// The served catalog exactly as a discovery request answered now would
+    /// present it: persisted CRD changes are followed first (and the
+    /// aggregation routes loaded), so the snapshot lists every custom
+    /// resource established so far.
+    ///
+    /// For in-process consumers that need discovery without an HTTP round
+    /// trip (the controller manager's namespace deleter and garbage
+    /// collector).
+    ///
+    /// # Errors
+    /// The reconcile error, or `503`, while the persisted CRDs are not
+    /// loaded AND reconciled (stricter than a discovery request, which keeps
+    /// answering from the last good catalog), and the aggregation load
+    /// error: the caller must treat the surface as unknown, never as empty
+    /// or as the previous one.
+    pub async fn discovery_snapshot(
+        &self,
+    ) -> ApiResult<std::sync::Arc<crate::catalog::CatalogSnapshot>> {
+        if let Some(st) = &self.crds {
+            Box::pin(self.crd_refresh(false)).await?;
+            if st.needs_reconcile() {
+                return Err(ApiError::unavailable(
+                    "CustomResourceDefinitions are not reconciled yet",
+                ));
+            }
+        }
+        if self.aggregation_needs_load() {
+            Box::pin(self.aggregation_load()).await?;
+        }
+        Ok(self.catalog.snapshot())
+    }
+
     async fn dispatch(
         &self,
         info: &RequestInfo<'_>,
@@ -984,9 +1413,47 @@ where
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
         match info.kind {
-            RequestKind::NonResource => self.non_resource(info, req),
-            RequestKind::Discovery => self.discovery(info, req),
-            RequestKind::Resource => self.resource(info, req).await,
+            RequestKind::NonResource => {
+                let openapi = matches!(
+                    info.non_resource,
+                    NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3
+                );
+                if openapi && self.crds.is_some() {
+                    Box::pin(self.crd_ready(false)).await?;
+                }
+                // One atomic load once loaded: no boxed readiness future
+                // on the hot discovery / OpenAPI path. A failed load is a
+                // `503`: the merged documents could otherwise present
+                // built-ins for a persisted remote takeover.
+                if openapi && self.aggregation_needs_load() {
+                    Box::pin(self.aggregation_load()).await?;
+                }
+                self.non_resource(info, req)
+            }
+            RequestKind::Discovery => {
+                if self.crds.is_some() {
+                    Box::pin(self.crd_ready(false)).await?;
+                }
+                // Fail closed (`503`): discovery must never present the
+                // built-in resources of a group-version a persisted remote
+                // `APIService` took over because its routes did not load.
+                if self.aggregation_needs_load() {
+                    Box::pin(self.aggregation_load()).await?;
+                }
+                self.discovery(info, req)
+            }
+            RequestKind::Resource => {
+                if self.aggregation.is_some() && !info.api_group.is_empty() {
+                    // Routes are loaded before any `/apis/<g>/<v>` request is
+                    // served locally, and a remotely owned group-version is
+                    // never served from local storage (`503`).
+                    if self.aggregation_needs_load() {
+                        Box::pin(self.aggregation_load()).await?;
+                    }
+                    self.aggregation_local_guard(info.api_group, info.api_version)?;
+                }
+                self.resource(info, req).await
+            }
         }
     }
 
@@ -1091,10 +1558,40 @@ where
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
-        if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
-            return Ok(reply);
+        if matches!(
+            info.api_group,
+            "authentication.k8s.io" | "authorization.k8s.io"
+        ) {
+            if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
+                return Ok(reply);
+            }
         }
-        let Some(def) = registry::lookup(info.api_group, info.api_version, info.resource) else {
+        if self.component_statuses.is_some()
+            && info.api_group.is_empty()
+            && matches!(info.resource, "bindings" | "componentstatuses")
+        {
+            // Cold: the two storage-less legacy core resources.
+            if let Some(reply) = Box::pin(self.try_legacy_core(info, req)).await? {
+                return Ok(reply);
+            }
+        }
+        let Some(def) = registry::lookup_opt(
+            info.api_group,
+            info.api_version,
+            info.resource,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+        ) else {
+            if self.serves_builtin_metrics_resource(info.api_group, info.api_version, info.resource)
+            {
+                // Cold: opt-in built-in `metrics.k8s.io/v1beta1` `nodes` /
+                // `pods` (other resources of the group-version are CRDs).
+                return Box::pin(self.metrics_resource(info, req)).await;
+            }
+            if self.crds.is_some() {
+                // Cold: only requests no built-in serves reach the CRD path.
+                return Box::pin(self.cr_route(info, req)).await;
+            }
             if let Some(reply) = self.try_empty_crd_list(info, req)? {
                 return Ok(reply);
             }
@@ -1105,16 +1602,11 @@ where
         }
         // A named `GET ?watch=true` is a watch on that name. The router
         // decoded its query as `GetOptions` (no `watch`), so re-decode it as
-        // `ListOptions`.
+        // `ListOptions` (boxed: rare, and it keeps this inline-awaited
+        // future small without boxing every request).
         let mut qbuf = Vec::new();
-        let watch_info;
-        let info = match named_watch_info(info, req.target, &mut qbuf)? {
-            Some(w) => {
-                watch_info = w;
-                &watch_info
-            }
-            None => info,
-        };
+        let watch_info = named_watch_info(info, req.target, &mut qbuf)?.map(Box::new);
+        let info = watch_info.as_deref().unwrap_or(info);
         let verb = info.verb;
         let method_not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
@@ -1157,33 +1649,94 @@ where
             verb,
             manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
         };
-        Box::pin(self.dispatch_kind(def.id, &call)).await
+        // Inline (no allocation): every built-in request takes this path.
+        let out = self.dispatch_kind(def.id, &call).await;
+        let crd_write = def.id == ResourceId::CustomResourceDefinitions
+            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req);
+        if crd_write {
+            // Boxed (cold): the reply is moved, not held across the await.
+            return Box::pin(self.after_crd_write(out)).await;
+        }
+        let api_service_write = def.id == ResourceId::ApiServices
+            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req);
+        if api_service_write {
+            // Boxed (cold): routes and the discovery overlay follow at once.
+            return Box::pin(self.after_api_service_write(out)).await;
+        }
+        out
     }
 
-    /// Static per-kind dispatch (35-arm macro table).
+    /// Settles names, Established, the served-type snapshot, discovery /
+    /// OpenAPI and finalization before a CRD write's response is returned.
+    /// A failed reconcile is recorded ([`Self::crd_reconcile_error`]) and
+    /// retried by the next request; the CRD write itself already committed.
+    async fn after_crd_write(&self, out: ApiResult<RestReply>) -> ApiResult<RestReply> {
+        let _recorded = self.reconcile_crds().await;
+        // CRD group-versions get (or lose) their automanaged APIService.
+        self.kick_aggregation();
+        out
+    }
+
+    /// A request for a resource no built-in serves: follow persisted CRD
+    /// changes (`503` until the first load succeeded), then serve the
+    /// custom resource of the current snapshot.
+    async fn cr_route(
+        &self,
+        info: &RequestInfo<'_>,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
+        self.crd_ready(request_dry_run(info, req)).await?;
+        let cr = self.crds.as_ref().and_then(|st| {
+            st.registry
+                .load()
+                .resolve(info.api_group, info.api_version, info.resource)
+        });
+        let Some((crd, ver)) = cr else {
+            return Err(ApiError::route_not_found());
+        };
+        self.cr_resource(info, req, crate::crd::rest::CrRef { crd, ver })
+            .await
+    }
+
+    /// Static per-kind dispatch (35-arm macro table), awaited inline (no
+    /// future box per request; see [`Self::resource_kind`]).
     #[allow(clippy::cognitive_complexity)]
     async fn dispatch_kind(&self, id: ResourceId, call: &Call<'_, '_>) -> ApiResult<RestReply> {
-        crate::with_kind!(id, |K| Box::pin(self.resource_kind::<K>(call)).await)
+        crate::with_kind!(id, |K| self.resource_kind::<K>(call).await)
     }
 
+    /// One built-in request, awaited inline from [`Self::handle`]: reads
+    /// (`get` / `list` / `watch`, a few hundred bytes of state) and PATCH
+    /// (which boxes its own large merge / apply step) allocate no future
+    /// box; only the write handlers holding whole decoded objects across
+    /// store awaits (kilobytes each) are boxed, so the request future stays
+    /// small (`clippy::large_futures`).
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
         match (c.verb, c.info.subresource) {
-            (Verb::Get, "" | "status") => self.get_reply::<K>(c, ns).await,
+            (Verb::Get, "" | "status" | "approval") => self.get_reply::<K>(c, ns).await,
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
-            (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
-            (Verb::Create, "") => self.create_reply::<K>(c, ns).await,
-            (Verb::Create, "binding" | "eviction") => self.pod_subresource(c, ns).await,
+            (Verb::Watch, "") => self.watch_reply::<K>(c, ns).await,
+            (Verb::Create, "") => Box::pin(self.create_reply::<K>(c, ns)).await,
+            (Verb::Create, "binding" | "eviction") => Box::pin(self.pod_subresource(c, ns)).await,
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(c, ns)).await
             }
-            (Verb::Update, "" | "status" | "finalize") => self.update_reply::<K>(c, ns).await,
-            (Verb::Update, "scale") => self.put_scale_reply::<K>(c, ns).await,
-            (Verb::Patch, "" | "status") => self.patch_reply::<K>(c, ns).await,
-            (Verb::Patch, "scale") => self.patch_scale_reply::<K>(c, ns).await,
-            (Verb::Delete, "") => self.delete_reply::<K>(c, ns).await,
-            (Verb::DeleteCollection, "") => self.delete_collection_reply::<K>(c, ns).await,
+            (Verb::Update, "" | "status" | "finalize" | "approval") => {
+                Box::pin(self.update_reply::<K>(c, ns)).await
+            }
+            (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
+            (Verb::Patch, "" | "status" | "approval") => self.patch_reply::<K>(c, ns).await,
+            (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
+            (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
+            (Verb::DeleteCollection, "") => {
+                Box::pin(self.delete_collection_reply::<K>(c, ns)).await
+            }
             (verb, _) => Err(ApiError::method_not_supported(qr::<K>(), verb.as_str())),
         }
     }
@@ -1271,8 +1824,16 @@ where
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) =
                 patch::apply::<rk_api_autoscaling::Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut scale: rk_api_autoscaling::Scale =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut scale: rk_api_autoscaling::Scale = decode_patched_typed(
+                kind,
+                &raw,
+                c.req.body,
+                &opts,
+                &mut warnings,
+                |s: &mut rk_api_autoscaling::Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
+                MissingApiVersionPolicy::Reject,
+            )?;
             let patched_rv = scale.metadata.resource_version.as_str();
             if !patched_rv.is_empty() {
                 check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
@@ -1374,7 +1935,11 @@ where
                     resource_version: it.meta().resource_version.clone(),
                 });
             }
-            return Ok(RestReply::List(RawList { meta, items: raw }));
+            return Ok(RestReply::List(RawList {
+                format: n.format,
+                meta,
+                items: raw,
+            }));
         }
         let pretty = c.pretty(n);
         let body = match n.target {
@@ -1421,7 +1986,7 @@ where
         self.items_reply(c, n, meta, items)
     }
 
-    fn watch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn watch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Watch)?;
         let q = c.q();
         validate_watch(q)?;
@@ -1434,7 +1999,7 @@ where
             allow_bookmarks: q.allow_watch_bookmarks(),
         };
         let table = self.table_opts(c, n)?;
-        let inner = self.watch::<K>(ns, &p)?;
+        let inner = self.watch::<K>(ns, &p).await?;
         let timeout = q
             .timeout_seconds()
             .and_then(|s| u64::try_from(s).ok())
@@ -1449,6 +2014,7 @@ where
                 table,
             }),
             timeout,
+            warnings: Vec::new(),
         }))
     }
 
@@ -1456,9 +2022,12 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
-        let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
+        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
-        let out = self.create::<K>(ns, obj, &c.write_opts()).await?;
+        let (out, strategy_warnings) = self
+            .create_with_warnings::<K>(ns, obj, &c.write_opts())
+            .await?;
+        warnings.extend(strategy_warnings);
         self.object_reply(c, n, 201, &out, warnings)
     }
 
@@ -1496,16 +2065,18 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
-        let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
+        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
             "finalize" => UpdateMode::Finalize,
+            "approval" => UpdateMode::Approval,
             _ => UpdateMode::Main,
         };
-        let (out, created) = self
-            .update::<K>(ns, c.name(), obj, mode, &c.write_opts())
+        let (out, created, strategy_warnings) = self
+            .update_with_warnings::<K>(ns, c.name(), obj, mode, &c.write_opts())
             .await?;
+        warnings.extend(strategy_warnings);
         self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
     }
 
@@ -1514,10 +2085,10 @@ where
         Self::validate_table_opts(c, n)?;
         let kind = patch_kind(c.req.content_type)?;
         check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
-        let mode = if c.info.subresource == "status" {
-            UpdateMode::Status
-        } else {
-            UpdateMode::Main
+        let mode = match c.info.subresource {
+            "status" => UpdateMode::Status,
+            "approval" => UpdateMode::Approval,
+            _ => UpdateMode::Main,
         };
         match kind {
             Some(kind) => Box::pin(self.merge_patch_reply::<K>(c, ns, n, kind, mode)).await,
@@ -1543,14 +2114,12 @@ where
             let read_rev = entry.mod_rev;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
-            let mut new: K =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
             mark_managed_fields_reset(&mut new, &raw);
             let patched_rv = new.meta().resource_version.as_str();
-            if !patched_rv.is_empty() {
-                check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
-            } else if !K::DEF.unconditional_update {
+            let pinned = check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
+            if !pinned && !K::DEF.unconditional_update {
                 return Err(unconditional_update_invalid::<K>(c.name()));
             }
             // Always pin the store CAS write to the exact revision the patch
@@ -1558,12 +2127,15 @@ where
             // create-on-update if the object is concurrently deleted.
             new.meta_mut().resource_version = rv_string(read_rev);
             match self
-                .update::<K>(ns, c.name(), new, mode, &c.write_opts())
+                .update_with_warnings::<K>(ns, c.name(), new, mode, &c.write_opts())
                 .await
             {
                 Err(e) if e.code() == 409 && e.is_storage_race() => {}
                 Err(e) => return Err(e),
-                Ok((out, _)) => return self.object_reply(c, n, 200, &out, warnings),
+                Ok((out, _, strategy_warnings)) => {
+                    warnings.extend(strategy_warnings);
+                    return self.object_reply(c, n, 200, &out, warnings);
+                }
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), c.name()))
@@ -1626,21 +2198,33 @@ where
             Err(e) => return Err(e),
         };
         let out = crate::ssa::apply::<K>(live.as_ref().map(|(_, cur)| cur), req)?;
-        let (mut new, warnings) = (out.obj, out.warnings);
+        let (mut new, mut warnings) = (out.obj, out.warnings);
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
             let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
-            return match self.create::<K>(ns, new, w).await {
-                Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
+            return match self.create_with_warnings::<K>(ns, new, w).await {
+                Ok((o, strategy_warnings)) => {
+                    warnings.extend(strategy_warnings);
+                    Ok(ApplyRound::Done(o, warnings, 201))
+                }
                 Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
                 Err(e) => Err(e),
             };
         };
         let read_rv = rv_string(entry.mod_rev);
         let pinned = check_apply_rv(qr::<K>(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
+        if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
+            return Err(unconditional_update_invalid::<K>(c.name()));
+        }
         new.meta_mut().resource_version = read_rv;
-        match self.update::<K>(ns, c.name(), new, mode, w).await {
-            Ok((o, _)) => Ok(ApplyRound::Done(o, warnings, 200)),
+        match self
+            .update_with_warnings::<K>(ns, c.name(), new, mode, w)
+            .await
+        {
+            Ok((o, _, strategy_warnings)) => {
+                warnings.extend(strategy_warnings);
+                Ok(ApplyRound::Done(o, warnings, 200))
+            }
             Err(e) if !pinned && e.is_storage_race() => Ok(ApplyRound::Retry),
             Err(e) => Err(e),
         }
@@ -1835,10 +2419,12 @@ pub(crate) fn parse_rv_u64(raw: &str) -> Option<u64> {
 }
 
 /// The resourceVersion precondition of a write whose input was read at
-/// `read_rev`: a non-empty `metadata.resourceVersion` is parsed as a decimal
-/// `u64` (upstream `api_object_versioner.go:83`) and must equal `read_rev`
-/// (else a final `409 Conflict`). Returns whether the request pinned a
-/// version (a lost CAS race is then final too).
+/// `read_rev`: `""` and `"0"` (parsed as `0`, matching upstream
+/// `generic/registry/store.go` `newResourceVersion == 0`) are unconditional
+/// (`Ok(false)`), while any other value is parsed as a decimal `u64`
+/// (upstream `api_object_versioner.go:83`) and must equal `read_rev` (else a
+/// final `409 Conflict`). Returns whether the request pinned a version (a lost
+/// CAS race is then final too).
 pub(crate) fn check_apply_rv(
     qr: rk_api_meta::GroupResource<'_>,
     name: &str,
@@ -1847,6 +2433,7 @@ pub(crate) fn check_apply_rv(
 ) -> ApiResult<bool> {
     match client_rv {
         None | Some("") => Ok(false),
+        Some(rv) if parse_rv_u64(rv) == Some(0) => Ok(false),
         Some(rv) if parse_rv_u64(rv) == Some(read_rev.get()) => Ok(true),
         Some(_) => Err(ApiError::conflict_modified(qr, name)),
     }
@@ -1857,7 +2444,11 @@ pub(crate) fn check_apply_rv(
 /// `applyPatch`: a configuration naming a uid cannot create.
 #[cold]
 #[inline(never)]
-fn check_create_uid(qr: rk_api_meta::GroupResource<'_>, name: &str, uid: &str) -> ApiResult<()> {
+pub(crate) fn check_create_uid(
+    qr: rk_api_meta::GroupResource<'_>,
+    name: &str,
+    uid: &str,
+) -> ApiResult<()> {
     if uid.is_empty() {
         return Ok(());
     }
@@ -1870,7 +2461,7 @@ fn check_create_uid(qr: rk_api_meta::GroupResource<'_>, name: &str, uid: &str) -
     ))
 }
 
-fn patch_kind(content_type: &str) -> ApiResult<Option<PatchKind>> {
+pub(crate) fn patch_kind(content_type: &str) -> ApiResult<Option<PatchKind>> {
     match rk_wire::negotiate_patch(content_type, true, false).map_err(|e| ApiError::wire(&e))? {
         rk_wire::PatchType::JsonPatch => Ok(Some(PatchKind::Json)),
         rk_wire::PatchType::MergePatch => Ok(Some(PatchKind::Merge)),
@@ -1897,11 +2488,17 @@ pub(crate) fn with_warnings_for_review(
     with_warnings(r, warnings)
 }
 
-/// Attaches decode / patch `Warning`s to a complete response.
-fn with_warnings(r: ApiResult<RestReply>, warnings: Vec<String>) -> ApiResult<RestReply> {
+/// Attaches decode / patch / deprecation `Warning`s to a complete or
+/// streaming response.
+pub(crate) fn with_warnings(
+    r: ApiResult<RestReply>,
+    warnings: Vec<String>,
+) -> ApiResult<RestReply> {
     let mut r = r?;
-    if let RestReply::Response(resp) = &mut r {
-        resp.warnings.extend(warnings);
+    match &mut r {
+        RestReply::Response(resp) => resp.warnings.extend(warnings),
+        RestReply::Watch(w) => w.warnings.extend(warnings),
+        RestReply::List(_) => {}
     }
     Ok(r)
 }
@@ -1921,7 +2518,7 @@ fn escape_selector_value(v: &str) -> String {
 /// The field selector of a (possibly named) watch: a name restricts the
 /// watch to `metadata.name=<name>`; an explicit selector must require
 /// exactly that name (upstream `ListResource`).
-fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResult<String> {
+pub(crate) fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResult<String> {
     if name.is_empty() {
         return Ok(q.field_selector.to_owned());
     }
@@ -1955,9 +2552,11 @@ mod tests {
         let cm = gr("", "configmaps");
         assert!(!check_apply_rv(cm, "cm", None, Revision(7)).unwrap());
         assert!(!check_apply_rv(cm, "cm", Some(""), Revision(7)).unwrap());
+        assert!(!check_apply_rv(cm, "cm", Some("0"), Revision(7)).unwrap());
+        assert!(!check_apply_rv(cm, "cm", Some("00"), Revision(7)).unwrap());
         assert!(check_apply_rv(cm, "cm", Some("7"), Revision(7)).unwrap());
         assert!(check_apply_rv(cm, "cm", Some("007"), Revision(7)).unwrap());
-        for bad in ["008", "0", "+7", "-7", "abc", "99999999999999999999999"] {
+        for bad in ["008", "1", "+7", "-7", "abc", "99999999999999999999999"] {
             let err = check_apply_rv(cm, "cm", Some(bad), Revision(7)).unwrap_err();
             assert_eq!(err.code(), 409, "{bad}: {err:?}");
         }

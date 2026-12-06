@@ -27,7 +27,8 @@
 //!   helper over an `AF_UNIX` `SOCK_SEQPACKET` socket, which answers with the PTY
 //!   master / stdio pipes / netns-dialed TCP socket as `SCM_RIGHTS` file descriptors
 //!   ([`scm::HelperServer`] is the helper half).
-//! * `#![forbid(unsafe_code)]` (workspace lint): every syscall goes through `rustix`.
+//! * `#![deny(unsafe_code)]`: every syscall except the audited `sys`
+//!   `F_SETLEASE` writer-completion probe goes through `rustix`.
 
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
@@ -52,10 +53,13 @@ pub mod route;
 pub mod scm;
 pub mod server;
 pub mod stats;
+mod sys;
 
 pub use backend::{
-    ConfinedLogTarget, ContainerRef, ExitFuture, PodRef, ProcessIo, ProcessStdio, StreamRequest,
-    StreamingBackend,
+    AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,
+    ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
 };
 pub use error::{BackendError, ErrorKind};
-pub use server::{KubeletServer, ServerHandle, ServerLimits, TlsMaterial};
+pub use server::{
+    KubeletServer, ObservedKubeletUpgrade, ServerHandle, ServerLimits, TlsMaterial, UpgradeObserver,
+};

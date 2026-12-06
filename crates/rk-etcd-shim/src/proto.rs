@@ -59,6 +59,42 @@ pub mod mvccpb {
     }
 }
 
+/// Standard `grpc.health.v1` health checking messages.
+pub mod grpc_health_v1 {
+    /// Request to `/grpc.health.v1.Health/Check`.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct HealthCheckRequest {
+        /// Optional service name (empty string = overall server health).
+        #[prost(string, tag = "1")]
+        pub service: String,
+    }
+
+    /// Response from `/grpc.health.v1.Health/Check`.
+    #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+    pub struct HealthCheckResponse {
+        /// Serving status (`1` = SERVING, `2` = NOT_SERVING).
+        #[prost(enumeration = "health_check_response::ServingStatus", tag = "1")]
+        pub status: i32,
+    }
+
+    /// Nested enums for [`HealthCheckResponse`].
+    pub mod health_check_response {
+        /// Standard gRPC health serving status.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+        #[repr(i32)]
+        pub enum ServingStatus {
+            /// Status unknown.
+            Unknown = 0,
+            /// Service is healthy and serving.
+            Serving = 1,
+            /// Service is not serving.
+            NotServing = 2,
+            /// Service name unknown.
+            ServiceUnknown = 3,
+        }
+    }
+}
+
 /// `etcdserverpb` package messages (KV, Watch, Lease, Maintenance, Cluster).
 pub mod etcdserverpb {
     use super::mvccpb;

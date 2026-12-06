@@ -1,0 +1,105 @@
+[package]
+name = "rk-csi-local"
+description = "Track 09: built-in local.csi.rustkube.io CSI v1 driver (Identity/Controller/Node) on btrfs subvolumes + qgroups with a portable fallback, FICLONE/btrfs snapshots, and in-place rancher.io/local-path PV adoption; in-process VolumeBackend + UDS gRPC adapters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 leaf engine (`cargo xtask dep-lint`). ADR-020: no `tonic`/`prost`:
+# the Controller messages reuse `rk-csi-node`'s hand-rolled proto3 codec and
+# its bare-hyper UDS gRPC server/client. btrfs management goes through the
+# `btrfs` CLI; FICLONE, statfs, openat2 and the new mount API go through
+# `rustix` / `rk-mount`. `libc` is used by exactly one audited module
+# (`btrfs_ioctl.rs`: the unprivileged, fd-pinned `BTRFS_IOC_GET_SUBVOL_INFO`).
+[dependencies]
+bytes.workspace = true
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-csi-node.workspace = true
+rk-mount.workspace = true
+rk-volume-manager.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+# Mirror workspace lints with `unsafe_code = "deny"` at package level (as
+# `rk-dns-wire` does): every module is `#![forbid(unsafe_code)]` except the
+# single audited kernel adapter `btrfs_ioctl.rs`, whose one ioctl call may
+# `#[allow(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
+
+disallowed_methods = "deny"
+unwrap_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"

@@ -3,13 +3,17 @@
 //! Primarily used by integration tests and Rust callers exercising `rk-etcd-shim`
 //! over real HTTP/2 gRPC without external `etcdctl` dependencies.
 
+use std::time::Duration;
+
 use futures_core::Stream;
 use http::uri::PathAndQuery;
 use tonic::codec::ProstCodec;
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{IntoStreamingRequest, Request, Response, Status, Streaming};
 
 use crate::error::ShimResult;
+use crate::ha::FORWARDED_HEADER;
 use crate::proto::etcdserverpb::{
     AlarmRequest, AlarmResponse, CompactionRequest, CompactionResponse, DefragmentRequest,
     DefragmentResponse, DeleteRangeRequest, DeleteRangeResponse, HashKvRequest, HashKvResponse,
@@ -19,6 +23,7 @@ use crate::proto::etcdserverpb::{
     MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest,
     StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
 };
+use crate::proto::grpc_health_v1::{HealthCheckRequest, HealthCheckResponse};
 
 /// Typed etcd v3 gRPC client wrapping a [`tonic::transport::Channel`].
 #[derive(Clone, Debug)]
@@ -36,7 +41,49 @@ impl EtcdClient {
         })
     }
 
+    /// Connect to an etcd v3 endpoint with an explicit connect timeout.
+    pub async fn connect_with_timeout(
+        endpoint: impl Into<String>,
+        connect_timeout: Duration,
+    ) -> Result<Self, tonic::transport::Error> {
+        let ep = tonic::transport::Endpoint::from_shared(endpoint.into())?
+            .connect_timeout(connect_timeout)
+            .timeout(Duration::from_secs(5));
+        let channel = ep.connect().await?;
+        Ok(Self {
+            inner: tonic::client::Grpc::new(channel),
+        })
+    }
+
     async fn unary<Req, Resp>(&mut self, path: &'static str, req: Req) -> ShimResult<Response<Resp>>
+    where
+        Req: prost::Message + Default + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        self.unary_inner(path, Request::new(req)).await
+    }
+
+    async fn unary_forwarded<Req, Resp>(
+        &mut self,
+        path: &'static str,
+        req: Req,
+    ) -> ShimResult<Response<Resp>>
+    where
+        Req: prost::Message + Default + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        let mut tonic_req = Request::new(req);
+        tonic_req
+            .metadata_mut()
+            .insert(FORWARDED_HEADER, MetadataValue::from_static("1"));
+        self.unary_inner(path, tonic_req).await
+    }
+
+    async fn unary_inner<Req, Resp>(
+        &mut self,
+        path: &'static str,
+        req: Request<Req>,
+    ) -> ShimResult<Response<Resp>>
     where
         Req: prost::Message + Default + 'static,
         Resp: prost::Message + Default + 'static,
@@ -48,10 +95,7 @@ impl EtcdClient {
         })?;
         let codec = ProstCodec::<Req, Resp>::default();
         let path = PathAndQuery::from_static(path);
-        self.inner
-            .unary(Request::new(req), path, codec)
-            .await
-            .map_err(Box::new)
+        self.inner.unary(req, path, codec).await.map_err(Box::new)
     }
 
     /// `/etcdserverpb.KV/Range`
@@ -68,12 +112,29 @@ impl EtcdClient {
             .map(Response::into_inner)
     }
 
+    /// Forwarded `/etcdserverpb.KV/Put` (single-hop leader proxy).
+    pub async fn put_forwarded(&mut self, req: PutRequest) -> ShimResult<PutResponse> {
+        self.unary_forwarded("/etcdserverpb.KV/Put", req)
+            .await
+            .map(Response::into_inner)
+    }
+
     /// `/etcdserverpb.KV/DeleteRange`
     pub async fn delete_range(
         &mut self,
         req: DeleteRangeRequest,
     ) -> ShimResult<DeleteRangeResponse> {
         self.unary("/etcdserverpb.KV/DeleteRange", req)
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Forwarded `/etcdserverpb.KV/DeleteRange` (single-hop leader proxy).
+    pub async fn delete_range_forwarded(
+        &mut self,
+        req: DeleteRangeRequest,
+    ) -> ShimResult<DeleteRangeResponse> {
+        self.unary_forwarded("/etcdserverpb.KV/DeleteRange", req)
             .await
             .map(Response::into_inner)
     }
@@ -85,9 +146,26 @@ impl EtcdClient {
             .map(Response::into_inner)
     }
 
+    /// Forwarded `/etcdserverpb.KV/Txn` (single-hop leader proxy).
+    pub async fn txn_forwarded(&mut self, req: TxnRequest) -> ShimResult<TxnResponse> {
+        self.unary_forwarded("/etcdserverpb.KV/Txn", req)
+            .await
+            .map(Response::into_inner)
+    }
+
     /// `/etcdserverpb.KV/Compact`
     pub async fn compact(&mut self, req: CompactionRequest) -> ShimResult<CompactionResponse> {
         self.unary("/etcdserverpb.KV/Compact", req)
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Forwarded `/etcdserverpb.KV/Compact` (single-hop leader proxy).
+    pub async fn compact_forwarded(
+        &mut self,
+        req: CompactionRequest,
+    ) -> ShimResult<CompactionResponse> {
+        self.unary_forwarded("/etcdserverpb.KV/Compact", req)
             .await
             .map(Response::into_inner)
     }
@@ -208,6 +286,16 @@ impl EtcdClient {
     /// `/etcdserverpb.Cluster/MemberList`
     pub async fn member_list(&mut self, req: MemberListRequest) -> ShimResult<MemberListResponse> {
         self.unary("/etcdserverpb.Cluster/MemberList", req)
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// `/grpc.health.v1.Health/Check`
+    pub async fn health_check(
+        &mut self,
+        req: HealthCheckRequest,
+    ) -> ShimResult<HealthCheckResponse> {
+        self.unary("/grpc.health.v1.Health/Check", req)
             .await
             .map(Response::into_inner)
     }

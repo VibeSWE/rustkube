@@ -530,3 +530,132 @@ fn create_on_apply_requires_create() {
     );
     assert_eq!(r.code, 200, "{}", r.body);
 }
+
+#[test]
+fn empty_user_agent_defaults_to_unknown_manager_and_conflict() {
+    let api = ApiPipeline::new(MvccCacher::new());
+    let body =
+        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"noua"},"data":{"a":"1"}}"#;
+    let r = send_as(
+        &api,
+        &admin(),
+        Method::Post,
+        CMS,
+        body,
+        "application/json",
+        "",
+    );
+    assert_eq!(r.code, 201, "{}", r.body);
+    let mf = managed(&r.body);
+    assert_eq!(mf.len(), 1, "{mf:?}");
+    assert_eq!(mf[0]["manager"], "unknown");
+    assert_eq!(mf[0]["operation"], "Update");
+    assert!(mf[0]["time"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // Non-printable-only UA prefix also collapses to `"unknown"`.
+    let body2 =
+        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"badua"},"data":{"a":"1"}}"#;
+    let r2 = send_as(
+        &api,
+        &admin(),
+        Method::Post,
+        CMS,
+        body2,
+        "application/json",
+        "\u{7}/1.0",
+    );
+    assert_eq!(r2.code, 201, "{}", r2.body);
+    assert_eq!(managed(&r2.body)[0]["manager"], "unknown");
+
+    // SSA conflict names `"unknown"` instead of `""`.
+    let conflict = apply(
+        &api,
+        &format!("{CMS}/noua?fieldManager=other"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: noua\ndata:\n  a: \"2\"\n",
+    );
+    assert_eq!(conflict.code, 409, "{}", conflict.body);
+    let msg = conflict.body["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains(r#"conflict with "unknown" using v1: .data.a"#),
+        "unexpected conflict message: {msg}"
+    );
+}
+
+#[test]
+fn deployment_status_revision_keeps_generation_and_names_manager() {
+    let api = ApiPipeline::new(MvccCacher::new());
+    let create_body = serde_json::to_vec(&json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": "web" },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": { "app": "web" } },
+            "template": {
+                "metadata": { "labels": { "app": "web" } },
+                "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+            }
+        }
+    }))
+    .unwrap();
+    let created = send_as(
+        &api,
+        &admin(),
+        Method::Post,
+        &format!("{DEPS}?fieldManager=kubectl-create"),
+        &create_body,
+        "application/json",
+        "kubectl/v1.37.3",
+    );
+    assert_eq!(created.code, 201, "{}", created.body);
+    assert_eq!(created.body["metadata"]["generation"], 1);
+
+    let mut status_update = created.body.clone();
+    status_update["metadata"]["annotations"] = json!({
+        "deployment.kubernetes.io/revision": "1"
+    });
+    status_update["status"] = json!({ "observedGeneration": 1 });
+    let put_body = serde_json::to_vec(&status_update).unwrap();
+    let updated = send_as(
+        &api,
+        &admin(),
+        Method::Put,
+        &format!("{DEPS}/web/status"),
+        &put_body,
+        "application/json",
+        "kube-controller-manager/v1.37.3",
+    );
+    assert_eq!(updated.code, 200, "{}", updated.body);
+    assert_eq!(updated.body["metadata"]["generation"], 1);
+    assert_eq!(updated.body["status"]["observedGeneration"], 1);
+    assert_eq!(
+        updated.body["metadata"]["annotations"]["deployment.kubernetes.io/revision"],
+        "1"
+    );
+    let mf = managed(&updated.body);
+    let kcm = mf
+        .iter()
+        .find(|e| e["manager"] == "kube-controller-manager" && e["subresource"] == "status")
+        .unwrap_or_else(|| panic!("missing kube-controller-manager status entry in {mf:?}"));
+    assert_eq!(kcm["operation"], "Update");
+    assert!(kcm["time"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(
+        mf.iter()
+            .all(|e| e["manager"] != "kube-controller-manager" || e["subresource"] == "status"),
+        "controller must not own main resource fields: {mf:?}"
+    );
+
+    let conflict = apply(
+        &api,
+        &format!("{DEPS}/web?fieldManager=me"),
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  annotations:\n    deployment.kubernetes.io/revision: \"7\"\n",
+    );
+    assert_eq!(conflict.code, 409, "{}", conflict.body);
+    let msg = conflict.body["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains(
+            r#"conflict with "kube-controller-manager" with subresource "status" using apps/v1: .metadata.annotations.deployment.kubernetes.io/revision"#
+        ),
+        "unexpected conflict message: {msg}"
+    );
+}

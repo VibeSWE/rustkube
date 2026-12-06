@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::header::AUTHORIZATION;
+use http::header::{AUTHORIZATION, UPGRADE};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -224,6 +224,29 @@ impl TaskTracker {
     }
 }
 
+/// Summary of a kubelet `/exec`, `/attach`, or `/portForward` upgrade request
+/// observed by [`KubeletServer::with_upgrade_observer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedKubeletUpgrade {
+    /// Kubelet node name serving this listener.
+    pub node: String,
+    /// HTTP request method (`GET` or `POST`).
+    pub method: String,
+    /// HTTP request URI path.
+    pub path: String,
+    /// Client `Upgrade` request header (empty when absent).
+    pub request_upgrade: String,
+    /// Server `Upgrade` response header (empty on rejection).
+    pub response_upgrade: String,
+    /// Negotiated streaming protocol (`v5.channel.k8s.io`, `v4.channel.k8s.io`, ...).
+    pub protocol: String,
+    /// HTTP response status code (`101`, `400`, `405`, ...).
+    pub status: u16,
+}
+
+/// Callback invoked for each kubelet `/exec`, `/attach`, or `/portForward` upgrade attempt.
+pub type UpgradeObserver = Arc<dyn Fn(&ObservedKubeletUpgrade) + Send + Sync>;
+
 struct SharedState {
     node_name: String,
     authn: Arc<dyn KubeletAuthenticator>,
@@ -232,6 +255,8 @@ struct SharedState {
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
     limits: ServerLimits,
+    websockets_enabled: bool,
+    upgrade_observer: Option<UpgradeObserver>,
     stream_permits: Arc<Semaphore>,
     shutdown: watch::Receiver<bool>,
     tasks: Arc<TaskTracker>,
@@ -247,6 +272,8 @@ pub struct KubeletServer {
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
     limits: ServerLimits,
+    websockets_enabled: bool,
+    upgrade_observer: Option<UpgradeObserver>,
 }
 
 impl core::fmt::Debug for KubeletServer {
@@ -280,6 +307,8 @@ impl KubeletServer {
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
             limits: ServerLimits::default(),
+            websockets_enabled: true,
+            upgrade_observer: None,
         })
     }
 
@@ -302,6 +331,23 @@ impl KubeletServer {
     #[must_use]
     pub const fn with_limits(mut self, limits: ServerLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Enable or disable RFC 6455 WebSocket upgrades on `/exec`, `/attach`, and `/portForward`.
+    ///
+    /// Defaults to `true`. When `false`, WebSocket upgrades are rejected with `400 Bad Request`
+    /// while SPDY/3.1 upgrades remain active (matching a pre-`ExtendWebSocketsToKubelet` node).
+    #[must_use]
+    pub const fn with_websockets_enabled(mut self, enabled: bool) -> Self {
+        self.websockets_enabled = enabled;
+        self
+    }
+
+    /// Register an observer notified of every `/exec`, `/attach`, and `/portForward` upgrade attempt.
+    #[must_use]
+    pub fn with_upgrade_observer(mut self, observer: UpgradeObserver) -> Self {
+        self.upgrade_observer = Some(observer);
         self
     }
 
@@ -332,6 +378,8 @@ impl KubeletServer {
             dialer,
             stats: self.stats,
             limits: self.limits,
+            websockets_enabled: self.websockets_enabled,
+            upgrade_observer: self.upgrade_observer,
             stream_permits: Arc::new(Semaphore::new(self.limits.max_concurrent_streams.max(1))),
             shutdown: stop_rx.clone(),
             tasks: Arc::new(TaskTracker::new()),
@@ -447,7 +495,7 @@ async fn serve_connection(
         let st = Arc::clone(&state);
         let certs = Arc::clone(&peer_certs);
         let permit = Arc::clone(&conn_permit);
-        async move { Ok::<_, Infallible>(handle_request(req, &certs, st, permit).await) }
+        async move { Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, st, permit)).await) }
     });
 
     let conn = builder.serve_connection(io, svc).with_upgrades();
@@ -482,7 +530,7 @@ async fn handle_request(
         client_cert_chain: &cert_slices,
         authorization_header: auth_header,
     };
-    let identity = match state.authn.authenticate(&creds) {
+    let identity = match state.authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
         Ok(_) => return body::unauthorized("anonymous requests are disallowed on kubelet"),
         Err(reason) => return body::unauthorized(&reason),
@@ -536,7 +584,34 @@ async fn handle_request(
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
-        Route::ContainerLogs(target) => handle_container_logs(target, &query, state, permit).await,
+        Route::ContainerLogs(mut target) => {
+            if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
+                let Ok(uid) = val.to_str() else {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                };
+                let uid = uid.trim();
+                if !route::is_uid(uid) {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                }
+                if let Some(ref existing) = target.pod.uid {
+                    if existing != uid {
+                        return body::text(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting pod UID in x-rustkube-pod-uid header\n",
+                        );
+                    }
+                } else {
+                    target.pod.uid = Some(uid.to_owned());
+                }
+            }
+            handle_container_logs(target, &query, state, permit).await
+        }
         Route::Exec(target) => {
             handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
         }
@@ -597,6 +672,28 @@ async fn handle_container_logs(
     }
 }
 
+fn observe_upgrade(
+    state: &SharedState,
+    method: &http::Method,
+    path: &str,
+    request_upgrade: &str,
+    response_upgrade: &str,
+    protocol: &str,
+    status: StatusCode,
+) {
+    if let Some(observer) = &state.upgrade_observer {
+        observer(&ObservedKubeletUpgrade {
+            node: state.node_name.clone(),
+            method: method.as_str().to_owned(),
+            path: path.to_owned(),
+            request_upgrade: request_upgrade.to_owned(),
+            response_upgrade: response_upgrade.to_owned(),
+            protocol: protocol.to_owned(),
+            status: status.as_u16(),
+        });
+    }
+}
+
 async fn handle_exec_or_attach(
     req: Request<Incoming>,
     target: ContainerRef,
@@ -606,14 +703,62 @@ async fn handle_exec_or_attach(
     permit: Option<OwnedSemaphorePermit>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
+    let req_method = req.method().clone();
+    let req_path = req.uri().path().to_owned();
+    let req_upgrade = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let stream_req = match route::stream_request(query, is_exec) {
         Ok(r) => r,
-        Err(err) => return body::from_route_error(&err),
+        Err(err) => {
+            let resp = body::from_route_error(&err);
+            observe_upgrade(
+                &state,
+                &req_method,
+                &req_path,
+                &req_upgrade,
+                "",
+                "",
+                resp.status(),
+            );
+            return resp;
+        }
     };
     let upgrade = match exec::negotiate_upgrade(req.version(), req.method(), req.headers()) {
         Ok(u) => u,
-        Err(err) => return exec::upgrade_error_response(&err),
+        Err(err) => {
+            let resp = exec::upgrade_error_response(&err);
+            observe_upgrade(
+                &state,
+                &req_method,
+                &req_path,
+                &req_upgrade,
+                "",
+                "",
+                resp.status(),
+            );
+            return resp;
+        }
     };
+    if !state.websockets_enabled && matches!(upgrade, exec::ExecUpgrade::WebSocket { .. }) {
+        let resp = exec::upgrade_error_response(&exec::UpgradeError::bad_request(
+            "websockets are not supported by this kubelet",
+        ));
+        observe_upgrade(
+            &state,
+            &req_method,
+            &req_path,
+            &req_upgrade,
+            "",
+            "",
+            resp.status(),
+        );
+        return resp;
+    }
     let proc_io = if is_exec {
         state.backend.exec(&target, &stream_req).await
     } else {
@@ -621,10 +766,35 @@ async fn handle_exec_or_attach(
     };
     let proc_io = match proc_io {
         Ok(io) => io,
-        Err(err) => return body::from_backend_error(&err),
+        Err(err) => {
+            let resp = body::from_backend_error(&err);
+            observe_upgrade(
+                &state,
+                &req_method,
+                &req_path,
+                &req_upgrade,
+                "",
+                "",
+                resp.status(),
+            );
+            return resp;
+        }
     };
 
+    let (resp_upgrade, proto) = match &upgrade {
+        exec::ExecUpgrade::WebSocket { wire_protocol, .. } => ("websocket", *wire_protocol),
+        exec::ExecUpgrade::Spdy { wire_protocol, .. } => ("SPDY/3.1", *wire_protocol),
+    };
     let resp = exec::upgrade_response(&upgrade);
+    observe_upgrade(
+        &state,
+        &req_method,
+        &req_path,
+        &req_upgrade,
+        resp_upgrade,
+        proto,
+        resp.status(),
+    );
     let opts = stream_req.options();
     let max_ws = state.limits.max_ws_message;
     let mut shutdown = state.shutdown.clone();
@@ -658,12 +828,75 @@ async fn handle_port_forward(
     permit: Option<OwnedSemaphorePermit>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
+    let req_method = req.method().clone();
+    let req_path = req.uri().path().to_owned();
+    let req_upgrade = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let upgrade =
         match portforward::negotiate_upgrade(req.version(), req.method(), req.headers(), query) {
             Ok(u) => u,
-            Err(err) => return exec::upgrade_error_response(&err),
+            Err(err) => {
+                let resp = exec::upgrade_error_response(&err);
+                observe_upgrade(
+                    &state,
+                    &req_method,
+                    &req_path,
+                    &req_upgrade,
+                    "",
+                    "",
+                    resp.status(),
+                );
+                return resp;
+            }
         };
+    if !state.websockets_enabled
+        && matches!(
+            upgrade,
+            portforward::PortForwardUpgrade::WsChannel { .. }
+                | portforward::PortForwardUpgrade::WsSpdyTunnel { .. }
+        )
+    {
+        let resp = exec::upgrade_error_response(&exec::UpgradeError::bad_request(
+            "websockets are not supported by this kubelet",
+        ));
+        observe_upgrade(
+            &state,
+            &req_method,
+            &req_path,
+            &req_upgrade,
+            "",
+            "",
+            resp.status(),
+        );
+        return resp;
+    }
+    let (resp_upgrade, proto) = match &upgrade {
+        portforward::PortForwardUpgrade::WsChannel { v5: true, .. } => {
+            ("websocket", "v5.channel.k8s.io")
+        }
+        portforward::PortForwardUpgrade::WsChannel { v5: false, .. } => {
+            ("websocket", "v4.channel.k8s.io")
+        }
+        portforward::PortForwardUpgrade::WsSpdyTunnel { .. } => {
+            ("websocket", "SPDY/3.1+portforward.k8s.io")
+        }
+        portforward::PortForwardUpgrade::Spdy { .. } => ("SPDY/3.1", "portforward.k8s.io"),
+    };
     let resp = portforward::upgrade_response(&upgrade);
+    observe_upgrade(
+        &state,
+        &req_method,
+        &req_path,
+        &req_upgrade,
+        resp_upgrade,
+        proto,
+        resp.status(),
+    );
     let dialer = Arc::clone(&state.dialer);
     let max_ws = state.limits.max_ws_message;
     let mut shutdown = state.shutdown.clone();

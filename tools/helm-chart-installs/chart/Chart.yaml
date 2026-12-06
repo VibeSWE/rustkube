@@ -1,0 +1,8 @@
+apiVersion: v2
+name: rk-two-tier
+description: >-
+  RustKube helm-chart-installs gate chart: a backend and a frontend Deployment
+  that talk over a Service DNS name (no hooks, no Jobs).
+type: application
+version: 0.1.0
+appVersion: "1.0"

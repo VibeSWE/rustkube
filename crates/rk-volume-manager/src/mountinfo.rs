@@ -185,6 +185,17 @@ impl MountTable {
         Self { entries, points }
     }
 
+    /// This table plus the bare mount points `extra` (e.g. a node driver's
+    /// symlink publications, which are not kernel mounts).
+    #[must_use]
+    pub fn with_mount_points<I: IntoIterator<Item = PathBuf>>(mut self, extra: I) -> Self {
+        let synthetic =
+            Self::from_mount_points(extra.into_iter().filter(|p| !self.points.contains(p)));
+        self.points.extend(synthetic.points);
+        self.entries.extend(synthetic.entries);
+        self
+    }
+
     /// Mount points equal to or beneath `dir`.
     #[must_use]
     pub fn mounts_under(&self, dir: &Path) -> Vec<&Path> {

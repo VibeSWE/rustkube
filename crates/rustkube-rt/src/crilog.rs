@@ -18,7 +18,13 @@
 //!   `max_size`, rt `renameat2(RENAME_NOREPLACE)`s `<log>` →
 //!   `<log>.<YYYYMMDD-HHMMSS.nnnnnnnnn>` and opens a fresh `<log>`
 //!   (`O_CREAT|O_EXCL|O_NOFOLLOW`, `0640`) on the same loop turn. rt is the only
-//!   writer, so there is no reopen race; a reader following by name sees the rename.
+//!   writer, so there is no reopen race (the old file is closed before anything is
+//!   written to the new one); a reader following by name sees the rename.
+//!   The suffix is a [`rk_crilog::RotationStamp`], the definition the kubelet's log
+//!   follower parses and orders generations by. **Name order is rotation order**: a
+//!   new generation is always stamped after the newest one on disk
+//!   ([`RotationStamp::after`]), also when the wall clock stepped back or two
+//!   rotations fall into one clock tick.
 //!   Rotated files beyond `max_files - 1` are deleted oldest-first — **only** siblings
 //!   whose suffix is exactly the generated format ([`is_rotation_suffix`]); anything
 //!   else next to the log (`<log>.keep`, `<log>.1`, …) is never touched. A failed
@@ -36,6 +42,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use rk_crilog::civil_from_days;
+use rk_crilog::{Resolution, RotationStamp};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
 
 /// CRI log files: owner rw, group r.
@@ -65,21 +73,6 @@ impl StreamKind {
     }
 }
 
-/// Howard Hinnant's `civil_from_days` for non-negative day counts.
-#[must_use]
-pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    (y, m, d)
-}
-
 /// Appends an RFC 3339 UTC timestamp with 9 fractional digits.
 pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -96,40 +89,35 @@ pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
     );
 }
 
-/// `true` iff `s` is exactly a [`rotation_suffix`]: `\d{8}-\d{6}\.\d{9}`.
+/// The stamp of `s` iff it is exactly a suffix this writer generates
+/// (`YYYYMMDD-HHMMSS.nnnnnnnnn`, a real date and time of day).
+fn own_stamp(s: &[u8]) -> Option<RotationStamp> {
+    RotationStamp::parse(s).filter(|stamp| stamp.resolution() == Resolution::Nanos)
+}
+
+/// `true` iff `s` is exactly a [`rotation_suffix`]: `\d{8}-\d{6}\.\d{9}` naming a
+/// real date and time of day.
 #[must_use]
 pub fn is_rotation_suffix(s: &[u8]) -> bool {
-    const SHAPE: &[u8; 25] = b"dddddddd-dddddd.ddddddddd";
-    s.len() == SHAPE.len()
-        && s.iter().zip(SHAPE.iter()).all(|(&c, &k)| match k {
-            b'd' => c.is_ascii_digit(),
-            _ => c == k,
-        })
+    own_stamp(s).is_some()
+}
+
+/// The stamp of `candidate` iff it is `<live>.<rotation suffix>`.
+fn rotation_of(live: &OsStr, candidate: &OsStr) -> Option<RotationStamp> {
+    let (l, c) = (live.as_bytes(), candidate.as_bytes());
+    own_stamp(c.strip_prefix(l)?.strip_prefix(b".")?)
 }
 
 /// `true` iff `candidate` is `<live>.<rotation suffix>`.
 #[must_use]
 pub fn is_rotation_of(live: &OsStr, candidate: &OsStr) -> bool {
-    let (l, c) = (live.as_bytes(), candidate.as_bytes());
-    c.strip_prefix(l)
-        .and_then(|rest| rest.strip_prefix(b"."))
-        .is_some_and(is_rotation_suffix)
+    rotation_of(live, candidate).is_some()
 }
 
-/// Rotation suffix `YYYYMMDD-HHMMSS.nnnnnnnnn` (lexicographic = chronological).
+/// Rotation suffix `YYYYMMDD-HHMMSS.nnnnnnnnn` of `t` (lexicographic = chronological).
 #[must_use]
 pub fn rotation_suffix(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs();
-    let (y, m, day) = civil_from_days(secs / 86_400);
-    let sod = secs % 86_400;
-    format!(
-        "{y:04}{m:02}{day:02}-{:02}{:02}{:02}.{:09}",
-        sod / 3600,
-        (sod / 60) % 60,
-        sod % 60,
-        d.subsec_nanos()
-    )
+    RotationStamp::from_system_time(t).to_string()
 }
 
 /// Appends one CRI record.
@@ -404,27 +392,40 @@ impl CriLog {
         }
     }
 
-    /// `renameat2(NOREPLACE)` live → timestamped (unique: the timestamp is bumped by
-    /// 1 ns while the name is taken), open a fresh live file (`O_EXCL`), prune old
-    /// rotations (unlink failures are counted in [`Self::prune_errors`]).
+    /// `renameat2(NOREPLACE)` live → `<live>.<stamp>`, open a fresh live file (`O_EXCL`),
+    /// prune old rotations (unlink failures are counted in [`Self::prune_errors`]).
+    ///
+    /// The stamp is `now`, or one nanosecond after the newest generation on disk when
+    /// `now` is not later than it ([`RotationStamp::after`]): generation names sort in
+    /// rotation order whatever the wall clock does, which both the oldest-first prune
+    /// below and every reader that walks the generations rely on.
     ///
     /// # Errors
-    /// `rename`/`open` failure (the old file stays live on error).
+    /// `readdir`/`rename`/`open` failure (the old file stays live on error).
     pub fn rotate(&mut self, now: SystemTime) -> io::Result<()> {
-        let mut t = now;
+        let mut retained = rotated_names(self.dir.as_fd(), &self.name)?;
+        let newest = retained.last().map(|(stamp, _)| *stamp);
+        let mut stamp = RotationStamp::after(now, newest);
+        let mut tries = 0u32;
         let rotated = loop {
+            let Some(candidate) = stamp else {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            };
             let mut r = self.name.clone();
             r.push(".");
-            r.push(rotation_suffix(t));
+            r.push(candidate.to_string());
             match rename_noreplace(self.dir.as_fd(), &self.name, &r) {
-                Ok(()) => break r,
+                Ok(()) => break (candidate, r),
+                // Taken by something that is not one of our generations (they are all
+                // older than `candidate`): step over it.
                 Err(rustix::io::Errno::EXIST) => {}
                 Err(e) => return Err(e.into()),
             }
-            if t > now + std::time::Duration::from_micros(100) {
+            tries += 1;
+            if tries > MAX_STAMP_COLLISIONS {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
-            t += std::time::Duration::from_nanos(1);
+            stamp = candidate.checked_next();
         };
         match open_log_at(self.dir.as_fd(), &self.name, true) {
             Ok(f) => {
@@ -434,17 +435,21 @@ impl CriLog {
             }
             Err(e) => {
                 // Keep logging to the old one.
-                let _ = rustix::fs::renameat(&self.dir, &rotated, &self.dir, &self.name);
+                let _ = rustix::fs::renameat(&self.dir, &rotated.1, &self.dir, &self.name);
                 return Err(e);
             }
         }
+        retained.push(rotated);
         let keep = self.policy.max_files.saturating_sub(1);
-        if prune_rotated_at(self.dir.as_fd(), &self.name, keep).is_err() {
+        if prune_oldest(self.dir.as_fd(), &retained, keep).is_err() {
             self.prune_errors = self.prune_errors.saturating_add(1);
         }
         Ok(())
     }
 }
+
+/// Foreign files that may sit on consecutive stamps before a rotation gives up.
+const MAX_STAMP_COLLISIONS: u32 = 1024;
 
 /// `renameat2(RENAME_NOREPLACE)` within `dir`, falling back to `statat` + `renameat`
 /// on filesystems without `NOREPLACE` support (`EINVAL`).
@@ -461,32 +466,31 @@ fn rename_noreplace(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> rustix::io
     }
 }
 
-/// Names in `dir` that are exactly `<live>.<rotation suffix>`, oldest first.
-fn rotated_names(dir: BorrowedFd<'_>, live: &OsStr) -> io::Result<Vec<OsString>> {
+/// Entries of `dir` that are exactly `<live>.<rotation suffix>`, oldest first (by
+/// stamp, i.e. in rotation order).
+fn rotated_names(dir: BorrowedFd<'_>, live: &OsStr) -> io::Result<Vec<(RotationStamp, OsString)>> {
     let mut v = Vec::new();
     for e in rustix::fs::Dir::read_from(dir)? {
         let e = e?;
         let n = OsStr::from_bytes(e.file_name().to_bytes());
-        if is_rotation_of(live, n) {
-            v.push(n.to_os_string());
+        if let Some(stamp) = rotation_of(live, n) {
+            v.push((stamp, n.to_os_string()));
         }
     }
     v.sort();
     Ok(v)
 }
 
-/// Deletes the oldest exact-format rotations of `live` in `dir` so at most `keep`
-/// remain; every other sibling is left alone. Returns how many were removed.
-///
-/// # Errors
-/// `readdir` failure, or the first `unlinkat` failure (the remaining deletions are
-/// still attempted).
-pub fn prune_rotated_at(dir: BorrowedFd<'_>, live: &OsStr, keep: u32) -> io::Result<usize> {
-    let files = rotated_names(dir, live)?;
+/// Deletes the oldest of `files` (sorted oldest first) so at most `keep` remain.
+fn prune_oldest(
+    dir: BorrowedFd<'_>,
+    files: &[(RotationStamp, OsString)],
+    keep: u32,
+) -> io::Result<usize> {
     let keep = usize::try_from(keep).unwrap_or(usize::MAX);
     let excess = files.len().saturating_sub(keep);
     let (mut removed, mut first_err) = (0, None);
-    for f in files.iter().take(excess) {
+    for (_, f) in files.iter().take(excess) {
         match rustix::fs::unlinkat(dir, f, AtFlags::empty()) {
             Ok(()) => removed += 1,
             Err(e) => {
@@ -498,6 +502,16 @@ pub fn prune_rotated_at(dir: BorrowedFd<'_>, live: &OsStr, keep: u32) -> io::Res
         Some(e) => Err(e.into()),
         None => Ok(removed),
     }
+}
+
+/// Deletes the oldest exact-format rotations of `live` in `dir` so at most `keep`
+/// remain; every other sibling is left alone. Returns how many were removed.
+///
+/// # Errors
+/// `readdir` failure, or the first `unlinkat` failure (the remaining deletions are
+/// still attempted).
+pub fn prune_rotated_at(dir: BorrowedFd<'_>, live: &OsStr, keep: u32) -> io::Result<usize> {
+    prune_oldest(dir, &rotated_names(dir, live)?, keep)
 }
 
 /// Rotated siblings of `live` (exactly `<name>.<rotation suffix>`), oldest first.
@@ -515,7 +529,7 @@ pub fn rotated_files(live: &Path) -> io::Result<Vec<PathBuf>> {
     )?;
     Ok(rotated_names(fd.as_fd(), name)?
         .into_iter()
-        .map(|n| dir.join(n))
+        .map(|(_, n)| dir.join(n))
         .collect())
 }
 
@@ -661,6 +675,57 @@ mod tests {
         assert_eq!(seen, expect);
         let dmeta = std::fs::metadata(live.parent().unwrap()).unwrap();
         assert_eq!(dmeta.permissions().mode() & 0o777, LOG_DIR_MODE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wall clock may step back (NTP, a restored VM) or stand still between
+    /// rotations. The rotated names must still sort in rotation order: pruning then
+    /// drops the oldest generation, and a reader walking the names sees every retained
+    /// record once, in the order it was written.
+    #[test]
+    fn rotation_order_survives_a_clock_stepping_back() {
+        let dir = tmpdir("clock");
+        let live = dir.join("0.log");
+        let policy = RotationPolicy {
+            max_size: 60,
+            max_files: 4,
+        };
+        let mut log = CriLog::open(&dir, &live, policy).unwrap();
+        // Seconds past an arbitrary instant; every append below rotates first.
+        let clock = [50u64, 60, 10, 10, 60, 59, 0, 61, 5, 5, 5, 62];
+        for (k, secs) in clock.iter().enumerate() {
+            let mut rec = Vec::new();
+            push_cri_line(
+                &mut rec,
+                UNIX_EPOCH,
+                StreamKind::Stdout,
+                true,
+                format!("record-{k:02}").as_bytes(),
+            );
+            assert!(rec.len() > 30 && rec.len() <= 60);
+            log.append(&rec, UNIX_EPOCH + Duration::new(1_000_000 + secs, 0))
+                .unwrap();
+        }
+        assert_eq!(log.rotations as usize, clock.len() - 1);
+        assert_eq!(log.prune_errors, 0);
+        let rotated = rotated_files(&live).unwrap();
+        assert_eq!(rotated.len(), 3, "{rotated:?}");
+        let mut seen = Vec::new();
+        for f in rotated.iter().chain(std::iter::once(&live)) {
+            for l in std::fs::read(f)
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+            {
+                let (_, _, c) = parse_cri_line(l).unwrap();
+                seen.push(String::from_utf8(c.to_vec()).unwrap());
+            }
+        }
+        assert_eq!(
+            seen,
+            ["record-08", "record-09", "record-10", "record-11"],
+            "retained generations, read in name order: {rotated:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

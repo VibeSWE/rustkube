@@ -8,14 +8,13 @@
 //! identity passes the same `impersonate` authorization checks as the HTTP
 //! `Impersonate-*` headers ([`crate::auth::impersonate`]). Watches honour
 //! `timeoutSeconds` (the stream ends cleanly at the deadline, waking an idle
-//! task through a tokio timer or, on any other executor, a parked helper
-//! thread).
+//! task through the shared executor-independent timer thread, deferred until
+//! any initial WatchList `WaitFresh` wait resolves).
 
-use core::future::Future as _;
 use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Instant;
+use core::task::{Context, Poll};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rk_api_meta::{ListMeta, Status};
 use rk_client_api::{
@@ -33,6 +32,7 @@ use crate::pipeline::ApiPipeline;
 use crate::rest::{
     RawList, RestReply, RestRequest, RestResponse, RestWatch, encode_msg, error_response,
 };
+use crate::watch::ThreadAlarm;
 
 /// The in-process client.
 pub struct LoopbackClient<S: KvStore> {
@@ -180,7 +180,15 @@ where
         content_type: &str,
         raw_items: bool,
     ) -> RestReply {
-        let accept = self.format.content_type();
+        // Prefer `self.format`, falling back to JSON for JSON-only resources
+        // (custom resources, metrics, aggregated APIs) like upstream client-go.
+        let accept = match self.format {
+            ContentFormat::Protobuf => {
+                "application/vnd.kubernetes.protobuf, application/json;q=0.9"
+            }
+            ContentFormat::Cbor => "application/cbor, application/json;q=0.9",
+            ContentFormat::Json => "application/json",
+        };
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
@@ -207,7 +215,7 @@ where
             if_none_match: "",
             accept_encoding: "",
         };
-        self.pipeline.handle(&req).await
+        Box::pin(self.pipeline.handle(&req)).await
     }
 
     fn status_error(&self, r: &RestResponse) -> ClientError {
@@ -223,10 +231,28 @@ where
         }
     }
 
+    fn format_for(content_type: &str, fallback: ContentFormat) -> ContentFormat {
+        if content_type.starts_with("application/json") {
+            ContentFormat::Json
+        } else if content_type.starts_with("application/vnd.kubernetes.protobuf") {
+            ContentFormat::Protobuf
+        } else {
+            fallback
+        }
+    }
+
+    fn content_format(wf: WireFormat) -> ContentFormat {
+        match wf {
+            WireFormat::Protobuf => ContentFormat::Protobuf,
+            WireFormat::Cbor => ContentFormat::Cbor,
+            WireFormat::Json | WireFormat::Yaml => ContentFormat::Json,
+        }
+    }
+
     fn object(&self, reply: RestReply) -> Result<RawObject, ClientError> {
         match reply {
             RestReply::Response(r) if r.code < 300 => Ok(RawObject {
-                body: EncodedBody::new(self.format, r.body),
+                body: EncodedBody::new(Self::format_for(r.content_type, self.format), r.body),
                 resource_version: r.resource_version,
             }),
             RestReply::Response(r) => Err(self.status_error(&r)),
@@ -238,16 +264,23 @@ where
 
     fn raw_list(&self, reply: RestReply) -> Result<ListResult<RawObject>, ClientError> {
         match reply {
-            RestReply::List(RawList { meta, items }) => Ok(ListResult::new(
+            RestReply::List(RawList {
+                format,
                 meta,
-                items
-                    .into_iter()
-                    .map(|i| RawObject {
-                        body: EncodedBody::new(self.format, i.body),
-                        resource_version: i.resource_version,
-                    })
-                    .collect(),
-            )),
+                items,
+            }) => {
+                let fmt = Self::content_format(format);
+                Ok(ListResult::new(
+                    meta,
+                    items
+                        .into_iter()
+                        .map(|i| RawObject {
+                            body: EncodedBody::new(fmt, i.body),
+                            resource_version: i.resource_version,
+                        })
+                        .collect(),
+                ))
+            }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::Watch(_) => {
                 Ok(ListResult::new(ListMeta::default(), Vec::new()))
@@ -285,140 +318,66 @@ fn delete_body(o: &DeleteOptions) -> Vec<u8> {
 
 /// [`WatchStream`] over an encoded [`RestWatch`], ended at the
 /// `timeoutSeconds` deadline.
+///
+/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
+/// timeout starts once freshness resolves (matching the HTTP/HTTPS pumps and
+/// upstream `get.go:283` + `watch.go:404`) so a short `timeoutSeconds` does
+/// not discard the `504 ResourceVersionTooLarge` frame. Wake-ups use the
+/// shared executor-independent [`ThreadAlarm`] so `LoopbackWatch` never panics
+/// on Tokio runtimes built without a time driver or on non-Tokio executors.
 pub struct LoopbackWatch {
     stream: Box<dyn RestWatch>,
     format: ContentFormat,
     done: bool,
+    timeout: Option<Duration>,
     deadline: Option<Instant>,
-    /// Lazily armed timer (inside a tokio runtime) that wakes the task at
-    /// the deadline even when no event arrives.
-    timer: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// The same wake-up on any other executor (no tokio timer available).
-    deadline_waker: Option<DeadlineWaker>,
+    timer_armed: bool,
+    alarm: Option<ThreadAlarm>,
 }
 
 impl LoopbackWatch {
+    fn new(stream: Box<dyn RestWatch>, format: ContentFormat, timeout: Option<Duration>) -> Self {
+        let waiting_fresh = stream.is_waiting_fresh();
+        let deadline = if waiting_fresh {
+            None
+        } else {
+            timeout.and_then(|t| Instant::now().checked_add(t))
+        };
+        Self {
+            stream,
+            format,
+            done: false,
+            timeout,
+            deadline,
+            timer_armed: !waiting_fresh,
+            alarm: None,
+        }
+    }
+
+    fn arm_timeout(&mut self) {
+        if !self.timer_armed {
+            self.timer_armed = true;
+            self.deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
+        }
+    }
+
     fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        if !self.timer_armed {
+            return false;
+        }
         let Some(deadline) = self.deadline else {
             return false;
         };
         if Instant::now() >= deadline {
             return true;
         }
-        if self.timer.is_none()
-            && self.deadline_waker.is_none()
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            self.timer = Some(Box::pin(tokio::time::sleep_until(deadline.into())));
+        if self.alarm.is_none() {
+            self.alarm = ThreadAlarm::spawn().ok();
         }
-        if let Some(t) = self.timer.as_mut() {
-            return t.as_mut().poll(cx).is_ready();
+        if let Some(alarm) = &self.alarm {
+            alarm.arm(deadline, cx.waker());
         }
-        match &self.deadline_waker {
-            // The helper already fired (and exited) between the clock check
-            // above and this registration: nobody would wake the new waker.
-            Some(d) => d.register(cx.waker()) == Registration::AlreadyExpired,
-            None => {
-                self.deadline_waker = DeadlineWaker::spawn(deadline, cx.waker());
-                false
-            }
-        }
-    }
-}
-
-/// Outcome of [`DeadlineWaker::register`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Registration {
-    /// The waker is stored and will be woken at the deadline.
-    Armed,
-    /// The deadline already fired: the watch must end now.
-    AlreadyExpired,
-}
-
-/// State shared with a [`DeadlineWaker`] thread.
-#[derive(Debug, Default)]
-struct DeadlineState {
-    waker: Option<Waker>,
-    cancelled: bool,
-    /// Set by the helper (under the lock) when the deadline fired; a later
-    /// [`DeadlineWaker::register`] then reports `AlreadyExpired` instead of
-    /// storing a waker nobody will wake.
-    expired: bool,
-}
-
-/// Executor-agnostic deadline wake-up: one parked helper thread per watch
-/// wakes the most recently registered [`Waker`] at the deadline, and exits
-/// early once the watch is dropped.
-#[derive(Debug)]
-struct DeadlineWaker {
-    shared: Arc<(Mutex<DeadlineState>, Condvar)>,
-}
-
-impl DeadlineWaker {
-    /// Starts the helper; `None` when no thread could be spawned (the watch
-    /// then still ends at the deadline on its next poll).
-    fn spawn(deadline: Instant, waker: &Waker) -> Option<Self> {
-        let shared = Arc::new((
-            Mutex::new(DeadlineState {
-                waker: Some(waker.clone()),
-                cancelled: false,
-                expired: false,
-            }),
-            Condvar::new(),
-        ));
-        let theirs = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("rk-watch-deadline".to_owned())
-            .spawn(move || {
-                let (lock, cv) = &*theirs;
-                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                loop {
-                    if st.cancelled {
-                        return;
-                    }
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    st = match cv.wait_timeout(st, left) {
-                        Ok((g, _)) => g,
-                        Err(p) => p.into_inner().0,
-                    };
-                }
-                st.expired = true;
-                let w = st.waker.take();
-                drop(st);
-                cv.notify_all();
-                if let Some(w) = w {
-                    w.wake();
-                }
-            })
-            .ok()?;
-        Some(Self { shared })
-    }
-
-    /// Re-registers the task's current waker; the `expired` check and the
-    /// store happen under the same lock the helper sets `expired` under, so
-    /// a registration can never slip in after the helper's final wake.
-    fn register(&self, waker: &Waker) -> Registration {
-        let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.expired {
-            return Registration::AlreadyExpired;
-        }
-        if !st.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            st.waker = Some(waker.clone());
-        }
-        Registration::Armed
-    }
-}
-
-impl Drop for DeadlineWaker {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancelled = true;
-        cv.notify_all();
+        false
     }
 }
 
@@ -438,18 +397,40 @@ impl WatchStream for LoopbackWatch {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<ClientWatchEvent<RawObject>, ClientError>>> {
         let this = self.get_mut();
-        if this.done || this.expired(cx) {
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if this.timer_armed && this.expired(cx) {
             this.done = true;
+            this.alarm = None;
             return Poll::Ready(None);
         }
         let out = match this.stream.poll_out(cx) {
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                if !this.timer_armed && !this.stream.is_waiting_fresh() {
+                    this.arm_timeout();
+                    if this.expired(cx) {
+                        this.done = true;
+                        this.alarm = None;
+                        return Poll::Ready(None);
+                    }
+                }
+                return Poll::Pending;
+            }
             Poll::Ready(None) => {
                 this.done = true;
+                this.alarm = None;
                 return Poll::Ready(None);
             }
             Poll::Ready(Some(out)) => out,
         };
+        if !this.timer_armed && !this.stream.is_waiting_fresh() && out.event != EventType::Error {
+            this.arm_timeout();
+        }
+        if out.event == EventType::Error {
+            this.done = true;
+            this.alarm = None;
+        }
         let raw = RawObject {
             body: EncodedBody::new(this.format, out.body),
             resource_version: out.resource_version,
@@ -566,7 +547,7 @@ where
             .await
         {
             RestReply::Response(r) if r.code < 300 && r.is_status => {
-                let b = EncodedBody::new(self.format, r.body);
+                let b = EncodedBody::new(Self::format_for(r.content_type, self.format), r.body);
                 Ok(DeleteResult::Status(Box::new(b.decode_status()?)))
             }
             other => self.object(other).map(DeleteResult::Object),
@@ -611,14 +592,11 @@ where
             .opt("sendInitialEvents", opts.send_initial_events);
         let t = q.finish(collection.api_path()?);
         match self.call(ctx, Method::Get, &t, &[], "", false).await {
-            RestReply::Watch(w) => Ok(LoopbackWatch {
-                deadline: w.timeout.map(|t| Instant::now() + t),
-                stream: w.stream,
-                format: self.format,
-                done: false,
-                timer: None,
-                deadline_waker: None,
-            }),
+            RestReply::Watch(w) => Ok(LoopbackWatch::new(
+                w.stream,
+                Self::content_format(w.format),
+                w.timeout,
+            )),
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::List(_) => {
                 Err(ClientError::codec("watch did not stream"))
@@ -699,27 +677,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::Waker;
+    use std::sync::{Condvar, Mutex};
 
-    /// R4: once the helper thread fired the deadline (and exited), a late
-    /// `register` must report `AlreadyExpired` instead of parking a waker
-    /// nobody will ever wake.
-    #[test]
-    fn register_after_the_helper_fired_reports_already_expired() {
-        let d = DeadlineWaker::spawn(Instant::now(), Waker::noop()).unwrap();
-        {
-            let (lock, cv) = &*d.shared;
-            let st = lock.lock().unwrap();
-            let (st, timeout) = cv
-                .wait_timeout_while(st, Duration::from_secs(10), |s| !s.expired)
-                .unwrap();
-            assert!(!timeout.timed_out() && st.expired && st.waker.is_none());
+    struct FlagWaker {
+        woke: AtomicBool,
+        mu: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl FlagWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                woke: AtomicBool::new(false),
+                mu: Mutex::new(false),
+                cv: Condvar::new(),
+            })
         }
-        assert_eq!(d.register(Waker::noop()), Registration::AlreadyExpired);
-        assert!(d.shared.0.lock().unwrap().waker.is_none());
-        // Before the deadline the waker is armed.
-        let far = DeadlineWaker::spawn(Instant::now() + Duration::from_secs(3600), Waker::noop())
-            .unwrap();
-        assert_eq!(far.register(Waker::noop()), Registration::Armed);
+
+        fn wait(&self, timeout: Duration) -> bool {
+            let g = self.mu.lock().unwrap();
+            let (g, _) = self.cv.wait_timeout_while(g, timeout, |w| !*w).unwrap();
+            *g
+        }
+    }
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            *self.mu.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Re-arming the shared `ThreadAlarm` after an earlier deadline already
+    /// fired wakes the newly registered waker without hanging.
+    #[test]
+    fn shared_alarm_wakes_immediately_past_deadline_and_can_rearm() {
+        let a = ThreadAlarm::spawn().unwrap();
+        let f1 = FlagWaker::new();
+        let w1 = Waker::from(Arc::clone(&f1));
+        a.arm(Instant::now(), &w1);
+        assert!(f1.wait(Duration::from_secs(2)));
+        assert!(f1.woke.load(Ordering::SeqCst));
+
+        // Re-arming the same handle for a later deadline wakes cleanly too.
+        let f2 = FlagWaker::new();
+        let w2 = Waker::from(Arc::clone(&f2));
+        a.arm(Instant::now() + Duration::from_millis(20), &w2);
+        assert!(f2.wait(Duration::from_secs(2)));
+        assert!(f2.woke.load(Ordering::SeqCst));
     }
 }

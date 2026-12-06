@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Provision an ephemeral `large` gboat cloud sandbox by round-robining across
-# the warm rustkube-dev-v10-{a,b,c} snapshot trio (with automatic retry on
-# rate-limit/clone errors and bare fallback if all snapshots fail).
+# the warm rustkube-dev-v10-* snapshots (with immediate failover on rate-limit/
+# clone errors and optional bare fallback unless --no-fallback is set).
 #
 # Prints ONLY the created sandbox ID on stdout (all diagnostics go to stderr)
 # so callers can run: ID=$(./scripts/gboat-new.sh)
@@ -11,7 +11,7 @@ GBOAT_TYPE="${GBOAT_TYPE:-large}"
 GBOAT_TTL="${GBOAT_TTL:-1200}"
 GBOAT_NAME="${GBOAT_NAME:-}"
 GBOAT_WAIT_TIMEOUT="${GBOAT_WAIT_TIMEOUT:-300}"
-GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v10-a rustkube-dev-v10-b rustkube-dev-v10-c}"
+GBOAT_SNAPSHOTS="${GBOAT_SNAPSHOTS:-rustkube-dev-v10-a rustkube-dev-v10-b rustkube-dev-v10-c rustkube-dev-v10-d rustkube-dev-v10-e rustkube-dev-v10-f rustkube-dev-v10-g rustkube-dev-v10-h}"
 GBOAT_NO_FALLBACK="${GBOAT_NO_FALLBACK:-0}"
 EXPLICIT_FROM=""
 

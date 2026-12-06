@@ -28,8 +28,8 @@ use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, controller_ref,
     is_already_exists, is_namespace_terminating, is_not_found, is_pod_active, is_pod_available,
-    is_pod_ready, is_pod_terminal, labels_contain, new_controller_ref, pod_from_template,
-    pod_ready_time, pods_to_delete, selector_matches, time_add_secs,
+    is_pod_ready, is_pod_terminal, labels_contain, new_controller_ref, object_ref,
+    pod_from_template, pod_ready_time, pods_to_delete, selector_matches, time_add_secs,
 };
 
 /// Upstream `BurstReplicas` (`500`): maximum creations/deletions per sync.
@@ -478,7 +478,16 @@ where
             .create_typed(&self.ctx.request, &pod, &CreateOptions::default())
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(created) => {
+                self.ctx.emit_event(
+                    "replicaset-controller",
+                    object_ref(rs),
+                    "Normal",
+                    "SuccessfulCreate",
+                    format!("Created pod: {}", created.metadata.name),
+                );
+                Ok(true)
+            }
             // Only the namespace-lifecycle `NamespaceTerminating` denial is a
             // terminal skip (no Pod will ever be observed). Every other 403
             // (ResourceQuota, RBAC, webhook) is a failure: it lowers the
@@ -536,11 +545,22 @@ where
                         &opts,
                     )
                     .await;
-                if let Err(e) = res {
-                    self.deletions
-                        .observe(&self.expectations, key, &pod.metadata.uid);
-                    if !is_not_found(&e) && first_err.is_none() {
-                        first_err = Some(e);
+                match res {
+                    Ok(_) => {
+                        self.ctx.emit_event(
+                            "replicaset-controller",
+                            object_ref(rs),
+                            "Normal",
+                            "SuccessfulDelete",
+                            format!("Deleted pod: {}", pod.metadata.name),
+                        );
+                    }
+                    Err(e) => {
+                        self.deletions
+                            .observe(&self.expectations, key, &pod.metadata.uid);
+                        if !is_not_found(&e) && first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }

@@ -15,17 +15,18 @@
 //!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
-//!   stripped from `ClusterRole/system:node`; `NodeScopedAuthorizer` permits
-//!   named `get` ONLY for objects referenced by a Pod bound to `<node-name>`.
+//!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
+//!   graph-backed Node authorizer permits named `get` ONLY for objects
+//!   referenced by a Pod bound to `<node-name>`. `storage.k8s.io`
+//!   `volumeattachments` are stripped likewise ([`crate::node_role`]): the
+//!   Node authorizer permits a named `get` ONLY of an attachment whose
+//!   `spec.nodeName` is `<node-name>`.
 
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rk_api_core::{PersistentVolumeClaim, Pod};
+use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
@@ -33,14 +34,17 @@ use rk_api_rbac::{
 use rk_apiserver::{Authorizer as ApiserverAuthorizer, AuthzAttributes, Decision as ApiDecision};
 use rk_authz::{
     Attributes, Authorizer as RbacTraitAuthorizer, AuthorizerChain, AuthorizerResult, AuthzRequest,
-    Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore,
-    Target, UserInfo, bootstrap as rbac_bootstrap,
+    Decision as RbacDecision, NodeAuthorizer, NodeGraph, NodeScope, RbacAuthorizer,
+    RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
-use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_NODES, Identity, NODE_USER_PREFIX};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
 use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
+use crate::node_graph::{
+    NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
+};
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -48,8 +52,13 @@ use crate::error::{ServerError, err_auth, err_storage};
 pub const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
 /// Marker payload written BEFORE Wave 1 of a genuinely fresh first boot.
 pub const MARKER_IN_PROGRESS: &[u8] = b"in-progress";
-/// Marker payload written ONLY AFTER Waves 1-3 completed cleanly.
+/// Marker payload of a store whose bootstrap completed under v2 (before the
+/// v3 `system:node` ServiceAccount narrowing): planned as
+/// [`BootstrapPlan::MigrateV3`].
 pub const MARKER_V2_COMPLETE: &[u8] = b"v2-complete";
+/// Marker payload written ONLY AFTER Waves 1-3 (or a migration) completed
+/// cleanly under the current bootstrap version.
+pub const MARKER_V3_COMPLETE: &[u8] = b"v3-complete";
 /// Marker payload persisted BEFORE any HTTPS accept whenever startup plans
 /// [`BootstrapPlan::UpgradePreMarker`], so a restart after the admin deleted
 /// the LAST (e.g. corrupt) RBAC entry but before `"v2-complete"` committed
@@ -60,16 +69,23 @@ pub const MARKER_UPGRADE_PENDING: &[u8] = b"v2-upgrade-pending";
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
 /// Current durable bootstrap version (v2 adds the private marker + narrowed
 /// `system:node` stripping `persistentvolumeclaims/status` and dedicated
-/// internal component roles).
-pub const CURRENT_BOOTSTRAP_VERSION: u32 = 2;
+/// internal component roles; v3 additionally narrows the R1 default
+/// `get serviceaccounts` / `create serviceaccounts/token` grants of
+/// `system:node`, now scoped by the Node authorizer graph).
+pub const CURRENT_BOOTSTRAP_VERSION: u32 = 3;
 
 /// Parsed server-private bootstrap marker ([`KEY_BOOTSTRAP_MARKER`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapMarker {
     /// `"in-progress"`: a fresh first boot started but never committed completion.
     InProgress,
-    /// `"v2-complete"` (or legacy `bootstrap-version=<v >= 2>`): Waves 1-3 completed.
+    /// `"v3-complete"` (or legacy `bootstrap-version=<v >= 3>`): Waves 1-3
+    /// completed under the current version.
     Complete,
+    /// `"v2-complete"` (or legacy `bootstrap-version=2`): completed under v2,
+    /// whose `ClusterRole/system:node` may still carry the R1 default
+    /// unrestricted ServiceAccount grants ([`BootstrapPlan::MigrateV3`]).
+    CompleteV2,
     /// `"v2-upgrade-pending"`: a pre-marker upgrade was planned but never
     /// committed `"v2-complete"` (always [`BootstrapPlan::UpgradePreMarker`],
     /// even once zero RBAC objects remain persisted).
@@ -99,6 +115,11 @@ pub enum BootstrapPlan {
     /// Bootstrap already completed: skip recreating any RBAC (preserves all
     /// admin deletions); namespaces / SAs / Service still reconciled.
     Steady,
+    /// Completed under v2: everything [`BootstrapPlan::Steady`] does, plus
+    /// the versioned v3 migration narrowing the R1 default ServiceAccount
+    /// rules of the persisted `ClusterRole/system:node` in place (see
+    /// [`narrow_r1_service_account_rules`]), then commit `"v3-complete"`.
+    MigrateV3,
 }
 
 impl BootstrapPlan {
@@ -108,6 +129,7 @@ impl BootstrapPlan {
     pub const fn decide(marker: Option<BootstrapMarker>, persisted_rbac_objects: usize) -> Self {
         match marker {
             Some(BootstrapMarker::Complete) => Self::Steady,
+            Some(BootstrapMarker::CompleteV2) => Self::MigrateV3,
             Some(BootstrapMarker::InProgress) => Self::Full,
             None if persisted_rbac_objects == 0 => Self::Full,
             Some(BootstrapMarker::UpgradePending | BootstrapMarker::Legacy) | None => {
@@ -128,16 +150,20 @@ pub fn encode_legacy_bootstrap_marker(version: u32) -> Vec<u8> {
 ///
 /// `"in-progress"` -> [`BootstrapMarker::InProgress`];
 /// `"v2-upgrade-pending"` -> [`BootstrapMarker::UpgradePending`];
-/// `"v2-complete"` or a legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
-/// [`BootstrapMarker::Complete`]; anything else -> [`BootstrapMarker::Legacy`].
+/// `"v3-complete"` or a legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
+/// [`BootstrapMarker::Complete`]; `"v2-complete"` or `bootstrap-version=2` ->
+/// [`BootstrapMarker::CompleteV2`]; anything else -> [`BootstrapMarker::Legacy`].
 #[must_use]
 pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
     let trimmed = raw.trim_ascii();
     if trimmed == MARKER_IN_PROGRESS {
         return BootstrapMarker::InProgress;
     }
-    if trimmed == MARKER_V2_COMPLETE {
+    if trimmed == MARKER_V3_COMPLETE {
         return BootstrapMarker::Complete;
+    }
+    if trimmed == MARKER_V2_COMPLETE {
+        return BootstrapMarker::CompleteV2;
     }
     if trimmed == MARKER_UPGRADE_PENDING {
         return BootstrapMarker::UpgradePending;
@@ -149,13 +175,14 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
         .and_then(|v| v.parse::<u32>().ok());
     match legacy {
         Some(v) if v >= CURRENT_BOOTSTRAP_VERSION => BootstrapMarker::Complete,
+        Some(2) => BootstrapMarker::CompleteV2,
         _ => BootstrapMarker::Legacy,
     }
 }
 
 /// Persists `payload` ([`MARKER_IN_PROGRESS`] / [`MARKER_UPGRADE_PENDING`] /
-/// [`MARKER_V2_COMPLETE`]) as an unconditional put (so `"v2-complete"`
-/// cleanly overwrites `"v2-upgrade-pending"`)
+/// [`MARKER_V3_COMPLETE`]) as an unconditional put (so `"v3-complete"`
+/// cleanly overwrites `"v2-upgrade-pending"` / `"v2-complete"`)
 /// directly in `RaftStore` under [`KEY_BOOTSTRAP_MARKER`] (outside all
 /// Kubernetes API resource prefixes).
 ///
@@ -170,6 +197,166 @@ pub async fn write_bootstrap_marker(store: &RaftStore, payload: &[u8]) -> Result
         TxnOutcome::Committed { .. } => Ok(()),
         TxnOutcome::Conflict { .. } => Err(err_storage(
             "unexpected conflict writing internal bootstrap marker",
+        )),
+    }
+}
+
+/// Server-private key recording one-time RBAC migrations applied to clusters
+/// bootstrapped by an older server (outside all Kubernetes API prefixes).
+pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-migration";
+/// Migration marker: `ClusterRole` + `ClusterRoleBinding`
+/// `system:rk-controller-manager` were granted once. Present ⇒ never granted
+/// again, so an admin who later deletes or narrows them keeps that decision.
+pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
+/// Migration marker: on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
+/// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
+/// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
+/// -> current store must still be checked once; administrator deletions and
+/// customisations are preserved either way.
+pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Migration marker: on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// an **exact** v4 controller-manager `ClusterRole`
+/// ([`crate::rbac_migration::controller_manager_rules_v4`]) was upgraded in place to the
+/// role that also covers the Job controller (`batch` `jobs/status`), which
+/// the server runs since `batch/v1` Jobs are served. Administrator deletions
+/// and customisations are preserved, as before.
+pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
+/// Migration marker: on top of
+/// [`MIGRATION_V5_CONTROLLER_MANAGER`], the garbage collector and the
+/// Namespace controller were granted their own upstream-shaped roles
+/// ([`garbage_collector_cluster_role`],
+/// [`namespace_controller_cluster_role`]) once.
+pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V6_CONTROLLER_IDENTITIES`], the storage-protection controllers
+/// (`pvc-protection`, `pv-protection`, `volumeattributesclass-protection`)
+/// were granted their own narrowly scoped, revocable role
+/// ([`storage_protection_cluster_role`]) once. The ordered table of all
+/// migrations is [`crate::rbac_migration::MIGRATIONS`].
+pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
+/// Server-private key recording the one-time kubelet-client RBAC binding
+/// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
+/// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
+pub const KEY_KUBELET_CLIENT_RBAC_MIGRATION: &[u8] =
+    b"/registry/rustkube.internal/single-node-kubelet-client-rbac-migration";
+/// Migration marker payload: `ClusterRoleBinding/kubeadm:apiserver-kubelet-client`
+/// was granted once; subsequent restarts preserve admin deletions.
+pub const MIGRATION_V1_KUBELET_CLIENT: &[u8] = b"v1-kubelet-client";
+
+/// Reads [`KEY_KUBELET_CLIENT_RBAC_MIGRATION`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_kubelet_client_migration_marker(
+    store: &RaftStore,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_KUBELET_CLIENT_RBAC_MIGRATION, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read kubelet-client RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_KUBELET_CLIENT_RBAC_MIGRATION`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_kubelet_client_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_KUBELET_CLIENT_RBAC_MIGRATION,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write kubelet-client RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing kubelet-client RBAC migration marker",
+        )),
+    }
+}
+
+/// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_RBAC_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_rbac_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(KEY_RBAC_MIGRATION_MARKER, payload.to_vec()))
+        .await
+        .map_err(|e| err_storage(format!("write RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing RBAC migration marker",
+        )),
+    }
+}
+
+/// Server-private key recording one-time upgrade migrations of
+/// `ClusterRole/system:rk-bootstrap` (outside all Kubernetes API prefixes).
+pub const KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-bootstrap-rbac-migration";
+/// Migration marker: R1-era (`711527bc`) `endpoints` and
+/// `scheduling.k8s.io/priorityclasses` grants were stripped once from
+/// `ClusterRole/system:rk-bootstrap` (while preserving unrelated administrator
+/// edits and deletions). Present ⇒ never re-applied on subsequent restarts.
+pub const MIGRATION_V1_BOOTSTRAP_ROLE_NARROW: &[u8] = b"v1-narrow-endpoints-priorityclasses";
+
+/// Reads [`KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_bootstrap_rbac_migration_marker(
+    store: &RaftStore,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read bootstrap RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_bootstrap_rbac_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write bootstrap RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing bootstrap RBAC migration marker",
         )),
     }
 }
@@ -194,12 +381,37 @@ pub const USER_BOOTSTRAP: &str = "system:rk-bootstrap";
 /// ClusterRole / ClusterRoleBinding name for the cluster bootstrapper.
 pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 
+/// Username of the in-process Phase-1 core controller manager (never in `system:masters`).
+pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
+pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// Username the in-process garbage collector acts as (upstream runs it as
+/// the `generic-garbage-collector` service account bound to the role of the
+/// same name).
+pub const USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
+pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// Username the in-process Namespace controller acts as.
+pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
+pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
+
+/// `CN` of the unprivileged client certificate the API server presents to kubelets
+/// (upstream kubeadm `certlist.go:320`, never in `system:masters`).
+pub const USER_APISERVER_KUBELET_CLIENT: &str = "kube-apiserver-kubelet-client";
+/// Built-in upstream ClusterRole granting kubelet API access (`nodes/proxy`, etc.).
+pub const ROLE_KUBELET_API_ADMIN: &str = "system:kubelet-api-admin";
+/// Upstream kubeadm ClusterRoleBinding (`tlsbootstrap.go:138`) binding
+/// [`USER_APISERVER_KUBELET_CLIENT`] to [`ROLE_KUBELET_API_ADMIN`].
+pub const BINDING_APISERVER_KUBELET_CLIENT: &str = "kubeadm:apiserver-kubelet-client";
+
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
 pub(crate) const PREFIX_ROLES: &[u8] = b"/registry/roles/";
 pub(crate) const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
-const PREFIX_PODS: &str = "/registry/pods/";
-const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
 
 const SNAPSHOT_MAX_RETRIES: usize = 8;
 
@@ -225,6 +437,26 @@ pub fn node_controller_identity() -> Identity {
 #[must_use]
 pub fn serviceaccount_controller_identity() -> Identity {
     Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process core controller manager.
+#[must_use]
+pub fn controller_manager_identity() -> Identity {
+    Identity::new(USER_CONTROLLER_MANAGER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process garbage collector
+/// ([`garbage_collector_cluster_role`]).
+#[must_use]
+pub fn garbage_collector_identity() -> Identity {
+    Identity::new(USER_GARBAGE_COLLECTOR).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process Namespace controller
+/// ([`namespace_controller_cluster_role`]).
+#[must_use]
+pub fn namespace_controller_identity() -> Identity {
+    Identity::new(USER_NAMESPACE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -403,6 +635,17 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
         ]),
         aggregation_rule: None,
     }
@@ -414,17 +657,430 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_BOOTSTRAP, USER_BOOTSTRAP)
 }
 
+/// The `rk-controller-manager` controllers `rustkube-server-single` runs
+/// in-process. `ServiceAccount` is deliberately absent: the server's own
+/// default-ServiceAccount controller is the single owner of `default`
+/// ServiceAccounts (it applies `--no-automount-default-sa-token`
+/// consistently; two racing creators would not).
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
+    rk_controller_manager::ControllerName::ReplicaSet,
+    rk_controller_manager::ControllerName::Deployment,
+    rk_controller_manager::ControllerName::EndpointSlice,
+    rk_controller_manager::ControllerName::Namespace,
+    rk_controller_manager::ControllerName::RootCaPublisher,
+    rk_controller_manager::ControllerName::GarbageCollector,
+    rk_controller_manager::ControllerName::Job,
+];
+
+/// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
+/// (the only `create` grants): ReplicaSet / Job → pods, Deployment → replicasets,
+/// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
+/// configmaps, every controller → events.
+pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
+    ("", "configmaps"),
+    ("", "events"),
+    ("", "pods"),
+    ("apps", "replicasets"),
+    ("discovery.k8s.io", "endpointslices"),
+    ("events.k8s.io", "events"),
+];
+
+/// Status / finalize subresources [`CORE_CONTROLLERS`] write.
+pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
+    ("", "namespaces/finalize"),
+    ("", "namespaces/status"),
+    ("apps", "deployments/status"),
+    ("apps", "replicasets/status"),
+    ("batch", "jobs/status"),
+];
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Returns the least-privilege `ClusterRole` for the in-process core
+/// controller manager, derived from exactly what [`CORE_CONTROLLERS`] do:
+///
+/// * **GarbageCollector** watches *every* registry kind
+///   ([`rk_controller_manager::registry::BUILTIN_RESOURCES`]: typed informers
+///   plus metadata monitors) and patches/updates/deletes dependents and
+///   owners: `get list watch patch update delete` on each.
+/// * **Namespace** empties a terminating namespace by `deletecollection`
+///   (then `list`) of every namespaced registry kind — including
+///   `podtemplates`, `secrets`, `roles` and `rolebindings` — and writes
+///   `namespaces/finalize` + `namespaces/status`.
+/// * RBAC objects are never created, updated or patched (no escalation
+///   surface): `roles`/`rolebindings` only add `delete`/`deletecollection`
+///   (namespace cleanup); cluster-scoped RBAC stays read-only.
+/// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
+///   cluster-wide `create` on jobs, networkpolicies, ...).
+/// * **Job** creates and deletes pods (covered above) and writes
+///   `jobs/status`.
+#[must_use]
+pub fn controller_manager_cluster_role() -> ClusterRole {
+    derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES)
+}
+
+fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> ClusterRole {
+    const RBAC: &str = "rbac.authorization.k8s.io";
+    let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
+    let mut rbac_ns = Vec::new();
+    let mut rbac_cluster = Vec::new();
+    for &(group, _version, resource, _kind, namespaced) in
+        rk_controller_manager::registry::BUILTIN_RESOURCES
+    {
+        if group == RBAC {
+            if namespaced {
+                rbac_ns.push(resource);
+            } else {
+                rbac_cluster.push(resource);
+            }
+            continue;
+        }
+        let e = by_group.entry(group).or_default();
+        if namespaced {
+            e.0.push(resource);
+        } else {
+            e.1.push(resource);
+        }
+    }
+    let rule = |verbs: &[&str], group: &str, resources: Vec<&str>| PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: vec![group.to_owned()],
+        resources: {
+            let mut r = strs(&resources);
+            r.sort();
+            r.dedup();
+            r
+        },
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    const GC: &[&str] = &["delete", "get", "list", "patch", "update", "watch"];
+    const GC_NS: &[&str] = &[
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch",
+    ];
+    let mut rules = Vec::new();
+    for (group, (namespaced, cluster)) in by_group {
+        if !namespaced.is_empty() {
+            rules.push(rule(GC_NS, group, namespaced));
+        }
+        if !cluster.is_empty() {
+            rules.push(rule(GC, group, cluster));
+        }
+    }
+    rules.push(rule(
+        &["delete", "deletecollection", "get", "list", "watch"],
+        RBAC,
+        rbac_ns,
+    ));
+    rules.push(rule(&["get", "list", "watch"], RBAC, rbac_cluster));
+    let mut creates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(g, r) in CONTROLLER_MANAGER_CREATES {
+        creates.entry(g).or_default().push(r);
+    }
+    for (g, rs) in creates {
+        rules.push(rule(&["create"], g, rs));
+    }
+    let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(g, r) in subresources {
+        subs.entry(g).or_default().push(r);
+    }
+    for (g, rs) in subs {
+        rules.push(rule(&["patch", "update"], g, rs));
+    }
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(rules),
+        aggregation_rule: None,
+    }
+}
+
+/// The **exact** `ClusterRole/system:rk-controller-manager` the first
+/// coredns-stock release (`127db85`, "R1") created: broad `create`/`delete`
+/// grants on every resource it touched and none of the namespace-cleanup
+/// grants the least-privilege [`controller_manager_cluster_role`] carries.
+/// Frozen here only so the one-time migration can recognise an untouched R1
+/// role (rules equal **exactly**) and replace it in place; any other rule
+/// set is an administrator's decision and is preserved.
+#[must_use]
+pub fn controller_manager_cluster_role_r1() -> ClusterRole {
+    let all_verbs = || {
+        Some(vec![
+            "create".to_owned(),
+            "delete".to_owned(),
+            "get".to_owned(),
+            "list".to_owned(),
+            "patch".to_owned(),
+            "update".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    let read_verbs = || {
+        Some(vec![
+            "get".to_owned(),
+            "list".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "configmaps".to_owned(),
+                    "endpoints".to_owned(),
+                    "events".to_owned(),
+                    "namespaces".to_owned(),
+                    "namespaces/finalize".to_owned(),
+                    "namespaces/status".to_owned(),
+                    "persistentvolumeclaims".to_owned(),
+                    "pods".to_owned(),
+                    "pods/status".to_owned(),
+                    "replicationcontrollers".to_owned(),
+                    "serviceaccounts".to_owned(),
+                    "services".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read_verbs(),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "limitranges".to_owned(),
+                    "nodes".to_owned(),
+                    "persistentvolumes".to_owned(),
+                    "resourcequotas".to_owned(),
+                    "secrets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec!["apps".to_owned()],
+                resources: vec![
+                    "controllerrevisions".to_owned(),
+                    "daemonsets".to_owned(),
+                    "deployments".to_owned(),
+                    "deployments/status".to_owned(),
+                    "replicasets".to_owned(),
+                    "replicasets/status".to_owned(),
+                    "statefulsets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: all_verbs(),
+                api_groups: vec![
+                    "batch".to_owned(),
+                    "coordination.k8s.io".to_owned(),
+                    "events.k8s.io".to_owned(),
+                    "networking.k8s.io".to_owned(),
+                    "policy".to_owned(),
+                ],
+                resources: vec![
+                    "cronjobs".to_owned(),
+                    "events".to_owned(),
+                    "ingresses".to_owned(),
+                    "jobs".to_owned(),
+                    "leases".to_owned(),
+                    "networkpolicies".to_owned(),
+                    "poddisruptionbudgets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read_verbs(),
+                api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+                resources: vec![
+                    "clusterrolebindings".to_owned(),
+                    "clusterroles".to_owned(),
+                    "rolebindings".to_owned(),
+                    "roles".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding `User("system:rk-controller-manager")`.
+#[must_use]
+pub fn controller_manager_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_CONTROLLER_MANAGER, USER_CONTROLLER_MANAGER)
+}
+
+fn wildcard_rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyRule {
+    PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: strs(groups),
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+/// `ClusterRole/system:controller:generic-garbage-collector`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "patch", "update", "delete").Groups("*").Resources("*")
+/// eventsRule() = NewRule("create", "update", "patch").Groups("", "events.k8s.io").Resources("events")
+/// ```
+///
+/// (stored with sorted verbs, as `RuleOrDie` does — byte for byte upstream's
+/// `testdata/controller-roles.yaml`).
+///
+/// The collector lists and watches EVERY served resource (custom resources
+/// included), reads owners and patches or deletes dependents; a narrower
+/// role would leave dependents of kinds it cannot see behind.
+#[must_use]
+pub fn garbage_collector_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_GARBAGE_COLLECTOR),
+        rules: Some(vec![
+            wildcard_rule(
+                &["delete", "get", "list", "patch", "update", "watch"],
+                &["*"],
+                &["*"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`garbage_collector_cluster_role`] to [`USER_GARBAGE_COLLECTOR`].
+#[must_use]
+pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_GARBAGE_COLLECTOR, USER_GARBAGE_COLLECTOR)
+}
+
+/// `ClusterRole/system:controller:namespace-controller`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "delete").Groups("").Resources("namespaces")
+/// NewRule("update").Groups("").Resources("namespaces/finalize", "namespaces/status")
+/// NewRule("get", "list", "watch", "delete", "deletecollection").Groups("*").Resources("*")
+/// ```
+///
+/// The controller empties a terminating namespace of EVERY namespaced
+/// resource the server serves, custom resources included.
+#[must_use]
+pub fn namespace_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NAMESPACE_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
+            wildcard_rule(
+                &["update"],
+                &[""],
+                &["namespaces/finalize", "namespaces/status"],
+            ),
+            wildcard_rule(
+                &["delete", "deletecollection", "get", "list", "watch"],
+                &["*"],
+                &["*"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`namespace_controller_cluster_role`] to
+/// [`USER_NAMESPACE_CONTROLLER`].
+#[must_use]
+pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+}
+
+/// Narrowly scoped, revocable `ClusterRole` for the in-process
+/// storage-object-in-use protection controllers (`pvc-protection`,
+/// `pv-protection`, `volumeattributesclass-protection`): grants ONLY the verbs
+/// required by upstream's storage protection controllers.
+#[must_use]
+pub fn storage_protection_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_STORAGE_PROTECTION),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &[""],
+                &["persistentvolumeclaims", "persistentvolumes"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &["storage.k8s.io"],
+                &["volumeattributesclasses"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`storage_protection_cluster_role`] to
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+#[must_use]
+pub fn storage_protection_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_STORAGE_PROTECTION,
+        crate::storage_protection::STORAGE_PROTECTION_USER,
+    )
+}
+
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
         base,
-        "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+        "secrets"
+            | "configmaps"
+            | "persistentvolumeclaims"
+            | "persistentvolumes"
+            | "serviceaccounts"
     )
 }
 
 /// Strips unrestricted core-group `secrets`, `configmaps`,
-/// `persistentvolumeclaims`, `persistentvolumes` (and every `<resource>/*`
-/// subresource) from `rules` IN PLACE, dropping rules left with neither
+/// `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (and every `<resource>/*`
+/// subresource) and `storage.k8s.io` `volumeattachments` (see
+/// [`crate::node_role`]) from `rules` IN PLACE, dropping rules left with neither
 /// `resources` nor `nonResourceURLs`. Every other (possibly admin-edited) rule
 /// is preserved verbatim, so narrowing a persisted `ClusterRole/system:node`
 /// never restores an admin-revoked grant.
@@ -434,15 +1090,150 @@ pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
             rule.resources
                 .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
         }
+        if rule
+            .api_groups
+            .iter()
+            .any(|g| g == crate::node_role::STORAGE_GROUP)
+        {
+            rule.resources
+                .retain(|r| !crate::node_role::is_volume_attachment_resource(r.as_str()));
+        }
     }
     rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+}
+
+/// The R1 (`v2-complete`) default `ClusterRole/system:node` rules granting
+/// ServiceAccount access to EVERY ServiceAccount: `get serviceaccounts`
+/// (`KubeletServiceAccountTokenForCredentialProviders`) and `create
+/// serviceaccounts/token`. Both are now scoped by the Node authorizer graph.
+#[must_use]
+pub fn r1_service_account_rules() -> [PolicyRule; 2] {
+    let rule = |verb: &str, resource: &str| PolicyRule {
+        verbs: Some(vec![verb.to_owned()]),
+        api_groups: vec![String::new()],
+        resources: vec![resource.to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    [
+        rule("get", "serviceaccounts"),
+        rule("create", "serviceaccounts/token"),
+    ]
+}
+
+/// v3 migration: removes from `rules` IN PLACE every rule EXACTLY equal to
+/// one of the R1 defaults ([`r1_service_account_rules`]); every other
+/// (possibly admin-edited, including an admin-widened ServiceAccount) rule
+/// is kept verbatim. Returns `true` when anything was removed.
+pub fn narrow_r1_service_account_rules(rules: &mut Vec<PolicyRule>) -> bool {
+    let r1 = r1_service_account_rules();
+    let before = rules.len();
+    rules.retain(|r| !r1.contains(r));
+    rules.len() != before
+}
+
+/// Verbs granted by R1 (`711527bc`) on `endpoints` / `priorityclasses` that the
+/// one-shot upgrade migration strips while preserving any admin-added verbs.
+const R1_BOOTSTRAP_STRIPPED_VERBS: &[&str] = &["create", "get", "update"];
+
+fn strip_r1_rule_target(
+    rules: &mut Vec<PolicyRule>,
+    target_group: &str,
+    target_resource: &str,
+    stripped_verbs: &[&str],
+) -> bool {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules.drain(..) {
+        let matches = rule.resource_names.is_empty()
+            && rule.non_resource_urls.is_empty()
+            && rule.api_groups.iter().any(|g| g == target_group)
+            && rule.resources.iter().any(|r| r == target_resource)
+            && rule
+                .verbs
+                .as_deref()
+                .is_some_and(|vs| vs.iter().any(|v| stripped_verbs.contains(&v.as_str())));
+        if !matches {
+            out.push(rule);
+            continue;
+        }
+        changed = true;
+        let other_groups: Vec<String> = rule
+            .api_groups
+            .iter()
+            .filter(|g| g.as_str() != target_group)
+            .cloned()
+            .collect();
+        let other_resources: Vec<String> = rule
+            .resources
+            .iter()
+            .filter(|r| r.as_str() != target_resource)
+            .cloned()
+            .collect();
+        let extra_verbs: Vec<String> = rule
+            .verbs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|v| !stripped_verbs.contains(&v.as_str()))
+            .cloned()
+            .collect();
+        if !other_groups.is_empty() {
+            out.push(PolicyRule {
+                verbs: rule.verbs.clone(),
+                api_groups: other_groups,
+                resources: rule.resources.clone(),
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+        if !other_resources.is_empty() {
+            out.push(PolicyRule {
+                verbs: rule.verbs.clone(),
+                api_groups: vec![target_group.to_owned()],
+                resources: other_resources,
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+        if !extra_verbs.is_empty() {
+            out.push(PolicyRule {
+                verbs: Some(extra_verbs),
+                api_groups: vec![target_group.to_owned()],
+                resources: vec![target_resource.to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+    }
+    *rules = out;
+    changed
+}
+
+/// One-shot R1-to-R2 upgrade migration for `ClusterRole/system:rk-bootstrap`:
+/// strips ONLY `create`/`get`/`update` on core `endpoints` and
+/// `scheduling.k8s.io/priorityclasses` (splitting any mixed rule so unrelated
+/// `apiGroups`, other `resources` such as `services`, and extra admin-added
+/// verbs such as `list` are preserved verbatim, and leaving `resourceNames`-
+/// or `nonResourceURLs`-scoped rules untouched).
+///
+/// Returns `true` if `rules` was modified.
+pub fn strip_r1_bootstrap_role_grants(rules: &mut Vec<PolicyRule>) -> bool {
+    let ep_changed = strip_r1_rule_target(rules, "", "endpoints", R1_BOOTSTRAP_STRIPPED_VERBS);
+    let pc_changed = strip_r1_rule_target(
+        rules,
+        "scheduling.k8s.io",
+        "priorityclasses",
+        R1_BOOTSTRAP_STRIPPED_VERBS,
+    );
+    ep_changed || pc_changed
 }
 
 /// Returns the bootstrap `ClusterRole`s with:
 /// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
 ///   `persistentvolumes` rules (including all `<resource>/*` subresources such
 ///   as `persistentvolumeclaims/status`) stripped from `system:node` (enforced
-///   instead by [`NodeScopedAuthorizer`] per Pod binding);
+///   instead by the graph-backed Node authorizer per Pod binding);
 /// * dedicated least-privilege roles for `system:controller:node-controller`,
 ///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
 ///   and `system:rk-bootstrap`.
@@ -461,6 +1252,31 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
     roles
+}
+
+/// Upstream kubeadm `ClusterRoleBinding/kubeadm:apiserver-kubelet-client`
+/// granting `User("kube-apiserver-kubelet-client")` the built-in
+/// `ClusterRole/system:kubelet-api-admin` (including `get nodes/proxy`).
+#[must_use]
+pub fn apiserver_kubelet_client_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: BINDING_APISERVER_KUBELET_CLIENT.to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: USER_APISERVER_KUBELET_CLIENT.to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: ROLE_KUBELET_API_ADMIN.to_owned(),
+        },
+    }
 }
 
 /// Returns the bootstrap `ClusterRoleBinding`s with `system:node` scoped to
@@ -484,6 +1300,7 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(sa_controller_cluster_role_binding());
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
+    bindings.push(apiserver_kubelet_client_cluster_role_binding());
     bindings
 }
 
@@ -555,9 +1372,28 @@ impl BootstrapPhaseAuthorizer {
             return false;
         }
         match (res.group, res.resource, attrs.request.verb) {
-            ("", "services", "create" | "get" | "update") => {
+            ("", "services" | "endpoints", "create")
+            | ("discovery.k8s.io", "endpointslices", "create") => {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
+            }
+            ("", "services" | "endpoints", "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => {
+                attrs.request.namespace == "default" && res.name == "kubernetes"
+            }
+            // The two system PriorityClasses (created when absent).
+            ("scheduling.k8s.io", "priorityclasses", "create") => {
+                attrs.request.namespace.is_empty()
+                    && (res.name.is_empty()
+                        || rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
+                            .iter()
+                            .any(|(n, _)| *n == res.name))
+            }
+            ("scheduling.k8s.io", "priorityclasses", "get") => {
+                attrs.request.namespace.is_empty()
+                    && rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
+                        .iter()
+                        .any(|(n, _)| *n == res.name)
             }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
@@ -593,277 +1429,135 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
     }
 }
 
-/// Node-scoped authorizer (upstream `Node` authorizer graph semantics):
-/// allows ONLY the active configured node (`system:node:<local_node_name>`
-/// carrying group `system:nodes`) to:
-/// * `get` a named `Secret`, `ConfigMap`, `PersistentVolumeClaim`, or bound
-///   `PersistentVolume` ONLY when a live `Pod` scheduled on `<local_node_name>`
-///   (`spec.nodeName == <local_node_name>`) references it;
-/// * `get` / `update` / `patch` `persistentvolumeclaims/status` ONLY for a PVC
-///   referenced by a live `Pod` scheduled on `<local_node_name>`.
-///
-/// Never allows `list` or `watch` on Secrets/ConfigMaps/PVCs/PVs, never allows
-/// stale/renamed node identities or callers missing group `system:nodes`, and
-/// never allows reading objects unreferenced by Pods on `<local_node_name>`.
-struct NodeScopedAuthorizer {
-    store: RaftStore,
-    local_node_name: String,
-}
-
-fn poll_ready_sync<F: Future>(fut: F) -> Option<F::Output> {
-    let mut fut = core::pin::pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    match Pin::as_mut(&mut fut).poll(&mut cx) {
-        Poll::Ready(out) => Some(out),
-        Poll::Pending => None,
-    }
-}
-
-fn pod_references_secret(pod: &Pod, name: &str) -> bool {
-    if pod.spec.image_pull_secrets.iter().any(|s| s.name == name) {
-        return true;
-    }
-    for vol in &pod.spec.volumes {
-        let src = &vol.volume_source;
-        if src.secret.as_ref().is_some_and(|s| s.secret_name == name) {
-            return true;
-        }
-        if let Some(proj) = &src.projected {
-            if proj.sources.iter().flatten().any(|p| {
-                p.secret
-                    .as_ref()
-                    .is_some_and(|s| s.local_object_reference.name == name)
-            }) {
-                return true;
-            }
-        }
-    }
-    let containers = pod
-        .spec
-        .init_containers
-        .iter()
-        .chain(pod.spec.containers.iter().flatten());
-    for c in containers {
-        if c.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.secret_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if c.env_from.iter().any(|ef| {
-            ef.secret_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    for ec in &pod.spec.ephemeral_containers {
-        let common = &ec.ephemeral_container_common;
-        if common.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.secret_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if common.env_from.iter().any(|ef| {
-            ef.secret_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn pod_references_configmap(pod: &Pod, name: &str) -> bool {
-    for vol in &pod.spec.volumes {
-        let src = &vol.volume_source;
-        if src
-            .config_map
-            .as_ref()
-            .is_some_and(|cm| cm.local_object_reference.name == name)
-        {
-            return true;
-        }
-        if let Some(proj) = &src.projected {
-            if proj.sources.iter().flatten().any(|p| {
-                p.config_map
-                    .as_ref()
-                    .is_some_and(|cm| cm.local_object_reference.name == name)
-            }) {
-                return true;
-            }
-        }
-    }
-    let containers = pod
-        .spec
-        .init_containers
-        .iter()
-        .chain(pod.spec.containers.iter().flatten());
-    for c in containers {
-        if c.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.config_map_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if c.env_from.iter().any(|ef| {
-            ef.config_map_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    for ec in &pod.spec.ephemeral_containers {
-        let common = &ec.ephemeral_container_common;
-        if common.env.iter().any(|e| {
-            e.value_from
-                .as_ref()
-                .and_then(|vf| vf.config_map_key_ref.as_ref())
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-        if common.env_from.iter().any(|ef| {
-            ef.config_map_ref
-                .as_ref()
-                .is_some_and(|r| r.local_object_reference.name == name)
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn pod_references_pvc(pod: &Pod, claim_name: &str) -> bool {
-    pod.spec.volumes.iter().any(|v| {
-        v.volume_source
-            .persistent_volume_claim
-            .as_ref()
-            .is_some_and(|pvc| pvc.claim_name == claim_name)
-    })
-}
-
-fn pod_is_terminal(pod: &Pod) -> bool {
-    matches!(pod.status.phase.as_str(), "Succeeded" | "Failed")
-}
-
-fn list_all_sync<T>(store: &RaftStore, prefix: &[u8]) -> Vec<T>
-where
-    T: rk_api_meta::schema::Message + Default,
-{
-    let mut out = Vec::new();
-    let mut start_after: Option<Vec<u8>> = None;
+/// Authoritative single-snapshot Node-graph evaluation (the lag fallback of
+/// [`GraphNodeAuthorizer`]): ONE MVCC snapshot of the store is read, the
+/// Pods bound to the caller's node (plus every PVC / PV when the request can
+/// reach a PV or a PV's CSI secret) are fed into a throw-away [`NodeGraph`],
+/// and the very same [`NodeAuthorizer`] rules are evaluated over it. Edge
+/// parity with the live graph is therefore by construction: Secrets,
+/// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
+/// node-side CSI Secrets and ServiceAccounts (`get` and `token`). A
+/// `volumeattachments` request reads only the VolumeAttachments
+/// (`attachments`): their edge to a node does not depend on Pods.
+fn snapshot_graph(
+    store: &RaftStore,
+    node: &str,
+    namespace: &str,
+    all_ns: bool,
+    attachments: bool,
+) -> NodeGraph {
+    let snap = store.mvcc().snapshot();
+    let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
-    loop {
-        let Some(Ok(page)) =
-            poll_ready_sync(store.list_page(prefix, start_after.as_deref(), 256, None))
-        else {
-            return out;
-        };
-        for entry in &page.entries {
-            if let Ok(obj) = rk_wire::decode_protobuf::<T>(&entry.value, &opts) {
-                out.push(obj);
+    if attachments {
+        for e in snap.iter_prefix(PREFIX_VOLUME_ATTACHMENTS) {
+            if let Ok(va) =
+                rk_wire::decode_protobuf::<rk_api_storage::VolumeAttachment>(&e.value, &opts)
+            {
+                crate::node_graph::apply_volume_attachment(&graph, &va);
             }
         }
-        let Some(next) = page.continue_after else {
-            break;
-        };
-        start_after = Some(next.to_vec());
+        return graph;
     }
-    out
+    let ns_prefix;
+    let pods_prefix: &[u8] = if all_ns {
+        PREFIX_PODS
+    } else {
+        ns_prefix = [PREFIX_PODS, namespace.as_bytes(), b"/".as_slice()].concat();
+        &ns_prefix
+    };
+    for e in snap.iter_prefix(pods_prefix) {
+        if let Ok(pod) = rk_wire::decode_protobuf::<Pod>(&e.value, &opts) {
+            if pod.spec.node_name == node {
+                graph.upsert_pod(&pod);
+            }
+        }
+    }
+    if all_ns {
+        for e in snap.iter_prefix(PREFIX_PVCS) {
+            if let Ok(pvc) = rk_wire::decode_protobuf::<PersistentVolumeClaim>(&e.value, &opts) {
+                graph.upsert_pvc(&pvc);
+            }
+        }
+        for e in snap.iter_prefix(PREFIX_PVS) {
+            if let Ok(pv) = rk_wire::decode_protobuf::<PersistentVolume>(&e.value, &opts) {
+                graph.upsert_pv(&pv);
+            }
+        }
+    }
+    graph
 }
 
-impl NodeScopedAuthorizer {
-    fn check(&self, attrs: &Attributes<'_>) -> bool {
-        let Some(node_name) = attrs.request.user.name.strip_prefix(NODE_USER_PREFIX) else {
-            return false;
-        };
-        if node_name.is_empty()
-            || node_name != self.local_node_name
-            || !attrs
+/// The graph-backed Node authorizer ([`rk_authz::NodeAuthorizer`] over the
+/// store-fed [`NodeGraph`], see [`crate::node_graph`]).
+///
+/// A graph decision on a graph-gated object (Secrets, ConfigMaps, PVCs,
+/// PVs, ServiceAccounts, `serviceaccounts/token`,
+/// `persistentvolumeclaims/status`, VolumeAttachments) — **Allow as well as deny** — is used
+/// ONLY while the graph is provably current: it has applied every
+/// acknowledged Pod / PVC / PV write ([`NodeGraphFeed::is_current`], measured
+/// against the feeder's own watch, so unrelated writes such as Lease
+/// heartbeats never make it look stale). Otherwise (lag, relist, startup)
+/// the request is decided by [`snapshot_graph`] over one store snapshot, so
+/// deleting or re-binding a Pod revokes its node's access at the very next
+/// request and a freshly bound Pod's kubelet never sees a spurious `403`.
+struct GraphNodeAuthorizer {
+    node: NodeAuthorizer,
+    feed: Arc<NodeGraphFeed>,
+    store: RaftStore,
+}
+
+impl GraphNodeAuthorizer {
+    fn evaluate(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        let res = if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
+            let Target::Resource(r) = attrs.request.target else {
+                return AuthorizerResult::bare(RbacDecision::NoOpinion);
+            };
+            let node = attrs
                 .request
                 .user
-                .groups
-                .iter()
-                .any(|g| g == GROUP_SYSTEM_NODES)
-        {
-            return false;
-        }
-        let Target::Resource(res) = attrs.request.target else {
-            return false;
+                .name
+                .strip_prefix(NODE_USER_PREFIX)
+                .unwrap_or_default();
+            let all_ns = matches!(r.resource, "secrets" | "persistentvolumes");
+            let attachments = r.resource == "volumeattachments";
+            let graph = snapshot_graph(
+                &self.store,
+                node,
+                attrs.request.namespace,
+                all_ns,
+                attachments,
+            );
+            let mut res =
+                RbacTraitAuthorizer::explain(&self.node.with_graph(Arc::new(graph)), attrs);
+            if res.decision == RbacDecision::Allow {
+                "allowed by node resource graph authorizer".clone_into(&mut res.reason);
+            }
+            res
+        } else {
+            RbacTraitAuthorizer::explain(&self.node, attrs)
         };
-        if !res.group.is_empty() || res.name.is_empty() {
-            return false;
+        if res.decision == RbacDecision::Allow {
+            return AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: if res.reason.is_empty() {
+                    "allowed by node authorizer".to_owned()
+                } else {
+                    res.reason
+                },
+                error: String::new(),
+            };
         }
-        match (res.resource, res.subresource, attrs.request.verb) {
-            ("secrets" | "configmaps" | "persistentvolumeclaims", "", "get")
-            | ("persistentvolumeclaims", "status", "get" | "update" | "patch") => {
-                if attrs.request.namespace.is_empty() {
-                    return false;
-                }
-                let require_non_terminal =
-                    res.resource == "persistentvolumeclaims" && res.subresource == "status";
-                let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
-                let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
-                pods.iter().any(|pod| {
-                    pod.spec.node_name == self.local_node_name
-                        && (!require_non_terminal || !pod_is_terminal(pod))
-                        && match res.resource {
-                            "secrets" => pod_references_secret(pod, res.name),
-                            "configmaps" => pod_references_configmap(pod, res.name),
-                            "persistentvolumeclaims" => pod_references_pvc(pod, res.name),
-                            _ => false,
-                        }
-                })
-            }
-            ("persistentvolumes", "", "get") => {
-                let pods: Vec<Pod> = list_all_sync(&self.store, PREFIX_PODS.as_bytes());
-                let mut claims: BTreeSet<(String, String)> = BTreeSet::new();
-                for pod in &pods {
-                    if pod.spec.node_name != self.local_node_name {
-                        continue;
-                    }
-                    for v in &pod.spec.volumes {
-                        if let Some(pvc) = &v.volume_source.persistent_volume_claim {
-                            claims.insert((pod.metadata.namespace.clone(), pvc.claim_name.clone()));
-                        }
-                    }
-                }
-                let opts = rk_wire::DecodeOptions::default();
-                for (ns, claim) in claims {
-                    let key = format!("{PREFIX_PVCS}{ns}/{claim}");
-                    if let Some(Ok((Some(entry), _))) =
-                        poll_ready_sync(self.store.get(key.as_bytes(), None))
-                    {
-                        if let Ok(pvc) =
-                            rk_wire::decode_protobuf::<PersistentVolumeClaim>(&entry.value, &opts)
-                        {
-                            if pvc.spec.volume_name == res.name {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
+        res
     }
 }
 
-impl RbacTraitAuthorizer for NodeScopedAuthorizer {
+impl RbacTraitAuthorizer for GraphNodeAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
-        if self.check(attrs) {
+        if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
+            return self.evaluate(attrs).decision;
+        }
+        if RbacTraitAuthorizer::decide(&self.node, attrs) == RbacDecision::Allow {
             RbacDecision::Allow
         } else {
             RbacDecision::NoOpinion
@@ -871,10 +1565,137 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        if self.check(attrs) {
+        self.evaluate(attrs)
+    }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
+        // Upstream never registers the Node authorizer as a `RuleResolver`.
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// Username of the in-process CSR approver/signer.
+pub use rk_controller_manager::csr::CSR_CONTROLLER_USER;
+/// Username of the in-process agent-join EndpointSlice controller.
+pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
+
+/// Code-defined (never persisted, so never admin-deletable) grants of
+/// agent-join mode, mirroring upstream's `system:node-bootstrapper` and
+/// `system:controller:certificate-controller` bootstrap roles:
+/// * group `system:bootstrappers` may `create` `certificatesigningrequests`
+///   and `get` / `watch` them **by name** only (no cluster-wide `list` or
+///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
+/// * `system:controller:certificate-controller` may read / list / watch /
+///   delete (garbage collection) CSRs, update their `approval` and `status`
+///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
+///   (to refuse bootstrap requests for an existing node's identity), and
+///   `create` / `get` / `update` its durable node-identity claim
+///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
+/// * `system:controller:node-controller` may read the `kube-node-lease`
+///   Leases (Lease-age readiness of joined workers);
+/// * `system:controller:endpointslice-controller` holds upstream's
+///   `system:controller:endpointslice-controller` role: read / list / watch
+///   Services, Pods and Nodes, `update services/finalizers`, read / list /
+///   watch / create / update / delete EndpointSlices, and record Events.
+struct AgentJoinAuthorizer;
+
+impl AgentJoinAuthorizer {
+    fn allowed(attrs: &Attributes<'_>) -> bool {
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        let user = &attrs.request.user;
+        let verb = attrs.request.verb;
+        match (res.group, res.resource, res.subresource) {
+            ("certificates.k8s.io", "certificatesigningrequests", "") => {
+                let bootstrapper = user
+                    .groups
+                    .iter()
+                    .any(|g| g == rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS);
+                (bootstrapper
+                    && (verb == "create"
+                        || (matches!(verb, "get" | "watch") && !res.name.is_empty())))
+                    || (user.name == CSR_CONTROLLER_USER
+                        && matches!(verb, "get" | "list" | "watch" | "delete"))
+            }
+            ("", "services" | "pods" | "nodes", "")
+                if user.name == ENDPOINTSLICE_CONTROLLER_USER =>
+            {
+                matches!(verb, "get" | "list" | "watch")
+            }
+            ("", "services", "finalizers") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER && verb == "update"
+            }
+            ("discovery.k8s.io", "endpointslices", "") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(
+                        verb,
+                        "get" | "list" | "watch" | "create" | "update" | "patch" | "delete"
+                    )
+            }
+            ("" | "events.k8s.io", "events", "") => {
+                user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(verb, "create" | "update" | "patch")
+            }
+            ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
+            ("", "configmaps", "") => {
+                user.name == CSR_CONTROLLER_USER
+                    && attrs.request.namespace == rk_controller_manager::csr::CLAIM_NAMESPACE
+                    && match verb {
+                        // A create's name comes from the body (admission
+                        // has not run); claims are only ever created by name.
+                        "create" => {
+                            res.name.is_empty()
+                                || res
+                                    .name
+                                    .starts_with(rk_controller_manager::csr::CLAIM_NAME_PREFIX)
+                        }
+                        "get" | "update" => res
+                            .name
+                            .starts_with(rk_controller_manager::csr::CLAIM_NAME_PREFIX),
+                        _ => false,
+                    }
+            }
+            ("coordination.k8s.io", "leases", "") => {
+                user.name == USER_NODE_CONTROLLER
+                    && attrs.request.namespace == rk_authz::NODE_LEASE_NAMESPACE
+                    && matches!(verb, "get" | "list" | "watch")
+            }
+            ("certificates.k8s.io", "certificatesigningrequests", "approval" | "status") => {
+                user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "update" | "patch")
+            }
+            ("certificates.k8s.io", "signers", "") => {
+                user.name == CSR_CONTROLLER_USER
+                    && matches!(verb, "approve" | "sign")
+                    && matches!(
+                        res.name,
+                        rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                            | rk_authn::SIGNER_KUBELET_SERVING
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for AgentJoinAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if Self::allowed(attrs) {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
             AuthorizerResult {
                 decision: RbacDecision::Allow,
-                reason: "allowed by node resource graph authorizer".to_owned(),
+                reason: "allowed by agent-join authorizer".to_owned(),
                 error: String::new(),
             }
         } else {
@@ -887,10 +1708,6 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
         _user: &rk_authz::Subject<'_>,
         _namespace: &str,
     ) -> rk_authz::RuleResolution {
-        // Upstream `kubeapiserver/authorizer` does not register the Node
-        // authorizer as an incomplete `RuleResolver`; it contributes no static
-        // rules to `SelfSubjectRulesReview` and does not mark RBAC resolution
-        // incomplete.
         rk_authz::RuleResolution::default()
     }
 }
@@ -1257,6 +2074,9 @@ pub struct AuthorizerSet {
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
+    /// The Node authorizer's graph + freshness probe, fed by
+    /// [`crate::node_graph::run_node_graph_feeder`].
+    pub node_graph: Arc<NodeGraphFeed>,
 }
 
 /// Builds the [`AuthorizerSet`]: the [`SnapshotStore`] (starting **empty**,
@@ -1275,6 +2095,34 @@ pub fn build_authorizer(
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
 ) -> Result<AuthorizerSet, ServerError> {
+    build_authorizer_with(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        false,
+    )
+}
+
+/// [`build_authorizer`] with agent-join mode selectable.
+///
+/// * `agent_join == false` (single node): the Node authorizer serves ONLY
+///   `system:node:<local_node_name>` and decides ONLY graph-scoped objects
+///   (`NodeRules()` stay with the admin-editable RBAC binding).
+/// * `agent_join == true`: it serves EVERY `system:node:<name>` identity with
+///   the full upstream `NodeRules()` + own-Node/Lease/CSINode scoping, and a
+///   code-defined [`AgentJoinAuthorizer`] grants the TLS-bootstrap and
+///   certificate-controller permissions.
+///
+/// # Errors
+/// [`ServerError`] if authorizer chain construction fails.
+pub fn build_authorizer_with(
+    store: RaftStore,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+) -> Result<AuthorizerSet, ServerError> {
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -1282,9 +2130,18 @@ pub fn build_authorizer(
     let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
         gate: bootstrap_gate.clone(),
     });
-    let node_authz = Arc::new(NodeScopedAuthorizer {
+    let node_graph = Arc::new(NodeGraphFeed::new(Arc::new(NodeGraph::new())));
+    let scope = if agent_join {
+        NodeScope::AnyNode
+    } else {
+        NodeScope::Only(vec![local_node_name])
+    };
+    let node_authz = Arc::new(GraphNodeAuthorizer {
+        node: NodeAuthorizer::new(Arc::clone(node_graph.graph()))
+            .with_scope(scope)
+            .graph_only(!agent_join),
+        feed: Arc::clone(&node_graph),
         store,
-        local_node_name,
     });
     let rbac_authz = Arc::new(HealthGatedRbacAuthorizer {
         inner: RbacAuthorizer::new(Arc::clone(&snapshot_store)),
@@ -1292,17 +2149,23 @@ pub fn build_authorizer(
         reconciled: bootstrap_reconciled,
     });
 
-    let external = AuthorizerChain::with_privileged_group(vec![
-        ("node".to_owned(), Arc::clone(&node_authz) as _),
-        ("rbac".to_owned(), Arc::clone(&rbac_authz) as _),
-    ])
-    .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
-    let internal_bootstrap = AuthorizerChain::with_privileged_group(vec![
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> =
+        vec![("node".to_owned(), Arc::clone(&node_authz) as _)];
+    let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
         ("bootstrap".to_owned(), bootstrap_authz as _),
         ("node".to_owned(), node_authz as _),
-        ("rbac".to_owned(), rbac_authz as _),
-    ])
-    .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
+    ];
+    if agent_join {
+        let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
+        external.push(("agent-join".to_owned(), Arc::clone(&join)));
+        internal.push(("agent-join".to_owned(), join));
+    }
+    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+    internal.push(("rbac".to_owned(), rbac_authz as _));
+    let external = AuthorizerChain::with_privileged_group(external)
+        .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_bootstrap = AuthorizerChain::with_privileged_group(internal)
+        .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
     Ok(AuthorizerSet {
         snapshot_store,
@@ -1311,7 +2174,72 @@ pub fn build_authorizer(
         internal_bootstrap: ChainAuthorizerAdapter {
             chain: internal_bootstrap,
         },
+        node_graph,
     })
+}
+
+/// Narrowly scoped internal authorizer for the post-startup deferred
+/// `EndpointSlice/default/kubernetes` reconciler
+/// ([`crate::bootstrap::run_kubernetes_endpoint_slice_reconciler`]).
+///
+/// Wired ONLY into the private in-process loopback handed to that background
+/// task — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY
+/// `get`/`create`/`update`/`delete` on `discovery.k8s.io/endpointslices`
+/// `default/kubernetes` (no subresources, no other namespaces or names, no
+/// RBAC, and no `system:masters`), so deferred finalizer recovery completes
+/// even if an administrator deleted `ClusterRole/system:rk-bootstrap` or its
+/// binding without ever recreating them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KubernetesSliceReconcilerAuthorizer;
+
+impl KubernetesSliceReconcilerAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || attrs.api_group != "discovery.k8s.io"
+            || attrs.resource != "endpointslices"
+            || !attrs.subresource.is_empty()
+            || attrs.namespace != "default"
+        {
+            return false;
+        }
+        match attrs.verb {
+            "create" => attrs.name.is_empty() || attrs.name == "kubernetes",
+            "get" | "update" | "delete" => attrs.name == "kubernetes",
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for KubernetesSliceReconcilerAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny("denied by kubernetes EndpointSlice reconciler authorizer".to_owned())
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by kubernetes EndpointSlice reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: "denied by kubernetes EndpointSlice reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
 }
 
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
@@ -1377,6 +2305,93 @@ impl ApiserverAuthorizer for ChainAuthorizerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn role_allows(role: &ClusterRole, group: &str, resource: &str, verb: &str) -> bool {
+        role.rules.iter().flatten().any(|r| {
+            r.api_groups.iter().any(|g| g == group)
+                && r.resources.iter().any(|x| x == resource)
+                && r.verbs.iter().flatten().any(|v| v == verb)
+        })
+    }
+
+    /// coredns-stock R1 P1-5: the controller-manager role is exactly what the
+    /// enabled controllers do — Namespace cleanup can list/watch/delete
+    /// podtemplates and delete secrets; nothing gets a cluster-wide `create`
+    /// it never needs (jobs, networkpolicies, serviceaccounts, ...).
+    #[test]
+    fn controller_manager_role_is_derived_least_privilege() {
+        let role = controller_manager_cluster_role();
+        for verb in ["list", "watch", "delete", "deletecollection"] {
+            assert!(
+                role_allows(&role, "", "podtemplates", verb),
+                "podtemplates {verb}"
+            );
+        }
+        for verb in ["delete", "deletecollection", "list"] {
+            assert!(role_allows(&role, "", "secrets", verb), "secrets {verb}");
+        }
+        for (g, r) in [
+            ("batch", "jobs"),
+            ("batch", "cronjobs"),
+            ("networking.k8s.io", "networkpolicies"),
+            ("networking.k8s.io", "ingresses"),
+            ("", "serviceaccounts"),
+            ("", "secrets"),
+            ("", "namespaces"),
+            ("apps", "deployments"),
+            ("rbac.authorization.k8s.io", "roles"),
+            ("rbac.authorization.k8s.io", "clusterroles"),
+        ] {
+            assert!(
+                !role_allows(&role, g, r, "create"),
+                "unexpected create on {g}/{r}"
+            );
+        }
+        for &(g, r) in CONTROLLER_MANAGER_CREATES {
+            assert!(
+                role_allows(&role, g, r, "create"),
+                "missing create on {g}/{r}"
+            );
+        }
+        // RBAC: no write that could escalate; namespaced cleanup only.
+        for verb in ["update", "patch", "create", "escalate", "bind"] {
+            for r in [
+                "roles",
+                "rolebindings",
+                "clusterroles",
+                "clusterrolebindings",
+            ] {
+                assert!(
+                    !role_allows(&role, "rbac.authorization.k8s.io", r, verb),
+                    "{r} {verb}"
+                );
+            }
+        }
+        assert!(role_allows(
+            &role,
+            "rbac.authorization.k8s.io",
+            "roles",
+            "deletecollection"
+        ));
+        assert!(!role_allows(
+            &role,
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            "delete"
+        ));
+        // Every registry kind is watchable (GC monitors + typed informers).
+        for &(g, _, r, _, _) in rk_controller_manager::registry::BUILTIN_RESOURCES {
+            assert!(role_allows(&role, g, r, "watch"), "watch {g}/{r}");
+            assert!(role_allows(&role, g, r, "list"), "list {g}/{r}");
+        }
+        for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+            assert!(role_allows(&role, g, r, "update"), "{g}/{r}");
+        }
+        assert!(
+            !CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccount),
+            "the server's own default-SA controller is the single owner"
+        );
+    }
 
     #[test]
     fn chain_authorizer_adapter_forwards_explain_authz_and_rules_for() {
@@ -1461,5 +2476,445 @@ mod tests {
                 .any(|r| r.resources.iter().any(|res| res == "configmaps")),
             "expected configmaps rule in rules_for output: {rules:?}"
         );
+    }
+
+    #[test]
+    fn bootstrap_cluster_role_has_no_persisted_endpoints_or_priorityclasses() {
+        let role = bootstrap_cluster_role();
+        for verb in [
+            "create", "get", "update", "patch", "delete", "list", "watch",
+        ] {
+            assert!(
+                !role_allows(&role, "", "endpoints", verb),
+                "persisted system:rk-bootstrap must not grant {verb} on endpoints"
+            );
+            assert!(
+                !role_allows(&role, "scheduling.k8s.io", "priorityclasses", verb),
+                "persisted system:rk-bootstrap must not grant {verb} on priorityclasses"
+            );
+        }
+
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let mk = |verb: &'static str,
+                  group: &'static str,
+                  resource: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource,
+                    subresource: "",
+                    name,
+                }),
+            })
+        };
+
+        // Inactive gate denies everything.
+        assert_eq!(
+            authz.decide(&mk("create", "", "endpoints", "default", "")),
+            RbacDecision::NoOpinion
+        );
+
+        let _active = gate.activate();
+        // Allowed exact bootstrap targets during active phase.
+        assert_eq!(
+            authz.decide(&mk("create", "", "endpoints", "default", "")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk("get", "", "endpoints", "default", "kubernetes")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk("update", "", "endpoints", "default", "kubernetes")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "kubernetes"
+            )),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "create",
+                "scheduling.k8s.io",
+                "priorityclasses",
+                "",
+                ""
+            )),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "get",
+                "scheduling.k8s.io",
+                "priorityclasses",
+                "",
+                "system-cluster-critical"
+            )),
+            RbacDecision::Allow
+        );
+        // Unrelated names, namespaces, or empty names on get/update/delete are denied.
+        for denied in [
+            mk("get", "", "endpoints", "default", ""),
+            mk("update", "", "endpoints", "default", ""),
+            mk("get", "", "endpoints", "default", "other"),
+            mk("create", "", "endpoints", "kube-public", ""),
+            mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "",
+            ),
+            mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "other",
+            ),
+            mk("get", "scheduling.k8s.io", "priorityclasses", "", ""),
+            mk("get", "scheduling.k8s.io", "priorityclasses", "", "custom"),
+        ] {
+            assert_eq!(
+                authz.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn strip_r1_bootstrap_role_grants_narrows_r1_and_preserves_admin_edits() {
+        let mut r1_rules = vec![
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned(), "serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["endpoints".to_owned(), "services".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec!["scheduling.k8s.io".to_owned()],
+                resources: vec!["priorityclasses".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ];
+        assert!(strip_r1_bootstrap_role_grants(&mut r1_rules));
+        assert_eq!(Some(r1_rules.clone()), bootstrap_cluster_role().rules);
+        assert!(
+            !strip_r1_bootstrap_role_grants(&mut r1_rules),
+            "second pass must be a no-op"
+        );
+
+        // Admin-added custom rule, extra resource in R1 rule, and named/custom-verb rules
+        // are all preserved while ONLY R1 endpoints & priorityclasses are stripped.
+        let custom_cm = PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        };
+        let custom_named_ep = PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["endpoints".to_owned()],
+            resource_names: vec!["custom-ep".to_owned()],
+            non_resource_urls: Vec::new(),
+        };
+        let custom_pc_list = PolicyRule {
+            verbs: Some(vec!["list".to_owned(), "watch".to_owned()]),
+            api_groups: vec!["scheduling.k8s.io".to_owned()],
+            resources: vec!["priorityclasses".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        };
+        // Mixed admin-edited rules: adding an extra verb (`list`) to the R1
+        // `services`/`endpoints` rule or to `scheduling.k8s.io/priorityclasses`
+        // MUST split the rule so `create`/`get`/`update` on `endpoints` and
+        // `priorityclasses` are stripped while `list` on both, all verbs on
+        // `services`/`events` and other apiGroups, and unrelated rules stay intact.
+        let mut mixed = vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                    "list".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "endpoints".to_owned(),
+                    "services".to_owned(),
+                    "events".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                    "list".to_owned(),
+                ]),
+                api_groups: vec!["scheduling.k8s.io".to_owned(), "policy".to_owned()],
+                resources: vec![
+                    "priorityclasses".to_owned(),
+                    "poddisruptionbudgets".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            custom_cm.clone(),
+            custom_named_ep.clone(),
+            custom_pc_list.clone(),
+        ];
+        assert!(strip_r1_bootstrap_role_grants(&mut mixed));
+        assert!(
+            !strip_r1_bootstrap_role_grants(&mut mixed),
+            "second pass on split mixed rules must be a no-op"
+        );
+        let allows = |rules: &[PolicyRule], group: &str, resource: &str, verb: &str| {
+            rules.iter().any(|r| {
+                r.resource_names.is_empty()
+                    && r.non_resource_urls.is_empty()
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|res| res == resource)
+                    && r.verbs.iter().flatten().any(|v| v == verb)
+            })
+        };
+        for verb in ["create", "get", "update"] {
+            assert!(
+                !allows(&mixed, "", "endpoints", verb),
+                "R1 {verb} on endpoints must be stripped even when admin added list: {mixed:?}"
+            );
+            assert!(
+                !allows(&mixed, "scheduling.k8s.io", "priorityclasses", verb),
+                "R1 {verb} on priorityclasses must be stripped even when admin added list: {mixed:?}"
+            );
+        }
+        assert!(allows(&mixed, "", "endpoints", "list"));
+        assert!(allows(
+            &mixed,
+            "scheduling.k8s.io",
+            "priorityclasses",
+            "list"
+        ));
+        assert!(allows(
+            &mixed,
+            "scheduling.k8s.io",
+            "priorityclasses",
+            "watch"
+        ));
+        for verb in ["create", "get", "update", "list"] {
+            assert!(allows(&mixed, "", "services", verb));
+            assert!(allows(&mixed, "", "events", verb));
+            assert!(allows(
+                &mixed,
+                "scheduling.k8s.io",
+                "poddisruptionbudgets",
+                verb
+            ));
+            assert!(allows(&mixed, "policy", "priorityclasses", verb));
+            assert!(allows(&mixed, "policy", "poddisruptionbudgets", verb));
+        }
+        assert!(mixed.contains(&custom_cm));
+        assert!(mixed.contains(&custom_named_ep));
+        assert!(mixed.contains(&custom_pc_list));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn kubernetes_slice_reconciler_authorizer_is_strictly_scoped() {
+        let authz = KubernetesSliceReconcilerAuthorizer;
+        let boot = bootstrap_identity();
+        let admin = Identity::default();
+        let check = |identity: &Identity,
+                     verb: &str,
+                     api_group: &str,
+                     resource: &str,
+                     subresource: &str,
+                     namespace: &str,
+                     name: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group,
+                resource,
+                subresource,
+                namespace,
+                name,
+                path: "",
+            })
+        };
+
+        for verb in ["get", "create", "update", "delete"] {
+            assert_eq!(
+                check(
+                    &boot,
+                    verb,
+                    "discovery.k8s.io",
+                    "endpointslices",
+                    "",
+                    "default",
+                    "kubernetes"
+                ),
+                ApiDecision::Allow,
+                "boot {verb} default/kubernetes EndpointSlice must be allowed"
+            );
+        }
+        assert_eq!(
+            check(
+                &boot,
+                "create",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                ""
+            ),
+            ApiDecision::Allow,
+            "REST create on collection (empty name) must be allowed"
+        );
+
+        let denied_cases = [
+            (
+                &boot,
+                "list",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "",
+            ),
+            (
+                &boot,
+                "watch",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "patch",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "other",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "kube-system",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "status",
+                "default",
+                "kubernetes",
+            ),
+            (&boot, "get", "", "endpoints", "", "default", "kubernetes"),
+            (
+                &boot,
+                "create",
+                "rbac.authorization.k8s.io",
+                "clusterroles",
+                "",
+                "",
+                "system:rk-bootstrap",
+            ),
+            (
+                &admin,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+        ];
+        for (id, verb, grp, res, sub, ns, name) in denied_cases {
+            assert!(
+                matches!(
+                    check(id, verb, grp, res, sub, ns, name),
+                    ApiDecision::Deny(_)
+                ),
+                "unexpected allow for ({verb}, {grp}/{res}/{sub}, {ns}/{name})"
+            );
+        }
+        let non_resource = AuthzAttributes {
+            identity: &boot,
+            verb: "get",
+            resource_request: false,
+            api_group: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: "/readyz",
+        };
+        assert!(matches!(
+            authz.authorize(&non_resource),
+            ApiDecision::Deny(_)
+        ));
     }
 }

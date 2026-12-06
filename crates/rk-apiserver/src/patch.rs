@@ -50,11 +50,12 @@ impl PatchKind {
 /// Descriptor tables of every group served by `rk-apiserver` (strategic
 /// merge patch resolves nested messages across groups, e.g. `Scale` →
 /// `ObjectMeta`).
-pub static SERVED_GROUPS: [GroupTables; 11] = [
+pub static SERVED_GROUPS: [GroupTables; 16] = [
     group_tables!(rk_api_meta::generated::meta_v1),
     group_tables!(rk_api_core::generated::core_v1),
     group_tables!(rk_api_apps::generated::apps_v1),
     group_tables!(rk_api_autoscaling::generated::autoscaling_v1),
+    group_tables!(rk_api_certificates::generated::certificates_v1),
     group_tables!(rk_api_coordination::generated::coordination_v1),
     group_tables!(rk_api_discovery::generated::discovery_v1),
     group_tables!(rk_api_events::generated::events_v1),
@@ -62,6 +63,10 @@ pub static SERVED_GROUPS: [GroupTables; 11] = [
     group_tables!(rk_api_policy::generated::policy_v1),
     group_tables!(rk_api_rbac::generated::rbac_v1),
     group_tables!(rk_api_scheduling::generated::scheduling_v1),
+    group_tables!(rk_api_batch::generated::batch_v1),
+    group_tables!(rk_api_storage::generated::storage_v1),
+    group_tables!(rk_api_node::generated::node_v1),
+    group_tables!(rk_api_apiextensions::generated::apiextensions_v1),
 ];
 
 /// Strategic-merge registry over [`SERVED_GROUPS`].
@@ -97,6 +102,33 @@ pub fn apply<M: Message>(
         field_validation: ssa_validation(validation),
     };
     let out = rk_ssa::apply_patch_with_options(kind.ssa(), &doc, patch, descriptor::<M>(), &opts)
+        .map_err(|e| ApiError::from_status(e.to_status()))?;
+    let mut json = Vec::with_capacity(current.len() + patch.len());
+    out.doc.encode_canonical(&mut json);
+    Ok((json, out.warnings))
+}
+
+/// [`apply`] for an untyped document (custom resources): JSON and merge
+/// patches only (a strategic merge patch has no Go struct to follow and is
+/// `415`, like upstream).
+pub fn apply_untyped(
+    kind: PatchKind,
+    current: &[u8],
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(Vec<u8>, Vec<String>)> {
+    if kind == PatchKind::Strategic {
+        return Err(ApiError::unsupported_patch(
+            "the body of the request was in an unknown format - accepted media types include: application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml",
+        ));
+    }
+    let doc = DynDoc::parse(current)
+        .map_err(|e| ApiError::internal(format!("failed to decode current object: {e}")))?;
+    let opts = PatchOptions {
+        limits: PatchLimits::default(),
+        field_validation: ssa_validation(validation),
+    };
+    let out = rk_ssa::apply_patch_with_options(kind.ssa(), &doc, patch, None, &opts)
         .map_err(|e| ApiError::from_status(e.to_status()))?;
     let mut json = Vec::with_capacity(current.len() + patch.len());
     out.doc.encode_canonical(&mut json);
@@ -157,6 +189,15 @@ mod tests {
             PatchKind::Json,
             cur,
             br#"[{"op":"remove","path":"/nope"}]"#,
+            Fv::Warn,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), 422);
+        // P1: empty root pointer `""` on `add` is rejected with 422 Invalid.
+        let e = apply::<ConfigMap>(
+            PatchKind::Json,
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"a":"1"}}"#,
+            br#"[{"op":"add","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"b":"9"}}}]"#,
             Fv::Warn,
         )
         .unwrap_err();

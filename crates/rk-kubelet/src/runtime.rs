@@ -35,6 +35,8 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// CRI runtime handler resolved from `spec.runtimeClassName` (`""` = default handler).
+    pub runtime_handler: String,
 }
 
 /// Sandbox as listed by the runtime.
@@ -50,6 +52,10 @@ pub struct SandboxInfo {
     pub ready: bool,
     /// Creation time (ns since epoch).
     pub created_ns: u64,
+    /// Observed CRI runtime handler that created this sandbox (`Some("")` for
+    /// the default handler, `Some(h)` for a named handler, `None` for legacy
+    /// sandboxes whose handler provenance was not recorded).
+    pub runtime_handler: Option<String>,
 }
 
 /// Runtime container state.
@@ -95,6 +101,12 @@ pub struct ContainerInfo {
     pub started_ns: u64,
     /// Exit info once exited.
     pub exit: Option<ContainerExit>,
+    /// Log-drain state of the container:
+    /// - `Some(true)` once the container has exited **and** its output pipes have reached EOF
+    ///   and been flushed to the CRI log file;
+    /// - `Some(false)` while running or still draining output pipes;
+    /// - `None` when the runtime peer does not report drain state (e.g. protocol v1).
+    pub logs_drained: Option<bool>,
 }
 
 impl ContainerInfo {
@@ -157,13 +169,22 @@ pub struct Mount {
     /// Read-only bind (always `true` for Secret / ConfigMap / downwardAPI /
     /// projected volumes, whatever `volumeMounts[].readOnly` says).
     pub read_only: bool,
+    /// The volume is a kubelet-owned atomic-writer volume (Secret /
+    /// ConfigMap / downwardAPI / projected): its `..data` symlinks are written
+    /// only by the kubelet, so `subPath` may follow symlinks that stay beneath
+    /// the root (`RESOLVE_BENEATH`). Every other volume — anything a
+    /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
+    pub atomic_writer: bool,
 }
 
 impl Mount {
     /// Resolves the bind source fd-only: `subPath` is opened beneath the
-    /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`
-    /// (symlinks, `..` and mount-crossing escapes fail), yielding an `O_PATH`
-    /// fd the runtime binds via `open_tree` / `/proc/self/fd`.
+    /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+    /// RESOLVE_NO_MAGICLINKS` (any symlink, `..` or escape fails; only
+    /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
+    /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
+    /// binds via `open_tree` / `/proc/self/fd`. The out-of-process runtime
+    /// re-applies exactly this policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -187,14 +208,17 @@ impl Mount {
                 )
             });
         }
-        rk_mount::resolve_subpath_beneath(root, &self.sub_path)
-            .map(rk_mount::Resolved::into_fd)
-            .map_err(|e| {
-                err(
-                    ErrorKind::Config,
-                    format!("subPath {:?}: {e}", self.sub_path),
-                )
-            })
+        let resolved = if self.atomic_writer {
+            rk_mount::resolve_subpath_beneath(root, &self.sub_path)
+        } else {
+            rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path)
+        };
+        resolved.map(rk_mount::Resolved::into_fd).map_err(|e| {
+            err(
+                ErrorKind::Config,
+                format!("subPath {:?}: {e}", self.sub_path),
+            )
+        })
     }
 }
 
@@ -375,6 +399,14 @@ pub type TeardownHold = Arc<dyn core::any::Any + Send + Sync>;
 /// Container runtime boundary (zero-pause sandbox + containers, keyed by pod UID).
 pub trait PodRuntime: Send + Sync + 'static {
     /// Creates (idempotently) the pod sandbox. Must succeed if it already exists.
+    ///
+    /// "Already exists" includes a sandbox for the same pod UID created by
+    /// someone else in between — possibly with a DIFFERENT runtime handler
+    /// than `cfg.runtime_handler` (or with unknown `None` provenance). Success
+    /// therefore proves nothing about the handler: callers re-observe the
+    /// sandbox ([`Self::list_sandboxes`], [`SandboxInfo::runtime_handler`]) and
+    /// refuse a provenance mismatch before attaching networking or starting
+    /// containers.
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send;
     /// Stops the sandbox after every container exited (`grace` bounds stragglers).
     fn stop_sandbox(

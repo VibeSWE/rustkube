@@ -33,7 +33,9 @@ jobs:
   tier1-pr-gate:
     name: Tier-1 PR Gate (< 90s)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
+    # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -166,3 +168,51 @@ jobs:
       - name: Restore target ownership for rust-cache
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || true
+
+  # Phase-1 Milestone — kubectl-core-green (12 groups x kubectl v1.36/v1.37/v1.38 + K3s golden diff)
+  kubectl-core-green:
+    name: kubectl-core-green
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: kubectl-core-green
+
+      - name: Cache pinned kubectl skew-harness binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rustkube/kubectl-skew-harness
+          key: kubectl-skew-harness-${{ runner.os }}-${{ hashFiles('tools/kubectl-skew-harness/versions.json') }}
+
+      - name: Install pinned kubectl (v1.36/v1.37/v1.38) & kustomize binaries
+        run: SKEW_HARNESS_CACHE="${HOME}/.cache/rustkube/kubectl-skew-harness" python3 tools/kubectl-skew-harness/run.py install
+
+      - name: Allow unprivileged user namespaces for exec/attach jail
+        run: |
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Run Phase-1 kubectl-core-green matrix + K3s golden diff (strict milestone mode)
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/kubectl-core-green-report.json"
+          SKEW_HARNESS_CACHE="${HOME}/.cache/rustkube/kubectl-skew-harness" \
+            ./tools/kubectl-core-green/run.sh --require-milestone --json-report "${report}"
+          python3 - "${report}" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          if doc.get("scope") != "milestone" or doc.get("milestone_complete") is not True or doc.get("overall") != "PASS":
+              raise SystemExit(
+                  f"ERROR: expected strict milestone PASS, got scope={doc.get('scope')!r} "
+                  f"milestone_complete={doc.get('milestone_complete')!r} overall={doc.get('overall')!r}"
+              )
+          PY

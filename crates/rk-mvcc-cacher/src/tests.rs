@@ -1667,6 +1667,61 @@ fn batch_txn_per_op_expect_is_all_or_nothing() {
 }
 
 #[test]
+fn batch_txn_check_ops_fence_without_writing() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, CHECK_IN_TXN, WriteOp};
+
+    let s = MvccCacher::new();
+    let fence = match s.txn_sync(TxnRequest::put("/f/crd", "v")).unwrap() {
+        TxnOutcome::Committed { rev, .. } => rev,
+        o => panic!("unexpected {o:?}"),
+    };
+    // The fence moved on: nothing commits.
+    let head = s.current_revision();
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/f/obj", "x").with_expect(ExpectRev::Absent),
+            BatchOp::check("/f/crd", ExpectRev::Exact(Revision(fence.get() + 1))),
+        ]))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        StoreError::Conflict {
+            current: Some(fence)
+        }
+    );
+    assert_eq!(s.current_revision(), head);
+    assert!(s.get_sync(b"/f/obj", None).unwrap().0.is_none());
+    // The fence holds: the write commits, the checked key is untouched and
+    // its result is non-mutating.
+    let ok = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/f/obj", "x").with_expect(ExpectRev::Absent),
+            BatchOp::check("/f/crd", ExpectRev::Exact(fence)),
+        ]))
+        .unwrap();
+    assert!(ok.mutated);
+    assert_eq!(ok.results.len(), 2);
+    assert!(ok.results[0].mutated && !ok.results[1].mutated);
+    let crd = s.get_sync(b"/f/crd", None).unwrap().0.unwrap();
+    assert_eq!((crd.mod_rev, crd.version), (fence, 1));
+    // Checks alone never advance the revision.
+    let head = s.current_revision();
+    let only = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::check(
+            "/f/crd",
+            ExpectRev::Exact(fence),
+        )]))
+        .unwrap();
+    assert!(!only.mutated);
+    assert_eq!((only.rev, only.results.len()), (head, 1));
+    // A single-key `Check` is refused.
+    let mut t = TxnRequest::put("/f/crd", "v");
+    t.op = WriteOp::Check;
+    assert_eq!(s.txn_sync(t), Err(StoreError::Transient(CHECK_IN_TXN)));
+    assert_eq!(s.current_revision(), head);
+}
+
+#[test]
 fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
     use rk_store_api::{BatchOp, BatchTxnRequest};
 
@@ -1919,6 +1974,7 @@ fn version_overflow_fails_cleanly_and_saturated_restore_is_refused() {
             rk_store_api::BatchOp::put("/v/a", "2"),
         ],
         return_flags: TxnReturnFlags::default(),
+        expect_head: None,
     };
     assert!(matches!(
         s.batch_txn_sync(batch),
@@ -2042,4 +2098,543 @@ fn replaced_waker_is_dropped_outside_the_slot_mutex() {
     ));
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert!(s.watches_closed());
+}
+
+/// R4 P1-5: a historical point read of a key no retained revision touched (an
+/// absent Event legacy companion) examines zero deltas, however much unrelated
+/// history is retained; a touched key examines only its own revision's batch.
+#[test]
+fn historical_point_read_is_key_indexed_not_a_ring_scan() {
+    use rk_store_api::BatchOp;
+    const N: usize = 1024;
+    let s = MvccCacher::new();
+    let before = s.current_revision();
+    let mut revs = Vec::with_capacity(N);
+    for i in 0..N {
+        revs.push(put(&s, &format!("/registry/events/ns/ev-{i:04}"), "v"));
+    }
+    let examined = || s.stats().history_deltas_examined;
+    let base = examined();
+    for (i, rev) in revs.iter().enumerate() {
+        let legacy = format!("/registry/events.k8s.io/events/ns/ev-{i:04}");
+        let at = Revision(rev.get() - 1);
+        assert_eq!(s.get_sync(legacy.as_bytes(), Some(at)).unwrap().0, None);
+    }
+    assert_eq!(
+        examined() - base,
+        0,
+        "absent-key historical reads must not scan unrelated deltas"
+    );
+
+    // A touched key resolves its exact historical value from its own revision.
+    let primary = "/registry/events/ns/ev-0000";
+    assert_eq!(
+        s.get_sync(primary.as_bytes(), Some(before)).unwrap().0,
+        None
+    );
+    put(&s, primary, "v2");
+    let base = examined();
+    let (old, _) = s
+        .get_sync(primary.as_bytes(), revs.first().copied())
+        .unwrap();
+    assert_eq!(old.unwrap().value.as_ref(), b"v");
+    assert_eq!(examined() - base, 1);
+
+    // A batch writing one key twice is indexed once and reads back the
+    // pre-batch value.
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/b/k", "x"),
+        BatchOp::put("/b/k", "y"),
+        BatchOp::put("/b/j", "z"),
+    ]))
+    .unwrap();
+    let head = s.current_revision();
+    assert_eq!(
+        s.get_sync(b"/b/k", Some(Revision(head.get() - 1)))
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        s.get_sync(b"/b/k", None).unwrap().0.unwrap().value.as_ref(),
+        b"y"
+    );
+
+    // The index never outlives the ring.
+    s.compact_sync(head);
+    assert_eq!(read(&s.core.ring).indexed_keys(), 0);
+}
+
+/// R4 P1-3: a watcher registered on exact prefixes is never charged (nor
+/// overflowed) by keys under none of them, even with `queue_capacity = 1`.
+#[test]
+fn multi_prefix_watch_filters_other_keys_before_charging_the_queue() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    let opts = WatchOptions {
+        queue_capacity: 1,
+        bookmarks: false,
+    };
+    let prefixes: [&[u8]; 3] = [b"/ev/ns/", b"/evk/ns/", b"/ev/ns/sub/"];
+    let mut w = s
+        .subscribe_prefixes_with(&prefixes, s.current_revision(), opts)
+        .unwrap();
+    assert_eq!(w.prefixes().len(), 2, "covered prefix normalized away");
+    assert_eq!(s.stats().watchers, 1);
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/ev/other/a", "1"),
+        BatchOp::put("/evk/other/b", "2"),
+        BatchOp::put("/ev/nsx/c", "3"),
+    ]))
+    .unwrap();
+    put(&s, "/evk/ns/x", "legacy");
+    match w.try_next() {
+        Ok(Some(WatchEvent::Added { entry })) => assert_eq!(entry.key.as_ref(), b"/evk/ns/x"),
+        other => panic!("expected the in-scope event, got {other:?}"),
+    }
+    assert!(!w.rev_has_more());
+    assert_eq!(w.try_next().unwrap(), None);
+    assert_eq!(s.stats().watch_overflows, 0);
+
+    // Catch-up and WatchList honour the same exact prefixes, in key order.
+    put(&s, "/ev/ns/y", "primary");
+    let mut cu = s
+        .subscribe_prefixes_with(
+            &prefixes,
+            Revision(INITIAL_REVISION),
+            WatchOptions::default(),
+        )
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = cu.try_next().unwrap() {
+        got.push(ev.key().cloned().unwrap());
+    }
+    assert_eq!(got, [Bytes::from("/evk/ns/x"), Bytes::from("/ev/ns/y")]);
+    let mut wl = s
+        .watch_list_prefixes_with(
+            &[b"/evk/ns/".as_slice(), b"/ev/ns/".as_slice()],
+            WatchOptions::default(),
+        )
+        .unwrap();
+    let mut initial = Vec::new();
+    loop {
+        match wl.try_next().unwrap() {
+            Some(WatchEvent::Added { entry }) => initial.push(entry.key),
+            Some(WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }) => break,
+            other => panic!("unexpected initial item {other:?}"),
+        }
+    }
+    assert_eq!(initial, [Bytes::from("/ev/ns/y"), Bytes::from("/evk/ns/x")]);
+    drop((w, cu, wl));
+    assert_eq!(s.stats().watchers, 0);
+}
+
+/// R4 P1-1: the cursor marks every event of an atomic batch but the last with
+/// `rev_has_more`, live and in catch-up.
+#[test]
+fn rev_has_more_marks_atomic_batch_boundaries() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    let start = s.current_revision();
+    let mut live = s.subscribe(b"/p/", start).unwrap();
+    s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/p/a", "1"),
+        BatchOp::put("/q/x", "skip"),
+        BatchOp::put("/p/b", "2"),
+        BatchOp::put("/p/a", "3"),
+    ]))
+    .unwrap();
+    put(&s, "/p/c", "4");
+    let mut catch_up = s.subscribe(b"/p/", start).unwrap();
+    for w in [&mut live, &mut catch_up] {
+        let mut marks = Vec::new();
+        while let Some(ev) = w.try_next().unwrap() {
+            marks.push((ev.rev().get() - start.get(), w.rev_has_more()));
+        }
+        assert_eq!(marks, [(1, true), (1, true), (1, false), (2, false)]);
+    }
+}
+
+/// Regression test for etcd Watch Bookmarkable guarantee: observing
+/// `watch_progress_revision() == R` MUST guarantee every watch event `<= R` is
+/// already present in live watcher queues (no visibility window between snapshot
+/// publish and `hub.fanout`).
+#[test]
+fn watch_progress_revision_never_precedes_watch_fanout() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 8192,
+        ..MvccConfig::default()
+    });
+    let start = s.current_revision();
+    let mut watch = s.subscribe(b"/p/", start).unwrap();
+    let writer_store = s.clone();
+    let total = 2000u64;
+
+    let writer = std::thread::Builder::new()
+        .name("mvcc-bookmark-writer".to_owned())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for i in 0..total {
+                let key = format!("/p/{}", i % 16);
+                let val = format!("v-{i}");
+                writer_store
+                    .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::put(key, val)]))
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+    let mut last_event_rev = start.get();
+    let mut last_bookmark_rev = start.get();
+    while last_bookmark_rev < start.get() + total {
+        let barrier = s.watch_progress_revision().get();
+        while let Some(ev) = watch.try_next().unwrap() {
+            let r = ev.rev().get();
+            assert!(
+                r > last_bookmark_rev,
+                "event rev {r} arrived after bookmark rev {last_bookmark_rev}"
+            );
+            last_event_rev = r;
+        }
+        assert!(
+            last_event_rev >= barrier,
+            "watch_progress_revision()={barrier} observed before watch received rev {barrier} (last_event_rev={last_event_rev})"
+        );
+        last_bookmark_rev = last_bookmark_rev.max(barrier).max(last_event_rev);
+    }
+    writer.join().unwrap();
+}
+
+/// P1-3 (R2): deterministic interleaving inside the commit window (head snapshot
+/// published, fan-out not yet run). A latest read already returns `R` there, so
+/// `current_revision()` (and `read_index()`) must too — never `R - 1` — while the
+/// watch-progress revision must still say `R - 1` and no watcher holds `R` yet.
+#[test]
+fn current_revision_is_coherent_with_latest_reads_inside_the_fanout_window() {
+    use rk_store_api::BatchOp;
+    use std::sync::atomic::AtomicBool;
+
+    let s = MvccCacher::new();
+    s.txn_sync(TxnRequest::put("/w/a", "0")).unwrap();
+    let base = s.current_revision();
+    let mut watch = s.subscribe(b"/w/", base).unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let (s2, ran2) = (s.clone(), Arc::clone(&ran));
+    *lock(&s.core.before_fanout) = Some(Box::new(move || {
+        let (_, got) = s2.get_sync(b"/w/a", None).unwrap();
+        let head = KvStore::current_revision(&s2);
+        assert_eq!(got, Revision(base.get() + 1), "the head is published");
+        assert!(
+            head >= got,
+            "current_revision()={head} regressed below a latest read at {got}"
+        );
+        assert_eq!(
+            s2.watch_progress_revision(),
+            base,
+            "progress must not advertise a revision whose events are not fanned out"
+        );
+        ran2.store(true, Ordering::SeqCst);
+    }));
+    // Both commit paths run the window check.
+    s.txn_sync(TxnRequest::put("/w/a", "1")).unwrap();
+    assert!(ran.swap(false, Ordering::SeqCst));
+    let (_, got) = s.get_sync(b"/w/a", None).unwrap();
+    *lock(&s.core.before_fanout) = Some(Box::new({
+        let (s2, ran2) = (s.clone(), Arc::clone(&ran));
+        move || {
+            let (_, got2) = s2.get_sync(b"/w/a", None).unwrap();
+            assert_eq!(KvStore::current_revision(&s2), got2);
+            assert_eq!(s2.watch_progress_revision(), Revision(got2.get() - 1));
+            ran2.store(true, Ordering::SeqCst);
+        }
+    }));
+    s.batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::put("/w/a", "2")]))
+        .unwrap();
+    assert!(ran.load(Ordering::SeqCst));
+    *lock(&s.core.before_fanout) = None;
+    // After the commit both revisions agree and the events are queued.
+    let head = s.current_revision();
+    assert_eq!(head, Revision(got.get() + 1));
+    assert_eq!(s.watch_progress_revision(), head);
+    let mut seen = Vec::new();
+    while let Some(ev) = watch.try_next().unwrap() {
+        seen.push(ev.rev());
+    }
+    assert_eq!(seen, vec![got, head]);
+}
+
+/// The whole-store head fence: a batch fenced on a stale head applies nothing.
+#[test]
+fn batch_head_fence_rejects_a_stale_snapshot() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::new();
+    let h0 = s.current_revision();
+    s.txn_sync(TxnRequest::put("/f/x", "1")).unwrap();
+    let h1 = s.current_revision();
+    let stale = BatchTxnRequest::new(vec![BatchOp::put("/f/y", "1")]).with_expect_head(h0);
+    assert_eq!(
+        s.batch_txn_sync(stale),
+        Err(StoreError::Conflict { current: Some(h1) })
+    );
+    assert_eq!(s.current_revision(), h1);
+    assert!(s.get_sync(b"/f/y", None).unwrap().0.is_none());
+    // A no-op batch is fenced as well (it would otherwise be answered at h1).
+    let noop = BatchTxnRequest::new(vec![BatchOp::delete("/f/absent")]).with_expect_head(h0);
+    assert!(matches!(
+        s.batch_txn_sync(noop),
+        Err(StoreError::Conflict { .. })
+    ));
+    let fresh = BatchTxnRequest::new(vec![BatchOp::put("/f/y", "1")]).with_expect_head(h1);
+    assert_eq!(s.batch_txn_sync(fresh).unwrap().rev, Revision(h1.get() + 1));
+}
+
+/// `WatchProbe::last_matched` tracks only deltas under the watcher's prefixes, is
+/// set before the commit returns, and ignores what the WatchList snapshot covers.
+#[test]
+fn watch_probe_tracks_only_matching_commits() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::new();
+    put(&s, "/p/seed", "0");
+    let w = s.watch_list_prefixes(&[b"/p/", b"/r/"]).unwrap();
+    let probe = w.probe();
+    assert_eq!(
+        probe.last_matched(),
+        Revision(0),
+        "snapshot-covered: not counted"
+    );
+    let r1 = put(&s, "/p/a", "1");
+    assert_eq!(probe.last_matched(), r1);
+    // Unrelated writes never advance it.
+    put(&s, "/q/lease", "x");
+    put(&s, "/q/lease", "y");
+    assert_eq!(probe.last_matched(), r1);
+    let r2 = del(&s, "/p/a");
+    assert_eq!(probe.last_matched(), r2);
+    let r3 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/q/x", "skip"),
+            BatchOp::put("/r/b", "2"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(probe.last_matched(), r3);
+    assert!(!probe.is_dead());
+    drop(w);
+}
+
+/// P1-5: `subscribe_prefixes_from_or_future` skips writes `<= from_rev` before
+/// queue accounting so an atomic batch larger than `watch_queue_capacity` below
+/// the requested future revision never overflows the cursor into `410 Gone`.
+#[test]
+fn subscribe_from_or_future_skips_oversized_batch_below_floor() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let floor = Revision(head.get() + 2);
+    let mut w = s
+        .subscribe_prefixes_from_or_future(&[b"/p/", b"/q/"], floor)
+        .unwrap();
+    // Atomic batch of 6 matching deltas (> queue_capacity = 2) strictly below `floor`.
+    let r1 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/0", "v"),
+            BatchOp::put("/p/1", "v"),
+            BatchOp::put("/p/2", "v"),
+            BatchOp::put("/q/0", "v"),
+            BatchOp::put("/q/1", "v"),
+            BatchOp::put("/q/2", "v"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r1.get(), head.get() + 1);
+    assert!(!w.is_failed());
+    assert_eq!(w.try_next().unwrap(), None);
+    // Commit at `floor`: still skipped before queueing.
+    let r2 = put(&s, "/p/at-floor", "v");
+    assert_eq!(r2, floor);
+    assert_eq!(w.try_next().unwrap(), None);
+    // First eligible commit `> floor` is delivered cleanly.
+    let r3 = put(&s, "/q/after", "ok");
+    assert_eq!(r3.get(), floor.get() + 1);
+    match w.try_next().unwrap() {
+        Some(WatchEvent::Added { entry }) => {
+            assert_eq!(entry.key.as_ref(), b"/q/after");
+            assert_eq!(entry.mod_rev, r3);
+        }
+        other => panic!("expected Added after floor, got {other:?}"),
+    }
+    assert_eq!(w.try_next().unwrap(), None);
+}
+
+/// R3 batch short-circuit: `fanout_batch` skips watchers with `rev <= skip_through`
+/// before allocating matching scratch buffers, while still delivering all deltas
+/// atomically to any co-registered watcher whose floor is already satisfied.
+#[test]
+fn fanout_batch_short_circuits_skipped_watchers_alongside_live_watchers() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 8,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let future_floor = Revision(head.get() + 2);
+    let mut future_w = s
+        .subscribe_prefixes_from_or_future_with(
+            &[b"/p/"],
+            future_floor,
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+        )
+        .unwrap();
+
+    // 1. Only future watcher registered: batch below floor short-circuits before
+    // matching/queueing and never overflows cap=1.
+    let r1 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/a", "1"),
+            BatchOp::put("/p/b", "2"),
+            BatchOp::put("/p/c", "3"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r1.get(), head.get() + 1);
+    assert!(!future_w.is_failed());
+    assert_eq!(future_w.try_next().unwrap(), None);
+
+    // 2. Add a live watcher at `r1`: batch at `future_floor` is skipped by
+    // `future_w` (cap=1, still no overflow) while delivered completely to `live_w`.
+    let mut live_w = s.subscribe(b"/p/", r1).unwrap();
+    let r2 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/d", "4"),
+            BatchOp::put("/p/e", "5"),
+            BatchOp::put("/p/f", "6"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r2, future_floor);
+    assert!(!future_w.is_failed());
+    assert_eq!(future_w.try_next().unwrap(), None);
+
+    let mut live_keys = Vec::new();
+    while let Some(WatchEvent::Added { entry }) = live_w.try_next().unwrap() {
+        live_keys.push(entry.key);
+    }
+    assert_eq!(
+        live_keys,
+        vec![
+            Bytes::from_static(b"/p/d"),
+            Bytes::from_static(b"/p/e"),
+            Bytes::from_static(b"/p/f"),
+        ]
+    );
+}
+
+#[test]
+fn mvcc_watch_confirmed_progress_respects_queue_phase_and_termination() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::new();
+    let r0 = put(&s, "/a/1", "v1");
+    let mut w = s.subscribe(b"/a/", r0).unwrap();
+
+    // Unrelated write: before polling `w`, confirmed progress stays at `r0`;
+    // after `poll_live` observes an empty queue, it advances to `r1` (and
+    // never exceeds either `head` or `store_progress`).
+    let r1 = put(&s, "/b/1", "other");
+    assert_eq!(w.confirmed_progress(r1), Some(r0));
+    assert_eq!(w.try_next().unwrap(), None);
+    assert_eq!(w.confirmed_progress(r1), Some(r1));
+    assert_eq!(w.confirmed_progress(Revision(r1.get() + 50)), Some(r1));
+
+    // Unpolled queued event on `/a/` must NOT be acknowledged.
+    let r2 = put(&s, "/a/2", "v2");
+    assert_eq!(w.confirmed_progress(r2), Some(r1));
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert_eq!(w.confirmed_progress(r2), Some(r2));
+
+    // Mid-batch (`rev_has_more() == true`): confirmed_progress returns `None`.
+    let r3 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/a/3", "v3"),
+            BatchOp::put("/a/4", "v4"),
+        ]))
+        .unwrap()
+        .rev;
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert!(w.rev_has_more());
+    assert_eq!(w.confirmed_progress(r3), None);
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert!(!w.rev_has_more());
+    assert_eq!(w.confirmed_progress(r3), Some(r3));
+}
+
+#[test]
+fn mvcc_watch_confirmed_progress_watchlist_future_overflow_and_close() {
+    let s = MvccCacher::new();
+    let r0 = put(&s, "/a/1", "v1");
+    let r3 = put(&s, "/a/2", "v2");
+    let mut w = s.subscribe(b"/a/", r3).unwrap();
+    assert_eq!(w.try_next().unwrap(), None);
+
+    // WatchList (`Phase::Initial`) and CatchUp (`Phase::CatchUp`) return `None`
+    // until they finish and enter `Phase::Live` with an empty buffer.
+    let mut wl = s.watch_list(b"/a/").unwrap();
+    assert_eq!(wl.confirmed_progress(r3), None);
+    while let Some(ev) = wl.try_next().unwrap() {
+        if matches!(
+            ev,
+            WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(wl.confirmed_progress(r3), Some(r3));
+    let cu = s.subscribe(b"/a/", r0).unwrap();
+    assert_eq!(cu.confirmed_progress(r3), None);
+
+    // Future-RV subscribe clamps confirmed progress to `head.min(store_progress)`.
+    let future = Revision(r3.get() + 10);
+    let mut fw = s
+        .subscribe_prefixes_from_or_future(&[b"/a/"], future)
+        .unwrap();
+    assert_eq!(fw.try_next().unwrap(), None);
+    assert_eq!(fw.confirmed_progress(r3), Some(r3));
+    assert_eq!(fw.confirmed_progress(future), Some(r3));
+
+    // Overflowed and closed cursors must never confirm progress.
+    let s_ov = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 1,
+        ..MvccConfig::default()
+    });
+    let ov = s_ov.subscribe(b"/a/", s_ov.current_revision()).unwrap();
+    put(&s_ov, "/a/x", "1");
+    let r_ov = put(&s_ov, "/a/y", "2");
+    assert_eq!(ov.confirmed_progress(r_ov), None);
+
+    assert!(s.close_watches() >= 1);
+    assert_eq!(w.confirmed_progress(r3), None);
 }

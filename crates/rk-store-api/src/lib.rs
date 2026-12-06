@@ -211,6 +211,28 @@ pub enum WriteOp {
     },
     /// Delete the key.
     Delete,
+    /// Compare only (etcd `Compare` without a mutation): inside a
+    /// [`BatchTxnRequest`] the op's [`BatchOp::expect`] is evaluated with the
+    /// other preconditions against the pre-batch snapshot and the key is never
+    /// touched (its result is `mutated: false`; a batch of checks and no-op
+    /// deletes does not advance the revision). It lets one batch be fenced on
+    /// the exact `mod_rev` of a key it does not write. A single-key
+    /// [`TxnRequest`] refuses it with [`StoreError::Transient`]
+    /// ([`CHECK_IN_TXN`]) without evaluating anything.
+    Check,
+}
+
+/// [`StoreError::Transient`] message of a [`WriteOp::Check`] sent as a
+/// single-key [`TxnRequest`].
+pub const CHECK_IN_TXN: &str = "WriteOp::Check is only valid inside batch_txn";
+
+impl WriteOp {
+    /// Whether this op is a compare-only [`WriteOp::Check`].
+    #[inline]
+    #[must_use]
+    pub const fn is_check(&self) -> bool {
+        matches!(self, WriteOp::Check)
+    }
 }
 
 /// A single-key conditional transaction (leader pre-evaluated, Track 01 §2.1).
@@ -402,6 +424,16 @@ impl BatchOp {
         }
     }
 
+    /// Compare-only operation ([`WriteOp::Check`]): the batch commits only
+    /// while `key` satisfies `expect`; the key itself is never written.
+    pub fn check(key: impl Into<Bytes>, expect: ExpectRev) -> Self {
+        BatchOp {
+            key: key.into(),
+            op: WriteOp::Check,
+            expect,
+        }
+    }
+
     /// Attach a per-op precondition evaluated against the pre-batch snapshot.
     pub fn with_expect(mut self, expect: ExpectRev) -> Self {
         self.expect = expect;
@@ -430,26 +462,116 @@ impl BatchOp {
 /// `Err(StoreError::Conflict { current })`: zero mutations, no revision bump.
 /// When a key appears more than once in `ops`, each occurrence's `expect` is
 /// still checked against the pre-batch snapshot (not against earlier ops).
+///
+/// [`Self::expect_head`] is a whole-store revision fence: when `Some(h)`, the batch
+/// applies only if the store's pre-batch head revision (in a replicated store: the
+/// leader's tentative head, i.e. including every entry proposed before it) is exactly
+/// `h`; otherwise it fails with `Err(StoreError::Conflict { current: Some(head) })`
+/// before any per-op precondition or the no-op fast path, applying zero mutations.
+/// A caller that evaluated arbitrary reads (multi-key compares, range scans) at
+/// snapshot `h` thereby commits strictly serializably at `h + 1`: no write it did
+/// not observe can be ordered between its reads and its mutations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchTxnRequest {
     /// Ordered mutations to apply atomically at a single revision.
     pub ops: Vec<BatchOp>,
     /// Which values (`prev`/`current`) to materialize per operation.
     pub return_flags: TxnReturnFlags,
+    /// Optional whole-store head-revision fence (see the type docs).
+    pub expect_head: Option<Revision>,
 }
 
 impl BatchTxnRequest {
-    /// Construct a batch request with default return flags.
+    /// Construct a batch request with default return flags and no head fence.
     pub fn new(ops: Vec<BatchOp>) -> Self {
         BatchTxnRequest {
             ops,
             return_flags: TxnReturnFlags::default(),
+            expect_head: None,
+        }
+    }
+
+    /// Fence the batch on the store's pre-batch head revision (see the type docs).
+    pub fn with_expect_head(mut self, head: Revision) -> Self {
+        self.expect_head = Some(head);
+        self
+    }
+
+    /// Evaluate [`Self::expect_head`] against the store's pre-batch `head`.
+    ///
+    /// Returns `Err(StoreError::Conflict { current: Some(head) })` when fenced on a
+    /// different revision.
+    #[inline]
+    pub fn check_head(&self, head: Revision) -> Result<(), StoreError> {
+        match self.expect_head {
+            Some(h) if h != head => Err(StoreError::Conflict {
+                current: Some(head),
+            }),
+            _ => Ok(()),
         }
     }
 
     /// Configure whether `prev`/`current` must be materialized per operation.
     pub fn with_return_flags(mut self, flags: TxnReturnFlags) -> Self {
         self.return_flags = flags;
+        self
+    }
+
+    /// Indices of the compare-only ([`WriteOp::Check`]) ops (empty, without
+    /// allocating, when there are none).
+    #[must_use]
+    pub fn check_positions(&self) -> Vec<usize> {
+        if !self.ops.iter().any(|o| o.op.is_check()) {
+            return Vec::new();
+        }
+        self.ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.op.is_check())
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+impl BatchTxnResponse {
+    /// For stores whose commit path yields one result per **mutating** op
+    /// (checks are planned away): re-inserts a `mutated: false` result at
+    /// every compare-only position `checks` (from
+    /// [`BatchTxnRequest::check_positions`]) so the response again has one
+    /// result per input op. A response that already has `n_ops` results is
+    /// returned unchanged.
+    ///
+    /// `O(n_ops)`: `checks` is strictly ascending (as
+    /// [`BatchTxnRequest::check_positions`] yields it) and is consumed by a
+    /// single forward cursor merged with the planned results — never searched
+    /// per output slot. An unsorted / duplicated slice is normalized first
+    /// (`O(k log k)`), so the alignment never depends on the caller's order.
+    #[must_use]
+    pub fn with_check_results(mut self, checks: &[usize], n_ops: usize) -> Self {
+        if checks.is_empty() || self.results.len() >= n_ops {
+            return self;
+        }
+        if !checks.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+            let mut sorted = checks.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            return self.with_check_results(&sorted, n_ops);
+        }
+        let mut planned = core::mem::take(&mut self.results).into_iter();
+        let mut checks = checks.iter().copied().peekable();
+        let mut out = Vec::with_capacity(n_ops);
+        for i in 0..n_ops {
+            if checks.next_if_eq(&i).is_some() {
+                out.push(BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                });
+            } else if let Some(r) = planned.next() {
+                out.push(r);
+            }
+        }
+        self.results = out;
         self
     }
 }
@@ -640,6 +762,55 @@ pub trait WatchCursor: Send {
     /// fallen behind the compaction floor (`410 Gone`); the watcher must relist.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>>;
 
+    /// End-of-revision signal: `true` while the event most recently returned by
+    /// [`Self::poll_event`] is followed by at least one more event of the **same**
+    /// revision for this cursor (an atomic multi-key batch still being
+    /// delivered); `false` once that event completes its revision.
+    ///
+    /// Consumers that must act on whole revisions (coalescing a batch, or
+    /// resolving several keys of one logical object) buffer events until this
+    /// returns `false`, and must not report progress through a revision before
+    /// then. The default claims every event completes its revision; a cursor
+    /// that can split one revision across polls (any cursor over
+    /// [`KvStore::batch_txn`] history) must override it.
+    fn rev_has_more(&self) -> bool {
+        false
+    }
+
+    /// `true` once the store closed this cursor (e.g. an HA member replaced its state
+    /// machine on a snapshot install): every further poll fails with a retryable
+    /// [`StoreError::Transient`], and the cursor's history is no longer authoritative.
+    /// A consumer about to acknowledge progress **without** polling (e.g. it already
+    /// holds an event above the progress target) must check this first and fail
+    /// instead: a progress notification at a revision read from the replacement state
+    /// could otherwise cover writes this cursor never delivered. The default (never
+    /// closed by the store) suits cursors that end only through `poll_event` errors;
+    /// wrappers must forward it.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    /// Highest revision `<= store_progress` that this cursor explicitly
+    /// confirms drained: every event at or below that revision has already been
+    /// returned by [`Self::poll_event`] (or skipped by the cursor's floor),
+    /// with no buffered or queued event remaining at or below it.
+    ///
+    /// Callers sample `store_progress` from [`KvStore::watch_progress_revision`]
+    /// **before** polling the cursor to `Poll::Pending`, then query this method
+    /// before advancing an idle progress bookmark.
+    ///
+    /// Returns `None` by default (event-only progress): a generic or buffering
+    /// cursor that can hold an undelivered event across `Poll::Pending` cannot
+    /// prove it has drained through `store_progress`, so idle bookmarks must
+    /// not advance past delivered events. Cursors that maintain an exact
+    /// empty-queue drain watermark (such as `MvccWatch`) override this;
+    /// transparent wrappers that preserve the invariant forward it (returning
+    /// `None` whenever they hold a retained/undelivered event).
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        let _ = store_progress;
+        None
+    }
+
     /// Non-blocking pull: `Ok(None)` when caught up.
     fn try_next(&mut self) -> Result<Option<WatchEvent>, StoreError> {
         let mut cx = Context::from_waker(Waker::noop());
@@ -699,7 +870,22 @@ pub trait KvStore: Send + Sync + 'static {
     type Watch: WatchCursor;
 
     /// Latest committed revision.
+    ///
+    /// Coherent with reads: a latest read (`get` / `list_page` with `at = None`)
+    /// that returned revision `R` happens-before any later call returning `>= R`.
     fn current_revision(&self) -> Revision;
+
+    /// Highest revision `R` whose events have already been fanned out to every
+    /// registered watch cursor (`<= current_revision()` when sampled together).
+    ///
+    /// A watch progress notification (etcd `progress_notify`, Kubernetes
+    /// `BOOKMARK`) may advertise `R` only once every event at `<= R` is queued in
+    /// the watcher's cursor; stores that publish a new head before fanning its
+    /// events out override this. The default is [`Self::current_revision`], correct
+    /// for stores whose fan-out completes before the head is published.
+    fn watch_progress_revision(&self) -> Revision {
+        self.current_revision()
+    }
 
     /// Compaction floor: reads/watches at revisions below this fail with `410`.
     fn compacted_revision(&self) -> Revision;
@@ -742,6 +928,59 @@ pub trait KvStore: Send + Sync + 'static {
     /// `sendInitialEvents=true` WatchList: synthetic `Added` for every live key at a
     /// consistent snapshot, one `Bookmark { initial_events_end: true }`, then live events.
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError>;
+
+    /// [`Self::subscribe`] over the union of `prefixes` as ONE revision-ordered
+    /// stream (same-revision events of every prefix arrive together).
+    ///
+    /// The default subscribes to the prefixes' [`longest_common_prefix`], so it may
+    /// also deliver keys under none of them: callers filter by key. An exact
+    /// implementation registers each prefix with the store and never delivers (nor
+    /// charges the watcher's bounded queue for) a key outside them.
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.subscribe(longest_common_prefix(prefixes), from_rev)
+    }
+
+    /// [`Self::watch_list`] over the union of `prefixes`: the initial snapshot
+    /// streams in ascending key order across all prefixes, then live events as in
+    /// [`Self::subscribe_prefixes`]. The default (common-prefix) implementation may
+    /// include keys under none of `prefixes`; callers filter by key.
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        self.watch_list(longest_common_prefix(prefixes))
+    }
+
+    /// Like [`Self::subscribe_prefixes`], except when `from_rev > current_revision()`
+    /// the store registers at the current head while applying `from_rev` as a
+    /// skip floor before queue accounting so writes `<= from_rev` never charge
+    /// or overflow the bounded watch queue.
+    ///
+    /// Required (no clamping default) so wrapper stores (e.g. revision
+    /// translators, encryption layers, Raft proxies) explicitly forward or
+    /// translate the future floor instead of silently clamping to head.
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError>;
+}
+
+/// Longest byte prefix shared by every element of `prefixes` (empty for none).
+pub fn longest_common_prefix<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
+    let Some((first, rest)) = prefixes.split_first() else {
+        return &[];
+    };
+    let n = rest.iter().fold(first.len(), |n, p| {
+        first
+            .iter()
+            .zip(p.iter())
+            .take(n)
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    first.get(..n).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -767,6 +1006,18 @@ mod tests {
     }
 
     #[test]
+    fn longest_common_prefix_of_prefix_sets() {
+        let p: [&[u8]; 2] = [
+            b"/registry/events/ns/",
+            b"/registry/events.k8s.io/events/ns/",
+        ];
+        assert_eq!(longest_common_prefix(&p), b"/registry/events");
+        assert_eq!(longest_common_prefix(&[b"/a/b/".as_slice()]), b"/a/b/");
+        assert_eq!(longest_common_prefix(&[b"/a/".as_slice(), b"/a/b"]), b"/a/");
+        assert_eq!(longest_common_prefix(&[]), b"");
+    }
+
+    #[test]
     fn error_http_mapping() {
         assert_eq!(StoreError::NotFound.http_status(), 404);
         assert_eq!(StoreError::Conflict { current: None }.http_status(), 409);
@@ -777,5 +1028,100 @@ mod tests {
         assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
         assert!(StoreError::Transient("x").is_retryable());
         assert!(!StoreError::UncertainWrite.is_retryable());
+    }
+
+    #[test]
+    fn check_results_are_reinserted_in_input_order() {
+        let req = BatchTxnRequest::new(vec![
+            BatchOp::check(&b"/crd"[..], ExpectRev::Exact(Revision(7))),
+            BatchOp::put(&b"/a"[..], &b"1"[..]),
+            BatchOp::check(&b"/b"[..], ExpectRev::Absent),
+            BatchOp::delete(&b"/c"[..]),
+        ]);
+        let checks = req.check_positions();
+        assert_eq!(checks, [0, 2]);
+        assert!(req.ops[0].op.is_check() && !req.ops[1].op.is_check());
+        assert!(BatchTxnRequest::new(vec![]).check_positions().is_empty());
+        let r = |m: bool| BatchOpResult {
+            mutated: m,
+            prev: None,
+            current: None,
+        };
+        let planned = BatchTxnResponse {
+            rev: Revision(8),
+            mutated: true,
+            results: vec![r(true), r(false)],
+        };
+        let full = planned.with_check_results(&checks, 4);
+        let got: Vec<bool> = full.results.iter().map(|x| x.mutated).collect();
+        assert_eq!(got, [false, true, false, false]);
+        // Already complete (the no-op fast path answers every op): unchanged.
+        let same = full.clone().with_check_results(&checks, 4);
+        assert_eq!(same, full);
+        // Unsorted / duplicated positions are normalized, never misaligned.
+        let planned = BatchTxnResponse {
+            rev: Revision(8),
+            mutated: true,
+            results: vec![r(true), r(false)],
+        };
+        let full = planned.with_check_results(&[2, 0, 2], 4);
+        let got: Vec<bool> = full.results.iter().map(|x| x.mutated).collect();
+        assert_eq!(got, [false, true, false, false]);
+    }
+
+    /// R4 review `P1-8`: alignment is one forward pass — a 32,768-op batch
+    /// (1 put + 32,767 checks, and alternating put/check) re-aligns exactly
+    /// and in linear time (the old per-slot `contains` scan was `O(N^2)`:
+    /// ~0.5 G comparisons here, seconds in debug builds).
+    #[test]
+    fn check_results_alignment_is_linear_for_huge_batches() {
+        const N: usize = 32_768;
+        let r = |m: bool| BatchOpResult {
+            mutated: m,
+            prev: None,
+            current: None,
+        };
+        let started = std::time::Instant::now();
+        // 1 put (last) + N-1 checks.
+        let checks: Vec<usize> = (0..N - 1).collect();
+        let full = BatchTxnResponse {
+            rev: Revision(9),
+            mutated: true,
+            results: vec![r(true)],
+        }
+        .with_check_results(&checks, N);
+        assert_eq!(full.results.len(), N);
+        assert!(full.results[..N - 1].iter().all(|x| !x.mutated));
+        assert!(full.results[N - 1].mutated);
+        // Alternating check/put: every odd slot is a planned result.
+        let ops: Vec<BatchOp> = (0..N)
+            .map(|i| {
+                if i % 2 == 0 {
+                    BatchOp::check(&b"/crd"[..], ExpectRev::Absent)
+                } else {
+                    BatchOp::put(&b"/a"[..], &b"1"[..])
+                }
+            })
+            .collect();
+        let req = BatchTxnRequest::new(ops);
+        let checks = req.check_positions();
+        assert_eq!(checks.len(), N / 2);
+        let full = BatchTxnResponse {
+            rev: Revision(9),
+            mutated: true,
+            results: (0..N / 2).map(|_| r(true)).collect(),
+        }
+        .with_check_results(&checks, N);
+        let ok = full
+            .results
+            .iter()
+            .enumerate()
+            .all(|(i, x)| x.mutated == (i % 2 == 1));
+        assert!(ok && full.results.len() == N);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(500),
+            "alignment of {N} ops took {took:?}"
+        );
     }
 }

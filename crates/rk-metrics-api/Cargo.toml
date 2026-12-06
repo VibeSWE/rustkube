@@ -1,0 +1,43 @@
+[package]
+name = "rk-metrics-api"
+description = "Tier-1 built-in metrics.k8s.io/v1beta1 engine: kubelet /metrics/resource parsing (in-process or HTTPS/mTLS scrapes), a bounded in-memory two-sample rate store and NodeMetrics / PodMetrics wire rendering (zero storage writes)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Canonical `resource.Quantity` strings (BinarySI memory) + label selectors.
+rk-api-meta.workspace = true
+rk-meta-soa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+# Single-flight on-demand refresh, per-source timeouts and concurrent scrapes.
+tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
+# HTTPS / mTLS scrapes of remote kubelets' `/metrics/resource` (already locked
+# via rk-apiserver).
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+# The kubelet's own cgroup v2 reader + `/metrics/resource` encoder: the
+# accuracy suite feeds its real output through this crate's parser (dev-only
+# edge; Tier 1 never links Tier 2).
+rk-kubelet-streaming.workspace = true
+tempfile = "3.27"
+# `test-util`: paused-time (deterministic) admission-timer regressions.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "test-util"] }
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[lints]
+workspace = true

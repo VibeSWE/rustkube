@@ -20,6 +20,9 @@
 #[path = "../../rk-api-core/tests/support/wire.rs"]
 mod refwire;
 
+#[path = "support/corpus.rs"]
+mod corpus;
+
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
@@ -4944,5 +4947,2283 @@ fn populated_map_and_nested_message_delimiter_error_preserves_state() {
     assert_eq!(
         pod.metadata.name, "keep",
         "delimiter error after non-optional nested message must preserve \"keep\""
+    );
+}
+
+/// Regression (test-k3s-corpus-roundtrip): multi-level `json:",inline"` struct
+/// embedding (`NamedRuleWithOperations` -> `RuleWithOperations` -> `Rule` in
+/// `admissionregistration.k8s.io/v1`) decodes all nested inline fields under
+/// `FieldValidation::Strict` without false-positive `Seen` index-0 duplicate
+/// collisions (`resourceNames` / `operations` / `apiGroups`), still catches
+/// genuine duplicates and unknown fields, and preserves state on delimiter errors.
+#[test]
+fn nested_inline_struct_json_decode_and_duplicate_tracking() {
+    use rk_api_admissionregistration::{
+        MatchResources, NamedRuleWithOperations, Rule, RuleWithOperations,
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        ValidatingAdmissionPolicyBindingSpec, ValidatingAdmissionPolicySpec,
+    };
+
+    let policy_json = br#"{
+        "apiVersion":"admissionregistration.k8s.io/v1",
+        "kind":"ValidatingAdmissionPolicy",
+        "metadata":{"name":"deny-privileged"},
+        "spec":{
+            "matchConstraints":{
+                "resourceRules":[{
+                    "resourceNames":["app-a"],
+                    "operations":["CREATE","UPDATE"],
+                    "apiGroups":["apps"],
+                    "apiVersions":["v1"],
+                    "resources":["deployments"],
+                    "scope":"Namespaced"
+                }]
+            }
+        }
+    }"#;
+
+    let strict = DecodeOptions::with_validation(FieldValidation::Strict);
+    let mut warnings = Vec::new();
+    let policy: ValidatingAdmissionPolicy =
+        decode_json(policy_json, &strict, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    let rules = &policy
+        .spec
+        .match_constraints
+        .as_ref()
+        .unwrap()
+        .resource_rules;
+    assert_eq!(rules.len(), 1);
+    let r = &rules[0];
+    assert_eq!(r.resource_names, vec!["app-a"]);
+    assert_eq!(r.rule_with_operations.operations, vec!["CREATE", "UPDATE"]);
+    assert_eq!(r.rule_with_operations.rule.api_groups, vec!["apps"]);
+    assert_eq!(r.rule_with_operations.rule.api_versions, vec!["v1"]);
+    assert_eq!(r.rule_with_operations.rule.resources, vec!["deployments"]);
+    assert_eq!(
+        r.rule_with_operations.rule.scope.as_deref(),
+        Some("Namespaced")
+    );
+
+    // JSON and Protobuf round-trips match identically.
+    let mut out_json = Vec::new();
+    encode_json(&policy, &mut out_json).unwrap();
+    let from_json: ValidatingAdmissionPolicy =
+        decode_json(&out_json, &strict, &mut warnings).unwrap();
+    assert_eq!(from_json, policy);
+
+    let mut out_pb = Vec::new();
+    rk_wire::encode_protobuf(&policy, &mut out_pb).unwrap();
+    let from_pb: ValidatingAdmissionPolicy = rk_wire::decode_protobuf(&out_pb, &strict).unwrap();
+    assert_eq!(from_pb, policy);
+
+    // Same nested-inline structure inside ValidatingAdmissionPolicyBinding.
+    let binding = ValidatingAdmissionPolicyBinding {
+        type_meta: ValidatingAdmissionPolicyBinding::type_meta(),
+        metadata: corpus_meta("deny-privileged-binding", None),
+        spec: ValidatingAdmissionPolicyBindingSpec {
+            policy_name: "deny-privileged".into(),
+            match_resources: Some(Box::new(MatchResources {
+                resource_rules: vec![NamedRuleWithOperations {
+                    resource_names: vec!["web".into()],
+                    rule_with_operations: RuleWithOperations {
+                        operations: vec!["CREATE".into()],
+                        rule: Rule {
+                            api_groups: vec!["".into()],
+                            api_versions: vec!["v1".into()],
+                            resources: vec!["pods".into()],
+                            scope: Some("Namespaced".into()),
+                        },
+                    },
+                }],
+                ..MatchResources::default()
+            })),
+            ..ValidatingAdmissionPolicyBindingSpec::default()
+        },
+    };
+    assert_object_roundtrip(
+        &binding,
+        "admissionregistration.k8s.io",
+        "v1",
+        "ValidatingAdmissionPolicyBinding",
+    );
+
+    // Genuine duplicate depth-2 inline field must be rejected in Strict and warned in Warn.
+    let dup_json = br#"{
+        "resourceNames":["a"],
+        "operations":["CREATE"],
+        "apiGroups":["apps"],
+        "apiGroups":["batch"]
+    }"#;
+    let err =
+        decode_json::<NamedRuleWithOperations>(dup_json, &strict, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), WireErrorKind::StrictDecoding, "{err}");
+    assert!(
+        err.detail().contains("duplicate field \"apiGroups\""),
+        "unexpected strict error: {err}"
+    );
+    let mut warn_list = Vec::new();
+    let warn_decoded: NamedRuleWithOperations = decode_json(
+        dup_json,
+        &DecodeOptions::with_validation(FieldValidation::Warn),
+        &mut warn_list,
+    )
+    .unwrap();
+    assert_eq!(
+        warn_decoded.rule_with_operations.rule.api_groups,
+        vec!["batch"]
+    );
+    assert_eq!(warn_list, vec!["duplicate field \"apiGroups\""]);
+
+    // Unknown field alongside nested inline fields must still be reported.
+    let unk_json = br#"{"operations":["CREATE"],"apiGroups":["apps"],"bogus":1}"#;
+    let err_unk =
+        decode_json::<NamedRuleWithOperations>(unk_json, &strict, &mut Vec::new()).unwrap_err();
+    assert_eq!(err_unk.kind(), WireErrorKind::StrictDecoding, "{err_unk}");
+    assert!(
+        err_unk.detail().contains("unknown field \"bogus\""),
+        "unexpected error: {err_unk}"
+    );
+
+    // Delimiter error after depth-2 inline field must preserve existing state.
+    let mut existing = NamedRuleWithOperations {
+        resource_names: vec!["keep".into()],
+        rule_with_operations: RuleWithOperations {
+            operations: vec!["GET".into()],
+            rule: Rule {
+                api_groups: vec!["keep-group".into()],
+                ..Rule::default()
+            },
+        },
+    };
+    let err_delim = rk_wire::json::decode_json_into(
+        br#"{"apiGroups":["mutated"] true}"#,
+        &strict,
+        &mut existing,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err_delim.kind(), WireErrorKind::Json, "{err_delim}");
+    assert_eq!(
+        existing.rule_with_operations.rule.api_groups,
+        vec!["keep-group"]
+    );
+
+    // Also verify `ValidatingAdmissionPolicySpec` direct construction compiles cleanly.
+    let _ = ValidatingAdmissionPolicySpec::default();
+}
+
+/// Self-contained synthetic end-to-end tests for the `test-k3s-corpus-roundtrip`
+/// harness (zero private cluster data): happy path across built-in, aggregated,
+/// and CRD GVRs; StatefulSet JSON-only embedded `TypeMeta` normalization;
+/// redacted-corpus handling; and negative tests for dropped/unknown JSON fields,
+/// protobuf byte mismatches, and unmapped built-in GVRs.
+#[test]
+fn k3s_corpus_harness_synthetic_end_to_end() {
+    use rk_api_admissionregistration::{
+        MatchResources, NamedRuleWithOperations, Rule, RuleWithOperations,
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyList, ValidatingAdmissionPolicySpec,
+    };
+    use rk_api_apps::{StatefulSet, StatefulSetList, StatefulSetSpec};
+    use rk_api_core::{
+        PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodList, Secret, SecretList,
+    };
+    use rk_api_meta::{FieldsV1, ManagedFieldsEntry};
+    use rk_wire::protobuf::{MAGIC, put_bytes};
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let uniq = format!(
+        "rk-wire-corpus-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = TempDir(std::env::temp_dir().join(uniq));
+    let dir = &root.0;
+
+    let write_page = |fmt: &str, gvr: &str, ext: &str, bytes: &[u8]| {
+        let parts: Vec<&str> = gvr.split('/').collect();
+        let p = dir
+            .join("objects")
+            .join(fmt)
+            .join(parts[0])
+            .join(parts[1])
+            .join(format!("{}.page0.{ext}", parts[2]));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+    };
+
+    // 1. core/v1/pods
+    let pod_list = PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "100".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![Pod {
+            metadata: ObjectMeta {
+                name: "pod-a".into(),
+                namespace: "default".into(),
+                uid: "uid-pod-a".into(),
+                resource_version: "100".into(),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }]),
+    };
+    let mut pod_json = Vec::new();
+    encode_json(&pod_list, &mut pod_json).unwrap();
+    let mut pod_pb = Vec::new();
+    rk_wire::encode_protobuf(&pod_list, &mut pod_pb).unwrap();
+    write_page("json", "core/v1/pods", "json", &pod_json);
+    write_page("protobuf", "core/v1/pods", "pb", &pod_pb);
+
+    // 2. core/v1/secrets (with managedFields.fieldsV1 for redaction pretty-print test)
+    let secret_list = SecretList {
+        type_meta: SecretList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "101".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![Secret {
+            metadata: ObjectMeta {
+                name: "sec-a".into(),
+                namespace: "default".into(),
+                uid: "uid-sec-a".into(),
+                resource_version: "101".into(),
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "synth".into(),
+                    operation: "Update".into(),
+                    api_version: "v1".into(),
+                    fields_type: "FieldsV1".into(),
+                    fields_v1: Some(FieldsV1::new(br#"{"f:data":{"f:k":{}}}"#.to_vec())),
+                    ..ManagedFieldsEntry::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([("k".into(), Some(b"synthetic".to_vec()))])),
+            type_: "Opaque".into(),
+            ..Secret::default()
+        }]),
+    };
+    let mut sec_json = Vec::new();
+    encode_json(&secret_list, &mut sec_json).unwrap();
+    let mut sec_pb = Vec::new();
+    rk_wire::encode_protobuf(&secret_list, &mut sec_pb).unwrap();
+    write_page("json", "core/v1/secrets", "json", &sec_json);
+    write_page("protobuf", "core/v1/secrets", "pb", &sec_pb);
+
+    // 3. apps/v1/statefulsets (with embedded PVC carrying JSON-only TypeMeta)
+    let sts_list = StatefulSetList {
+        type_meta: StatefulSetList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "102".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![StatefulSet {
+            metadata: ObjectMeta {
+                name: "sts-a".into(),
+                namespace: "default".into(),
+                uid: "uid-sts-a".into(),
+                resource_version: "102".into(),
+                ..ObjectMeta::default()
+            },
+            spec: StatefulSetSpec {
+                service_name: "sts-svc".into(),
+                volume_claim_templates: vec![PersistentVolumeClaim {
+                    type_meta: PersistentVolumeClaim::type_meta(),
+                    metadata: ObjectMeta {
+                        name: "data".into(),
+                        ..ObjectMeta::default()
+                    },
+                    spec: PersistentVolumeClaimSpec::default(),
+                    ..PersistentVolumeClaim::default()
+                }],
+                ..StatefulSetSpec::default()
+            },
+            ..StatefulSet::default()
+        }]),
+    };
+    let mut sts_json = Vec::new();
+    encode_json(&sts_list, &mut sts_json).unwrap();
+    let mut sts_pb = Vec::new();
+    rk_wire::encode_protobuf(&sts_list, &mut sts_pb).unwrap();
+    write_page("json", "apps/v1/statefulsets", "json", &sts_json);
+    write_page("protobuf", "apps/v1/statefulsets", "pb", &sts_pb);
+
+    // 4. admissionregistration.k8s.io/v1/validatingadmissionpolicies (2-level nested inline)
+    let vap_list = ValidatingAdmissionPolicyList {
+        type_meta: ValidatingAdmissionPolicyList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "103".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![ValidatingAdmissionPolicy {
+            metadata: ObjectMeta {
+                name: "vap-a".into(),
+                uid: "uid-vap-a".into(),
+                resource_version: "103".into(),
+                ..ObjectMeta::default()
+            },
+            spec: ValidatingAdmissionPolicySpec {
+                match_constraints: Some(Box::new(MatchResources {
+                    resource_rules: vec![NamedRuleWithOperations {
+                        resource_names: vec!["target".into()],
+                        rule_with_operations: RuleWithOperations {
+                            operations: vec!["CREATE".into()],
+                            rule: Rule {
+                                api_groups: vec!["apps".into()],
+                                api_versions: vec!["v1".into()],
+                                resources: vec!["deployments".into()],
+                                scope: Some("Namespaced".into()),
+                            },
+                        },
+                    }],
+                    ..MatchResources::default()
+                })),
+                ..ValidatingAdmissionPolicySpec::default()
+            },
+            ..ValidatingAdmissionPolicy::default()
+        }]),
+    };
+    let mut vap_json = Vec::new();
+    encode_json(&vap_list, &mut vap_json).unwrap();
+    let mut vap_pb = Vec::new();
+    rk_wire::encode_protobuf(&vap_list, &mut vap_pb).unwrap();
+    write_page(
+        "json",
+        "admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+        "json",
+        &vap_json,
+    );
+    write_page(
+        "protobuf",
+        "admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+        "pb",
+        &vap_pb,
+    );
+
+    // 5. Aggregated APIService: metrics.k8s.io/v1beta1/nodes
+    write_page(
+        "json",
+        "metrics.k8s.io/v1beta1/nodes",
+        "json",
+        br#"{"kind":"NodeMetricsList","apiVersion":"metrics.k8s.io/v1beta1","metadata":{},"items":[{"metadata":{"name":"n1"}}]}"#,
+    );
+    let mut agg_pb = Vec::new();
+    agg_pb.extend_from_slice(&MAGIC);
+    let mut agg_tm = Vec::new();
+    put_bytes(&mut agg_tm, 1, b"metrics.k8s.io/v1beta1");
+    put_bytes(&mut agg_tm, 2, b"NodeMetricsList");
+    put_bytes(&mut agg_pb, 1, &agg_tm);
+    put_bytes(&mut agg_pb, 2, b"");
+    put_bytes(&mut agg_pb, 3, b"");
+    put_bytes(&mut agg_pb, 4, b"");
+    write_page("protobuf", "metrics.k8s.io/v1beta1/nodes", "pb", &agg_pb);
+
+    // 5b. apiextensions.k8s.io/v1/customresourcedefinitions (positive CRD evidence for widgets)
+    let crd_list = rk_api_apiextensions::CustomResourceDefinitionList {
+        type_meta: rk_api_meta::TypeMeta::new(
+            "apiextensions.k8s.io/v1",
+            "CustomResourceDefinitionList",
+        ),
+        metadata: ListMeta {
+            resource_version: "104".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![rk_api_apiextensions::CustomResourceDefinition {
+            metadata: ObjectMeta {
+                name: "widgets.example.com".into(),
+                uid: "uid-crd-widgets".into(),
+                resource_version: "104".into(),
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_apiextensions::CustomResourceDefinitionSpec {
+                group: "example.com".into(),
+                names: rk_api_apiextensions::CustomResourceDefinitionNames {
+                    plural: "widgets".into(),
+                    kind: "Widget".into(),
+                    ..rk_api_apiextensions::CustomResourceDefinitionNames::default()
+                },
+                scope: "Namespaced".into(),
+                versions: Some(vec![
+                    rk_api_apiextensions::CustomResourceDefinitionVersion {
+                        name: "v1".into(),
+                        served: true,
+                        storage: true,
+                        ..rk_api_apiextensions::CustomResourceDefinitionVersion::default()
+                    },
+                ]),
+                ..rk_api_apiextensions::CustomResourceDefinitionSpec::default()
+            },
+            ..rk_api_apiextensions::CustomResourceDefinition::default()
+        }]),
+    };
+    let mut crd_json = Vec::new();
+    encode_json(&crd_list, &mut crd_json).unwrap();
+    let mut crd_pb = Vec::new();
+    rk_wire::encode_protobuf(&crd_list, &mut crd_pb).unwrap();
+    write_page(
+        "json",
+        "apiextensions.k8s.io/v1/customresourcedefinitions",
+        "json",
+        &crd_json,
+    );
+    write_page(
+        "protobuf",
+        "apiextensions.k8s.io/v1/customresourcedefinitions",
+        "pb",
+        &crd_pb,
+    );
+
+    // 6. CRD: example.com/v1/widgets (HTTP 406 protobuf, backed by positive CRD evidence above)
+    write_page(
+        "json",
+        "example.com/v1/widgets",
+        "json",
+        br#"{"kind":"WidgetList","apiVersion":"example.com/v1","metadata":{},"items":[{"metadata":{"name":"w1"}}]}"#,
+    );
+
+    let index_json = r#"[
+        {"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"core/v1/secrets","kind":"Secret","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"apps/v1/statefulsets","kind":"StatefulSet","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"admissionregistration.k8s.io/v1/validatingadmissionpolicies","kind":"ValidatingAdmissionPolicy","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"metrics.k8s.io/v1beta1/nodes","kind":"NodeMetrics","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+        {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"HTTP 406"}
+    ]"#;
+    std::fs::write(dir.join("gvr-index.json"), index_json).unwrap();
+
+    // Happy path (raw mode).
+    let report = corpus::run_corpus(dir).unwrap();
+    assert!(
+        report.is_ok(),
+        "synthetic raw corpus failed:\n{}",
+        report.format_summary()
+    );
+    assert_eq!(report.builtin_gvrs, 5);
+    assert_eq!(report.aggregated_gvrs, 1);
+    assert_eq!(report.crd_gvrs, 1);
+    assert_eq!(report.builtin_json_items, 5);
+    assert_eq!(report.builtin_pb_pages_byte_identical, 5);
+    assert_eq!(report.builtin_pb_items_byte_identical, 5);
+    assert_eq!(report.json_pb_items_compared, 5);
+    assert_eq!(report.json_pb_items_equal, 5);
+    assert_eq!(report.aggregated_pb_envelopes_identical, 1);
+    assert_eq!(report.crd_json_items, 1);
+
+    // Negative 1: unknown JSON field fails strictly.
+    let bad_pod_json = br#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"100"},"items":[{"metadata":{"name":"pod-a","namespace":"default","uid":"uid-pod-a","resourceVersion":"100"},"droppedField":true}]}"#;
+    write_page("json", "core/v1/pods", "json", bad_pod_json);
+    let r_bad_json = corpus::run_corpus(dir).unwrap();
+    assert!(!r_bad_json.is_ok());
+    assert!(r_bad_json.failures.iter().any(|f| f.stage == "json-decode"));
+    write_page("json", "core/v1/pods", "json", &pod_json);
+
+    // Negative 2: non-canonical protobuf page (extra unknown tag inside list body) fails byte-identical check.
+    let unk = rk_wire::parse_unknown(&pod_pb).unwrap();
+    let mut extra_body = unk.raw.to_vec();
+    put_bytes(&mut extra_body, 99, b"extra");
+    let mut bad_pb = Vec::new();
+    bad_pb.extend_from_slice(&MAGIC);
+    let mut pod_tm = Vec::new();
+    put_bytes(&mut pod_tm, 1, b"v1");
+    put_bytes(&mut pod_tm, 2, b"PodList");
+    put_bytes(&mut bad_pb, 1, &pod_tm);
+    put_bytes(&mut bad_pb, 2, &extra_body);
+    put_bytes(&mut bad_pb, 3, b"");
+    put_bytes(&mut bad_pb, 4, b"");
+    write_page("protobuf", "core/v1/pods", "pb", &bad_pb);
+    let r_bad_pb = corpus::run_corpus(dir).unwrap();
+    assert!(!r_bad_pb.is_ok());
+    assert!(r_bad_pb.failures.iter().any(|f| f.stage == "pb-byte-diff"));
+    write_page("protobuf", "core/v1/pods", "pb", &pod_pb);
+
+    // Redacted mode: REDACTED.md + pretty-printed secrets JSON + omitted secrets.page0.pb.
+    std::fs::write(dir.join("REDACTED.md"), "synthetic redacted marker\n").unwrap();
+    let sec_pretty =
+        serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&sec_json).unwrap())
+            .unwrap();
+    write_page("json", "core/v1/secrets", "json", &sec_pretty);
+    std::fs::remove_file(dir.join("objects/protobuf/core/v1/secrets.page0.pb")).unwrap();
+    let r_red = corpus::run_corpus(dir).unwrap();
+    assert!(
+        r_red.is_ok(),
+        "synthetic redacted corpus failed:\n{}",
+        r_red.format_summary()
+    );
+    assert!(r_red.redacted_corpus);
+    assert_eq!(r_red.redacted_pb_omitted, 1);
+    assert_eq!(r_red.builtin_pb_pages_byte_identical, 4);
+    assert_eq!(r_red.builtin_pb_items_byte_identical, 4);
+
+    // Negative 3: unmapped built-in GVR in a built-in group fails loudly (even with HTTP 406).
+    let unmapped_idx = r#"[
+        {"gvr":"core/v1/bogusresources","kind":"BogusResource","namespaced":false,"json":"ok (1 page)","items":0,"protobuf":"HTTP 406"}
+    ]"#;
+    std::fs::write(dir.join("gvr-index.json"), unmapped_idx).unwrap();
+    let r_unmapped = corpus::run_corpus(dir).unwrap();
+    assert!(!r_unmapped.is_ok());
+    assert!(
+        r_unmapped
+            .failures
+            .iter()
+            .any(|f| f.stage == "unmapped-builtin")
+    );
+}
+
+/// Regression (P1-8): `inline_fields()` probes ALL sibling inline structs
+/// (removing the 4-sibling cap) while detecting duplicates across 5th+ siblings.
+#[test]
+fn json_decode_more_than_four_sibling_inline_structs_and_duplicates() {
+    use rk_api_meta::schema::{
+        FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, Message, NO_FIELD, NO_MSG, Schema,
+        Shape, Value, ValueVisitor, ValueVisitorMut,
+    };
+
+    macro_rules! def_sib {
+        ($ty:ident, $msg_id:expr, $name:literal) => {
+            #[derive(Clone, Debug, Default, PartialEq, Eq)]
+            struct $ty {
+                v: i32,
+            }
+            impl Value for $ty {
+                fn accept<V: ValueVisitor>(&self, vis: &mut V) {
+                    vis.message(self);
+                }
+                fn accept_mut<V: ValueVisitorMut>(&mut self, vis: &mut V) {
+                    vis.message(self);
+                }
+            }
+            impl Message for $ty {
+                const MSG: u16 = $msg_id;
+                const FIELD_COUNT: u8 = 1;
+                fn schema() -> Option<Schema> {
+                    static FIELDS: [FieldDesc; 1] = [FieldDesc::new(
+                        1,
+                        0,
+                        $name.len() as u8,
+                        Kind::I32,
+                        Shape::Value,
+                        NO_MSG,
+                        0,
+                    )];
+                    static PROTO_ORDER: [u8; 1] = [0];
+                    static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+                    Some(Schema {
+                        id: Self::MSG,
+                        name: stringify!($ty),
+                        fields: &FIELDS,
+                        proto_order: &PROTO_ORDER,
+                        tag_lut: &TAG_LUT,
+                        names: $name.as_bytes(),
+                        flags: 0,
+                    })
+                }
+                fn visit_field<V: FieldVisitor>(&self, idx: u8, vis: &mut V) -> bool {
+                    if idx == 0 {
+                        vis.field(0, &self.v);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, vis: &mut V) -> bool {
+                    if idx == 0 {
+                        vis.field(0, &mut self.v);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+    }
+
+    def_sib!(Inl0, 0xfee0, "f0");
+    def_sib!(Inl1, 0xfee1, "f1");
+    def_sib!(Inl2, 0xfee2, "f2");
+    def_sib!(Inl3, 0xfee3, "f3");
+    def_sib!(Inl4, 0xfee4, "f4");
+    def_sib!(Inl5, 0xfee5, "f5");
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct SixSiblings {
+        a0: Inl0,
+        a1: Inl1,
+        a2: Inl2,
+        a3: Inl3,
+        a4: Inl4,
+        a5: Inl5,
+    }
+    impl Value for SixSiblings {
+        fn accept<V: ValueVisitor>(&self, vis: &mut V) {
+            vis.message(self);
+        }
+        fn accept_mut<V: ValueVisitorMut>(&mut self, vis: &mut V) {
+            vis.message(self);
+        }
+    }
+    impl Message for SixSiblings {
+        const MSG: u16 = 0xfee6;
+        const FIELD_COUNT: u8 = 6;
+        fn schema() -> Option<Schema> {
+            static FIELDS: [FieldDesc; 6] = [
+                FieldDesc::new(1, 0, 0, Kind::Msg, Shape::Value, Inl0::MSG, INLINE),
+                FieldDesc::new(2, 0, 0, Kind::Msg, Shape::Value, Inl1::MSG, INLINE),
+                FieldDesc::new(3, 0, 0, Kind::Msg, Shape::Value, Inl2::MSG, INLINE),
+                FieldDesc::new(4, 0, 0, Kind::Msg, Shape::Value, Inl3::MSG, INLINE),
+                FieldDesc::new(5, 0, 0, Kind::Msg, Shape::Value, Inl4::MSG, INLINE),
+                FieldDesc::new(6, 0, 0, Kind::Msg, Shape::Value, Inl5::MSG, INLINE),
+            ];
+            static PROTO_ORDER: [u8; 6] = [0, 1, 2, 3, 4, 5];
+            static TAG_LUT: [u8; 7] = [NO_FIELD, 0, 1, 2, 3, 4, 5];
+            Some(Schema {
+                id: Self::MSG,
+                name: "SixSiblings",
+                fields: &FIELDS,
+                proto_order: &PROTO_ORDER,
+                tag_lut: &TAG_LUT,
+                names: b"",
+                flags: 0,
+            })
+        }
+        fn visit_field<V: FieldVisitor>(&self, idx: u8, vis: &mut V) -> bool {
+            match idx {
+                0 => vis.field(0, &self.a0),
+                1 => vis.field(1, &self.a1),
+                2 => vis.field(2, &self.a2),
+                3 => vis.field(3, &self.a3),
+                4 => vis.field(4, &self.a4),
+                5 => vis.field(5, &self.a5),
+                _ => return false,
+            }
+            true
+        }
+        fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, vis: &mut V) -> bool {
+            match idx {
+                0 => vis.field(0, &mut self.a0),
+                1 => vis.field(1, &mut self.a1),
+                2 => vis.field(2, &mut self.a2),
+                3 => vis.field(3, &mut self.a3),
+                4 => vis.field(4, &mut self.a4),
+                5 => vis.field(5, &mut self.a5),
+                _ => return false,
+            }
+            true
+        }
+    }
+
+    let strict = DecodeOptions::with_validation(FieldValidation::Strict);
+    let mut warnings = Vec::new();
+    let decoded: SixSiblings = decode_json(
+        br#"{"f0":10,"f1":20,"f2":30,"f3":40,"f4":50,"f5":60}"#,
+        &strict,
+        &mut warnings,
+    )
+    .unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(
+        (
+            decoded.a0.v,
+            decoded.a1.v,
+            decoded.a2.v,
+            decoded.a3.v,
+            decoded.a4.v,
+            decoded.a5.v
+        ),
+        (10, 20, 30, 40, 50, 60)
+    );
+
+    // Duplicate detection on 5th and 6th sibling inline structs.
+    let dup_err = decode_json::<SixSiblings>(
+        br#"{"f4":1,"f5":2,"f4":3,"f5":4}"#,
+        &strict,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(dup_err.kind(), WireErrorKind::StrictDecoding);
+    assert!(dup_err.detail().contains(r#"duplicate field "f4""#));
+    assert!(dup_err.detail().contains(r#"duplicate field "f5""#));
+
+    let mut warn_list = Vec::new();
+    let warn_dec: SixSiblings = decode_json(
+        br#"{"f4":1,"f5":2,"f4":3,"f5":4}"#,
+        &DecodeOptions::with_validation(FieldValidation::Warn),
+        &mut warn_list,
+    )
+    .unwrap();
+    assert_eq!((warn_dec.a4.v, warn_dec.a5.v), (3, 4));
+    assert_eq!(
+        warn_list,
+        vec![r#"duplicate field "f4""#, r#"duplicate field "f5""#]
+    );
+}
+
+struct SynthCorpusDir(std::path::PathBuf);
+impl Drop for SynthCorpusDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_synth_corpus_dir(tag: &str) -> SynthCorpusDir {
+    let uniq = format!(
+        "rk-wire-r2-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let d = SynthCorpusDir(std::env::temp_dir().join(uniq));
+    std::fs::create_dir_all(&d.0).unwrap();
+    d
+}
+
+fn write_synth_page(
+    dir: &std::path::Path,
+    fmt: &str,
+    gvr: &str,
+    page: usize,
+    ext: &str,
+    bytes: &[u8],
+) {
+    let parts: Vec<&str> = gvr.split('/').collect();
+    let p = dir
+        .join("objects")
+        .join(fmt)
+        .join(parts[0])
+        .join(parts[1])
+        .join(format!("{}.page{page}.{ext}", parts[2]));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, bytes).unwrap();
+}
+
+/// Regression (P1-1, P1-2, P1-3): built-in ownership before capture status,
+/// positive CRD evidence, empty/failed/missing/stray page rejection, and strict
+/// JSON List page identity (`apiVersion`, `<Kind>List`, object root, `items`).
+#[test]
+fn k3s_corpus_r2_ownership_pages_and_list_identity() {
+    use rk_api_core::{ConfigMapList, Pod, PodList};
+    use rk_wire::protobuf::{MAGIC, put_bytes};
+
+    let pod_list = PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "10".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![Pod {
+            metadata: ObjectMeta {
+                name: "p1".into(),
+                namespace: "default".into(),
+                uid: "u1".into(),
+                resource_version: "10".into(),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }]),
+    };
+    let mut pod_json = Vec::new();
+    encode_json(&pod_list, &mut pod_json).unwrap();
+    let mut pod_pb = Vec::new();
+    rk_wire::encode_protobuf(&pod_list, &mut pod_pb).unwrap();
+
+    // P1-1a: core/v1/pods with HTTP 406 MUST fail as built-in, NOT skip as CRD.
+    let root = make_synth_corpus_dir("p1-1-pods-406");
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &pod_json);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"HTTP 406"}]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r.is_ok());
+    assert_eq!((r.builtin_gvrs, r.crd_gvrs), (1, 0));
+    assert!(r.failures.iter().any(|f| f.stage == "pb-status"));
+
+    // P1-1b: unknown non-CRD GVR with HTTP 406 (no CRD evidence) MUST fail loudly.
+    let root = make_synth_corpus_dir("p1-1-unknown-406");
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &pod_json);
+    write_synth_page(&root.0, "protobuf", "core/v1/pods", 0, "pb", &pod_pb);
+    write_synth_page(
+        &root.0,
+        "json",
+        "example.com/v1/widgets",
+        0,
+        "json",
+        br#"{"apiVersion":"example.com/v1","kind":"WidgetList","metadata":{},"items":[]}"#,
+    );
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[
+            {"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+            {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"HTTP 406"}
+        ]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r.is_ok());
+    assert_eq!(r.crd_gvrs, 0);
+    assert!(r.failures.iter().any(|f| f.stage == "unknown-gvr"));
+
+    // P1-2: empty gvr-index.json, HTTP 503 with no files, missing page 1, stray page 1.
+    let root = make_synth_corpus_dir("p1-2-pages");
+    std::fs::write(root.0.join("gvr-index.json"), "[]").unwrap();
+    assert!(corpus::run_corpus(&root.0).is_err());
+
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"HTTP 503","items":0,"protobuf":"HTTP 503"}]"#,
+    )
+    .unwrap();
+    let r503 = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r503.is_ok());
+    assert!(r503.failures.iter().any(|f| f.stage == "json-status"));
+    assert!(r503.failures.iter().any(|f| f.stage == "pb-status"));
+
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &pod_json);
+    write_synth_page(&root.0, "protobuf", "core/v1/pods", 0, "pb", &pod_pb);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (2 pages)","items":1,"protobuf":"ok (2 pages)"}]"#,
+    )
+    .unwrap();
+    let rmiss = corpus::run_corpus(&root.0).unwrap();
+    assert!(!rmiss.is_ok());
+    assert_eq!(
+        rmiss
+            .failures
+            .iter()
+            .filter(|f| f.stage == "missing-page")
+            .count(),
+        2
+    );
+
+    write_synth_page(&root.0, "json", "core/v1/pods", 1, "json", &pod_json);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let rstray = corpus::run_corpus(&root.0).unwrap();
+    assert!(!rstray.is_ok());
+    assert!(rstray.failures.iter().any(|f| f.stage == "stray-page"));
+
+    // P1-3: ServiceList masquerading as ConfigMap & top-level null metrics page.
+    let root = make_synth_corpus_dir("p1-3-list-identity");
+    let cm_list = ConfigMapList {
+        type_meta: ConfigMapList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![]),
+    };
+    let mut cm_pb = Vec::new();
+    rk_wire::encode_protobuf(&cm_list, &mut cm_pb).unwrap();
+    write_synth_page(
+        &root.0,
+        "json",
+        "core/v1/configmaps",
+        0,
+        "json",
+        br#"{"apiVersion":"v1","kind":"ServiceList","metadata":{},"items":[]}"#,
+    );
+    write_synth_page(&root.0, "protobuf", "core/v1/configmaps", 0, "pb", &cm_pb);
+
+    write_synth_page(
+        &root.0,
+        "json",
+        "metrics.k8s.io/v1beta1/nodes",
+        0,
+        "json",
+        b"null",
+    );
+    let mut agg_pb = Vec::new();
+    agg_pb.extend_from_slice(&MAGIC);
+    let mut agg_tm = Vec::new();
+    put_bytes(&mut agg_tm, 1, b"metrics.k8s.io/v1beta1");
+    put_bytes(&mut agg_tm, 2, b"NodeMetricsList");
+    put_bytes(&mut agg_pb, 1, &agg_tm);
+    put_bytes(&mut agg_pb, 2, b"");
+    put_bytes(&mut agg_pb, 3, b"");
+    put_bytes(&mut agg_pb, 4, b"");
+    write_synth_page(
+        &root.0,
+        "protobuf",
+        "metrics.k8s.io/v1beta1/nodes",
+        0,
+        "pb",
+        &agg_pb,
+    );
+
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[
+            {"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"},
+            {"gvr":"metrics.k8s.io/v1beta1/nodes","kind":"NodeMetrics","namespaced":false,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"}
+        ]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r.is_ok());
+    assert!(
+        r.failures
+            .iter()
+            .any(|f| f.gvr == "core/v1/configmaps" && f.stage == "json-list-identity")
+    );
+    assert!(
+        r.failures
+            .iter()
+            .any(|f| f.gvr == "metrics.k8s.io/v1beta1/nodes" && f.stage == "json-list-identity")
+    );
+}
+
+/// Regression (P1-4, P1-5, P1-6): exact decimal JSON number equality without
+/// `f64` rounding, propagation of `FieldsV1` JSON encode/parse errors, and
+/// semantic JSON-vs-PB equality across JSON vs CBOR / reordered `FieldsV1`.
+#[test]
+fn k3s_corpus_r2_numbers_and_fieldsv1_semantics() {
+    use rk_api_core::{Pod, PodList};
+    use rk_api_meta::{FieldsV1, ManagedFieldsEntry};
+
+    // P1-4 / R3 P1-1: exact decimal JSON number equality without f64 precision loss.
+    assert!(!corpus::json_numbers_equal(
+        "9007199254740993",
+        "9007199254740992"
+    ));
+    assert!(corpus::json_numbers_equal(
+        "9007199254740993",
+        "9007199254740993"
+    ));
+    assert!(!corpus::json_numbers_equal("1.0000000000000001", "1.0"));
+    assert!(corpus::json_numbers_equal("1e3", "1000"));
+    assert!(corpus::json_numbers_equal("1000", "1000.0"));
+    assert!(corpus::json_numbers_equal("-0.0", "0"));
+    assert!(corpus::json_numbers_equal("0.01", "1e-2"));
+    assert!(corpus::json_numbers_equal("-123.4500e+2", "-12345"));
+
+    // End-to-end: generation 9007199254740993 (JSON) vs 9007199254740992 (PB) MUST fail!
+    let root = make_synth_corpus_dir("p1-4-num-precision");
+    let make_pod_gen = |gen_val: i64| PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![Pod {
+            metadata: ObjectMeta {
+                name: "p-num".into(),
+                namespace: "default".into(),
+                uid: "u-num".into(),
+                resource_version: "1".into(),
+                generation: gen_val,
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }]),
+    };
+    let mut j = Vec::new();
+    encode_json(&make_pod_gen(9_007_199_254_740_993), &mut j).unwrap();
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&make_pod_gen(9_007_199_254_740_992), &mut pb).unwrap();
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &j);
+    write_synth_page(&root.0, "protobuf", "core/v1/pods", 0, "pb", &pb);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r.is_ok());
+    assert_eq!((r.json_pb_items_compared, r.json_pb_items_equal), (1, 0));
+    assert!(r.failures.iter().any(|f| f.stage == "json-vs-pb"));
+
+    // P1-5: invalid FieldsV1 JSON in Protobuf fails loudly (never items_compared=0).
+    let root = make_synth_corpus_dir("p1-5-bad-fieldsv1");
+    let json_list = PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![Pod {
+            metadata: ObjectMeta {
+                name: "p-fv1".into(),
+                namespace: "default".into(),
+                uid: "u-fv1".into(),
+                resource_version: "1".into(),
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "m".into(),
+                    operation: "Update".into(),
+                    api_version: "v1".into(),
+                    fields_type: "FieldsV1".into(),
+                    fields_v1: Some(FieldsV1::new(br#"{"f:spec":{}}"#.to_vec())),
+                    ..ManagedFieldsEntry::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }]),
+    };
+    let mut pb_list = json_list.clone();
+    pb_list.items.as_mut().unwrap()[0].metadata.managed_fields[0].fields_v1 =
+        Some(FieldsV1::new(b"{not-valid-json".to_vec()));
+    let mut j = Vec::new();
+    encode_json(&json_list, &mut j).unwrap();
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&pb_list, &mut pb).unwrap();
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &j);
+    write_synth_page(&root.0, "protobuf", "core/v1/pods", 0, "pb", &pb);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r.is_ok());
+    assert_eq!((r.json_pb_items_compared, r.json_pb_items_equal), (1, 0));
+    assert!(r.failures.iter().any(|f| f.stage == "json-vs-pb-encode"));
+
+    // P1-6: equivalent JSON vs CBOR / reordered-key FieldsV1 PASSES json-vs-pb.
+    let root = make_synth_corpus_dir("p1-6-cbor-fieldsv1");
+    let json_list = PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![Pod {
+            metadata: ObjectMeta {
+                name: "p-cbor".into(),
+                namespace: "default".into(),
+                uid: "u-cbor".into(),
+                resource_version: "1".into(),
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "m".into(),
+                    operation: "Update".into(),
+                    api_version: "v1".into(),
+                    fields_type: "FieldsV1".into(),
+                    fields_v1: Some(FieldsV1::new(
+                        br#"{"f:spec":{},"f:metadata":{"f:labels":{}}}"#.to_vec(),
+                    )),
+                    ..ManagedFieldsEntry::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }]),
+    };
+    let mut cbor_fv1 = Vec::new();
+    cbor_fv1.push(0xa2);
+    cbor_fv1.push(0x6a);
+    cbor_fv1.extend_from_slice(b"f:metadata");
+    cbor_fv1.push(0xa1);
+    cbor_fv1.push(0x68);
+    cbor_fv1.extend_from_slice(b"f:labels");
+    cbor_fv1.push(0xa0);
+    cbor_fv1.push(0x66);
+    cbor_fv1.extend_from_slice(b"f:spec");
+    cbor_fv1.push(0xa0);
+
+    let mut pb_list = json_list.clone();
+    pb_list.items.as_mut().unwrap()[0].metadata.managed_fields[0].fields_v1 =
+        Some(FieldsV1::new(cbor_fv1));
+    let mut j = Vec::new();
+    encode_json(&json_list, &mut j).unwrap();
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&pb_list, &mut pb).unwrap();
+    write_synth_page(&root.0, "json", "core/v1/pods", 0, "json", &j);
+    write_synth_page(&root.0, "protobuf", "core/v1/pods", 0, "pb", &pb);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/pods","kind":"Pod","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let r = corpus::run_corpus(&root.0).unwrap();
+    assert!(
+        r.is_ok(),
+        "equivalent JSON vs CBOR FieldsV1 must pass json-vs-pb:\n{}",
+        r.format_summary()
+    );
+    assert_eq!((r.json_pb_items_compared, r.json_pb_items_equal), (1, 1));
+    assert_eq!(r.builtin_pb_items_byte_identical, 1);
+}
+
+/// Regression (P1-7): failure diagnostics redact private map keys, `e.detail()`,
+/// and scalar values across JSON decode, JSON-vs-PB diff, and Protobuf diff.
+#[test]
+fn k3s_corpus_r2_diagnostic_redaction() {
+    use rk_api_core::{ConfigMap, ConfigMapList, Secret, SecretList};
+    use rk_wire::protobuf::{MAGIC, put_bytes};
+
+    let root = make_synth_corpus_dir("p1-7-redaction");
+    let priv_key = "SUPER_PRIVATE_MAP_KEY_XYZ";
+    let priv_val_j = "c2VjcmV0X2pzb25fdmFs";
+    let priv_val_p = "c2VjcmV0X3BiX3ZhbA==";
+
+    // 1) Duplicate private map key inside Secret.data triggers StrictDecoding json-decode error.
+    let dup_sec_json = format!(
+        r#"{{"apiVersion":"v1","kind":"SecretList","metadata":{{}},"items":[{{"metadata":{{"name":"s1","namespace":"default","uid":"u1","resourceVersion":"1"}},"data":{{"{priv_key}":"{priv_val_j}","{priv_key}":"{priv_val_p}"}}}}]}}"#
+    );
+    let sec_pb_list = SecretList {
+        type_meta: SecretList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![Secret {
+            metadata: ObjectMeta {
+                name: "s1".into(),
+                namespace: "default".into(),
+                uid: "u1".into(),
+                resource_version: "1".into(),
+                generation: 987_654_321,
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([(
+                priv_key.to_owned(),
+                Some(b"secret_pb_val".to_vec()),
+            )])),
+            ..Secret::default()
+        }]),
+    };
+    let mut sec_pb = Vec::new();
+    rk_wire::encode_protobuf(&sec_pb_list, &mut sec_pb).unwrap();
+    write_synth_page(
+        &root.0,
+        "json",
+        "core/v1/secrets",
+        0,
+        "json",
+        dup_sec_json.as_bytes(),
+    );
+    write_synth_page(&root.0, "protobuf", "core/v1/secrets", 0, "pb", &sec_pb);
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/secrets","kind":"Secret","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let r_dup = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r_dup.is_ok());
+    let summary_dup = r_dup.format_summary();
+    assert!(
+        !summary_dup.contains(priv_key)
+            && !summary_dup.contains(priv_val_j)
+            && !summary_dup.contains(priv_val_p),
+        "json-decode diagnostic leaked private map key or value:\n{summary_dup}"
+    );
+
+    // 2) JSON vs PB mismatch inside Secret.data redacts map key to `<map-key>` and values to lengths.
+    let diff_sec_json = format!(
+        r#"{{"apiVersion":"v1","kind":"SecretList","metadata":{{}},"items":[{{"metadata":{{"name":"s1","namespace":"default","uid":"u1","resourceVersion":"1","generation":987654321}},"data":{{"{priv_key}":"{priv_val_j}"}}}}]}}"#
+    );
+    write_synth_page(
+        &root.0,
+        "json",
+        "core/v1/secrets",
+        0,
+        "json",
+        diff_sec_json.as_bytes(),
+    );
+    let r_diff = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r_diff.is_ok());
+    let summary_diff = r_diff.format_summary();
+    assert!(
+        summary_diff.contains("data.<map-key>"),
+        "expected redacted schema path data.<map-key>:\n{summary_diff}"
+    );
+    assert!(
+        !summary_diff.contains(priv_key)
+            && !summary_diff.contains(priv_val_j)
+            && !summary_diff.contains(priv_val_p),
+        "json-vs-pb diagnostic leaked private map key or value:\n{summary_diff}"
+    );
+
+    // 3) Protobuf diff never leaks scalar varint / fixed64 / fixed32 values.
+    let mut cm_raw_pb = Vec::new();
+    let cm_list = ConfigMapList {
+        type_meta: ConfigMapList::type_meta(),
+        metadata: ListMeta::default(),
+        items: Some(vec![ConfigMap {
+            metadata: ObjectMeta {
+                name: "c1".into(),
+                namespace: "default".into(),
+                uid: "uc1".into(),
+                resource_version: "1".into(),
+                generation: 987_654_321,
+                ..ObjectMeta::default()
+            },
+            ..ConfigMap::default()
+        }]),
+    };
+    let mut cm_json = Vec::new();
+    encode_json(&cm_list, &mut cm_json).unwrap();
+    rk_wire::encode_protobuf(&cm_list, &mut cm_raw_pb).unwrap();
+    let unk = rk_wire::parse_unknown(&cm_raw_pb).unwrap();
+    let mut tampered_body = unk.raw.to_vec();
+    rk_wire::protobuf::put_key(&mut tampered_body, 99, 0);
+    rk_wire::protobuf::put_varint(&mut tampered_body, 765_432_101);
+    let mut tampered_pb = Vec::new();
+    tampered_pb.extend_from_slice(&MAGIC);
+    let mut cm_tm = Vec::new();
+    put_bytes(&mut cm_tm, 1, b"v1");
+    put_bytes(&mut cm_tm, 2, b"ConfigMapList");
+    put_bytes(&mut tampered_pb, 1, &cm_tm);
+    put_bytes(&mut tampered_pb, 2, &tampered_body);
+    put_bytes(&mut tampered_pb, 3, b"");
+    put_bytes(&mut tampered_pb, 4, b"");
+    write_synth_page(&root.0, "json", "core/v1/configmaps", 0, "json", &cm_json);
+    write_synth_page(
+        &root.0,
+        "protobuf",
+        "core/v1/configmaps",
+        0,
+        "pb",
+        &tampered_pb,
+    );
+    std::fs::write(
+        root.0.join("gvr-index.json"),
+        r#"[{"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+    )
+    .unwrap();
+    let r_pb = corpus::run_corpus(&root.0).unwrap();
+    assert!(!r_pb.is_ok());
+    let summary_pb = r_pb.format_summary();
+    assert!(
+        !summary_pb.contains("765432101") && !summary_pb.contains("987654321"),
+        "pb diff diagnostic leaked scalar varint value:\n{summary_pb}"
+    );
+
+    let mut pb_a = Vec::new();
+    let mut pb_b = Vec::new();
+    rk_wire::protobuf::put_key(&mut pb_a, 7, 0);
+    rk_wire::protobuf::put_varint(&mut pb_a, 111_222_333);
+    rk_wire::protobuf::put_key(&mut pb_b, 7, 0);
+    rk_wire::protobuf::put_varint(&mut pb_b, 444_555_666);
+    let diff_v = corpus::describe_pb_body_diff(&pb_a, &pb_b, 0);
+    assert!(diff_v.contains("tag=7") && diff_v.contains("varint differs"));
+    assert!(!diff_v.contains("111222333") && !diff_v.contains("444555666"));
+
+    let mut f64_a = Vec::new();
+    let mut f64_b = Vec::new();
+    rk_wire::protobuf::put_key(&mut f64_a, 8, 1);
+    f64_a.extend_from_slice(&0xdead_beef_cafe_1234_u64.to_le_bytes());
+    rk_wire::protobuf::put_key(&mut f64_b, 8, 1);
+    f64_b.extend_from_slice(&0x1234_5678_9abc_def0_u64.to_le_bytes());
+    let diff_f64 = corpus::describe_pb_body_diff(&f64_a, &f64_b, 0);
+    assert!(diff_f64.contains("tag=8") && diff_f64.contains("fixed64 differs"));
+    assert!(!diff_f64.contains("deadbeef") && !diff_f64.contains("9abcdef0"));
+
+    let mut f32_a = Vec::new();
+    let mut f32_b = Vec::new();
+    rk_wire::protobuf::put_key(&mut f32_a, 9, 5);
+    f32_a.extend_from_slice(&0xfeed_face_u32.to_le_bytes());
+    rk_wire::protobuf::put_key(&mut f32_b, 9, 5);
+    f32_b.extend_from_slice(&0x0123_4567_u32.to_le_bytes());
+    let diff_f32 = corpus::describe_pb_body_diff(&f32_a, &f32_b, 0);
+    assert!(diff_f32.contains("tag=9") && diff_f32.contains("fixed32 differs"));
+    assert!(!diff_f32.contains("feedface") && !diff_f32.contains("01234567"));
+}
+
+fn make_unknown_envelope(av: &str, kind: &str) -> Vec<u8> {
+    use rk_wire::protobuf::{MAGIC, put_bytes};
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&MAGIC);
+    let mut tm = Vec::new();
+    put_bytes(&mut tm, 1, av.as_bytes());
+    put_bytes(&mut tm, 2, kind.as_bytes());
+    put_bytes(&mut out, 1, &tm);
+    put_bytes(&mut out, 2, b"");
+    put_bytes(&mut out, 3, b"");
+    put_bytes(&mut out, 4, b"");
+    out
+}
+
+fn make_synth_crd_list(
+    group: &str,
+    plural: &str,
+    kind: &str,
+    list_kind: &str,
+) -> rk_api_apiextensions::CustomResourceDefinitionList {
+    use rk_api_apiextensions::{
+        CustomResourceDefinition, CustomResourceDefinitionList, CustomResourceDefinitionNames,
+        CustomResourceDefinitionSpec, CustomResourceDefinitionVersion,
+    };
+
+    CustomResourceDefinitionList {
+        type_meta: rk_api_meta::TypeMeta::new(
+            "apiextensions.k8s.io/v1",
+            "CustomResourceDefinitionList",
+        ),
+        metadata: ListMeta {
+            resource_version: "1".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![CustomResourceDefinition {
+            metadata: ObjectMeta {
+                name: format!("{plural}.{group}"),
+                uid: format!("uid-{plural}"),
+                resource_version: "1".into(),
+                ..ObjectMeta::default()
+            },
+            spec: CustomResourceDefinitionSpec {
+                group: group.into(),
+                names: CustomResourceDefinitionNames {
+                    plural: plural.into(),
+                    kind: kind.into(),
+                    list_kind: list_kind.into(),
+                    ..CustomResourceDefinitionNames::default()
+                },
+                scope: "Namespaced".into(),
+                versions: Some(vec![CustomResourceDefinitionVersion {
+                    name: "v1".into(),
+                    served: true,
+                    storage: true,
+                    ..CustomResourceDefinitionVersion::default()
+                }]),
+                ..CustomResourceDefinitionSpec::default()
+            },
+            ..CustomResourceDefinition::default()
+        }]),
+    }
+}
+
+/// Regression (R3 P1-1, P1-2, P1-3):
+/// - P1-1: exact raw JSON number tokens in `RawExtension` (`1.0000000000000001` vs `1.0`).
+/// - P1-2: advertised CRD `.pb` pages verified through `k8s\0` + `Unknown` envelope round-trip.
+/// - P1-3: duplicate object identities within JSON or PB captures fail loudly with redacted indices.
+#[test]
+fn k3s_corpus_r3_exact_numbers_pb_and_duplicates() {
+    use rk_api_apps::{ControllerRevision, ControllerRevisionList};
+    use rk_api_core::{ConfigMap, ConfigMapList};
+    use rk_api_meta::RawExtension;
+
+    // P1-1: ControllerRevision with RawExtension containing 1.0000000000000001 (JSON) vs 1.0 (PB).
+    {
+        let root = make_synth_corpus_dir("r3-p1-1-exact-json-num");
+        let make_cr = |raw_json: &[u8]| ControllerRevisionList {
+            type_meta: ControllerRevisionList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![ControllerRevision {
+                metadata: ObjectMeta {
+                    name: "cr-1".into(),
+                    namespace: "default".into(),
+                    uid: "uid-cr-1".into(),
+                    resource_version: "1".into(),
+                    ..ObjectMeta::default()
+                },
+                data: RawExtension::new(raw_json.to_vec()),
+                revision: 1,
+                ..ControllerRevision::default()
+            }]),
+        };
+        let mut j = Vec::new();
+        encode_json(&make_cr(br#"{"v":1.0000000000000001}"#), &mut j).unwrap();
+        let mut pb = Vec::new();
+        rk_wire::encode_protobuf(&make_cr(br#"{"v":1.0}"#), &mut pb).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apps/v1/controllerrevisions",
+            0,
+            "json",
+            &j,
+        );
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "apps/v1/controllerrevisions",
+            0,
+            "pb",
+            &pb,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"apps/v1/controllerrevisions","kind":"ControllerRevision","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok(), "1.0000000000000001 vs 1.0 must fail json-vs-pb");
+        assert_eq!((r.json_pb_items_compared, r.json_pb_items_equal), (1, 0));
+        assert!(r.failures.iter().any(|f| f.stage == "json-vs-pb"));
+    }
+
+    // P1-2: CRD GVR advertising protobuf "ok (1 page)" with an empty .pb file MUST fail;
+    // valid Unknown envelope with matching (apiVersion, listKind) passes.
+    {
+        let root = make_synth_corpus_dir("r3-p1-2-crd-pb");
+        let crds = make_synth_crd_list("example.com", "widgets", "Widget", "WidgetCollection");
+        let mut crd_j = Vec::new();
+        encode_json(&crds, &mut crd_j).unwrap();
+        let mut crd_pb = Vec::new();
+        rk_wire::encode_protobuf(&crds, &mut crd_pb).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "json",
+            &crd_j,
+        );
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "pb",
+            &crd_pb,
+        );
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetCollection","metadata":{},"items":[]}"#,
+        );
+        write_synth_page(&root.0, "protobuf", "example.com/v1/widgets", 0, "pb", b"");
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+                {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"}
+            ]"#,
+        )
+        .unwrap();
+        let r_empty = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r_empty.is_ok(), "empty CRD .pb page must fail");
+        assert!(
+            r_empty
+                .failures
+                .iter()
+                .any(|f| { f.gvr == "example.com/v1/widgets" && f.stage == "crd-pb-envelope" })
+        );
+
+        // Valid CRD .pb envelope matching declared listKind PASSES.
+        let valid_crd_pb = make_unknown_envelope("example.com/v1", "WidgetCollection");
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "example.com/v1/widgets",
+            0,
+            "pb",
+            &valid_crd_pb,
+        );
+        let r_ok = corpus::run_corpus(&root.0).unwrap();
+        assert!(
+            r_ok.is_ok(),
+            "valid CRD .pb page must pass:\n{}",
+            r_ok.format_summary()
+        );
+        assert_eq!((r_ok.crd_pb_pages, r_ok.crd_pb_envelopes_identical), (1, 1));
+    }
+
+    // P1-3: Duplicate object identities within JSON and PB captures MUST fail with redacted diagnostics.
+    {
+        let root = make_synth_corpus_dir("r3-p1-3-dup-identity");
+        let make_cm = |val: &str| ConfigMap {
+            metadata: ObjectMeta {
+                name: "SECRET_DUP_NAME".into(),
+                namespace: "SECRET_DUP_NS".into(),
+                uid: "SECRET_DUP_UID".into(),
+                resource_version: "42".into(),
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([("k".into(), val.into())])),
+            ..ConfigMap::default()
+        };
+        let json_list = ConfigMapList {
+            type_meta: ConfigMapList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![make_cm("1"), make_cm("2")]),
+        };
+        let pb_list = ConfigMapList {
+            type_meta: ConfigMapList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![make_cm("2"), make_cm("2")]),
+        };
+        let mut j = Vec::new();
+        encode_json(&json_list, &mut j).unwrap();
+        let mut pb = Vec::new();
+        rk_wire::encode_protobuf(&pb_list, &mut pb).unwrap();
+        write_synth_page(&root.0, "json", "core/v1/configmaps", 0, "json", &j);
+        write_synth_page(&root.0, "protobuf", "core/v1/configmaps", 0, "pb", &pb);
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1 page)","items":2,"protobuf":"ok (1 page)"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok(), "duplicate object identities must fail");
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.stage == "json-duplicate-identity")
+        );
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.stage == "pb-duplicate-identity")
+        );
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("SECRET_DUP_NAME")
+                && !summary.contains("SECRET_DUP_NS")
+                && !summary.contains("SECRET_DUP_UID"),
+            "duplicate identity diagnostic leaked private name/ns/uid:\n{summary}"
+        );
+    }
+}
+
+/// Regression (R3 P1-5, P1-6, P1-7, P1-8, P1-9):
+/// - P1-5: every element of untyped `items` array must be a JSON Object (`items: [7]` fails).
+/// - P1-6: exact allowlist for `metrics.k8s.io` GVRs & kinds (`metrics.k8s.io/v1beta1/widgets` fails).
+/// - P1-7: served CRD `spec.names.listKind` respected (`WidgetCollection` passes, `WidgetList` fails).
+/// - P1-8: stray filenames redacted from diagnostics (`PRIVATE_SENTINEL` never printed).
+/// - P1-9: bounded-memory missing-page detection on `ok (1000000000 pages)`.
+#[test]
+fn k3s_corpus_r3_crd_allowlist_redaction_and_bounds() {
+    use rk_api_core::{ConfigMapList, Secret, SecretList};
+
+    // P1-5 & P1-7: CRD `spec.names.listKind` respected (`WidgetCollection` passes, `WidgetList` fails),
+    // AND non-object element in untyped `items: [7]` fails cleanly.
+    {
+        let root = make_synth_corpus_dir("r3-p1-5-7-crd-items-listkind");
+        let crds = make_synth_crd_list("example.com", "widgets", "Widget", "WidgetCollection");
+        let mut crd_j = Vec::new();
+        encode_json(&crds, &mut crd_j).unwrap();
+        let mut crd_pb = Vec::new();
+        rk_wire::encode_protobuf(&crds, &mut crd_pb).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "json",
+            &crd_j,
+        );
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "pb",
+            &crd_pb,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+                {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"HTTP 406"}
+            ]"#,
+        )
+        .unwrap();
+
+        // P1-7a: Valid declared `WidgetCollection` listKind passes.
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetCollection","metadata":{},"items":[{"metadata":{"name":"w1"}}]}"#,
+        );
+        let r_ok = corpus::run_corpus(&root.0).unwrap();
+        assert!(
+            r_ok.is_ok(),
+            "declared CRD listKind WidgetCollection must pass:\n{}",
+            r_ok.format_summary()
+        );
+
+        // P1-7b: Hardcoded `WidgetList` fails when CRD declares `listKind: WidgetCollection`.
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetList","metadata":{},"items":[{"metadata":{"name":"w1"}}]}"#,
+        );
+        let r_wrong_lk = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r_wrong_lk.is_ok(), "mismatched CRD listKind must fail");
+        assert!(
+            r_wrong_lk
+                .failures
+                .iter()
+                .any(|f| { f.gvr == "example.com/v1/widgets" && f.stage == "json-list-identity" })
+        );
+
+        // P1-5: Non-object item `items: [7]` in CRD page MUST fail.
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetCollection","metadata":{},"items":[7]}"#,
+        );
+        let r_non_obj = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r_non_obj.is_ok(), "items: [7] must fail");
+        assert!(r_non_obj.failures.iter().any(|f| {
+            f.gvr == "example.com/v1/widgets"
+                && f.stage == "json-list-identity"
+                && f.detail.contains("items[0]")
+                && f.detail.contains("expected object")
+        }));
+    }
+
+    // P1-6: Exact allowlist for metrics.k8s.io — `metrics.k8s.io/v1beta1/widgets` fails as unknown-gvr.
+    {
+        let root = make_synth_corpus_dir("r3-p1-6-metrics-allowlist");
+        let cm_list = ConfigMapList {
+            type_meta: ConfigMapList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![]),
+        };
+        let mut cm_j = Vec::new();
+        encode_json(&cm_list, &mut cm_j).unwrap();
+        let mut cm_pb = Vec::new();
+        rk_wire::encode_protobuf(&cm_list, &mut cm_pb).unwrap();
+        write_synth_page(&root.0, "json", "core/v1/configmaps", 0, "json", &cm_j);
+        write_synth_page(&root.0, "protobuf", "core/v1/configmaps", 0, "pb", &cm_pb);
+        write_synth_page(
+            &root.0,
+            "json",
+            "metrics.k8s.io/v1beta1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"WidgetList","metadata":{},"items":[]}"#,
+        );
+        let agg_pb = make_unknown_envelope("metrics.k8s.io/v1beta1", "WidgetList");
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "metrics.k8s.io/v1beta1/widgets",
+            0,
+            "pb",
+            &agg_pb,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"},
+                {"gvr":"metrics.k8s.io/v1beta1/widgets","kind":"Widget","namespaced":false,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"}
+            ]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(
+            !r.is_ok(),
+            "metrics.k8s.io/v1beta1/widgets must be rejected"
+        );
+        assert_eq!(r.aggregated_gvrs, 0);
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| { f.gvr == "metrics.k8s.io/v1beta1/widgets" && f.stage == "unknown-gvr" })
+        );
+    }
+
+    // P1-8: Arbitrary stray filename `secrets.pagePRIVATE_SENTINEL.json` fails WITHOUT leaking filename.
+    {
+        let root = make_synth_corpus_dir("r3-p1-8-stray-redact");
+        let sec_list = SecretList {
+            type_meta: SecretList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![Secret {
+                metadata: ObjectMeta {
+                    name: "s1".into(),
+                    namespace: "default".into(),
+                    uid: "u1".into(),
+                    resource_version: "1".into(),
+                    ..ObjectMeta::default()
+                },
+                ..Secret::default()
+            }]),
+        };
+        let mut j = Vec::new();
+        encode_json(&sec_list, &mut j).unwrap();
+        let mut pb = Vec::new();
+        rk_wire::encode_protobuf(&sec_list, &mut pb).unwrap();
+        write_synth_page(&root.0, "json", "core/v1/secrets", 0, "json", &j);
+        write_synth_page(&root.0, "protobuf", "core/v1/secrets", 0, "pb", &pb);
+        let stray_path = root
+            .0
+            .join("objects/json/core/v1/secrets.pagePRIVATE_SENTINEL.json");
+        std::fs::write(&stray_path, b"{}").unwrap();
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"core/v1/secrets","kind":"Secret","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok(), "stray file must fail");
+        assert!(r.failures.iter().any(|f| f.stage == "stray-page"));
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("PRIVATE_SENTINEL"),
+            "stray-page diagnostic leaked raw filename:\n{summary}"
+        );
+    }
+
+    // P1-9: Bounded-memory missing-page detection on `ok (1000000000 pages)` in empty dir.
+    {
+        let root = make_synth_corpus_dir("r3-p1-9-bounded-missing");
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1000000000 pages)","items":0,"protobuf":"ok (1000000000 pages)"}]"#,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        let elapsed = start.elapsed();
+        assert!(!r.is_ok());
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "bounded missing-page detection took {elapsed:?}"
+        );
+        let missing: Vec<_> = r
+            .failures
+            .iter()
+            .filter(|f| f.stage == "missing-page")
+            .collect();
+        assert_eq!(missing.len(), 2);
+        assert!(missing[0].detail.contains("[0..1000000000)"));
+        assert!(missing[1].detail.contains("[0..1000000000)"));
+    }
+}
+
+/// Regression (R4 P1-1 struct-list transactional preservation + P1-2):
+/// - P1-1: non-scalar struct list (`PodSpec.containers`) preserves existing
+///   elements untouched on both type error and budget error.
+/// - P1-2: out-of-range page numbers (`secrets.page8675309.json`) fold into the
+///   redacted `stray-page` count without printing `"8675309"` in diagnostics.
+#[test]
+fn k3s_corpus_r4_list_transactional_and_stray_redaction() {
+    use rk_api_core::{Container, PodSpec, Secret, SecretList};
+
+    // P1-1 (struct list): populated `Vec<Container>` preserved untouched on type & budget errors.
+    {
+        let strict = DecodeOptions::with_validation(FieldValidation::Strict);
+        let mut spec = PodSpec {
+            containers: Some(vec![Container {
+                name: "keep-me".into(),
+                image: "busybox:1.36".into(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        };
+        let original = spec.containers.clone();
+        let mut warnings = Vec::new();
+
+        let err_type = rk_wire::json::decode_json_into(
+            br#"{"containers":[{"name":"new-ok"},{"name":123}]}"#,
+            &strict,
+            &mut spec,
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert_eq!(err_type.kind(), rk_wire::WireErrorKind::Json);
+        assert_eq!(spec.containers, original);
+
+        let tight = DecodeOptions {
+            max_elements: 1,
+            ..strict
+        };
+        let err_budget = rk_wire::json::decode_json_into(
+            br#"{"containers":[{"name":"c1"},{"name":"c2"}]}"#,
+            &tight,
+            &mut spec,
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert_eq!(err_budget.kind(), rk_wire::WireErrorKind::TooLarge);
+        assert_eq!(spec.containers, original);
+    }
+
+    // P1-2: Out-of-range `secrets.page8675309.json` folds into redacted stray-page count.
+    {
+        let root = make_synth_corpus_dir("r4-p1-2-out-of-range-redact");
+        let sec_list = SecretList {
+            type_meta: SecretList::type_meta(),
+            metadata: ListMeta::default(),
+            items: Some(vec![Secret {
+                metadata: ObjectMeta {
+                    name: "s1".into(),
+                    namespace: "default".into(),
+                    uid: "u1".into(),
+                    resource_version: "1".into(),
+                    ..ObjectMeta::default()
+                },
+                ..Secret::default()
+            }]),
+        };
+        let mut j = Vec::new();
+        encode_json(&sec_list, &mut j).unwrap();
+        let mut pb = Vec::new();
+        rk_wire::encode_protobuf(&sec_list, &mut pb).unwrap();
+        write_synth_page(&root.0, "json", "core/v1/secrets", 0, "json", &j);
+        write_synth_page(&root.0, "protobuf", "core/v1/secrets", 0, "pb", &pb);
+        let oor_path = root.0.join("objects/json/core/v1/secrets.page8675309.json");
+        std::fs::write(&oor_path, b"{}").unwrap();
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"core/v1/secrets","kind":"Secret","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok(), "out-of-range page must fail");
+        assert!(r.failures.iter().any(|f| f.stage == "stray-page"));
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("8675309"),
+            "stray-page diagnostic leaked out-of-range page number:\n{summary}"
+        );
+    }
+}
+
+/// Regression (R4 P1-3 + P1-4):
+/// - P1-3: captured CRD `kind`/`listKind` sentinels never appear in index, JSON
+///   list, or Protobuf envelope mismatch diagnostics.
+/// - P1-4: `load_crd_evidence` uses `ExactJson` (extracting CRDs past a
+///   140-level nested `example` object with 0 failures) and reports sanitized
+///   `crd-evidence-parse-error` failures on malformed CRD pages.
+#[test]
+fn k3s_corpus_r4_crd_kind_redaction_and_deep_evidence() {
+    use rk_api_apiextensions::{CustomResourceValidation, JSONSchemaProps};
+    use rk_api_meta::Json as RawJson;
+
+    // P1-3: Sentinel CRD kind / listKind never appear in index, JSON, or PB mismatch diagnostics.
+    {
+        let root = make_synth_corpus_dir("r4-p1-3-crd-kind-redact");
+        let sentinel_kind = "SentinelPrivateCrdKind";
+        let sentinel_list_kind = "SentinelPrivateCrdListKind";
+        let crds = make_synth_crd_list("example.com", "widgets", sentinel_kind, sentinel_list_kind);
+        let mut crd_j = Vec::new();
+        encode_json(&crds, &mut crd_j).unwrap();
+        let mut crd_pb = Vec::new();
+        rk_wire::encode_protobuf(&crds, &mut crd_pb).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "json",
+            &crd_j,
+        );
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "pb",
+            &crd_pb,
+        );
+
+        // 3a: index.kind mismatch against CRD spec.names.kind.
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+                {"gvr":"example.com/v1/widgets","kind":"SentinelWrongIndexKind","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"HTTP 406"}
+            ]"#,
+        )
+        .unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"SentinelWrongIndexKindList","metadata":{},"items":[]}"#,
+        );
+        let r_idx = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r_idx.is_ok());
+        assert!(r_idx.failures.iter().any(|f| {
+            f.gvr == "example.com/v1/widgets"
+                && f.stage == "index-metadata"
+                && f.detail.contains("index.kind")
+        }));
+        let s_idx = r_idx.format_summary();
+        assert!(!s_idx.contains(sentinel_kind), "leaked CRD kind:\n{s_idx}");
+        assert!(
+            !s_idx.contains(sentinel_list_kind),
+            "leaked CRD listKind:\n{s_idx}"
+        );
+        assert!(
+            !s_idx.contains("SentinelWrongIndexKind"),
+            "leaked index kind:\n{s_idx}"
+        );
+
+        // 3b & 3c: JSON list.kind mismatch AND Protobuf pb.list.kind mismatch.
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            format!(
+                r#"[
+                    {{"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"}},
+                    {{"gvr":"example.com/v1/widgets","kind":"{sentinel_kind}","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"ok (1 page)"}}
+                ]"#
+            ),
+        )
+        .unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WrongJsonListSentinel","metadata":{},"items":[]}"#,
+        );
+        let wrong_pb = make_unknown_envelope("example.com/v1", "WrongPbListSentinel");
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "example.com/v1/widgets",
+            0,
+            "pb",
+            &wrong_pb,
+        );
+        let r_pages = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r_pages.is_ok());
+        assert!(r_pages.failures.iter().any(|f| {
+            f.gvr == "example.com/v1/widgets"
+                && f.stage == "json-list-identity"
+                && f.detail.contains("list.kind")
+        }));
+        assert!(r_pages.failures.iter().any(|f| {
+            f.gvr == "example.com/v1/widgets"
+                && f.stage == "pb-envelope-identity"
+                && f.detail.contains("pb.list.kind")
+        }));
+        let s_pages = r_pages.format_summary();
+        for forbidden in [
+            sentinel_kind,
+            sentinel_list_kind,
+            "WrongJsonListSentinel",
+            "WrongPbListSentinel",
+        ] {
+            assert!(
+                !s_pages.contains(forbidden),
+                "diagnostic leaked `{forbidden}`:\n{s_pages}"
+            );
+        }
+    }
+
+    // P1-4a: CRD page with 140-level nested `example` object (>128 serde_json limit)
+    // extracts `Widget` cleanly and validates its CRs with 0 failures.
+    {
+        let root = make_synth_corpus_dir("r4-p1-4-deep-crd-example");
+        let mut crds = make_synth_crd_list("example.com", "widgets", "Widget", "WidgetList");
+        let mut deep = String::new();
+        for _ in 0..140 {
+            deep.push_str(r#"{"a":"#);
+        }
+        deep.push('1');
+        for _ in 0..140 {
+            deep.push('}');
+        }
+        let crd_item = &mut crds.items.as_mut().unwrap()[0];
+        let ver = &mut crd_item.spec.versions.as_mut().unwrap()[0];
+        ver.schema = Some(Box::new(CustomResourceValidation {
+            open_api_v3_schema: Some(Box::new(JSONSchemaProps {
+                type_: "object".into(),
+                example: Some(RawJson::new(deep.into_bytes())),
+                ..JSONSchemaProps::default()
+            })),
+        }));
+        let mut crd_j = Vec::new();
+        encode_json(&crds, &mut crd_j).unwrap();
+        let mut crd_pb = Vec::new();
+        rk_wire::encode_protobuf(&crds, &mut crd_pb).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "json",
+            &crd_j,
+        );
+        write_synth_page(
+            &root.0,
+            "protobuf",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "pb",
+            &crd_pb,
+        );
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetList","metadata":{},"items":[{"metadata":{"name":"w1"}}]}"#,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+                {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"HTTP 406"}
+            ]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(
+            r.is_ok(),
+            "140-level nested CRD example must extract Widget and pass with 0 failures:\n{}",
+            r.format_summary()
+        );
+        assert_eq!(r.crd_gvrs, 1);
+        assert_eq!(r.crd_json_items, 1);
+    }
+
+    // P1-4b: Malformed CRD page records sanitized `crd-evidence-parse-error` (not silently skipped).
+    {
+        let root = make_synth_corpus_dir("r4-p1-4-bad-crd-parse");
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            0,
+            "json",
+            br#"{"secret_payload_token": broken}"#,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"apiextensions.k8s.io/v1/customresourcedefinitions","kind":"CustomResourceDefinition","namespaced":false,"json":"ok (1 page)","items":0,"protobuf":"HTTP 406"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok());
+        assert!(r.failures.iter().any(|f| {
+            f.gvr == "apiextensions.k8s.io/v1/customresourcedefinitions"
+                && f.page == "json:page0"
+                && f.stage == "crd-evidence-parse-error"
+        }));
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("secret_payload_token"),
+            "crd-evidence-parse-error leaked payload text:\n{summary}"
+        );
+    }
+}
+
+/// Regression (R5 P1-1, P1-2):
+/// - P1-1: StrictDecoding violations inside list elements must roll back both
+///   populated (`PodSpec.containers`) and initially empty lists.
+/// - P1-2: Unadvertised CRD pages (when `customresourcedefinitions` is absent
+///   from `gvr-index.json`) must neither supply CRD evidence nor leak numeric
+///   filename suffixes (`8675309`).
+#[test]
+fn k3s_corpus_r5_strict_list_rollback_and_unadvertised_crd_evidence() {
+    use rk_api_core::{ConfigMap, ConfigMapList, Container, PodSpec};
+    use rk_wire::{DecodeOptions, FieldValidation, WireErrorKind, decode_json_into};
+
+    // P1-1a: Populated list preserved on StrictDecoding error.
+    let mut spec = PodSpec {
+        containers: Some(vec![Container {
+            name: "keep".into(),
+            ..Container::default()
+        }]),
+        ..PodSpec::default()
+    };
+    let mut warnings = Vec::new();
+    let err = decode_json_into(
+        br#"{"containers":[{"name":"replacement","unknown":true}]}"#,
+        &DecodeOptions {
+            validation: FieldValidation::Strict,
+            ..DecodeOptions::default()
+        },
+        &mut spec,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), WireErrorKind::StrictDecoding);
+    assert_eq!(
+        spec.containers.as_ref().map(|v| v[0].name.as_str()),
+        Some("keep"),
+        "StrictDecoding must preserve original populated list elements"
+    );
+
+    // P1-1b: Initially empty list rolled back to empty on StrictDecoding error.
+    let mut empty_spec = PodSpec::default();
+    let err_empty = decode_json_into(
+        br#"{"containers":[{"name":"replacement","unknown":true}]}"#,
+        &DecodeOptions {
+            validation: FieldValidation::Strict,
+            ..DecodeOptions::default()
+        },
+        &mut empty_spec,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err_empty.kind(), WireErrorKind::StrictDecoding);
+    assert!(
+        empty_spec.containers.as_ref().is_none_or(Vec::is_empty),
+        "StrictDecoding must roll back initially empty list"
+    );
+
+    // P1-1c: After 100 distinct unknown fields saturate MAX_FIELD_DIAGNOSTICS,
+    // a StrictDecoding violation inside `containers[0]` must STILL roll back
+    // both populated and initially empty lists.
+    {
+        let mut payload = String::from("{");
+        for i in 0..100 {
+            payload.push_str(&format!("\"unknownBefore{i}\":true,"));
+        }
+        payload.push_str(r#""containers":[{"name":"replacement","unknownInside":true}]}"#);
+        let mut capped_pop = PodSpec {
+            containers: Some(vec![Container {
+                name: "keep".into(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        };
+        let err_cap = decode_json_into(
+            payload.as_bytes(),
+            &DecodeOptions {
+                validation: FieldValidation::Strict,
+                ..DecodeOptions::default()
+            },
+            &mut capped_pop,
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert_eq!(err_cap.kind(), WireErrorKind::StrictDecoding);
+        assert_eq!(
+            capped_pop.containers.as_ref().map(|v| v[0].name.as_str()),
+            Some("keep"),
+            "StrictDecoding past diagnostic cap must preserve populated list"
+        );
+
+        let mut capped_empty = PodSpec::default();
+        let err_cap_empty = decode_json_into(
+            payload.as_bytes(),
+            &DecodeOptions {
+                validation: FieldValidation::Strict,
+                ..DecodeOptions::default()
+            },
+            &mut capped_empty,
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert_eq!(err_cap_empty.kind(), WireErrorKind::StrictDecoding);
+        assert!(
+            capped_empty.containers.as_ref().is_none_or(Vec::is_empty),
+            "StrictDecoding past diagnostic cap must roll back initially empty list"
+        );
+    }
+
+    // P1-2a: Valid unadvertised CRD page8675309 must NOT supply CRD evidence.
+    {
+        let root = make_synth_corpus_dir("r5-p1-2-unadvertised-valid");
+        let cm_list = ConfigMapList {
+            type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMapList"),
+            metadata: ListMeta {
+                resource_version: "1".into(),
+                ..ListMeta::default()
+            },
+            items: Some(vec![ConfigMap {
+                metadata: ObjectMeta {
+                    name: "cm1".into(),
+                    namespace: "default".into(),
+                    uid: "u1".into(),
+                    resource_version: "1".into(),
+                    ..ObjectMeta::default()
+                },
+                ..ConfigMap::default()
+            }]),
+        };
+        let mut cm_json = Vec::new();
+        let mut cm_pb = Vec::new();
+        encode_json(&cm_list, &mut cm_json).unwrap();
+        rk_wire::encode_protobuf(&cm_list, &mut cm_pb).unwrap();
+        write_synth_page(&root.0, "json", "core/v1/configmaps", 0, "json", &cm_json);
+        write_synth_page(&root.0, "protobuf", "core/v1/configmaps", 0, "pb", &cm_pb);
+
+        let crd_list = make_synth_crd_list("example.com", "widgets", "Widget", "WidgetList");
+        let mut crd_json = Vec::new();
+        encode_json(&crd_list, &mut crd_json).unwrap();
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            8_675_309,
+            "json",
+            &crd_json,
+        );
+        write_synth_page(
+            &root.0,
+            "json",
+            "example.com/v1/widgets",
+            0,
+            "json",
+            br#"{"apiVersion":"example.com/v1","kind":"WidgetList","metadata":{"resourceVersion":"1"},"items":[{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w1"}}]}"#,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[
+                {"gvr":"core/v1/configmaps","kind":"ConfigMap","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"ok (1 page)"},
+                {"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":1,"protobuf":"HTTP 406"}
+            ]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(
+            !r.is_ok(),
+            "unadvertised CRD page must not authorize CRD GVR"
+        );
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.gvr == "example.com/v1/widgets" && f.stage == "unknown-gvr")
+        );
+        assert!(r.failures.iter().any(|f| {
+            f.gvr == "apiextensions.k8s.io/v1/customresourcedefinitions" && f.stage == "stray-page"
+        }));
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("8675309"),
+            "unadvertised CRD stray diagnostic leaked suffix:\n{summary}"
+        );
+    }
+
+    // P1-2b: Malformed unadvertised CRD page8675309 must NOT leak suffix.
+    {
+        let root = make_synth_corpus_dir("r5-p1-2-unadvertised-bad");
+        write_synth_page(
+            &root.0,
+            "json",
+            "apiextensions.k8s.io/v1/customresourcedefinitions",
+            8_675_309,
+            "json",
+            br#"{"broken":"#,
+        );
+        std::fs::write(
+            root.0.join("gvr-index.json"),
+            r#"[{"gvr":"example.com/v1/widgets","kind":"Widget","namespaced":true,"json":"ok (1 page)","items":0,"protobuf":"HTTP 406"}]"#,
+        )
+        .unwrap();
+        let r = corpus::run_corpus(&root.0).unwrap();
+        assert!(!r.is_ok());
+        let summary = r.format_summary();
+        assert!(
+            !summary.contains("8675309"),
+            "malformed unadvertised CRD diagnostic leaked suffix:\n{summary}"
+        );
+    }
+}
+
+/// Optional offline K3s corpus integration test gated by `RK_K3S_CORPUS`.
+/// No-op when `RK_K3S_CORPUS` is unset so CI never touches local host files.
+#[test]
+fn k3s_corpus_roundtrip_from_env() {
+    let Some(dir) = std::env::var_os("RK_K3S_CORPUS").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let report = corpus::run_corpus(std::path::Path::new(&dir)).unwrap();
+    assert!(
+        report.is_ok(),
+        "K3s corpus round-trip failed:\n{}",
+        report.format_summary()
     );
 }

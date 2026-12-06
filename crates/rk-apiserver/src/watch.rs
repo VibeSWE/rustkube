@@ -4,7 +4,8 @@
 //! Progress bookmarks are only offered once the initial snapshot (if any)
 //! has been fully delivered, and always carry the high-water revision of
 //! the events actually consumed from the cursor, never a revision the
-//! client has not seen the state for. `sendInitialEvents=false` with
+//! client has not seen the state for (dual-prefix watches: only revisions
+//! whose every transition was delivered). `sendInitialEvents=false` with
 //! `resourceVersion` `""` / `"0"` starts at the current revision without a
 //! snapshot.
 //!
@@ -13,16 +14,24 @@
 //! (carrying the previous state at the event revision), and changes outside
 //! the set are dropped.
 
+use core::cmp::Reverse;
+use core::future::Future;
 use core::marker::PhantomData;
-use core::task::{Context, Poll};
-use std::collections::BTreeMap;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 use rk_api_meta::Status;
 use rk_store_api::{KvEntry, KvStore, Revision, StoreError, WatchCursor, WatchEvent};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rv_string};
+use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rel_key, rv_string};
 use crate::selector::Selectors;
 
 /// `k8s.io/initial-events-end` bookmark annotation.
@@ -30,6 +39,14 @@ pub const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 
 /// Upstream `410 Expired` watch message.
 pub const WATCH_TOO_OLD: &str = "The resourceVersion for the provided watch is too old.";
+
+/// Wait-until-fresh timeout for WatchList (`sendInitialEvents=true`) requests
+/// whose `resourceVersion` is ahead of the store (upstream
+/// `cacher/watch_cache.go` `blockTimeout = 3 * time.Second`).
+pub(crate) const WATCH_FRESH_WAIT: Duration = Duration::from_secs(3);
+/// Poll interval while waiting for an unrelated store write to advance the
+/// global revision to a future WatchList `resourceVersion`.
+const WATCH_FRESH_POLL: Duration = Duration::from_millis(50);
 
 /// Watch request parameters.
 #[derive(Clone, Debug, Default)]
@@ -69,6 +86,8 @@ pub enum WatchItem<K> {
 /// Typed, selector-filtered watch.
 pub struct KindWatch<K, W> {
     cursor: Option<W>,
+    dual: Option<Box<DualWatch<W>>>,
+    wait_fresh: Option<Box<WaitFresh<W>>>,
     sel: Selectors,
     allow_bookmarks: bool,
     hide_initial_end: bool,
@@ -76,21 +95,875 @@ pub struct KindWatch<K, W> {
     initial_done: bool,
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
+    /// Minimum revision floor for live events: live events with `rev <= min_rev`
+    /// are suppressed (and progress bookmarks are withheld until `last_rev >=
+    /// min_rev`), supporting watches established from a future `resourceVersion`.
+    min_rev: Revision,
+    /// Some, not all, transitions of a live dual revision were delivered:
+    /// a progress bookmark now would trail an already-delivered event.
+    rev_open: bool,
     _kind: PhantomData<fn() -> K>,
 }
 
 impl<K, W> core::fmt::Debug for KindWatch<K, W> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KindWatch")
-            .field("open", &self.cursor.is_some())
+            .field(
+                "open",
+                &(self.cursor.is_some() || self.dual.is_some() || self.wait_fresh.is_some()),
+            )
             .field("last_rev", &self.last_rev)
             .finish_non_exhaustive()
     }
 }
 
+/// WatchList cursor opened once the store catches up to a future target RV.
+pub(crate) enum WatchListOpened<W> {
+    Single(W),
+    Dual(Box<DualWatch<W>>),
+}
+
+/// Store callbacks driving [`WaitFresh`] without exposing `S` in `KindWatch<K, W>`.
+pub(crate) trait FreshOpener<W>: Send + Sync {
+    fn current_revision(&self) -> Revision;
+    fn subscribe_wake(&self, from: Revision) -> Result<W, StoreError>;
+    fn open_watch_list(&self) -> Result<WatchListOpened<W>, StoreError>;
+}
+
+/// Per-alarm registration inside [`TimerHub`].
+#[derive(Default)]
+struct AlarmSlot {
+    /// Monotonic generation bumped on every deadline change so superseded heap
+    /// entries are ignored.
+    generation: u64,
+    /// Currently armed deadline (`None` when disarmed or already fired).
+    at: Option<Instant>,
+    waker: Option<Waker>,
+}
+
+/// Shared state protected by [`TimerHub::state`].
+#[derive(Default)]
+struct TimerState {
+    slots: BTreeMap<u64, AlarmSlot>,
+    /// Min-heap of `(deadline, alarm_id, generation)`.
+    heap: BinaryHeap<Reverse<(Instant, u64, u64)>>,
+}
+
+impl TimerState {
+    fn maybe_compact(&mut self) {
+        if self.heap.len() > self.slots.len().saturating_mul(4).max(64) {
+            self.heap.retain(|Reverse((_, id, generation))| {
+                self.slots
+                    .get(id)
+                    .is_some_and(|s| s.at.is_some() && s.generation == *generation)
+            });
+        }
+    }
+}
+
+/// Single lazily-started background timer thread shared by all [`ThreadAlarm`]
+/// handles (`WaitFresh`, CRD binding recovery, and `LoopbackWatch`).
+struct TimerHub {
+    state: Mutex<TimerState>,
+    cv: Condvar,
+}
+
+impl TimerHub {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TimerState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn run(&self) {
+        let mut due_wakers: Vec<Waker> = Vec::new();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while let Some(&Reverse((at, id, generation))) = st.heap.peek() {
+                let live = st
+                    .slots
+                    .get(&id)
+                    .is_some_and(|s| s.at == Some(at) && s.generation == generation);
+                if !live {
+                    st.heap.pop();
+                    continue;
+                }
+                break;
+            }
+            let Some(&Reverse((next_at, _, _))) = st.heap.peek() else {
+                st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let now = Instant::now();
+            let left = next_at.saturating_duration_since(now);
+            if !left.is_zero() {
+                st = match self.cv.wait_timeout(st, left) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                };
+                continue;
+            }
+            while let Some(&Reverse((at, id, generation))) = st.heap.peek() {
+                if at > now {
+                    break;
+                }
+                st.heap.pop();
+                if let Some(slot) = st.slots.get_mut(&id) {
+                    if slot.at == Some(at) && slot.generation == generation {
+                        slot.at = None;
+                        if let Some(w) = slot.waker.take() {
+                            due_wakers.push(w);
+                        }
+                    }
+                }
+            }
+            if !due_wakers.is_empty() {
+                drop(st);
+                for w in due_wakers.drain(..) {
+                    w.wake();
+                }
+                if due_wakers.capacity() > 256 {
+                    due_wakers = Vec::new();
+                }
+                st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+static SHARED_TIMER: OnceLock<Arc<TimerHub>> = OnceLock::new();
+static TIMER_INIT: Mutex<()> = Mutex::new(());
+static NEXT_ALARM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn shared_timer() -> std::io::Result<&'static Arc<TimerHub>> {
+    if let Some(hub) = SHARED_TIMER.get() {
+        return Ok(hub);
+    }
+    let _init = TIMER_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hub) = SHARED_TIMER.get() {
+        return Ok(hub);
+    }
+    let hub = Arc::new(TimerHub::new());
+    let worker = Arc::clone(&hub);
+    std::thread::Builder::new()
+        .name("rk-watch-alarm".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || worker.run())?;
+    Ok(SHARED_TIMER.get_or_init(|| hub))
+}
+
+/// Executor-agnostic, re-armable timed wake-up backed by a single lazily-started
+/// global timer thread (never a tokio timer: a runtime built without
+/// `enable_time` panics on one, and non-Tokio executors have no timer driver).
+/// Concurrent watches share ONE OS thread total, and dropping the handle
+/// cancels its registration immediately.
+pub(crate) struct ThreadAlarm {
+    hub: &'static Arc<TimerHub>,
+    id: u64,
+}
+
+impl ThreadAlarm {
+    /// Returns a handle to the shared global timer thread (starting it lazily on
+    /// first use); `Err` only if the shared OS thread could not be spawned.
+    pub(crate) fn spawn() -> std::io::Result<Self> {
+        let hub = shared_timer()?;
+        let id = NEXT_ALARM_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { hub, id })
+    }
+
+    /// Wakes `waker` once `at` passes (replacing any earlier arming).
+    pub(crate) fn arm(&self, at: Instant, waker: &Waker) {
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev_head = st.heap.peek().map(|Reverse((t, _, _))| *t);
+        let slot = st.slots.entry(self.id).or_default();
+        let time_changed = slot.at != Some(at);
+        if !slot.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            slot.waker = Some(waker.clone());
+        }
+        if time_changed {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.at = Some(at);
+            let generation = slot.generation;
+            st.heap.push(Reverse((at, self.id, generation)));
+            st.maybe_compact();
+            if prev_head.is_none_or(|head| at < head) {
+                self.hub.cv.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for ThreadAlarm {
+    fn drop(&mut self) {
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.slots.remove(&self.id);
+        st.maybe_compact();
+    }
+}
+
+/// Asynchronous wait-until-fresh state for a `sendInitialEvents=true` WatchList
+/// whose `resourceVersion` is ahead of the store (upstream
+/// `cacher.waitUntilWatchCacheFreshAndForceAllEvents`).
+pub(crate) struct WaitFresh<W> {
+    target: Revision,
+    deadline: Instant,
+    opener: Box<dyn FreshOpener<W>>,
+    wake: Option<W>,
+    alarm: Option<ThreadAlarm>,
+    spawn_alarm: fn() -> std::io::Result<ThreadAlarm>,
+}
+
+impl<W: WatchCursor> WaitFresh<W> {
+    pub(crate) fn new(target: Revision, opener: Box<dyn FreshOpener<W>>, wait: Duration) -> Self {
+        let head = opener.current_revision();
+        let wake = opener.subscribe_wake(head).ok();
+        Self {
+            target,
+            deadline: Instant::now() + wait,
+            opener,
+            wake,
+            alarm: None,
+            spawn_alarm: ThreadAlarm::spawn,
+        }
+    }
+
+    fn arm_alarm(&mut self, at: Instant, waker: &Waker) -> Result<(), Box<Status>> {
+        if self.alarm.is_none() {
+            match (self.spawn_alarm)() {
+                Ok(a) => self.alarm = Some(a),
+                Err(e) => {
+                    self.wake = None;
+                    let mut status = error_status(&StoreError::Transient(
+                        "failed to start watch freshness timer",
+                    ));
+                    status.message = format!("{}: {e}", status.message);
+                    return Err(status);
+                }
+            }
+        }
+        if let Some(alarm) = &self.alarm {
+            alarm.arm(at, waker);
+        }
+        Ok(())
+    }
+
+    /// Polls only the freshness deadline without opening the WatchList cursor
+    /// (used while CRD binding recovery is withholding custom-resource events).
+    /// Returns `Poll::Ready(status)` if the freshness deadline expires (or the
+    /// alarm thread cannot be started), and stays `Poll::Pending` otherwise.
+    pub(crate) fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<Box<Status>> {
+        let cur = self.opener.current_revision();
+        if cur >= self.target {
+            self.wake = None;
+            self.alarm = None;
+            return Poll::Pending;
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            self.wake = None;
+            self.alarm = None;
+            return Poll::Ready(Box::new(
+                ApiError::too_large_resource_version(self.target.get(), cur.get()).into_status(),
+            ));
+        }
+        if let Err(status) = self.arm_alarm(self.deadline, cx.waker()) {
+            return Poll::Ready(status);
+        }
+        Poll::Pending
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<WatchListOpened<W>, Box<Status>>> {
+        loop {
+            let cur = self.opener.current_revision();
+            if cur >= self.target {
+                self.wake = None;
+                self.alarm = None;
+                return Poll::Ready(self.opener.open_watch_list().map_err(|e| error_status(&e)));
+            }
+            let now = Instant::now();
+            if now >= self.deadline {
+                self.wake = None;
+                self.alarm = None;
+                return Poll::Ready(Err(Box::new(
+                    ApiError::too_large_resource_version(self.target.get(), cur.get())
+                        .into_status(),
+                )));
+            }
+            if let Some(wake) = self.wake.as_mut() {
+                match wake.poll_event(cx) {
+                    Poll::Ready(Ok(_)) => continue,
+                    Poll::Ready(Err(_)) => {
+                        let cur = self.opener.current_revision();
+                        if cur >= self.target {
+                            continue;
+                        }
+                        self.wake = self.opener.subscribe_wake(cur).ok();
+                        continue;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            let next = self.deadline.min(now + WATCH_FRESH_POLL);
+            if let Err(status) = self.arm_alarm(next, cx.waker()) {
+                return Poll::Ready(Err(status));
+            }
+            return Poll::Pending;
+        }
+    }
+}
+
+struct StoreWatchOpener<S> {
+    store: Arc<S>,
+    prefix: String,
+    legacy_prefix: Option<String>,
+}
+
+impl<S: KvStore> FreshOpener<S::Watch> for StoreWatchOpener<S> {
+    fn current_revision(&self) -> Revision {
+        self.store.current_revision()
+    }
+
+    fn subscribe_wake(&self, from: Revision) -> Result<S::Watch, StoreError> {
+        match self.legacy_prefix.as_deref() {
+            Some(legacy) => self
+                .store
+                .subscribe_prefixes(&[self.prefix.as_bytes(), legacy.as_bytes()], from),
+            None => self.store.subscribe(self.prefix.as_bytes(), from),
+        }
+    }
+
+    fn open_watch_list(&self) -> Result<WatchListOpened<S::Watch>, StoreError> {
+        match self.legacy_prefix.as_deref() {
+            Some(legacy) => {
+                let cursor = self
+                    .store
+                    .watch_list_prefixes(&[self.prefix.as_bytes(), legacy.as_bytes()])?;
+                let reader = Box::new(StoreReader(Arc::clone(&self.store)));
+                Ok(WatchListOpened::Dual(Box::new(DualWatch::new(
+                    cursor,
+                    self.prefix.clone(),
+                    legacy.to_owned(),
+                    reader,
+                    true,
+                    Revision(0),
+                ))))
+            }
+            None => self
+                .store
+                .watch_list(self.prefix.as_bytes())
+                .map(WatchListOpened::Single),
+        }
+    }
+}
+
+/// Subscribes for live events after `requested`, passing `requested` straight
+/// through to [`KvStore::subscribe_prefixes_from_or_future`] so stores that
+/// support a future skip floor drop writes `<= requested` before queue
+/// accounting (and retrying if a fallback store compacted its head mid-call).
+pub(crate) fn subscribe_from_or_future<W>(
+    current_rev: impl Fn() -> Revision,
+    sub: impl Fn(Revision) -> Result<W, StoreError>,
+    requested: Revision,
+) -> Result<(W, Revision), StoreError> {
+    for attempt in 0..3 {
+        let head = current_rev();
+        let from = requested.min(head);
+        match sub(requested) {
+            Ok(c) => return Ok((c, from)),
+            Err(StoreError::Compacted { .. }) if from < requested && attempt + 1 < 3 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let from = requested.min(current_rev());
+    sub(requested).map(|c| (c, from))
+}
+
+/// Logical step produced by [`DualWatch`] across a primary prefix and its
+/// pre-upgrade legacy prefix (primary keys always shadow legacy keys).
+enum DualStep {
+    /// One logical transition. Never advances progress by itself: a live
+    /// revision's transitions are always followed by its [`DualStep::Progress`].
+    Transition {
+        prev: Option<KvEntry>,
+        cur: Option<KvEntry>,
+        rev: Revision,
+    },
+    Bookmark {
+        rev: Revision,
+        initial_events_end: bool,
+    },
+    /// Every transition of revision `rev` has been emitted: progress may
+    /// advance to it.
+    Progress(Revision),
+}
+
+/// Owned, revision-pinned point read of one key.
+type PointReadFuture =
+    Pin<Box<dyn Future<Output = Result<Option<KvEntry>, StoreError>> + Send + 'static>>;
+
+/// Revision-pinned point reads a [`DualWatch`] resolves companion keys with.
+trait PointRead: Send + Sync {
+    /// `key` as of revision `at` (`Err(Compacted)` once `at` is gone).
+    fn read_at(&self, key: Bytes, at: Revision) -> PointReadFuture;
+}
+
+/// [`PointRead`] over a shared [`KvStore`].
+struct StoreReader<S>(Arc<S>);
+
+impl<S: KvStore> PointRead for StoreReader<S> {
+    fn read_at(&self, key: Bytes, at: Revision) -> PointReadFuture {
+        let store = Arc::clone(&self.0);
+        Box::pin(async move { store.get(&key, Some(at)).await.map(|(entry, _)| entry) })
+    }
+}
+
+/// Net change of one physical key within one revision: its pre-batch
+/// (`rev - 1`) and final (`rev`) states, however many times the batch wrote it.
+struct KeyChange {
+    pre: Option<KvEntry>,
+    post: Option<KvEntry>,
+}
+
+/// Both halves of one logical object touched in one revision (`None`: that
+/// half was not written in the revision, so its state is unchanged).
+#[derive(Default)]
+struct PairChange {
+    primary: Option<KeyChange>,
+    legacy: Option<KeyChange>,
+}
+
+/// Live events of one revision, buffered until the cursor reports the
+/// revision complete ([`WatchCursor::rev_has_more`]).
+struct OpenRev {
+    rev: Revision,
+    /// Touched logical objects by relative key (sorted: deterministic output).
+    keys: BTreeMap<Vec<u8>, PairChange>,
+}
+
+/// A complete revision being turned into logical transitions.
+struct Closing {
+    rev: Revision,
+    keys: std::collections::btree_map::IntoIter<Vec<u8>, PairChange>,
+}
+
+/// A companion-key lookup the next [`DualStep`] waits on.
+enum Lookup {
+    /// A logical object changed at `rev` with exactly one half written: the
+    /// other (unchanged) half is read at `rev`.
+    Live {
+        rev: Revision,
+        change: Box<PairChange>,
+    },
+    /// Out-of-order legacy WatchList snapshot entry: emitted only when the
+    /// primary key is absent at the snapshot revision.
+    VerifyInitial { entry: KvEntry },
+}
+
+/// A pending [`Lookup`] and its point read.
+struct InFlight {
+    lookup: Lookup,
+    fut: PointReadFuture,
+}
+
+/// WatchList (`sendInitialEvents=true`) snapshot merge state: `O(L)` in the
+/// number of pre-upgrade legacy keys, never in the number of primary keys.
+#[derive(Default)]
+struct InitialMerge {
+    /// Legacy snapshot entries not yet emitted, by relative key.
+    legacy: BTreeMap<String, KvEntry>,
+    /// Legacy snapshot entries that arrived after a primary entry with a
+    /// greater-or-equal relative key (out of key order): verified against
+    /// the primary key at the snapshot revision before being emitted.
+    late: VecDeque<KvEntry>,
+    /// Greatest primary relative key emitted so far.
+    primary_floor: Option<String>,
+    /// The snapshot revision, once its `initial-events-end` bookmark arrived.
+    end_rev: Option<Revision>,
+}
+
+/// `true` when two optional states are the same stored version.
+fn same_version(a: Option<&KvEntry>, b: Option<&KvEntry>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.key == b.key && a.mod_rev == b.mod_rev,
+        _ => false,
+    }
+}
+
+/// One watch over a primary prefix and its pre-upgrade legacy prefix with
+/// primary-key precedence (Events: `/registry/events/` and
+/// `/registry/events.k8s.io/events/`).
+///
+/// * **One exact cursor.** A single store cursor registered on exactly the
+///   two prefixes ([`KvStore::subscribe_prefixes`]) yields both halves in one
+///   revision-ordered stream, so other namespaces never reach (or overflow)
+///   this watcher's queue. Keys under neither prefix (a common-prefix
+///   fallback store) only count towards their revision.
+/// * **Whole revisions.** Live events are buffered until the cursor reports
+///   their revision complete ([`WatchCursor::rev_has_more`]); then repeated
+///   writes to each physical key are coalesced into its pre-batch / final
+///   states, primary-over-legacy precedence is resolved once per logical
+///   object, and exactly the committed transitions are emitted, followed by
+///   one [`DualStep::Progress`]. Progress therefore never passes a revision
+///   with an undelivered (or `Pending`) half, and intermediate in-batch states
+///   are never emitted.
+/// * **No per-key state.** A half not written in the revision is resolved
+///   with one exact-revision point read (`O(1)` in the store's key-indexed
+///   history), so subscribing never lists, never takes a WatchList snapshot
+///   slot, and holds memory bounded by one revision. A compacted companion
+///   read surfaces as `410 Gone`.
+/// * **WatchList.** The snapshot streams in key order: legacy entries are
+///   buffered (`O(L)`) and merged in key order with the primary entries,
+///   shadowed duplicates dropped, then the `initial-events-end` bookmark.
+pub(crate) struct DualWatch<W> {
+    cursor: W,
+    primary_prefix: String,
+    legacy_prefix: String,
+    reader: Box<dyn PointRead>,
+    initial: Option<Box<InitialMerge>>,
+    inflight: Option<InFlight>,
+    /// Live revision still being received from the cursor.
+    open: Option<OpenRev>,
+    /// Complete revision being resolved.
+    closing: Option<Closing>,
+    /// Event received after a revision boundary the cursor did not signal
+    /// (a bookmark or a newer revision while one was open): processed once
+    /// the open revision is resolved.
+    carry: Option<(WatchEvent, bool)>,
+    ready: VecDeque<DualStep>,
+    /// Skip live revisions `<= min_rev` without buffering or companion reads.
+    min_rev: Revision,
+}
+
+impl<W: WatchCursor> DualWatch<W> {
+    fn new(
+        cursor: W,
+        primary_prefix: String,
+        legacy_prefix: String,
+        reader: Box<dyn PointRead>,
+        watch_list: bool,
+        min_rev: Revision,
+    ) -> Self {
+        Self {
+            cursor,
+            primary_prefix,
+            legacy_prefix,
+            reader,
+            initial: watch_list.then(Box::default),
+            inflight: None,
+            open: None,
+            closing: None,
+            carry: None,
+            ready: VecDeque::new(),
+            min_rev,
+        }
+    }
+
+    /// The other half's key for `key` (primary <-> legacy).
+    fn companion(&self, key: &[u8]) -> Bytes {
+        let (from, to) = if key.starts_with(self.primary_prefix.as_bytes()) {
+            (&self.primary_prefix, &self.legacy_prefix)
+        } else {
+            (&self.legacy_prefix, &self.primary_prefix)
+        };
+        let rel = key.get(from.len()..).unwrap_or_default();
+        let mut out = Vec::with_capacity(to.len() + rel.len());
+        out.extend_from_slice(to.as_bytes());
+        out.extend_from_slice(rel);
+        Bytes::from(out)
+    }
+
+    fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Result<DualStep, StoreError>> {
+        loop {
+            if let Some(step) = self.ready.pop_front() {
+                return Poll::Ready(Ok(step));
+            }
+            if let Some(inflight) = self.inflight.as_mut() {
+                let found = match inflight.fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        self.inflight = None;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(found)) => found,
+                };
+                if let Some(done) = self.inflight.take() {
+                    self.resolve(done.lookup, found);
+                }
+                continue;
+            }
+            if let Some(closing) = self.closing.as_mut() {
+                let rev = closing.rev;
+                match closing.keys.next() {
+                    Some((rel, change)) => self.close_key(rev, &rel, change),
+                    None => {
+                        self.closing = None;
+                        self.ready.push_back(DualStep::Progress(rev));
+                    }
+                }
+                continue;
+            }
+            if let Some((ev, more)) = self.carry.take() {
+                self.on_live(ev, more);
+                continue;
+            }
+            if let Some(end_rev) = self.initial.as_ref().and_then(|i| i.end_rev) {
+                let next = self.initial.as_mut().and_then(|i| i.late.pop_front());
+                if let Some(entry) = next {
+                    let key = self.companion(&entry.key);
+                    self.inflight = Some(InFlight {
+                        fut: self.reader.read_at(key, end_rev),
+                        lookup: Lookup::VerifyInitial { entry },
+                    });
+                } else {
+                    self.initial = None;
+                    self.ready.push_back(DualStep::Bookmark {
+                        rev: end_rev,
+                        initial_events_end: true,
+                    });
+                }
+                continue;
+            }
+            let ev = match self.cursor.poll_event(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(ev)) => ev,
+            };
+            if self.initial.is_some() {
+                self.on_initial(ev);
+            } else {
+                let more = self.cursor.rev_has_more();
+                self.on_live(ev, more);
+            }
+        }
+    }
+
+    /// Resolves one logical object of complete revision `rev`: directly when
+    /// both halves were written (or the primary existed throughout), else
+    /// after one point read of the unwritten half at `rev`.
+    fn close_key(&mut self, rev: Revision, rel: &[u8], change: PairChange) {
+        let read = match (&change.primary, &change.legacy) {
+            (Some(p), None) if p.pre.is_none() || p.post.is_none() => {
+                Some(self.legacy_prefix.clone().into_bytes())
+            }
+            (None, Some(_)) => Some(self.primary_prefix.clone().into_bytes()),
+            _ => None,
+        };
+        let lookup = Lookup::Live {
+            rev,
+            change: Box::new(change),
+        };
+        match read {
+            Some(mut key) => {
+                key.extend_from_slice(rel);
+                self.inflight = Some(InFlight {
+                    fut: self.reader.read_at(Bytes::from(key), rev),
+                    lookup,
+                });
+            }
+            None => self.resolve(lookup, None),
+        }
+    }
+
+    fn resolve(&mut self, lookup: Lookup, found: Option<KvEntry>) {
+        match lookup {
+            Lookup::Live { rev, change } => {
+                let PairChange { primary, legacy } = *change;
+                let (prev, cur) = match (primary, legacy) {
+                    (Some(p), Some(l)) => (p.pre.or(l.pre), p.post.or(l.post)),
+                    // `found`: the unwritten legacy copy (unchanged at `rev`),
+                    // visible wherever the primary is absent.
+                    (Some(p), None) => (p.pre.or_else(|| found.clone()), p.post.or(found)),
+                    // A primary copy live at `rev` shadows the legacy copy on
+                    // both sides of the revision.
+                    (None, Some(_)) if found.is_some() => return,
+                    (None, Some(l)) => (l.pre, l.post),
+                    (None, None) => return,
+                };
+                if !same_version(prev.as_ref(), cur.as_ref()) {
+                    self.ready
+                        .push_back(DualStep::Transition { prev, cur, rev });
+                }
+            }
+            Lookup::VerifyInitial { entry } => {
+                if found.is_none() {
+                    let rev = entry.mod_rev;
+                    self.ready.push_back(DualStep::Transition {
+                        prev: None,
+                        cur: Some(entry),
+                        rev,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Starts resolving the open revision (if any).
+    fn close_open(&mut self) {
+        if let Some(open) = self.open.take() {
+            self.closing = Some(Closing {
+                rev: open.rev,
+                keys: open.keys.into_iter(),
+            });
+        }
+    }
+
+    /// One live cursor event; `more`: the cursor has more events of its revision.
+    fn on_live(&mut self, ev: WatchEvent, more: bool) {
+        let rev = ev.rev();
+        if let WatchEvent::Bookmark {
+            rev,
+            initial_events_end,
+        } = ev
+        {
+            if self.open.is_some() {
+                self.close_open();
+                self.carry = Some((
+                    WatchEvent::Bookmark {
+                        rev,
+                        initial_events_end,
+                    },
+                    more,
+                ));
+                return;
+            }
+            if !initial_events_end && rev < self.min_rev {
+                return;
+            }
+            self.ready.push_back(DualStep::Bookmark {
+                rev,
+                initial_events_end,
+            });
+            return;
+        }
+        if rev <= self.min_rev {
+            if !more {
+                self.ready.push_back(DualStep::Progress(rev));
+            }
+            return;
+        }
+        let boundary = self.open.as_ref().is_some_and(|o| o.rev != rev);
+        if boundary && self.open.is_some() {
+            // The cursor moved past the open revision without saying so:
+            // resolve it first, then come back for `ev`.
+            self.close_open();
+            self.carry = Some((ev, more));
+            return;
+        }
+        let (key, pre, post) = match ev {
+            WatchEvent::Bookmark { .. } => return,
+            WatchEvent::Added { entry } => (entry.key.clone(), None, Some(entry)),
+            WatchEvent::Modified { entry, prev } => (entry.key.clone(), Some(prev), Some(entry)),
+            WatchEvent::Deleted { prev, .. } => (prev.key.clone(), Some(prev), None),
+        };
+        let side = match key.strip_prefix(self.primary_prefix.as_bytes()) {
+            Some(rel) => Some((rel, true)),
+            None => key
+                .strip_prefix(self.legacy_prefix.as_bytes())
+                .map(|rel| (rel, false)),
+        };
+        let open = self.open.get_or_insert_with(|| OpenRev {
+            rev,
+            keys: BTreeMap::new(),
+        });
+        // A key under neither prefix only belongs to the revision.
+        if let Some((rel, primary)) = side {
+            let pair = open.keys.entry(rel.to_vec()).or_default();
+            let half = if primary {
+                &mut pair.primary
+            } else {
+                &mut pair.legacy
+            };
+            match half {
+                // Repeated write in one revision: keep the pre-batch state.
+                Some(change) => change.post = post,
+                None => *half = Some(KeyChange { pre, post }),
+            }
+        }
+        if !more {
+            self.close_open();
+        }
+    }
+
+    fn on_initial(&mut self, ev: WatchEvent) {
+        let Some(init) = self.initial.as_deref_mut() else {
+            return;
+        };
+        let entry = match ev {
+            WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => entry,
+            WatchEvent::Deleted { prev, .. } => {
+                if prev.key.starts_with(self.legacy_prefix.as_bytes()) {
+                    init.legacy.remove(&rel_key(&prev.key, &self.legacy_prefix));
+                }
+                return;
+            }
+            WatchEvent::Bookmark {
+                rev,
+                initial_events_end: true,
+            } => {
+                // Everything still buffered sorts after the last primary key.
+                for (_, entry) in core::mem::take(&mut init.legacy) {
+                    let rev = entry.mod_rev;
+                    self.ready.push_back(DualStep::Transition {
+                        prev: None,
+                        cur: Some(entry),
+                        rev,
+                    });
+                }
+                init.end_rev = Some(rev);
+                return;
+            }
+            WatchEvent::Bookmark { .. } => return,
+        };
+        if entry.key.starts_with(self.primary_prefix.as_bytes()) {
+            let rel = rel_key(&entry.key, &self.primary_prefix);
+            // Flush legacy entries sorting before this primary key, and drop
+            // the one it shadows.
+            let rest = init.legacy.split_off(&rel);
+            for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
+                let rev = leg.mod_rev;
+                self.ready.push_back(DualStep::Transition {
+                    prev: None,
+                    cur: Some(leg),
+                    rev,
+                });
+            }
+            init.legacy.remove(&rel);
+            let rev = entry.mod_rev;
+            self.ready.push_back(DualStep::Transition {
+                prev: None,
+                cur: Some(entry),
+                rev,
+            });
+            if init.primary_floor.as_ref().is_none_or(|f| *f < rel) {
+                init.primary_floor = Some(rel);
+            }
+        } else if entry.key.starts_with(self.legacy_prefix.as_bytes()) {
+            let rel = rel_key(&entry.key, &self.legacy_prefix);
+            if init.primary_floor.as_ref().is_some_and(|f| rel <= *f) {
+                init.late.push_back(entry);
+            } else {
+                init.legacy.insert(rel, entry);
+            }
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn error_status(e: &StoreError) -> Box<Status> {
+pub(crate) fn error_status(e: &StoreError) -> Box<Status> {
     let err = match e {
         StoreError::Compacted { .. } => ApiError::expired(WATCH_TOO_OLD),
         other => ApiError::store(rk_api_meta::GroupResource::new("", ""), "", other),
@@ -119,15 +992,61 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         p: &WatchParams,
         hide_initial_end: bool,
         start: Option<Revision>,
+        min_rev: Revision,
     ) -> Self {
         Self {
             cursor,
+            dual: None,
+            wait_fresh: None,
             sel,
             allow_bookmarks: p.allow_bookmarks,
             hide_initial_end,
             initial_done: start.is_some(),
             pending_error: None,
             last_rev: start.unwrap_or(Revision(0)),
+            min_rev,
+            rev_open: false,
+            _kind: PhantomData,
+        }
+    }
+
+    fn new_dual(
+        dual: DualWatch<W>,
+        sel: Selectors,
+        p: &WatchParams,
+        hide_initial_end: bool,
+        start: Option<Revision>,
+        min_rev: Revision,
+    ) -> Self {
+        Self {
+            cursor: None,
+            dual: Some(Box::new(dual)),
+            wait_fresh: None,
+            sel,
+            allow_bookmarks: p.allow_bookmarks,
+            hide_initial_end,
+            initial_done: start.is_some(),
+            pending_error: None,
+            last_rev: start.unwrap_or(Revision(0)),
+            min_rev,
+            rev_open: false,
+            _kind: PhantomData,
+        }
+    }
+
+    fn waiting_fresh(wait: WaitFresh<W>, sel: Selectors, p: &WatchParams) -> Self {
+        Self {
+            cursor: None,
+            dual: None,
+            wait_fresh: Some(Box::new(wait)),
+            sel,
+            allow_bookmarks: p.allow_bookmarks,
+            hide_initial_end: !p.allow_bookmarks,
+            initial_done: false,
+            pending_error: None,
+            last_rev: Revision(0),
+            min_rev: Revision(0),
+            rev_open: false,
             _kind: PhantomData,
         }
     }
@@ -135,12 +1054,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     fn failed(e: Box<Status>, start: Revision) -> Self {
         Self {
             cursor: None,
+            dual: None,
+            wait_fresh: None,
             sel: Selectors::default(),
             allow_bookmarks: false,
             hide_initial_end: false,
             initial_done: false,
             pending_error: Some(e),
             last_rev: start,
+            min_rev: Revision(0),
+            rev_open: false,
             _kind: PhantomData,
         }
     }
@@ -150,10 +1073,64 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.last_rev
     }
 
-    /// Whether a periodic progress bookmark may be sent now: requested,
-    /// and the initial snapshot (if any) fully delivered.
+    /// Advances progress to the highest revision `<= rev` that the underlying
+    /// cursor explicitly confirms drained via
+    /// [`WatchCursor::confirmed_progress`].
+    ///
+    /// Callers sample `rev` from [`KvStore::watch_progress_revision`]
+    /// **before** the [`Self::poll_item`] that just returned `Pending`. Cursors
+    /// that cannot confirm drained progress (the default `None`, e.g.
+    /// buffering/reordering cursors) keep event-only progress; dual-prefix
+    /// watches also keep event-only progress.
+    pub fn observe_progress(&mut self, rev: Revision) {
+        if self.dual.is_some()
+            || !self.initial_done
+            || self.rev_open
+            || self.pending_error.is_some()
+            || self.wait_fresh.is_some()
+        {
+            return;
+        }
+        let Some(confirmed) = self
+            .cursor
+            .as_ref()
+            .filter(|c| !c.rev_has_more() && !c.is_closed())
+            .and_then(|c| c.confirmed_progress(rev))
+        else {
+            return;
+        };
+        self.last_rev = self.last_rev.max(confirmed.min(rev));
+    }
+
+    /// Whether an idle progress tick may drain the cursor and advance progress
+    /// via [`Self::observe_progress`]: bookmarks opted in, initial snapshot
+    /// finished, single-prefix open cursor with no pending error or fresh wait.
+    pub(crate) fn can_observe_progress(&self) -> bool {
+        self.allow_bookmarks
+            && self.initial_done
+            && self.wait_fresh.is_none()
+            && self.dual.is_none()
+            && self.pending_error.is_none()
+            && self.cursor.as_ref().is_some_and(|c| !c.is_closed())
+    }
+
+    /// Whether a periodic progress bookmark may be sent now: requested, the
+    /// underlying cursor is still open and on a revision boundary, the initial
+    /// snapshot (if any) is fully delivered, the store has reached any
+    /// requested future `resourceVersion`, and no revision is partially
+    /// delivered.
     pub fn bookmarks_allowed(&self) -> bool {
-        self.allow_bookmarks && self.initial_done
+        let open = self
+            .cursor
+            .as_ref()
+            .is_some_and(|c| !c.is_closed() && !c.rev_has_more())
+            || self.dual.as_ref().is_some_and(|d| !d.cursor.is_closed());
+        open && self.allow_bookmarks
+            && self.initial_done
+            && !self.rev_open
+            && self.last_rev >= self.min_rev
+            && self.pending_error.is_none()
+            && self.wait_fresh.is_none()
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -161,12 +1138,53 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.initial_done
     }
 
+    /// Whether the watch is waiting for the store to reach a future RV before
+    /// opening its WatchList snapshot.
+    pub fn is_waiting_fresh(&self) -> bool {
+        self.wait_fresh.is_some()
+    }
+
     /// Polls the next event; `Ready(None)` once the watch has terminated.
     pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
         loop {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
+                self.dual = None;
+                self.wait_fresh = None;
                 return Poll::Ready(Some(WatchItem::Error(e)));
+            }
+            if let Some(wait) = self.wait_fresh.as_mut() {
+                match wait.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(WatchListOpened::Single(c))) => {
+                        self.wait_fresh = None;
+                        self.cursor = Some(c);
+                    }
+                    Poll::Ready(Ok(WatchListOpened::Dual(d))) => {
+                        self.wait_fresh = None;
+                        self.dual = Some(d);
+                    }
+                    Poll::Ready(Err(status)) => {
+                        self.wait_fresh = None;
+                        self.pending_error = Some(status);
+                    }
+                }
+                continue;
+            }
+            if let Some(dual) = self.dual.as_mut() {
+                match dual.poll_step(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        self.pending_error = Some(error_status(&e));
+                        self.dual = None;
+                    }
+                    Poll::Ready(Ok(step)) => {
+                        if let Some(item) = self.map_dual_step(step) {
+                            return Poll::Ready(Some(item));
+                        }
+                    }
+                }
+                continue;
             }
             let Some(cursor) = self.cursor.as_mut() else {
                 return Poll::Ready(None);
@@ -179,6 +1197,48 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                         return Poll::Ready(Some(item));
                     }
                 }
+            }
+        }
+    }
+
+    fn map_dual_step(&mut self, step: DualStep) -> Option<WatchItem<K>> {
+        match step {
+            DualStep::Bookmark {
+                rev,
+                initial_events_end,
+            } => {
+                if !initial_events_end && rev < self.min_rev {
+                    return None;
+                }
+                let show = if initial_events_end {
+                    self.initial_done = true;
+                    !self.hide_initial_end
+                } else {
+                    self.allow_bookmarks && self.initial_done
+                };
+                if self.initial_done {
+                    self.last_rev = self.last_rev.max(rev);
+                }
+                show.then_some(WatchItem::Bookmark {
+                    rev,
+                    initial_events_end,
+                })
+            }
+            // Progress through a live revision only advances at its
+            // `Progress` step, once every transition of it was emitted.
+            DualStep::Transition { prev, cur, rev } => {
+                if self.initial_done && rev <= self.min_rev {
+                    return None;
+                }
+                self.rev_open = self.initial_done;
+                self.transition(prev.as_ref(), cur.as_ref(), rev)
+            }
+            DualStep::Progress(rev) => {
+                self.rev_open = false;
+                if self.initial_done {
+                    self.last_rev = self.last_rev.max(rev);
+                }
+                None
             }
         }
     }
@@ -201,6 +1261,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             }
             Err(err) => {
                 self.cursor = None;
+                self.dual = None;
                 Err(WatchItem::Error(Box::new(err.into_status())))
             }
         }
@@ -208,25 +1269,34 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
     fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
         let rev = ev.rev();
-        let item = match ev {
-            WatchEvent::Bookmark {
+        if let WatchEvent::Bookmark {
+            rev,
+            initial_events_end,
+        } = ev
+        {
+            if !initial_events_end && rev < self.min_rev {
+                return None;
+            }
+            let show = if initial_events_end {
+                self.initial_done = true;
+                !self.hide_initial_end
+            } else {
+                self.allow_bookmarks && self.initial_done
+            };
+            if self.initial_done {
+                self.last_rev = self.last_rev.max(rev);
+            }
+            return show.then_some(WatchItem::Bookmark {
                 rev,
                 initial_events_end,
-            } => {
-                let show = if initial_events_end {
-                    self.initial_done = true;
-                    !self.hide_initial_end
-                } else {
-                    self.allow_bookmarks && self.initial_done
-                };
-                if self.initial_done {
-                    self.last_rev = self.last_rev.max(rev);
-                }
-                return show.then_some(WatchItem::Bookmark {
-                    rev,
-                    initial_events_end,
-                });
-            }
+            });
+        }
+        if self.initial_done && rev <= self.min_rev {
+            self.last_rev = self.last_rev.max(rev);
+            return None;
+        }
+        let item = match ev {
+            WatchEvent::Bookmark { .. } => return None,
             WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev),
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
@@ -280,41 +1350,197 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
 impl<S: KvStore> ApiPipeline<S> {
     /// WATCH (or KEP-3157 WatchList with `sendInitialEvents=true`).
-    pub fn watch<K: ApiKind>(
+    ///
+    /// When `sendInitialEvents` is specified and `resourceVersion` is omitted
+    /// (empty string; explicit `"0"` still uses the local snapshot), obtains a
+    /// linearizable [`KvStore::read_index`] revision first (upstream
+    /// `cacher.go:1313`) so a lagging replica waits via [`WaitFresh`] rather
+    /// than opening a stale local snapshot.
+    pub async fn watch<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
+        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(qr::<K>(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        self.watch_with_min_rev::<K>(ns, p, linear_rev)
+    }
+
+    /// WATCH with an optional linearizable `read_index()` revision obtained
+    /// when `sendInitialEvents` is set and `resourceVersion` is omitted
+    /// (upstream `cacher.go:1313`).
+    pub(crate) fn watch_with_min_rev<K: ApiKind>(
+        &self,
+        ns: &str,
+        p: &WatchParams,
+        linear_rev: Option<Revision>,
+    ) -> ApiResult<KindWatch<K, S::Watch>> {
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
-        let rv = p.resource_version.as_str();
-        let unset = rv.is_empty() || rv == "0";
-        let (cursor, hide_end, start) = match p.send_initial_events {
-            Some(true) => {
-                if let Some(r) = parse_rv(rv)?.filter(|r| r.get() > 0) {
-                    self.check_not_too_large(r)?;
-                }
-                (self.store.watch_list(prefix.as_bytes()), false, None)
+        let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
+
+        let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
+            (Some(true), Some(r)) if r > self.store.current_revision() => {
+                let opener = Box::new(StoreWatchOpener {
+                    store: Arc::clone(&self.store),
+                    prefix,
+                    legacy_prefix,
+                });
+                let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
+                return Ok(KindWatch::waiting_fresh(wait, sel, p));
             }
-            None if unset => (self.store.watch_list(prefix.as_bytes()), true, None),
-            Some(false) if unset => {
-                // No snapshot: start at the current revision.
-                let r = self.store.current_revision();
-                (self.store.subscribe(prefix.as_bytes(), r), false, Some(r))
+            (Some(true), None) if linear_rev.is_some_and(|r| r > self.store.current_revision()) => {
+                let target = linear_rev.unwrap_or(Revision(0));
+                let opener = Box::new(StoreWatchOpener {
+                    store: Arc::clone(&self.store),
+                    prefix,
+                    legacy_prefix,
+                });
+                let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
+                return Ok(KindWatch::waiting_fresh(wait, sel, p));
             }
-            _ => {
-                let r = parse_rv(rv)?.unwrap_or(Revision(0));
-                self.check_not_too_large(r)?;
-                (self.store.subscribe(prefix.as_bytes(), r), false, Some(r))
+            (Some(true), _) => (true, !p.allow_bookmarks, None),
+            (None, None) => (true, true, None),
+            (Some(false), None) => {
+                // No snapshot: start at the linearizable (or current) revision.
+                let r = linear_rev.unwrap_or_else(|| self.store.current_revision());
+                (false, false, Some(r))
             }
+            (_, Some(r)) => (false, false, Some(r)),
         };
-        let fail_rev = start.unwrap_or_else(|| self.store.current_revision());
-        match cursor {
-            Ok(c) => Ok(KindWatch::new(Some(c), sel, p, hide_end, start)),
+        let fail_rev = requested.unwrap_or_else(|| self.store.current_revision());
+
+        if let Some(legacy_prefix) = legacy_prefix {
+            // One revision-ordered cursor registered on exactly both
+            // prefixes (other namespaces never charge its queue); companion
+            // keys are resolved on demand (no snapshot slot, no listing).
+            // Every acquisition error propagates.
+            let prefixes = [prefix.as_bytes(), legacy_prefix.as_bytes()];
+            let opened = if use_watchlist {
+                self.store
+                    .watch_list_prefixes(&prefixes)
+                    .map(|c| (c, None, Revision(0)))
+            } else {
+                let req = requested.unwrap_or(Revision(0));
+                subscribe_from_or_future(
+                    || self.store.current_revision(),
+                    |from| {
+                        self.store
+                            .subscribe_prefixes_from_or_future(&prefixes, from)
+                    },
+                    req,
+                )
+                .map(|(c, sub_from)| (c, Some(sub_from), req))
+            };
+            return match opened {
+                Ok((c, start, min_rev)) => {
+                    let reader = Box::new(StoreReader(Arc::clone(&self.store)));
+                    let dual =
+                        DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist, min_rev);
+                    Ok(KindWatch::new_dual(dual, sel, p, hide_end, start, min_rev))
+                }
+                Err(e @ StoreError::Compacted { .. }) => {
+                    Ok(KindWatch::failed(error_status(&e), fail_rev))
+                }
+                Err(e) => Err(ApiError::store(qr::<K>(), "", &e)),
+            };
+        }
+
+        let opened = if use_watchlist {
+            self.store
+                .watch_list(prefix.as_bytes())
+                .map(|c| (c, None, Revision(0)))
+        } else {
+            let req = requested.unwrap_or(Revision(0));
+            subscribe_from_or_future(
+                || self.store.current_revision(),
+                |from| {
+                    self.store
+                        .subscribe_prefixes_from_or_future(&[prefix.as_bytes()], from)
+                },
+                req,
+            )
+            .map(|(c, sub_from)| (c, Some(sub_from), req))
+        };
+        match opened {
+            Ok((c, start, min_rev)) => {
+                Ok(KindWatch::new(Some(c), sel, p, hide_end, start, min_rev))
+            }
             Err(e @ StoreError::Compacted { .. }) => {
                 Ok(KindWatch::failed(error_status(&e), fail_rev))
             }
             Err(e) => Err(ApiError::store(qr::<K>(), "", &e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct OrderWaker {
+        id: usize,
+        log: Arc<(Mutex<Vec<usize>>, Condvar)>,
+        count: Arc<AtomicUsize>,
+    }
+
+    impl std::task::Wake for OrderWaker {
+        fn wake(self: Arc<Self>) {
+            let (lock, cv) = &*self.log;
+            let mut v = lock.lock().unwrap();
+            v.push(self.id);
+            self.count.fetch_add(1, Ordering::SeqCst);
+            cv.notify_all();
+        }
+    }
+
+    /// Concurrent `ThreadAlarm` handles share a single global timer hub/thread,
+    /// wake in deadline order, and cancel cleanly when dropped.
+    #[test]
+    fn shared_thread_alarm_multiplexes_concurrent_waiters_and_cancels_on_drop() {
+        let a_late = ThreadAlarm::spawn().unwrap();
+        let a_early = ThreadAlarm::spawn().unwrap();
+        let a_cancelled = ThreadAlarm::spawn().unwrap();
+        assert!(Arc::ptr_eq(a_late.hub, a_early.hub));
+        assert!(Arc::ptr_eq(a_early.hub, a_cancelled.hub));
+
+        let log = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let mk = |id| {
+            Waker::from(Arc::new(OrderWaker {
+                id,
+                log: Arc::clone(&log),
+                count: Arc::clone(&count),
+            }))
+        };
+        let now = Instant::now();
+        // Arm later timer first, then earlier timer (must preempt sleep), plus a
+        // cancelled timer that must never fire.
+        a_late.arm(now + Duration::from_millis(80), &mk(2));
+        a_cancelled.arm(now + Duration::from_millis(20), &mk(99));
+        drop(a_cancelled);
+        a_early.arm(now + Duration::from_millis(30), &mk(1));
+
+        let (lock, cv) = &*log;
+        let g = lock.lock().unwrap();
+        let (g, timeout) = cv
+            .wait_timeout_while(g, Duration::from_secs(3), |v| v.len() < 2)
+            .unwrap();
+        assert!(!timeout.timed_out(), "alarms did not fire in time: {g:?}");
+        assert_eq!(
+            *g,
+            vec![1, 2],
+            "alarms must fire in deadline order without cancelled id"
+        );
     }
 }

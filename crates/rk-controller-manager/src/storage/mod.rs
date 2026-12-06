@@ -26,9 +26,10 @@
 pub mod attach_detach;
 pub mod protection;
 pub mod pv_controller;
+pub mod vac_protection;
 
 use rk_api_core::{Node, PersistentVolume, PersistentVolumeClaim, Pod};
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 
 use crate::resource::Kube;
 
@@ -38,6 +39,7 @@ pub use attach_detach::{
 };
 pub use protection::{PvProtectionController, PvcProtectionController};
 pub use pv_controller::{PENDING_CLAIM_RESYNC, PersistentVolumeController, PvKey};
+pub use vac_protection::{VAC_PROTECTION_FINALIZER, VacProtectionController};
 
 pub(crate) type PvObj = Kube<PersistentVolume>;
 pub(crate) type PvcObj = Kube<PersistentVolumeClaim>;
@@ -47,3 +49,4 @@ pub(crate) type ClassObj = Kube<StorageClass>;
 pub(crate) type DriverObj = Kube<CSIDriver>;
 pub(crate) type CsiNodeObj = Kube<CSINode>;
 pub(crate) type VaObj = Kube<VolumeAttachment>;
+pub(crate) type VacObj = Kube<VolumeAttributesClass>;

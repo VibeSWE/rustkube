@@ -47,7 +47,7 @@ macro_rules! schema_group {
 }
 
 /// Every generated group linked into `rk-apiserver`.
-pub(crate) static GROUPS: [SchemaGroup; 13] = [
+pub(crate) static GROUPS: [SchemaGroup; 19] = [
     schema_group!(
         "io.k8s.apimachinery.pkg.apis.meta.v1",
         rk_api_meta::generated::meta_v1
@@ -67,6 +67,10 @@ pub(crate) static GROUPS: [SchemaGroup; 13] = [
         rk_api_autoscaling::generated::autoscaling_v1
     ),
     schema_group!(
+        "io.k8s.api.certificates.v1",
+        rk_api_certificates::generated::certificates_v1
+    ),
+    schema_group!(
         "io.k8s.api.coordination.v1",
         rk_api_coordination::generated::coordination_v1
     ),
@@ -84,6 +88,20 @@ pub(crate) static GROUPS: [SchemaGroup; 13] = [
     schema_group!(
         "io.k8s.api.scheduling.v1",
         rk_api_scheduling::generated::scheduling_v1
+    ),
+    schema_group!("io.k8s.api.batch.v1", rk_api_batch::generated::batch_v1),
+    schema_group!(
+        "io.k8s.api.storage.v1",
+        rk_api_storage::generated::storage_v1
+    ),
+    schema_group!("io.k8s.api.node.v1", rk_api_node::generated::node_v1),
+    schema_group!(
+        "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1",
+        rk_api_apiextensions::generated::apiextensions_v1
+    ),
+    schema_group!(
+        "io.k8s.kube-aggregator.pkg.apis.apiregistration.v1",
+        rk_api_apiregistration::generated::apiregistration_v1
     ),
 ];
 

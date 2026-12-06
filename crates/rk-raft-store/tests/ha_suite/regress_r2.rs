@@ -1011,3 +1011,66 @@ fn p2_9_full_membership_records_replay_on_open() {
     assert_eq!(m.voters(), &[1, 2, 3, 4][..], "{m:?}");
     assert_eq!(m.learners(), &[5][..], "{m:?}");
 }
+
+// ---------------------------------------------------------- etcd-shim R2 P1-1 / P3-1
+
+/// The whole-store head fence (`BatchTxnRequest::expect_head`) is evaluated by the HA
+/// leader against its tentative head: a batch fenced on a snapshot that a later write
+/// already superseded applies nothing (the etcd shim then re-evaluates its `Txn`
+/// compares / `DeleteRange` scan), a batch fenced on the current head commits at
+/// exactly `head + 1`, and `raft_indices()` never reports `applied > commit`.
+#[test]
+fn ha_batch_head_fence_rejects_a_superseded_snapshot() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, StoreError};
+
+    let mut ha = HaConfig::new(CLUSTER, 1, &[1]);
+    ha.max_entry_bytes = 16 << 10;
+    ha.checkpoint_every_entries = 0;
+    ha.proposal_timeout_ticks = 100_000;
+    let mut cfg = HaStoreConfig::new(ha);
+    cfg.tick = Duration::from_millis(5);
+    let store = HaRaftStore::open(cfg, Disk::new(256 << 10, 4), SharedCkpts::default(), |_| {
+        Ok(NoPeers)
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store.status().unwrap().role != rk_raft_store::ha::Role::Leader {
+        assert!(Instant::now() < deadline, "no leader");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let snapshot = block_on_until(store.read_index(), deadline)
+        .unwrap()
+        .unwrap();
+    // A concurrent writer commits `x = 1` after the snapshot was read.
+    block_on_until(store.txn(TxnRequest::put("/x", "1")), deadline)
+        .unwrap()
+        .unwrap();
+    let head = store.current_revision();
+    assert_eq!(head, Revision(snapshot.get() + 1));
+    // `if x = 0 then put y` evaluated at `snapshot` must not commit.
+    let stale =
+        BatchTxnRequest::new(vec![BatchOp::put("/y", "from-stale-txn")]).with_expect_head(snapshot);
+    assert_eq!(
+        block_on_until(store.batch_txn(stale), deadline).unwrap(),
+        Err(StoreError::Conflict {
+            current: Some(head)
+        })
+    );
+    assert_eq!(store.current_revision(), head);
+    let (y, _) = block_on_until(store.get(b"/y", None), deadline)
+        .unwrap()
+        .unwrap();
+    assert!(y.is_none(), "a fenced batch leaked a mutation: {y:?}");
+    // Fenced on the current head it commits right after it.
+    let fresh = BatchTxnRequest::new(vec![BatchOp::put("/y", "ok")]).with_expect_head(head);
+    let r = block_on_until(store.batch_txn(fresh), deadline)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.rev, Revision(head.get() + 1));
+    for _ in 0..200 {
+        let (commit, applied) = store.raft_indices();
+        assert!(applied <= commit, "applied {applied} > commit {commit}");
+    }
+    store.shutdown();
+}

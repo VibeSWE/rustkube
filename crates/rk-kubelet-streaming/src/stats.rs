@@ -1,7 +1,8 @@
 //! `/metrics/resource` Prometheus exposition backed by cgroup v2 (`cpu.stat`,
-//! `memory.current`, `memory.stat`) and host `/proc/meminfo` (for Linux cgroup v2 root
-//! where `memory.current` is absent), with a pluggable cgroup root and pod/container
-//! inventory.
+//! `memory.current`, `memory.stat`; at the Linux cgroup v2 root, which has no
+//! `memory.current`, the root `memory.stat` `anon + file - inactive_file` like runc +
+//! cAdvisor, or its `/proc/meminfo` equivalent on kernels without a root `memory.stat`),
+//! with a pluggable cgroup root and pod/container inventory.
 //!
 //! Emits the canonical kubelet resource metrics:
 //! * `scrape_error`
@@ -106,11 +107,43 @@ pub fn read_cgroup_v2_usage(dir: &Path) -> io::Result<CgroupV2Usage> {
     })
 }
 
-/// Read host node memory working-set bytes from a Linux `/proc/meminfo` file.
+/// Read the cgroup v2 **root** working set from the root `memory.stat`, exactly as
+/// runc / cAdvisor do when the root has no `memory.current`.
 ///
-/// Computes `MemTotal - MemFree - Inactive(file)` (matching cAdvisor / kubelet working
-/// set), falling back to `MemTotal - MemAvailable` when `MemFree` / `Inactive(file)` are
-/// absent.
+/// `opencontainers/cgroups` `fs2.statMemory` (v0.0.1) parses `memory.stat` and, when
+/// `memory.current` is `ENOENT` at the unified mountpoint, emulates the usage in
+/// `rootStatsFromMeminfo` as `anon + file` (cgroup v1's `rss + cache`); cAdvisor's
+/// `setMemoryStats` (`container/libcontainer/handler.go`, v0.52.1) then reports
+/// `working_set = usage - inactive_file` (clamped at 0). So the root working set is
+/// `anon + file - inactive_file` (`≈ anon + active_file`), **not** a `/proc/meminfo`
+/// `MemTotal - MemFree - …` total, which also counts kernel / slab / page-table memory
+/// and overstates the node by tens of percent.
+///
+/// # Errors
+/// I/O error (`NotFound` when the kernel exposes no root `memory.stat`), or a missing /
+/// malformed `anon`, `file` or `inactive_file` field.
+pub fn read_cgroup_v2_root_memory_stat_working_set(dir: &Path) -> io::Result<u64> {
+    let stat_raw = std::fs::read_to_string(dir.join("memory.stat"))?;
+    let field = |key: &str| {
+        parse_kv_u64(&stat_raw, key).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("root memory.stat missing or invalid {key} field"),
+            )
+        })
+    };
+    let usage = field("anon")?.saturating_add(field("file")?);
+    Ok(usage.saturating_sub(field("inactive_file")?))
+}
+
+/// Read host node memory working-set bytes from a Linux `/proc/meminfo` file — the
+/// fallback for kernels whose cgroup v2 root exposes neither `memory.current` nor
+/// `memory.stat` (cAdvisor reports no root memory there at all).
+///
+/// Computes the `/proc/meminfo` equivalents of the root `memory.stat` formula
+/// ([`read_cgroup_v2_root_memory_stat_working_set`]): `anon` = `AnonPages`
+/// (`NR_ANON_MAPPED`), `file` = `Buffers + Cached + SwapCached` (`NR_FILE_PAGES`), minus
+/// `Inactive(file)`. `SwapCached` defaults to 0 when absent.
 ///
 /// # Errors
 /// I/O error or missing/malformed required meminfo fields.
@@ -131,9 +164,10 @@ fn parse_meminfo_bytes(rest: &str) -> Option<u64> {
 }
 
 fn parse_proc_meminfo_working_set(text: &str) -> io::Result<u64> {
-    let mut mem_total: Option<u64> = None;
-    let mut mem_free: Option<u64> = None;
-    let mut mem_available: Option<u64> = None;
+    let mut anon_pages: Option<u64> = None;
+    let mut buffers: Option<u64> = None;
+    let mut cached: Option<u64> = None;
+    let mut swap_cached: Option<u64> = None;
     let mut inactive_file: Option<u64> = None;
 
     for line in text.lines() {
@@ -141,9 +175,10 @@ fn parse_proc_meminfo_working_set(text: &str) -> io::Result<u64> {
             continue;
         };
         let slot = match key.trim() {
-            "MemTotal" => &mut mem_total,
-            "MemFree" => &mut mem_free,
-            "MemAvailable" => &mut mem_available,
+            "AnonPages" => &mut anon_pages,
+            "Buffers" => &mut buffers,
+            "Cached" => &mut cached,
+            "SwapCached" => &mut swap_cached,
             "Inactive(file)" => &mut inactive_file,
             _ => continue,
         };
@@ -156,18 +191,17 @@ fn parse_proc_meminfo_working_set(text: &str) -> io::Result<u64> {
         *slot = Some(bytes);
     }
 
-    let total = mem_total.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "/proc/meminfo missing MemTotal")
-    })?;
-    if let (Some(free), Some(inact)) = (mem_free, inactive_file) {
-        Ok(total.saturating_sub(free).saturating_sub(inact))
-    } else if let Some(avail) = mem_available {
-        Ok(total.saturating_sub(avail))
-    } else {
-        Err(io::Error::new(
+    match (anon_pages, buffers, cached, inactive_file) {
+        (Some(anon), Some(buf), Some(cache), Some(inact)) => {
+            let file = buf
+                .saturating_add(cache)
+                .saturating_add(swap_cached.unwrap_or(0));
+            Ok(anon.saturating_add(file).saturating_sub(inact))
+        }
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "/proc/meminfo missing MemFree/Inactive(file) and MemAvailable",
-        ))
+            "/proc/meminfo missing AnonPages/Buffers/Cached/Inactive(file)",
+        )),
     }
 }
 
@@ -235,7 +269,9 @@ pub struct ResourceSnapshot {
     pub node_memory_working_set_bytes: Option<u64>,
     /// Per-pod resource usage.
     pub pods: Vec<PodResourceStats>,
-    /// Per-container resource usage.
+    /// Per-container resource usage: every inventoried container, including
+    /// one whose cgroup reads all failed (no CPU / memory, but its start
+    /// time is still encoded so consumers see the pod as incomplete).
     pub containers: Vec<ContainerResourceStats>,
     /// Whether any cgroup read failed during this scrape (`scrape_error`).
     pub scrape_error: bool,
@@ -294,7 +330,8 @@ pub struct PodCgroupEntry {
 
 /// Cgroup v2 [`ResourceStatsSource`] with a pluggable filesystem root (e.g. `/sys/fs/cgroup`
 /// in production or a temp fixture directory in tests) and pluggable `/proc/meminfo` path
-/// for host root memory when `memory.current` is absent at the cgroup v2 root.
+/// for host root memory when the cgroup v2 root has neither `memory.current` nor
+/// `memory.stat` (see [`read_cgroup_v2_root_memory_stat_working_set`]).
 #[derive(Debug)]
 pub struct CgroupV2StatsSource {
     cgroup_root: PathBuf,
@@ -305,7 +342,8 @@ pub struct CgroupV2StatsSource {
 
 impl CgroupV2StatsSource {
     /// Create a cgroup v2 reader rooted at `cgroup_root` with `/proc/meminfo` as the host
-    /// memory fallback when `memory.current` is absent at the cgroup root.
+    /// memory fallback when the cgroup root has neither `memory.current` nor
+    /// `memory.stat`.
     #[must_use]
     pub fn new(cgroup_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -323,8 +361,8 @@ impl CgroupV2StatsSource {
         self
     }
 
-    /// Override the `/proc/meminfo` path used when `memory.current` is absent at the
-    /// cgroup v2 root.
+    /// Override the `/proc/meminfo` path used when both `memory.current` and
+    /// `memory.stat` are absent at the cgroup v2 root.
     #[must_use]
     pub fn with_proc_meminfo_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.proc_meminfo_path = path.into();
@@ -354,6 +392,33 @@ impl CgroupV2StatsSource {
     }
 }
 
+impl CgroupV2StatsSource {
+    /// Node memory working set. A cgroup with `memory.current` reports `memory.current -
+    /// inactive_file`. The cgroup v2 root (normal on Linux `/sys/fs/cgroup`) has no
+    /// `memory.current`: like runc + cAdvisor, use the root `memory.stat`
+    /// (`anon + file - inactive_file`), and only on kernels without a root `memory.stat`
+    /// fall back to the `/proc/meminfo` equivalent. If `memory.current` exists but
+    /// `memory.stat` is missing or malformed, the read fails (`scrape_error`).
+    fn node_memory_working_set(&self, node_dir: &Path, is_root_node: bool) -> io::Result<u64> {
+        match read_cgroup_v2_memory(node_dir) {
+            Ok((cur, inact)) => Ok(cur.saturating_sub(inact)),
+            Err(e)
+                if is_root_node
+                    && e.kind() == io::ErrorKind::NotFound
+                    && !node_dir.join("memory.current").exists() =>
+            {
+                match read_cgroup_v2_root_memory_stat_working_set(node_dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        read_proc_meminfo_working_set(&self.proc_meminfo_path)
+                    }
+                    other => other,
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl ResourceStatsSource for CgroupV2StatsSource {
     fn snapshot(&self) -> ResourceSnapshot {
         let mut snap = ResourceSnapshot::default();
@@ -370,27 +435,9 @@ impl ResourceStatsSource for CgroupV2StatsSource {
             Err(_) => snap.scrape_error = true,
         }
 
-        // Read node memory: if `memory.current` is absent at the cgroup v2 root (normal
-        // on Linux `/sys/fs/cgroup`), fall back to `/proc/meminfo`. If `memory.current`
-        // exists but `memory.stat` is missing or malformed, report `scrape_error`.
-        let mem_current_path = node_dir.join("memory.current");
-        match read_cgroup_v2_memory(&node_dir) {
-            Ok((cur, inact)) => {
-                snap.node_memory_working_set_bytes = Some(cur.saturating_sub(inact));
-            }
-            Err(e)
-                if is_root_node
-                    && e.kind() == io::ErrorKind::NotFound
-                    && !mem_current_path.exists() =>
-            {
-                match read_proc_meminfo_working_set(&self.proc_meminfo_path) {
-                    Ok(ws) => snap.node_memory_working_set_bytes = Some(ws),
-                    Err(_) => snap.scrape_error = true,
-                }
-            }
-            Err(_) => {
-                snap.scrape_error = true;
-            }
+        match self.node_memory_working_set(&node_dir, is_root_node) {
+            Ok(ws) => snap.node_memory_working_set_bytes = Some(ws),
+            Err(_) => snap.scrape_error = true,
         }
 
         let pods = match self.pods.read() {
@@ -434,22 +481,24 @@ impl ResourceStatsSource for CgroupV2StatsSource {
                         None
                     }
                 };
-                if cpu.is_some() || mem.is_some() {
-                    let start = ctr
-                        .start_time_seconds
-                        .unwrap_or_else(|| dir_start_time_seconds(&cdir));
-                    ctr_map.insert(
-                        (pod.namespace.clone(), pod.name.clone(), ctr.name.clone()),
-                        ContainerResourceStats {
-                            namespace: pod.namespace.clone(),
-                            pod: pod.name.clone(),
-                            container: ctr.name.clone(),
-                            cpu_usage_seconds: cpu,
-                            memory_working_set_bytes: mem,
-                            start_time_seconds: start,
-                        },
-                    );
-                }
+                // Every inventoried container is kept, even when both reads
+                // failed: its `container_start_time_seconds` line (without
+                // CPU / memory) tells a consumer the pod is incomplete, so it
+                // omits the pod instead of summing only the readable siblings.
+                let start = ctr
+                    .start_time_seconds
+                    .unwrap_or_else(|| dir_start_time_seconds(&cdir));
+                ctr_map.insert(
+                    (pod.namespace.clone(), pod.name.clone(), ctr.name.clone()),
+                    ContainerResourceStats {
+                        namespace: pod.namespace.clone(),
+                        pod: pod.name.clone(),
+                        container: ctr.name.clone(),
+                        cpu_usage_seconds: cpu,
+                        memory_working_set_bytes: mem,
+                        start_time_seconds: start,
+                    },
+                );
             }
 
             let (pod_cpu, pod_mem) = if let Some(rel) = &pod.cgroup_rel_path {
@@ -712,25 +761,33 @@ mod tests {
         ));
     }
 
+    /// A `/proc/meminfo` whose naive `MemTotal - MemFree - Inactive(file)` total
+    /// (6500 KiB) is far above the cAdvisor root working set: it must never be used.
+    const MEMINFO: &str = concat!(
+        "MemTotal:       10000 kB\n",
+        "MemFree:         2000 kB\n",
+        "MemAvailable:    5000 kB\n",
+        "Buffers:          100 kB\n",
+        "Cached:          2400 kB\n",
+        "SwapCached:        50 kB\n",
+        "Inactive(file):  1500 kB\n",
+        "AnonPages:       1000 kB\n",
+    );
+
     #[test]
-    fn real_linux_cgroup_v2_root_without_memory_current_uses_proc_meminfo() {
+    fn real_linux_cgroup_v2_root_without_memory_current_uses_root_memory_stat() {
         let dir = tempfile::tempdir().unwrap();
         let cg_root = dir.path().join("cgroup");
         std::fs::create_dir_all(&cg_root).unwrap();
-        // Real Linux /sys/fs/cgroup root has cpu.stat and NO memory.current!
+        // Real Linux /sys/fs/cgroup root: cpu.stat + memory.stat, NO memory.current.
         std::fs::write(cg_root.join("cpu.stat"), "usage_usec 4250000\n").unwrap();
-
-        let meminfo = dir.path().join("meminfo");
         std::fs::write(
-            &meminfo,
-            concat!(
-                "MemTotal:       10000 kB\n",
-                "MemFree:         2000 kB\n",
-                "MemAvailable:    5000 kB\n",
-                "Inactive(file):  1500 kB\n",
-            ),
+            cg_root.join("memory.stat"),
+            "anon 136609792\nfile 413077504\nkernel 28475392\nshmem 999424\ninactive_file 61685760\nactive_file 341516288\n",
         )
         .unwrap();
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(&meminfo, MEMINFO).unwrap();
 
         let src = CgroupV2StatsSource::new(&cg_root).with_proc_meminfo_path(&meminfo);
         let snap = src.snapshot();
@@ -739,13 +796,52 @@ mod tests {
             "real root layout must have scrape_error 0"
         );
         assert_eq!(snap.node_cpu_usage_seconds, Some(4.25));
-        // (10000 - 2000 - 1500) KiB = 6500 * 1024 = 6_656_000 bytes
-        assert_eq!(snap.node_memory_working_set_bytes, Some(6_656_000));
+        // cAdvisor: usage = anon + file; working_set = usage - inactive_file.
+        // 136609792 + 413077504 - 61685760 = 488_001_536
+        assert_eq!(snap.node_memory_working_set_bytes, Some(488_001_536));
         let mut out = String::new();
         encode(&snap, &mut out);
         assert!(out.contains("scrape_error 0\n"));
         assert!(out.contains("node_cpu_usage_seconds_total 4.25\n"));
-        assert!(out.contains("node_memory_working_set_bytes 6656000\n"));
+        assert!(out.contains("node_memory_working_set_bytes 488001536\n"));
+
+        // inactive_file larger than the usage clamps at 0 (cAdvisor's guard).
+        std::fs::write(
+            cg_root.join("memory.stat"),
+            "anon 10\nfile 20\ninactive_file 100\n",
+        )
+        .unwrap();
+        assert_eq!(src.snapshot().node_memory_working_set_bytes, Some(0));
+
+        // A root memory.stat without `anon` is an error, never a guess.
+        std::fs::write(cg_root.join("memory.stat"), "file 20\ninactive_file 1\n").unwrap();
+        let snap = src.snapshot();
+        assert!(snap.scrape_error);
+        assert_eq!(snap.node_memory_working_set_bytes, None);
+    }
+
+    #[test]
+    fn root_without_memory_current_or_memory_stat_uses_proc_meminfo_equivalent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg_root = dir.path().join("cgroup");
+        std::fs::create_dir_all(&cg_root).unwrap();
+        std::fs::write(cg_root.join("cpu.stat"), "usage_usec 4250000\n").unwrap();
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(&meminfo, MEMINFO).unwrap();
+
+        let src = CgroupV2StatsSource::new(&cg_root).with_proc_meminfo_path(&meminfo);
+        let snap = src.snapshot();
+        assert!(!snap.scrape_error);
+        // AnonPages + (Buffers + Cached + SwapCached) - Inactive(file)
+        // = 1000 + (100 + 2400 + 50) - 1500 = 2050 KiB = 2_099_200 bytes.
+        assert_eq!(snap.node_memory_working_set_bytes, Some(2_099_200));
+
+        // Missing required fields: scrape_error, no sample.
+        std::fs::write(&meminfo, "MemTotal: 10000 kB\nMemAvailable: 5000 kB\n").unwrap();
+        let snap = src.snapshot();
+        assert!(snap.scrape_error);
+        assert_eq!(snap.node_memory_working_set_bytes, None);
+        assert_eq!(snap.node_cpu_usage_seconds, Some(4.25));
     }
 
     #[test]
@@ -802,5 +898,63 @@ mod tests {
         // Corrupt working set samples MUST be omitted (never defaulted to inactive_file = 0).
         assert!(!out.contains("container_memory_working_set_bytes"));
         assert!(!out.contains("pod_memory_working_set_bytes"));
+    }
+
+    #[test]
+    fn unreadable_container_is_kept_with_its_start_time_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        std::fs::write(root.path().join("memory.current"), "8000000\n").unwrap();
+        std::fs::write(root.path().join("memory.stat"), "inactive_file 0\n").unwrap();
+        let app = root.path().join("kubepods/pod1/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("cpu.stat"), "usage_usec 250000\n").unwrap();
+        std::fs::write(app.join("memory.current"), "4096\n").unwrap();
+        std::fs::write(app.join("memory.stat"), "inactive_file 0\n").unwrap();
+        // The sidecar's cgroup is gone (or unreadable): BOTH reads fail.
+        let src = CgroupV2StatsSource::new(root.path()).with_pods(vec![PodCgroupEntry {
+            namespace: "default".into(),
+            name: "web".into(),
+            cgroup_rel_path: None,
+            containers: vec![
+                ContainerCgroupEntry {
+                    name: "app".into(),
+                    cgroup_rel_path: PathBuf::from("kubepods/pod1/app"),
+                    start_time_seconds: Some(1_700_000_000.0),
+                },
+                ContainerCgroupEntry {
+                    name: "sidecar".into(),
+                    cgroup_rel_path: PathBuf::from("kubepods/pod1/sidecar"),
+                    start_time_seconds: Some(1_700_000_001.0),
+                },
+            ],
+        }]);
+        let snap = src.snapshot();
+        assert!(snap.scrape_error);
+        // The sidecar is still in the snapshot: no CPU, no memory, its
+        // name and start time intact.
+        assert_eq!(snap.containers.len(), 2, "{:?}", snap.containers);
+        let side = snap
+            .containers
+            .iter()
+            .find(|c| c.container == "sidecar")
+            .unwrap();
+        assert!(side.cpu_usage_seconds.is_none());
+        assert_eq!(side.memory_working_set_bytes, None);
+        assert_eq!(
+            side.start_time_seconds.to_bits(),
+            1_700_000_001.0f64.to_bits()
+        );
+        let mut out = String::new();
+        encode(&snap, &mut out);
+        assert!(out.contains("scrape_error 1\n"));
+        assert!(out.contains(
+            "container_start_time_seconds{container=\"sidecar\",namespace=\"default\",pod=\"web\"} 1700000001\n"
+        ));
+        assert!(!out.contains("container_cpu_usage_seconds_total{container=\"sidecar\""));
+        assert!(!out.contains("container_memory_working_set_bytes{container=\"sidecar\""));
+        assert!(out.contains(
+            "container_cpu_usage_seconds_total{container=\"app\",namespace=\"default\",pod=\"web\"} 0.25\n"
+        ));
     }
 }

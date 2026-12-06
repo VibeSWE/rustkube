@@ -6,7 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fieldset::{FieldSet, Path, PathElement};
-use super::schema::{ListRel, Scalar, Ty, key_default, struct_field};
+use super::schema::{
+    ListRel, NodeShape, Scalar, Ty, dyn_declared, dyn_elem, dyn_key_default, dyn_keys, dyn_member,
+    key_default, shape, struct_field,
+};
 use super::value::{Value, equals};
 use crate::registry::Registry;
 
@@ -19,40 +22,42 @@ fn member_ty(reg: &Registry, ty: Ty, key: &str) -> Option<Ty> {
     match ty {
         Ty::Struct { msg, .. } => struct_field(reg, msg, key),
         Ty::Map { elem, .. } => Some(elem.ty(reg)),
+        Ty::Dyn(idx) => dyn_member(reg, idx, key),
         _ => Some(Ty::Deduced),
     }
 }
 
 /// `true` when `key` is a declared field of struct type `ty`.
 fn is_declared(reg: &Registry, ty: Ty, key: &str) -> bool {
-    matches!(ty, Ty::Struct { msg, .. } if struct_field(reg, msg, key).is_some())
+    match ty {
+        Ty::Struct { msg, .. } => struct_field(reg, msg, key).is_some(),
+        Ty::Dyn(idx) => dyn_declared(reg, idx, key),
+        _ => false,
+    }
 }
 
 /// The element type of a list type.
 fn elem_ty(reg: &Registry, ty: Ty) -> Ty {
     match ty {
         Ty::List { elem, .. } => elem.ty(reg),
+        Ty::Dyn(idx) => dyn_elem(reg, idx),
         _ => Ty::Deduced,
     }
 }
 
 /// Granular map-like (struct / map / deduced map value).
-fn granular_map(ty: Ty, v: Option<&Value>) -> bool {
-    match ty {
-        Ty::Struct { atomic, .. } | Ty::Map { atomic, .. } => !atomic,
-        Ty::Deduced => matches!(v, Some(Value::Map(_))),
+fn granular_map(reg: &Registry, ty: Ty, v: Option<&Value>) -> bool {
+    match shape(reg, ty) {
+        NodeShape::Map => true,
+        NodeShape::Deduced => matches!(v, Some(Value::Map(_))),
         _ => false,
     }
 }
 
 /// Non-atomic list.
-fn granular_list(ty: Ty) -> Option<ListRel> {
-    match ty {
-        Ty::List {
-            rel: ListRel::Atomic,
-            ..
-        } => None,
-        Ty::List { rel, .. } => Some(rel),
+fn granular_list(reg: &Registry, ty: Ty) -> Option<ListRel> {
+    match shape(reg, ty) {
+        NodeShape::List(rel) => Some(rel),
         _ => None,
     }
 }
@@ -70,6 +75,28 @@ pub(crate) fn item_pe(reg: &Registry, rel: ListRel, item: &Value) -> Result<Path
                     Some(v) => kv.push((name.to_owned(), v.clone())),
                     None => match key_default(reg, keys, name) {
                         Some(d) => kv.push((name.to_owned(), d)),
+                        None => {
+                            return Err(format!(
+                                "associative list with keys has an element that omits key field {} (and doesn't have default value)",
+                                crate::gofmt::go_quote(name)
+                            ));
+                        }
+                    },
+                }
+            }
+            kv.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(PathElement::Key(kv))
+        }
+        ListRel::DynMap(idx) => {
+            let Value::Map(m) = item else {
+                return Err("associative list with keys may not have non-map elements".to_owned());
+            };
+            let mut kv: Vec<(String, Value)> = Vec::new();
+            for name in dyn_keys(reg, idx) {
+                match m.get(name) {
+                    Some(v) => kv.push((name.clone(), v.clone())),
+                    None => match dyn_key_default(reg, idx, name) {
+                        Some(d) => kv.push((name.clone(), d)),
                         None => {
                             return Err(format!(
                                 "associative list with keys has an element that omits key field {} (and doesn't have default value)",
@@ -181,21 +208,12 @@ impl<'a> ToSet<'a> {
             return;
         }
         let track = core::mem::replace(&mut self.track, false);
-        match (ty, v) {
-            (Ty::Struct { msg, .. }, Value::Map(m)) => {
-                self.map_items(Ty::Struct { msg, atomic: false }, m, path);
+        match (shape(self.reg, ty), v) {
+            (NodeShape::AtomicMap | NodeShape::Map, Value::Map(m)) => {
+                // Member types do not depend on the container's atomicity.
+                self.map_items(ty, m, path);
             }
-            (Ty::Map { elem, .. }, Value::Map(m)) => {
-                self.map_items(
-                    Ty::Map {
-                        elem,
-                        atomic: false,
-                    },
-                    m,
-                    path,
-                );
-            }
-            (Ty::List { .. }, Value::List(items)) => {
+            (NodeShape::AtomicList | NodeShape::List(_), Value::List(items)) => {
                 let ety = elem_ty(self.reg, ty);
                 for (i, item) in items.iter().enumerate() {
                     path.push(PathElement::Index(i64::try_from(i).unwrap_or(i64::MAX)));
@@ -213,15 +231,15 @@ impl<'a> ToSet<'a> {
             self.err(path, "max depth exceeded");
             return;
         }
-        match ty {
-            Ty::Scalar(s) => {
+        match shape(self.reg, ty) {
+            NodeShape::Scalar(s) => {
                 if let Err(e) = scalar_ok(s, v) {
                     self.err(path, e);
                 }
                 self.mark(path);
             }
-            Ty::UntypedAtomic => self.mark(path),
-            Ty::Struct { atomic: true, .. } | Ty::Map { atomic: true, .. } => {
+            NodeShape::UntypedAtomic => self.mark(path),
+            NodeShape::AtomicMap => {
                 if matches!(v, Value::Map(_) | Value::Null) {
                     self.validate_atomic(ty, v, path);
                 } else {
@@ -229,10 +247,7 @@ impl<'a> ToSet<'a> {
                 }
                 self.mark(path);
             }
-            Ty::List {
-                rel: ListRel::Atomic,
-                ..
-            } => {
+            NodeShape::AtomicList => {
                 if matches!(v, Value::List(_) | Value::Null) {
                     self.validate_atomic(ty, v, path);
                 } else {
@@ -240,17 +255,17 @@ impl<'a> ToSet<'a> {
                 }
                 self.mark(path);
             }
-            Ty::Struct { .. } | Ty::Map { .. } => match v {
+            NodeShape::Map => match v {
                 Value::Map(m) => self.map_items(ty, m, path),
                 Value::Null => {}
                 other => self.err(path, format!("expected map, got {}", other.go_type())),
             },
-            Ty::List { rel, .. } => match v {
+            NodeShape::List(rel) => match v {
                 Value::List(items) => self.list_items(ty, rel, items, path),
                 Value::Null => {}
                 other => self.err(path, format!("expected list, got {}", other.go_type())),
             },
-            Ty::Deduced => match v {
+            NodeShape::Deduced => match v {
                 Value::Map(m) => self.map_items(ty, m, path),
                 _ => self.mark(path),
             },
@@ -400,7 +415,7 @@ pub(crate) fn merge(
         (None, r) => return r.cloned(),
         (Some(l), Some(r)) => (l, r),
     };
-    if granular_map(ty, Some(r)) {
+    if granular_map(reg, ty, Some(r)) {
         let lm = l.as_map();
         let rm = r.as_map();
         if lm.is_none_or(BTreeMap::is_empty) && rm.is_none_or(BTreeMap::is_empty) {
@@ -418,7 +433,7 @@ pub(crate) fn merge(
         }
         return Some(Value::Map(out));
     }
-    if let Some(rel) = granular_list(ty) {
+    if let Some(rel) = granular_list(reg, ty) {
         let li = l.as_list().unwrap_or(&[]);
         let ri = match r {
             Value::List(x) => x.as_slice(),
@@ -564,7 +579,7 @@ fn cmp_node(
         return;
     }
     let shape_of = rhs.or(lhs);
-    if granular_map(ty, shape_of) {
+    if granular_map(reg, ty, shape_of) {
         let lm = lhs.and_then(Value::as_map);
         let rm = rhs.and_then(Value::as_map);
         if lm.is_none_or(BTreeMap::is_empty) && rm.is_none_or(BTreeMap::is_empty) {
@@ -595,7 +610,7 @@ fn cmp_node(
         post_item(lhs, rhs, path, c);
         return;
     }
-    if let Some(rel) = granular_list(ty) {
+    if let Some(rel) = granular_list(reg, ty) {
         let li = lhs.and_then(Value::as_list).unwrap_or(&[]);
         let ri = rhs.and_then(Value::as_list).unwrap_or(&[]);
         if li.is_empty() && ri.is_empty() {
@@ -700,7 +715,7 @@ fn post_item(lhs: Option<&Value>, rhs: Option<&Value>, path: &[PathElement], c: 
 
 /// `TypedValue.RemoveItems`: drops the subtree of every member of `set`.
 pub(crate) fn remove_items(reg: &Registry, ty: Ty, v: &Value, set: &FieldSet) -> Value {
-    if granular_map(ty, Some(v)) {
+    if granular_map(reg, ty, Some(v)) {
         if let Value::Map(m) = v {
             let mut out = BTreeMap::new();
             for (k, val) in m {
@@ -720,7 +735,7 @@ pub(crate) fn remove_items(reg: &Registry, ty: Ty, v: &Value, set: &FieldSet) ->
             return Value::Map(out);
         }
     }
-    if let (Some(rel), Value::List(items)) = (granular_list(ty), v) {
+    if let (Some(rel), Value::List(items)) = (granular_list(reg, ty), v) {
         let ety = elem_ty(reg, ty);
         let mut out = Vec::with_capacity(items.len());
         for item in items {

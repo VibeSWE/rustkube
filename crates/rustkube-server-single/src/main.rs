@@ -273,6 +273,11 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     ExitCode::SUCCESS
 }
 
+/// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
+/// unoptimised debug async chains (kubelet status writes over loopback and
+/// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
+const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_args(&args) {
@@ -301,7 +306,7 @@ fn main() -> ExitCode {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(16)
-                .thread_stack_size(512 * 1024)
+                .thread_stack_size(WORKER_THREAD_STACK_SIZE)
                 .enable_all()
                 .build()
             {

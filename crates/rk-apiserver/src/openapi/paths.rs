@@ -323,6 +323,18 @@ const LIST_PARAMS: [Param; 10] = [
     TIMEOUT_SECONDS,
     WATCH,
 ];
+/// List parameters of a resource served without watch
+/// ([`ResourceInfo::json_only`]): [`LIST_PARAMS`] minus `watch`,
+/// `allowWatchBookmarks` and `sendInitialEvents`.
+const LIST_PARAMS_NO_WATCH: [Param; 7] = [
+    CONTINUE,
+    FIELD_SELECTOR,
+    LABEL_SELECTOR,
+    LIMIT,
+    RESOURCE_VERSION,
+    RESOURCE_VERSION_MATCH,
+    TIMEOUT_SECONDS,
+];
 const WRITE_PARAMS: [Param; 3] = [DRY_RUN, FIELD_MANAGER, FIELD_VALIDATION];
 const PATCH_PARAMS: [Param; 4] = [DRY_RUN, FIELD_MANAGER, FIELD_VALIDATION, FORCE];
 const DELETE_PARAMS: [Param; 5] = [
@@ -361,6 +373,8 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
+/// [`ResourceInfo::json_only`] resources.
+const MT_JSON: [&str; 1] = ["application/json"];
 /// `pods/log` (upstream `LogREST.ProducesMIMETypes`).
 const MT_LOG: [&str; 4] = [
     "text/plain",
@@ -841,6 +855,16 @@ fn reverse_group(group: &str) -> String {
     group.rsplit('.').collect::<Vec<_>>().join(".")
 }
 
+/// The exact definition names [`kind_refs`] generates for a custom
+/// resource of `group/version` (its kind and list kind).
+pub(crate) fn cr_definition_names(group: &str, version: &str, r: &ResourceInfo) -> [String; 2] {
+    let base = format!("{}.{version}", reverse_group(group));
+    [
+        format!("{base}.{}", r.kind),
+        format!("{base}.{}", r.list_kind),
+    ]
+}
+
 struct ResCtx<'a> {
     gv: &'a GvCtx<'a>,
     r: &'a ResourceInfo,
@@ -870,9 +894,33 @@ impl ResCtx<'_> {
             query: &[],
             body: Body::None,
             responses: Vec::new(),
-            produces: &MT_PLAIN,
+            produces: if self.r.json_only {
+                &MT_JSON
+            } else {
+                &MT_PLAIN
+            },
             consumes: &MT_ANY,
         }
+    }
+
+    /// A `list` operation: JSON only and without watch parameters for a
+    /// [`ResourceInfo::json_only`] resource.
+    fn list_op(&self, id: String) -> Op {
+        let k = &self.r.kind;
+        let desc = if self.r.json_only {
+            format!("list objects of kind {k}")
+        } else {
+            format!("list or watch objects of kind {k}")
+        };
+        let mut op = self.op("get", id, "list", desc);
+        op.responses = vec![("200", Some(self.list_ref.clone())), ("401", None)];
+        if self.r.json_only {
+            op.query = &LIST_PARAMS_NO_WATCH;
+        } else {
+            op.query = &LIST_PARAMS;
+            op.produces = &MT_LIST;
+        }
+        op
     }
 
     fn patch_consumes(&self) -> &'static [&'static str] {
@@ -888,16 +936,7 @@ fn collection_ops(c: &ResCtx<'_>) -> Vec<Op> {
     let (p, k, ns) = (&c.gv.prefix, &c.r.kind, c.ns);
     let mut ops = Vec::new();
     if c.has("list") {
-        let mut op = c.op(
-            "get",
-            format!("list{p}{ns}{k}"),
-            "list",
-            format!("list or watch objects of kind {k}"),
-        );
-        op.query = &LIST_PARAMS;
-        op.responses = vec![("200", Some(c.list_ref.clone())), ("401", None)];
-        op.produces = &MT_LIST;
-        ops.push(op);
+        ops.push(c.list_op(format!("list{p}{ns}{k}")));
     }
     if c.has("create") {
         let mut op = c.op(
@@ -1410,15 +1449,7 @@ fn resource_paths(
     }
     if r.namespaced {
         if c.has("list") {
-            let mut op = c.op(
-                "get",
-                format!("list{p}{k}ForAllNamespaces"),
-                "list",
-                format!("list or watch objects of kind {k}"),
-            );
-            op.query = &LIST_PARAMS;
-            op.responses = vec![("200", Some(c.list_ref.clone())), ("401", None)];
-            op.produces = &MT_LIST;
+            let op = c.list_op(format!("list{p}{k}ForAllNamespaces"));
             out.push(PathSpec {
                 path: format!("{}/{}", gv.base, r.resource),
                 path_params: Vec::new(),
@@ -1652,7 +1683,7 @@ mod tests {
         let keys = v3_keys(&snap);
         assert!(keys.contains(&"api/v1".to_owned()));
         assert!(keys.contains(&"apis/apps/v1".to_owned()));
-        assert!(Scope::v3(&snap, "apis/batch/v1").is_none());
+        assert!(Scope::v3(&snap, "apis/flowcontrol.apiserver.k8s.io/v1").is_none());
         let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap());
         assert_eq!(doc["openapi"], "3.0.0");
         assert!(doc["paths"].get("/apis/apps/v1/").is_some());

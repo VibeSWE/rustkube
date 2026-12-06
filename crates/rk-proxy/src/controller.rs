@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rk_client_api::{Identity, RequestContext, RkClient};
+use rk_client_api::{Identity, RequestContext, RkClient, USER_AGENT_KUBE_PROXY};
 use rk_informer::{
     EventSubscription, InformerConfig, Lister, OverflowPolicy, SharedInformerFactory,
     ShutdownController, ShutdownSignal, SubscriptionConfig,
@@ -67,7 +67,8 @@ pub struct ProxyControllerConfig {
 impl Default for ProxyControllerConfig {
     fn default() -> Self {
         let informer_config = InformerConfig {
-            request_context: RequestContext::new(Identity::kube_proxy()),
+            request_context: RequestContext::new(Identity::kube_proxy())
+                .with_user_agent(USER_AGENT_KUBE_PROXY),
             ..InformerConfig::default()
         };
         Self {
@@ -244,6 +245,34 @@ impl<B: NftBackend> ProxyController<B> {
             shutdown: ShutdownController::new(),
         })
     }
+
+    /// R6 P1-2: adopts a persisted per-node owner marker
+    /// ([`ProxyNftApplier::with_owner_marker`]) before the first sync, so a
+    /// restart after a crash resumes the `inet` table its predecessor left
+    /// in the kernel instead of refusing it as foreign. A table carrying any
+    /// other (or no) marker is still refused.
+    ///
+    /// # Errors
+    /// [`ProxyError`] when `marker` is malformed or the applier already
+    /// synced.
+    pub fn with_owner_marker(self, marker: Vec<u8>) -> Result<Self, ProxyError> {
+        let Self {
+            config,
+            applier,
+            stats,
+            synced_tx,
+            synced_rx,
+            shutdown,
+        } = self;
+        Ok(Self {
+            config,
+            applier: applier.with_owner_marker(marker)?,
+            stats,
+            synced_tx,
+            synced_rx,
+            shutdown,
+        })
+    }
 }
 
 impl<B> ProxyController<B> {
@@ -351,25 +380,95 @@ struct ControllerLaunch {
     shutdown: ShutdownController,
 }
 
+/// How a [`ProxyController::run_retaining`] loop ended.
+///
+/// R3 P1-6: the applier that programmed the owned table comes back on
+/// **every** exit — including the permanent-error, cancellation and failed
+/// final-flush paths — so the caller can delete that table *before*
+/// propagating `result`, instead of losing the only handle allowed to
+/// delete it.
+pub struct ProxyRunOutcome<B> {
+    /// The run loop's applier. `None` only when a blocking dataplane task
+    /// died while holding it (the process is then aborting or the runtime
+    /// is shutting down).
+    pub applier: Option<ProxyNftApplier<B>>,
+    /// The run loop's own result (`Ok` on a clean shutdown).
+    pub result: Result<(), ProxyError>,
+}
+
+/// Informer wiring a run loop starts from.
+struct Wiring {
+    svc_lister: Lister<ServiceResource>,
+    eps_lister: Lister<EndpointSliceResource>,
+    svc_sub: EventSubscription<ServiceResource>,
+    eps_sub: EventSubscription<EndpointSliceResource>,
+    factory_handle: rk_informer::FactoryHandle,
+}
+
+fn wire<C: RkClient + Clone + 'static>(
+    config: &ProxyControllerConfig,
+    factory: &SharedInformerFactory<C>,
+) -> Result<Wiring, ProxyError> {
+    let svc_informer = factory.informer_with::<ServiceResource>(config.informer_config.clone())?;
+    let eps_informer =
+        factory.informer_with::<EndpointSliceResource>(config.informer_config.clone())?;
+    let sub_cfg = SubscriptionConfig::new(config.subscription_capacity)
+        .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
+        .with_initial_snapshot(false);
+    let svc_sub = svc_informer.subscribe(sub_cfg)?;
+    let eps_sub = eps_informer.subscribe(sub_cfg)?;
+    let factory_handle = factory.start()?;
+    Ok(Wiring {
+        svc_lister: svc_informer.lister(),
+        eps_lister: eps_informer.lister(),
+        svc_sub,
+        eps_sub,
+        factory_handle,
+    })
+}
+
 impl<B: NftBackend + 'static> ProxyController<B> {
     /// Registers `Service` and `EndpointSlice` informers on `factory`, waits for
     /// initial cache sync, programs the initial full nftables snapshot, and runs
     /// the event-driven debounced incremental reconciliation loop until shutdown.
+    ///
+    /// On error the applier is dropped; callers that own the nftables table
+    /// use [`Self::run_retaining`] to keep it for teardown.
+    ///
+    /// # Errors
+    /// The run loop's [`ProxyError`].
     pub async fn run<C: RkClient + Clone + 'static>(
         self,
         factory: &SharedInformerFactory<C>,
         external_shutdown: ShutdownSignal,
     ) -> Result<ProxyNftApplier<B>, ProxyError> {
-        let svc_informer =
-            factory.informer_with::<ServiceResource>(self.config.informer_config.clone())?;
-        let eps_informer =
-            factory.informer_with::<EndpointSliceResource>(self.config.informer_config.clone())?;
-        let sub_cfg = SubscriptionConfig::new(self.config.subscription_capacity)
-            .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
-            .with_initial_snapshot(false);
-        let svc_sub = svc_informer.subscribe(sub_cfg)?;
-        let eps_sub = eps_informer.subscribe(sub_cfg)?;
-        let factory_handle = factory.start()?;
+        let ProxyRunOutcome { applier, result } =
+            Box::pin(self.run_retaining(factory, external_shutdown)).await;
+        result?;
+        applier.ok_or_else(|| {
+            ProxyError::new(
+                ProxyErrorKind::Dataplane,
+                "applier missing after event loop exit",
+            )
+        })
+    }
+
+    /// [`Self::run`], but hands the applier back on **every** exit path,
+    /// alongside the run loop's result ([`ProxyRunOutcome`]).
+    pub async fn run_retaining<C: RkClient + Clone + 'static>(
+        self,
+        factory: &SharedInformerFactory<C>,
+        external_shutdown: ShutdownSignal,
+    ) -> ProxyRunOutcome<B> {
+        let wiring = match wire(&self.config, factory) {
+            Ok(w) => w,
+            Err(e) => {
+                return ProxyRunOutcome {
+                    applier: Some(self.applier),
+                    result: Err(e),
+                };
+            }
+        };
         let launch = ControllerLaunch {
             config: self.config,
             applier: Box::new(self.applier),
@@ -377,17 +476,15 @@ impl<B: NftBackend + 'static> ProxyController<B> {
             synced_tx: self.synced_tx,
             shutdown: self.shutdown,
         };
-        let returned_box = Box::pin(run_started_mono(
-            launch,
-            factory_handle,
-            svc_informer.lister(),
-            eps_informer.lister(),
-            svc_sub,
-            eps_sub,
-            external_shutdown,
-        ))
-        .await?;
-        downcast_applier(returned_box)
+        let (returned, result) =
+            Box::pin(run_started_mono(launch, wiring, external_shutdown)).await;
+        match returned.map(downcast_applier).transpose() {
+            Ok(applier) => ProxyRunOutcome { applier, result },
+            Err(e) => ProxyRunOutcome {
+                applier: None,
+                result: result.and(Err(e)),
+            },
+        }
     }
 }
 
@@ -403,16 +500,134 @@ fn downcast_applier<B: NftBackend + 'static>(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Result of the initial cache sync + first full nftables programming.
+struct InitialSync {
+    applier: Box<dyn DynApplier>,
+    state: Box<ProxyState>,
+    report: ApplyReport,
+    elapsed: Duration,
+    cleanup_failed: bool,
+}
+
+/// Listers and subscriptions borrowed by [`initial_sync`].
+struct Subs<'a> {
+    svc_lister: &'a Lister<ServiceResource>,
+    eps_lister: &'a Lister<EndpointSliceResource>,
+    svc_sub: &'a mut EventSubscription<ServiceResource>,
+    eps_sub: &'a mut EventSubscription<EndpointSliceResource>,
+}
+
+/// An early exit: the applier (R3 P1-6: handed back whenever it still
+/// exists) and why the run stopped.
+type StartupExit = (Option<Box<dyn DynApplier>>, ProxyError);
+
+fn cancelled(applier: Box<dyn DynApplier>, what: &str) -> StartupExit {
+    (
+        Some(applier),
+        ProxyError::new(ProxyErrorKind::Cancelled, format!("shutdown {what}")),
+    )
+}
+
+/// Waits for informer cache sync, then programs the initial full snapshot,
+/// retrying transient failures with exponential backoff (respecting
+/// shutdown) while failing fast on permanent errors (`EPERM`, `EACCES`,
+/// unsupported, invalid input) instead of spinning forever. The caller
+/// shuts the factory down on `Err`.
+async fn initial_sync(
+    applier: Box<dyn DynApplier>,
+    factory_handle: &rk_informer::FactoryHandle,
+    config: &ProxyControllerConfig,
+    stats: &ProxyStatsInner,
+    subs: Subs<'_>,
+    [stop_local, stop_ext]: [&mut ShutdownSignal; 2],
+) -> Result<InitialSync, StartupExit> {
+    let sync_res = tokio::select! {
+        biased;
+        () = stop_local.cancelled() => return Err(cancelled(applier, "before cache sync")),
+        () = stop_ext.cancelled() => return Err(cancelled(applier, "before cache sync")),
+        res = factory_handle.wait_for_cache_sync() => res,
+    };
+    if let Err(err) = sync_res {
+        return Err((Some(applier), ProxyError::from(err)));
+    }
+    let Subs {
+        svc_lister,
+        eps_lister,
+        svc_sub,
+        eps_sub,
+    } = subs;
+    let mut applier = applier;
+    let mut init_attempt: u32 = 0;
+    loop {
+        // Drain pre-snapshot notifications BEFORE reading listers so any event arriving
+        // during snapshot compilation or the blocking initial commit stays visible!
+        let _ = drain_pending(svc_sub, eps_sub);
+        let _ = svc_sub.clear_resync_flag();
+        let _ = eps_sub.clear_resync_flag();
+
+        let state = Box::new(compile_from_listers(&config.proxy, svc_lister, eps_lister));
+        let start = Instant::now();
+        let (returned_applier, sync_out) =
+            match run_blocking_sync_full(applier, (*state).clone()).await {
+                Ok(out) => out,
+                Err(err) => {
+                    stats.record_error();
+                    return Err((None, err));
+                }
+            };
+        applier = returned_applier;
+        let (report, cleanup_failed) = match sync_out {
+            Ok(report) => (report, false),
+            Err(err) if err.is_permanent() => {
+                stats.record_error();
+                return Err((Some(applier), ProxyError::from(err)));
+            }
+            Err(err) => {
+                stats.record_error();
+                match err.committed_report() {
+                    Some(committed) => (committed, true),
+                    None => {
+                        let delay = compute_retry_backoff(
+                            config.retry_base_delay,
+                            config.retry_max_delay,
+                            init_attempt,
+                        );
+                        init_attempt = init_attempt.saturating_add(1);
+                        tokio::select! {
+                            biased;
+                            () = stop_local.cancelled() => return Err(cancelled(applier, "during initial full sync retry")),
+                            () = stop_ext.cancelled() => return Err(cancelled(applier, "during initial full sync retry")),
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        return Ok(InitialSync {
+            applier,
+            state,
+            report,
+            elapsed: start.elapsed(),
+            cleanup_failed,
+        });
+    }
+}
+
+/// Runs the loop; returns the applier on every exit path (R3 P1-6) — it is
+/// `None` only when a blocking dataplane task died while holding it.
 async fn run_started_mono(
     launch: ControllerLaunch,
-    factory_handle: rk_informer::FactoryHandle,
-    svc_lister: Lister<ServiceResource>,
-    eps_lister: Lister<EndpointSliceResource>,
-    mut svc_sub: EventSubscription<ServiceResource>,
-    mut eps_sub: EventSubscription<EndpointSliceResource>,
+    wiring: Wiring,
     external_shutdown: ShutdownSignal,
-) -> Result<Box<dyn DynApplier>, ProxyError> {
+) -> (Option<Box<dyn DynApplier>>, Result<(), ProxyError>) {
+    let Wiring {
+        svc_lister,
+        eps_lister,
+        mut svc_sub,
+        mut eps_sub,
+        factory_handle,
+    } = wiring;
     let ControllerLaunch {
         config,
         applier,
@@ -423,81 +638,31 @@ async fn run_started_mono(
     let mut stop_local = shutdown.signal();
     let mut stop_ext = external_shutdown;
 
-    let sync_res = tokio::select! {
-        biased;
-        () = stop_local.cancelled() => {
+    let startup = Box::pin(initial_sync(
+        applier,
+        &factory_handle,
+        &config,
+        &stats,
+        Subs {
+            svc_lister: &svc_lister,
+            eps_lister: &eps_lister,
+            svc_sub: &mut svc_sub,
+            eps_sub: &mut eps_sub,
+        },
+        [&mut stop_local, &mut stop_ext],
+    ))
+    .await;
+    let InitialSync {
+        applier,
+        state: initial_state,
+        report,
+        elapsed: init_elapsed,
+        cleanup_failed: initial_cleanup_failed,
+    } = match startup {
+        Ok(done) => done,
+        Err((applier, err)) => {
             drop(factory_handle.shutdown_and_join().await);
-            return Err(ProxyError::new(ProxyErrorKind::Cancelled, "shutdown before cache sync"));
-        }
-        () = stop_ext.cancelled() => {
-            drop(factory_handle.shutdown_and_join().await);
-            return Err(ProxyError::new(ProxyErrorKind::Cancelled, "shutdown before cache sync"));
-        }
-        res = factory_handle.wait_for_cache_sync() => res,
-    };
-    if let Err(err) = sync_res {
-        drop(factory_handle.shutdown_and_join().await);
-        return Err(ProxyError::from(err));
-    }
-
-    // Retry transient initial full-sync failures with exponential backoff (respecting shutdown),
-    // while failing fast immediately on permanent errors (`EPERM`, `EACCES`, unsupported,
-    // invalid input) instead of spinning forever!
-    let mut applier = applier;
-    let mut init_attempt: u32 = 0;
-    let (initial_state, report, init_elapsed, initial_cleanup_failed) = loop {
-        // Drain pre-snapshot notifications BEFORE reading listers so any event arriving
-        // during snapshot compilation or the blocking initial commit stays visible!
-        let _ = drain_pending(&mut svc_sub, &mut eps_sub);
-        let _ = svc_sub.clear_resync_flag();
-        let _ = eps_sub.clear_resync_flag();
-
-        let candidate_state = Box::new(compile_from_listers(
-            &config.proxy,
-            &svc_lister,
-            &eps_lister,
-        ));
-        let start = Instant::now();
-        let (returned_applier, sync_out) =
-            run_blocking_sync_full(applier, (*candidate_state).clone()).await?;
-        applier = returned_applier;
-        match sync_out {
-            Ok(report) => break (candidate_state, report, start.elapsed(), false),
-            Err(err) if err.is_permanent() => {
-                stats.record_error();
-                drop(factory_handle.shutdown_and_join().await);
-                return Err(ProxyError::from(err));
-            }
-            Err(err) => {
-                stats.record_error();
-                if let Some(committed) = err.committed_report() {
-                    break (candidate_state, committed, start.elapsed(), true);
-                }
-                let delay = compute_retry_backoff(
-                    config.retry_base_delay,
-                    config.retry_max_delay,
-                    init_attempt,
-                );
-                init_attempt = init_attempt.saturating_add(1);
-                tokio::select! {
-                    biased;
-                    () = stop_local.cancelled() => {
-                        drop(factory_handle.shutdown_and_join().await);
-                        return Err(ProxyError::new(
-                            ProxyErrorKind::Cancelled,
-                            "shutdown during initial full sync retry",
-                        ));
-                    }
-                    () = stop_ext.cancelled() => {
-                        drop(factory_handle.shutdown_and_join().await);
-                        return Err(ProxyError::new(
-                            ProxyErrorKind::Cancelled,
-                            "shutdown during initial full sync retry",
-                        ));
-                    }
-                    () = tokio::time::sleep(delay) => {}
-                }
-            }
+            return (applier, Err(err));
         }
     };
 
@@ -549,13 +714,9 @@ async fn run_started_mono(
         mgr.shutdown().await;
     }
     drop(factory_handle.shutdown_and_join().await);
-    shutdown_flush_res?;
-    loop_ctx.applier.ok_or_else(|| {
-        ProxyError::new(
-            ProxyErrorKind::Dataplane,
-            "applier missing after event loop exit",
-        )
-    })
+    // R3 P1-6: never `?` here — a failed final flush still hands back the
+    // applier that programmed the table.
+    (loop_ctx.applier, shutdown_flush_res)
 }
 
 struct DebounceState {

@@ -31,8 +31,12 @@ use crate::registry::{self, ResourceDef};
 
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
+    pub use rk_api_apiextensions::CustomResourceDefinition;
+    pub use rk_api_apiregistration::APIService;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
     pub use rk_api_autoscaling::HorizontalPodAutoscaler;
+    pub use rk_api_batch::Job;
+    pub use rk_api_certificates::CertificateSigningRequest;
     pub use rk_api_coordination::Lease;
     pub use rk_api_core::{
         ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -43,9 +47,14 @@ pub mod types {
     /// `events.k8s.io/v1` `Event` (distinct Rust type from core `v1` `Event`).
     pub use rk_api_events::Event as EventV1;
     pub use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
+    pub use rk_api_node::RuntimeClass;
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
     pub use rk_api_scheduling::PriorityClass;
+    pub use rk_api_storage::{
+        CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment,
+        VolumeAttributesClass,
+    };
 }
 
 use types::*;
@@ -123,6 +132,18 @@ pub trait ApiKind:
     /// `PrepareForCreate` beyond the generic metadata handling.
     fn prepare_for_create(&mut self) {}
 
+    /// `PrepareForCreate` steps that need the object's final identity (the
+    /// assigned `uid` and the, possibly generated, name): a `Job`'s generated
+    /// selector and pod-template labels. Runs once the name is known and
+    /// again, with the name it replaces in `renamed_from`, when a
+    /// `generateName` collision renames the object.
+    fn prepare_named(&mut self, _renamed_from: Option<&str>) {}
+
+    /// The clock-dependent part of `PrepareForCreate` (run right after
+    /// [`Self::prepare_for_create`] with the creation time), e.g. a local
+    /// `APIService`'s `Available` condition.
+    fn stamp_create_time(&mut self, _now: rk_api_meta::Time) {}
+
     /// Main-resource `PrepareForUpdate`: carry fields the main endpoint must
     /// not change (status) over from `old`.
     fn prepare_for_update(&mut self, _old: &Self) {}
@@ -174,6 +195,18 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// Strategy `WarningsOnCreate`: non-fatal `Warning` response headers on
+    /// successful create (and create-on-update).
+    fn warnings_on_create(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Strategy `WarningsOnUpdate`: non-fatal `Warning` response headers on
+    /// successful main-resource update.
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// `/status` `ValidateUpdate` (`ValidateObjectMetaUpdate` plus the
     /// kind's status rules, e.g. non-negative replica counts).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -183,6 +216,32 @@ pub trait ApiKind:
     /// `namespaces/finalize` `ValidateUpdate`.
     fn validate_finalize_update(&self, old: &Self) -> ErrorList {
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
+    /// `PrepareForCreate` steps that need the authenticated requester
+    /// (`certificatesigningrequests` record `spec.username` / `uid` /
+    /// `groups` / `extra` from the caller, never from the request body).
+    fn stamp_requester(&mut self, _identity: &rk_client_api::Identity) {}
+
+    /// `/approval` `PrepareForUpdate`: `self` is a copy of the stored
+    /// object; adopt the approval conditions of `new`.
+    fn adopt_approval(&mut self, _new: &Self) {}
+
+    /// `/approval` `ValidateUpdate`.
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
+    /// Upstream `certificates/approval` + `certificates/signing` admission:
+    /// `Some((verb, signerName))` when this `mode` write of `self` over
+    /// `old` additionally requires `verb` (`approve` / `sign`) on
+    /// `certificates.k8s.io` `signers/<signerName>` (or `<domain>/*`).
+    fn signer_permission<'s>(
+        &'s self,
+        _old: &Self,
+        _mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        None
     }
 
     /// Namespace-lifecycle delete state ([`LifecycleDelete::Generic`] for
@@ -208,6 +267,12 @@ pub trait ApiKind:
     fn service(&self) -> Option<&Service> {
         None
     }
+
+    /// `DefaultGarbageCollectionPolicy() == rest.OrphanDependents`: a DELETE
+    /// that names no propagation policy (and whose object carries neither
+    /// GC finalizer) orphans the dependents (`batch/v1` `Job`s, for
+    /// backward compatibility).
+    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = false;
 
     /// Kind-specific DELETE refusal (`403`), e.g. system `PriorityClass`es.
     fn delete_forbidden(&self) -> Option<String> {
@@ -252,6 +317,36 @@ pub trait ApiKind:
         list: Option<&ListMeta>,
         opts: &TableOptions,
     ) -> Result<Table, WireError>;
+
+    /// Encodes `self` into the storage protobuf representation (defaults to
+    /// `self`'s own protobuf envelope; cohabiting versions like
+    /// `events.k8s.io/v1` `Event` convert to the storage version `core/v1`).
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        rk_wire::encode_protobuf(self, out)
+    }
+
+    /// Decodes a stored protobuf entry into `Self` (defaults to `Self`'s own
+    /// protobuf envelope; cohabiting versions convert from the storage version).
+    fn decode_from_storage(raw: &[u8], opts: &rk_wire::DecodeOptions) -> Result<Self, WireError> {
+        rk_wire::decode_protobuf(raw, opts)
+    }
+
+    /// Whether this kind accepts JSON payloads carrying an alternate cohabiting
+    /// `apiVersion` (e.g. `events.k8s.io/v1` <-> `v1` for `Event`).
+    const SUPPORTS_ALTERNATE_JSON: bool = false;
+
+    /// Decodes a JSON document carrying an alternate cohabiting `apiVersion`
+    /// into `Self` (returning `None` when `(api_version, kind)` is not a
+    /// supported conversion for `Self`).
+    fn decode_alternate_json(
+        _api_version: &str,
+        _kind: &str,
+        _raw: &[u8],
+        _opts: &rk_wire::DecodeOptions,
+        _warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        None
+    }
 }
 
 /// `ValidateObjectMeta` with the DNS-subdomain name rule.
@@ -934,14 +1029,62 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
             "involvedObject.fieldPath" => io.field_path.as_str(),
             "reason" => self.reason.as_str(),
             "reportingComponent" => self.reporting_component.as_str(),
-            "source" => self.source.component.as_str(),
+            // Upstream `pkg/registry/core/event/strategy.go:115` (`ToSelectableFields`):
+            // when legacy `source.component` is empty, fall back to `reportingComponent`
+            // (populated from `events.k8s.io/v1`'s `reportingController`).
+            "source" => {
+                if self.source.component.is_empty() {
+                    self.reporting_component.as_str()
+                } else {
+                    self.source.component.as_str()
+                }
+            }
             "type" => self.type_.as_str(),
             _ => return None,
         }))
     }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        match rk_wire::decode_protobuf::<Self>(raw, opts) {
+            Ok(mut core) => {
+                translate_event_managed_fields(&mut core.metadata.managed_fields, true);
+                Ok(core)
+            }
+            Err(primary_err) => rk_wire::decode_protobuf::<EventV1>(raw, opts)
+                .map(|v1| event_v1_to_core(&v1))
+                .map_err(|_fallback_err| primary_err),
+        }
+    }
+
+    const SUPPORTS_ALTERNATE_JSON: bool = true;
+
+    fn decode_alternate_json(
+        api_version: &str,
+        kind: &str,
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+        warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        if api_version == "events.k8s.io/v1" && (kind.is_empty() || kind == "Event") {
+            Some(
+                rk_wire::decode_json::<EventV1>(raw, opts, warnings)
+                    .map(|v1| event_v1_to_core(&v1)),
+            )
+        } else {
+            None
+        }
+    }
 });
 
 api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
+    defaults!(rk_api_core::defaults::apply_defaults_limit_range);
+    validators!(
+        rk_api_core::validation::validate_limit_range,
+        rk_api_core::validation::validate_limit_range_update
+    );
     default_table!();
 });
 
@@ -1226,6 +1369,288 @@ api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREV
 });
 
 // ---------------------------------------------------------------------------
+// certificates.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+/// `certificates.k8s.io/v1` CSR condition types.
+const CSR_APPROVED: &str = "Approved";
+const CSR_DENIED: &str = "Denied";
+const CSR_FAILED: &str = "Failed";
+/// Every upstream `KeyUsage` value (`k8s.io/api/certificates/v1`).
+const CSR_KEY_USAGES: &[&str] = &[
+    "signing",
+    "digital signature",
+    "content commitment",
+    "key encipherment",
+    "key agreement",
+    "data encipherment",
+    "cert sign",
+    "crl sign",
+    "encipher only",
+    "decipher only",
+    "any",
+    "server auth",
+    "client auth",
+    "code signing",
+    "email protection",
+    "s/mime",
+    "ipsec end system",
+    "ipsec tunnel",
+    "ipsec user",
+    "timestamping",
+    "ocsp signing",
+    "microsoft sgc",
+    "netscape sgc",
+];
+
+fn csr_conditions_of<'a>(
+    csr: &'a CertificateSigningRequest,
+    type_: &'a str,
+) -> impl Iterator<Item = &'a rk_api_certificates::CertificateSigningRequestCondition> + 'a {
+    csr.status
+        .conditions
+        .iter()
+        .filter(move |c| c.type_ == type_)
+}
+
+/// Keeps every `type_` condition of `old` and drops any `type_` condition of
+/// `new` (upstream `preserveConditionInstances`).
+fn csr_preserve_conditions(
+    new: &mut CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+    type_: &str,
+) {
+    new.status.conditions.retain(|c| c.type_ != type_);
+    new.status
+        .conditions
+        .extend(csr_conditions_of(old, type_).cloned());
+}
+
+/// Upstream `validateConditions` (+ `validateCertificateSigningRequestOptions`
+/// status checks shared by create, `/status` and `/approval`).
+fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = ErrorList::default();
+    let path = FieldPath::new("status").child("conditions");
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, c) in csr.status.conditions.iter().enumerate() {
+        let p = path.index(i);
+        if c.type_.is_empty() {
+            errs.push(FieldError::required(&p.child("type"), ""));
+        }
+        if !matches!(c.status.as_str(), "True" | "False" | "Unknown") {
+            errs.push(FieldError::not_supported(
+                &p.child("status"),
+                c.status.as_str(),
+                &["False", "True", "Unknown"],
+            ));
+        }
+        if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED) {
+            if seen.contains(&c.type_.as_str()) {
+                errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
+            }
+            seen.push(c.type_.as_str());
+            if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED) && c.status != "True" {
+                errs.push(FieldError::not_supported(
+                    &p.child("status"),
+                    c.status.as_str(),
+                    &["True"],
+                ));
+            }
+        }
+    }
+    if seen.contains(&CSR_APPROVED) && seen.contains(&CSR_DENIED) {
+        errs.push(FieldError::invalid(
+            &path,
+            "",
+            "Approved and Denied conditions are mutually exclusive",
+        ));
+    }
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestCreate`.
+fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
+    let mut errs = validate_meta::<CertificateSigningRequest>(&csr.metadata);
+    let spec = FieldPath::new("spec");
+    match csr.spec.request.as_deref() {
+        None | Some([]) => errs.push(FieldError::required(&spec.child("request"), "")),
+        Some(req) => {
+            // Upstream `x509.ParseCertificateRequest` + `CheckSignature`:
+            // structure AND proof of possession, for every signer.
+            if let Err(e) = rk_authn::verify_pkcs10_pem(req) {
+                errs.push(FieldError::invalid(
+                    &spec.child("request"),
+                    "",
+                    format!("must be a single valid PEM-encoded CERTIFICATE REQUEST: {e}"),
+                ));
+            }
+        }
+    }
+    let signer = csr.spec.signer_name.as_str();
+    if signer.is_empty() {
+        errs.push(FieldError::required(&spec.child("signerName"), ""));
+    } else if signer
+        .split_once('/')
+        .is_none_or(|(domain, path)| domain.is_empty() || path.is_empty() || !domain.contains('.'))
+    {
+        errs.push(FieldError::invalid(
+            &spec.child("signerName"),
+            signer,
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'",
+        ));
+    }
+    if csr.spec.usages.is_empty() {
+        errs.push(FieldError::required(&spec.child("usages"), ""));
+    }
+    for (i, u) in csr.spec.usages.iter().enumerate() {
+        if !CSR_KEY_USAGES.contains(&u.as_str()) {
+            errs.push(FieldError::not_supported(
+                &spec.child("usages").index(i),
+                u.as_str(),
+                CSR_KEY_USAGES,
+            ));
+        }
+    }
+    if let Some(secs) = csr.spec.expiration_seconds {
+        if secs < 600 {
+            errs.push(FieldError::invalid(
+                &spec.child("expirationSeconds"),
+                secs.to_string(),
+                "may not specify a duration less than 600 seconds (10 minutes)",
+            ));
+        }
+    }
+    errs.append(validate_csr_conditions(csr));
+    errs
+}
+
+/// Upstream `ValidateCertificateSigningRequestUpdate` core: metadata update
+/// rules, an immutable spec, valid conditions, an immutable certificate once
+/// issued and Approved / Denied conditions that can never be removed.
+fn validate_csr_update(
+    new: &CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec != old.spec {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("spec"),
+            "",
+            "field is immutable",
+        ));
+    }
+    errs.append(validate_csr_conditions(new));
+    if old
+        .status
+        .certificate
+        .as_deref()
+        .is_some_and(|c| !c.is_empty())
+        && new.status.certificate != old.status.certificate
+    {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("status").child("certificate"),
+            "updates may not modify existing certificate content",
+        ));
+    }
+    for t in [CSR_APPROVED, CSR_DENIED] {
+        if csr_conditions_of(old, t).next().is_some() && csr_conditions_of(new, t).next().is_none()
+        {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("status").child("conditions"),
+                format!("updates may not remove a condition of type {t:?}"),
+            ));
+        }
+    }
+    errs
+}
+
+api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequestList, CERTIFICATESIGNINGREQUESTS {
+    validators!(validate_csr, validate_csr_update);
+    default_table!();
+    admission_variant!(CertificateSigningRequest);
+
+    /// `csrStrategy.PrepareForCreate`: status is cleared.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `csrStrategy.PrepareForUpdate`: the main endpoint never changes status.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `csrStatusStrategy.PrepareForUpdate`: everything but `status` is kept;
+    /// the Approved / Denied conditions can only change through `/approval`.
+    fn adopt_status(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.clone_from(&new.status);
+        csr_preserve_conditions(self, &old, CSR_APPROVED);
+        csr_preserve_conditions(self, &old, CSR_DENIED);
+    }
+
+    /// `csrApprovalStrategy.PrepareForUpdate`: only the conditions change
+    /// (the certificate and the `Failed` condition are kept).
+    fn adopt_approval(&mut self, new: &Self) {
+        let old = self.clone();
+        self.status.conditions.clone_from(&new.status.conditions);
+        csr_preserve_conditions(self, &old, CSR_FAILED);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    fn validate_approval_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old)
+    }
+
+    /// Every `/approval` write needs `approve`; a `/status` write that
+    /// changes `status.certificate` **or** `status.conditions` (e.g. a
+    /// signer recording `Failed=True`) needs `sign` (upstream admission
+    /// plugins `CertificateApproval` / `CertificateSigning`,
+    /// `plugin/pkg/admission/certificates/signing/admission.go`).
+    fn signer_permission<'s>(
+        &'s self,
+        old: &Self,
+        mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        let signer = self.spec.signer_name.as_str();
+        match mode {
+            crate::pipeline::UpdateMode::Approval => Some(("approve", signer)),
+            crate::pipeline::UpdateMode::Status
+                if self.status.certificate != old.status.certificate
+                    || self.status.conditions != old.status.conditions =>
+            {
+                Some(("sign", signer))
+            }
+            _ => None,
+        }
+    }
+
+    fn stamp_requester(&mut self, identity: &rk_client_api::Identity) {
+        let spec = &mut self.spec;
+        spec.username.clone_from(&identity.username);
+        spec.uid.clone_from(&identity.uid);
+        spec.groups.clone_from(&identity.groups);
+        spec.extra = (!identity.extra.is_empty()).then(|| {
+            identity
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect()
+        });
+    }
+
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        match label {
+            "spec.signerName" => Some(Cow::Borrowed(self.spec.signer_name.as_str())),
+            _ => None,
+        }
+    }
+});
+
+// ---------------------------------------------------------------------------
 // coordination / discovery / events
 // ---------------------------------------------------------------------------
 
@@ -1253,12 +1678,270 @@ api_kind!(EndpointSlice, rk_api_discovery::EndpointSliceList, ENDPOINTSLICES {
     }
 });
 
+/// Equivalent top-level field names between `events.k8s.io/v1` and `core/v1`.
+const EVENT_MANAGED_FIELD_PAIRS: &[(&str, &str)] = &[
+    ("note", "message"),
+    ("regarding", "involvedObject"),
+    ("deprecatedSource", "source"),
+    ("deprecatedFirstTimestamp", "firstTimestamp"),
+    ("deprecatedLastTimestamp", "lastTimestamp"),
+    ("deprecatedCount", "count"),
+    ("reportingController", "reportingComponent"),
+];
+
+fn translate_event_field_name(name: &str, to_core: bool) -> Option<&'static str> {
+    EVENT_MANAGED_FIELD_PAIRS.iter().find_map(|&(ev1, core)| {
+        if to_core && name == ev1 {
+            Some(core)
+        } else if !to_core && name == core {
+            Some(ev1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Unions two `FieldsV1` trees with SMD set semantics
+/// ([`rk_ssa::smd::FieldSet::union`]): a parent owned as a member (`{}`) and
+/// a child of it (`{"f:a":{}}`) merge to the canonical `{".":{},"f:a":{}}`,
+/// never dropping the parent ownership. `None` when either side is malformed.
+fn union_fields_v1(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let a = rk_ssa::smd::FieldSet::from_fields_v1(a).ok()?;
+    let b = rk_ssa::smd::FieldSet::from_fields_v1(b).ok()?;
+    Some(a.union(&b).to_fields_v1())
+}
+
+/// Renames the top-level Event fields of one `FieldsV1` tree between the two
+/// schemas. Two source fields mapping onto one target (e.g. both `f:note`
+/// and `f:message`) are unioned with SMD set semantics. `None` when the tree
+/// is malformed or nothing needed renaming (the raw bytes are kept as-is).
+fn translate_fields_v1(raw: &[u8], to_core: bool) -> Option<Vec<u8>> {
+    use rk_ssa::smd::{FieldSet, PathElement};
+    let set = FieldSet::from_fields_v1(raw).ok()?;
+    let mut renamed = false;
+    let mut out = FieldSet::new();
+    for path in set.paths() {
+        let mut elems = path.0;
+        if let Some(PathElement::Field(name)) = elems.first_mut() {
+            if let Some(mapped) = translate_event_field_name(name, to_core) {
+                mapped.clone_into(name);
+                renamed = true;
+            }
+        }
+        out.insert(&elems);
+    }
+    renamed.then(|| out.to_fields_v1())
+}
+
+/// Manager identity of one `managedFields` entry, matching `rk-ssa`:
+/// `(manager, operation, api_version, subresource)` with `api_version`
+/// ignored for `Apply`.
+type ManagerIdentity = (String, String, String, String);
+
+fn manager_identity(e: &rk_api_meta::ManagedFieldsEntry) -> ManagerIdentity {
+    let api_version = if e.operation == "Apply" {
+        String::new()
+    } else {
+        e.api_version.clone()
+    };
+    (
+        e.manager.clone(),
+        e.operation.clone(),
+        api_version,
+        e.subresource.clone(),
+    )
+}
+
+/// Translates `metadata.managedFields` entries between `events.k8s.io/v1` and
+/// `core/v1` schemas so SSA conflict detection and ownership transfer see the
+/// exact same field paths across both cohabiting versions.
+///
+/// Whenever translation causes two entries to share the same manager identity
+/// ([`manager_identity`]), their `fields_v1` sets are unioned with SMD set
+/// semantics ([`union_fields_v1`]) into the first entry's slot, keeping the
+/// latest `time`. Deduplication is one `O(1)` hash lookup per entry
+/// (`O(M)` overall) and preserves the original output order.
+fn translate_event_managed_fields(
+    entries: &mut Vec<rk_api_meta::ManagedFieldsEntry>,
+    to_core: bool,
+) {
+    let (from_ver, to_ver) = if to_core {
+        ("events.k8s.io/v1", "v1")
+    } else {
+        ("v1", "events.k8s.io/v1")
+    };
+    for entry in entries.iter_mut() {
+        if entry.api_version != from_ver {
+            continue;
+        }
+        entry.api_version = to_ver.to_owned();
+        if let Some(fv1) = entry.fields_v1.as_mut().filter(|f| !f.is_zero()) {
+            if let Some(translated) = translate_fields_v1(fv1.raw(), to_core) {
+                *fv1 = rk_api_meta::FieldsV1::new(translated);
+            }
+        }
+    }
+    if entries.len() < 2 {
+        return;
+    }
+    let mut index: std::collections::HashMap<ManagerIdentity, usize> =
+        std::collections::HashMap::with_capacity(entries.len());
+    let mut merged: Vec<rk_api_meta::ManagedFieldsEntry> = Vec::with_capacity(entries.len());
+    for entry in core::mem::take(entries) {
+        let slot = match index.entry(manager_identity(&entry)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(merged.len());
+                merged.push(entry);
+                continue;
+            }
+            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+        };
+        let Some(existing) = merged.get_mut(slot) else {
+            continue;
+        };
+        existing.time = match (existing.time, entry.time) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if existing.fields_type.is_empty() && !entry.fields_type.is_empty() {
+            existing.fields_type = entry.fields_type;
+        }
+        if entry.operation == "Apply" && entry.api_version == to_ver {
+            existing.api_version = entry.api_version;
+        }
+        match (
+            existing.fields_v1.as_ref().filter(|f| !f.is_zero()),
+            entry.fields_v1.as_ref().filter(|f| !f.is_zero()),
+        ) {
+            (Some(a), Some(b)) => {
+                if let Some(unioned) = union_fields_v1(a.raw(), b.raw()) {
+                    existing.fields_v1 = Some(rk_api_meta::FieldsV1::new(unioned));
+                }
+            }
+            (None, Some(_)) => {
+                existing.fields_v1 = entry.fields_v1;
+            }
+            _ => {}
+        }
+    }
+    *entries = merged;
+}
+
+/// Converts `events.k8s.io/v1` `Event` into the storage version (`core/v1` `Event`).
+fn event_v1_to_core(v1: &EventV1) -> Event {
+    let mut metadata = v1.metadata.clone();
+    translate_event_managed_fields(&mut metadata.managed_fields, true);
+    Event {
+        type_meta: TypeMeta::new("v1", "Event"),
+        metadata,
+        involved_object: v1.regarding.clone(),
+        reason: v1.reason.clone(),
+        message: v1.note.clone(),
+        source: v1.deprecated_source.clone(),
+        first_timestamp: v1.deprecated_first_timestamp,
+        last_timestamp: v1.deprecated_last_timestamp,
+        count: v1.deprecated_count,
+        type_: v1.type_.clone(),
+        event_time: v1.event_time,
+        series: v1.series.as_deref().map(|s| {
+            Box::new(rk_api_core::EventSeries {
+                count: s.count,
+                last_observed_time: s.last_observed_time,
+            })
+        }),
+        action: v1.action.clone(),
+        related: v1.related.clone(),
+        reporting_component: v1.reporting_controller.clone(),
+        reporting_instance: v1.reporting_instance.clone(),
+    }
+}
+
+/// Converts the storage version (`core/v1` `Event`) into `events.k8s.io/v1` `Event`.
+fn core_to_event_v1(mut core: Event) -> EventV1 {
+    translate_event_managed_fields(&mut core.metadata.managed_fields, false);
+    EventV1 {
+        type_meta: TypeMeta::new("events.k8s.io/v1", "Event"),
+        metadata: core.metadata,
+        event_time: core.event_time,
+        series: core.series.map(|s| {
+            Box::new(rk_api_events::EventSeries {
+                count: s.count,
+                last_observed_time: s.last_observed_time,
+            })
+        }),
+        reporting_controller: core.reporting_component,
+        reporting_instance: core.reporting_instance,
+        action: core.action,
+        reason: core.reason,
+        regarding: core.involved_object,
+        related: core.related,
+        note: core.message,
+        type_: core.type_,
+        deprecated_source: core.source,
+        deprecated_first_timestamp: core.first_timestamp,
+        deprecated_last_timestamp: core.last_timestamp,
+        deprecated_count: core.count,
+    }
+}
+
 api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
     validators!(
         rk_api_events::validation::validate_event,
         rk_api_events::validation::validate_event_update
     );
 
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        let reg = &self.regarding;
+        Some(Cow::Borrowed(match label {
+            "regarding.kind" => reg.kind.as_str(),
+            "regarding.namespace" => reg.namespace.as_str(),
+            "regarding.name" => reg.name.as_str(),
+            "regarding.uid" => reg.uid.as_str(),
+            "regarding.apiVersion" => reg.api_version.as_str(),
+            "regarding.resourceVersion" => reg.resource_version.as_str(),
+            "regarding.fieldPath" => reg.field_path.as_str(),
+            "reason" => self.reason.as_str(),
+            "reportingController" => self.reporting_controller.as_str(),
+            "type" => self.type_.as_str(),
+            _ => return None,
+        }))
+    }
+
+    fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let core = event_v1_to_core(self);
+        rk_wire::encode_protobuf(&core, out)
+    }
+
+    const SUPPORTS_ALTERNATE_JSON: bool = true;
+
+    fn decode_alternate_json(
+        api_version: &str,
+        kind: &str,
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+        warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        if api_version == "v1" && (kind.is_empty() || kind == "Event") {
+            Some(rk_wire::decode_json::<Event>(raw, opts, warnings).map(core_to_event_v1))
+        } else {
+            None
+        }
+    }
+
+    fn decode_from_storage(
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+    ) -> Result<Self, WireError> {
+        match rk_wire::decode_protobuf::<Event>(raw, opts) {
+            Ok(core) => Ok(core_to_event_v1(core)),
+            Err(primary_err) => rk_wire::decode_protobuf::<Self>(raw, opts)
+                .map(|mut v1| {
+                    translate_event_managed_fields(&mut v1.metadata.managed_fields, false);
+                    v1
+                })
+                .map_err(|_fallback_err| primary_err),
+        }
+    }
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -1327,6 +2010,7 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 // ---------------------------------------------------------------------------
 
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
+    admission_variant!(Ingress);
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -1483,6 +2167,405 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
     }
 });
 
+// ---------------------------------------------------------------------------
+// batch/v1
+// ---------------------------------------------------------------------------
+
+api_kind!(Job, rk_api_batch::JobList, JOBS {
+    defaults!(rk_api_batch::defaults::apply_defaults_job);
+    validators!(
+        rk_api_batch::validation::validate_job,
+        rk_api_batch::validation::validate_job_update
+    );
+
+    /// `jobStrategy.PrepareForUpdate` uses `apiequality.Semantic.DeepEqual`
+    /// to decide whether `metadata.generation` bumps.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_api_meta::semantic::semantic_eq(&self.spec, &old.spec)
+    }
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_create_job(self)
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_update_job(self, old)
+    }
+
+    /// `jobStatusStrategy`: only `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    /// `jobStrategy.DefaultGarbageCollectionPolicy`: `batch/v1` orphans.
+    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = true;
+
+    /// `jobStrategy.PrepareForCreate`: the status is reset and disabled
+    /// fields are dropped (the selector is generated by
+    /// [`Self::prepare_named`], once `uid` and name exist).
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        rk_api_batch::validation::drop_disabled_fields(&mut self.spec, None);
+    }
+
+    /// `generateSelectorIfNeeded`. A `generateName` collision renames the
+    /// object: the `job-name` labels generated for the lost name are
+    /// regenerated for the new one (labels the client set are kept).
+    fn prepare_named(&mut self, renamed_from: Option<&str>) {
+        use rk_api_batch::validation::{JOB_NAME_LABEL, LEGACY_JOB_NAME_LABEL};
+        if let (Some(lost), Some(labels)) = (renamed_from, self.spec.template.metadata.labels.as_mut())
+        {
+            if self.spec.manual_selector != Some(true) {
+                for key in [LEGACY_JOB_NAME_LABEL, JOB_NAME_LABEL] {
+                    if labels.get(key).is_some_and(|v| v == lost) {
+                        labels.remove(key);
+                    }
+                }
+            }
+        }
+        rk_api_batch::validation::generate_selector_if_needed(self);
+    }
+
+    /// `jobStrategy.PrepareForUpdate`: the status is kept from the stored
+    /// object and disabled fields are dropped unless already in use.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        rk_api_batch::validation::drop_disabled_fields(&mut self.spec, Some(&old.spec));
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_batch::validation::validate_job_status_update(self, old)
+    }
+
+    /// `JobToSelectableFields`.
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        (label == "status.successful").then(|| Cow::Owned(self.status.succeeded.to_string()))
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::job(items, list, opts)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// storage.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+api_kind!(StorageClass, rk_api_storage::StorageClassList, STORAGECLASSES {
+    defaults!(rk_api_storage::defaults::apply_defaults_storage_class);
+    validators!(
+        rk_api_storage::validation::validate_storage_class,
+        rk_api_storage::validation::validate_storage_class_update
+    );
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_storage_class(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_storage_class(self)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::storage_class(items, list, opts)
+    }
+});
+
+api_kind!(CSIDriver, rk_api_storage::CSIDriverList, CSIDRIVERS {
+    defaults!(rk_api_storage::defaults::apply_defaults_csi_driver);
+    validators!(
+        rk_api_storage::validation::validate_csi_driver,
+        rk_api_storage::validation::validate_csi_driver_update
+    );
+
+    /// `csiDriverStrategy.PrepareForUpdate`: a spec change bumps
+    /// `metadata.generation` (which create leaves unset, like upstream).
+    fn prepare_for_update(&mut self, old: &Self) {
+        if !rk_api_meta::semantic::semantic_eq(&self.spec, &old.spec) {
+            self.metadata.generation = old.metadata.generation + 1;
+        }
+    }
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_on_create_csi_driver(self)
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_on_update_csi_driver(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::csi_driver(items, list, opts)
+    }
+});
+
+api_kind!(CSINode, rk_api_storage::CSINodeList, CSINODES {
+    validators!(
+        rk_api_storage::validation::validate_csi_node,
+        rk_api_storage::validation::validate_csi_node_update
+    );
+
+    /// `csiNodeStrategy.PrepareForCreate`: the status is reset.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `csiNodeStrategy.PrepareForUpdate`: the status is kept.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `csiNodeStatusStrategy.PrepareForUpdate`: metadata and `spec` are
+    /// kept; `status.storageHealth` is dropped unless already in use
+    /// (`CSIVolumeHealth` is off by default).
+    fn adopt_status(&mut self, new: &Self) {
+        let in_use = !self.status.storage_health.is_empty();
+        self.status.clone_from(&new.status);
+        if !in_use {
+            self.status.storage_health.clear();
+        }
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_storage::validation::validate_csi_node_status_update(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::csi_node(items, list, opts)
+    }
+});
+
+api_kind!(
+    CSIStorageCapacity,
+    rk_api_storage::CSIStorageCapacityList,
+    CSISTORAGECAPACITIES {
+    validators!(
+        rk_api_storage::validation::validate_csi_storage_capacity,
+        rk_api_storage::validation::validate_csi_storage_capacity_update
+    );
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_csi_storage_capacity(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_csi_storage_capacity(self)
+    }
+
+    default_table!();
+});
+
+api_kind!(
+    VolumeAttachment,
+    rk_api_storage::VolumeAttachmentList,
+    VOLUMEATTACHMENTS {
+    defaults!(rk_api_storage::defaults::apply_defaults_volume_attachment);
+    validators!(
+        rk_api_storage::validation::validate_volume_attachment,
+        rk_api_storage::validation::validate_volume_attachment_update
+    );
+
+    // `volumeAttachmentStrategy`: the status is reset on create, kept on
+    // main updates; `/status` keeps metadata and `spec`.
+    status_kind!(reset);
+
+    /// `volumeAttachmentStatusStrategy.ValidateUpdate`.
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_storage::validation::validate_volume_attachment_update(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::volume_attachment(items, list, opts)
+    }
+});
+
+api_kind!(
+    VolumeAttributesClass,
+    rk_api_storage::VolumeAttributesClassList,
+    VOLUMEATTRIBUTESCLASSES {
+    validators!(
+        rk_api_storage::validation::validate_volume_attributes_class,
+        rk_api_storage::validation::validate_volume_attributes_class_update
+    );
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::volume_attributes_class(items, list, opts)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// node.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+api_kind!(RuntimeClass, rk_api_node::RuntimeClassList, RUNTIMECLASSES {
+    validators!(
+        rk_api_node::validation::validate_runtime_class,
+        rk_api_node::validation::validate_runtime_class_update
+    );
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_node::warnings::warnings_for_runtime_class(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_node::warnings::warnings_for_runtime_class(self)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::runtime_class(items, list, opts)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// apiextensions.k8s.io/v1 + apiregistration.k8s.io/v1 (opt-in)
+// ---------------------------------------------------------------------------
+
+api_kind!(
+    CustomResourceDefinition,
+    rk_api_apiextensions::CustomResourceDefinitionList,
+    CUSTOMRESOURCEDEFINITIONS {
+    defaults!(rk_crd::validation::set_defaults);
+    validators!(
+        rk_crd::validation::validate_crd,
+        rk_crd::validation::validate_crd_update
+    );
+    spec_eq!();
+    default_table!();
+
+    /// Strategy `PrepareForCreate`: status reset, `storedVersions =
+    /// [storage version]`.
+    fn prepare_for_create(&mut self) {
+        rk_crd::validation::prepare_for_create(self);
+    }
+
+    /// Strategy `PrepareForUpdate`: status kept; a new storage version is
+    /// recorded in `status.storedVersions`.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        if let Some(sv) = rk_crd::validation::storage_version(self).map(str::to_owned) {
+            let stored = self.status.stored_versions.get_or_insert_with(Vec::new);
+            if !stored.contains(&sv) {
+                stored.push(sv);
+            }
+        }
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_crd::validation::validate_crd_status_update(self, old)
+    }
+
+    /// CRD REST `Delete`: the first DELETE only marks the CRD for deletion
+    /// (`deletionTimestamp`, the cleanup finalizer, `Terminating=True`); the
+    /// finalization controller deletes the instances and then the CRD.
+    fn lifecycle_delete(&self) -> LifecycleDelete {
+        if self.metadata.deletion_timestamp.is_none() {
+            LifecycleDelete::StartTerminating
+        } else {
+            LifecycleDelete::Generic
+        }
+    }
+
+    fn start_terminating(&mut self, now: rk_api_meta::Time) {
+        self.metadata.deletion_timestamp = Some(now);
+        self.metadata.deletion_grace_period_seconds = Some(0);
+        if !self
+            .metadata
+            .finalizers
+            .iter()
+            .any(|f| f == rk_crd::CLEANUP_FINALIZER)
+        {
+            self.metadata
+                .finalizers
+                .push(rk_crd::CLEANUP_FINALIZER.to_owned());
+        }
+        rk_crd::set_condition(
+            self,
+            rk_crd::condition::TERMINATING,
+            "True",
+            "InstanceDeletionPending",
+            "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon",
+            now,
+        );
+    }
+});
+
+api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
+    defaults!(crate::aggregation::validation::set_defaults);
+    validators!(
+        crate::aggregation::validation::validate_api_service,
+        crate::aggregation::validation::validate_api_service_update
+    );
+    spec_eq!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::api_service(items, list, opts)
+    }
+    status_kind!();
+
+    /// `apiServerStrategy.PrepareForCreate`: the status is reset, and a
+    /// local `APIService` (`spec.service: null`) is immediately
+    /// `Available=True` / `Local`.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    fn stamp_create_time(&mut self, now: rk_api_meta::Time) {
+        crate::aggregation::validation::mark_local_available(self, now);
+    }
+
+    /// `apiServerStatusStrategy.PrepareForUpdate`: `spec`, labels,
+    /// annotations, finalizers and owner references are kept from the
+    /// stored object.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "labels"],
+        &["metadata", "annotations"],
+        &["metadata", "finalizers"],
+        &["metadata", "ownerReferences"],
+    ]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        crate::aggregation::validation::validate_api_service_status_update(self, old)
+    }
+});
+
 /// Labels of `meta` as a lookup closure for selector matching.
 pub fn label_lookup<'a>(meta: &'a ObjectMeta) -> impl Fn(&str) -> Option<&'a str> + 'a {
     let labels: Option<&'a BTreeMap<String, String>> = meta.labels.as_ref();
@@ -1540,5 +2623,157 @@ mod tests {
             Some("false")
         );
         assert!(field_value(&p, "spec.nope").is_none());
+    }
+
+    fn mf_entry(
+        manager: &str,
+        operation: &str,
+        api_version: &str,
+        secs: i64,
+        fields: &str,
+    ) -> rk_api_meta::ManagedFieldsEntry {
+        rk_api_meta::ManagedFieldsEntry {
+            manager: manager.to_owned(),
+            operation: operation.to_owned(),
+            api_version: api_version.to_owned(),
+            time: Some(rk_api_meta::Time::from_unix_seconds(secs)),
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(rk_api_meta::FieldsV1::new(fields.as_bytes().to_vec())),
+            subresource: String::new(),
+        }
+    }
+
+    fn fields_json(e: &rk_api_meta::ManagedFieldsEntry) -> serde_json::Value {
+        let raw = e
+            .fields_v1
+            .as_ref()
+            .map(|f| f.raw().to_vec())
+            .unwrap_or_default();
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    /// R3 P1-1: a parent owned as a member (`f:labels: {}`) unioned with a
+    /// child of it (`f:labels: {"f:a": {}}`) keeps the parent ownership.
+    #[test]
+    fn event_managed_fields_union_keeps_parent_and_child_ownership() {
+        for (first, second) in [("events.k8s.io/v1", "v1"), ("v1", "events.k8s.io/v1")] {
+            let parent = r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#;
+            let child = r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#;
+            let fields = |v: &str, f: &str| {
+                if v == "v1" {
+                    f.replace("f:note", "f:message")
+                } else {
+                    f.to_owned()
+                }
+            };
+            let mut entries = vec![
+                mf_entry("mgr", "Update", first, 10, &fields(first, parent)),
+                mf_entry("mgr", "Update", second, 20, &fields(second, child)),
+            ];
+            translate_event_managed_fields(&mut entries, true);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let got = entries.first().map(fields_json).unwrap_or_default();
+            assert_eq!(
+                got,
+                serde_json::json!({
+                    "f:message": {},
+                    "f:metadata": {"f:labels": {".": {}, "f:a": {}}},
+                    "f:reason": {}
+                }),
+                "{first} + {second}"
+            );
+            assert_eq!(
+                entries.first().and_then(|e| e.time),
+                Some(rk_api_meta::Time::from_unix_seconds(20))
+            );
+            // Round-trip back to events.k8s.io/v1 keeps the same set.
+            translate_event_managed_fields(&mut entries, false);
+            let back = entries.first().map(fields_json).unwrap_or_default();
+            assert_eq!(
+                back,
+                serde_json::json!({
+                    "f:note": {},
+                    "f:metadata": {"f:labels": {".": {}, "f:a": {}}},
+                    "f:reason": {}
+                })
+            );
+        }
+
+        // Two source fields renamed onto one target inside ONE entry
+        // (`f:regarding` owned whole, `f:involvedObject.name` owned) union too.
+        let mut one = vec![mf_entry(
+            "mgr",
+            "Update",
+            "events.k8s.io/v1",
+            1,
+            r#"{"f:involvedObject":{"f:name":{}},"f:regarding":{}}"#,
+        )];
+        translate_event_managed_fields(&mut one, true);
+        assert_eq!(
+            one.first().map(fields_json).unwrap_or_default(),
+            serde_json::json!({"f:involvedObject": {".": {}, "f:name": {}}})
+        );
+    }
+
+    /// R3 P1-6: deduplication is one hash lookup per entry and keeps the
+    /// first-seen output order across many distinct managers.
+    #[test]
+    fn event_managed_fields_dedup_is_linear_and_order_preserving() {
+        const MANAGERS: usize = 2_000;
+        let mut entries = Vec::with_capacity(MANAGERS * 2);
+        for i in 0..MANAGERS {
+            entries.push(mf_entry(
+                &format!("mgr-{i:05}"),
+                "Update",
+                "v1",
+                1,
+                r#"{"f:reason":{}}"#,
+            ));
+        }
+        // Every manager also has an events.k8s.io/v1 twin that collides
+        // after translation, interleaved in reverse order.
+        for i in (0..MANAGERS).rev() {
+            entries.push(mf_entry(
+                &format!("mgr-{i:05}"),
+                "Update",
+                "events.k8s.io/v1",
+                2,
+                r#"{"f:note":{}}"#,
+            ));
+        }
+        // An Apply entry merges regardless of apiVersion.
+        entries.push(mf_entry("mgr-00007", "Apply", "v1", 3, r#"{"f:type":{}}"#));
+        entries.push(mf_entry(
+            "mgr-00007",
+            "Apply",
+            "events.k8s.io/v1",
+            4,
+            r#"{"f:action":{}}"#,
+        ));
+
+        let started = std::time::Instant::now();
+        translate_event_managed_fields(&mut entries, true);
+        let elapsed = started.elapsed();
+
+        assert_eq!(entries.len(), MANAGERS + 1);
+        for (i, e) in entries.iter().take(MANAGERS).enumerate() {
+            assert_eq!(e.manager, format!("mgr-{i:05}"), "order at {i}");
+            assert_eq!(e.operation, "Update");
+            assert_eq!(e.api_version, "v1");
+            assert_eq!(e.time, Some(rk_api_meta::Time::from_unix_seconds(2)));
+            assert_eq!(
+                fields_json(e),
+                serde_json::json!({"f:message": {}, "f:reason": {}})
+            );
+        }
+        let apply = entries.last().map(fields_json).unwrap_or_default();
+        assert_eq!(apply, serde_json::json!({"f:action": {}, "f:type": {}}));
+        // A quadratic scan over 4k entries is ~8M identity comparisons
+        // (plus re-encodes); the linear pass is a few milliseconds even in
+        // debug builds. Generous bound to stay deterministic on loaded CI.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "dedup took {elapsed:?}"
+        );
     }
 }

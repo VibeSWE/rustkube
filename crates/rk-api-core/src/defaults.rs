@@ -25,9 +25,10 @@ use rk_api_meta::Quantity;
 
 use crate::core_v1::{
     ClientIPConfig, ConfigMap, Container, ContainerPort, EmptyDirVolumeSource, Endpoints, EnvVar,
-    EphemeralContainerCommon, HTTPGetAction, Lifecycle, LifecycleHandler, Namespace, Node,
-    PersistentVolumeClaim, Pod, PodIP, PodSecurityContext, PodSpec, PodStatus, PodTemplateSpec,
-    Probe, ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume, VolumeSource,
+    EphemeralContainerCommon, HTTPGetAction, Lifecycle, LifecycleHandler, LimitRange,
+    LimitRangeItem, Namespace, Node, PersistentVolumeClaim, PersistentVolumeSpec, Pod, PodIP,
+    PodSecurityContext, PodSpec, PodStatus, PodTemplateSpec, Probe, ResourceRequirements, Secret,
+    Service, SessionAffinityConfig, Volume, VolumeSource,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -211,6 +212,38 @@ pub fn apply_defaults_resource_list(list: Option<&mut BTreeMap<String, Quantity>
         if let Some(milli) = q.as_milli_i64() {
             *q = Quantity::new_milli(milli, q.format());
         }
+    }
+}
+
+/// The defaults the generated `SetObjectDefaults_VolumeAttachment` applies
+/// to `spec.source.inlineVolumeSpec` (`pkg/apis/storage/v1/zz_generated.defaults.go`):
+/// `SetDefaults_ResourceList` on `capacity`, `hostPath.type = ""` and the
+/// `+default` markers of the RBD, iSCSI, AzureDisk and ScaleIO sources.
+/// `SetDefaults_PersistentVolumeSpec` is NOT part of it: the reclaim policy
+/// and volume mode stay as sent.
+pub fn apply_defaults_inline_persistent_volume_spec(spec: &mut PersistentVolumeSpec) {
+    apply_defaults_resource_list(spec.capacity.as_mut());
+    let s = &mut spec.persistent_volume_source;
+    if let Some(h) = s.host_path.as_deref_mut() {
+        h.type_.get_or_insert_with(String::new);
+    }
+    if let Some(r) = s.rbd.as_deref_mut() {
+        set_if_empty(&mut r.pool, "rbd");
+        set_if_empty(&mut r.user, "admin");
+        set_if_empty(&mut r.keyring, "/etc/ceph/keyring");
+    }
+    if let Some(i) = s.iscsi.as_deref_mut() {
+        set_if_empty(&mut i.iscsi_interface, "default");
+    }
+    if let Some(a) = s.azure_disk.as_deref_mut() {
+        a.caching_mode.get_or_insert_with(|| "ReadWrite".to_owned());
+        a.fs_type.get_or_insert_with(|| "ext4".to_owned());
+        a.read_only.get_or_insert(false);
+        a.kind.get_or_insert_with(|| "Shared".to_owned());
+    }
+    if let Some(x) = s.scale_io.as_deref_mut() {
+        set_if_empty(&mut x.storage_mode, "ThinProvisioned");
+        set_if_empty(&mut x.fs_type, "xfs");
     }
 }
 
@@ -678,6 +711,55 @@ pub fn apply_defaults_node(n: &mut Node) {
 pub fn apply_defaults_endpoints(ep: &mut Endpoints) {
     for p in ep.subsets.iter_mut().flat_map(|s| s.ports.iter_mut()) {
         set_if_empty(&mut p.protocol, "TCP");
+    }
+}
+
+/// `SetDefaults_LimitRangeItem` plus the generated `SetDefaults_ResourceList`
+/// milli round-up on every resource map of the item.
+///
+/// For `type: Container`, mirrors upstream `pkg/apis/core/v1/defaults.go:402-432`:
+/// 1. missing `default[k]` inherits `max[k]`;
+/// 2. missing `defaultRequest[k]` inherits `default[k]`;
+/// 3. missing `defaultRequest[k]` inherits `min[k]`.
+pub fn apply_defaults_limit_range_item(item: &mut LimitRangeItem) {
+    if item.type_ == "Container" {
+        if let Some(max) = item.max.as_ref() {
+            if !max.is_empty() {
+                let default = item.default.get_or_insert_with(BTreeMap::new);
+                for (k, v) in max {
+                    default.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if let Some(default) = item.default.as_ref() {
+            if !default.is_empty() {
+                let default_req = item.default_request.get_or_insert_with(BTreeMap::new);
+                for (k, v) in default {
+                    default_req.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if let Some(min) = item.min.as_ref() {
+            if !min.is_empty() {
+                let default_req = item.default_request.get_or_insert_with(BTreeMap::new);
+                for (k, v) in min {
+                    default_req.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+    }
+    apply_defaults_resource_list(item.max.as_mut());
+    apply_defaults_resource_list(item.min.as_mut());
+    apply_defaults_resource_list(item.default.as_mut());
+    apply_defaults_resource_list(item.default_request.as_mut());
+    apply_defaults_resource_list(item.max_limit_request_ratio.as_mut());
+}
+
+/// `SetObjectDefaults_LimitRange`: runs [`apply_defaults_limit_range_item`] on
+/// every item in `spec.limits`.
+pub fn apply_defaults_limit_range(lr: &mut LimitRange) {
+    for item in lr.spec.limits.iter_mut().flatten() {
+        apply_defaults_limit_range_item(item);
     }
 }
 

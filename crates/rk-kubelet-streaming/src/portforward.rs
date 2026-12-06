@@ -49,6 +49,10 @@ const WS_PF_V5: &str = "v5.channel.k8s.io";
 const MAX_PENDING_PAIRS: usize = 64;
 const MAX_ACTIVE_FORWARDS: usize = 128;
 const IO_CHUNK_BYTES: usize = 16 * 1024;
+/// Bounded read chunk for SPDY -> pod TCP forwarding so unread bytes of large
+/// SPDY `DATA` frames stay accounted in `rk_stream`'s receive window and
+/// `max_recv_buffer` until the backend actually drains them.
+const SPDY_COPY_BUF_BYTES: usize = 8 * 1024;
 const WS_OUT_CAP: usize = 64;
 const PORT_IN_CAP: usize = 32;
 /// Maximum ports forwarded on `v5.channel.k8s.io`: channel `255` is reserved for the v5
@@ -509,12 +513,9 @@ async fn drive_spdy_portforward(
 
 async fn forward_spdy_pair(dialer: Arc<dyn NetnsDialer>, pod: PodRef, pair: PortForwardStreams) {
     let PortForwardStreams {
-        port,
-        mut data,
-        error,
-        ..
+        port, data, error, ..
     } = pair;
-    let mut tcp = match dialer.dial(&pod, port).await.and_then(fd_to_tcp_stream) {
+    let tcp = match dialer.dial(&pod, port).await.and_then(fd_to_tcp_stream) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!(
@@ -528,11 +529,144 @@ async fn forward_spdy_pair(dialer: Arc<dyn NetnsDialer>, pod: PodRef, pair: Port
         }
     };
 
-    if let Err(e) = tokio::io::copy_bidirectional(&mut data, &mut tcp).await {
-        let msg = format!("error copying port {port}: {e}");
-        drop(error.send(msg.as_bytes()).await);
+    forward_spdy_io(port, data, error, tcp).await;
+}
+
+async fn forward_spdy_io<B>(
+    port: u16,
+    data: rk_stream::spdy::session::SpdyStream,
+    error: rk_stream::spdy::session::SpdyStream,
+    backend: B,
+) where
+    B: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (mut backend_rd, mut backend_wr) = tokio::io::split(backend);
+    forward_spdy_io_dyn(port, data, error, &mut backend_rd, &mut backend_wr).await;
+}
+
+async fn forward_spdy_io_dyn(
+    port: u16,
+    data: rk_stream::spdy::session::SpdyStream,
+    error: rk_stream::spdy::session::SpdyStream,
+    backend_rd: &mut (dyn AsyncRead + Unpin + Send),
+    backend_wr: &mut (dyn AsyncWrite + Unpin + Send),
+) {
+    let (mut spdy_rd, mut spdy_wr) = tokio::io::split(data);
+
+    let copy_err: Option<CopyError> = {
+        let spdy_to_backend = async {
+            let mut buf = vec![0u8; SPDY_COPY_BUF_BYTES];
+            loop {
+                match spdy_rd.read(&mut buf).await {
+                    Ok(0) => {
+                        if let Err(e) = backend_wr.shutdown().await {
+                            if e.kind() != io::ErrorKind::NotConnected {
+                                return Err(CopyError::Backend(e));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Ok(n) => {
+                        let slice = buf.get(..n).unwrap_or_default();
+                        backend_wr
+                            .write_all(slice)
+                            .await
+                            .map_err(CopyError::Backend)?;
+                    }
+                    Err(e) => return Err(CopyError::Spdy(e)),
+                }
+            }
+        };
+        let backend_to_spdy = async {
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                match backend_rd.read(&mut buf).await {
+                    Ok(0) => {
+                        spdy_wr.shutdown().await.map_err(CopyError::Spdy)?;
+                        return Ok(());
+                    }
+                    Ok(n) => {
+                        let slice = buf.get(..n).unwrap_or_default();
+                        spdy_wr.write_all(slice).await.map_err(CopyError::Spdy)?;
+                    }
+                    Err(e) => return Err(CopyError::Backend(e)),
+                }
+            }
+        };
+
+        tokio::pin!(spdy_to_backend);
+        tokio::pin!(backend_to_spdy);
+        let mut spdy_to_backend_done = false;
+        let mut backend_to_spdy_done = false;
+        let mut err_out: Option<CopyError> = None;
+
+        while !(spdy_to_backend_done && backend_to_spdy_done) {
+            tokio::select! {
+                res = &mut spdy_to_backend, if !spdy_to_backend_done => {
+                    spdy_to_backend_done = true;
+                    if let Err(e) = res {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+                res = &mut backend_to_spdy, if !backend_to_spdy_done => {
+                    backend_to_spdy_done = true;
+                    if let Err(e) = res {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        err_out
+    };
+
+    if let Some(err) = copy_err {
+        if !is_benign_spdy_close(&err) {
+            let msg = match err {
+                CopyError::Backend(e) | CopyError::Spdy(e) => {
+                    format!("error copying port {port}: {e}")
+                }
+            };
+            drop(error.send(msg.as_bytes()).await);
+        }
     }
     drop(error.close());
+    let data = spdy_rd.unsplit(spdy_wr);
+    drop(data.close());
+}
+
+enum CopyError {
+    Spdy(io::Error),
+    Backend(io::Error),
+}
+
+/// Normal client-side SPDY stream teardown conditions that must not be emitted
+/// on the SPDY `error` stream.
+///
+/// Upstream `client-go/tools/portforward` calls `defer dataStream.Reset()`
+/// (`RST_STREAM` with `rst::CANCEL`) at the end of every forwarded TCP
+/// connection. Because [`rk_stream::spdy::session::SpdyStream`]'s `AsyncRead` /
+/// `AsyncWrite` implementation wraps the typed [`rk_stream::Error`] inside the
+/// returned [`io::Error`], we downcast it directly on [`CopyError::Spdy`] while
+/// keeping backend TCP socket errors (such as `ECONNRESET` / `EPIPE` from a pod
+/// process resetting its socket) distinct in [`CopyError::Backend`] so they are
+/// always reported on `errorStream`.
+fn is_benign_spdy_close(err: &CopyError) -> bool {
+    let CopyError::Spdy(io_err) = err else {
+        return false;
+    };
+    matches!(
+        io_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rk_stream::Error>()),
+        Some(
+            rk_stream::Error::StreamReset(rk_stream::spdy::frame::rst::CANCEL)
+                | rk_stream::Error::StreamClosed
+                | rk_stream::Error::ConnectionClosed
+                | rk_stream::Error::GoneAway
+        )
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -1322,5 +1456,416 @@ mod tests {
         assert_eq!(p0.used.load(Ordering::Acquire), 0);
         assert_eq!(p1.used.load(Ordering::Acquire), 0);
         assert_eq!(session.used.load(Ordering::Acquire), 0);
+    }
+
+    struct MapDialer(std::collections::BTreeMap<u16, u16>);
+
+    impl NetnsDialer for MapDialer {
+        fn dial<'a>(
+            &'a self,
+            _pod: &'a PodRef,
+            port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            let target = self.0.get(&port).copied();
+            Box::pin(async move {
+                let Some(host_port) = target else {
+                    return Err(BackendError::from(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        format!("port {port} is closed"),
+                    )));
+                };
+                let stream = tokio::net::TcpStream::connect(("127.0.0.1", host_port))
+                    .await
+                    .map_err(BackendError::from)?;
+                let std_stream = stream.into_std().map_err(BackendError::from)?;
+                Ok(OwnedFd::from(std_stream))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn spdy_client_cancel_teardown_and_closed_port_isolation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(buf.get(..n).unwrap_or_default()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(s.shutdown().await);
+                });
+            }
+        });
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(8080, backend_port);
+        let dialer: Arc<dyn NetnsDialer> = Arc::new(MapDialer(map));
+        let pod = PodRef {
+            namespace: "default".into(),
+            name: "web".into(),
+            uid: None,
+        };
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_spdy_with_shutdown(server_io, pod, dialer, stop_rx));
+
+        let (client, client_conn) = Session::new(client_io, Role::Client, SessionConfig::default());
+        let conn_task = tokio::spawn(client_conn);
+
+        async fn recv_exact(
+            stream: &mut rk_stream::spdy::session::SpdyStream,
+            len: usize,
+        ) -> Vec<u8> {
+            let mut got = Vec::with_capacity(len);
+            while got.len() < len {
+                let chunk = stream
+                    .recv()
+                    .await
+                    .unwrap()
+                    .expect("stream closed before expected bytes arrived");
+                got.extend_from_slice(&chunk);
+            }
+            got
+        }
+
+        // 1. Mimic kubectl client-go teardown: exchange bytes, then RST_STREAM(CANCEL)
+        //    on the data stream. The error stream MUST close cleanly with 0 error bytes.
+        let mut pair1 = rk_stream::spdy::portforward::open(&client, 8080, "req-1")
+            .await
+            .unwrap();
+        pair1.data.send(b"ping-1").await.unwrap();
+        assert_eq!(recv_exact(&mut pair1.data, 6).await, b"ping-1");
+        pair1.data.reset(rk_stream::spdy::frame::rst::CANCEL);
+        let mut err_bytes = Vec::new();
+        while let Some(chunk) = pair1.error.recv().await.unwrap() {
+            err_bytes.extend_from_slice(&chunk);
+        }
+        assert!(
+            err_bytes.is_empty(),
+            "client RST_STREAM(CANCEL) must not emit error stream text, got: {:?}",
+            String::from_utf8_lossy(&err_bytes)
+        );
+
+        // 2. Hold an active healthy stream IN FLIGHT on the SAME SPDY session while
+        //    dialing a closed/unmapped pod port (8089). The closed port must report
+        //    its error on its own errorStream WITHOUT killing the in-flight sibling.
+        let mut in_flight = rk_stream::spdy::portforward::open(&client, 8080, "req-inflight")
+            .await
+            .unwrap();
+        in_flight.data.send(b"before-closed").await.unwrap();
+        assert_eq!(recv_exact(&mut in_flight.data, 13).await, b"before-closed");
+
+        let mut closed_pair = rk_stream::spdy::portforward::open(&client, 8089, "req-closed")
+            .await
+            .unwrap();
+        let mut closed_err = Vec::new();
+        while let Some(chunk) = closed_pair.error.recv().await.unwrap() {
+            closed_err.extend_from_slice(&chunk);
+        }
+        let closed_msg = String::from_utf8_lossy(&closed_err);
+        assert!(
+            closed_msg.contains("8089") && closed_msg.contains("closed"),
+            "expected dial error for closed port 8089, got: {closed_msg:?}"
+        );
+
+        // Exchange more bytes over the ALREADY-OPEN healthy stream to prove active
+        // sibling streams survive a closed-port dial failure untouched.
+        in_flight.data.send(b"after-closed").await.unwrap();
+        assert_eq!(recv_exact(&mut in_flight.data, 12).await, b"after-closed");
+        in_flight.data.reset(rk_stream::spdy::frame::rst::CANCEL);
+        let mut inflight_err = Vec::new();
+        while let Some(chunk) = in_flight.error.recv().await.unwrap() {
+            inflight_err.extend_from_slice(&chunk);
+        }
+        assert!(
+            inflight_err.is_empty(),
+            "in-flight healthy sibling must close errorStream cleanly, got: {:?}",
+            String::from_utf8_lossy(&inflight_err)
+        );
+
+        client.close();
+        let _sent = stop_tx.send(true);
+        drop(conn_task.await);
+        drop(srv_task.await);
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spdy_backend_tcp_reset_reports_on_error_stream() {
+        // Backend A (8080): healthy echo server.
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        drop(s.write_all(buf.get(..n).unwrap_or_default()).await);
+                    }
+                    drop(s.shutdown().await);
+                });
+            }
+        });
+
+        // Backend B (8082): accepts connection, reads client request, and forcibly
+        // resets the TCP socket (SO_LINGER(1, 0) -> TCP RST) before replying.
+        let rst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst_port = rst_listener.local_addr().unwrap().port();
+        let rst_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = rst_listener.accept().await {
+                let mut req = [0u8; 13];
+                s.read_exact(&mut req).await.unwrap();
+                rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
+                drop(s);
+            }
+        });
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(8080, ok_port);
+        map.insert(8082, rst_port);
+        let dialer: Arc<dyn NetnsDialer> = Arc::new(MapDialer(map));
+        let pod = PodRef {
+            namespace: "default".into(),
+            name: "web".into(),
+            uid: None,
+        };
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_spdy_with_shutdown(server_io, pod, dialer, stop_rx));
+
+        let (client, client_conn) = Session::new(client_io, Role::Client, SessionConfig::default());
+        let conn_task = tokio::spawn(client_conn);
+
+        // 1. Backend TCP reset after dial MUST emit a non-empty error on errorStream.
+        let mut rst_pair = rk_stream::spdy::portforward::open(&client, 8082, "req-rst")
+            .await
+            .unwrap();
+        rst_pair.data.send(b"trigger-reset").await.unwrap();
+        let mut rst_err = Vec::new();
+        while let Some(chunk) = rst_pair.error.recv().await.unwrap() {
+            rst_err.extend_from_slice(&chunk);
+        }
+        let rst_msg = String::from_utf8_lossy(&rst_err);
+        assert!(
+            !rst_msg.is_empty() && rst_msg.contains("8082"),
+            "backend TCP reset must report an error on errorStream for port 8082, got: {rst_msg:?}"
+        );
+
+        // 2. Client-side RST_STREAM(CANCEL) on a healthy stream still closes errorStream
+        //    cleanly with 0 bytes on the same session.
+        let mut ok_pair = rk_stream::spdy::portforward::open(&client, 8080, "req-ok")
+            .await
+            .unwrap();
+        ok_pair.data.send(b"hello-ok").await.unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = ok_pair.data.recv().await.unwrap() {
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, b"hello-ok");
+        ok_pair.data.reset(rk_stream::spdy::frame::rst::CANCEL);
+        let mut ok_err = Vec::new();
+        while let Some(chunk) = ok_pair.error.recv().await.unwrap() {
+            ok_err.extend_from_slice(&chunk);
+        }
+        assert!(
+            ok_err.is_empty(),
+            "client RST_STREAM(CANCEL) must keep errorStream empty, got: {:?}",
+            String::from_utf8_lossy(&ok_err)
+        );
+
+        client.close();
+        let _sent = stop_tx.send(true);
+        drop(conn_task.await);
+        drop(srv_task.await);
+        ok_task.abort();
+        rst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spdy_async_read_preserves_typed_cancel_error() {
+        let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+        let (server, server_conn) = Session::new(server_io, Role::Server, SessionConfig::default());
+        let (client, client_conn) = Session::new(client_io, Role::Client, SessionConfig::default());
+        let srv_conn_task = tokio::spawn(server_conn);
+        let cli_conn_task = tokio::spawn(client_conn);
+
+        let accept_task = tokio::spawn(async move {
+            let mut pairer = PortForwardPairer::new(8);
+            while let Some(stream) = server.accept().await {
+                if let Ok(Some(pair)) = pairer.push(stream) {
+                    return pair;
+                }
+            }
+            panic!("session closed before port-forward pair arrived");
+        });
+
+        let client_pair = rk_stream::spdy::portforward::open(&client, 8080, "req-cancel-err")
+            .await
+            .unwrap();
+        let mut server_pair = accept_task.await.unwrap();
+
+        client_pair.data.reset(rk_stream::spdy::frame::rst::CANCEL);
+        let mut buf = [0u8; 64];
+        let err = server_pair
+            .data
+            .read(&mut buf)
+            .await
+            .expect_err("reset stream read must return io::Error");
+        assert_eq!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rk_stream::Error>()),
+            Some(&rk_stream::Error::StreamReset(
+                rk_stream::spdy::frame::rst::CANCEL
+            )),
+            "SpdyStream::poll_read must preserve typed rk_stream::Error::StreamReset(CANCEL)"
+        );
+        assert!(is_benign_spdy_close(&CopyError::Spdy(err)));
+
+        // Non-CANCEL SPDY resets and backend TCP resets must NOT be treated as benign.
+        let proto_io: io::Error =
+            rk_stream::Error::StreamReset(rk_stream::spdy::frame::rst::PROTOCOL_ERROR).into();
+        assert!(!is_benign_spdy_close(&CopyError::Spdy(proto_io)));
+        assert!(!is_benign_spdy_close(&CopyError::Backend(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "backend reset"
+        ))));
+
+        drop(server_pair);
+        drop(client_pair);
+        client.close();
+        drop(cli_conn_task.await);
+        drop(srv_conn_task.await);
+    }
+
+    #[tokio::test]
+    async fn spdy_stalled_backend_preserves_receive_backpressure() {
+        let srv_cfg = SessionConfig {
+            initial_window_size: 64 * 1024,
+            session_window_size: 128 * 1024,
+            max_frame_size: 256 * 1024,
+            max_recv_buffer: 128 * 1024,
+            ..SessionConfig::default()
+        };
+        let cli_cfg = SessionConfig {
+            max_send_frame: 64 * 1024,
+            send_flow_control: rk_stream::spdy::session::SendFlowControl::Enforce,
+            ..SessionConfig::default()
+        };
+
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let (server, server_conn) = Session::new(server_io, Role::Server, srv_cfg);
+        let (client, client_conn) = Session::new(client_io, Role::Client, cli_cfg);
+        let srv_conn_task = tokio::spawn(server_conn);
+        let cli_conn_task = tokio::spawn(client_conn);
+
+        // 4 KiB stalled backend: stops reading until we explicitly drain it.
+        let (backend_srv, mut backend_peer) = tokio::io::duplex(4 * 1024);
+        let server_for_accept = server.clone();
+        let fwd_task = tokio::spawn(async move {
+            let mut pairer = PortForwardPairer::new(8);
+            while let Some(stream) = server_for_accept.accept().await {
+                if let Ok(Some(pair)) = pairer.push(stream) {
+                    forward_spdy_io(pair.port, pair.data, pair.error, backend_srv).await;
+                    return;
+                }
+            }
+        });
+
+        let mut client_pair = rk_stream::spdy::portforward::open(&client, 8080, "req-bp")
+            .await
+            .unwrap();
+
+        // Fill the stream's 64 KiB initial window in a single DATA frame.
+        let first_chunk = vec![0x5Au8; 64 * 1024];
+        client_pair.data.send(&first_chunk).await.unwrap();
+
+        // Wait for the server session to receive the frame and park `spdy_to_backend`
+        // on the stalled 4 KiB backend.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.buffered_bytes() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // With bounded `AsyncRead` (SPDY_COPY_BUF_BYTES = 8 KiB) + 4 KiB duplex, at most
+        // 12 KiB can have been pulled from `SpdyStream`; the unread remainder (>= 52 KiB)
+        // MUST remain accounted in `server.buffered_bytes()` instead of being popped and
+        // credited ahead of `backend_wr.write_all`.
+        let min_retained = 64 * 1024 - 4 * 1024 - SPDY_COPY_BUF_BYTES;
+        let buffered = server.buffered_bytes();
+        assert!(
+            buffered >= min_retained,
+            "expected unread remainder (>= {min_retained} B) to stay in session receive budget while backend is stalled, got {buffered} B"
+        );
+
+        // Because receive-window credits were NOT released ahead of backend writes, a
+        // subsequent client send MUST block on SPDY flow control while the backend is stalled.
+        let second_chunk = vec![0xA5u8; 32 * 1024];
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(150),
+            client_pair.data.send(&second_chunk),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "client send past initial window must block while backend is stalled"
+        );
+
+        // Now unblock the backend: drain all 96 KiB while the client sends the remaining
+        // 32 KiB and half-closes. Every byte must arrive intact and buffered_bytes -> 0.
+        let drain_task = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(96 * 1024);
+            backend_peer.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        client_pair.data.send(&second_chunk).await.unwrap();
+        client_pair.data.close().unwrap();
+
+        let drained = drain_task.await.unwrap();
+        assert_eq!(drained.len(), 96 * 1024);
+        assert!(
+            drained
+                .get(..64 * 1024)
+                .unwrap_or_default()
+                .iter()
+                .all(|&b| b == 0x5A)
+        );
+        assert!(
+            drained
+                .get(64 * 1024..)
+                .unwrap_or_default()
+                .iter()
+                .all(|&b| b == 0xA5)
+        );
+        assert_eq!(server.buffered_bytes(), 0);
+
+        let mut err_bytes = Vec::new();
+        while let Some(chunk) = client_pair.error.recv().await.unwrap() {
+            err_bytes.extend_from_slice(&chunk);
+        }
+        assert!(
+            err_bytes.is_empty(),
+            "clean drain after backpressure must not emit errorStream text, got: {:?}",
+            String::from_utf8_lossy(&err_bytes)
+        );
+
+        drop(client_pair);
+        client.close();
+        server.close();
+        fwd_task.await.unwrap();
+        drop(cli_conn_task.await);
+        drop(srv_conn_task.await);
     }
 }

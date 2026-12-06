@@ -30,10 +30,11 @@
 //! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
-//! * `ContainerSpec` has no mount table: containers with volume mounts are
-//!   always rejected with [`ErrorKind::Unsupported`] (fail closed: a
-//!   container never starts without the volumes — and read-only guarantees —
-//!   its pod spec requires).
+//! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
+//!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
+//!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
+//!   and pinned root identity), which the launcher re-resolves strictly
+//!   descriptor-relative (see [`mount_spec`]).
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -66,8 +67,8 @@ use rk_kubelet::runtime::{
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
-    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, SandboxSpec, SandboxState,
-    SandboxStatus,
+    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
+    SandboxState, SandboxStatus,
 };
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
@@ -352,6 +353,11 @@ pub struct RtRuntimeConfig {
     /// the pathname, so a tree that replaced the root at its path is never
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
+    /// Reserved for future per-handler runtime dispatch. `rustkube-rt`
+    /// currently implements only the default sandbox handler (`""`), so every
+    /// non-empty runtime handler is unconditionally rejected regardless of
+    /// entries in this set.
+    pub supported_runtime_handlers: std::collections::BTreeSet<String>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -364,6 +370,7 @@ impl Default for RtRuntimeConfig {
             event_buffer: 1024,
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
+            supported_runtime_handlers: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -446,9 +453,21 @@ pub fn grace_ms(grace: Duration) -> u32 {
 /// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
 ///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
-/// a UID `rustkube-rt` cannot use as a path component.
+/// [`ErrorKind::Unsupported`] for `hostNetwork` or any non-default
+/// `runtime_handler` (until per-handler runtime dispatch is implemented),
+/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
+/// component.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
+    if !cfg.runtime_handler.is_empty() {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "runtimeHandler",
+            &format!(
+                "runtime handler {:?} is not supported by rustkube-rt (only the default handler is implemented)",
+                cfg.runtime_handler
+            ),
+        ));
+    }
     if cfg.host_network {
         return Err(err(
             ErrorKind::Unsupported,
@@ -465,19 +484,71 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     })
 }
 
+/// Maps one kubelet bind mount onto `rustkube-rt`'s [`MountSpec`]
+/// confinement contract — never a joined host pathname:
+///
+/// * the source is first verified fd-only through
+///   [`rk_kubelet::runtime::Mount::open_source`] (fail fast: unpinned roots,
+///   escaping or symlinked `subPath`s);
+/// * the runtime receives `source_root` (the volume root path), the relative
+///   `sub_path`, the symlink policy and the pinned root's `(st_dev, st_ino)`;
+///   the launcher re-opens the root beneath its `--volume-root` fd with
+///   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, checks that identity, opens
+///   `sub_path` beneath it under the same policy and binds from the pinned
+///   fd (`open_tree` + `move_mount`). A sibling container racing a symlink
+///   into a shared writable volume can therefore never redirect the bind
+///   outside `source_root`, also for launches pending across an rt restart.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping
+/// mounts, [`ErrorKind::Invalid`] for non-UTF-8 paths.
+pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
+    let verified = m.open_source()?;
+    drop(verified);
+    let root = m.root.as_ref().ok_or_else(|| {
+        err(
+            ErrorKind::Volume,
+            "mount volume root is not pinned",
+            &m.container_path,
+        )
+    })?;
+    let st = rustix::fs::fstat(root).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            "fstat pinned mount volume root",
+            &e.to_string(),
+        )
+    })?;
+    let source_root = m.host_path.to_str().ok_or_else(|| {
+        err(
+            ErrorKind::Invalid,
+            "mount host path is not UTF-8",
+            &m.host_path.to_string_lossy(),
+        )
+    })?;
+    Ok(MountSpec {
+        source_root: source_root.to_owned(),
+        sub_path: m.sub_path.clone(),
+        container_path: m.container_path.clone(),
+        read_only: m.read_only,
+        subpath_symlinks_beneath: m.atomic_writer,
+        root_identity: Some((st.st_dev, st.st_ino)),
+    })
+}
+
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
+/// Every bind mount becomes a [`MountSpec`] confinement contract through
+/// [`mount_spec`].
+///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for volume mounts (never silently dropped),
-/// [`ErrorKind::Invalid`] for unusable ids.
+/// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
+/// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
-    if !cfg.mounts.is_empty() {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "volume mounts",
-            "the rustkube-rt Phase-1 ContainerSpec has no mount table",
-        ));
+    let mut mounts = Vec::with_capacity(cfg.mounts.len());
+    for m in &cfg.mounts {
+        mounts.push(mount_spec(m)?);
     }
     let s = &cfg.security;
     let capabilities = if s.privileged {
@@ -504,6 +575,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_quota_us: cfg.resources.cpu_quota_us,
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
+        mounts,
     })
 }
 
@@ -534,18 +606,30 @@ pub fn container_info(s: &ContainerStatus) -> ContainerInfo {
         created_ns: s.created_ns,
         started_ns: s.started_ns,
         exit: s.exit.as_ref().map(container_exit),
+        logs_drained: s.logs_drained,
     }
 }
 
-/// Maps a runtime sandbox status.
+/// Maps a runtime sandbox status (without adapter-persisted handler metadata;
+/// `runtime_handler` is `None` / unknown provenance).
 #[must_use]
 pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
+    sandbox_info_with_handler(s, None)
+}
+
+/// Maps a runtime sandbox status together with its observed handler provenance.
+#[must_use]
+pub fn sandbox_info_with_handler(
+    s: &SandboxStatus,
+    runtime_handler: Option<String>,
+) -> SandboxInfo {
     SandboxInfo {
         pod_uid: s.spec.pod_uid.as_str().to_owned(),
         name: s.spec.name.clone(),
         namespace: s.spec.namespace.clone(),
         ready: s.state == SandboxState::Ready,
         created_ns: s.created_ns,
+        runtime_handler,
     }
 }
 
@@ -610,6 +694,57 @@ fn connect_err(socket: &Path, e: &io::Error) -> io::Error {
         io::ErrorKind::NotConnected,
         format!("connect {}: {e}", socket.display()),
     )
+}
+
+/// P0-2: per-mount flags of the writable container rootfs overlay. A
+/// non-privileged container keeps containerd's default `CAP_MKNOD`
+/// ([`rk_kubelet::lifecycle::DEFAULT_CAPS`]), so the image root must be
+/// `nodev`: a node created on it can never be opened. (`nosuid` is not
+/// forced: image set-id binaries are part of the OCI contract.) The
+/// launcher independently re-applies and verifies `MS_NODEV` on the
+/// container's own copy of this mount at every launch.
+pub const ROOTFS_OVERLAY_FLAGS: rustkube_oci::MountFlags = rustkube_oci::MountFlags::NODEV;
+
+/// `MS_REMOUNT | MS_BIND` flags that add `MS_NODEV` to a mount whose
+/// current per-mount flags are `inherited` ([`rk_mount::inherited_mount_flags`]
+/// of the pinned fd), never clearing an existing restriction (`ro`,
+/// `nosuid`, `noexec`, `nosymfollow`, the atime policy).
+#[must_use]
+pub fn nodev_remount_flags(inherited: rustkube_oci::MountFlags) -> rustkube_oci::MountFlags {
+    inherited | rustkube_oci::MountFlags::BIND | rustkube_oci::MountFlags::NODEV
+}
+
+/// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`. R4 P1-2: the
+/// remount flags come from the pinned fd via [`rk_mount::inherited_mount_flags`]
+/// so `MS_NOSYMFOLLOW` (and every other restriction) is kept.
+fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+    let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
+    let fd = rustix::fs::open(
+        merged,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_err("open rootfs", e))?;
+    let inherited = rk_mount::inherited_mount_flags(&fd)
+        .map_err(|e| rt_err("fstatvfs rootfs", &io::Error::other(e)))?;
+    if !inherited.contains(rustkube_oci::MountFlags::NODEV) {
+        let target = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
+        rustix::mount::mount_remount(target.as_str(), nodev_remount_flags(inherited), "")
+            .map_err(|e| io_err("remount rootfs nodev", e))?;
+    }
+    let now = rustix::fs::fstatvfs(&fd)
+        .map_err(|e| io_err("fstatvfs rootfs", e))?
+        .f_flag;
+    if !now.contains(StatVfsMountFlags::NODEV) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay is not ST_NODEV",
+        ));
+    }
+    Ok(())
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -762,6 +897,34 @@ impl Inner {
         self.cfg.state_dir.join("containers")
     }
 
+    fn sandbox_meta_dir(&self, uid: &PodUid) -> PathBuf {
+        self.cfg.state_dir.join("sandboxes").join(uid.as_str())
+    }
+
+    fn sandbox_handler_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join("runtime-handler")
+    }
+
+    /// Persists the runtime handler provenance for a newly created sandbox so
+    /// kubelet restarts can verify handler identity before adopting it.
+    fn write_sandbox_handler(&self, uid: &PodUid, handler: &str) -> Result<()> {
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        std::fs::write(self.sandbox_handler_path(uid), handler)
+            .map_err(|e| rt_err("write sandbox runtime handler", &e))
+    }
+
+    /// Reads persisted handler provenance for `uid`, returning `None` for
+    /// legacy sandboxes created without a recorded handler marker.
+    fn read_sandbox_handler(&self, uid: &PodUid) -> Option<String> {
+        std::fs::read_to_string(self.sandbox_handler_path(uid)).ok()
+    }
+
+    /// Removes persisted handler metadata for `uid` (best-effort idempotent).
+    fn remove_sandbox_handler(&self, uid: &PodUid) {
+        drop(std::fs::remove_dir_all(self.sandbox_meta_dir(uid)));
+    }
+
     /// Records the owning pod of a container's rootfs directory (written
     /// before anything is mounted, removed last on release).
     fn track_rootfs(&self, id: &ContainerId, pod: &PodUid) -> Result<()> {
@@ -893,11 +1056,22 @@ impl Inner {
         for d in [&upper, &work, &merged] {
             std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
         }
-        if !is_mount_point(&merged) {
-            let mounted = rustkube_oci::mount_overlayfs(layers, &upper, &work, &merged)
-                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+        if is_mount_point(&merged) {
+            // P0-2: a reused overlay (e.g. mounted by an older kubelet with
+            // empty flags) is tightened in place before every create.
+            ensure_rootfs_nodev(&merged)?;
+        } else {
+            let mounted = rustkube_oci::mount_overlayfs_with_options(
+                layers,
+                &upper,
+                &work,
+                &merged,
+                rustkube_oci::OverlayMountOptions::with_flags(ROOTFS_OVERLAY_FLAGS),
+            )
+            .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
             // Ownership passes to the container lifetime (released on remove).
             let _merged = mounted.disarm();
+            ensure_rootfs_nodev(&merged)?;
         }
         merged.into_os_string().into_string().map_err(|p| {
             err(
@@ -960,6 +1134,7 @@ impl Inner {
             .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_sandbox(uid));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove sandbox", &e))?;
+        self.remove_sandbox_handler(uid);
         // Listed containers *and* every rootfs still tracked on disk for the
         // pod: a release that failed on an earlier attempt (when the runtime
         // record was already gone) is retried until it succeeds.
@@ -1157,6 +1332,7 @@ impl Inner {
         if let Err(e) = self.release_pod_rootfs(uid, &[]) {
             first.get_or_insert(e);
         }
+        self.remove_sandbox_handler(uid);
         if let Some(root) = &self.cfg.pod_cgroup_root {
             // Relative to the PINNED root fd only: never the pathname.
             match pod_cgroup_name(uid) {
@@ -1343,10 +1519,20 @@ impl Drop for RtPodRuntime {
 
 impl PodRuntime for RtPodRuntime {
     async fn create_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        // Reject EVERY non-empty runtime handler unconditionally (even if
+        // listed in `supported_runtime_handlers`) until per-handler runtime
+        // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
+        let handler = cfg.runtime_handler.clone();
         self.blocking(move |i| {
-            let r = i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec));
-            tolerate(r, io::ErrorKind::AlreadyExists).map_err(|e| rt_err("create sandbox", &e))
+            let uid = spec.pod_uid.clone();
+            match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
+                Ok(()) => i.write_sandbox_handler(&uid, &handler),
+                // Do NOT overwrite provenance for an already-existing sandbox
+                // (e.g. a legacy sandbox created without handler metadata).
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(rt_err("create sandbox", &e)),
+            }
         })
         .await
     }
@@ -1389,7 +1575,14 @@ impl PodRuntime for RtPodRuntime {
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                .map(|v| v.iter().map(sandbox_info).collect())
+                .map(|v| {
+                    v.iter()
+                        .map(|s| {
+                            let h = i.read_sandbox_handler(&s.spec.pod_uid);
+                            sandbox_info_with_handler(s, h)
+                        })
+                        .collect()
+                })
                 .map_err(|e| rt_err("list sandboxes", &e))
         })
         .await
@@ -1496,6 +1689,41 @@ mod tests {
 
     use super::*;
 
+    /// P0-2: the writable rootfs overlay is mounted `nodev`, and a reused
+    /// overlay is remounted adding `MS_NODEV` while every existing
+    /// restriction (and the atime policy) is kept.
+    #[test]
+    fn rootfs_overlay_is_nodev_and_remount_never_widens() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        assert!(ROOTFS_OVERLAY_FLAGS.contains(M::NODEV));
+        let nodev = |have: S| nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        let f = nodev(S::empty());
+        assert_eq!(f, M::BIND | M::NODEV | M::STRICTATIME);
+        let f = nodev(S::RDONLY | S::NOSUID | S::NOEXEC | S::RELATIME);
+        assert_eq!(
+            f,
+            M::BIND | M::NODEV | M::RDONLY | M::NOSUID | M::NOEXEC | M::RELATIME
+        );
+        assert!(nodev(S::NOATIME).contains(M::NOATIME | M::NODEV));
+        assert!(!nodev(S::NOATIME).contains(M::STRICTATIME));
+    }
+
+    /// R4 P1-2: the reused-overlay `nodev` remount keeps `MS_NOSYMFOLLOW`
+    /// (`ST_NOSYMFOLLOW` on the pinned fd) instead of clearing it.
+    #[test]
+    fn rootfs_nodev_remount_preserves_nosymfollow() {
+        use rustix::fs::StatVfsMountFlags as S;
+        use rustkube_oci::MountFlags as M;
+        let have = rk_mount::ST_NOSYMFOLLOW | S::NOSUID | S::RELATIME;
+        let f = nodev_remount_flags(rk_mount::mount_flags_from_statvfs(have));
+        assert!(
+            f.contains(M::NOSYMFOLLOW | M::NOSUID | M::NODEV | M::BIND),
+            "{f:?}"
+        );
+        assert!(!f.contains(M::RDONLY));
+    }
+
     fn container_cfg() -> ContainerConfig {
         let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";
         ContainerConfig {
@@ -1552,9 +1780,10 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            atomic_writer: false,
         });
-        let e = container_spec(&cfg).expect_err("mounts");
-        assert_eq!(e.kind(), ErrorKind::Unsupported, "mounts fail closed");
+        let e = container_spec(&cfg).expect_err("unpinned mount");
+        assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
 
         cfg.mounts.clear();
         cfg.id = "../escape".to_owned();
@@ -1603,8 +1832,10 @@ mod tests {
             }),
             log_path: String::new(),
             log_incomplete: false,
+            logs_drained: Some(true),
         };
         let info = container_info(&st);
+        assert_eq!(info.logs_drained, Some(true));
         assert_eq!(info.attempt, 3);
         assert_eq!(info.state, ContainerRunState::Exited);
         let exit = info.exit.expect("exit");
@@ -2139,5 +2370,71 @@ mod tests {
         let [out, _] = got.streams;
         assert_eq!(out, b"partial");
         assert!(child.wait().is_ok());
+    }
+
+    /// R4 P1-3: `rustkube-kubelet-rt` rejects EVERY non-default runtime
+    /// handler (both in `sandbox_spec` and `RtPodRuntime::create_sandbox`,
+    /// even when listed in `supported_runtime_handlers`) rather than silently
+    /// dropping the handler and starting on the default sandbox.
+    #[tokio::test]
+    async fn non_default_runtime_handler_is_rejected_even_when_configured() {
+        let cfg = SandboxConfig {
+            pod_uid: "pod-handler-reject".to_owned(),
+            name: "app".to_owned(),
+            namespace: "default".to_owned(),
+            runtime_handler: "runsc".to_owned(),
+            ..SandboxConfig::default()
+        };
+        let spec_err = sandbox_spec(&cfg).expect_err("sandbox_spec must reject non-empty handler");
+        assert_eq!(spec_err.kind(), ErrorKind::Unsupported);
+        assert!(spec_err.detail().contains("runsc"), "{}", spec_err.detail());
+
+        let dir = std::env::temp_dir().join(format!("rk-rt-handler-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut supported = std::collections::BTreeSet::new();
+        supported.insert("runsc".to_owned());
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            supported_runtime_handlers: supported,
+            ..RtRuntimeConfig::default()
+        });
+        let rt_err = rt
+            .create_sandbox(&cfg)
+            .await
+            .expect_err("create_sandbox must reject non-empty handler even if configured");
+        assert_eq!(rt_err.kind(), ErrorKind::Unsupported);
+        assert!(rt_err.detail().contains("runsc"), "{}", rt_err.detail());
+
+        // Empty (default) handler is accepted by `sandbox_spec`.
+        let default_cfg = SandboxConfig {
+            runtime_handler: String::new(),
+            ..cfg
+        };
+        assert!(sandbox_spec(&default_cfg).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R4 P1-4: handler provenance persists per sandbox under `state_dir`,
+    /// returns `None` for legacy sandboxes without a marker, and is cleaned up
+    /// on removal.
+    #[test]
+    fn sandbox_handler_provenance_round_trips_and_defaults_to_none_for_legacy() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-prov-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let legacy_uid = PodUid::new("pod-legacy").expect("uid");
+        assert_eq!(rt.inner.read_sandbox_handler(&legacy_uid), None);
+
+        let uid = PodUid::new("pod-tracked").expect("uid");
+        rt.inner.write_sandbox_handler(&uid, "").expect("write");
+        assert_eq!(rt.inner.read_sandbox_handler(&uid), Some(String::new()));
+        rt.inner.remove_sandbox_handler(&uid);
+        assert_eq!(rt.inner.read_sandbox_handler(&uid), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -27,10 +27,11 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use rk_apiserver::TlsConfig;
 use rk_authn::{
-    AdminKubeconfig, AuthenticatorChain, BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle,
-    Clock as _, ClusterCa, LeafCertSpec, ServiceAccountTokenAuthenticator, SigningKey,
-    SigningKeyRing, SystemClock, X509Authenticator, decode_pem_all, decode_pem_single_secret,
-    parse_certificate, write_public_file_atomic, write_secret_file_atomic,
+    AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
+    CaBootstrapConfig, CaBundle, Clock as _, ClusterCa, LeafCertSpec,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
+    decode_pem_all, decode_pem_single_secret, parse_certificate, write_public_file_atomic,
+    write_secret_file_atomic,
 };
 use rk_client_api::GROUP_SYSTEM_MASTERS;
 use rk_informer::ShutdownSignal;
@@ -468,8 +469,10 @@ impl ClusterPki {
     }
 
     /// Builds the full [`AuthenticatorChain`]:
-    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token, with
-    /// **anonymous authentication disabled** (401 Unauthorized).
+    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token,
+    /// **anonymous denied by default** (`.with_allow_anonymous(false)`).
+    /// Callers such as `SingleNodeServer` opt in explicitly via
+    /// [`AuthenticatorChain::with_allow_anonymous`].
     ///
     /// # Errors
     /// [`ServerError`] if authenticator initialization fails.
@@ -488,16 +491,41 @@ impl ClusterPki {
         &self,
         sa_auth: Arc<ServiceAccountTokenAuthenticator>,
     ) -> Result<AuthenticatorChain, ServerError> {
+        self.authenticator_chain_with_tokens(sa_auth, Vec::new())
+    }
+
+    /// [`Self::authenticator_chain_with_sa`] additionally accepting the
+    /// `<id>.<secret>` kubelet TLS-bootstrap `tokens` (group
+    /// `system:bootstrappers`; agent-join mode).
+    ///
+    /// # Errors
+    /// [`ServerError`] on an invalid CA bundle or malformed bootstrap token.
+    pub fn authenticator_chain_with_tokens(
+        &self,
+        sa_auth: Arc<ServiceAccountTokenAuthenticator>,
+        tokens: Vec<BootstrapToken>,
+    ) -> Result<AuthenticatorChain, ServerError> {
         let ca_bundle = CaBundle::from_single_der(self.ca.cert_der())
             .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
         let x509 = Arc::new(X509Authenticator::new(ca_bundle));
-        let bootstrap = Arc::new(BootstrapTokenAuthenticator::default());
+        let bootstrap = Arc::new(BootstrapTokenAuthenticator::new(tokens));
 
         Ok(AuthenticatorChain::new()
             .with_x509(x509)
             .with_service_account(sa_auth)
             .with_bootstrap(bootstrap)
             .with_allow_anonymous(false))
+    }
+
+    /// An independent handle on the cluster CA (for the in-process kubelet
+    /// CSR signer).
+    ///
+    /// # Errors
+    /// [`ServerError`] if the CA material fails to reload.
+    pub fn signing_ca(&self) -> Result<Arc<ClusterCa>, ServerError> {
+        ClusterCa::from_pem(self.ca.cert_pem(), self.ca.key_pem())
+            .map(Arc::new)
+            .map_err(|e| err_pki(format!("reload cluster CA: {e}")))
     }
 
     /// Renders an [`AdminKubeconfig`] pointing at `server_url` with embedded CA
@@ -595,6 +623,36 @@ impl ClusterPki {
         self.ca
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign client cert for {common_name:?}: {e}")))
+    }
+
+    /// Signs a serving certificate for this node's kubelet endpoint under the
+    /// cluster CA (`CN=system:node:<node-name>`; SANs: the node name and,
+    /// unless unspecified, the node IP the API server dials). It is issued
+    /// anew on every start and never written to disk.
+    ///
+    /// # Errors
+    /// [`ServerError`] if signing fails.
+    pub fn issue_kubelet_serving_cert(
+        &self,
+        node_name: &str,
+        node_ip: IpAddr,
+    ) -> Result<rk_authn::SignedCertificate, ServerError> {
+        let ips = if node_ip.is_unspecified() {
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ]
+        } else {
+            vec![node_ip]
+        };
+        let spec = LeafCertSpec::server(
+            format!("system:node:{node_name}"),
+            vec![node_name.to_owned()],
+            ips,
+        );
+        self.ca
+            .sign_leaf(&spec, &SystemClock)
+            .map_err(|e| err_pki(format!("sign kubelet serving cert for {node_name:?}: {e}")))
     }
 }
 
@@ -722,6 +780,12 @@ fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
     }
     if !config.node_ip.is_unspecified() && !ips.contains(&config.node_ip) {
         ips.push(config.node_ip);
+    }
+    if let Some(ep_ip) = config.kubernetes_endpoint_ip() {
+        let ip = IpAddr::V4(ep_ip);
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
     }
     if let Some(adv) = &config.advertise_host {
         let stripped = adv.trim_start_matches('[').trim_end_matches(']');

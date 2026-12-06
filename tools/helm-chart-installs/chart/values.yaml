@@ -1,0 +1,45 @@
+# Values of the RustKube `helm-chart-installs` gate chart (tools/helm-chart-installs).
+
+# Small public image, pinned by tag AND multi-arch index digest (verified by the
+# gate driver before every run; the same pinning style as the CoreDNS gate).
+image: registry.k8s.io/e2e-test-images/busybox:1.37.0-1@sha256:0ffbe172f8d245c83f285c6992b452c53d085661e03ddfd3b484332026e6c8bb
+
+# Payload the backend serves and the frontend fetches through the backend
+# Service. Changing it changes the ConfigMap and (through the pod template
+# checksum annotation) rolls both Deployments.
+message: v1
+
+# Shared secret (Secret -> env of both workloads). It is the first path
+# segment of the URL the backend serves, so the frontend only gets an answer
+# when both pods received the same Secret value. URL-safe characters only.
+token: rk-two-tier-token
+
+# DNS suffix of the cluster (`--cluster-domain`).
+clusterDomain: cluster.local
+
+replicas:
+  backend: 1
+  frontend: 1
+
+probe:
+  # Kubelet-side lower bound for readiness: no probe runs earlier.
+  initialDelaySeconds: 2
+  periodSeconds: 1
+  timeoutSeconds: 3
+
+backend:
+  port: 8080
+  # The backend sleeps this long before it starts listening, so readiness
+  # (its own, and the frontend's, which depends on it) takes a measurable time.
+  startupDelaySeconds: 5
+  # `false` keeps the backend from ever listening: neither Deployment can
+  # become Available, which is how the gate proves `--wait` really waits.
+  serve: true
+
+frontend:
+  port: 8080
+
+# Optional pod nodeSelector for both workloads (empty: schedule anywhere).
+nodeSelector: {}
+
+terminationGracePeriodSeconds: 2

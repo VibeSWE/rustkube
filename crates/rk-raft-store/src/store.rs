@@ -704,6 +704,8 @@ impl RaftStore {
         &self,
         req: BatchTxnRequest,
     ) -> core::result::Result<BatchTxnResponse, StoreError> {
+        // Compare-only results are already re-inserted by the writer
+        // (`raft::align_check_results`).
         let r = self.submit_blocking(Proposal::Batch(req))?;
         as_batch(r).ok_or(StoreError::UncertainWrite)
     }
@@ -768,6 +770,10 @@ impl KvStore for RaftStore {
         self.shared.mvcc.current_revision()
     }
 
+    fn watch_progress_revision(&self) -> Revision {
+        self.shared.mvcc.watch_notified_revision()
+    }
+
     fn compacted_revision(&self) -> Revision {
         self.shared.mvcc.compacted_revision()
     }
@@ -819,6 +825,9 @@ impl KvStore for RaftStore {
         &self,
         req: BatchTxnRequest,
     ) -> impl Future<Output = core::result::Result<BatchTxnResponse, StoreError>> + Send {
+        // Compare-only ops are planned away (never in the durable entry);
+        // the writer re-inserts their results in input order
+        // (`raft::align_check_results`).
         self.submit(Proposal::Batch(req), as_batch)
     }
 
@@ -841,6 +850,34 @@ impl KvStore for RaftStore {
     fn watch_list(&self, prefix: &[u8]) -> core::result::Result<MvccWatch, StoreError> {
         self.fence()?;
         self.shared.mvcc.watch_list(prefix)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.fence()?;
+        self.shared.mvcc.subscribe_prefixes(prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.fence()?;
+        self.shared.mvcc.watch_list_prefixes(prefixes)
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.fence()?;
+        self.shared
+            .mvcc
+            .subscribe_prefixes_from_or_future(prefixes, from_rev)
     }
 }
 
@@ -1855,6 +1892,56 @@ mod tests {
         stopper.join().unwrap();
         assert!(dropped_rx.recv().unwrap(), "checkpoint finished first");
         assert!(block(ckpt).is_ok());
+    }
+
+    #[test]
+    fn batch_txn_check_ops_fence_without_writing_and_survive_replay() {
+        use rk_store_api::{BatchOp, CHECK_IN_TXN, ExpectRev, WriteOp};
+        let store = mem_store(RaftConfig::default());
+        let fence = match store.txn_blocking(TxnRequest::put("/c/crd", "v")).unwrap() {
+            TxnOutcome::Committed { rev, .. } => rev,
+            o => panic!("unexpected {o:?}"),
+        };
+        let head = store.current_revision();
+        let e = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![
+                BatchOp::check("/c/crd", ExpectRev::Exact(Revision(fence.get() + 1))),
+                BatchOp::put("/c/o", "x").with_expect(ExpectRev::Absent),
+            ]))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            StoreError::Conflict {
+                current: Some(fence)
+            }
+        );
+        assert_eq!(store.current_revision(), head);
+        // Async and blocking paths both answer one result per input op.
+        let ok = block(store.batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::check("/c/crd", ExpectRev::Exact(fence)),
+            BatchOp::put("/c/o", "x").with_expect(ExpectRev::Absent),
+            BatchOp::delete("/c/none"),
+        ])))
+        .unwrap();
+        assert!(ok.mutated);
+        let m: Vec<bool> = ok.results.iter().map(|r| r.mutated).collect();
+        assert_eq!(m, [false, true, false]);
+        let crd = block(store.get(b"/c/crd", None)).unwrap().0.unwrap();
+        assert_eq!(crd.mod_rev, fence);
+        let only = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![BatchOp::check(
+                "/c/crd",
+                ExpectRev::Exact(fence),
+            )]))
+            .unwrap();
+        assert!(!only.mutated);
+        assert_eq!(only.results.len(), 1);
+        let mut t = TxnRequest::put("/c/crd", "v");
+        t.op = WriteOp::Check;
+        assert_eq!(
+            store.txn_blocking(t),
+            Err(StoreError::Transient(CHECK_IN_TXN))
+        );
     }
 
     #[test]

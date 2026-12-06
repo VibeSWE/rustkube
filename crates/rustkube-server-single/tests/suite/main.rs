@@ -9,6 +9,8 @@
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
+mod admission_n4_w5;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -45,11 +47,11 @@ use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
     BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPhaseGate, BootstrapPlan,
     CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_UPGRADE_PENDING,
-    MARKER_V2_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
-    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
-    encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
-    node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
-    serviceaccount_controller_identity,
+    MARKER_V2_COMPLETE, MARKER_V3_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON,
+    RBAC_UNHEALTHY_DENY_REASON, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
+    bootstrap_identity, encode_legacy_bootstrap_marker, load_rbac_from_store_consistent,
+    load_rbac_snapshot_from_store, node_controller_identity, parse_bootstrap_marker,
+    r1_service_account_rules, rbac_syncer_identity, serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
@@ -61,6 +63,10 @@ use rustkube_server_single::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
+
+mod rbac_migration;
+mod served_r2;
+mod served_surface;
 
 macro_rules! test_obj {
     ($name:ident, $inner:ty, $group:expr, $version:expr, $resource:expr, $kind:expr, $ns:expr) => {
@@ -204,6 +210,9 @@ fn sample_pod(namespace: &str, name: &str) -> PodObj {
             ..ObjectMeta::default()
         },
         spec: PodSpec {
+            // `ServerConfig::for_tests` disables `RootCaPublisher` (`enable_controllers: false`),
+            // so hermetic controller-less pod tests opt out of projected `kube-root-ca.crt` mounts.
+            automount_service_account_token: Some(false),
             containers: Some(vec![Container {
                 name: "app".to_owned(),
                 image: "busybox:1.36".to_owned(),
@@ -285,6 +294,29 @@ async fn raw_https_request(
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
+/// Like [`raw_https_request`], sending `body`.
+async fn raw_https_request_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+    body: Bytes,
+) -> Result<(u16, String), String> {
+    let (status, _headers, body) = raw_https_exchange_body(
+        addr,
+        method,
+        path,
+        ca_pem,
+        client_cert_pem,
+        extra_headers,
+        body,
+    )
+    .await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
 /// Like [`raw_https_request`], returning the response headers and raw body bytes.
 async fn raw_https_exchange(
     addr: SocketAddr,
@@ -293,6 +325,28 @@ async fn raw_https_exchange(
     ca_pem: &str,
     client_cert_pem: Option<(&str, &str)>,
     extra_headers: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
+    raw_https_exchange_body(
+        addr,
+        method,
+        path,
+        ca_pem,
+        client_cert_pem,
+        extra_headers,
+        Bytes::new(),
+    )
+    .await
+}
+
+/// [`raw_https_exchange`] with a request body.
+async fn raw_https_exchange_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+    body: Bytes,
 ) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
     let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
     let mut roots = rustls::RootCertStore::empty();
@@ -348,7 +402,7 @@ async fn raw_https_exchange(
         req_b = req_b.header(*k, *v);
     }
     let req = req_b
-        .body(Empty::<Bytes>::new())
+        .body(http_body_util::Full::new(body))
         .map_err(|e| e.to_string())?;
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
@@ -365,6 +419,27 @@ async fn raw_https_exchange(
 async fn raw_https_post_json(
     addr: SocketAddr,
     path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    body: &str,
+) -> (u16, String) {
+    raw_https_http1_write(
+        addr,
+        "POST",
+        path,
+        "application/json",
+        ca_pem,
+        client_cert_pem,
+        body,
+    )
+    .await
+}
+
+async fn raw_https_http1_write(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
     ca_pem: &str,
     client_cert_pem: Option<(&str, &str)>,
     body: &str,
@@ -410,11 +485,11 @@ async fn raw_https_post_json(
         let _ignored = conn.await;
     });
     let req = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{}", addr.port()))
         .header("accept", "application/json")
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -483,19 +558,37 @@ async fn boot_to_ready_under_two_seconds() {
         "boot-to-Ready + Lease took {total_boot:?} (must be < 2.0s)"
     );
 
-    // Verify HTTPS /healthz, /livez, /readyz, /metrics with admin mTLS cert AND anonymous 401.
+    // Verify HTTPS /healthz, /livez, /readyz, /version, /metrics with admin mTLS cert,
+    // anonymous probes 200, anonymous API 403, and invalid bearer token 401.
     let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
     let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
 
     let (anon_code, _) =
         raw_https_get(handle.local_addr(), "/api/v1/nodes", &kc.ca_cert_pem, None).await;
     assert_eq!(
-        anon_code, 401,
-        "anonymous HTTPS requests must be denied with 401"
+        anon_code, 403,
+        "anonymous HTTPS API requests must be authenticated as system:anonymous and denied by RBAC with 403"
+    );
+    let (bad_tok_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/nodes",
+        &kc.ca_cert_pem,
+        None,
+        &[("authorization", "Bearer invalid.token.here")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bad_tok_code, 401,
+        "invalid bearer token must fail closed with 401"
     );
 
     let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
     for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 200, "anonymous {ep} should return 200");
+        assert_eq!(body, "ok", "anonymous {ep} body");
         let (code, body) = raw_https_get(handle.local_addr(), ep, &kc.ca_cert_pem, creds).await;
         assert_eq!(code, 200, "{ep} should return 200");
         assert_eq!(body, "ok", "{ep} body");
@@ -571,7 +664,7 @@ async fn bootstrap_objects_and_admin_kubeconfig() {
             .await
             .unwrap();
         assert_eq!(sa.0.metadata.name, "default");
-        assert_eq!(sa.0.automount_service_account_token, Some(false));
+        assert_eq!(sa.0.automount_service_account_token, None);
     }
 
     // Verify `default/kubernetes` Service has ClusterIP 10.96.0.1:443 -> <apiserver-port>.
@@ -2007,8 +2100,20 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         .unwrap();
     let alice_creds = Some((alice.cert_pem.as_str(), alice.key_pem.as_str()));
 
-    let (code_401, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
+    let (code_401, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/nodes",
+        &ca_pem,
+        None,
+        &[("authorization", "Bearer invalid.token.here")],
+    )
+    .await
+    .unwrap();
     assert_eq!(code_401, 401);
+
+    let (anon_403, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
+    assert_eq!(anon_403, 403);
 
     let (code_405, _) = raw_https_request(
         handle.local_addr(),
@@ -2049,11 +2154,19 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
 
     let records = handle.audit().snapshot();
     assert!(
-        records.iter().any(|r| r.username == "system:anonymous"
+        records.iter().any(|r| r.username.is_empty()
+            && r.groups.is_empty()
             && r.path == "/api/v1/nodes"
             && r.decision == AuditDecision::NotEvaluated
             && r.status_code == 401),
-        "anonymous 401 must be audited"
+        "invalid-credential 401 must be audited with empty user and groups"
+    );
+    assert!(
+        records.iter().any(|r| r.username == "system:anonymous"
+            && r.path == "/api/v1/nodes"
+            && r.decision == AuditDecision::Deny
+            && r.status_code == 403),
+        "anonymous RBAC-denied 403 must be audited"
     );
     assert!(
         records.iter().any(|r| r.path == "/metrics"
@@ -2072,9 +2185,9 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         records
             .iter()
             .any(|r| r.path == "/api/v1/namespaces/default/configmaps"
-                && r.decision == AuditDecision::NotEvaluated
+                && r.decision == AuditDecision::Allow
                 && r.status_code == 413),
-        "oversized-body 413 must be audited"
+        "oversized-body 413 must be audited after route authorization"
     );
     assert!(
         records.iter().any(|r| r.username == "system:apiserver"
@@ -2669,8 +2782,8 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     let marker_entry = marker_entry.expect("server-private internal bootstrap marker must exist");
     assert_eq!(
         marker_entry.value.as_ref(),
-        MARKER_V2_COMPLETE,
-        "completed (interrupted-first-boot recovery) bootstrap must commit `v2-complete`"
+        MARKER_V3_COMPLETE,
+        "completed (interrupted-first-boot recovery) bootstrap must commit `v3-complete`"
     );
     // Must NOT store the bootstrap marker as a normal kube-system ConfigMap.
     let cm_err = remote1
@@ -2965,7 +3078,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .unwrap();
     assert_eq!(
         marker4_entry.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec())
+        Some(MARKER_V3_COMPLETE.to_vec())
     );
     handle4.shutdown().await.unwrap();
 }
@@ -2978,8 +3091,21 @@ fn r4_p1_1_bootstrap_marker_and_plan_contract() {
         BootstrapMarker::InProgress
     );
     assert_eq!(
-        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        parse_bootstrap_marker(MARKER_V3_COMPLETE),
         BootstrapMarker::Complete
+    );
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        BootstrapMarker::CompleteV2
+    );
+    assert_eq!(
+        parse_bootstrap_marker(&encode_legacy_bootstrap_marker(2)),
+        BootstrapMarker::CompleteV2,
+        "legacy `bootstrap-version=2` still needs the v3 migration"
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::CompleteV2), 40),
+        BootstrapPlan::MigrateV3
     );
     assert_eq!(
         parse_bootstrap_marker(&encode_legacy_bootstrap_marker(CURRENT_BOOTSTRAP_VERSION)),
@@ -3654,7 +3780,11 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             assert!(
                 !matches!(
                     base,
-                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                    "secrets"
+                        | "configmaps"
+                        | "persistentvolumeclaims"
+                        | "persistentvolumes"
+                        | "serviceaccounts"
                 ),
                 "ClusterRole/system:node must not retain {r:?}"
             );
@@ -3729,6 +3859,62 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
     }
 
     let node_ctx = RequestContext::new(Identity::node("pvc-node").unwrap());
+
+    // ServiceAccounts are graph-scoped for the local node too (Astra 6.2 R1
+    // P1-6): only the ServiceAccount its own Pod runs as is readable.
+    remote
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unreferenced-sa".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lb.get_typed::<SaObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-sa",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "the local node must not read a ServiceAccount none of its Pods uses"
+    );
+    let consumer_sa = remote
+        .get_typed::<PodObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "pvc-consumer",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .spec
+        .service_account_name;
+    assert_eq!(
+        consumer_sa, "default",
+        "ServiceAccount admission defaults it"
+    );
+    lb.get_typed::<SaObj>(
+        &node_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "default",
+        &GetOptions::default(),
+    )
+    .await
+    .unwrap();
+
     let unref_ref = ObjectRef::new(
         PvcObj::gvr(),
         NamespaceScope::Namespaced("default".to_owned()),
@@ -4849,7 +5035,155 @@ async fn r5_p1_1_pre_marker_narrows_persisted_system_node_without_restoring_revo
         .get(KEY_BOOTSTRAP_MARKER, None)
         .await
         .unwrap();
-    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V2_COMPLETE);
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
+    handle2.shutdown().await.unwrap();
+}
+
+/// [agent-join R2 P1-4] A store whose bootstrap completed under R1
+/// (`v2-complete`) still carries the R1 default `ClusterRole/system:node`
+/// rules granting `get` on EVERY ServiceAccount. Booting it runs the
+/// versioned v3 migration: exactly those rules are removed in place
+/// (an unrelated admin edit survives), `v3-complete` is committed, and the
+/// node's `GET` of an unrelated ServiceAccount is `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts() {
+    let dir = TempDir::new().unwrap();
+    let node = "mig-node";
+    let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &SaObj(ServiceAccount {
+                metadata: ObjectMeta {
+                    name: "unrelated".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let node_cert = handle1
+        .pki()
+        .issue_client_cert(
+            &format!("system:node:{node}"),
+            vec!["system:nodes".to_owned(), "system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let ca = handle1.pki().ca_cert_pem().to_owned();
+    let creds = (node_cert.cert_pem.clone(), node_cert.key_pem.to_string());
+    let sa_path = "/api/v1/namespaces/default/serviceaccounts/unrelated";
+    let (code, body) = raw_https_get(
+        handle1.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(code, 403, "a fresh v3 store never grants it: {body}");
+
+    // Recreate the R1 state: the R1 default ServiceAccount rules plus an
+    // unrelated admin edit, under the R1 `v2-complete` marker.
+    let admin_edit = rk_api_rbac::PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rules = node_cr.0.rules.get_or_insert_with(Vec::new);
+    rules.extend(r1_service_account_rules());
+    rules.push(admin_edit.clone());
+    let r1_rules = rules.clone();
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let addr1 = handle1.local_addr();
+    wait_until("R1 system:node grants the unrelated SA", || {
+        let (ca, creds) = (ca.clone(), creds.clone());
+        async move {
+            raw_https_get(addr1, sa_path, &ca, Some((&creds.0, &creds.1)))
+                .await
+                .0
+                == 200
+        }
+    })
+    .await;
+    handle1
+        .store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            MARKER_V2_COMPLETE.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_rbac_from_store_consistent(handle1.store())
+            .await
+            .unwrap()
+            .1,
+        BootstrapPlan::MigrateV3
+    );
+    handle1.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let (code, body) = raw_https_get(
+        handle2.local_addr(),
+        sa_path,
+        &ca,
+        Some((&creds.0, &creds.1)),
+    )
+    .await;
+    assert_eq!(
+        code, 403,
+        "migrated store must deny the unrelated SA: {body}"
+    );
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let migrated = remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .rules
+        .unwrap_or_default();
+    for r1 in r1_service_account_rules() {
+        assert!(!migrated.contains(&r1), "R1 rule {r1:?} must be removed");
+    }
+    assert!(migrated.contains(&admin_edit), "unrelated admin edit kept");
+    let expected: Vec<_> = r1_rules
+        .into_iter()
+        .filter(|r| !r1_service_account_rules().contains(r))
+        .collect();
+    assert_eq!(migrated, expected, "only the R1 rules are removed");
+    let (marker, _) = handle2
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V3_COMPLETE);
     handle2.shutdown().await.unwrap();
 }
 
@@ -5819,7 +6153,7 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
             async move {
                 matches!(
                     store.get(KEY_BOOTSTRAP_MARKER, None).await,
-                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V2_COMPLETE
+                    Ok((Some(e), _)) if e.value.as_ref() == MARKER_V3_COMPLETE
                 )
             }
         },
@@ -6049,8 +6383,8 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
     let marker = store.get(KEY_BOOTSTRAP_MARKER, None).await.unwrap().0;
     assert_eq!(
         marker.map(|e| e.value.to_vec()),
-        Some(MARKER_V2_COMPLETE.to_vec()),
-        "UpgradePreMarker bootstrap converges to v2-complete"
+        Some(MARKER_V3_COMPLETE.to_vec()),
+        "UpgradePreMarker bootstrap converges to v3-complete"
     );
     let (cache, _) = load_rbac_from_store_consistent(&store).await.unwrap();
     let mut rbac_after = Vec::new();
@@ -6688,4 +7022,6098 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
         weak_pipeline.upgrade().is_none(),
         "external ApiPipeline must be completely dropped after SingleNodeServer shutdown"
     );
+}
+
+/// coredns-stock R1 P1-4: a cluster bootstrapped by an older server
+/// (`v2-complete`, no `system:rk-controller-manager` RBAC, no migration
+/// marker) receives the controller-manager ClusterRole + ClusterRoleBinding
+/// exactly once on upgrade (`MigrateV3` plan, which also commits
+/// `v3-complete`); an admin who later deletes them keeps that decision
+/// across restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_4_v2_complete_store_gets_controller_manager_rbac_once() {
+    Box::pin(controller_manager_rbac_is_granted_once_on_upgrade_from(
+        MARKER_V2_COMPLETE,
+    ))
+    .await;
+}
+
+/// Same guarantee for a store bootstrapped by the agent-join release:
+/// already `v3-complete` (`Steady` plan), but still without the
+/// controller-manager RBAC and its migration marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_v3_complete_store_gets_controller_manager_rbac_once() {
+    Box::pin(controller_manager_rbac_is_granted_once_on_upgrade_from(
+        MARKER_V3_COMPLETE,
+    ))
+    .await;
+}
+
+/// Whether the controller-manager ClusterRole / ClusterRoleBinding exist.
+async fn controller_manager_rbac_exists(remote: &RemoteClient) -> (bool, bool) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER;
+    let ctx = RequestContext::new(Identity::apiserver());
+    let cr = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    let crb = remote
+        .get_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .is_ok();
+    (cr, crb)
+}
+
+/// Deletes the controller-manager ClusterRoleBinding and ClusterRole.
+async fn delete_controller_manager_rbac(remote: &RemoteClient) {
+    use rustkube_server_single::authz::ROLE_CONTROLLER_MANAGER;
+    let ctx = RequestContext::new(Identity::apiserver());
+    remote
+        .delete_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The raw value stored at `key`, if any.
+async fn stored_value(store: &RaftStore, key: &[u8]) -> Option<Vec<u8>> {
+    let (entry, _) = store.get(key, None).await.unwrap();
+    entry.map(|e| e.value.to_vec())
+}
+
+/// The stored `(bootstrap marker, RBAC migration marker)` pair.
+async fn bootstrap_and_migration_markers(store: &RaftStore) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    use rustkube_server_single::authz::KEY_RBAC_MIGRATION_MARKER;
+    (
+        stored_value(store, KEY_BOOTSTRAP_MARKER).await,
+        stored_value(store, KEY_RBAC_MIGRATION_MARKER).await,
+    )
+}
+
+/// Boots fresh, rewinds the store to a pre-upgrade one carrying
+/// `pre_upgrade_marker` (no controller-manager RBAC, no migration marker),
+/// then checks the grant happens exactly once across restarts.
+async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
+    pre_upgrade_marker: &'static [u8],
+) {
+    use rustkube_server_single::authz::KEY_RBAC_MIGRATION_MARKER;
+    use rustkube_server_single::rbac_migration::latest_marker;
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let upgraded = (
+        Some(MARKER_V3_COMPLETE.to_vec()),
+        Some(latest_marker().to_vec()),
+    );
+
+    // 1. Fresh boot: full bootstrap creates both, records the migration and
+    //    commits the current bootstrap marker.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(controller_manager_rbac_exists(&remote).await, (true, true));
+    assert_eq!(bootstrap_and_migration_markers(h.store()).await, upgraded);
+
+    // 2. Turn it into a pre-upgrade store: no controller-manager RBAC, no
+    //    migration marker, and the older release's bootstrap marker.
+    delete_controller_manager_rbac(&remote).await;
+    h.store()
+        .txn(TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None))
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            pre_upgrade_marker.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // 3. Upgrade boot (`MigrateV3` or `Steady` plan): granted once, both
+    //    markers committed.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert_eq!(
+        controller_manager_rbac_exists(&remote).await,
+        (true, true),
+        "upgrade of an older store must grant the controller-manager RBAC"
+    );
+    assert_eq!(bootstrap_and_migration_markers(h.store()).await, upgraded);
+
+    // 4. Admin revokes both; the next restarts never recreate them.
+    delete_controller_manager_rbac(&remote).await;
+    h.shutdown().await.unwrap();
+    for _ in 0..2 {
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(
+            controller_manager_rbac_exists(&remote).await,
+            (false, false),
+            "admin-revoked controller-manager RBAC must never be recreated"
+        );
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// coredns-stock R1 P1-6: with the in-process controller manager running,
+/// exactly one controller (the server's own) creates `default`
+/// ServiceAccounts, so every new namespace consistently gets the configured
+/// `automountServiceAccountToken: false` opt-out — never a racing default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p1_6_single_default_sa_owner_applies_automount_policy() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    cfg.automount_default_sa_token = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let names: Vec<String> = (0..12).map(|i| format!("sa-owner-{i}")).collect();
+    for n in &names {
+        let ns = NsObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: n.clone(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        });
+        remote
+            .create_typed(&ctx, &ns, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut uids = BTreeMap::new();
+    for n in &names {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sa = loop {
+            if let Ok(sa) = remote
+                .get_typed::<SaObj>(
+                    &ctx,
+                    NamespaceScope::Namespaced(n.clone()),
+                    "default",
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                break sa;
+            }
+            assert!(Instant::now() < deadline, "{n}: default SA never created");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            sa.0.automount_service_account_token,
+            Some(false),
+            "{n}: default SA must carry the configured automount opt-out"
+        );
+        uids.insert(n.clone(), sa.0.metadata.uid.clone());
+    }
+    // No second creator: the objects stay exactly as created.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for n in &names {
+        let sa = remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced(n.clone()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sa.0.automount_service_account_token, Some(false), "{n}");
+        assert_eq!(uids.get(n), Some(&sa.0.metadata.uid), "{n}: recreated");
+    }
+    handle.shutdown().await.unwrap();
+}
+
+/// R1 P2 + A7: `Endpoints/default/kubernetes` and `EndpointSlice/default/kubernetes`
+/// advertise `--node-ip` while the wildcard listener is reachable on it; on a
+/// loopback-only restart the stale unreachable `--node-ip` is replaced (never kept),
+/// while both `Endpoints` and `EndpointSlice` remain present (matching upstream
+/// `ResolveBindAddress` / `EndpointsAdapter`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
+    use rk_proxy::EndpointSliceResource;
+    let dir = TempDir::new().unwrap();
+    let cfg = |wildcard: bool| {
+        let mut c = durable_cfg(dir.path(), "slice-node");
+        c.node_ip = "192.0.2.10".parse().unwrap();
+        if wildcard {
+            c.bind_addr = "0.0.0.0:0".parse().unwrap();
+        }
+        c
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+    let get = |remote: RemoteClient| {
+        let ctx = ctx.clone();
+        async move {
+            remote
+                .get_typed::<EndpointSliceResource>(
+                    &ctx,
+                    NamespaceScope::Namespaced("default".to_owned()),
+                    "kubernetes",
+                    &GetOptions::default(),
+                )
+                .await
+        }
+    };
+
+    // Wildcard listener: reachable on the node IP -> advertised in both Endpoints and EndpointSlice.
+    let h = SingleNodeServer::start(cfg(true)).await.unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let slice = get(remote).await.expect("slice published").0;
+    let addrs: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flatten()
+        .flat_map(|e| e.addresses.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(addrs, ["192.0.2.10"]);
+    let (ep_status, ep_body) = raw_https_get(
+        h.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+    )
+    .await;
+    assert_eq!(ep_status, 200, "Endpoints/default/kubernetes: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert_eq!(
+        ep_json["metadata"]["labels"]["endpointslice.kubernetes.io/skip-mirror"],
+        "true"
+    );
+    assert_eq!(ep_json["subsets"][0]["addresses"][0]["ip"], "192.0.2.10");
+    h.shutdown().await.unwrap();
+
+    // Loopback-only restart: no reachable non-loopback IPv4 listener exists ->
+    // stale `--node-ip` (192.0.2.10) is cleared and both Endpoints and EndpointSlice
+    // stay present with empty backends (never publishing an unreachable host IP).
+    let h = SingleNodeServer::start(cfg(false)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let slice = get(remote).await.expect("slice still published").0;
+    let addrs: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flatten()
+        .flat_map(|e| e.addresses.clone().unwrap_or_default())
+        .collect();
+    assert!(
+        addrs.is_empty(),
+        "loopback-only restart must leave EndpointSlice/default/kubernetes empty: {addrs:?}"
+    );
+    let (ep_status, ep_body) = raw_https_get(
+        h.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+    )
+    .await;
+    assert_eq!(ep_status, 200, "Endpoints/default/kubernetes: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert!(
+        ep_json["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback-only restart must leave Endpoints/default/kubernetes subsets empty: {ep_body}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// [N1] Upstream anonymous authentication parity:
+/// - Default (`anonymous_auth: true`): credential-less `/healthz`, `/livez`,
+///   `/readyz`, `/version`, `/version/` return `200`; RBAC-protected API paths
+///   (`/api`, `/apis`, `/api/v1/secrets`, `/api/v1/nodes`), `/metrics`,
+///   sub-probes (`/livez/ping`), and impersonation return `403 Forbidden` as
+///   `system:anonymous`; presented invalid credentials (bad/malformed/duplicate
+///   `Authorization` header) still fail closed with `401 Unauthorized`.
+/// - Durable restart preserves admin deletion of
+///   `ClusterRoleBinding/system:public-info-viewer` (a deliberate RustKube
+///   persistence guarantee, unlike upstream `storage_rbac.go` which reconciles
+///   missing bootstrap bindings on startup).
+/// - `anonymous_auth: false` (`--anonymous-auth=false`) rejects all
+///   credential-less requests with `401 Unauthorized`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_anonymous_auth_probes_rbac_and_flag() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "n1-anon-node");
+    assert!(cfg.anonymous_auth, "anonymous_auth must default to true");
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // 1. Unauthenticated probes and /version succeed via system:public-info-viewer.
+    for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(code, 200, "anonymous GET {ep} must return 200, body={body}");
+        assert_eq!(body, "ok", "anonymous GET {ep} body");
+    }
+    for ep in ["/version", "/version/"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(code, 200, "anonymous GET {ep} must return 200, body={body}");
+        assert!(body.contains("\"gitVersion\""), "{ep}: {body}");
+    }
+
+    // 2. Unauthenticated RBAC-protected paths and sensitive resources return 403 Forbidden.
+    for ep in [
+        "/api",
+        "/apis",
+        "/api/v1/secrets",
+        "/api/v1/nodes",
+        "/api/v1/namespaces/default/pods",
+        "/metrics",
+        "/livez/ping",
+        "/readyz/ping",
+        "/healthz/ping",
+    ] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(
+            code, 403,
+            "anonymous GET {ep} must be denied with 403 Forbidden, body={body}"
+        );
+        assert!(
+            body.contains("system:anonymous"),
+            "403 body for {ep} must attribute denial to system:anonymous: {body}"
+        );
+    }
+    let (post_code, _) =
+        raw_https_request(handle.local_addr(), "POST", "/version", &ca_pem, None, &[])
+            .await
+            .unwrap();
+    assert_eq!(post_code, 403, "anonymous POST /version must be 403");
+
+    let (imp_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/version",
+        &ca_pem,
+        None,
+        &[("impersonate-user", "kubernetes-admin")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(imp_code, 403, "anonymous impersonation must be 403");
+
+    // 3. Invalid / malformed / duplicate bearer credentials MUST return 401 (never anonymous).
+    for ep in ["/version", "/livez", "/api/v1/secrets"] {
+        for (label, hdrs) in [
+            (
+                "bad bearer",
+                &[("authorization", "Bearer invalid.token.here")][..],
+            ),
+            ("basic auth", &[("authorization", "Basic dXNlcjpwYXNz")][..]),
+            ("empty bearer", &[("authorization", "Bearer ")][..]),
+            (
+                "duplicate authorization",
+                &[
+                    ("authorization", "Bearer first.bad.token"),
+                    ("authorization", "Bearer second.bad.token"),
+                ][..],
+            ),
+        ] {
+            let (code, body) =
+                raw_https_request(handle.local_addr(), "GET", ep, &ca_pem, None, hdrs)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                code, 401,
+                "{label} on {ep} must fail closed with 401 (never fall back to anonymous), body={body}"
+            );
+        }
+    }
+
+    // 4. Valid admin mTLS cert still authenticates normally (even with an extraneous bad header).
+    let (admin_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/secrets",
+        &ca_pem,
+        admin_creds,
+        &[("authorization", "Bearer ignored.when.mtls.valid")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(admin_code, 200);
+
+    // 5. Deliberate RustKube persistence guarantee: admin deletion of
+    // ClusterRoleBinding/system:public-info-viewer stays deleted across
+    // restart (unlike upstream storage_rbac.go bootstrap reconciliation).
+    let lb = handle.loopback();
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    lb.delete_typed::<CrbObj>(
+        &admin_ctx,
+        NamespaceScope::Cluster,
+        "system:public-info-viewer",
+        &DeleteOptions::default(),
+    )
+    .await
+    .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), "n1-anon-node"))
+        .await
+        .unwrap();
+    for ep in ["/version", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle2.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(
+            code, 403,
+            "RustKube persistence guarantee: deleted system:public-info-viewer must stay deleted across restart ({ep}: {body})"
+        );
+    }
+    handle2.shutdown().await.unwrap();
+
+    // 6. `--anonymous-auth=false` rejects all credential-less requests with 401.
+    let dir_off = TempDir::new().unwrap();
+    let mut cfg_off = ServerConfig::for_tests(dir_off.path());
+    cfg_off.storage = StorageMode::Ephemeral;
+    cfg_off.anonymous_auth = false;
+    let handle_off = SingleNodeServer::start(cfg_off).await.unwrap();
+    let ca_off = handle_off.pki().ca_cert_pem().to_owned();
+    let kc_off = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle_off.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let admin_off = Some((
+        kc_off.client_cert_pem.as_str(),
+        kc_off.client_key_pem.as_str(),
+    ));
+    for ep in [
+        "/healthz",
+        "/livez",
+        "/readyz",
+        "/version",
+        "/api/v1/secrets",
+    ] {
+        let (code, body) = raw_https_get(handle_off.local_addr(), ep, &ca_off, None).await;
+        assert_eq!(
+            code, 401,
+            "anonymous_auth=false must return 401 for {ep}, body={body}"
+        );
+    }
+    let (admin_ok, _) =
+        raw_https_get(handle_off.local_addr(), "/version", &ca_off, admin_off).await;
+    assert_eq!(admin_ok, 200);
+    handle_off.shutdown().await.unwrap();
+}
+
+/// [N1] Shipped-binary end-to-end proof against `rustkube-server-single`:
+/// unauthenticated `/livez`, `/readyz`, `/healthz`, `/version` -> `200`,
+/// unauthenticated `/api/v1/secrets` & `/api` -> `403`, and invalid bearer
+/// token -> `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_shipped_binary_anonymous_auth_end_to_end() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--no-controllers",
+            "--no-proxy",
+            "--bind-addr=127.0.0.1:0",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let guard = ChildGuard(child);
+
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            if line.contains("ready in") {
+                return Some(line);
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .expect("rustkube-server-single exited before printing ready line");
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or_else(|| panic!("unexpected api url {api_url:?}"))
+        .parse()
+        .unwrap();
+
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(addr, ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 200, "shipped binary anonymous {ep}: {body}");
+        assert_eq!(body, "ok", "shipped binary anonymous {ep} body");
+    }
+    let (ver_code, ver_body) = raw_https_get(addr, "/version", &kc.ca_cert_pem, None).await;
+    assert_eq!(
+        ver_code, 200,
+        "shipped binary anonymous /version: {ver_body}"
+    );
+    assert!(ver_body.contains("\"gitVersion\""), "{ver_body}");
+
+    for ep in ["/api/v1/secrets", "/api"] {
+        let (code, body) = raw_https_get(addr, ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 403, "shipped binary anonymous {ep}: {body}");
+        assert!(body.contains("system:anonymous"), "{ep}: {body}");
+    }
+
+    for ep in ["/version", "/api/v1/secrets"] {
+        let (code, body) = raw_https_request(
+            addr,
+            "GET",
+            ep,
+            &kc.ca_cert_pem,
+            None,
+            &[("authorization", "Bearer invalid.token.here")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 401, "shipped binary invalid bearer {ep}: {body}");
+    }
+
+    let (admin_code, _) =
+        raw_https_get(addr, "/api/v1/secrets", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(admin_code, 200, "shipped binary admin /api/v1/secrets");
+
+    drop(guard);
+}
+
+/// Sends raw HTTP/1.1 bytes over TLS (keeping the write half open so the server
+/// cannot wait for an unsent/incomplete request body) and reads the response
+/// status code and raw response text within `timeout`.
+async fn raw_tls_exchange_bytes(
+    addr: SocketAddr,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    raw_request: &[u8],
+    timeout: Duration,
+    read_to_eof: bool,
+) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY")
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .map_err(|e| e.to_string())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.write_all(raw_request)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.flush().await.map_err(|e| e.to_string())?;
+
+    let mut resp = Vec::new();
+    let mut buf = vec![0_u8; 4096];
+    let read_res = tokio::time::timeout(timeout, async {
+        loop {
+            match tls.read(&mut buf).await {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    resp.extend_from_slice(&buf[..n]);
+                    if !read_to_eof && resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .await
+    .map_err(|_elapsed| "timed out waiting for HTTP response".to_owned())?;
+    read_res.map_err(|e| e.to_string())?;
+
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let code = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((code, text))
+}
+
+/// [N1 R2 P1-1 / P1-2 / P2-1] Deferred TLS client-certificate trust & expiry
+/// validation (matching Go `tls.RequestClientCert`), PKI helper fail-closed
+/// default, and empty user/groups on 401 audit records:
+/// - `ClusterPki::authenticator_chain()` defaults to fail-closed (`allow_anonymous == false`).
+/// - Expired (cluster-CA signed) and untrusted (rogue-CA signed) client certs
+///   complete TLS with CertificateVerify PoP and receive HTTP `401` (with empty
+///   user/groups in audit) when no valid bearer token is presented.
+/// - The same expired or untrusted client certs WITH a valid ServiceAccount
+///   bearer token authenticate as the bearer user (`200`/`201`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r2_deferred_client_cert_tls_401_and_bearer_fallback() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Issue a real bound ServiceAccount token for default/default via TokenRequest.
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let tr_json: serde_json::Value = serde_json::from_str(&tr_body).unwrap();
+    let sa_token = tr_json["status"]["token"]
+        .as_str()
+        .expect("TokenRequest status.token")
+        .to_owned();
+    let auth_header = format!("Bearer {sa_token}");
+
+    // 1. Expired client cert (signed by cluster CA within its notBefore skew,
+    // with notAfter already in the past).
+    let cluster_ca = handle.pki().signing_ca().unwrap();
+    let now_unix = rk_authn::Clock::now_unix_secs(&rk_authn::SystemClock);
+    let past_clock = rk_authn::FixedClock::new(now_unix - 240);
+    let expired_cert = cluster_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("expired-admin", vec!["system:masters".to_owned()])
+                .with_validity_secs(60)
+                .with_not_before_skew_secs(0),
+            &past_clock,
+        )
+        .unwrap();
+    let expired_creds = Some((
+        expired_cert.cert_pem.as_str(),
+        expired_cert.key_pem.as_str(),
+    ));
+
+    // 2. Untrusted client cert (signed by an unrelated rogue CA).
+    let rogue_ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .unwrap();
+    let untrusted_cert = rogue_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("rogue-admin", vec!["system:masters".to_owned()]),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    let untrusted_creds = Some((
+        untrusted_cert.cert_pem.as_str(),
+        untrusted_cert.key_pem.as_str(),
+    ));
+
+    for (label, creds, probe_path) in [
+        ("expired client cert", expired_creds, "/api/v1/secrets"),
+        ("untrusted client cert", untrusted_creds, "/api/v1/nodes"),
+    ] {
+        // (a) Without bearer token: TLS completes and HTTP returns 401 (not handshake abort!).
+        let (code, body) =
+            raw_https_request(handle.local_addr(), "GET", probe_path, &ca_pem, creds, &[])
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label} must complete TLS and return HTTP 401, got: {e}")
+                });
+        assert_eq!(code, 401, "{label} without bearer must return 401: {body}");
+
+        // Also check /version (must NOT downgrade invalid client cert to anonymous!).
+        let (ver_code, ver_body) =
+            raw_https_request(handle.local_addr(), "GET", "/version", &ca_pem, creds, &[])
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label} on /version must complete TLS and return HTTP 401, got: {e}")
+                });
+        assert_eq!(
+            ver_code, 401,
+            "{label} on /version must fail closed with 401: {ver_body}"
+        );
+
+        // Audit record for failed client-cert authn has empty username & groups (P2-1).
+        let records = handle.audit().snapshot();
+        assert!(
+            records.iter().any(|r| r.path == probe_path
+                && r.status_code == 401
+                && r.decision == AuditDecision::NotEvaluated
+                && r.username.is_empty()
+                && r.groups.is_empty()),
+            "{label} 401 must be audited with empty username & groups"
+        );
+
+        // (b) With valid ServiceAccount bearer token on the SAME invalid-cert TLS connection:
+        // authenticates cleanly as the bearer user (`system:serviceaccount:default:default`).
+        let (api_code, api_body) = raw_https_request(
+            handle.local_addr(),
+            "GET",
+            "/api",
+            &ca_pem,
+            creds,
+            &[("authorization", auth_header.as_str())],
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{label} with valid bearer must complete TLS and return 200, got: {e}")
+        });
+        assert_eq!(
+            api_code, 200,
+            "{label} with valid SA bearer must authenticate for /api: {api_body}"
+        );
+
+        // Verify exact authenticated identity via SelfSubjectReview (requires system:authenticated).
+        let ssr_body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#;
+        let raw_ssr = format!(
+            "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Authorization: {auth_header}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{ssr_body}",
+            ssr_body.len()
+        );
+        let (ssr_code, ssr_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            creds,
+            raw_ssr.as_bytes(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{label} SelfSubjectReview failed: {e}"));
+        assert_eq!(
+            ssr_code, 201,
+            "{label} with valid SA bearer SelfSubjectReview must return 201: {ssr_resp}"
+        );
+        assert!(
+            ssr_resp.contains("system:serviceaccount:default:default"),
+            "{label} must authenticate as the SA bearer user, got: {ssr_resp}"
+        );
+    }
+
+    // P1-1 PoP security check: presenting the valid admin certificate paired
+    // with a DIFFERENT private key MUST be rejected during TLS CertificateVerify
+    // (never accepted as admin or allowed to reach HTTP).
+    #[derive(Debug)]
+    struct MismatchedKeyResolver(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for MismatchedKeyResolver {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+    {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        for der in rk_authn::decode_pem_all(&ca_pem, "CERTIFICATE").unwrap() {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        let admin_chain: Vec<CertificateDer<'static>> =
+            rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+                .unwrap()
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect();
+        let wrong_key =
+            rk_authn::decode_pem_single_secret(&untrusted_cert.key_pem, "PRIVATE KEY").unwrap();
+        let wrong_signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                wrong_key.to_vec(),
+            )))
+            .unwrap();
+        let forged_ck = Arc::new(rustls::sign::CertifiedKey::new(admin_chain, wrong_signer));
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(MismatchedKeyResolver(forged_ck)));
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let handshake = connector.connect(server_name, tcp).await;
+        // In TLS 1.3 the server rejects CertificateVerify immediately after the
+        // client's Finished flight, so either connect() errors or the first HTTP
+        // exchange fails with a TLS alert (never returns HTTP 200).
+        if let Ok(tls) = handshake {
+            let http_res: Result<u16, String> = async {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(async move {
+                    let _ignored = conn.await;
+                });
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/secrets")
+                    .header("host", "localhost")
+                    .body(Empty::<Bytes>::new())
+                    .map_err(|e| e.to_string())?;
+                let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+                Ok(resp.status().as_u16())
+            }
+            .await;
+            assert!(
+                http_res.is_err(),
+                "forged CertificateVerify (admin cert + wrong key) must abort TLS, got HTTP {http_res:?}"
+            );
+        }
+    }
+
+    // P1-2: Public ClusterPki helper defaults to fail-closed (no anonymous fallback).
+    assert!(
+        !handle
+            .pki()
+            .authenticator_chain()
+            .unwrap()
+            .allows_anonymous(),
+        "ClusterPki::authenticator_chain() must default to fail-closed (allow_anonymous=false)"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [N1 R2 P1-3 / P2-2] Pre-body authorization, body-skip on public probes,
+/// and non-UTF-8 `Impersonate-*` header error ordering (never masks 401).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // P1-3 (a): Unauthenticated POST with Content-Length (1 MiB < MAX_BODY_BYTES)
+    // and NO body bytes sent must immediately return 403 Forbidden without waiting.
+    let cl_req = b"POST /api/v1/namespaces/default/secrets HTTP/1.1\r\n\
+                   Host: localhost\r\n\
+                   Content-Type: application/json\r\n\
+                   Content-Length: 1048576\r\n\r\n";
+    let (cl_code, cl_resp) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        cl_req,
+        Duration::from_secs(3),
+        false,
+    )
+    .await
+    .expect("unauthenticated POST with unsent Content-Length body must not hang");
+    assert_eq!(
+        cl_code, 403,
+        "unauthenticated POST /api/v1/namespaces/default/secrets must return 403 before reading body: {cl_resp}"
+    );
+
+    // P1-3 (b): Unauthenticated POST with incomplete chunked body must return 403 immediately.
+    let chunked_req = b"POST /api/v1/namespaces/default/secrets HTTP/1.1\r\n\
+                        Host: localhost\r\n\
+                        Content-Type: application/json\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n\
+                        5\r\nhello\r\n";
+    let (ch_code, ch_resp) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        chunked_req,
+        Duration::from_secs(3),
+        false,
+    )
+    .await
+    .expect("unauthenticated POST with incomplete chunked body must not hang");
+    assert_eq!(
+        ch_code, 403,
+        "unauthenticated chunked POST must return 403 before reading body: {ch_resp}"
+    );
+
+    // P1-3 (c) + R3 P1: Public probes (including percent-encoded paths) skip
+    // body collection completely (even with unsent Content-Length).
+    for ep in [
+        "/healthz",
+        "/livez",
+        "/readyz",
+        "/version",
+        "/%68ealthz",
+        "/%6civez",
+        "/%72eadyz",
+        "/%76ersion",
+        "/%76ersion/",
+    ] {
+        let probe_req =
+            format!("GET {ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n");
+        let (code, resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            None,
+            probe_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("public probe {ep} must skip body collection: {e}"));
+        assert_eq!(
+            code, 200,
+            "public probe {ep} must return 200 immediately: {resp}"
+        );
+    }
+
+    // R3 P2-1: Named watch with invalid watch options returns 400 BadRequest
+    // BEFORE read_body() even for a caller with ONLY `get` permission (no `watch`)
+    // and an unsent body, as well as for admin.
+    let get_only_role = r#"{
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": { "name": "cm-get-only", "namespace": "default" },
+        "rules": [{ "apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"] }]
+    }"#;
+    let (r_code, r_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+        &ca_pem,
+        admin_creds,
+        get_only_role,
+    )
+    .await;
+    assert_eq!(r_code, 201, "create cm-get-only Role: {r_body}");
+    let get_only_rb = r#"{
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": { "name": "cm-get-only-binding", "namespace": "default" },
+        "subjects": [{ "kind": "ServiceAccount", "name": "default", "namespace": "default" }],
+        "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "cm-get-only" }
+    }"#;
+    let (rb_code, rb_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+        &ca_pem,
+        admin_creds,
+        get_only_rb,
+    )
+    .await;
+    assert_eq!(rb_code, 201, "create cm-get-only RoleBinding: {rb_body}");
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let sa_token = serde_json::from_str::<serde_json::Value>(&tr_body).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for watch_ep in [
+        "/api/v1/namespaces/default/configmaps/cm1?watch=true&timeoutSeconds=notanumber",
+        "/api/v1/namespaces/default/configmaps/cm1?%77atch=true&timeoutSeconds=bad",
+    ] {
+        // Test with get-only SA bearer token (no watch permission).
+        let sa_watch_req = format!(
+            "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {sa_token}\r\nContent-Length: 1048576\r\n\r\n"
+        );
+        let (sa_code, sa_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            None,
+            sa_watch_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("invalid named watch {watch_ep} as get-only SA must not hang in read_body: {e}")
+        });
+        assert_eq!(
+            sa_code, 400,
+            "invalid named watch {watch_ep} as get-only SA must return 400 before reading body: {sa_resp}"
+        );
+
+        // Test with admin mTLS credentials.
+        let bad_watch_req = format!(
+            "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+        );
+        let (w_code, w_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            admin_creds,
+            bad_watch_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("invalid named watch {watch_ep} must not hang in read_body: {e}")
+        });
+        assert_eq!(
+            w_code, 400,
+            "invalid named watch {watch_ep} must return 400 before reading body: {w_resp}"
+        );
+    }
+
+    // P2-2: Non-UTF-8 Impersonate-* header MUST NOT mask a 401 authentication failure,
+    // and MUST still return 400 after authentication succeeds.
+    let mut bad_imp_with_bad_bearer = b"GET /version HTTP/1.1\r\n\
+        Host: localhost\r\n\
+        Authorization: Bearer invalid.token.here\r\n\
+        Impersonate-User: "
+        .to_vec();
+    bad_imp_with_bad_bearer.extend_from_slice(b"\xff\xfe\r\nConnection: close\r\n\r\n");
+    let (code_401, resp_401) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        &bad_imp_with_bad_bearer,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_401, 401,
+        "non-UTF-8 Impersonate-* must not mask invalid-bearer 401: {resp_401}"
+    );
+
+    let mut bad_imp_admin = b"GET /version HTTP/1.1\r\n\
+        Host: localhost\r\n\
+        Impersonate-User: "
+        .to_vec();
+    bad_imp_admin.extend_from_slice(b"\xff\xfe\r\nConnection: close\r\n\r\n");
+    let (code_400, resp_400) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        admin_creds,
+        &bad_imp_admin,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_400, 400,
+        "authenticated non-UTF-8 Impersonate-* must still return 400: {resp_400}"
+    );
+
+    handle.shutdown().await.unwrap();
+
+    // P2-2 with anonymous_auth=false: uncredentialed + non-UTF-8 Impersonate-* -> 401.
+    let dir_off = TempDir::new().unwrap();
+    let mut cfg_off = ServerConfig::for_tests(dir_off.path());
+    cfg_off.storage = StorageMode::Ephemeral;
+    cfg_off.anonymous_auth = false;
+    let handle_off = SingleNodeServer::start(cfg_off).await.unwrap();
+    let ca_off = handle_off.pki().ca_cert_pem().to_owned();
+    let (code_off, resp_off) = raw_tls_exchange_bytes(
+        handle_off.local_addr(),
+        &ca_off,
+        None,
+        &bad_imp_admin,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_off, 401,
+        "anonymous_auth=false + non-UTF-8 Impersonate-* must return 401, not 400: {resp_off}"
+    );
+    handle_off.shutdown().await.unwrap();
+}
+
+/// [N1 R3 P2-3] TLS client-certificate parsing edge cases end-to-end:
+/// - Well-formed leaf certificate carrying an unknown critical extension
+///   completes TLS with valid CertificateVerify PoP -> HTTP `401` without
+///   bearer token, and HTTP `200` with a valid ServiceAccount bearer token.
+/// - Valid leaf paired with a malformed intermediate DER is rejected during TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r3_unknown_crit_ext_cert_and_malformed_intermediate() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Issue a real bound SA token for default/default.
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let tr_json: serde_json::Value = serde_json::from_str(&tr_body).unwrap();
+    let sa_token = tr_json["status"]["token"]
+        .as_str()
+        .expect("TokenRequest status.token")
+        .to_owned();
+    let auth_header = format!("Bearer {sa_token}");
+
+    // P2-3 (a): Well-formed client leaf cert with an unknown critical extension
+    // MUST complete TLS with valid PoP -> 401 without bearer, 200 with valid bearer.
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 0x80 {
+            out.push(u8::try_from(body.len()).unwrap());
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(u8::try_from(body.len()).unwrap());
+        } else {
+            out.push(0x82);
+            let [hi, lo] = u16::try_from(body.len()).unwrap().to_be_bytes();
+            out.push(hi);
+            out.push(lo);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    let (crit_cert_der, crit_key_pkcs8) = {
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+        let serial = der_tlv(0x02, &[0x01]);
+        let sig_alg = der_seq(&[&der_tlv(
+            0x06,
+            &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+        )]);
+        let atv = der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            &der_tlv(0x0C, b"crit-ext-client"),
+        ]);
+        let name = der_seq(&[&der_tlv(0x31, &atv)]);
+        let validity = der_seq(&[
+            &der_tlv(0x17, b"200101000000Z"),
+            &der_tlv(0x17, b"400101000000Z"),
+        ]);
+        let spki_alg = der_seq(&[
+            &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]);
+        let mut pub_bits = vec![0x00_u8];
+        pub_bits.extend_from_slice(kp.public_key().as_ref());
+        let spki = der_seq(&[&spki_alg, &der_tlv(0x03, &pub_bits)]);
+
+        let unknown_oid = der_tlv(
+            0x06,
+            &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8D, 0x1F, 0x01],
+        );
+        let crit_ext = der_seq(&[
+            &unknown_oid,
+            &der_tlv(0x01, &[0xFF]),
+            &der_tlv(0x04, &[0x05, 0x00]),
+        ]);
+        let exts = der_tlv(0xA3, &der_seq(&[&crit_ext]));
+        let tbs = der_seq(&[
+            &version, &serial, &sig_alg, &name, &validity, &name, &spki, &exts,
+        ]);
+        let sig = kp.sign(&rng, &tbs).unwrap();
+        let mut sig_bits = vec![0x00_u8];
+        sig_bits.extend_from_slice(sig.as_ref());
+        let cert_der = der_seq(&[&tbs, &sig_alg, &der_tlv(0x03, &sig_bits)]);
+
+        (cert_der, pkcs8.as_ref().to_vec())
+    };
+
+    #[derive(Debug)]
+    struct RawClientCertResolver(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for RawClientCertResolver {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    async fn send_with_raw_client_chain(
+        addr: SocketAddr,
+        ca_pem: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key_pkcs8: Vec<u8>,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, String), String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        for der in rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())? {
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|e| e.to_string())?;
+        }
+        let signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8)))
+            .map_err(|e| e.to_string())?;
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(chain, signer));
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(RawClientCertResolver(ck)));
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        let mut req_b = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", addr.port()));
+        for (k, v) in extra_headers {
+            req_b = req_b.header(*k, *v);
+        }
+        let req = req_b
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((code, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    let (crit_401, crit_401_body) = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        vec![CertificateDer::from(crit_cert_der.clone())],
+        crit_key_pkcs8.clone(),
+        "/api",
+        &[],
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("well-formed leaf with unknown critical ext must complete TLS -> 401: {e}")
+    });
+    assert_eq!(
+        crit_401, 401,
+        "unknown-critical-ext leaf without bearer must return 401: {crit_401_body}"
+    );
+
+    let (crit_200, crit_200_body) = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        vec![CertificateDer::from(crit_cert_der)],
+        crit_key_pkcs8,
+        "/api",
+        &[("authorization", auth_header.as_str())],
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("unknown-critical-ext leaf with valid bearer must complete TLS -> 200: {e}")
+    });
+    assert_eq!(
+        crit_200, 200,
+        "unknown-critical-ext leaf with valid bearer fallback must return 200: {crit_200_body}"
+    );
+
+    // P2-3 (b): Valid leaf + malformed intermediate DER MUST be rejected during TLS.
+    let mut bad_inter_chain: Vec<CertificateDer<'static>> =
+        rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+            .unwrap()
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    bad_inter_chain.push(CertificateDer::from(vec![0x30_u8, 0x00]));
+    let admin_key_pkcs8 =
+        rk_authn::decode_pem_single_secret(&kc.client_key_pem, "PRIVATE KEY").unwrap();
+    let bad_inter_res = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        bad_inter_chain,
+        admin_key_pkcs8.to_vec(),
+        "/api",
+        &[],
+    )
+    .await;
+    assert!(
+        bad_inter_res.is_err(),
+        "malformed intermediate DER must be rejected at TLS, got: {bad_inter_res:?}"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Upstream correctness audit Batch 1 (A2, A7, K1, A6): exercises the real
+/// compiled `rustkube-server-single` binary (`CARGO_BIN_EXE_rustkube-server-single`)
+/// so that:
+/// - **K1**: debug builds do not stack-overflow on the first scheduled pod
+///   (kubelet status write over loopback) or on HTTP/1.1 workload writes
+///   (`POST`/`PATCH` Deployment, `PUT` ConfigMap);
+/// - **A2**: bootstrapped and controller-created `default` ServiceAccounts omit
+///   `automountServiceAccountToken`, so default pods receive the projected SA
+///   token volume and mount;
+/// - **A7**: `default/kubernetes` `Endpoints` (`skip-mirror: "true"`) and
+///   `EndpointSlice` (`kubernetes.io/service-name: kubernetes`, ready `true`)
+///   are both present with the apiserver port and non-loopback IP;
+/// - **A6**: `scheduling.k8s.io/v1` discovery lists `priorityclasses` and both
+///   built-in `system-cluster-critical` (`2000000000`) and `system-node-critical`
+///   (`2000001000`, `PreemptLowerPriority`) exist and reject deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::Mutex;
+
+    const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+    fn append_capped(buf: &Mutex<String>, line: &str) {
+        let mut s = buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.len() < MAX_CAPTURE_BYTES {
+            let rem = MAX_CAPTURE_BYTES - s.len();
+            if line.len() <= rem {
+                s.push_str(line);
+            } else {
+                let mut end = rem;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.push_str(&line[..end]);
+            }
+        }
+    }
+
+    struct ChildGuard {
+        child: Child,
+        reaped: bool,
+    }
+    impl ChildGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+        fn terminate_and_wait(&mut self) -> Option<ExitStatus> {
+            if self.reaped {
+                return None;
+            }
+            let _ignored = self.child.kill();
+            let status = self.child.wait().ok();
+            self.reaped = true;
+            status
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.terminate_and_wait();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--bind-addr=127.0.0.1:0",
+            "--advertise-host=127.0.0.1",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rustkube-server-single binary");
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut guard = ChildGuard::new(child);
+
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let out_cap = Arc::clone(&stdout_buf);
+    let stdout_drain = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut ready_tx = Some(ready_tx);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    append_capped(&out_cap, &line);
+                    if line.contains("ready in") {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ignored = tx.send(line.clone());
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let err_cap = Arc::clone(&stderr_buf);
+    let stderr_drain = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => append_capped(&err_cap, &line),
+            }
+        }
+    });
+
+    let ready_line = match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
+        Ok(Ok(line)) => line,
+        Ok(Err(_)) => {
+            let status = guard.terminate_and_wait();
+            let _ignored = stdout_drain.join();
+            let _ignored = stderr_drain.join();
+            let out = stdout_buf.lock().unwrap().clone();
+            let err = stderr_buf.lock().unwrap().clone();
+            panic!(
+                "rustkube-server-single exited before becoming ready (status={status:?})\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+            );
+        }
+        Err(_) => {
+            let status = guard.terminate_and_wait();
+            let _ignored = stdout_drain.join();
+            let _ignored = stderr_drain.join();
+            let out = stdout_buf.lock().unwrap().clone();
+            let err = stderr_buf.lock().unwrap().clone();
+            panic!(
+                "timed out waiting 30s for rustkube-server-single readiness (status={status:?})\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+            );
+        }
+    };
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in ready line: {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or(api_url)
+        .parse()
+        .unwrap_or_else(|e| panic!("parse api addr from {api_url:?}: {e}"));
+    let port = i64::from(addr.port());
+
+    let ca_pem = std::fs::read_to_string(data_dir.join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(data_dir.join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(data_dir.join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    // --- A6: discovery + built-in system PriorityClasses ---
+    let (st, body) = raw_https_get(addr, "/apis/scheduling.k8s.io/v1", &ca_pem, auth).await;
+    assert_eq!(st, 200, "scheduling discovery: {body}");
+    let disc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["name"] == "priorityclasses")),
+        "priorityclasses missing from discovery: {body}"
+    );
+    for (name, expected_value) in [
+        ("system-cluster-critical", 2_000_000_000_i64),
+        ("system-node-critical", 2_000_001_000_i64),
+    ] {
+        let (st, body) = raw_https_get(
+            addr,
+            &format!("/apis/scheduling.k8s.io/v1/priorityclasses/{name}"),
+            &ca_pem,
+            auth,
+        )
+        .await;
+        assert_eq!(st, 200, "GET PriorityClass/{name}: {body}");
+        let pc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pc["metadata"]["name"], name);
+        assert_eq!(pc["value"], expected_value);
+        assert_eq!(pc["preemptionPolicy"], "PreemptLowerPriority");
+        assert!(
+            pc.get("globalDefault").is_none() || pc["globalDefault"] == false,
+            "system PriorityClass {name} must not be globalDefault: {body}"
+        );
+    }
+    let (del_st, del_body) = raw_https_request(
+        addr,
+        "DELETE",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        del_st, 403,
+        "system PriorityClass must be undeletable: {del_body}"
+    );
+
+    // --- A7: default/kubernetes Endpoints and EndpointSlice ---
+    let (st, ep_body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET Endpoints/default/kubernetes: {ep_body}");
+    let ep: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert_eq!(
+        ep["metadata"]["labels"]["endpointslice.kubernetes.io/skip-mirror"],
+        "true"
+    );
+
+    let (st, es_body) = raw_https_get(
+        addr,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dkubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "LIST EndpointSlice/default/kubernetes: {es_body}");
+    let es_list: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+    let items = es_list["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "expected 1 kubernetes EndpointSlice: {es_body}"
+    );
+    assert_eq!(items[0]["metadata"]["name"], "kubernetes");
+    assert_eq!(items[0]["addressType"], "IPv4");
+    assert_eq!(items[0]["ports"][0]["name"], "https");
+    assert_eq!(items[0]["ports"][0]["protocol"], "TCP");
+    assert_eq!(items[0]["ports"][0]["port"], port);
+    // Bound to 127.0.0.1:0 with --advertise-host=127.0.0.1: no reachable non-loopback IPv4
+    // listener exists, so both Endpoints.subsets and EndpointSlice.endpoints stay empty.
+    assert!(
+        ep["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback-bound binary must keep Endpoints.subsets empty: {ep_body}"
+    );
+    assert!(
+        items[0]["endpoints"].as_array().is_none_or(Vec::is_empty),
+        "loopback-bound binary must keep EndpointSlice.endpoints empty: {es_body}"
+    );
+
+    // --- A2: default ServiceAccount omits automountServiceAccountToken -> pods mount token ---
+    let (st, sa_body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/default",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET default SA: {sa_body}");
+    let sa_json: serde_json::Value = serde_json::from_str(&sa_body).unwrap();
+    assert!(
+        sa_json.get("automountServiceAccountToken").is_none(),
+        "default SA must omit automountServiceAccountToken (upstream nil): {sa_body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"audit-a2"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create audit-a2 ns: {body}");
+    // Wait for default SA controller to create audit-a2/default.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, body) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/serviceaccounts/default",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            let sa_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                sa_val.get("automountServiceAccountToken").is_none(),
+                "controller-created default SA must omit automountServiceAccountToken: {body}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "audit-a2/default SA never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // --- K1 (a): scheduled Pod + projected SA token + kubelet status write over loopback ---
+    // Wait for RootCaPublisher to populate kube-root-ca.crt in audit-a2 so the fake kubelet
+    // can materialize the projected volume and run the pod to Running.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, _) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/configmaps/kube-root-ca.crt",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kube-root-ca.crt never published"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, pod_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces/audit-a2/pods",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"k1-a2-pod"},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create scheduled pod over HTTP/1.1: {pod_body}");
+    let pod_json: serde_json::Value = serde_json::from_str(&pod_body).unwrap();
+    assert!(
+        pod_json["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vs| vs.iter().any(|v| v["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("kube-api-access-")))),
+        "default pod must have kube-api-access-* projected volume: {pod_body}"
+    );
+    assert!(
+        pod_json["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .is_some_and(|ms| ms.iter().any(|m| {
+                m["mountPath"] == "/var/run/secrets/kubernetes.io/serviceaccount"
+                    && m["readOnly"] == true
+            })),
+        "default pod must mount projected SA token read-only: {pod_body}"
+    );
+
+    // Wait for scheduler binding + kubelet status write (would stack-overflow at 512 KiB in debug).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            guard.child.try_wait().unwrap().is_none(),
+            "rustkube-server-single aborted during pod scheduling / kubelet status write\n--- stderr ---\n{}",
+            stderr_buf.lock().unwrap()
+        );
+        let (st, body) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/pods/k1-a2-pod",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            let cur: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if cur["status"]["phase"] == "Running" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled pod never reached Running"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // --- K1 (b): HTTP/1.1 workload writes (Deployment POST + PATCH, ConfigMap POST + PUT) ---
+    let (st, dep_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"k1-dep"},"spec":{"selector":{"matchLabels":{"a":"b"}},"template":{"metadata":{"labels":{"a":"b"}},"spec":{"schedulerName":"no-such-scheduler","containers":[{"name":"c","image":"busybox"}]}}}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "HTTP/1.1 Deployment POST: {dep_body}");
+
+    let (st, patch_body) = raw_https_http1_write(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/k1-dep",
+        "application/merge-patch+json",
+        &ca_pem,
+        auth,
+        r#"{"metadata":{"labels":{"x":"y"}}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "HTTP/1.1 Deployment PATCH: {patch_body}");
+
+    let (st, cm_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"k1-cm"},"data":{"a":"1"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "HTTP/1.1 ConfigMap POST: {cm_body}");
+
+    let (st, put_body) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/k1-cm",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"k1-cm"},"data":{"a":"2"}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "HTTP/1.1 ConfigMap PUT: {put_body}");
+
+    // Server is still alive and ready after all debug workload writes.
+    assert!(
+        guard.child.try_wait().unwrap().is_none(),
+        "rustkube-server-single exited unexpectedly after HTTP/1.1 workload writes\n--- stderr ---\n{}",
+        stderr_buf.lock().unwrap()
+    );
+    let (st, ready_body) = raw_https_get(addr, "/readyz", &ca_pem, auth).await;
+    assert_eq!(st, 200, "/readyz after K1 smoke: {ready_body}");
+    let _ = guard.terminate_and_wait();
+    let _ignored = stdout_drain.join();
+    let _ignored = stderr_drain.join();
+}
+
+/// Upgrade / idempotent restart safety for A2, A6, A7:
+/// an existing durable store whose `default/default` ServiceAccount was
+/// explicitly configured with `automountServiceAccountToken: false` retains
+/// that value across restarts, while missing system PriorityClasses and
+/// `default/kubernetes` Endpoints/EndpointSlice remain present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_upgrade_preserves_existing_sa_and_reconciles_bootstrap_objects() {
+    let dir = TempDir::new().unwrap();
+
+    // First boot: opt-out default SA policy (simulates pre-A2 store or admin opt-out).
+    let mut cfg1 = durable_cfg(dir.path(), "upgrade-node");
+    cfg1.automount_default_sa_token = false;
+    let h1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(h1.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let sa1 = remote1
+        .get_typed::<SaObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "default",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sa1.0.automount_service_account_token, Some(false));
+    h1.shutdown().await.unwrap();
+
+    // Second boot: default upstream automount policy (`true`); existing SA must not be clobbered,
+    // and system PriorityClasses + default/kubernetes Endpoints/EndpointSlice are present.
+    let cfg2 = durable_cfg(dir.path(), "upgrade-node");
+    assert!(cfg2.automount_default_sa_token);
+    let h2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(h2.kubeconfig_path()).unwrap();
+    let sa2 = remote2
+        .get_typed::<SaObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "default",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sa2.0.automount_service_account_token,
+        Some(false),
+        "idempotent restart must preserve existing ServiceAccount automount setting"
+    );
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+    for path in [
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-node-critical",
+    ] {
+        let (st, body) = raw_https_get(h2.local_addr(), path, &ca_pem, auth).await;
+        assert_eq!(st, 200, "GET {path} after upgrade restart: {body}");
+    }
+    h2.shutdown().await.unwrap();
+}
+
+/// Helper: GET over HTTPS validating the server certificate against the target IP SAN directly.
+async fn raw_https_get_to_ip(
+    addr: SocketAddr,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+) -> Result<(u16, String), String> {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY")
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .map_err(|e| e.to_string())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server_name = ServerName::IpAddress(addr.ip().into());
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", addr.to_string())
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// P1-1 (A7): Wildcard `0.0.0.0:0` bind publishes a reachable non-loopback IPv4
+/// endpoint whose `https://<published-ip>:<published-port>/readyz` serves HTTP 200
+/// with valid IP SAN TLS when the host has a non-loopback IPv4 interface (or stays
+/// empty in a loopback-only network namespace); loopback `127.0.0.1:0` bind on the
+/// very same host MUST NOT publish any unreachable host IPv4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a7_loopback_vs_wildcard_endpoint_reachability() {
+    // 1. Wildcard 0.0.0.0:0 bind (default loopback node_ip, no advertise_host):
+    //    discovers host non-loopback IPv4 when present and serves /readyz on it;
+    //    in a loopback-only network namespace, both Endpoints and EndpointSlice stay empty.
+    let dir_wc = TempDir::new().unwrap();
+    let mut wc_cfg = ServerConfig::for_tests(dir_wc.path());
+    wc_cfg.bind_addr = "0.0.0.0:0".parse().unwrap();
+    wc_cfg.advertise_host = None;
+    let expected_wc_ip = wc_cfg.kubernetes_endpoint_ip();
+    let wc = SingleNodeServer::start(wc_cfg).await.unwrap();
+    let wc_ca = std::fs::read_to_string(dir_wc.path().join("pki/ca.crt")).unwrap();
+    let wc_cert = std::fs::read_to_string(dir_wc.path().join("pki/admin.crt")).unwrap();
+    let wc_key = std::fs::read_to_string(dir_wc.path().join("pki/admin.key")).unwrap();
+    let wc_auth = Some((wc_cert.as_str(), wc_key.as_str()));
+    let wc_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        wc.local_addr().port(),
+    );
+
+    let (st, ep_body) = raw_https_get(
+        wc_local,
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &wc_ca,
+        wc_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "wildcard Endpoints: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+
+    let (st, es_body) = raw_https_get(
+        wc_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &wc_ca,
+        wc_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "wildcard EndpointSlice: {es_body}");
+    let es_json: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+
+    if let Some(expected_ip) = expected_wc_ip {
+        let expected_ip_str = expected_ip.to_string();
+        let published_ip_str = ep_json["subsets"][0]["addresses"][0]["ip"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!(
+                    "wildcard 0.0.0.0 bind on host with non-loopback NIC ({expected_ip}) must publish IP: {ep_body}"
+                )
+            });
+        assert_eq!(published_ip_str, expected_ip_str);
+        let published_port =
+            u16::try_from(ep_json["subsets"][0]["ports"][0]["port"].as_u64().unwrap()).unwrap();
+        assert_eq!(published_port, wc.local_addr().port());
+        assert_eq!(
+            es_json["endpoints"][0]["addresses"][0].as_str(),
+            Some(published_ip_str)
+        );
+        assert_eq!(es_json["endpoints"][0]["conditions"]["ready"], true);
+        assert_eq!(
+            es_json["ports"][0]["port"].as_u64(),
+            Some(u64::from(published_port))
+        );
+
+        // Actually connect to https://<published-ip>:<published-port>/readyz with IP SAN validation.
+        let published_addr = SocketAddr::new(std::net::IpAddr::V4(expected_ip), published_port);
+        let (ready_st, ready_body) = raw_https_get_to_ip(
+            published_addr,
+            "/readyz",
+            &wc_ca,
+            wc_auth,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to reach published wildcard endpoint https://{published_addr}/readyz: {e}"
+            )
+        });
+        assert_eq!(
+            ready_st, 200,
+            "published wildcard endpoint /readyz failed: {ready_body}"
+        );
+    } else {
+        assert!(
+            ep_json["subsets"].as_array().is_none_or(Vec::is_empty),
+            "wildcard 0.0.0.0 bind in loopback-only netns must keep Endpoints empty: {ep_body}"
+        );
+        assert!(
+            es_json["endpoints"].as_array().is_none_or(Vec::is_empty),
+            "wildcard 0.0.0.0 bind in loopback-only netns must keep EndpointSlice empty: {es_body}"
+        );
+    }
+    wc.shutdown().await.unwrap();
+
+    // 2. Loopback 127.0.0.1:0 bind on the SAME host:
+    //    MUST NOT publish any unreachable host IPv4; subsets and endpoints stay empty.
+    let dir_lo = TempDir::new().unwrap();
+    let mut lo_cfg = ServerConfig::for_tests(dir_lo.path());
+    lo_cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    lo_cfg.advertise_host = None;
+    let lo = SingleNodeServer::start(lo_cfg).await.unwrap();
+    let lo_ca = std::fs::read_to_string(dir_lo.path().join("pki/ca.crt")).unwrap();
+    let lo_cert = std::fs::read_to_string(dir_lo.path().join("pki/admin.crt")).unwrap();
+    let lo_key = std::fs::read_to_string(dir_lo.path().join("pki/admin.key")).unwrap();
+    let lo_auth = Some((lo_cert.as_str(), lo_key.as_str()));
+
+    let (st, ep_body) = raw_https_get(
+        lo.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &lo_ca,
+        lo_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "loopback Endpoints: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert!(
+        ep_json["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback 127.0.0.1 bind must NOT publish unreachable host IP in Endpoints: {ep_body}"
+    );
+    if let Some(expected_ip) = expected_wc_ip {
+        let expected_ip_str = expected_ip.to_string();
+        assert!(
+            !ep_body.contains(&expected_ip_str),
+            "unreachable host IP {expected_ip_str} leaked into Endpoints: {ep_body}"
+        );
+    }
+
+    let (st, es_body) = raw_https_get(
+        lo.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &lo_ca,
+        lo_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "loopback EndpointSlice: {es_body}");
+    let es_json: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+    assert!(
+        es_json["endpoints"].as_array().is_none_or(Vec::is_empty),
+        "loopback 127.0.0.1 bind must NOT publish unreachable host IP in EndpointSlice: {es_body}"
+    );
+    if let Some(expected_ip) = expected_wc_ip {
+        let expected_ip_str = expected_ip.to_string();
+        assert!(
+            !es_body.contains(&expected_ip_str),
+            "unreachable host IP {expected_ip_str} leaked into EndpointSlice: {es_body}"
+        );
+    }
+    lo.shutdown().await.unwrap();
+}
+
+/// P1-2 (A7/A6): After startup, `system:rk-bootstrap` (both direct client-cert and
+/// HTTPS impersonation) is DENIED (`403`) on creating/updating unrelated `Endpoints`
+/// (`default/other`, `kube-public/kubernetes`) and creating/getting `PriorityClass`
+/// objects, because those grants live ONLY in the startup-only `BootstrapPhaseAuthorizer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_bootstrap_identity_denied_endpoints_and_priorityclasses_after_startup() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(ServerConfig::for_tests(dir.path()))
+        .await
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+
+    // Seed an existing `default/other` Endpoints as admin so PUT tests update authz cleanly.
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let (st, seed_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/endpoints",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/other Endpoints: {seed_body}");
+
+    // Grant `mallory` permission to impersonate `system:rk-bootstrap`.
+    remote
+        .create_typed(
+            &admin,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "p1-2-impersonate-bootstrap".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![
+                    rule(&["impersonate"], "", &["users"], &["system:rk-bootstrap"]),
+                    rule(&["impersonate"], "", &["groups"], &["system:authenticated"]),
+                ]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &admin,
+            &user_binding(
+                "p1-2-impersonate-bootstrap",
+                "mallory-p1-2",
+                "p1-2-impersonate-bootstrap",
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mallory_cert = handle
+        .pki()
+        .issue_client_cert("mallory-p1-2", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let mallory = remote_for_cert(&handle, &mallory_cert);
+    let as_bootstrap =
+        RequestContext::new(Identity::default()).with_impersonate(bootstrap_identity());
+    wait_until("mallory impersonate rk-bootstrap active", || async {
+        mallory
+            .get_typed::<NsObj>(
+                &as_bootstrap,
+                NamespaceScope::Cluster,
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok()
+    })
+    .await;
+
+    let bootstrap_cert = handle
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let boot_auth = Some((
+        bootstrap_cert.cert_pem.as_str(),
+        bootstrap_cert.key_pem.as_str(),
+    ));
+
+    // Direct `system:rk-bootstrap` client-cert checks over HTTPS:
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/endpoints",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"unauthorized-ep","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create default/unauthorized-ep must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/other",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "update default/other Endpoints must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/kube-public/endpoints",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"kubernetes","namespace":"kube-public"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create kube-public/kubernetes Endpoints must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/apis/scheduling.k8s.io/v1/priorityclasses",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"unauthorized-pc"},"value":100}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create unrelated PriorityClass must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_get(
+        handle.local_addr(),
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        &ca_pem,
+        boot_auth,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "get system-cluster-critical PriorityClass via persisted bootstrap role must be 403: {body}"
+    );
+
+    // Impersonated HTTPS caller (`mallory` impersonating `system:rk-bootstrap`) is also denied:
+    let mallory_auth = Some((
+        mallory_cert.cert_pem.as_str(),
+        mallory_cert.key_pem.as_str(),
+    ));
+    let imp_headers = [
+        ("Impersonate-User", "system:rk-bootstrap"),
+        ("Impersonate-Group", "system:authenticated"),
+    ];
+    for path in [
+        "/api/v1/namespaces/default/endpoints/other",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+    ] {
+        let (st, body) = raw_https_request(
+            handle.local_addr(),
+            "GET",
+            path,
+            &ca_pem,
+            mallory_auth,
+            &imp_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st, 403,
+            "impersonated system:rk-bootstrap GET {path} must be 403: {body}"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// P1-3 (A7): On restart/upgrade, bootstrap:
+/// 1. Preserves a foreign/administrator-managed `default/kubernetes` EndpointSlice
+///    (including an `IPv6` slice!) without overwriting its endpoints or ownership label;
+/// 2. Replaces a RustKube-owned `default/kubernetes` EndpointSlice whose `addressType`
+///    differs (`IPv6` -> `IPv4`) by deleting it with UID + resourceVersion preconditions
+///    and recreating it cleanly instead of failing with immutable-field `422`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a7_preserves_foreign_endpointslice_and_replaces_owned_ipv6_slice() {
+    let dir = TempDir::new().unwrap();
+
+    // Boot 1: initialize durable store, then replace default/kubernetes EndpointSlice
+    // with a foreign/admin-managed IPv6 slice.
+    let h1 = SingleNodeServer::start(durable_cfg(dir.path(), "es-upgrade-node"))
+        .await
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    let (st, body) = raw_https_request(
+        h1.local_addr(),
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "delete initial slice: {body}");
+
+    let foreign_payload = r#"{
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "admin-controller",
+                "custom": "keep"
+            }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{"addresses": ["2001:db8::1"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 8443}]
+    }"#;
+    let (st, created_foreign) = raw_https_post_json(
+        h1.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &ca_pem,
+        auth,
+        foreign_payload,
+    )
+    .await;
+    assert_eq!(st, 201, "create foreign IPv6 slice: {created_foreign}");
+    let foreign_uid =
+        serde_json::from_str::<serde_json::Value>(&created_foreign).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h1.shutdown().await.unwrap();
+
+    // Boot 2 (loopback restart): foreign IPv6 slice must NOT block startup and must remain untouched.
+    let h2 = SingleNodeServer::start(durable_cfg(dir.path(), "es-upgrade-node"))
+        .await
+        .expect("restart with foreign IPv6 EndpointSlice must succeed");
+    let (st, after_foreign) = raw_https_get(
+        h2.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET foreign slice after restart: {after_foreign}");
+    let fj: serde_json::Value = serde_json::from_str(&after_foreign).unwrap();
+    assert_eq!(fj["metadata"]["uid"], foreign_uid);
+    assert_eq!(fj["addressType"], "IPv6");
+    assert_eq!(
+        fj["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "admin-controller"
+    );
+    assert_eq!(fj["metadata"]["labels"]["custom"], "keep");
+    assert_eq!(fj["endpoints"][0]["addresses"][0], "2001:db8::1");
+    assert_eq!(fj["ports"][0]["port"], 8443);
+
+    // Now replace with a RustKube-owned IPv6 slice to test owned IPv6 -> IPv4 upgrade.
+    let (st, body) = raw_https_request(
+        h2.local_addr(),
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "delete foreign slice: {body}");
+
+    let owned_v6_payload = r#"{
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "rustkube-apiserver"
+            }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{"addresses": ["2001:db8::2"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 6443}]
+    }"#;
+    let (st, created_owned_v6) = raw_https_post_json(
+        h2.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &ca_pem,
+        auth,
+        owned_v6_payload,
+    )
+    .await;
+    assert_eq!(st, 201, "create owned IPv6 slice: {created_owned_v6}");
+    let owned_v6_uid =
+        serde_json::from_str::<serde_json::Value>(&created_owned_v6).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h2.shutdown().await.unwrap();
+
+    // Boot 3 (wildcard with node_ip 192.0.2.10): owned IPv6 slice is deleted with
+    // UID + RV preconditions and recreated as IPv4 with 192.0.2.10.
+    let mut cfg3 = durable_cfg(dir.path(), "es-upgrade-node");
+    cfg3.bind_addr = "0.0.0.0:0".parse().unwrap();
+    cfg3.node_ip = "192.0.2.10".parse().unwrap();
+    let h3 = SingleNodeServer::start(cfg3)
+        .await
+        .expect("restart replacing owned IPv6 EndpointSlice with IPv4 must succeed");
+    let h3_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        h3.local_addr().port(),
+    );
+    let (st, after_owned) = raw_https_get(
+        h3_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET recreated IPv4 slice: {after_owned}");
+    let oj: serde_json::Value = serde_json::from_str(&after_owned).unwrap();
+    assert_ne!(
+        oj["metadata"]["uid"].as_str(),
+        Some(owned_v6_uid.as_str()),
+        "owned IPv6 -> IPv4 upgrade must delete and recreate the slice (new UID)"
+    );
+    assert_eq!(oj["addressType"], "IPv4");
+    assert_eq!(
+        oj["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "rustkube-apiserver"
+    );
+    assert_eq!(oj["endpoints"][0]["addresses"][0], "192.0.2.10");
+    assert_eq!(oj["ports"][0]["port"], i64::from(h3.local_addr().port()));
+    h3.shutdown().await.unwrap();
+}
+
+/// R2 P1-1: Durable upgrade from an R1 (`711527bc`) store whose `v3-complete`
+/// marker is already set strips ONLY the R1-era `endpoints` resource and
+/// `scheduling.k8s.io/priorityclasses` rule from `ClusterRole/system:rk-bootstrap`
+/// while preserving any unrelated administrator-added custom rules (and never
+/// recreating the role if an administrator deletes it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_preserves_custom_rules()
+ {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW, ROLE_BOOTSTRAP,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let admin = RequestContext::new(Identity::default());
+
+    // Boot 1: initialize durable store (`v3-complete`), then rewind
+    // `ClusterRole/system:rk-bootstrap` to simulate an R1 (`711527bc`) store
+    // that ALSO has an unrelated administrator-added custom rule (`get configmaps`),
+    // and clear any one-shot bootstrap-RBAC upgrade marker.
+    let h1 = SingleNodeServer::start(durable_cfg(dir.path(), "r1-boot-upgrade"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_value(h1.store(), KEY_BOOTSTRAP_MARKER).await,
+        Some(MARKER_V3_COMPLETE.to_vec())
+    );
+    let remote1 = RemoteClient::from_kubeconfig_file(h1.kubeconfig_path()).unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let admin_auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    // Seed an Endpoints object, a Service, and a ConfigMap so HTTPS authz checks exercise real objects.
+    let (st, ep_seed) = raw_https_post_json(
+        h1.local_addr(),
+        "/api/v1/namespaces/default/endpoints",
+        &ca_pem,
+        admin_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/other Endpoints: {ep_seed}");
+    let (st, svc_seed) = raw_https_post_json(
+        h1.local_addr(),
+        "/api/v1/namespaces/default/services",
+        &ca_pem,
+        admin_auth,
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"other-svc","namespace":"default"},"spec":{"ports":[{"port":80,"targetPort":80}]}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/other-svc Service: {svc_seed}");
+    let (st, cm_seed) = raw_https_post_json(
+        h1.local_addr(),
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        admin_auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"admin-custom-cm","namespace":"default"},"data":{"k":"v"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/admin-custom-cm ConfigMap: {cm_seed}");
+
+    let mut cr = remote1
+        .get_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            ROLE_BOOTSTRAP,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let custom_cm_rule = PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec![String::new()],
+        resources: vec!["configmaps".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    cr.0.rules = Some(vec![
+        PolicyRule {
+            verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["namespaces".to_owned(), "serviceaccounts".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "create".to_owned(),
+                "get".to_owned(),
+                "update".to_owned(),
+                "list".to_owned(),
+            ]),
+            api_groups: vec![String::new()],
+            resources: vec!["endpoints".to_owned(), "services".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "create".to_owned(),
+                "get".to_owned(),
+                "update".to_owned(),
+            ]),
+            api_groups: vec!["discovery.k8s.io".to_owned()],
+            resources: vec!["endpointslices".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "create".to_owned(),
+                "get".to_owned(),
+                "update".to_owned(),
+                "list".to_owned(),
+            ]),
+            api_groups: vec!["scheduling.k8s.io".to_owned()],
+            resources: vec!["priorityclasses".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        custom_cm_rule.clone(),
+    ]);
+    remote1
+        .update_typed(&admin, &cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    h1.store()
+        .txn(TxnRequest::delete(
+            KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            None,
+        ))
+        .await
+        .unwrap();
+    h1.shutdown().await.unwrap();
+
+    // Boot 2 (durable upgrade restart with `v3-complete` already set):
+    // (a) `system:rk-bootstrap` must get 403 over HTTPS for `endpoints` and `priorityclasses`;
+    // (b) unrelated admin-added `configmaps` custom rule must be preserved intact.
+    for restart in 1..=2 {
+        let h = SingleNodeServer::start(durable_cfg(dir.path(), "r1-boot-upgrade"))
+            .await
+            .unwrap();
+        let boot_cert = h
+            .pki()
+            .issue_client_cert(
+                "system:rk-bootstrap",
+                vec!["system:authenticated".to_owned()],
+            )
+            .unwrap();
+        let boot_auth = Some((boot_cert.cert_pem.as_str(), boot_cert.key_pem.as_str()));
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/endpoints/other",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap GET endpoints must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "POST",
+            "/api/v1/namespaces/default/endpoints",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"unauth-ep","namespace":"default"}}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap POST endpoints must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/api/v1/namespaces/default/endpoints/other",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap PUT endpoints must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/endpoints",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: admin-added LIST endpoints verb must stay 200: {body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap GET priorityclasses must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "POST",
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"unauth-pc"},"value":100}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap POST priorityclasses must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"system-cluster-critical"},"value":2000000000}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap PUT priorityclasses must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: admin-added LIST priorityclasses verb must stay 200: {body}"
+        );
+
+        let (st, svc_body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/services/other-svc",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: system:rk-bootstrap GET services must stay 200: {svc_body}"
+        );
+        let (st, svc_put_body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/api/v1/namespaces/default/services/other-svc",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            &svc_body,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: system:rk-bootstrap PUT services must stay 200: {svc_put_body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/configmaps/admin-custom-cm",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: unrelated admin custom configmaps rule must stay 200: {body}"
+        );
+
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let persisted = remote
+            .get_typed::<CrObj>(
+                &admin,
+                NamespaceScope::Cluster,
+                ROLE_BOOTSTRAP,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let rules = persisted.0.rules.as_deref().unwrap_or(&[]);
+        assert!(
+            rules.contains(&custom_cm_rule),
+            "restart {restart}: admin custom rule missing from ClusterRole/system:rk-bootstrap: {rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|r| {
+                r.resources
+                    .iter()
+                    .any(|res| res == "endpoints" || res == "priorityclasses")
+                    && r.verbs
+                        .iter()
+                        .flatten()
+                        .any(|v| matches!(v.as_str(), "create" | "get" | "update"))
+            }),
+            "restart {restart}: R1 create/get/update on endpoints/priorityclasses still present: {rules:?}"
+        );
+        assert_eq!(
+            stored_value(h.store(), KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER).await,
+            Some(MIGRATION_V1_BOOTSTRAP_ROLE_NARROW.to_vec()),
+            "restart {restart}: one-shot bootstrap RBAC migration marker must be persisted"
+        );
+
+        h.shutdown().await.unwrap();
+    }
+
+    // Boot 4: verify admin deletion of `ClusterRole/system:rk-bootstrap` is respected
+    // even if the one-shot migration has never run (e.g. deleted before upgrade).
+    let h_del = SingleNodeServer::start(durable_cfg(dir.path(), "r1-boot-upgrade"))
+        .await
+        .unwrap();
+    let remote_del = RemoteClient::from_kubeconfig_file(h_del.kubeconfig_path()).unwrap();
+    remote_del
+        .delete_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            ROLE_BOOTSTRAP,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    h_del
+        .store()
+        .txn(TxnRequest::delete(
+            KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            None,
+        ))
+        .await
+        .unwrap();
+    h_del.shutdown().await.unwrap();
+
+    let h_after_del = SingleNodeServer::start(durable_cfg(dir.path(), "r1-boot-upgrade"))
+        .await
+        .unwrap();
+    let remote_after = RemoteClient::from_kubeconfig_file(h_after_del.kubeconfig_path()).unwrap();
+    let get_res = remote_after
+        .get_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            ROLE_BOOTSTRAP,
+            &GetOptions::default(),
+        )
+        .await;
+    assert!(
+        get_res.as_ref().is_err_and(ClientError::is_not_found),
+        "admin-deleted ClusterRole/system:rk-bootstrap must stay absent on upgrade: {get_res:?}"
+    );
+    h_after_del.shutdown().await.unwrap();
+}
+
+/// R2 P1-2: A custom finalizer on an owned `IPv6` `default/kubernetes` EndpointSlice
+/// MUST NOT prevent API server startup (which would deadlock any controller trying to
+/// remove the finalizer over HTTPS). Instead, startup proceeds normally while deletion
+/// is pending (`deletionTimestamp` set), cancels cleanly if shut down while pending,
+/// and automatically recreates the owned `IPv4` `default/kubernetes` EndpointSlice as
+/// soon as the finalizer is removed over HTTPS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_r2_p1_2_finalizer_on_owned_ipv6_endpointslice_does_not_block_startup() {
+    let dir = TempDir::new().unwrap();
+
+    // Boot 1: initialize durable store, then seed a RustKube-owned IPv6
+    // `default/kubernetes` EndpointSlice guarded by a custom finalizer.
+    let h1 = SingleNodeServer::start(durable_cfg(dir.path(), "es-finalizer-node"))
+        .await
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    let (st, body) = raw_https_request(
+        h1.local_addr(),
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "delete initial slice: {body}");
+
+    let owned_v6_with_finalizer = r#"{
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "finalizers": ["example.com/hold-ipv6-slice"],
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "rustkube-apiserver"
+            }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{"addresses": ["2001:db8::9"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 6443}]
+    }"#;
+    let (st, created_body) = raw_https_post_json(
+        h1.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &ca_pem,
+        auth,
+        owned_v6_with_finalizer,
+    )
+    .await;
+    assert_eq!(
+        st, 201,
+        "create owned IPv6 slice with finalizer: {created_body}"
+    );
+    let owned_v6_uid =
+        serde_json::from_str::<serde_json::Value>(&created_body).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h1.shutdown().await.unwrap();
+
+    // Boot 2: startup MUST succeed even though DELETE leaves the slice terminating.
+    let mut cfg2 = durable_cfg(dir.path(), "es-finalizer-node");
+    cfg2.bind_addr = "0.0.0.0:0".parse().unwrap();
+    cfg2.node_ip = "192.0.2.10".parse().unwrap();
+    let h2 = SingleNodeServer::start(cfg2)
+        .await
+        .expect("startup with finalizer on owned IPv6 EndpointSlice must not fail");
+    let h2_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        h2.local_addr().port(),
+    );
+    let (st, ready_body) = raw_https_get(h2_local, "/readyz", &ca_pem, auth).await;
+    assert_eq!(
+        st, 200,
+        "HTTPS /readyz while finalizer pending: {ready_body}"
+    );
+
+    let (st, pending_body) = raw_https_get(
+        h2_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET terminating owned IPv6 slice: {pending_body}");
+    let pj: serde_json::Value = serde_json::from_str(&pending_body).unwrap();
+    assert_eq!(pj["metadata"]["uid"], owned_v6_uid);
+    assert_eq!(pj["addressType"], "IPv6");
+    assert!(
+        pj["metadata"]["deletionTimestamp"]
+            .as_str()
+            .is_some_and(|ts| !ts.is_empty()),
+        "bootstrap must have initiated deletion (deletionTimestamp set): {pending_body}"
+    );
+    // Shut down while still terminating to confirm the background reconciler cancels cleanly.
+    h2.shutdown().await.unwrap();
+
+    // Boot 3: restart with the slice ALREADY terminating (`deletionTimestamp` already set),
+    // verify HTTPS still starts cleanly, then remove the finalizer over HTTPS and confirm
+    // the owned IPv4 `default/kubernetes` EndpointSlice is automatically recreated.
+    let mut cfg3 = durable_cfg(dir.path(), "es-finalizer-node");
+    cfg3.bind_addr = "0.0.0.0:0".parse().unwrap();
+    cfg3.node_ip = "192.0.2.10".parse().unwrap();
+    let h3 = SingleNodeServer::start(cfg3)
+        .await
+        .expect("restart with already-terminating owned IPv6 EndpointSlice must succeed");
+    let h3_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        h3.local_addr().port(),
+    );
+    let (st, mut_body) = raw_https_get(
+        h3_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "GET already-terminating slice on boot 3: {mut_body}"
+    );
+    let mut obj: serde_json::Value = serde_json::from_str(&mut_body).unwrap();
+    assert_eq!(obj["metadata"]["uid"], owned_v6_uid);
+    assert!(
+        obj["metadata"]["deletionTimestamp"]
+            .as_str()
+            .is_some_and(|ts| !ts.is_empty()),
+        "slice must still be terminating before finalizer removal: {mut_body}"
+    );
+
+    // Delete both `ClusterRole/system:rk-bootstrap` and its binding BEFORE finalizer
+    // removal to confirm the internal reconciler does not depend on persisted RBAC
+    // (and never recreates the deleted role or binding).
+    let (st, del_cr_body) = raw_https_request(
+        h3_local,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st, 200,
+        "delete ClusterRole/system:rk-bootstrap: {del_cr_body}"
+    );
+    let (st, del_crb_body) = raw_https_request(
+        h3_local,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st, 200,
+        "delete ClusterRoleBinding/system:rk-bootstrap: {del_crb_body}"
+    );
+    let boot_cert = h3
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let boot_auth = Some((boot_cert.cert_pem.as_str(), boot_cert.key_pem.as_str()));
+    wait_until(
+        "external RBAC snapshot revokes system:rk-bootstrap EndpointSlice access",
+        || async {
+            let (st, _) = raw_https_get(
+                h3_local,
+                "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+                &ca_pem,
+                boot_auth,
+            )
+            .await;
+            st == 403
+        },
+    )
+    .await;
+
+    // Clear the finalizer over HTTPS via PUT.
+    obj["metadata"]["finalizers"] = serde_json::json!([]);
+    let put_payload = serde_json::to_string(&obj).unwrap();
+    let (st, put_body) = raw_https_http1_write(
+        h3_local,
+        "PUT",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        "application/json",
+        &ca_pem,
+        auth,
+        &put_payload,
+    )
+    .await;
+    assert_eq!(st, 200, "remove finalizer via PUT: {put_body}");
+
+    // Background reconciler must watch the deletion complete and recreate the IPv4 slice.
+    let expected_port = i64::from(h3.local_addr().port());
+    wait_until(
+        "owned IPv4 kubernetes EndpointSlice recreated after finalizer removal",
+        || async {
+            let (st, body) = raw_https_get(
+                h3_local,
+                "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+                &ca_pem,
+                auth,
+            )
+            .await;
+            if st != 200 {
+                return false;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+                return false;
+            };
+            v["addressType"] == "IPv4"
+                && v["metadata"]["uid"].as_str() != Some(owned_v6_uid.as_str())
+        },
+    )
+    .await;
+
+    let (st, recreated_body) = raw_https_get(
+        h3_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET recreated IPv4 slice: {recreated_body}");
+    let oj: serde_json::Value = serde_json::from_str(&recreated_body).unwrap();
+    assert_ne!(oj["metadata"]["uid"].as_str(), Some(owned_v6_uid.as_str()));
+    assert_eq!(oj["addressType"], "IPv4");
+    assert!(
+        oj["metadata"]["deletionTimestamp"].is_null(),
+        "recreated IPv4 slice must not be terminating: {oj}"
+    );
+    assert_eq!(
+        oj["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "rustkube-apiserver"
+    );
+    assert_eq!(oj["endpoints"][0]["addresses"][0], "192.0.2.10");
+    assert_eq!(oj["ports"][0]["port"], expected_port);
+
+    // Deleted ClusterRole/ClusterRoleBinding for `system:rk-bootstrap` must remain absent (404).
+    let (st, cr_body) = raw_https_get(
+        h3_local,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "deleted ClusterRole/system:rk-bootstrap must stay 404: {cr_body}"
+    );
+    let (st, crb_body) = raw_https_get(
+        h3_local,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "deleted ClusterRoleBinding/system:rk-bootstrap must stay 404: {crb_body}"
+    );
+    h3.shutdown().await.unwrap();
+}
+
+/// Upstream Audit Batch 4 shipped-server binary proof for S2, S3, and W3:
+/// spawns the actual `rustkube-server-single` binary and exercises over HTTPS:
+/// - S2: `metadata.resourceVersion: "0"` create (201), PUT (200), PATCH (200),
+///   while non-zero RV on create returns 500 and stale non-zero RV on PUT/PATCH returns 409.
+/// - S3: `sendInitialEvents=true` without `allowWatchBookmarks=true` returns 200 + initial
+///   `ADDED` events (and no `BOOKMARK`); with `allowWatchBookmarks=true` includes the
+///   `k8s.io/initial-events-end` bookmark.
+/// - W3: future-RV watch returns 200 (not 504), holds open until `timeoutSeconds` or until
+///   writes advance the store past the requested RV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_server_watch_and_rv_semantics_s2_s3_w3() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--bind-addr=127.0.0.1:0",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let _guard = KillOnDrop(child);
+
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "rustkube-server-single exited before becoming ready");
+            if line.contains("ready in") {
+                return line;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in ready line: {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or(api_url)
+        .parse()
+        .unwrap_or_else(|e| panic!("bad api addr {api_url:?}: {e}"));
+
+    let ca_pem = std::fs::read_to_string(data_dir.join("pki/ca.crt")).unwrap();
+    let cert_pem = std::fs::read_to_string(data_dir.join("pki/admin.crt")).unwrap();
+    let key_pem = std::fs::read_to_string(data_dir.join("pki/admin.key")).unwrap();
+    let tls_connector = {
+        let ca_ders = rk_authn::decode_pem_all(&ca_pem, "CERTIFICATE").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ca_ders {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certs: Vec<CertificateDer<'static>> =
+            rk_authn::decode_pem_all(&cert_pem, "CERTIFICATE")
+                .unwrap()
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect();
+        let key = rk_authn::decode_pem_single_secret(&key_pem, "PRIVATE KEY").unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                certs,
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+    };
+
+    let send_req =
+        |method: &'static str, path: String, content_type: Option<&'static str>, body: String| {
+            let connector = tls_connector.clone();
+            async move {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let server_name = ServerName::try_from("localhost").unwrap();
+                let tls = connector.connect(server_name, tcp).await.unwrap();
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    let _ignored = conn.await;
+                });
+                let mut req_b = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("host", format!("127.0.0.1:{}", addr.port()))
+                    .header("accept", "application/json");
+                if let Some(ct) = content_type {
+                    req_b = req_b.header("content-type", ct);
+                }
+                let req = req_b
+                    .body(http_body_util::Full::new(Bytes::from(body)))
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                let status = resp.status().as_u16();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+    let cms = "/api/v1/namespaces/default/configmaps";
+
+    // --- S2: resourceVersion: "0" ---
+    let (code, body) = send_req(
+        "POST",
+        cms.to_owned(),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": "0"},
+            "data": {"k": "v1"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "S2 create with RV=0 failed: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rv1 = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rv1, "0");
+
+    // Non-zero RV on create still returns 500.
+    let (code, body) = send_req(
+        "POST",
+        cms.to_owned(),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm-bad", "resourceVersion": "99"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 500, "create with non-zero RV must fail 500: {body}");
+
+    // PUT with resourceVersion: "0" succeeds (200).
+    let (code, body) = send_req(
+        "PUT",
+        format!("{cms}/s2-cm"),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": "0"},
+            "data": {"k": "v2"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "S2 PUT with RV=0 failed: {body}");
+
+    // PATCH with resourceVersion: "0" succeeds (200).
+    let (code, body) = send_req(
+        "PATCH",
+        format!("{cms}/s2-cm"),
+        Some("application/merge-patch+json"),
+        serde_json::json!({
+            "metadata": {"resourceVersion": "0"},
+            "data": {"k": "v3"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "S2 PATCH with RV=0 failed: {body}");
+    let patched: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cur_rv: u64 = patched["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // PUT with stale non-zero RV still returns 409.
+    let (code, body) = send_req(
+        "PUT",
+        format!("{cms}/s2-cm"),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": rv1},
+            "data": {"k": "stale"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 409, "stale non-zero RV PUT must fail 409: {body}");
+
+    // --- S3: WatchList sendInitialEvents=true without allowWatchBookmarks=true ---
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=0&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "S3 WatchList without bookmarks failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "s2-cm"),
+        "expected initial ADDED for s2-cm: {events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e["type"] != "BOOKMARK"),
+        "must not emit BOOKMARK when allowWatchBookmarks=false: {events:?}"
+    );
+
+    // With allowWatchBookmarks=true, synthetic initial-events-end bookmark is emitted.
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=0&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "S3 WatchList with bookmarks failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|e| {
+            e["type"] == "BOOKMARK"
+                && e["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+        }),
+        "expected initial-events-end BOOKMARK: {events:?}"
+    );
+
+    // --- W3: Future-RV watch ---
+    let started = Instant::now();
+    let (code, body) = send_req(
+        "GET",
+        format!("{cms}?watch=true&resourceVersion=999999999999999999&timeoutSeconds=1"),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "W3 future-RV watch must return 200: {body}");
+    assert!(body.trim().is_empty(), "expected empty body: {body:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "W3 watch returned too quickly ({:?})",
+        started.elapsed()
+    );
+
+    // Near-future RV watch wakes and delivers once writes advance past target RV.
+    let target = cur_rv + 2;
+    let watch_fut = send_req(
+        "GET",
+        format!("{cms}?watch=true&resourceVersion={target}&timeoutSeconds=2"),
+        None,
+        String::new(),
+    );
+    let writer_fut = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for name in ["w3-skip-1", "w3-skip-2", "w3-hit-3"] {
+            let (c, b) = send_req(
+                "POST",
+                cms.to_owned(),
+                Some("application/json"),
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": name}
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(c, 201, "create {name} failed: {b}");
+        }
+    };
+    let ((code, body), ()) = tokio::join!(watch_fut, writer_fut);
+    assert_eq!(code, 200, "W3 near-future watch failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "w3-hit-3"),
+        "expected w3-hit-3 after store passed RV {target}: {events:?}"
+    );
+
+    // P1-7 (https.rs pump): WatchList with unreachable future RV and short
+    // timeoutSeconds=1 must deliver its 504 ResourceVersionTooLarge ERROR frame
+    // rather than closing empty at 1s.
+    let wl_started = Instant::now();
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "W3 WatchList future-RV must return 200: {body}");
+    assert!(
+        wl_started.elapsed() >= Duration::from_secs(2),
+        "W3 WatchList closed before WaitFresh elapsed ({:?})",
+        wl_started.elapsed()
+    );
+    let wl_events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        wl_events.len(),
+        1,
+        "expected 504 ERROR frame on short timeoutSeconds=1 WatchList, got {body:?}"
+    );
+    assert_eq!(wl_events[0]["type"], "ERROR", "{wl_events:?}");
+    assert_eq!(wl_events[0]["object"]["code"], 504, "{wl_events:?}");
+    assert_eq!(
+        wl_events[0]["object"]["details"]["causes"][0]["reason"], "ResourceVersionTooLarge",
+        "{wl_events:?}"
+    );
+
+    // R3 P1-1 (https.rs pump): future-RV WatchList with timeoutSeconds=i64::MAX
+    // must never panic/abort when rearming after WaitFresh resolves (both on
+    // reachable catch-up and unreachable 504).
+    let (code, body) = send_req(
+        "POST",
+        cms.to_owned(),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "w3-max-seed"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "create w3-max-seed failed: {body}");
+    let seed_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let max_target: u64 = seed_json["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        + 1;
+    let reachable_watch = {
+        let connector = tls_connector.clone();
+        let uri = format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={max_target}&timeoutSeconds={}",
+            i64::MAX
+        );
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let server_name = ServerName::try_from("localhost").unwrap();
+            let tls = connector.connect(server_name, tcp).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ignored = conn.await;
+            });
+            let req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("host", format!("127.0.0.1:{}", addr.port()))
+                .header("accept", "application/json")
+                .body(http_body_util::Full::new(Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let mut body_stream = resp.into_body();
+            let mut acc = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(frame))) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    http_body_util::BodyExt::frame(&mut body_stream),
+                )
+                .await
+                {
+                    if let Ok(data) = frame.into_data() {
+                        acc.push_str(&String::from_utf8_lossy(&data));
+                        if acc.contains("k8s.io/initial-events-end") {
+                            return acc;
+                        }
+                    }
+                }
+            }
+            acc
+        }
+    };
+    let bump_writer = async {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (c, b) = send_req(
+            "POST",
+            cms.to_owned(),
+            Some("application/json"),
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "w3-max-bump"}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c, 201, "create w3-max-bump failed: {b}");
+    };
+    let (reachable_body, ()) = tokio::join!(reachable_watch, bump_writer);
+    assert!(
+        reachable_body.contains("k8s.io/initial-events-end"),
+        "expected initial-events-end bookmark on HTTPS timeoutSeconds=i64::MAX catch-up, got {reachable_body:?}"
+    );
+
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds={}",
+            i64::MAX
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "W3 WatchList timeoutSeconds=i64::MAX must return 200: {body}"
+    );
+    let max_events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        max_events.len(),
+        1,
+        "expected 504 ERROR frame on HTTPS timeoutSeconds=i64::MAX WatchList, got {body:?}"
+    );
+    assert_eq!(max_events[0]["type"], "ERROR", "{max_events:?}");
+    assert_eq!(max_events[0]["object"]["code"], 504, "{max_events:?}");
+    assert_eq!(
+        max_events[0]["object"]["details"]["causes"][0]["reason"], "ResourceVersionTooLarge",
+        "{max_events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// test-kubectl-krew-plugins R6: `pods/log` in the shipped server, and the log
+// follower over files written by the runtime's real rotation code.
+// ---------------------------------------------------------------------------
+
+/// One CRI record per `text`, appended through `rustkube-rt`'s real log writer
+/// (which rotates by size, naming and pruning generations itself).
+fn write_cri_lines(
+    log: &mut rustkube_rt::crilog::CriLog,
+    now: std::time::SystemTime,
+    texts: &[String],
+) {
+    use rustkube_rt::crilog::{StreamKind, push_cri_line};
+    for text in texts {
+        let mut record = Vec::new();
+        push_cri_line(&mut record, now, StreamKind::Stdout, true, text.as_bytes());
+        log.append(&record, now).unwrap();
+    }
+}
+
+fn numbered(tag: &str, range: core::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("{tag}-{i:05}")).collect()
+}
+
+fn joined(lines: &[String]) -> String {
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Polls `follower` until it reports "caught up" twice in a row (the poll that
+/// moves to a new generation does not read it yet), collecting its output.
+fn drain_follower(follower: &mut rk_kubelet_streaming::logs::LogFollower) -> String {
+    let mut out = Vec::new();
+    let mut idle = 0;
+    for _ in 0..10_000 {
+        let batch = follower.poll_batch().unwrap();
+        assert!(!batch.done, "a running attempt's follow must not finish");
+        idle = if batch.wait_for_more && batch.chunks.is_empty() {
+            idle + 1
+        } else {
+            0
+        };
+        out.extend(batch.chunks.concat());
+        if idle == 2 {
+            return String::from_utf8(out).unwrap();
+        }
+    }
+    panic!("follower never caught up");
+}
+
+/// [R6 finding 1] The follower walks the generations `rustkube-rt` itself leaves
+/// on disk. The writer below is the runtime's real rotation code (`CriLog`),
+/// not hand-written file names: while the follower is caught up on generation
+/// `A`, the writer rotates several times (`A -> B -> C -> …`), so retained
+/// generations lie between the follower's file and the live `0.log`. Every
+/// line must arrive exactly once, in the order written, whether the wall clock
+/// behaves, stands still (rotations within one tick) or steps back.
+#[test]
+fn krew_r6_follower_walks_generations_written_by_the_real_rotation_code() {
+    use rk_kubelet_streaming::backend::ConfinedLogTarget;
+    use rk_kubelet_streaming::logs::{LogFollower, LogOptions, Timestamp};
+    use rustkube_rt::crilog::{CriLog, RotationPolicy, rotated_files};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    // Wall-clock second of each burst of lines (a burst spans several rotations).
+    let clocks: [(&str, [u64; 4]); 3] = [
+        ("advancing", [10, 20, 30, 40]),
+        ("standing still", [10, 10, 10, 10]),
+        ("stepping back", [50, 20, 20, 5]),
+    ];
+    for (what, seconds) in clocks {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("logs");
+        let live = root.join("default_web_0a1b2c3d").join("app").join("0.log");
+        let policy = RotationPolicy {
+            max_size: 400,
+            max_files: 64,
+        };
+        let mut log = CriLog::open(&root, &live, policy).unwrap();
+        let mut expected = Vec::new();
+        let mut received = String::new();
+
+        let first = numbered("warmup", 0..3);
+        write_cri_lines(&mut log, base, &first);
+        expected.extend(first);
+        let target = ConfinedLogTarget::cri(
+            root.clone(),
+            "default_web_0a1b2c3d".to_owned(),
+            "app".to_owned(),
+            "0.log".to_owned(),
+        )
+        .unwrap();
+        let opts = LogOptions {
+            follow: true,
+            ..LogOptions::default()
+        };
+        let (mut follower, initial) =
+            LogFollower::open_confined(target, opts, Timestamp::now()).unwrap();
+        received.push_str(core::str::from_utf8(&initial.concat()).unwrap());
+        received.push_str(&drain_follower(&mut follower));
+
+        for (burst, secs) in seconds.into_iter().enumerate() {
+            let before = log.rotations;
+            let lines = numbered(&format!("burst{burst}"), 0..40);
+            write_cri_lines(&mut log, base + Duration::from_secs(secs), &lines);
+            assert!(
+                log.rotations >= before + 3,
+                "{what}: a burst must leave generations between the follower and 0.log"
+            );
+            expected.extend(lines);
+            received.push_str(&drain_follower(&mut follower));
+        }
+        assert_eq!(log.prune_errors, 0, "{what}");
+        assert!(rotated_files(&live).unwrap().len() >= 12, "{what}");
+        assert_eq!(received, joined(&expected), "clock {what}");
+    }
+}
+
+/// An HTTP/1.1 connection to one of the server's TLS listeners (verified as
+/// `server_name`) as `client`.
+async fn open_tls_connection(
+    addr: SocketAddr,
+    server_name: &'static str,
+    ca_pem: &str,
+    client: (&str, &str),
+) -> hyper::client::conn::http1::SendRequest<Empty<Bytes>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for der in rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap() {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs: Vec<CertificateDer<'static>> = rk_authn::decode_pem_all(client.0, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let key = rk_authn::decode_pem_single_secret(client.1, "PRIVATE KEY").unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            certs,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+        .connect(ServerName::try_from(server_name).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    sender
+}
+
+/// A streamed `GET` (`kubectl logs -f`): the status and the still-open body.
+async fn open_log_stream(
+    addr: SocketAddr,
+    server_name: &'static str,
+    path: &str,
+    ca_pem: &str,
+    client: (&str, &str),
+) -> (u16, hyper::body::Incoming) {
+    let mut sender = open_tls_connection(addr, server_name, ca_pem, client).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    (resp.status().as_u16(), resp.into_body())
+}
+
+/// Reads `body` until `buf` holds `lines` complete lines (10 s without a frame fails).
+async fn read_stream_lines(body: &mut hyper::body::Incoming, buf: &mut Vec<u8>, lines: usize) {
+    while buf.iter().filter(|b| **b == b'\n').count() < lines {
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "log stream stalled after {} of {lines} lines",
+                    buf.iter().filter(|b| **b == b'\n').count()
+                )
+            })
+            .expect("log stream ended early")
+            .unwrap();
+        if let Some(data) = frame.data_ref() {
+            buf.extend_from_slice(data);
+        }
+    }
+}
+
+/// Reads `body` to its end (the server closes a follow when the attempt ended).
+async fn read_stream_to_end(body: &mut hyper::body::Incoming, buf: &mut Vec<u8>) {
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), body.frame())
+        .await
+        .expect("log stream did not end")
+    {
+        if let Some(data) = frame.unwrap().data_ref() {
+            buf.extend_from_slice(data);
+        }
+    }
+}
+
+/// The fake runtime's newest attempt of `default/<pod uid>`'s `app` container
+/// that is running, with the log path the kubelet gave the runtime for it.
+async fn running_app_attempt(
+    handle: &ServerHandle,
+    pod_uid: &str,
+    attempt: u32,
+) -> (String, PathBuf) {
+    let fake = handle.fake_kubelet().expect("fake kubelet handles");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = fake.runtime.containers().into_iter().find(|c| {
+            c.pod_uid == pod_uid && c.name == "app" && c.attempt == attempt && c.is_running()
+        });
+        if let Some(c) = found {
+            let cfg = fake.runtime.container_config(&c.id).unwrap();
+            return (c.id, PathBuf::from(cfg.log_path));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attempt {attempt} of the app container never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [R6 finding 5] `kubectl logs` / `kubectl logs -f` against the shipped server:
+/// `pods/log` is in discovery (and no connect subresource the server does not
+/// serve), the request is authorized as `get pods/log`, relayed by the API
+/// server to the node's kubelet endpoint (the port the Node publishes) and
+/// answered by the log follower from the files under the kubelet's log root.
+///
+/// The log files are written by `rustkube-rt`'s real writer at the path the
+/// kubelet handed the (fake) runtime, so rotation is the runtime's own. One
+/// follow stays open across several rotations and ends, complete, when the
+/// container is restarted; a request that arrives while the new attempt has no
+/// log file yet waits for it instead of serving the previous attempt's log
+/// ([R6 finding 6]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_endpoint() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "log-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // Discovery lists what is served: `pods/log`, and no other connect subresource.
+    let (code, body) = raw_https_get(addr, "/api/v1", &ca, Some(admin)).await;
+    assert_eq!(code, 200, "{body}");
+    let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let resources: Vec<&serde_json::Value> = v1["resources"].as_array().unwrap().iter().collect();
+    let log = resources
+        .iter()
+        .find(|r| r["name"] == "pods/log")
+        .expect("pods/log must be in /api/v1 discovery");
+    assert_eq!(log["kind"], "Pod");
+    assert_eq!(log["namespaced"], true);
+    assert_eq!(log["verbs"], serde_json::json!(["get"]));
+    for unserved in [
+        "pods/exec",
+        "pods/attach",
+        "pods/portforward",
+        "pods/proxy",
+        "services/proxy",
+        "nodes/proxy",
+    ] {
+        assert!(
+            !resources.iter().any(|r| r["name"] == unserved),
+            "{unserved} is not served and must not be in discovery"
+        );
+    }
+
+    // The Node publishes the port the kubelet endpoint really listens on.
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    let node = remote
+        .get_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "log-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.0.status.daemon_endpoints.kubelet_endpoint.port,
+        i32::from(kubelet_addr.port())
+    );
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "logs"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(&remote, &ctx, "default", "logs", Duration::from_secs(10)).await;
+    let uid = pod.metadata.uid.clone();
+    let (id0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    let log_root = dir.path().join("logs");
+    assert_eq!(
+        path0,
+        log_root
+            .join(format!("default_logs_{uid}"))
+            .join("app")
+            .join("0.log")
+    );
+    let policy = RotationPolicy {
+        max_size: 2048,
+        max_files: 64,
+    };
+    let mut log0 = CriLog::open(&log_root, &path0, policy).unwrap();
+    let mut attempt0 = numbered("attempt0", 0..5);
+    write_cri_lines(&mut log0, SystemTime::now(), &attempt0);
+
+    let base = "/api/v1/namespaces/default/pods/logs/log";
+    let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+    assert_eq!((code, body.as_str()), (200, joined(&attempt0).as_str()));
+    let (code, body) = raw_https_get(addr, &format!("{base}?tailLines=2"), &ca, Some(admin)).await;
+    assert_eq!(
+        (code, body.as_str()),
+        (200, joined(&attempt0[3..]).as_str())
+    );
+    let (code, body) =
+        raw_https_get(addr, &format!("{base}?container=nosuch"), &ca, Some(admin)).await;
+    assert_eq!(code, 400, "{body}");
+
+    // `kubectl logs -f`, held open across rotations made by the real writer.
+    let (code, mut stream) = open_log_stream(
+        addr,
+        "localhost",
+        &format!("{base}?follow=true"),
+        &ca,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let mut followed = Vec::new();
+    read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+    for burst in 0..6 {
+        let lines = numbered(&format!("attempt0-burst{burst}"), 0..40);
+        write_cri_lines(&mut log0, SystemTime::now(), &lines);
+        attempt0.extend(lines);
+        // Mostly let the follower fall generations behind; sometimes let it catch up.
+        if burst % 3 == 2 {
+            read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+        }
+    }
+    assert!(log0.rotations >= 4, "rotations: {}", log0.rotations);
+    read_stream_lines(&mut stream, &mut followed, attempt0.len()).await;
+    assert_eq!(
+        String::from_utf8(followed.clone()).unwrap(),
+        joined(&attempt0)
+    );
+
+    // Container restart during the follow: the last lines of the attempt are
+    // delivered, then the stream ends (as upstream: a follow is of one attempt).
+    let last = numbered("attempt0-last", 0..3);
+    write_cri_lines(&mut log0, SystemTime::now(), &last);
+    attempt0.extend(last);
+    drop(log0);
+    handle.fake_kubelet().unwrap().runtime.crash(&id0, 1);
+    read_stream_to_end(&mut stream, &mut followed).await;
+    assert_eq!(
+        String::from_utf8(followed).unwrap(),
+        joined(&attempt0),
+        "the follow must deliver every line of the attempt once, in order"
+    );
+
+    // The restarted attempt logs to `1.log`, which does not exist yet: a request
+    // now waits for it. The newest file on disk is attempt 0's and is not served.
+    let (_id1, path1) = running_app_attempt(&handle, &uid, 1).await;
+    assert_eq!(path1.file_name().unwrap(), "1.log");
+    assert!(!path1.exists());
+    let pending = {
+        let (ca, cert, key) = (
+            ca.clone(),
+            kc.client_cert_pem.clone(),
+            kc.client_key_pem.clone(),
+        );
+        tokio::spawn(async move { raw_https_get(addr, base, &ca, Some((&cert, &key))).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !pending.is_finished(),
+        "a request must wait for the attempt's log file"
+    );
+    let attempt1 = numbered("attempt1", 0..4);
+    let mut log1 = CriLog::open(&log_root, &path1, policy).unwrap();
+    write_cri_lines(&mut log1, SystemTime::now(), &attempt1);
+    let (code, body) = pending.await.unwrap();
+    assert_eq!((code, body.as_str()), (200, joined(&attempt1).as_str()));
+
+    // `--previous` is the attempt before the runtime's current one.
+    let (code, body) =
+        raw_https_get(addr, &format!("{base}?previous=true"), &ca, Some(admin)).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.ends_with(&joined(&attempt0[attempt0.len() - 3..])),
+        "{body}"
+    );
+    assert!(!body.contains("attempt1"), "{body}");
+
+    // Authorized like upstream: `get pods/log` in the namespace, nothing less.
+    let alice = handle
+        .pki()
+        .issue_client_cert("alice", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let alice_pem = (alice.cert_pem.as_str(), alice.key_pem.as_str());
+    let (code, body) = raw_https_get(addr, base, &ca, Some(alice_pem)).await;
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("pods/log") || body.contains("\"log\""),
+        "{body}"
+    );
+    remote
+        .create_typed(
+            &ctx,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "pod-log-reader".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![rule(&["get"], "", &["pods/log"], &[])]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &ctx,
+            &user_binding("alice-pod-log-reader", "alice", "pod-log-reader"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_until("alice may read pod logs", || async {
+        raw_https_get(addr, base, &ca, Some(alice_pem)).await.0 == 200
+    })
+    .await;
+    // ... which does not open the node's kubelet endpoint to her.
+    // (Its certificate is the node's: the node name and IP, not `localhost`.)
+    let kubelet_path = "/containerLogs/default/logs/app";
+    for (who, client, want) in [("alice", alice_pem, 403), ("admin", admin, 200)] {
+        let (code, mut body) =
+            open_log_stream(kubelet_addr, "log-node", kubelet_path, &ca, client).await;
+        let mut text = Vec::new();
+        read_stream_to_end(&mut body, &mut text).await;
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(code, want, "{who} at the kubelet endpoint: {text}");
+        if want == 200 {
+            assert_eq!(text, joined(&attempt1));
+        }
+    }
+
+    // The other connect subresources are not served (and not in discovery).
+    for unserved in ["exec?command=true", "attach", "portforward", "proxy/"] {
+        let path = format!("/api/v1/namespaces/default/pods/logs/{unserved}");
+        let (code, body) = raw_https_get(addr, &path, &ca, Some(admin)).await;
+        assert_eq!(code, 404, "{path}: {body}");
+    }
+
+    // A pod that is not there.
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/pods/absent/log",
+        &ca,
+        Some(admin),
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
+
+    // The request is audited as what it is.
+    let audited = handle.audit().any(|r| {
+        r.username == "alice"
+            && r.resource == "pods"
+            && r.subresource == "log"
+            && r.status_code == 200
+    });
+    assert!(audited, "the relayed pods/log request must be audited");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 finding 5 (P1)] A recreated Pod must NEVER receive its predecessor's logs
+/// while the predecessor's sandbox still exists and the new Pod's sandbox does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r7_f5_recreated_pod_never_serves_predecessor_logs() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "recreate-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "recreated"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let old_pod = wait_for_pod_running(
+        &remote,
+        &ctx,
+        "default",
+        "recreated",
+        Duration::from_secs(10),
+    )
+    .await;
+    let old_uid = old_pod.metadata.uid.clone();
+    let (_old_cid, old_path) = running_app_attempt(&handle, &old_uid, 0).await;
+    let log_root = dir.path().join("logs");
+    let mut old_log = CriLog::open(
+        &log_root,
+        &old_path,
+        RotationPolicy {
+            max_size: 4096,
+            max_files: 8,
+        },
+    )
+    .unwrap();
+    write_cri_lines(
+        &mut old_log,
+        SystemTime::now(),
+        &["old-pod-secret-log".to_owned()],
+    );
+    drop(old_log);
+
+    // Confirm old pod's logs are readable first.
+    let base = "/api/v1/namespaces/default/pods/recreated/log";
+    let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+    assert_eq!((code, body.as_str()), (200, "old-pod-secret-log\n"));
+
+    // Hold the kubelet informer's Pod lookup frozen at `old_uid` (deliberately one revision
+    // behind!) AND hold the old sandbox in the runtime so cached UID, PodStatus, and retained
+    // sandbox ALL agree on the predecessor across delete + recreate!
+    let fake = handle.fake_kubelet().unwrap();
+    assert!(
+        fake.pods.freeze_pod("default", "recreated"),
+        "expected kubelet informer to have cached old pod before recreate"
+    );
+    fake.runtime.fail_sandbox_removals(100);
+    remote
+        .delete_typed::<PodObj>(
+            &ctx,
+            NamespaceScope::namespaced("default"),
+            "recreated",
+            &DeleteOptions {
+                grace_period_seconds: Some(0),
+                ..DeleteOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Wait until the API object is gone, then recreate with the same name.
+    wait_until("old pod deleted from API", || async {
+        remote
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "recreated",
+                &GetOptions::default(),
+            )
+            .await
+            .is_err()
+    })
+    .await;
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "recreated"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_until("new pod scheduled", || async {
+        remote
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "recreated",
+                &GetOptions::default(),
+            )
+            .await
+            .ok()
+            .is_some_and(|p| !p.0.spec.node_name.is_empty() && p.0.metadata.uid != old_uid)
+    })
+    .await;
+    let new_pod = remote
+        .get_typed::<PodObj>(
+            &ctx,
+            NamespaceScope::namespaced("default"),
+            "recreated",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0;
+    let new_uid = new_pod.metadata.uid.clone();
+    assert_ne!(new_uid, old_uid);
+    // No convergence sleep: verify the kubelet informer is STILL pinned to `old_uid` AND
+    // the old sandbox is still alive while the API server has `new_uid`!
+    let (cached_pod, _) = fake
+        .pods
+        .pod_and_status("default", "recreated")
+        .expect("frozen kubelet pod lookup must still see predecessor");
+    assert_eq!(
+        cached_pod.metadata.uid, old_uid,
+        "kubelet informer must deliberately lag one revision behind at old_uid"
+    );
+    assert!(
+        fake.runtime.sandbox_uids().contains(&old_uid),
+        "old sandbox should still be present"
+    );
+    assert!(
+        !fake.runtime.sandbox_uids().contains(&new_uid),
+        "new sandbox should not exist yet"
+    );
+
+    // Requesting logs for the recreated Pod MUST NOT return the predecessor's logs:
+    // API server forwards `X-RustKube-Pod-UID: <new_uid>` and kubelet rejects the mismatch!
+    let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+    assert!(
+        code != 200 && !body.contains("old-pod-secret-log"),
+        "recreated pod received predecessor's logs! status={code} body={body:?}"
+    );
+
+    // Clear frozen view & injected failure so shutdown cleans up cleanly.
+    fake.pods.clear_frozen();
+    fake.runtime.fail_sandbox_removals(0);
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 finding 6 (P1)] `kubectl logs --previous` during `CrashLoopBackOff` must
+/// select `lastState.terminated.containerID` (the just-exited crash), NOT the
+/// second-highest runtime attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r7_f6_previous_logs_during_crashloopbackoff_selects_last_terminated_attempt() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "crashloop-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "crashloop"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(
+        &remote,
+        &ctx,
+        "default",
+        "crashloop",
+        Duration::from_secs(10),
+    )
+    .await;
+    let uid = pod.metadata.uid.clone();
+    let log_root = dir.path().join("logs");
+    let policy = RotationPolicy {
+        max_size: 4096,
+        max_files: 8,
+    };
+
+    // Attempt 0 runs, writes attempt-0 logs, then crashes (exit 1).
+    let (id0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    let mut log0 = CriLog::open(&log_root, &path0, policy).unwrap();
+    write_cri_lines(
+        &mut log0,
+        SystemTime::now(),
+        &["crash-attempt-0".to_owned()],
+    );
+    drop(log0);
+    handle.fake_kubelet().unwrap().runtime.crash(&id0, 1);
+
+    // Attempt 1 restarts immediately (first restart has 0 backoff), writes attempt-1 logs,
+    // then crashes (exit 1) -> enters CrashLoopBackOff (10s backoff, so attempt 2 is pending).
+    let (id1, path1) = running_app_attempt(&handle, &uid, 1).await;
+    let mut log1 = CriLog::open(&log_root, &path1, policy).unwrap();
+    write_cri_lines(
+        &mut log1,
+        SystemTime::now(),
+        &["crash-attempt-1".to_owned()],
+    );
+    drop(log1);
+    handle.fake_kubelet().unwrap().runtime.crash(&id1, 1);
+
+    // Wait for CrashLoopBackOff with lastState.terminated = attempt 1.
+    wait_until(
+        "pod enters CrashLoopBackOff with attempt 1 in lastState",
+        || async {
+            let Ok(p) = remote
+                .get_typed::<PodObj>(
+                    &ctx,
+                    NamespaceScope::namespaced("default"),
+                    "crashloop",
+                    &GetOptions::default(),
+                )
+                .await
+            else {
+                return false;
+            };
+            p.0.status.container_statuses.iter().any(|cs| {
+                cs.name == "app"
+                    && cs
+                        .state
+                        .waiting
+                        .as_ref()
+                        .is_some_and(|w| w.reason == "CrashLoopBackOff")
+                    && cs
+                        .last_state
+                        .terminated
+                        .as_ref()
+                        .is_some_and(|t| t.container_id.ends_with(&id1))
+            })
+        },
+    )
+    .await;
+
+    // During CrashLoopBackOff, `--previous` MUST return attempt 1's logs (`lastState.terminated`),
+    // NOT attempt 0's logs!
+    let base = "/api/v1/namespaces/default/pods/crashloop/log";
+    let (code, body) =
+        raw_https_get(addr, &format!("{base}?previous=true"), &ca, Some(admin)).await;
+    assert_eq!(
+        (code, body.as_str()),
+        (200, "crash-attempt-1\n"),
+        "--previous during CrashLoopBackOff must serve lastState.terminated (attempt 1), got: {body:?}"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 finding 7 (P1)] The API server's kubelet client certificate MUST NOT carry
+/// `O=system:masters`; deleting its RBAC binding MUST deny a fresh `pods/log` request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r7_f7_revoking_kubelet_client_rbac_denies_fresh_log_request() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "rbac-kubelet-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "rbaclog"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod =
+        wait_for_pod_running(&remote, &ctx, "default", "rbaclog", Duration::from_secs(10)).await;
+    let uid = pod.metadata.uid.clone();
+    let (_id0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    let log_root = dir.path().join("logs");
+    let mut log0 = CriLog::open(
+        &log_root,
+        &path0,
+        RotationPolicy {
+            max_size: 4096,
+            max_files: 8,
+        },
+    )
+    .unwrap();
+    write_cri_lines(&mut log0, SystemTime::now(), &["before-revoke".to_owned()]);
+    drop(log0);
+
+    let base = "/api/v1/namespaces/default/pods/rbaclog/log";
+    let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+    assert_eq!((code, body.as_str()), (200, "before-revoke\n"));
+
+    // The kubelet client's ClusterRoleBinding must exist and deleting it must revoke access.
+    remote
+        .delete_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "kubeadm:apiserver-kubelet-client",
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("ClusterRoleBinding/kubeadm:apiserver-kubelet-client must exist");
+
+    wait_until(
+        "revoked kubelet client RBAC denies fresh pods/log",
+        || async {
+            let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
+            code != 200 && !body.contains("before-revoke")
+        },
+    )
+    .await;
+
+    // [R7 P2-1] Direct kubelet endpoint also authenticates valid ServiceAccount
+    // bearer tokens (no client cert), enforcing `get nodes/proxy` via live RBAC.
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    let tr_body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#;
+    let (tr_code, tr_resp) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca,
+        Some(admin),
+        tr_body,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "mint default SA token: {tr_resp}");
+    let sa_token = serde_json::from_str::<serde_json::Value>(&tr_resp).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let kubelet_bearer_get = |token: &str| {
+        let ca = ca.clone();
+        let token = token.to_owned();
+        async move {
+            let mut roots = rustls::RootCertStore::empty();
+            for der in rk_authn::decode_pem_all(&ca, "CERTIFICATE").unwrap() {
+                roots.add(CertificateDer::from(der)).unwrap();
+            }
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let tcp = TcpStream::connect(kubelet_addr).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+                .connect(ServerName::try_from("rbac-kubelet-node").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ignored = conn.await;
+            });
+            let req = Request::builder()
+                .method("GET")
+                .uri("/containerLogs/default/rbaclog/app")
+                .header("host", format!("127.0.0.1:{}", kubelet_addr.port()))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let mut body_bytes = Vec::new();
+            let mut incoming = resp.into_body();
+            read_stream_to_end(&mut incoming, &mut body_bytes).await;
+            (status, String::from_utf8(body_bytes).unwrap())
+        }
+    };
+
+    // Bogus token -> 401; valid SA token without nodes/proxy RBAC -> 403.
+    let (code, _) = kubelet_bearer_get("not-a-valid-jwt").await;
+    assert_eq!(code, 401);
+    let (code, body) = kubelet_bearer_get(&sa_token).await;
+    assert_eq!(code, 403, "SA token without RBAC must be 403: {body}");
+
+    // Grant `system:kubelet-api-admin` to `system:serviceaccount:default:default` -> 200!
+    remote
+        .create_typed(
+            &ctx,
+            &user_binding(
+                "default-sa-kubelet-api",
+                "system:serviceaccount:default:default",
+                "system:kubelet-api-admin",
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    wait_until(
+        "SA bearer token authorized on direct kubelet endpoint",
+        || async {
+            let (code, body) = kubelet_bearer_get(&sa_token).await;
+            code == 200 && body == "before-revoke\n"
+        },
+    )
+    .await;
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R7 finding 9 (P1)] WebSocket `pods/log` (`Upgrade: websocket`,
+/// `Sec-WebSocket-Protocol: binary.k8s.io`) must complete the 101 upgrade AND
+/// deliver actual log frames through the shipped HTTPS listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_r7_f9_websocket_pods_log_delivers_frames_through_shipped_https_listener() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "ws-log-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "wslog"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod =
+        wait_for_pod_running(&remote, &ctx, "default", "wslog", Duration::from_secs(10)).await;
+    let uid = pod.metadata.uid.clone();
+    let (_id0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    let log_root = dir.path().join("logs");
+    let mut log0 = CriLog::open(
+        &log_root,
+        &path0,
+        RotationPolicy {
+            max_size: 4096,
+            max_files: 8,
+        },
+    )
+    .unwrap();
+    write_cri_lines(&mut log0, SystemTime::now(), &["ws-frame-hello".to_owned()]);
+    drop(log0);
+
+    // Open raw TLS HTTP/1.1 connection and request WebSocket upgrade on pods/log.
+    let mut roots = rustls::RootCertStore::empty();
+    for der in rk_authn::decode_pem_all(&ca, "CERTIFICATE").unwrap() {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+            .unwrap()
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    let key = rk_authn::decode_pem_single_secret(&kc.client_key_pem, "PRIVATE KEY").unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            certs,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET /api/v1/namespaces/default/pods/wslog/log HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n",
+        addr.port()
+    );
+    tls.write_all(req.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+
+    // Read HTTP response headers + WebSocket frames until we get payload bytes or timeout.
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "TLS stream closed before 101 headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                return pos + 4;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for 101 response");
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    assert!(
+        head.starts_with("HTTP/1.1 101 "),
+        "expected 101 Switching Protocols, got: {head:?}"
+    );
+    // Compute RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key || GUID)).
+    let digest = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    );
+    let expected_accept = {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = digest.as_ref();
+        let mut out = String::with_capacity(28);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TBL[(b0 >> 2) as usize] as char);
+            out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    assert_eq!(expected_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    let mut got_proto = None;
+    let mut got_accept = None;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "sec-websocket-protocol" => got_proto = Some(v.trim().to_owned()),
+                "sec-websocket-accept" => got_accept = Some(v.trim().to_owned()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        got_proto.as_deref(),
+        Some("binary.k8s.io"),
+        "missing/wrong binary.k8s.io protocol header: {head:?}"
+    );
+    assert_eq!(
+        got_accept.as_deref(),
+        Some(expected_accept.as_str()),
+        "Sec-WebSocket-Accept mismatch: {head:?}"
+    );
+
+    let mut ws_bytes = raw[header_end..].to_vec();
+    let payload = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut collected = Vec::new();
+        let mut in_binary = false;
+        loop {
+            // Parse strict unmasked server->client RFC 6455 binary frames (`binary.k8s.io`).
+            while ws_bytes.len() >= 2 {
+                let fin = (ws_bytes[0] & 0x80) != 0;
+                let rsv = ws_bytes[0] & 0x70;
+                let opcode = ws_bytes[0] & 0x0f;
+                let masked = (ws_bytes[1] & 0x80) != 0;
+                assert_eq!(rsv, 0, "unexpected non-zero RSV bits in WebSocket frame");
+                assert!(!masked, "server->client WebSocket frame must not be masked");
+                let len_byte = ws_bytes[1] & 0x7f;
+                let (hdr_len, pay_len) = if len_byte < 126 {
+                    (2usize, usize::from(len_byte))
+                } else if len_byte == 126 {
+                    if ws_bytes.len() < 4 {
+                        break;
+                    }
+                    (
+                        4,
+                        usize::from(u16::from_be_bytes([ws_bytes[2], ws_bytes[3]])),
+                    )
+                } else {
+                    if ws_bytes.len() < 10 {
+                        break;
+                    }
+                    let n = u64::from_be_bytes([
+                        ws_bytes[2],
+                        ws_bytes[3],
+                        ws_bytes[4],
+                        ws_bytes[5],
+                        ws_bytes[6],
+                        ws_bytes[7],
+                        ws_bytes[8],
+                        ws_bytes[9],
+                    ]);
+                    (10, usize::try_from(n).unwrap())
+                };
+                if ws_bytes.len() < hdr_len + pay_len {
+                    break;
+                }
+                let frame_payload = ws_bytes[hdr_len..hdr_len + pay_len].to_vec();
+                ws_bytes.drain(..hdr_len + pay_len);
+                match opcode {
+                    0x2 => {
+                        assert!(
+                            !in_binary,
+                            "unexpected new binary frame while fragmented binary message is active"
+                        );
+                        collected.extend_from_slice(&frame_payload);
+                        in_binary = !fin;
+                    }
+                    0x0 => {
+                        assert!(
+                            in_binary,
+                            "unexpected WebSocket continuation frame outside an active binary message"
+                        );
+                        collected.extend_from_slice(&frame_payload);
+                        in_binary = !fin;
+                    }
+                    0x1 => {
+                        panic!("binary.k8s.io WebSocket stream sent forbidden text frame (opcode 0x1)");
+                    }
+                    0x8 => {
+                        assert!(fin && !in_binary, "invalid close frame state");
+                        return collected;
+                    }
+                    0x9 | 0xa => {
+                        assert!(fin, "control frame must not be fragmented");
+                    }
+                    other => panic!("unexpected WebSocket opcode 0x{other:x}"),
+                }
+            }
+            if !in_binary
+                && collected
+                    .windows(b"ws-frame-hello\n".len())
+                    .any(|w| w == b"ws-frame-hello\n")
+            {
+                return collected;
+            }
+            let n = tls.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return collected;
+            }
+            ws_bytes.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("timed out waiting for WebSocket pods/log frames (listener lacks upgrade support!)");
+    let text = String::from_utf8(payload).unwrap();
+    assert_eq!(text, "ws-frame-hello\n");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Verifies the interaction between `N1` anonymous authentication / pre-body
+/// authorization and `pods/log` node-proxy routing:
+/// 1. With `--anonymous-auth=true` (default), unauthenticated `GET`/`POST` to
+///    `pods/log` (including unsent `Content-Length` bodies and percent-encoded
+///    `/%6cog` paths) fail closed immediately with `403 Forbidden`, never leak
+///    pod logs, never buffer request bodies, and record `pods/log` audit
+///    denials, while authorized `GET pods/log` returns `200 OK` and audits
+///    `Allow`.
+/// 2. With `--anonymous-auth=false`, unauthenticated `pods/log` (plain and
+///    percent-encoded) fail closed with `401 Unauthorized` while authorized
+///    `GET pods/log` still succeeds with `200 OK`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn krew_n1_pods_log_anonymous_auth_403_401_pre_body_and_authorized() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    // --- Part 1: --anonymous-auth=true (default) ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        cfg.node_name = "anon-log-node".to_owned();
+        assert!(cfg.anonymous_auth);
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let addr = handle.local_addr();
+        let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+        let ctx = RequestContext::new(Identity::default());
+        let ca = handle.pki().ca_cert_pem().to_owned();
+        let kc = handle.pki().admin_kubeconfig(handle.server_url());
+        let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+        remote
+            .create_typed(
+                &ctx,
+                &sample_pod("default", "anon-log-pod"),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+        let pod = wait_for_pod_running(
+            &remote,
+            &ctx,
+            "default",
+            "anon-log-pod",
+            Duration::from_secs(10),
+        )
+        .await;
+        let (_cid, path0) = running_app_attempt(&handle, &pod.metadata.uid, 0).await;
+        let log_root = dir.path().join("logs");
+        let policy = RotationPolicy {
+            max_size: 4096,
+            max_files: 4,
+        };
+        let mut log0 = CriLog::open(&log_root, &path0, policy).unwrap();
+        write_cri_lines(
+            &mut log0,
+            SystemTime::now(),
+            &["secret-pod-log-line".to_owned()],
+        );
+        drop(log0);
+
+        let log_path = "/api/v1/namespaces/default/pods/anon-log-pod/log";
+        let encoded_log_path = "/api/v1/namespaces/default/pods/anon-log-pod/%6cog";
+
+        // Anonymous GET pods/log -> 403 Forbidden, no log leak, audited.
+        let (code, body) = raw_https_get(addr, log_path, &ca, None).await;
+        assert_eq!(code, 403, "anonymous GET pods/log must return 403: {body}");
+        assert!(
+            !body.contains("secret-pod-log-line"),
+            "anonymous 403 must never leak pod logs: {body}"
+        );
+
+        // Anonymous GET/POST pods/log and percent-encoded /%6cog with unsent
+        // Content-Length body must immediately return 403 without buffering.
+        for req_bytes in [
+            format!(
+                "GET {log_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+            ),
+            format!(
+                "POST {log_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+            ),
+            format!(
+                "GET {encoded_log_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+            ),
+        ] {
+            let (pre_code, pre_resp) = raw_tls_exchange_bytes(
+                addr,
+                &ca,
+                None,
+                req_bytes.as_bytes(),
+                Duration::from_secs(3),
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("anonymous pods/log with unsent body must not hang: {e}"));
+            assert_eq!(
+                pre_code, 403,
+                "anonymous pods/log with unsent body must return 403 immediately: {pre_resp}"
+            );
+            assert!(
+                !pre_resp.contains("secret-pod-log-line"),
+                "anonymous response must never leak pod logs: {pre_resp}"
+            );
+        }
+
+        // Authorized admin GET pods/log -> 200 OK with expected log output.
+        let (ok_code, ok_body) = raw_https_get(addr, log_path, &ca, Some(admin)).await;
+        assert_eq!(
+            ok_code, 200,
+            "authorized GET pods/log must return 200: {ok_body}"
+        );
+        assert_eq!(ok_body, "secret-pod-log-line\n");
+
+        // Verify audit trail captured both the anonymous Deny (403) and admin Allow (200).
+        let records = handle.audit().snapshot();
+        assert!(
+            records.iter().any(|r| {
+                r.username == "system:anonymous"
+                    && r.resource_request
+                    && r.resource == "pods"
+                    && r.subresource == "log"
+                    && r.verb == "get"
+                    && r.decision == AuditDecision::Deny
+                    && r.status_code == 403
+            }),
+            "audit trail must record anonymous 403 Deny on pods/log"
+        );
+        assert!(
+            records.iter().any(|r| {
+                r.resource_request
+                    && r.resource == "pods"
+                    && r.subresource == "log"
+                    && r.verb == "get"
+                    && r.decision == AuditDecision::Allow
+                    && r.status_code == 200
+            }),
+            "audit trail must record authorized 200 Allow on pods/log"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    // --- Part 2: --anonymous-auth=false ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        cfg.node_name = "noanon-log-node".to_owned();
+        cfg.anonymous_auth = false;
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let addr = handle.local_addr();
+        let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+        let ctx = RequestContext::new(Identity::default());
+        let ca = handle.pki().ca_cert_pem().to_owned();
+        let kc = handle.pki().admin_kubeconfig(handle.server_url());
+        let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+        remote
+            .create_typed(
+                &ctx,
+                &sample_pod("default", "noanon-log-pod"),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+        let pod = wait_for_pod_running(
+            &remote,
+            &ctx,
+            "default",
+            "noanon-log-pod",
+            Duration::from_secs(10),
+        )
+        .await;
+        let (_cid, path0) = running_app_attempt(&handle, &pod.metadata.uid, 0).await;
+        let log_root = dir.path().join("logs");
+        let policy = RotationPolicy {
+            max_size: 4096,
+            max_files: 4,
+        };
+        let mut log0 = CriLog::open(&log_root, &path0, policy).unwrap();
+        write_cri_lines(
+            &mut log0,
+            SystemTime::now(),
+            &["private-pod-log-line".to_owned()],
+        );
+        drop(log0);
+
+        let log_path = "/api/v1/namespaces/default/pods/noanon-log-pod/log";
+        let encoded_log_path = "/api/v1/namespaces/default/pods/noanon-log-pod/%6cog";
+
+        for path in [log_path, encoded_log_path] {
+            let (code, body) = raw_https_get(addr, path, &ca, None).await;
+            assert_eq!(
+                code, 401,
+                "unauthenticated GET {path} with --anonymous-auth=false must return 401: {body}"
+            );
+            assert!(
+                !body.contains("private-pod-log-line"),
+                "401 response must never leak pod logs: {body}"
+            );
+        }
+
+        let (ok_code, ok_body) = raw_https_get(addr, log_path, &ca, Some(admin)).await;
+        assert_eq!(
+            ok_code, 200,
+            "authorized GET pods/log with --anonymous-auth=false must return 200: {ok_body}"
+        );
+        assert_eq!(ok_body, "private-pod-log-line\n");
+
+        handle.shutdown().await.unwrap();
+    }
+}
+
+async fn raw_https_method_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    content_type: &str,
+    body: &str,
+) -> (u16, String) {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .unwrap()
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY").unwrap();
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .header("accept", "application/json")
+        .header("content-type", content_type)
+        .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<(&str, &str)>) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/configmaps",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"a":"1"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let orig_uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!orig_uid.is_empty(), "{body}");
+
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"add","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"b":"9"}}}]"#,
+    )
+    .await;
+    assert_eq!(status, 422, "P1 expected 422, got {status}: {body}");
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
+    // Root replace with invalid kind -> 422 Invalid; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"NoSuchKind","metadata":{"name":"jp-root"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 bad kind expected 422, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
+    // Root replace with JSON array `[]` -> 422 Invalid; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":[]}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 array replace expected 422, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
+    verify_p1_json_patch_followups(addr, ca_pem, auth, &orig_uid).await;
+}
+
+async fn verify_p1_json_patch_followups(
+    addr: SocketAddr,
+    ca_pem: &str,
+    auth: Option<(&str, &str)>,
+    orig_uid: &str,
+) {
+    // Root replace missing apiVersion -> 400 BadRequest; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"b":"9"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "P1 missing apiVersion expected 400, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "BadRequest", "{body}");
+
+    // Strategic-merge decode error on metadata must not disclose unrelated stored data.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/strategic-merge-patch+json",
+        r#"{"metadata":{"labels":123}}"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 SMP bad metadata expected 422, got {status}: {body}"
+    );
+    assert!(
+        !body.contains(r#""a":"1""#) && !body.contains(r#"\"a\":\"1\""#),
+        "P1 SMP decode error must not disclose stored data: {body}"
+    );
+
+    let (status, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cm["data"]["a"], "1", "P1 object must remain intact: {body}");
+    assert!(cm["data"].get("b").is_none(), "{body}");
+
+    // Strategic-merge with mismatched kind/apiVersion -> 200 OK returning canonical ConfigMap.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/strategic-merge-patch+json",
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","data":{"smp":"ok"}}"#,
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "P1 SMP mismatched TypeMeta expected 200, got {status}: {body}"
+    );
+    let smp_out: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(smp_out["apiVersion"], "v1", "{body}");
+    assert_eq!(smp_out["kind"], "ConfigMap", "{body}");
+    assert_eq!(smp_out["data"]["smp"], "ok", "{body}");
+
+    // Valid root replace with matching GVK -> 200 OK retaining original metadata.uid.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"k":"v2"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "P1 valid root replace expected 200, got {status}: {body}"
+    );
+    let replaced: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(replaced["data"]["k"], "v2", "{body}");
+    assert!(replaced["data"].get("a").is_none(), "{body}");
+    assert_eq!(replaced["metadata"]["uid"], orig_uid, "{body}");
+}
+
+async fn verify_a4_limitrange_defaults(addr: SocketAddr, ca_pem: &str, auth: Option<(&str, &str)>) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"audit-lr"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/serviceaccounts",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default"}}"#,
+    )
+    .await;
+    assert!(
+        status == 201 || status == 409,
+        "expected 201 or 409 for default SA, got {status}: {body}"
+    );
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/limitranges",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"lim"},"spec":{"limits":[{"type":"Container","max":{"cpu":"500m","memory":"256Mi"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let lr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lr["spec"]["limits"][0]["default"]["cpu"], "500m", "{body}");
+    assert_eq!(
+        lr["spec"]["limits"][0]["default"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert_eq!(
+        lr["spec"]["limits"][0]["defaultRequest"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        lr["spec"]["limits"][0]["defaultRequest"]["memory"], "256Mi",
+        "{body}"
+    );
+
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/audit-lr/pods?dryRun=All",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"schedulerName":"no-such-scheduler","containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "A4 expected 201, got {status}: {body}");
+    let pod: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["limits"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["limits"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["requests"]["cpu"], "500m",
+        "{body}"
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["requests"]["memory"], "256Mi",
+        "{body}"
+    );
+    assert!(
+        pod["metadata"]["annotations"]["kubernetes.io/limit-ranger"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("LimitRanger plugin set:")),
+        "{body}"
+    );
+}
+
+async fn verify_w11_limitrange_validation(
+    addr: SocketAddr,
+    ca_pem: &str,
+    auth: Option<(&str, &str)>,
+) {
+    let (status, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/limitranges",
+        ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"badlr"},"spec":{"limits":[{"type":"Container","min":{"cpu":"1"},"max":{"cpu":"500m"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 422, "W11 expected 422, got {status}: {body}");
+    let lr_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lr_err["reason"], "Invalid", "{body}");
+    assert!(
+        lr_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("min value 1 is greater than max value 500m")),
+        "{body}"
+    );
+
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/audit-lr/limitranges/lim",
+        ca_pem,
+        auth,
+        "application/json",
+        r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"lim","namespace":"audit-lr"},"spec":{"limits":[{"type":"Container","min":{"cpu":"2"},"max":{"cpu":"500m"}}]}}"#,
+    )
+    .await;
+    assert_eq!(status, 422, "W11 update expected 422, got {status}: {body}");
+}
+
+/// Upstream audit batch 3 (P1, A4, W11) through the real shipped HTTPS server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let auth = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    Box::pin(verify_p1_json_patch_root(addr, &kc.ca_cert_pem, auth)).await;
+    verify_a4_limitrange_defaults(addr, &kc.ca_cert_pem, auth).await;
+    verify_w11_limitrange_validation(addr, &kc.ca_cert_pem, auth).await;
+
+    handle.shutdown().await.unwrap();
+}
+
+async fn audit2_https_send(
+    addr: SocketAddr,
+    kc: &rk_authn::AdminKubeconfig,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    user_agent: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let ca_ders = rk_authn::decode_pem_all(&kc.ca_cert_pem, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+            .unwrap()
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    let key = rk_authn::decode_pem_single_secret(&kc.client_key_pem, "PRIVATE KEY").unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            certs,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .header("accept", "application/json");
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    if let Some(ua) = user_agent {
+        req = req.header("user-agent", ua);
+    }
+    let req = req
+        .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, val)
+}
+
+fn audit2_managed_entries(obj: &serde_json::Value) -> Vec<(String, String, String, bool)> {
+    obj["metadata"]["managedFields"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            (
+                m["manager"].as_str().unwrap_or("").to_owned(),
+                m["operation"].as_str().unwrap_or("").to_owned(),
+                m["subresource"].as_str().unwrap_or("").to_owned(),
+                m["time"].as_str().is_some_and(|t| !t.is_empty()),
+            )
+        })
+        .collect()
+}
+
+/// Regression test for audit2 batch A2-B2 / X1 (PA-1, WV7, DL5, DL13, EK4, CD5)
+/// through the shipped `SingleNodeServer` over real mTLS HTTPS:
+/// * Discovery (`/apis/apps/v1`) advertises `deployments` and `deployments/status`.
+/// * A fresh Deployment settles at `generation = 1`, `observedGeneration = 1`,
+///   `revision = "1"`, with `kube-controller-manager` owning only `subresource: "status"`.
+/// * A template update advances generation `1 -> 2` (not `2 -> 4`).
+/// * All in-process controllers (Deployment, ReplicaSet, kubelet, bootstrap,
+///   node) stamp upstream manager names (`kube-controller-manager`, `kubelet`,
+///   `kube-apiserver`) and non-empty timestamps — never `""`.
+/// * SSA conflicts name `"kube-controller-manager"` with subresource `"status"`.
+/// * UA-less requests record manager `"unknown"` and SSA conflicts name `"unknown"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit2_x1_deployment_generation_and_controller_field_managers() {
+    let https_send = audit2_https_send;
+    let managed_entries = audit2_managed_entries;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let addr = h.local_addr();
+
+    // 1. Discovery check through shipped HTTPS listener.
+    let (code, disc) = https_send(
+        addr,
+        &kc,
+        "GET",
+        "/apis/apps/v1",
+        None,
+        Some("kubectl/v1.37.3"),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200, "{disc}");
+    let resources = disc["resources"].as_array().unwrap();
+    assert!(resources.iter().any(|r| r["name"] == "deployments"));
+    assert!(resources.iter().any(|r| r["name"] == "deployments/status"));
+
+    // 2. Bootstrap & Node/Lease managers match upstream (`kube-apiserver`, `kubelet`, `kube-controller-manager`).
+    let (code, ns_default) = https_send(
+        addr,
+        &kc,
+        "GET",
+        "/api/v1/namespaces/default",
+        None,
+        Some("kubectl/v1.37.3"),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let ns_mf = managed_entries(&ns_default);
+    assert!(
+        ns_mf
+            .iter()
+            .any(|(m, op, _, has_t)| m == "kube-apiserver" && op == "Update" && *has_t),
+        "default namespace must be managed by kube-apiserver with timestamp: {ns_mf:?}"
+    );
+    assert!(ns_mf.iter().all(|(m, ..)| !m.is_empty()), "{ns_mf:?}");
+
+    let (code, svc_k8s) = https_send(
+        addr,
+        &kc,
+        "GET",
+        "/api/v1/namespaces/default/services/kubernetes",
+        None,
+        Some("kubectl/v1.37.3"),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let svc_mf = managed_entries(&svc_k8s);
+    assert!(
+        svc_mf
+            .iter()
+            .any(|(m, op, _, has_t)| m == "kube-apiserver" && op == "Update" && *has_t),
+        "kubernetes service must be managed by kube-apiserver with timestamp: {svc_mf:?}"
+    );
+
+    let (code, node) = https_send(
+        addr,
+        &kc,
+        "GET",
+        &format!("/api/v1/nodes/{}", h.node_name()),
+        None,
+        Some("kubectl/v1.37.3"),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let node_mf = managed_entries(&node);
+    assert!(
+        node_mf
+            .iter()
+            .any(|(m, _, _, has_t)| m == "kubelet" && *has_t),
+        "node must be managed by kubelet with timestamp: {node_mf:?}"
+    );
+    assert!(node_mf.iter().all(|(m, ..)| !m.is_empty()), "{node_mf:?}");
+
+    // 3. Create Deployment over HTTPS and wait for controller sync.
+    let dep_body = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": "web", "namespace": "default" },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": { "app": "web" } },
+            "template": {
+                "metadata": { "labels": { "app": "web" } },
+                "spec": { "containers": [{ "name": "c", "image": "busybox:v1" }] }
+            }
+        }
+    })
+    .to_string();
+    let (code, created) = https_send(
+        addr,
+        &kc,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments?fieldManager=kubectl-create",
+        Some("application/json"),
+        Some("kubectl/v1.37.3"),
+        &dep_body,
+    )
+    .await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(created["metadata"]["generation"], 1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settled = loop {
+        let (c, d) = https_send(
+            addr,
+            &kc,
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/web",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(c, 200);
+        if d["metadata"]["annotations"]["deployment.kubernetes.io/revision"] == "1"
+            && d["status"]["observedGeneration"] == 1
+        {
+            break d;
+        }
+        assert!(Instant::now() < deadline, "deployment did not settle: {d}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(settled["metadata"]["generation"], 1);
+    assert_eq!(settled["status"]["observedGeneration"], 1);
+    let dep_mf = managed_entries(&settled);
+    assert!(
+        dep_mf
+            .iter()
+            .any(|(m, op, sub, has_t)| m == "kube-controller-manager"
+                && op == "Update"
+                && sub == "status"
+                && *has_t),
+        "deployment must have kube-controller-manager Update status with timestamp: {dep_mf:?}"
+    );
+    assert!(
+        dep_mf
+            .iter()
+            .all(|(m, _, sub, _)| m != "kube-controller-manager" || sub == "status"),
+        "deployment controller must not own main-resource fields: {dep_mf:?}"
+    );
+    assert!(dep_mf.iter().all(|(m, ..)| !m.is_empty()), "{dep_mf:?}");
+
+    // ReplicaSet owned by kube-controller-manager with timestamp.
+    let (code, rs_list) = https_send(
+        addr,
+        &kc,
+        "GET",
+        "/apis/apps/v1/namespaces/default/replicasets?labelSelector=app%3Dweb",
+        None,
+        Some("kubectl/v1.37.3"),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let rss = rs_list["items"].as_array().unwrap();
+    assert_eq!(rss.len(), 1, "{rs_list}");
+    let rs_mf = managed_entries(&rss[0]);
+    assert!(
+        rs_mf
+            .iter()
+            .any(|(m, op, _, has_t)| m == "kube-controller-manager" && op == "Update" && *has_t),
+        "replicaset must be managed by kube-controller-manager: {rs_mf:?}"
+    );
+    assert!(rs_mf.iter().all(|(m, ..)| !m.is_empty()), "{rs_mf:?}");
+
+    // 4. SSA conflict against controller-owned revision annotation names the manager and subresource.
+    let ssa_body = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"default","annotations":{"deployment.kubernetes.io/revision":"7"}}}"#;
+    let (code, ssa_resp) = https_send(
+        addr,
+        &kc,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/web?fieldManager=me",
+        Some("application/apply-patch+yaml"),
+        Some("kubectl/v1.37.3"),
+        ssa_body,
+    )
+    .await;
+    assert_eq!(code, 409, "{ssa_resp}");
+    let msg = ssa_resp["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains(
+            r#"conflict with "kube-controller-manager" with subresource "status" using apps/v1: .metadata.annotations.deployment.kubernetes.io/revision"#
+        ),
+        "unexpected SSA conflict message: {msg}"
+    );
+
+    // 5. Template change bumps generation 1 -> 2 (not 4), observedGeneration -> 2.
+    // Re-read and retry PUT on 409 Conflict because Pod readiness updates can
+    // legitimately advance `resourceVersion` after `observedGeneration == 1`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let put_resp = loop {
+        let (c, mut current) = https_send(
+            addr,
+            &kc,
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/web",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(c, 200, "{current}");
+        current["spec"]["template"]["spec"]["containers"][0]["image"] =
+            serde_json::json!("busybox:v2");
+        let (code, resp) = https_send(
+            addr,
+            &kc,
+            "PUT",
+            "/apis/apps/v1/namespaces/default/deployments/web?fieldManager=kubectl-edit",
+            Some("application/json"),
+            Some("kubectl/v1.37.3"),
+            &current.to_string(),
+        )
+        .await;
+        if code == 200 {
+            break resp;
+        }
+        assert!(
+            code == 409 && Instant::now() < deadline,
+            "unexpected PUT response ({code}): {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(put_resp["metadata"]["generation"], 2);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settled2 = loop {
+        let (c, d) = https_send(
+            addr,
+            &kc,
+            "GET",
+            "/apis/apps/v1/namespaces/default/deployments/web",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(c, 200);
+        if d["metadata"]["annotations"]["deployment.kubernetes.io/revision"] == "2"
+            && d["status"]["observedGeneration"] == 2
+        {
+            break d;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deployment v2 did not settle: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(settled2["metadata"]["generation"], 2);
+    assert_eq!(settled2["status"]["observedGeneration"], 2);
+
+    // 6. UA-less ConfigMap POST -> manager `"unknown"`, SSA conflict names `"unknown"`.
+    let cm_body =
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"noua"},"data":{"a":"1"}}"#;
+    let (code, cm_resp) = https_send(
+        addr,
+        &kc,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some("application/json"),
+        None,
+        cm_body,
+    )
+    .await;
+    assert_eq!(code, 201, "{cm_resp}");
+    let cm_mf = managed_entries(&cm_resp);
+    assert_eq!(cm_mf.len(), 1, "{cm_mf:?}");
+    assert_eq!(cm_mf[0].0, "unknown");
+    assert_eq!(cm_mf[0].1, "Update");
+    assert!(cm_mf[0].3, "timestamp must be populated: {cm_mf:?}");
+
+    let cm_ssa =
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"noua"},"data":{"a":"2"}}"#;
+    let (code, cm_conflict) = https_send(
+        addr,
+        &kc,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/noua?fieldManager=other",
+        Some("application/apply-patch+yaml"),
+        Some("kubectl/v1.37.3"),
+        cm_ssa,
+    )
+    .await;
+    assert_eq!(code, 409, "{cm_conflict}");
+    let cm_msg = cm_conflict["message"].as_str().unwrap_or("");
+    assert!(
+        cm_msg.contains(r#"conflict with "unknown" using v1: .data.a"#),
+        "unexpected UA-less SSA conflict message: {cm_msg}"
+    );
+
+    h.shutdown().await.unwrap();
+}
+
+/// Regression test for audit2 X1 R2 P1: `default` ServiceAccounts match
+/// upstream Kubernetes v1.37.3 (`pkg/controller/serviceaccount/serviceaccounts_controller.go:223`)
+/// in both fields set and `managedFields`, on first boot AND after deletion and
+/// controller recreation:
+/// * Default policy (`automount_default_sa_token = true`): omits
+///   `automountServiceAccountToken` and has no `managedFields` on first boot
+///   and after recreation; dry-run SSA setting `automountServiceAccountToken: true`
+///   returns `200 OK` (never `409 Conflict`).
+/// * Explicit opt-out (`automount_default_sa_token = false`): sets
+///   `automountServiceAccountToken: false` and attributes it to
+///   `kube-controller-manager` (never `kube-apiserver`) on both first boot and
+///   after recreation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit2_x1_default_serviceaccount_parity_first_boot_and_recreation() {
+    fn normalize_sa(mut sa: serde_json::Value) -> serde_json::Value {
+        if let Some(meta) = sa
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            meta.remove("uid");
+            meta.remove("resourceVersion");
+            meta.remove("creationTimestamp");
+            if let Some(mfs) = meta
+                .get_mut("managedFields")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for mf in mfs {
+                    if let Some(obj) = mf.as_object_mut() {
+                        assert!(
+                            obj.get("time")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|t| !t.is_empty()),
+                            "managedFields entry must carry a timestamp: {obj:?}"
+                        );
+                        obj.remove("time");
+                    }
+                }
+            }
+        }
+        sa
+    }
+
+    async fn wait_recreated_sa(
+        addr: SocketAddr,
+        kc: &rk_authn::AdminKubeconfig,
+        old_uid: &str,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (code, sa) = audit2_https_send(
+                addr,
+                kc,
+                "GET",
+                "/api/v1/namespaces/default/serviceaccounts/default",
+                None,
+                Some("kubectl/v1.37.3"),
+                "",
+            )
+            .await;
+            if code == 200
+                && sa["metadata"]["uid"]
+                    .as_str()
+                    .is_some_and(|u| !u.is_empty() && u != old_uid)
+            {
+                return sa;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "default/default ServiceAccount was not recreated (last status={code}, body={sa})"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let ssa_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": { "name": "default", "namespace": "default" },
+        "automountServiceAccountToken": true
+    })
+    .to_string();
+
+    // --- Part A: default shipped policy (upstream parity) ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.enable_controllers = true;
+        assert!(cfg.automount_default_sa_token);
+        let h = SingleNodeServer::start(cfg).await.unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(
+            &std::fs::read_to_string(h.kubeconfig_path()).unwrap(),
+        )
+        .unwrap();
+        let addr = h.local_addr();
+
+        let (code, first_sa) = audit2_https_send(
+            addr,
+            &kc,
+            "GET",
+            "/api/v1/namespaces/default/serviceaccounts/default",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200, "{first_sa}");
+        assert!(
+            first_sa.get("automountServiceAccountToken").is_none(),
+            "first-boot default SA must omit automountServiceAccountToken: {first_sa}"
+        );
+        assert!(
+            audit2_managed_entries(&first_sa).is_empty(),
+            "first-boot default SA must have no managedFields: {first_sa}"
+        );
+
+        let (ssa_code, ssa_resp) = audit2_https_send(
+            addr,
+            &kc,
+            "PATCH",
+            "/api/v1/namespaces/default/serviceaccounts/default?fieldManager=sa-ssa-check&dryRun=All",
+            Some("application/apply-patch+yaml"),
+            Some("kubectl/v1.37.3"),
+            &ssa_body,
+        )
+        .await;
+        assert_eq!(
+            ssa_code, 200,
+            "dry-run SSA setting automountServiceAccountToken=true on first boot must return 200: {ssa_resp}"
+        );
+        assert_eq!(ssa_resp["automountServiceAccountToken"], true);
+
+        let first_uid = first_sa["metadata"]["uid"].as_str().unwrap().to_owned();
+        let (del_code, del_resp) = audit2_https_send(
+            addr,
+            &kc,
+            "DELETE",
+            "/api/v1/namespaces/default/serviceaccounts/default",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(del_code, 200, "{del_resp}");
+
+        let recreated_sa = wait_recreated_sa(addr, &kc, &first_uid).await;
+        assert_eq!(
+            normalize_sa(first_sa),
+            normalize_sa(recreated_sa),
+            "first-boot and controller-recreated default SA must be identical"
+        );
+
+        let (ssa_code2, ssa_resp2) = audit2_https_send(
+            addr,
+            &kc,
+            "PATCH",
+            "/api/v1/namespaces/default/serviceaccounts/default?fieldManager=sa-ssa-check&dryRun=All",
+            Some("application/apply-patch+yaml"),
+            Some("kubectl/v1.37.3"),
+            &ssa_body,
+        )
+        .await;
+        assert_eq!(
+            ssa_code2, 200,
+            "dry-run SSA setting automountServiceAccountToken=true after recreation must return 200: {ssa_resp2}"
+        );
+
+        h.shutdown().await.unwrap();
+    }
+
+    // --- Part B: explicit opt-out policy (`automount_default_sa_token = false`) ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.enable_controllers = true;
+        cfg.automount_default_sa_token = false;
+        let h = SingleNodeServer::start(cfg).await.unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(
+            &std::fs::read_to_string(h.kubeconfig_path()).unwrap(),
+        )
+        .unwrap();
+        let addr = h.local_addr();
+
+        let (code, first_sa) = audit2_https_send(
+            addr,
+            &kc,
+            "GET",
+            "/api/v1/namespaces/default/serviceaccounts/default",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200, "{first_sa}");
+        assert_eq!(first_sa["automountServiceAccountToken"], false);
+        let first_mf = audit2_managed_entries(&first_sa);
+        assert_eq!(
+            first_mf,
+            vec![(
+                "kube-controller-manager".to_owned(),
+                "Update".to_owned(),
+                String::new(),
+                true
+            )],
+            "first-boot opt-out default SA must attribute automountServiceAccountToken to kube-controller-manager (not kube-apiserver): {first_sa}"
+        );
+
+        let first_uid = first_sa["metadata"]["uid"].as_str().unwrap().to_owned();
+        let (del_code, del_resp) = audit2_https_send(
+            addr,
+            &kc,
+            "DELETE",
+            "/api/v1/namespaces/default/serviceaccounts/default",
+            None,
+            Some("kubectl/v1.37.3"),
+            "",
+        )
+        .await;
+        assert_eq!(del_code, 200, "{del_resp}");
+
+        let recreated_sa = wait_recreated_sa(addr, &kc, &first_uid).await;
+        assert_eq!(
+            normalize_sa(first_sa),
+            normalize_sa(recreated_sa),
+            "opt-out first-boot and controller-recreated default SA must be identical"
+        );
+
+        h.shutdown().await.unwrap();
+    }
 }

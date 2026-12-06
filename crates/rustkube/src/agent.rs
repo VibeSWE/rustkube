@@ -1,0 +1,2644 @@
+//! `rustkube agent`: a remote worker node joining a RustKube control plane.
+//!
+//! ```text
+//! rustkube agent --server https://cp:6443 --ca-cert ca.crt --bootstrap-token abcdef.0123456789abcdef \
+//!                --node-name worker-1 [--node-ip IP] [--data-dir DIR] [--pod-cidr CIDR] \
+//!                [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
+//!                [--cert-expiration-secs N] [--enable-proxy | --disable-proxy]
+//! rustkube agent --bootstrap-kubeconfig bootstrap.kubeconfig --node-name worker-1 …
+//! ```
+//!
+//! # Lifecycle
+//!
+//! 1. **TLS bootstrap** ([`enroll_client_certificate`]): unless a still
+//!    valid `system:node:<name>` client certificate is already on disk, the
+//!    agent authenticates with the bootstrap token (group
+//!    `system:bootstrappers`), generates a fresh ECDSA P-256 key + PKCS#10
+//!    request (`CN=system:node:<name>`, `O=system:nodes`), PERSISTS it with
+//!    its CSR name as a [`PendingEnrollment`]
+//!    (`<data-dir>/pki/kubelet-client-pending.pem`, `0600`, `O_NOFOLLOW`,
+//!    fsync + rename), creates a `certificates.k8s.io/v1` CSR for
+//!    `kubernetes.io/kube-apiserver-client-kubelet` and waits until the
+//!    control plane's approver/signer issued it. After a crash or a lost
+//!    response the restarted agent resumes that EXACT request (same name,
+//!    same key; re-created if it vanished) instead of a new key the
+//!    node-identity claim would refuse; the pending file is removed only
+//!    after the certificate + key are installed, and discarded when the
+//!    request is definitively `Denied` / `Failed`.
+//!    Before anything is published the issued leaf must carry exactly the
+//!    CSR's public key, the `clientAuth` EKU, the requested subject, and a
+//!    validity window containing *now*.
+//! 2. The certificate **and** key are written as ONE PEM file
+//!    (`<data-dir>/pki/kubelet-client-current.pem`, `0600`, atomic rename) so
+//!    a reader can never pair a new certificate with an old key. The `pki`
+//!    directory is opened `O_NOFOLLOW` (never chmod-ed through a symlink) and
+//!    an existing credential file is only trusted when it is a regular,
+//!    non-symlink, owner-only file of bounded size.
+//! 3. **mTLS**: every further request (kubelet Node registration, Lease
+//!    heartbeat, Pod sync and status) uses an `rk-client-remote` client
+//!    whose credential source is that file, re-read live on change.
+//! 4. **Rotation** ([`rotation_deadline`]): at `issued_at + fraction *
+//!    (not_after - issued_at)` (never sooner than [`MIN_ROTATION_INTERVAL`]
+//!    after the previous attempt) the agent requests a new certificate,
+//!    authenticated as itself (`selfnodeclient` auto-approval), and atomically
+//!    replaces the file; the client swaps its connection pool on the next
+//!    request, so the kubelet keeps syncing and heartbeating throughout.
+//! 5. **Service proxy** ([`AgentProxy`]): `rk-proxy` watches Services and
+//!    EndpointSlices over the same rotating mTLS client and programs the
+//!    node's `nf_tables` ClusterIP/NodePort dataplane (on by default with a
+//!    real runtime; `--enable-proxy` / `--disable-proxy` override).
+//!
+//! The control plane must run in agent-join mode (`--enable-agent-join`
+//! and/or `--bootstrap-token`):
+//! the multi-node Node authorizer and `NodeRestriction` then confine this
+//! agent to its own Node, Lease and the Secrets/ConfigMaps/PVCs/PVs of Pods
+//! bound to it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
+use rk_authn::csr::usages;
+use rk_authn::{
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, decode_pem_all, generate_node_client_csr,
+    parse_certificate, write_secret_file_atomic,
+};
+use rk_client_api::{
+    CreateOptions, GetOptions, Identity, NamespaceScope, RequestContext, RkClient,
+};
+use rk_client_remote::{RemoteClient, RemoteClientConfig};
+use rk_cni::{CniRuntime, CniRuntimeConfig};
+use rk_controller_manager::csr::CsrObj;
+use rk_controller_manager::resource::Kube;
+use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
+use rk_kubelet::adapters::{CniNetwork, OciImageService};
+use rk_kubelet::clock::SystemClock;
+use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::volumes::HostVolumeManager;
+use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend};
+use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
+use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
+use rustkube_oci::RegistryConfig;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+/// Usage of `rustkube agent`.
+pub const USAGE: &str = "\
+usage: rustkube agent [OPTIONS]
+
+Joins this host to a RustKube control plane as a worker node.
+
+options:
+  --server <URL>                  control-plane API URL (https://HOST:PORT)
+  --ca-cert <PATH>                cluster CA certificate (PEM)
+  --bootstrap-token <ID.SECRET>   kubelet TLS bootstrap token
+  --bootstrap-kubeconfig <PATH>   kubeconfig with server, CA and bootstrap token
+                                  (instead of --server/--ca-cert/--bootstrap-token)
+  --node-name <NAME>              Node name (identity system:node:<NAME>)
+  --node-ip <IP>                  Node InternalIP (default: 127.0.0.1)
+  --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
+  --pod-cidr <CIDR>               spec.podCIDR registered for this Node
+  --fake-runtime                  in-memory fake container runtime (tests/sandboxes)
+  --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock)
+  --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
+  --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
+  --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
+  --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
+  --enable-proxy                  run the rk-proxy nftables Service proxy
+                                  (default with a real runtime)
+  --disable-proxy                 do not run the Service proxy
+                                  (default with --fake-runtime)
+  -h, --help                      show this help
+";
+
+/// Default state root.
+pub const DEFAULT_AGENT_DATA_DIR: &str = "/var/lib/rustkube-agent";
+/// Default `--cert-rotation-fraction` (upstream kubelet rotates at 70-90 %).
+pub const DEFAULT_ROTATION_FRACTION: f64 = 0.7;
+/// File holding the current client certificate + key (one PEM).
+pub const CLIENT_CERT_FILE: &str = "kubelet-client-current.pem";
+/// File holding the pending (persisted before submission, not yet
+/// installed) enrollment: CSR name, request and private key
+/// ([`PendingEnrollment`]).
+pub const PENDING_ENROLLMENT_FILE: &str = "kubelet-client-pending.pem";
+/// Lock file (`0600`, `O_NOFOLLOW`) inside `<data-dir>/pki` whose exclusive
+/// `flock` serializes every enrollment / rotation of that data dir across
+/// processes ([`EnrollLock`]).
+pub const ENROLL_LOCK_FILE: &str = ".enroll.lock";
+/// How long a CSR may stay un-issued before bootstrap/rotation gives up.
+pub const CSR_ISSUE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Interval of `GET` polls while waiting for issuance.
+const CSR_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Retry pause after a failed rotation attempt.
+const ROTATION_RETRY: Duration = Duration::from_secs(1);
+/// Minimum spacing between two scheduled rotation attempts, so a short or
+/// backdated certificate can never drive a hot CSR loop.
+pub const MIN_ROTATION_INTERVAL: Duration = Duration::from_secs(1);
+/// Upper bound of the combined certificate + key file.
+pub const MAX_CERT_FILE_BYTES: u64 = 64 * 1024;
+/// Tokio worker threads of the `rustkube agent` process.
+const AGENT_WORKER_THREADS: usize = 4;
+/// Cap of Tokio's blocking pool (file I/O, image unpacking).
+const AGENT_BLOCKING_THREADS: usize = 32;
+/// Interval at which the mTLS client re-checks the credential file.
+const CERT_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Agent error (one boxed message: 8 bytes on the stack).
+#[derive(Debug)]
+pub struct AgentError(Box<str>);
+
+const _: () = assert!(core::mem::size_of::<AgentError>() <= 24);
+
+impl core::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+#[cold]
+#[inline(never)]
+fn agent_err(msg: impl Into<String>) -> AgentError {
+    AgentError(msg.into().into_boxed_str())
+}
+
+/// Container runtime of the agent's kubelet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRuntime {
+    /// In-memory fake runtime, images, volumes and network.
+    Fake,
+    /// An already running `rustkube-rt` at `socket` (+ OCI images, host
+    /// volumes, `rk-cni`).
+    Rt {
+        /// `rustkube-rt` API socket.
+        socket: PathBuf,
+        /// CNI config dir.
+        cni_conf_dir: PathBuf,
+        /// CNI plugin dir.
+        cni_bin_dir: PathBuf,
+    },
+}
+
+/// Service proxy of the agent.
+#[derive(Clone, Default)]
+pub enum AgentProxy {
+    /// No Service proxy.
+    #[default]
+    Off,
+    /// `rk-proxy` programming the host's `nf_tables` over netlink.
+    Nftables,
+    /// `rk-proxy` programming the `nf_tables` of the network namespace at
+    /// this path (e.g. `/proc/<pid>/ns/net` or `/run/netns/<name>`) while
+    /// the agent itself runs in another one: the `NETLINK_NETFILTER` socket
+    /// is opened inside that namespace and stays bound to it. The
+    /// `healthCheckNodePort` server is disabled (it would listen in the
+    /// agent's namespace, not the dataplane's).
+    NftablesInNetns(PathBuf),
+    /// `rk-proxy` programming an in-memory verifying `nf_tables` backend
+    /// (tests/sandboxes: the dataplane state is inspectable via
+    /// [`FakeNftBackend::state_snapshot`]).
+    Fake(Arc<FakeNftBackend>),
+}
+
+impl core::fmt::Debug for AgentProxy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Nftables => "Nftables",
+            Self::NftablesInNetns(_) => "NftablesInNetns",
+            Self::Fake(_) => "Fake",
+        })
+    }
+}
+
+impl AgentProxy {
+    /// `true` unless [`AgentProxy::Off`].
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// How the agent authenticates its TLS bootstrap.
+#[derive(Clone)]
+pub enum BootstrapSource {
+    /// Explicit server URL + CA file + bootstrap token.
+    Token {
+        /// API server URL.
+        server: String,
+        /// Cluster CA certificate (PEM file).
+        ca_cert: PathBuf,
+        /// `<id>.<secret>`.
+        token: Zeroizing<String>,
+    },
+    /// A bootstrap kubeconfig (server, CA and token inside).
+    Kubeconfig(PathBuf),
+}
+
+impl core::fmt::Debug for BootstrapSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Token {
+                server, ca_cert, ..
+            } => f
+                .debug_struct("Token")
+                .field("server", server)
+                .field("ca_cert", ca_cert)
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::Kubeconfig(p) => f.debug_tuple("Kubeconfig").field(p).finish(),
+        }
+    }
+}
+
+/// `rustkube agent` configuration.
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// TLS bootstrap credentials.
+    pub bootstrap: BootstrapSource,
+    /// Node name.
+    pub node_name: String,
+    /// Node `InternalIP`.
+    pub node_ip: String,
+    /// State root (`pki/`, `kubelet/`, `logs/`).
+    pub data_dir: PathBuf,
+    /// `spec.podCIDR`.
+    pub pod_cidr: Option<String>,
+    /// Kubelet runtime.
+    pub runtime: AgentRuntime,
+    /// Rotate at this fraction of the certificate lifetime (`0 < f < 1`).
+    pub rotation_fraction: f64,
+    /// Requested certificate lifetime (`None`: the signer's maximum).
+    pub cert_expiration: Option<Duration>,
+    /// Service proxy.
+    pub proxy: AgentProxy,
+    /// Node Lease renew interval override (`None`: kubelet default).
+    pub lease_renew_interval: Option<Duration>,
+}
+
+impl AgentConfig {
+    /// Defaults for `node_name` bootstrapping from `bootstrap`.
+    #[must_use]
+    pub fn new(bootstrap: BootstrapSource, node_name: impl Into<String>) -> Self {
+        Self {
+            bootstrap,
+            node_name: node_name.into(),
+            node_ip: "127.0.0.1".to_owned(),
+            data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
+            pod_cidr: None,
+            runtime: AgentRuntime::Fake,
+            rotation_fraction: DEFAULT_ROTATION_FRACTION,
+            cert_expiration: None,
+            proxy: AgentProxy::Off,
+            lease_renew_interval: None,
+        }
+    }
+
+    /// Path of the combined client certificate + key PEM.
+    #[must_use]
+    pub fn client_cert_path(&self) -> PathBuf {
+        self.data_dir.join("pki").join(CLIENT_CERT_FILE)
+    }
+
+    /// Validates the configuration.
+    ///
+    /// # Errors
+    /// A human-readable reason.
+    pub fn validate(&self) -> Result<(), AgentError> {
+        if Identity::node(&self.node_name).is_err()
+            || self.node_name.is_empty()
+            || !self
+                .node_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err(agent_err(format!(
+                "--node-name {:?} is not a lowercase RFC 1123 subdomain",
+                self.node_name
+            )));
+        }
+        if !(self.rotation_fraction > 0.0 && self.rotation_fraction < 1.0) {
+            return Err(agent_err("--cert-rotation-fraction must be in (0, 1)"));
+        }
+        if self
+            .cert_expiration
+            .is_some_and(|d| d < Duration::from_secs(600))
+        {
+            return Err(agent_err("--cert-expiration-secs must be >= 600"));
+        }
+        if let BootstrapSource::Token { server, .. } = &self.bootstrap {
+            if !server.starts_with("https://") {
+                return Err(agent_err("--server must be an https:// URL"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parsed `rustkube agent` command line.
+#[derive(Debug)]
+pub enum AgentCommand {
+    /// Run the agent.
+    Run(Box<AgentConfig>),
+    /// Print [`USAGE`].
+    Help,
+}
+
+/// Parses `rustkube agent` arguments (after the `agent` word).
+///
+/// # Errors
+/// A usage message.
+#[allow(clippy::too_many_lines)]
+pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
+    let mut server = None;
+    let mut ca_cert = None;
+    let mut token = None;
+    let mut kubeconfig = None;
+    let mut node_name = None;
+    let mut node_ip = None;
+    let mut data_dir = None;
+    let mut pod_cidr = None;
+    let mut fake = false;
+    let mut proxy: Option<bool> = None;
+    let mut socket = None;
+    let mut cni_conf = None;
+    let mut cni_bin = None;
+    let mut fraction = None;
+    let mut expiration = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(AgentCommand::Help),
+            "--fake-runtime" => {
+                fake = true;
+                i += 1;
+                continue;
+            }
+            "--enable-proxy" | "--disable-proxy" => {
+                let on = flag == "--enable-proxy";
+                if proxy.is_some_and(|p| p != on) {
+                    return Err("--enable-proxy excludes --disable-proxy".to_owned());
+                }
+                proxy = Some(on);
+                i += 1;
+                continue;
+            }
+            "--spawn-runtime" => {
+                return Err(
+                    "--spawn-runtime is not supported by `rustkube agent`: run rustkube-rt \
+                     separately and pass --runtime-socket"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.starts_with("--") => v.clone(),
+                    _ => return Err(format!("missing value for {flag}")),
+                }
+            }
+        };
+        match flag {
+            "--server" => server = Some(value),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
+            "--bootstrap-token" => token = Some(Zeroizing::new(value)),
+            "--bootstrap-kubeconfig" => kubeconfig = Some(PathBuf::from(value)),
+            "--node-name" => node_name = Some(value),
+            "--node-ip" => node_ip = Some(value),
+            "--data-dir" => data_dir = Some(PathBuf::from(value)),
+            "--pod-cidr" => pod_cidr = Some(value),
+            "--runtime-socket" => socket = Some(PathBuf::from(value)),
+            "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
+            "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
+            "--cert-rotation-fraction" => {
+                fraction = Some(
+                    value
+                        .parse::<f64>()
+                        .map_err(|e| format!("invalid --cert-rotation-fraction: {e}"))?,
+                );
+            }
+            "--cert-expiration-secs" => {
+                expiration =
+                    Some(Duration::from_secs(value.parse::<u64>().map_err(|e| {
+                        format!("invalid --cert-expiration-secs: {e}")
+                    })?));
+            }
+            other => return Err(format!("unrecognized flag {other:?}")),
+        }
+        i += 1;
+    }
+    let bootstrap = match (kubeconfig, server, ca_cert, token) {
+        (Some(k), None, None, None) => BootstrapSource::Kubeconfig(k),
+        (None, Some(server), Some(ca_cert), Some(token)) => BootstrapSource::Token {
+            server,
+            ca_cert,
+            token,
+        },
+        (Some(_), ..) => {
+            return Err(
+                "--bootstrap-kubeconfig excludes --server/--ca-cert/--bootstrap-token".to_owned(),
+            );
+        }
+        _ => {
+            return Err(
+                "need --server, --ca-cert and --bootstrap-token (or --bootstrap-kubeconfig)"
+                    .to_owned(),
+            );
+        }
+    };
+    let node_name = node_name.ok_or("missing --node-name")?;
+    if fake && socket.is_some() {
+        return Err("--fake-runtime excludes --runtime-socket".to_owned());
+    }
+    let mut cfg = AgentConfig::new(bootstrap, node_name);
+    if let Some(ip) = node_ip {
+        cfg.node_ip = ip;
+    }
+    if let Some(d) = data_dir {
+        cfg.data_dir = d;
+    }
+    cfg.pod_cidr = pod_cidr;
+    cfg.runtime = if fake {
+        AgentRuntime::Fake
+    } else {
+        AgentRuntime::Rt {
+            socket: socket.unwrap_or_else(|| PathBuf::from("/run/rustkube/rt.sock")),
+            cni_conf_dir: cni_conf.unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
+            cni_bin_dir: cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
+        }
+    };
+    cfg.proxy = if proxy.unwrap_or(!fake) {
+        AgentProxy::Nftables
+    } else {
+        AgentProxy::Off
+    };
+    if let Some(f) = fraction {
+        cfg.rotation_fraction = f;
+    }
+    cfg.cert_expiration = expiration;
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(AgentCommand::Run(Box::new(cfg)))
+}
+
+/// When to rotate a certificate issued (received) at `issued_at` and
+/// expiring at `not_after` (unix seconds):
+/// `issued_at + fraction * (not_after - issued_at)`, never after `not_after`.
+///
+/// Measuring from the issue time rather than `notBefore` keeps a backdated
+/// certificate (signers backdate `notBefore` for clock skew) from being
+/// considered due the instant it arrives.
+#[must_use]
+pub fn rotation_deadline(issued_at: i64, not_after: i64, fraction: f64) -> SystemTime {
+    let lifetime = u64::try_from(not_after.saturating_sub(issued_at)).unwrap_or(0);
+    let start = UNIX_EPOCH + Duration::from_secs(u64::try_from(issued_at).unwrap_or(0));
+    let offset = Duration::from_secs(lifetime).mul_f64(fraction.clamp(0.0, 1.0));
+    start + offset
+}
+
+/// Facts about the certificate currently on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertInfo {
+    /// Hex serial.
+    pub serial_hex: String,
+    /// `notBefore` (unix seconds).
+    pub not_before: i64,
+    /// `notAfter` (unix seconds).
+    pub not_after: i64,
+    /// When this agent obtained the certificate (unix seconds, clamped to
+    /// `[not_before, not_after]`): the issue time of a freshly issued
+    /// certificate, the file's mtime of one loaded from disk.
+    pub issued_at: i64,
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ok = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn parse_node_leaf(pem: &str, node: &str) -> Result<rk_authn::ParsedCertificate, AgentError> {
+    let ders = decode_pem_all(pem, "CERTIFICATE").map_err(|e| agent_err(format!("{e}")))?;
+    let leaf = ders
+        .first()
+        .ok_or_else(|| agent_err("no certificate in PEM"))?;
+    let cert = parse_certificate(leaf).map_err(|e| agent_err(format!("{e}")))?;
+    let want = format!("system:node:{node}");
+    if cert.subject_cn.as_deref() != Some(want.as_str()) || cert.subject_orgs != ["system:nodes"] {
+        return Err(agent_err(format!(
+            "certificate subject is not CN={want}, O=system:nodes"
+        )));
+    }
+    if !cert.has_client_auth_eku() {
+        return Err(agent_err(
+            "certificate lacks the clientAuth extended key usage",
+        ));
+    }
+    if cert.is_ca() {
+        return Err(agent_err("node client certificate must not be a CA"));
+    }
+    Ok(cert)
+}
+
+/// Parses the leaf of a combined PEM and checks it is a node client
+/// certificate (`clientAuth` EKU, not a CA) for `node`. `issued_at` is set
+/// to `notBefore`.
+///
+/// # Errors
+/// Unparseable PEM or a certificate for another identity or purpose.
+pub fn inspect_client_cert(pem: &str, node: &str) -> Result<CertInfo, AgentError> {
+    let cert = parse_node_leaf(pem, node)?;
+    Ok(CertInfo {
+        serial_hex: hex(&cert.serial),
+        not_before: cert.not_before_unix,
+        not_after: cert.not_after_unix,
+        issued_at: cert.not_before_unix,
+    })
+}
+
+/// Verifies a freshly issued certificate before it is published: a node
+/// client certificate for `node` (see [`inspect_client_cert`]) whose
+/// public key is exactly `public_key` (the CSR's key) and whose validity
+/// window contains `now` (unix seconds).
+///
+/// # Errors
+/// Any mismatch.
+pub fn verify_issued_client_cert(
+    pem: &str,
+    node: &str,
+    public_key: &[u8],
+    now: i64,
+) -> Result<CertInfo, AgentError> {
+    let cert = parse_node_leaf(pem, node)?;
+    if cert.subject_public_key != public_key {
+        return Err(agent_err(
+            "issued certificate does not carry the requested public key",
+        ));
+    }
+    if now < cert.not_before_unix || now > cert.not_after_unix {
+        return Err(agent_err(format!(
+            "issued certificate is not valid now ({now} outside [{}, {}])",
+            cert.not_before_unix, cert.not_after_unix
+        )));
+    }
+    Ok(CertInfo {
+        serial_hex: hex(&cert.serial),
+        not_before: cert.not_before_unix,
+        not_after: cert.not_after_unix,
+        issued_at: now,
+    })
+}
+
+/// A verified, freshly issued client credential.
+pub struct IssuedCert {
+    /// Certificate chain PEM.
+    pub cert_pem: String,
+    /// PKCS#8 private key PEM.
+    pub key_pem: Zeroizing<String>,
+    /// Verified facts about the leaf.
+    pub info: CertInfo,
+}
+
+impl core::fmt::Debug for IssuedCert {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IssuedCert")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A kubelet client enrollment that may already be submitted but whose
+/// certificate is not installed yet: the CSR name, the PKCS#10 request and
+/// its private key.
+///
+/// It is persisted ([`PENDING_ENROLLMENT_FILE`], `0600`, `O_NOFOLLOW`,
+/// fsync + rename inside `<data-dir>/pki`) BEFORE the CSR is submitted and
+/// removed only AFTER the issued certificate + key were installed, so an
+/// agent that crashed (or lost the API response) after submission resumes
+/// the EXACT request — same CSR name, same key — instead of generating a
+/// new key the node-identity claim would reject.
+pub struct PendingEnrollment {
+    /// `metadata.name` of the CSR.
+    pub csr_name: String,
+    /// PEM `CERTIFICATE REQUEST`.
+    pub csr_pem: String,
+    /// PKCS#8 PEM private key.
+    pub key_pem: Zeroizing<String>,
+    /// The request's (self-signature verified) public key.
+    pub public_key: Vec<u8>,
+}
+
+impl core::fmt::Debug for PendingEnrollment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingEnrollment")
+            .field("csr_name", &self.csr_name)
+            .field("key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// First line of a [`PENDING_ENROLLMENT_FILE`].
+const PENDING_HEADER: &str = "rustkube-pending-enrollment v1";
+/// Second-line prefix of a [`PENDING_ENROLLMENT_FILE`].
+const PENDING_NAME_PREFIX: &str = "csr-name: ";
+const CSR_PEM_END: &str = "-----END CERTIFICATE REQUEST-----";
+
+impl PendingEnrollment {
+    /// A fresh key + request for `node` under a new, unique CSR name.
+    ///
+    /// # Errors
+    /// Key generation failure.
+    pub fn generate(node: &str) -> Result<Self, AgentError> {
+        let generated =
+            generate_node_client_csr(node).map_err(|e| agent_err(format!("generate CSR: {e}")))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Ok(Self {
+            csr_name: format!("node-csr-{node}-{nanos:x}"),
+            csr_pem: generated.csr_pem,
+            key_pem: generated.key_pem,
+            public_key: generated.public_key,
+        })
+    }
+
+    /// The on-disk encoding (header, `csr-name:` line, request PEM, key PEM).
+    #[must_use]
+    pub fn encode(&self) -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(
+            self.csr_pem.len() + self.key_pem.len() + 128,
+        ));
+        out.push_str(PENDING_HEADER);
+        out.push('\n');
+        out.push_str(PENDING_NAME_PREFIX);
+        out.push_str(&self.csr_name);
+        out.push('\n');
+        out.push_str(self.csr_pem.trim_end());
+        out.push('\n');
+        out.push_str(&self.key_pem);
+        if !self.key_pem.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Parses [`PendingEnrollment::encode`] output and checks the request
+    /// is a valid self-signed node client request for `node`.
+    ///
+    /// # Errors
+    /// Malformed content or a request for another identity.
+    pub fn decode(text: &str, node: &str) -> Result<Self, AgentError> {
+        let bad = |why: &str| agent_err(format!("pending enrollment: {why}"));
+        let rest = text
+            .strip_prefix(PENDING_HEADER)
+            .and_then(|r| r.strip_prefix('\n'))
+            .ok_or_else(|| bad("missing header"))?;
+        let (name_line, rest) = rest.split_once('\n').ok_or_else(|| bad("truncated"))?;
+        let csr_name = name_line
+            .strip_prefix(PENDING_NAME_PREFIX)
+            .ok_or_else(|| bad("missing csr-name"))?;
+        if csr_name.is_empty()
+            || csr_name.len() > 253
+            || !csr_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err(bad("invalid csr-name"));
+        }
+        let end = rest
+            .find(CSR_PEM_END)
+            .ok_or_else(|| bad("missing CERTIFICATE REQUEST"))?
+            + CSR_PEM_END.len();
+        let (csr_pem, key_pem) = (
+            rest.get(..end).ok_or_else(|| bad("truncated request"))?,
+            rest.get(end..)
+                .ok_or_else(|| bad("truncated key"))?
+                .trim_start(),
+        );
+        if !(key_pem.starts_with("-----BEGIN ") && key_pem.contains("PRIVATE KEY-----")) {
+            return Err(bad("missing PRIVATE KEY"));
+        }
+        let parsed = rk_authn::parse_csr_pem(csr_pem.as_bytes())
+            .map_err(|e| bad(&format!("invalid request: {e}")))?;
+        rk_authn::validate_kubelet_client_csr(
+            &parsed,
+            &[
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+        )
+        .ok()
+        .filter(|n| *n == node)
+        .ok_or_else(|| {
+            bad(&format!(
+                "request is not a node client request for {node:?}"
+            ))
+        })?;
+        Ok(Self {
+            csr_name: csr_name.to_owned(),
+            csr_pem: format!("{csr_pem}\n"),
+            key_pem: Zeroizing::new(key_pem.to_owned()),
+            public_key: parsed.public_key,
+        })
+    }
+}
+
+/// Why driving an enrollment stopped.
+enum EnrollFailure {
+    /// Definitive: the request was `Denied` / `Failed`, the name is held by
+    /// a different request, or the issued certificate is unusable. The
+    /// pending enrollment is discarded (the next attempt rotates the key).
+    Rejected(AgentError),
+    /// Transient (API error, not issued in time): the pending enrollment is
+    /// kept and resumed by the next attempt.
+    Retry(AgentError),
+}
+
+impl EnrollFailure {
+    fn into_error(self) -> AgentError {
+        match self {
+            Self::Rejected(e) | Self::Retry(e) => e,
+        }
+    }
+}
+
+fn enroll_ctx() -> RequestContext {
+    // The server derives the requester from the authenticated caller; the
+    // context identity is informational for remote transports.
+    RequestContext::new(Identity::new("system:rustkube-agent"))
+}
+
+/// Makes sure the CSR of `pending` exists: an existing request of that
+/// name must carry exactly `pending`'s PKCS#10 request (it is resumed, in
+/// whatever state it is); a missing one (never submitted, response lost
+/// before the create landed, or garbage-collected) is (re-)created with the
+/// SAME name, request and key.
+async fn ensure_submitted<C: RkClient>(
+    client: &C,
+    pending: &PendingEnrollment,
+    expiration: Option<Duration>,
+) -> Result<(), EnrollFailure> {
+    let ctx = enroll_ctx();
+    let name = pending.csr_name.as_str();
+    for _ in 0..3 {
+        match client
+            .get_typed::<CsrObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(got) => {
+                return if got.0.spec.request.as_deref() == Some(pending.csr_pem.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err(EnrollFailure::Rejected(agent_err(format!(
+                        "CSR {name} exists but carries a different request"
+                    ))))
+                };
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "get CSR {name}: {e}"
+                ))));
+            }
+        }
+        let mut csr = CertificateSigningRequest::default();
+        csr.metadata.name = name.to_owned();
+        csr.spec = CertificateSigningRequestSpec {
+            request: Some(pending.csr_pem.clone().into_bytes()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            expiration_seconds: expiration.map(|d| i32::try_from(d.as_secs()).unwrap_or(i32::MAX)),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            ..CertificateSigningRequestSpec::default()
+        };
+        match client
+            .create_typed(&ctx, &Kube::new(csr), &CreateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            // Raced with an earlier create whose response was lost: re-read.
+            Err(e) if e.is_already_exists() => {}
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "create CSR {name}: {e}"
+                ))));
+            }
+        }
+    }
+    Err(EnrollFailure::Retry(agent_err(format!(
+        "CSR {name}: create/get did not converge"
+    ))))
+}
+
+/// Polls the CSR of `pending` until it is issued, then verifies the
+/// certificate against `pending`'s key ([`verify_issued_client_cert`]).
+async fn await_issued<C: RkClient>(
+    client: &C,
+    pending: &PendingEnrollment,
+    node: &str,
+) -> Result<IssuedCert, EnrollFailure> {
+    let ctx = enroll_ctx();
+    let name = pending.csr_name.as_str();
+    let deadline = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
+    loop {
+        let got: CsrObj = match client
+            .get_typed(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(got) => got,
+            Err(e) => {
+                return Err(EnrollFailure::Retry(agent_err(format!(
+                    "get CSR {name}: {e}"
+                ))));
+            }
+        };
+        if let Some(c) = got
+            .0
+            .status
+            .conditions
+            .iter()
+            .find(|c| (c.type_ == "Denied" || c.type_ == "Failed") && c.status == "True")
+        {
+            return Err(EnrollFailure::Rejected(agent_err(format!(
+                "CSR {name} {}: {} {}",
+                c.type_, c.reason, c.message
+            ))));
+        }
+        if let Some(cert) = got.0.status.certificate.filter(|c| !c.is_empty()) {
+            let rejected =
+                |e: String| EnrollFailure::Rejected(agent_err(format!("CSR {name}: {e}")));
+            let pem = String::from_utf8(cert)
+                .map_err(|e| rejected(format!("certificate is not UTF-8: {e}")))?;
+            let info = verify_issued_client_cert(&pem, node, &pending.public_key, unix_now())
+                .map_err(|e| rejected(e.to_string()))?;
+            return Ok(IssuedCert {
+                cert_pem: pem,
+                key_pem: pending.key_pem.clone(),
+                info,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(EnrollFailure::Retry(agent_err(format!(
+                "CSR {name} not issued within {CSR_ISSUE_TIMEOUT:?}"
+            ))));
+        }
+        tokio::time::sleep(CSR_POLL_INTERVAL).await;
+    }
+}
+
+/// Creates a kubelet client CSR for `node` with `client`, waits until it is
+/// issued, and returns the certificate after [`verify_issued_client_cert`].
+/// Nothing is persisted (the agent itself uses [`enroll_client_certificate`]).
+///
+/// # Errors
+/// API failures, a `Denied`/`Failed` request, or no issuance within
+/// [`CSR_ISSUE_TIMEOUT`].
+pub async fn request_node_client_certificate<C: RkClient>(
+    client: &C,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<IssuedCert, AgentError> {
+    let pending = PendingEnrollment::generate(node)?;
+    ensure_submitted(client, &pending, expiration)
+        .await
+        .map_err(EnrollFailure::into_error)?;
+    await_issued(client, &pending, node)
+        .await
+        .map_err(EnrollFailure::into_error)
+}
+
+/// An exclusive cross-process `flock` (`LOCK_EX`) on
+/// `<data-dir>/pki/`[`ENROLL_LOCK_FILE`]: held from BEFORE the pending
+/// enrollment is read straight through certificate installation (or
+/// rejection cleanup), so two overlapping agent starts / rotations sharing
+/// a data dir never both generate a key and overwrite each other's pending
+/// enrollment. Released when dropped (the descriptor is closed).
+///
+/// Enrollment holds it as an `Arc<EnrollLock>` and moves a clone INTO
+/// every blocking closure that reads, writes, installs or removes
+/// enrollment files ([`locked_blocking`]): cancelling (dropping) the async
+/// enrollment future therefore never releases the `flock` while such a
+/// file operation is still running on the blocking pool.
+///
+/// Every acquisition also `fsync`s `pki` and its ancestor chain
+/// ([`fsync_dir_chain`]), even when they already existed, before anything
+/// is submitted.
+#[derive(Debug)]
+pub struct EnrollLock {
+    _fd: rustix::fd::OwnedFd,
+}
+
+impl EnrollLock {
+    /// Blocks until the lock of `data_dir` is held. The lock file is opened
+    /// `O_NOFOLLOW` (never through a symlink) relative to the
+    /// `O_NOFOLLOW`-opened `pki` directory and created `0600`. Once held,
+    /// `pki`, `<data-dir>`, its parent and the rest of the ancestor chain
+    /// are `fsync`ed ([`fsync_dir_chain`]).
+    ///
+    /// # Errors
+    /// Filesystem failures.
+    pub fn acquire(data_dir: &Path) -> Result<Self, AgentError> {
+        Self::acquire_with(data_dir, &mut fsync_dir)
+    }
+
+    /// [`Self::acquire`] making directories durable with `sync`.
+    fn acquire_with(
+        data_dir: &Path,
+        sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+    ) -> Result<Self, AgentError> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+
+        let (dir, pki_dir) = open_pki_dir(data_dir)?;
+        let fd = rustix::fs::openat(
+            &dir,
+            ENROLL_LOCK_FILE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| {
+            agent_err(format!(
+                "open {}/{ENROLL_LOCK_FILE} (must not be a symlink): {e}",
+                pki_dir.display()
+            ))
+        })?;
+        rustix::fs::flock(&fd, FlockOperation::LockExclusive).map_err(|e| {
+            agent_err(format!(
+                "lock {}/{ENROLL_LOCK_FILE}: {e}",
+                pki_dir.display()
+            ))
+        })?;
+        // An earlier process may have crashed after `mkdir(pki)` (or of
+        // `<data-dir>`) but before `fsync`ing its parent: "already exists"
+        // proves nothing about durability, so sync the chain every time.
+        fsync_dir_chain(&pki_dir, sync)?;
+        Ok(Self { _fd: fd })
+    }
+}
+
+/// [`EnrollLock::acquire`] off the async workers.
+async fn enroll_lock(data_dir: &Path) -> Result<Arc<EnrollLock>, AgentError> {
+    let dir = data_dir.to_path_buf();
+    blocking(move || EnrollLock::acquire(&dir).map(Arc::new)).await
+}
+
+/// [`blocking`] under `lock`: an `Arc` clone of the lock moves INTO the
+/// blocking closure and is dropped only after `f` returned, so the kernel
+/// `flock` stays held until the file operation finished even when the
+/// awaiting enrollment future is dropped (cancelled) meanwhile.
+async fn locked_blocking<T: Send + 'static>(
+    lock: &Arc<EnrollLock>,
+    f: impl FnOnce() -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    let held = Arc::clone(lock);
+    blocking(move || {
+        let out = f();
+        drop(held);
+        out
+    })
+    .await
+}
+
+/// First half of [`enroll_client_certificate`]: under the [`EnrollLock`],
+/// resumes the persisted [`PendingEnrollment`] of `<data_dir>/pki` (or
+/// generates one and persists it BEFORE submitting), then makes sure its
+/// CSR exists ([`ensure_submitted`]). A definitively rejected pending
+/// enrollment is discarded.
+///
+/// # Errors
+/// Filesystem or API failures.
+pub async fn submit_enrollment<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<PendingEnrollment, AgentError> {
+    let lock = enroll_lock(data_dir).await?;
+    Box::pin(submit_enrollment_locked(
+        client, &lock, data_dir, node, expiration,
+    ))
+    .await
+}
+
+/// [`submit_enrollment`] with the [`EnrollLock`] already held (`lock`,
+/// moved into every blocking file operation, see [`locked_blocking`]).
+async fn submit_enrollment_locked<C: RkClient>(
+    client: &C,
+    lock: &Arc<EnrollLock>,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<PendingEnrollment, AgentError> {
+    let resumed = {
+        let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
+        locked_blocking(lock, move || load_pending_enrollment(&dir, &n)).await?
+    };
+    let pending = match resumed {
+        Some(p) => p,
+        None => {
+            let p = PendingEnrollment::generate(node)?;
+            let (dir, text) = (data_dir.to_path_buf(), p.encode());
+            locked_blocking(lock, move || save_pending_enrollment(&dir, &text)).await?;
+            p
+        }
+    };
+    match ensure_submitted(client, &pending, expiration).await {
+        Ok(()) => Ok(pending),
+        Err(EnrollFailure::Retry(e)) => Err(e),
+        Err(EnrollFailure::Rejected(e)) => {
+            let dir = data_dir.to_path_buf();
+            locked_blocking(lock, move || clear_pending_enrollment(&dir)).await?;
+            Err(e)
+        }
+    }
+}
+
+/// Obtains and INSTALLS a node client certificate crash-safely, holding
+/// the [`EnrollLock`] throughout: resume or persist + submit the pending
+/// enrollment ([`submit_enrollment`]), wait for issuance, verify the
+/// certificate against the pending key, install certificate + key
+/// atomically ([`CLIENT_CERT_FILE`]), and only THEN remove the pending
+/// enrollment. A `Denied` / `Failed` request (or an unusable certificate)
+/// discards the pending enrollment so the next attempt rotates the key;
+/// any other failure keeps it for the next attempt to resume.
+///
+/// # Errors
+/// See [`submit_enrollment`]; `Denied` / `Failed` requests, no issuance
+/// within [`CSR_ISSUE_TIMEOUT`], or install failures.
+pub async fn enroll_client_certificate<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let lock = enroll_lock(data_dir).await?;
+    Box::pin(enroll_locked(client, &lock, data_dir, node, expiration)).await
+}
+
+/// Bootstrap enrollment (no usable certificate at startup): under the
+/// [`EnrollLock`], a still-valid certificate for `node` that a concurrent
+/// agent start installed meanwhile is reused as is; otherwise the pending
+/// enrollment is resumed (or created) and installed exactly like
+/// [`enroll_client_certificate`].
+///
+/// # Errors
+/// See [`enroll_client_certificate`].
+pub async fn bootstrap_client_certificate<C: RkClient>(
+    client: &C,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let lock = enroll_lock(data_dir).await?;
+    let installed = {
+        let (dir, n) = (data_dir.to_path_buf(), node.to_owned());
+        locked_blocking(&lock, move || load_existing_cert(&dir, &n)).await?
+    };
+    if let Some(info) = installed {
+        return Ok(info);
+    }
+    Box::pin(enroll_locked(client, &lock, data_dir, node, expiration)).await
+}
+
+/// [`enroll_client_certificate`] with the [`EnrollLock`] already held
+/// (`lock`, moved into every blocking file operation).
+async fn enroll_locked<C: RkClient>(
+    client: &C,
+    lock: &Arc<EnrollLock>,
+    data_dir: &Path,
+    node: &str,
+    expiration: Option<Duration>,
+) -> Result<CertInfo, AgentError> {
+    let pending = Box::pin(submit_enrollment_locked(
+        client, lock, data_dir, node, expiration,
+    ))
+    .await?;
+    let issued = match await_issued(client, &pending, node).await {
+        Ok(issued) => issued,
+        Err(EnrollFailure::Retry(e)) => return Err(e),
+        Err(EnrollFailure::Rejected(e)) => {
+            let dir = data_dir.to_path_buf();
+            locked_blocking(lock, move || clear_pending_enrollment(&dir)).await?;
+            return Err(e);
+        }
+    };
+    let info = issued.info.clone();
+    let dir = data_dir.to_path_buf();
+    locked_blocking(lock, move || {
+        install_client_cert(&dir, &issued.cert_pem, &issued.key_pem)?;
+        clear_pending_enrollment(&dir)
+    })
+    .await?;
+    Ok(info)
+}
+
+/// Atomically writes `cert_pem` + `key_pem` to `path` (`0600`).
+///
+/// # Errors
+/// Filesystem failures.
+pub fn write_client_cert(path: &Path, cert_pem: &str, key_pem: &str) -> Result<(), AgentError> {
+    let combined = combined_pem(cert_pem, key_pem);
+    write_secret_file_atomic(path, combined.as_bytes())
+        .map_err(|e| agent_err(format!("write {}: {e}", path.display())))
+}
+
+/// `cert_pem` followed by `key_pem` (one PEM, so a reader can never pair a
+/// new certificate with an old key).
+fn combined_pem(cert_pem: &str, key_pem: &str) -> Zeroizing<String> {
+    let mut combined = Zeroizing::new(String::with_capacity(cert_pem.len() + key_pem.len() + 1));
+    combined.push_str(cert_pem);
+    if !cert_pem.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(key_pem);
+    combined
+}
+
+fn bootstrap_client(src: &BootstrapSource) -> Result<RemoteClient, AgentError> {
+    let cfg = match src {
+        BootstrapSource::Token {
+            server,
+            ca_cert,
+            token,
+        } => RemoteClientConfig::new(server.clone())
+            .map_err(|e| agent_err(format!("--server: {e}")))?
+            .with_ca_file(ca_cert.clone())
+            .with_bearer_token(token.as_str()),
+        BootstrapSource::Kubeconfig(path) => RemoteClientConfig::from_kubeconfig_file(path)
+            .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?,
+    };
+    RemoteClient::from_config(cfg.with_user_agent("rustkube-agent/bootstrap"))
+        .map_err(|e| agent_err(format!("bootstrap client: {e}")))
+}
+
+fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, AgentError> {
+    let base = match src {
+        BootstrapSource::Token {
+            server, ca_cert, ..
+        } => RemoteClientConfig::new(server.clone())
+            .map_err(|e| agent_err(format!("--server: {e}")))?
+            .with_ca_file(ca_cert.clone()),
+        BootstrapSource::Kubeconfig(path) => {
+            let mut c = RemoteClientConfig::from_kubeconfig_file(path)
+                .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?;
+            c.auth = rk_client_remote::ClientAuth::default();
+            c
+        }
+    };
+    let cfg = base
+        // Private: the initial load and EVERY reload refuse a symlink, a
+        // non-regular file and any group/other permission bit.
+        .with_private_client_cert_files(cert_path, cert_path, CERT_RELOAD_INTERVAL)
+        .with_user_agent("rustkube-agent");
+    RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("mTLS client: {e}")))
+}
+
+/// Live state of the certificate rotator.
+#[derive(Debug, Default)]
+pub struct RotationStatus {
+    rotations: AtomicU64,
+    failures: AtomicU64,
+    current: std::sync::Mutex<Option<CertInfo>>,
+}
+
+impl RotationStatus {
+    /// Successful rotations since start.
+    #[must_use]
+    pub fn rotations(&self) -> u64 {
+        self.rotations.load(Ordering::Acquire)
+    }
+
+    /// Failed rotation attempts since start.
+    #[must_use]
+    pub fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Acquire)
+    }
+
+    /// The certificate currently in use.
+    #[must_use]
+    pub fn current(&self) -> Option<CertInfo> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, info: CertInfo) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+    }
+}
+
+/// `KubeletCertRotator`: keeps the on-disk node client certificate fresh.
+#[derive(Debug)]
+pub struct KubeletCertRotator {
+    node: String,
+    data_dir: PathBuf,
+    fraction: f64,
+    expiration: Option<Duration>,
+    status: Arc<RotationStatus>,
+    trigger: Arc<Notify>,
+}
+
+impl KubeletCertRotator {
+    /// One rotation: request a new certificate as the node itself and
+    /// atomically replace the credential file, crash-safely (a pending
+    /// renewal is persisted before submission and resumed after a restart,
+    /// see [`enroll_client_certificate`]).
+    ///
+    /// # Errors
+    /// See [`enroll_client_certificate`].
+    pub async fn rotate_once<C: RkClient>(&self, client: &C) -> Result<CertInfo, AgentError> {
+        let info = Box::pin(enroll_client_certificate(
+            client,
+            &self.data_dir,
+            &self.node,
+            self.expiration,
+        ))
+        .await?;
+        self.status.set(info.clone());
+        self.status.rotations.fetch_add(1, Ordering::AcqRel);
+        Ok(info)
+    }
+
+    async fn run(self, client: RemoteClient, mut shutdown: ShutdownSignal) {
+        let mut last_attempt: Option<tokio::time::Instant> = None;
+        loop {
+            let due = self.status.current().map_or(Duration::ZERO, |c| {
+                rotation_deadline(c.issued_at, c.not_after, self.fraction)
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO)
+            });
+            let spacing = last_attempt.map_or(Duration::ZERO, |t| {
+                MIN_ROTATION_INTERVAL.saturating_sub(t.elapsed())
+            });
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(due.max(spacing)) => {}
+                () = self.trigger.notified() => {}
+            }
+            last_attempt = Some(tokio::time::Instant::now());
+            if Box::pin(self.rotate_once(&client)).await.is_err() {
+                self.status.failures.fetch_add(1, Ordering::AcqRel);
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(ROTATION_RETRY) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Fake-runtime kubelet environment over the remote client.
+#[derive(Debug)]
+pub struct AgentFakeEnv;
+
+impl KubeletEnv for AgentFakeEnv {
+    type Client = RemoteClient;
+    type Runtime = FakeRuntime;
+    type Images = FakeImages;
+    type Volumes = FakeVolumes;
+    type Network = FakeNetwork;
+}
+
+/// `rustkube-rt` kubelet environment over the remote client.
+#[derive(Debug)]
+pub struct AgentRtEnv;
+
+impl KubeletEnv for AgentRtEnv {
+    type Client = RemoteClient;
+    type Runtime = RtPodRuntime;
+    type Images = OciImageService;
+    type Volumes = HostVolumeManager;
+    type Network = CniNetwork;
+}
+
+enum AgentKubelet {
+    Fake(Kubelet<AgentFakeEnv>),
+    Rt(Kubelet<AgentRtEnv>),
+}
+
+impl AgentKubelet {
+    fn build(cfg: &AgentConfig, client: RemoteClient) -> Result<Self, AgentError> {
+        let mut kcfg = KubeletConfig::new(&cfg.node_name);
+        kcfg.internal_ips = vec![cfg.node_ip.clone()];
+        kcfg.root_dir = cfg.data_dir.join("kubelet");
+        kcfg.log_root = cfg.data_dir.join("logs");
+        kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
+        if let Some(every) = cfg.lease_renew_interval {
+            kcfg.lease_renew_interval = every;
+        }
+        let clock = Arc::new(SystemClock);
+        let client = Arc::new(client);
+        match &cfg.runtime {
+            AgentRuntime::Fake => {
+                let deps = Deps::<AgentFakeEnv> {
+                    client,
+                    runtime: Arc::new(FakeRuntime::new(clock.clone())),
+                    images: Arc::new(FakeImages::default()),
+                    volumes: Arc::new(FakeVolumes::default()),
+                    network: Arc::new(match cfg.pod_cidr.as_deref() {
+                        Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
+                        None => FakeNetwork::default(),
+                    }),
+                    clock,
+                };
+                Kubelet::new(deps, kcfg)
+                    .map(Self::Fake)
+                    .map_err(|e| agent_err(format!("init kubelet: {e}")))
+            }
+            AgentRuntime::Rt {
+                socket,
+                cni_conf_dir,
+                cni_bin_dir,
+            } => {
+                let run_dir = socket
+                    .parent()
+                    .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
+                let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
+                    socket: socket.clone(),
+                    run_dir,
+                    state_dir: cfg.data_dir.join("kubelet-rt"),
+                    event_buffer: 1024,
+                    pod_cgroup_parent: None,
+                    pod_cgroup_root: None,
+                    ..RtRuntimeConfig::default()
+                }));
+                let images = Arc::new(
+                    OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
+                        .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
+                );
+                let volumes = Arc::new(HostVolumeManager::new(&kcfg.root_dir, true));
+                let network = Arc::new(CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+                    conf_dir: cni_conf_dir.clone(),
+                    bin_dirs: vec![cni_bin_dir.clone()],
+                    state_dir: cfg.data_dir.join("cni"),
+                    ..CniRuntimeConfig::default()
+                })));
+                let deps = Deps::<AgentRtEnv> {
+                    client,
+                    runtime,
+                    images,
+                    volumes,
+                    network,
+                    clock,
+                };
+                Kubelet::new(deps, kcfg)
+                    .map(Self::Rt)
+                    .map_err(|e| agent_err(format!("init kubelet: {e}")))
+            }
+        }
+    }
+
+    async fn start(&self) -> Result<(), AgentError> {
+        match self {
+            Self::Fake(k) => Box::pin(k.start()).await,
+            Self::Rt(k) => Box::pin(k.start()).await,
+        }
+        .map_err(|e| agent_err(format!("start kubelet: {e}")))
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Self::Fake(k) => k.shutdown().await,
+            Self::Rt(k) => k.shutdown().await,
+        }
+    }
+
+    fn published_ready(&self) -> bool {
+        match self {
+            Self::Fake(k) => k.last_published_ready(),
+            Self::Rt(k) => k.last_published_ready(),
+        }
+    }
+}
+
+/// A running agent.
+pub struct AgentHandle {
+    node_name: String,
+    client: RemoteClient,
+    kubelet: AgentKubelet,
+    status: Arc<RotationStatus>,
+    trigger: Arc<Notify>,
+    cert_path: PathBuf,
+    bg: ShutdownController,
+    rotator: JoinHandle<()>,
+    proxy: Option<ProxyTask>,
+}
+
+impl core::fmt::Debug for AgentHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AgentHandle")
+            .field("node_name", &self.node_name)
+            .field("cert_path", &self.cert_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentHandle {
+    /// Node name.
+    #[must_use]
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    /// The agent's mTLS client (authenticates as `system:node:<name>`).
+    #[must_use]
+    pub fn client(&self) -> &RemoteClient {
+        &self.client
+    }
+
+    /// Certificate rotation state.
+    #[must_use]
+    pub fn rotation(&self) -> &Arc<RotationStatus> {
+        &self.status
+    }
+
+    /// Path of the combined client certificate + key PEM.
+    #[must_use]
+    pub fn cert_path(&self) -> &Path {
+        &self.cert_path
+    }
+
+    /// `true` once the kubelet published a Ready node status.
+    #[must_use]
+    pub fn kubelet_ready(&self) -> bool {
+        self.kubelet.published_ready()
+    }
+
+    /// The Service proxy, when enabled ([`AgentConfig::proxy`]).
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyHandle> {
+        self.proxy.as_ref().map(|(h, _, _)| h)
+    }
+
+    /// The proxy's terminal error once it failed while the agent runs
+    /// (`None` while it runs, after a clean exit, or without a proxy).
+    #[must_use]
+    pub fn proxy_failure(&self) -> Option<String> {
+        self.proxy
+            .as_ref()
+            .and_then(|(_, _, failed)| failed.borrow().clone())
+    }
+
+    /// Resolves with the proxy's terminal error as soon as it fails while
+    /// the agent runs (never resolves without a proxy, or after a clean
+    /// exit), so a permanent dataplane failure surfaces promptly instead of
+    /// at shutdown.
+    pub async fn proxy_failed(&self) -> String {
+        let Some((_, _, failed)) = &self.proxy else {
+            return core::future::pending().await;
+        };
+        wait_failure(failed.clone()).await
+    }
+
+    /// Requests an immediate certificate rotation (normally driven by
+    /// `--cert-rotation-fraction`).
+    pub fn rotate_now(&self) {
+        self.trigger.notify_one();
+    }
+
+    /// Stops the proxy, the rotator and the kubelet (pods keep running on a
+    /// real runtime; the proxy's nftables rules stay installed).
+    ///
+    /// Returns the proxy's terminal error, if it failed.
+    pub async fn shutdown(self) -> Option<String> {
+        self.bg.shutdown();
+        let mut proxy_error = None;
+        if let Some((handle, task, _)) = self.proxy {
+            handle.shutdown();
+            proxy_error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(format!("proxy task: {e}")),
+            };
+        }
+        let _joined = self.rotator.await;
+        self.kubelet.shutdown().await;
+        proxy_error
+    }
+}
+
+/// Runs filesystem work off the async workers.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| agent_err(format!("blocking task: {e}")))?
+}
+
+/// Within this many seconds of `notAfter`, a reused certificate is renewed
+/// (over mTLS, as the node itself) immediately at startup.
+const RENEW_IMMEDIATELY_WITHIN_SECS: i64 = 60;
+
+/// A certificate found on disk is reused (and renewed over mTLS) for as
+/// long as it is still valid at `now`, however short its remaining
+/// lifetime: falling back to a bootstrap token for a still-valid identity
+/// would needlessly depend on (and be refused by) bootstrap enrollment.
+fn reusable_cert(c: &CertInfo, now: i64) -> bool {
+    c.not_before <= now && c.not_after > now
+}
+
+/// `true` when `c` must be renewed right away rather than at its rotation
+/// deadline.
+fn renew_immediately(c: &CertInfo, now: i64) -> bool {
+    c.not_after.saturating_sub(now) <= RENEW_IMMEDIATELY_WITHIN_SECS
+}
+
+/// `fsync`s the directory `dir`.
+fn fsync_dir(dir: &Path) -> Result<(), AgentError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| agent_err(format!("open {} for fsync: {e}", dir.display())))?;
+    rustix::fs::fsync(&fd).map_err(|e| agent_err(format!("fsync {}: {e}", dir.display())))
+}
+
+/// Creates `path` (mode `mode`) and every missing ancestor (`0755`), then
+/// makes each of them durable with `sync`: every directory that did not
+/// exist before this call AND its immediate parent directory (whose entry
+/// for it would otherwise be lost on power loss). Returns the directories
+/// this call created, outermost first.
+fn create_dir_all_with(
+    path: &Path,
+    mode: rustix::fs::Mode,
+    sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+) -> Result<Vec<PathBuf>, AgentError> {
+    let mut missing = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(p.to_path_buf());
+                cur = p.parent();
+            }
+            Err(e) => return Err(agent_err(format!("stat {}: {e}", p.display()))),
+        }
+    }
+    missing.reverse();
+    let mut created = Vec::new();
+    for dir in &missing {
+        let m = if dir == path {
+            mode
+        } else {
+            rustix::fs::Mode::from_raw_mode(0o755)
+        };
+        match rustix::fs::mkdir(dir, m) {
+            Ok(()) => created.push(dir.clone()),
+            // Raced with a concurrent creator: still made durable below.
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(agent_err(format!("create {}: {e}", dir.display()))),
+        }
+    }
+    for dir in &missing {
+        sync(dir)?;
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync(parent)?;
+    }
+    Ok(created)
+}
+
+/// [`create_dir_all_with`] `fsync`ing every newly created directory and
+/// its parent ([`fsync_dir`]).
+fn create_dir_all_fsync(path: &Path, mode: rustix::fs::Mode) -> Result<Vec<PathBuf>, AgentError> {
+    create_dir_all_with(path, mode, &mut fsync_dir)
+}
+
+/// `true` when `dir` lives on a read-only mount (nothing to make durable).
+fn on_read_only_mount(dir: &Path) -> bool {
+    rustix::fs::statvfs(dir)
+        .is_ok_and(|st| st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+}
+
+/// Makes `pki_dir` (`<data-dir>/pki`) and its ancestor chain durable with
+/// `sync` UNCONDITIONALLY — also directories that already existed, since a
+/// process that crashed after `mkdir` but before `fsync`ing the parent
+/// leaves an entry that "exists" but is not durable. The chain is resolved
+/// to real (canonical) directories and walked upwards: `pki`, `<data-dir>`
+/// and `<data-dir>`'s parent must sync (unless on a read-only mount);
+/// above them the walk is best-effort and stops at `/`, at a read-only
+/// mount, or at the first directory that cannot be synced. Returns the
+/// directories synced, innermost first.
+fn fsync_dir_chain(
+    pki_dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> Result<(), AgentError>,
+) -> Result<Vec<PathBuf>, AgentError> {
+    let real = std::fs::canonicalize(pki_dir)
+        .map_err(|e| agent_err(format!("resolve {}: {e}", pki_dir.display())))?;
+    let mut synced = Vec::new();
+    for (depth, dir) in real.ancestors().enumerate() {
+        if on_read_only_mount(dir) {
+            break;
+        }
+        match sync(dir) {
+            Ok(()) => synced.push(dir.to_path_buf()),
+            // pki, <data-dir>, <data-dir>'s parent: mandatory.
+            Err(e) if depth < 3 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(synced)
+}
+
+/// Creates `<data-dir>/pki` (`0700`; it, `<data-dir>` and any other newly
+/// created ancestor are `fsync`ed together with their parent directories,
+/// see [`create_dir_all_fsync`]) and opens it `O_NOFOLLOW | O_DIRECTORY`,
+/// so a symlinked `pki` is refused instead of chmod-ed or written through.
+/// Every credential file is then accessed relative to this descriptor.
+fn open_pki_dir(data_dir: &Path) -> Result<(rustix::fd::OwnedFd, PathBuf), AgentError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let pki_dir = data_dir.join("pki");
+    create_dir_all_fsync(&pki_dir, Mode::RWXU)?;
+    let dir = rustix::fs::open(
+        &pki_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        agent_err(format!(
+            "open {} (must be a real directory, not a symlink): {e}",
+            pki_dir.display()
+        ))
+    })?;
+    rustix::fs::fchmod(&dir, Mode::RWXU)
+        .map_err(|e| agent_err(format!("chmod {}: {e}", pki_dir.display())))?;
+    Ok((dir, pki_dir))
+}
+
+/// Reads `<pki>/<name>` (`None` when absent). It must be a regular,
+/// non-symlink (`O_NOFOLLOW`) file of at most [`MAX_CERT_FILE_BYTES`]
+/// without group/other permissions; anything else is refused rather than
+/// trusted. Returns the content and the file's mtime.
+fn read_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+) -> Result<Option<(Zeroizing<String>, i64)>, AgentError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fd = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(agent_err(format!(
+                "open {}/{name} (must not be a symlink): {e}",
+                pki_dir.display()
+            )));
+        }
+    };
+    let file = std::fs::File::from(fd);
+    let st = file
+        .metadata()
+        .map_err(|e| agent_err(format!("stat {}/{name}: {e}", pki_dir.display())))?;
+    if !st.file_type().is_file() || st.len() > MAX_CERT_FILE_BYTES || st.mode() & 0o077 != 0 {
+        return Err(agent_err(format!(
+            "refusing {}/{name}: must be a regular file of at most {MAX_CERT_FILE_BYTES} bytes \
+             with mode 0600 (got mode {:o}, {} bytes)",
+            pki_dir.display(),
+            st.mode() & 0o7777,
+            st.len(),
+        )));
+    }
+    let mut text = Zeroizing::new(String::new());
+    file.take(MAX_CERT_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| agent_err(format!("read {}/{name}: {e}", pki_dir.display())))?;
+    Ok(Some((text, st.mtime())))
+}
+
+/// Atomically replaces `<pki>/<name>` with `data`: a fresh temporary file
+/// is created `O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0600` inside the
+/// (`O_NOFOLLOW`-opened) credential directory, written, `fsync`ed,
+/// `renameat`-ed over `name`, and the directory is `fsync`ed.
+fn write_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+    data: &[u8],
+) -> Result<(), AgentError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write as _;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = format!(".{name}.{}.{nanos:x}.tmp", std::process::id());
+    let io = |what: &str, e: &dyn core::fmt::Display| {
+        agent_err(format!("{what} {}/{name}: {e}", pki_dir.display()))
+    };
+    let fd = rustix::fs::openat(
+        dir,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| io("create temporary for", &e))?;
+    let mut file = std::fs::File::from(fd);
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io("write", &e))
+        .and_then(|()| {
+            rustix::fs::renameat(dir, tmp.as_str(), dir, name).map_err(|e| io("rename onto", &e))
+        });
+    if written.is_err() {
+        let _removed = rustix::fs::unlinkat(dir, tmp.as_str(), rustix::fs::AtFlags::empty());
+    }
+    written?;
+    rustix::fs::fsync(dir).map_err(|e| io("fsync directory of", &e))
+}
+
+/// Durably removes `<pki>/<name>` (absent is fine).
+fn remove_private_file(
+    dir: &rustix::fd::OwnedFd,
+    pki_dir: &Path,
+    name: &str,
+) -> Result<(), AgentError> {
+    match rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => {
+            return Err(agent_err(format!(
+                "remove {}/{name}: {e}",
+                pki_dir.display()
+            )));
+        }
+    }
+    rustix::fs::fsync(dir).map_err(|e| agent_err(format!("fsync {}: {e}", pki_dir.display())))
+}
+
+/// The persisted [`PendingEnrollment`] of `node` (`None` when there is
+/// none). A pending file that is not private (see [`read_private_file`]) is
+/// refused; one that is malformed or for another node is discarded.
+///
+/// # Errors
+/// Filesystem failures or a non-private pending file.
+pub fn load_pending_enrollment(
+    data_dir: &Path,
+    node: &str,
+) -> Result<Option<PendingEnrollment>, AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let Some((text, _)) = read_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)? else {
+        return Ok(None);
+    };
+    match PendingEnrollment::decode(&text, node) {
+        Ok(p) => Ok(Some(p)),
+        Err(_) => {
+            remove_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Atomically persists an encoded [`PendingEnrollment`] (see
+/// [`write_private_file`]).
+fn save_pending_enrollment(data_dir: &Path, encoded: &str) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    write_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE, encoded.as_bytes())
+}
+
+/// Durably removes the pending enrollment.
+fn clear_pending_enrollment(data_dir: &Path) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    remove_private_file(&dir, &pki_dir, PENDING_ENROLLMENT_FILE)
+}
+
+/// Atomically installs certificate + key as ONE `0600` PEM
+/// ([`CLIENT_CERT_FILE`], see [`write_private_file`]).
+fn install_client_cert(data_dir: &Path, cert_pem: &str, key_pem: &str) -> Result<(), AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let combined = combined_pem(cert_pem, key_pem);
+    write_private_file(&dir, &pki_dir, CLIENT_CERT_FILE, combined.as_bytes())
+}
+
+/// Opens (creating, `0700`, `O_NOFOLLOW`) `<data-dir>/pki` and returns the
+/// on-disk client certificate when it belongs to `node` and is still valid
+/// ([`reusable_cert`]). The credential file must be private (see
+/// [`read_private_file`]).
+fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, AgentError> {
+    let (dir, pki_dir) = open_pki_dir(data_dir)?;
+    let Some((pem, mtime)) = read_private_file(&dir, &pki_dir, CLIENT_CERT_FILE)? else {
+        return Ok(None);
+    };
+    let now = unix_now();
+    Ok(inspect_client_cert(&pem, node)
+        .ok()
+        .filter(|c| reusable_cert(c, now))
+        .map(|mut c| {
+            c.issued_at = mtime.clamp(c.not_before, c.not_after);
+            c
+        }))
+}
+
+/// A running Service proxy, its task, and its failure channel
+/// ([`supervised`]).
+type ProxyTask = (
+    ProxyHandle,
+    JoinHandle<Result<(), ProxyError>>,
+    watch::Receiver<Option<String>>,
+);
+
+/// Spawns `fut` and publishes its terminal error (if it fails) on the
+/// returned channel the moment it exits, so the owner can supervise it
+/// while it runs instead of discovering the failure only when joining.
+fn supervised<E>(
+    fut: impl core::future::Future<Output = Result<(), E>> + Send + 'static,
+) -> (JoinHandle<Result<(), E>>, watch::Receiver<Option<String>>)
+where
+    E: core::fmt::Display + Send + 'static,
+{
+    let (tx, rx) = watch::channel(None);
+    let task = tokio::spawn(async move {
+        let res = fut.await;
+        if let Err(e) = &res {
+            tx.send_replace(Some(e.to_string()));
+        }
+        res
+    });
+    (task, rx)
+}
+
+/// Resolves with the first published failure (pending forever after a
+/// clean exit).
+async fn wait_failure(mut rx: watch::Receiver<Option<String>>) -> String {
+    match rx.wait_for(Option::is_some).await {
+        Ok(v) => v.clone().unwrap_or_default(),
+        Err(_) => core::future::pending().await,
+    }
+}
+
+fn spawn_proxy<B: NftBackend + 'static>(
+    controller: ProxyController<B>,
+    client: RemoteClient,
+    shutdown: ShutdownSignal,
+) -> ProxyTask {
+    let handle = controller.handle();
+    let (task, failed) = supervised(async move {
+        let factory = SharedInformerFactory::new(client);
+        Box::pin(controller.run(&factory, shutdown)).await.map(drop)
+    });
+    (handle, task, failed)
+}
+
+/// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled).
+fn start_proxy(
+    cfg: &AgentConfig,
+    client: &RemoteClient,
+    shutdown: ShutdownSignal,
+) -> Result<Option<ProxyTask>, AgentError> {
+    let pcfg = ProxyControllerConfig::for_node(cfg.node_name.clone());
+    Ok(match &cfg.proxy {
+        AgentProxy::Off => None,
+        AgentProxy::Nftables => {
+            let ctl = ProxyController::open_netlink(pcfg, None)
+                .map_err(|e| agent_err(format!("start proxy (nftables): {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
+        AgentProxy::NftablesInNetns(netns) => {
+            let backend = rk_cni::run_in_netns(netns, || {
+                NetlinkNftBackend::open()
+                    .map_err(|e| rk_cni::CniError::netns("open NETLINK_NETFILTER", e.to_string()))
+            })
+            .map_err(|e| {
+                agent_err(format!(
+                    "start proxy (nftables in netns {}): {e}",
+                    netns.display()
+                ))
+            })?;
+            let ctl = ProxyController::new(pcfg.without_health_check_server(), backend)
+                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
+        AgentProxy::Fake(backend) => {
+            let ctl = ProxyController::new(pcfg.without_health_check_server(), Arc::clone(backend))
+                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            Some(spawn_proxy(ctl, client.clone(), shutdown))
+        }
+    })
+}
+
+/// Bootstraps credentials (if needed) and starts the kubelet + rotator.
+///
+/// # Errors
+/// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
+pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
+    cfg.validate()?;
+    let cert_path = cfg.client_cert_path();
+    let existing = {
+        let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
+        blocking(move || load_existing_cert(&dir, &node)).await?
+    };
+    let info = match existing {
+        Some(info) => info,
+        // No usable certificate: bootstrap (resuming a pending bootstrap
+        // OR renewal enrollment with its exact CSR name and key).
+        None => {
+            let boot = bootstrap_client(&cfg.bootstrap)?;
+            Box::pin(bootstrap_client_certificate(
+                &boot,
+                &cfg.data_dir,
+                &cfg.node_name,
+                cfg.cert_expiration,
+            ))
+            .await?
+        }
+    };
+    // A renewal submitted before a crash / lost response (with a still
+    // valid certificate) is resumed over mTLS by the rotator.
+    let resume_pending = {
+        let lock = enroll_lock(&cfg.data_dir).await?;
+        let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
+        // (A malformed pending file is removed: a file mutation under the lock.)
+        locked_blocking(&lock, move || load_pending_enrollment(&dir, &node))
+            .await?
+            .is_some()
+    };
+    let client = mtls_client(&cfg.bootstrap, &cert_path)?;
+    let status = Arc::new(RotationStatus::default());
+    // A still-valid certificate with a pending renewal resumes that renewal
+    // (over mTLS) right away.
+    let renew_now = resume_pending || renew_immediately(&info, unix_now());
+    status.set(info);
+    let trigger = Arc::new(Notify::new());
+    if renew_now {
+        // Stored permit: the rotator renews over mTLS on its first pass.
+        trigger.notify_one();
+    }
+    let kubelet = AgentKubelet::build(&cfg, client.clone())?;
+    kubelet.start().await?;
+    let bg = ShutdownController::new();
+    let rotator = KubeletCertRotator {
+        node: cfg.node_name.clone(),
+        data_dir: cfg.data_dir.clone(),
+        fraction: cfg.rotation_fraction,
+        expiration: cfg.cert_expiration,
+        status: Arc::clone(&status),
+        trigger: Arc::clone(&trigger),
+    };
+    let rotator = tokio::spawn(rotator.run(client.clone(), bg.signal()));
+    let proxy = match start_proxy(&cfg, &client, bg.signal()) {
+        Ok(p) => p,
+        Err(e) => {
+            bg.shutdown();
+            let _joined = rotator.await;
+            kubelet.shutdown().await;
+            return Err(e);
+        }
+    };
+    Ok(AgentHandle {
+        node_name: cfg.node_name,
+        client,
+        kubelet,
+        status,
+        trigger,
+        cert_path,
+        bg,
+        rotator,
+        proxy,
+    })
+}
+
+/// `rustkube agent …` entry point: runs until `SIGINT`/`SIGTERM`.
+pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let cfg = match parse_args(args) {
+        Ok(AgentCommand::Help) => return crate::help(out, USAGE),
+        Ok(AgentCommand::Run(cfg)) => *cfg,
+        Err(msg) => return crate::usage(err, &msg, USAGE),
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(AGENT_WORKER_THREADS)
+        .max_blocking_threads(AGENT_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            drop(writeln!(err, "rustkube agent: tokio runtime: {e}"));
+            return 1;
+        }
+    };
+    rt.block_on(async move {
+        let handle = match Box::pin(start_agent(cfg)).await {
+            Ok(h) => h,
+            Err(e) => {
+                drop(writeln!(err, "rustkube agent: {e}"));
+                return 1;
+            }
+        };
+        drop(writeln!(
+            out,
+            "rustkube agent: node {} joined (cert {})",
+            handle.node_name(),
+            handle.cert_path().display()
+        ));
+        // Supervise the proxy while running: a permanent dataplane failure
+        // stops the agent with an error right away.
+        let proxy_failed = tokio::select! {
+            () = wait_for_signal() => None,
+            e = handle.proxy_failed() => Some(e),
+        };
+        if let Some(e) = proxy_failed {
+            drop(writeln!(err, "rustkube agent: proxy failed: {e}"));
+            drop(handle.shutdown().await);
+            return 1;
+        }
+        if let Some(e) = handle.shutdown().await {
+            drop(writeln!(err, "rustkube agent: proxy: {e}"));
+            return 1;
+        }
+        0
+    })
+}
+
+#[cfg(unix)]
+async fn wait_for_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            drop(tokio::signal::ctrl_c().await);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_signal() {
+    drop(tokio::signal::ctrl_c().await);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R4 P1-6: every directory created on the way to `<data-dir>/pki` is
+    /// `fsync`ed together with its parent BEFORE persistence returns; an
+    /// existing tree creates nothing (and its directories are not synced).
+    #[test]
+    fn fresh_directories_and_their_parents_are_fsynced() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("rk-agent-fsync-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("base");
+        let data = base.join("data");
+        let pki = data.join("pki");
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let created = create_dir_all_with(&pki, rustix::fs::Mode::RWXU, &mut |p| {
+            synced.push(p.to_path_buf());
+            fsync_dir(p)
+        })
+        .expect("create");
+        assert_eq!(created, vec![data.clone(), pki.clone()]);
+        for (dir, parent) in [(&data, &base), (&pki, &data)] {
+            let at = synced.iter().position(|p| p == dir);
+            assert!(at.is_some(), "{} not fsynced: {synced:?}", dir.display());
+            assert!(
+                synced.iter().skip(at.unwrap_or(0)).any(|p| p == parent),
+                "parent {} of new {} not fsynced: {synced:?}",
+                parent.display(),
+                dir.display()
+            );
+        }
+        let mode = std::fs::metadata(&pki).map(|m| {
+            use std::os::unix::fs::PermissionsExt as _;
+            m.permissions().mode() & 0o777
+        });
+        assert_eq!(mode.ok(), Some(0o700));
+        // Nothing new: nothing created, nothing synced.
+        synced.clear();
+        let again = create_dir_all_with(&pki, rustix::fs::Mode::RWXU, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .expect("again");
+        assert!(again.is_empty() && synced.is_empty(), "{synced:?}");
+        // The real `open_pki_dir` path goes through the fsyncing creator.
+        let fresh = base.join("fresh-data");
+        let (_fd, got) = open_pki_dir(&fresh).expect("open_pki_dir");
+        assert_eq!(got, fresh.join("pki"));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// A fresh per-test directory under the system temp dir.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("rk-agent-{tag}-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("scratch");
+        base
+    }
+
+    /// R5 P1-5: EVERY enrollment lock acquisition `fsync`s `pki`,
+    /// `<data-dir>` and `<data-dir>`'s parent (and further ancestors) even
+    /// when they ALREADY existed (an earlier process may have crashed after
+    /// `mkdir` but before syncing the parent).
+    #[test]
+    fn lock_acquisition_fsyncs_existing_pki_and_its_ancestor_chain() {
+        let base = scratch("chain");
+        let data = base.join("data");
+        let pki = data.join("pki");
+        std::fs::create_dir_all(&pki).expect("pre-existing pki");
+        let mut synced: Vec<PathBuf> = Vec::new();
+        let lock = EnrollLock::acquire_with(&data, &mut |p| {
+            synced.push(p.to_path_buf());
+            fsync_dir(p)
+        })
+        .expect("acquire");
+        let real = |p: &Path| std::fs::canonicalize(p).expect("canonicalize");
+        for dir in [real(&pki), real(&data), real(&base)] {
+            assert!(
+                synced.contains(&dir),
+                "{} not fsynced: {synced:?}",
+                dir.display()
+            );
+        }
+        // Innermost first: pki, then <data-dir>, then its parent.
+        assert_eq!(
+            synced.get(..3),
+            Some(&[real(&pki), real(&data), real(&base)][..])
+        );
+        // A second acquisition (everything exists) syncs the chain again.
+        drop(lock);
+        synced.clear();
+        let _again = EnrollLock::acquire_with(&data, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .expect("again");
+        assert!(synced.contains(&real(&pki)) && synced.contains(&real(&base)));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// `true` when another open file description can take the enrollment
+    /// lock of `data` right now (non-blocking `flock`).
+    fn lock_free(data: &Path) -> bool {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+        let fd = rustix::fs::open(
+            data.join("pki").join(ENROLL_LOCK_FILE),
+            OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open lock file");
+        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::WOULDBLOCK) => false,
+            Err(e) => panic!("flock: {e}"),
+        }
+    }
+
+    /// R5 P1-4: dropping (cancelling) an enrollment future while one of its
+    /// blocking file operations is in flight does NOT release the `flock`:
+    /// the closure owns an `Arc` of the lock until it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_enrollment_keeps_the_flock_until_its_file_op_finishes() {
+        let base = scratch("cancel");
+        let data = base.join("data");
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let dir = data.clone();
+        let enrollment = tokio::spawn(async move {
+            let lock = enroll_lock(&dir).await?;
+            // Stands in for an in-flight pending-enrollment write.
+            locked_blocking(&lock, move || {
+                let _sent = started_tx.send(());
+                let _released = release_rx.recv();
+                let _sent = done_tx.send(());
+                Ok(())
+            })
+            .await
+        });
+        let started =
+            tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+        assert!(started.is_ok(), "blocking file op never started");
+        enrollment.abort();
+        let cancelled = enrollment.await.expect_err("aborted");
+        assert!(cancelled.is_cancelled());
+        // The async future is gone; the file op is still running: the lock
+        // must still be held.
+        assert!(
+            !lock_free(&data),
+            "flock released while the blocking file op is in flight"
+        );
+        release_tx.send(()).expect("release");
+        let finished =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+        assert!(finished.is_ok());
+        // Released once the closure returned: a blocking acquire succeeds.
+        let d = data.clone();
+        let reacquired = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || EnrollLock::acquire(&d)),
+        )
+        .await
+        .expect("lock released after the file op")
+        .expect("join");
+        assert!(reacquired.is_ok());
+        drop(reacquired);
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_token_bootstrap_flags() {
+        let cmd = parse_args(&args(&[
+            "--server",
+            "https://127.0.0.1:6443",
+            "--ca-cert=/tmp/ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "worker-1",
+            "--pod-cidr",
+            "10.244.1.0/24",
+            "--fake-runtime",
+            "--cert-rotation-fraction",
+            "0.5",
+        ]));
+        let Ok(AgentCommand::Run(cfg)) = cmd else {
+            unreachable!("unexpected parse result: {cmd:?}");
+        };
+        assert_eq!(cfg.node_name, "worker-1");
+        assert_eq!(cfg.runtime, AgentRuntime::Fake);
+        assert_eq!(cfg.pod_cidr.as_deref(), Some("10.244.1.0/24"));
+        assert!((cfg.rotation_fraction - 0.5).abs() < f64::EPSILON);
+        assert!(!cfg.proxy.is_enabled(), "fake runtime defaults to no proxy");
+        assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn proxy_defaults_on_with_a_real_runtime() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => cfg.proxy.is_enabled(),
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert!(parse(&[]));
+        assert!(!parse(&["--disable-proxy"]));
+        assert!(!parse(&["--fake-runtime"]));
+        assert!(parse(&["--fake-runtime", "--enable-proxy"]));
+        let mut both = base.to_vec();
+        both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
+        assert!(parse_args(&args(&both)).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_flags() {
+        for bad in [
+            &["--node-name", "w"][..],
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--server",
+                "https://x",
+                "--node-name",
+                "w",
+            ],
+            &["--bootstrap-kubeconfig", "k", "--node-name", "W_bad"],
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--node-name",
+                "w",
+                "--cert-rotation-fraction",
+                "1.5",
+            ],
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--node-name",
+                "w",
+                "--spawn-runtime",
+            ],
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--node-name",
+                "w",
+                "--bogus",
+                "1",
+            ],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
+        assert!(matches!(
+            parse_args(&args(&["--help"])),
+            Ok(AgentCommand::Help)
+        ));
+    }
+
+    #[test]
+    fn rotation_deadline_is_a_fraction_of_remaining_lifetime_since_issue() {
+        // A certificate backdated to 0 but received at 1_000 rotates at
+        // 1_000 + 0.7 * (2_000 - 1_000), not at 0.7 * 2_000.
+        assert_eq!(
+            rotation_deadline(1_000, 2_000, 0.7),
+            UNIX_EPOCH + Duration::from_secs(1_700)
+        );
+    }
+
+    #[test]
+    fn rotation_deadline_is_a_fraction_of_lifetime() {
+        let d = rotation_deadline(1_000, 2_000, 0.7);
+        assert_eq!(d, UNIX_EPOCH + Duration::from_secs(1_700));
+        assert_eq!(
+            rotation_deadline(1_000, 2_000, 2.0),
+            UNIX_EPOCH + Duration::from_secs(2_000)
+        );
+        assert_eq!(
+            rotation_deadline(2_000, 1_000, 0.5),
+            UNIX_EPOCH + Duration::from_secs(2_000)
+        );
+    }
+
+    #[test]
+    fn inspects_only_matching_node_certs() {
+        assert!(inspect_client_cert("garbage", "a").is_err());
+    }
+
+    fn issue(ca: &rk_authn::ClusterCa, public_key: &[u8], cn: &str, client_auth: bool) -> String {
+        let mut spec = rk_authn::LeafCertSpec::client(cn, vec!["system:nodes".to_owned()]);
+        if !client_auth {
+            spec.usages = rk_authn::LeafKeyUsage::ServerAuth;
+        }
+        ca.sign_public_key(&spec, public_key, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_pem
+    }
+
+    #[test]
+    fn issued_certs_must_match_key_purpose_and_time() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let mine = generate_node_client_csr("n1").unwrap();
+        let other = generate_node_client_csr("n1").unwrap();
+        let good = issue(&ca, &mine.public_key, "system:node:n1", true);
+        let now = unix_now();
+        let info = verify_issued_client_cert(&good, "n1", &mine.public_key, now).unwrap();
+        assert_eq!(info.issued_at, now);
+        // A certificate for a different key (e.g. a swapped CSR) is refused.
+        assert!(verify_issued_client_cert(&good, "n1", &other.public_key, now).is_err());
+        // Wrong subject.
+        assert!(verify_issued_client_cert(&good, "n2", &mine.public_key, now).is_err());
+        // Outside the validity window.
+        assert!(
+            verify_issued_client_cert(&good, "n1", &mine.public_key, info.not_after + 1).is_err()
+        );
+        assert!(
+            verify_issued_client_cert(&good, "n1", &mine.public_key, info.not_before - 1).is_err()
+        );
+        // No clientAuth EKU.
+        let server_only = issue(&ca, &mine.public_key, "system:node:n1", false);
+        assert!(verify_issued_client_cert(&server_only, "n1", &mine.public_key, now).is_err());
+    }
+
+    /// P2-1: a still-valid certificate with under a minute left is reused
+    /// (and renewed immediately over mTLS), never discarded for bootstrap.
+    #[cfg(unix)]
+    #[test]
+    fn nearly_expired_but_valid_certificate_is_reused_and_renewed_now() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-near-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let mine = generate_node_client_csr("n1").unwrap();
+        let issued = ca
+            .sign_public_key(
+                &rk_authn::LeafCertSpec::client("system:node:n1", vec!["system:nodes".to_owned()])
+                    .with_validity_secs(30),
+                &mine.public_key,
+                &rk_authn::SystemClock,
+            )
+            .unwrap();
+        let path = root.join("pki").join(CLIENT_CERT_FILE);
+        write_client_cert(&path, &issued.cert_pem, &mine.key_pem).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let info = load_existing_cert(&root, "n1")
+            .unwrap()
+            .expect("a still-valid certificate must be reused");
+        let now = unix_now();
+        assert!(info.not_after > now && info.not_after - now <= 60);
+        assert!(renew_immediately(&info, now));
+        // Expired or not-yet-valid: never reused.
+        assert!(!reusable_cert(&info, info.not_after));
+        assert!(!reusable_cert(&info, info.not_before - 1));
+        // A comfortably valid certificate waits for its rotation deadline.
+        let mut long = info.clone();
+        long.not_after = now + 3_600;
+        assert!(reusable_cert(&long, now) && !renew_immediately(&long, now));
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// P2-3: a proxy failure is published the moment the task exits, while
+    /// the agent keeps running; a clean exit publishes nothing.
+    #[tokio::test]
+    async fn proxy_failure_is_surfaced_while_running() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (task, failed) = supervised(async move {
+            drop(gate_rx.await);
+            Err::<(), String>("nftables: permission denied".to_owned())
+        });
+        assert_eq!(*failed.borrow(), None);
+        gate_tx.send(()).unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), wait_failure(failed.clone()))
+            .await
+            .expect("failure must surface before any shutdown");
+        assert_eq!(msg, "nftables: permission denied");
+        assert!(task.await.unwrap().is_err());
+        let (task, clean) = supervised(async { Ok::<(), String>(()) });
+        task.await.unwrap().unwrap();
+        assert_eq!(*clean.borrow(), None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_failure(clean))
+                .await
+                .is_err(),
+            "a clean exit is not a failure"
+        );
+    }
+
+    /// R3 P1-1: the pending enrollment round-trips through a private,
+    /// atomically written file; foreign / malformed files are discarded,
+    /// non-private ones refused, symlinks never followed.
+    #[cfg(unix)]
+    #[test]
+    fn pending_enrollment_is_persisted_privately_and_validated() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-pending-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        assert!(load_pending_enrollment(&root, "n1").unwrap().is_none());
+        let p = PendingEnrollment::generate("n1").unwrap();
+        assert!(!format!("{p:?}").contains("PRIVATE"));
+        save_pending_enrollment(&root, &p.encode()).unwrap();
+        let path = root.join("pki").join(PENDING_ENROLLMENT_FILE);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // No temporary file is left behind.
+        let names: Vec<_> = std::fs::read_dir(root.join("pki"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(PENDING_ENROLLMENT_FILE)]
+        );
+        let back = load_pending_enrollment(&root, "n1").unwrap().unwrap();
+        assert_eq!(back.csr_name, p.csr_name);
+        assert_eq!(back.csr_pem, p.csr_pem);
+        assert_eq!(*back.key_pem, *p.key_pem);
+        assert_eq!(back.public_key, p.public_key);
+        // The resumed key pairs with a certificate issued for the request.
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let cert = issue(&ca, &back.public_key, "system:node:n1", true);
+        assert!(verify_issued_client_cert(&cert, "n1", &back.public_key, unix_now()).is_ok());
+        // Another node's request: discarded (and removed).
+        assert!(PendingEnrollment::decode(&p.encode(), "n2").is_err());
+        assert!(load_pending_enrollment(&root, "n2").unwrap().is_none());
+        assert!(!path.exists());
+        // Garbage: discarded.
+        save_pending_enrollment(&root, "garbage").unwrap();
+        assert!(load_pending_enrollment(&root, "n1").unwrap().is_none());
+        assert!(!path.exists());
+        // Group-readable: refused, not trusted (and not discarded).
+        save_pending_enrollment(&root, &p.encode()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_pending_enrollment(&root, "n1").is_err());
+        assert!(path.exists());
+        // A symlinked pending file: refused, never followed or replaced.
+        std::fs::remove_file(&path).unwrap();
+        let target = root.join("elsewhere.pem");
+        std::fs::write(&target, p.encode().as_bytes()).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(load_pending_enrollment(&root, "n1").is_err());
+        // Clearing removes only the link itself, never its target.
+        clear_pending_enrollment(&root).unwrap();
+        assert!(target.exists() && std::fs::symlink_metadata(&path).is_err());
+        // Installing the credential is atomic and private too.
+        install_client_cert(&root, &cert, &back.key_pem).unwrap();
+        let cert_path = root.join("pki").join(CLIENT_CERT_FILE);
+        let mode = std::fs::metadata(&cert_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(load_existing_cert(&root, "n1").unwrap().is_some());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_credentials_must_be_private_regular_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-pki-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        // Fresh state: pki is created 0700, no credential yet.
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        let pki = root.join("pki");
+        let mode = std::fs::metadata(&pki).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let cert = pki.join(CLIENT_CERT_FILE);
+        // Group/other readable: refused.
+        std::fs::write(&cert, "x").unwrap();
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // Oversized: refused.
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&cert, vec![b'a'; 64 * 1024 + 1]).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // A symlinked credential: refused (never followed).
+        std::fs::remove_file(&cert).unwrap();
+        let target = root.join("elsewhere.pem");
+        std::fs::write(&target, "x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &cert).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        // A symlinked pki dir: refused, and its target is not chmod-ed.
+        std::fs::remove_dir_all(&pki).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, &pki).unwrap();
+        assert!(load_existing_cert(&root, "n1").is_err());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "symlink target must not be chmod-ed");
+        // A valid regular-file credential with junk content is simply not reused.
+        std::fs::remove_file(&pki).unwrap();
+        std::fs::create_dir(&pki).unwrap();
+        std::fs::write(&cert, "garbage").unwrap();
+        std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        drop(std::fs::remove_dir_all(&root));
+    }
+}

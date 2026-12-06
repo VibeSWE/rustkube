@@ -83,6 +83,7 @@ impl ProgramKey {
 /// Bitflag constants for [`CompiledProgram::flags`].
 const PROG_USES_OLD_SELF: u8 = 1 << 0;
 const PROG_OPTIONAL_OLD_SELF: u8 = 1 << 1;
+const PROG_USES_INPUT_BYTE_CONSERVATION: u8 = 1 << 2;
 
 /// Immutable, `Send + Sync` compiled CEL program ready for direct zero-JSON evaluation
 /// over [`rk_dyndoc::ValueRef`].
@@ -126,7 +127,7 @@ impl CompiledProgram {
             config.max_ast_nodes,
         )?;
         let tc = typecheck(&arena, env, config.max_ast_depth)?;
-        let estimated_cost = estimate_static_cost(
+        let static_cost = estimate_static_cost(
             &arena,
             env,
             &tc.node_types,
@@ -141,13 +142,16 @@ impl CompiledProgram {
         if env.is_optional_old_self() {
             flags |= PROG_OPTIONAL_OLD_SELF;
         }
+        if static_cost.uses_input_byte_conservation {
+            flags |= PROG_USES_INPUT_BYTE_CONSERVATION;
+        }
         Ok(Self {
             source: source.to_owned(),
             arena: Box::new(arena),
             node_types: tc.node_types,
             compiled_regexes: tc.compiled_regexes,
             result_type: tc.root_type,
-            estimated_cost,
+            estimated_cost: static_cost.estimate,
             config: *config,
             key: ProgramKey::compute(source, env),
             flags,
@@ -176,6 +180,13 @@ impl CompiledProgram {
     #[must_use]
     pub const fn is_optional_old_self(&self) -> bool {
         (self.flags & PROG_OPTIONAL_OLD_SELF) != 0
+    }
+
+    /// Returns `true` if static cost analysis relied on Kubernetes' 3 MiB input-byte
+    /// conservation bound (which is enforced unconditionally at evaluation entry).
+    #[must_use]
+    pub const fn uses_input_byte_conservation(&self) -> bool {
+        (self.flags & PROG_USES_INPUT_BYTE_CONSERVATION) != 0
     }
 
     /// Returns `true` if this rule should be skipped on `CREATE` (when `oldSelf` is absent),
@@ -223,6 +234,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             &ctx,
             &mut cost,
             &mut scratch,
@@ -266,6 +278,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             &ctx,
             cost,
             scratch,
@@ -290,11 +303,21 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
+            self.uses_input_byte_conservation(),
             ctx,
             cost,
             scratch,
         )?;
         Ok(val.into_owned_with_scratch(&scratch.bytes_buf))
+    }
+
+    /// Effective runtime budget: the context override, else the compile-time default.
+    const fn effective_budget(&self, ctx: &EvalContext<'_>) -> u64 {
+        if ctx.runtime_cost_budget > 0 {
+            ctx.runtime_cost_budget
+        } else {
+            self.config.runtime_cost_budget
+        }
     }
 
     /// Evaluates with full [`EvalContext`] and reusable [`EvalScratch`], returning [`EvalOutcome`].
@@ -303,25 +326,41 @@ impl CompiledProgram {
         ctx: &EvalContext<'_>,
         scratch: &mut EvalScratch,
     ) -> Result<EvalOutcome, CelError> {
-        let budget = if ctx.runtime_cost_budget > 0 {
-            ctx.runtime_cost_budget
-        } else {
-            self.config.runtime_cost_budget
-        };
+        let (res, cost_used) = self.eval_with_context_charged(ctx, scratch);
+        res.map(|value| EvalOutcome { value, cost_used })
+    }
+
+    /// Like `eval_with_context`, but always reports the runtime cost consumed, also when
+    /// evaluation fails.
+    ///
+    /// The reported cost is the runtime cost counter at the point of success or failure; for a
+    /// [`CelErrorKind::CostBudgetExceeded`] error it is at least the effective budget (also
+    /// when the 3 MiB input-size guard rejects the inputs before any step is charged).
+    pub fn eval_with_context_charged(
+        &self,
+        ctx: &EvalContext<'_>,
+        scratch: &mut EvalScratch,
+    ) -> (Result<EvalValue, CelError>, u64) {
+        let budget = self.effective_budget(ctx);
         let mut cost = CostTracker::new(budget);
-        let val = evaluate_with_cost(
-            &self.arena,
-            &self.node_types,
-            &self.compiled_regexes,
-            self.is_optional_old_self(),
-            ctx,
-            &mut cost,
-            scratch,
-        )?;
-        Ok(EvalOutcome {
-            value: val.into_owned_with_scratch(&scratch.bytes_buf),
-            cost_used: cost.used(),
-        })
+        let res = self.eval_with_tracker(ctx, &mut cost, scratch);
+        let used = match &res {
+            Err(e) if e.kind() == CelErrorKind::CostBudgetExceeded => cost.used().max(budget),
+            _ => cost.used(),
+        };
+        (res, used)
+    }
+
+    /// Distinct field names `f` selected directly on the top-level identifier `ident`
+    /// anywhere in the program (`ident.f`, `has(ident.f)`, `ident.?f`, and `ident['f']` with a
+    /// string literal index), in first-occurrence order.
+    ///
+    /// Purely syntactic over the parsed AST: whitespace (`ident . f`) is handled, string
+    /// literals are never mistaken for references, and references inside a comprehension
+    /// whose iteration variable shadows `ident` are skipped.
+    #[must_use]
+    pub fn selected_fields(&self, ident: &str) -> Vec<String> {
+        self.arena.selected_fields(ident)
     }
 }
 
@@ -499,7 +538,7 @@ impl CompiledRuleSet {
         })
     }
 
-    /// Compiles with default per-rule and per-CRD (`10_000_000`) budgets.
+    /// Compiles with default per-rule (`10_000_000`) and per-CRD (`100_000_000`) budgets.
     pub fn compile_default(
         specs: &[ValidationRuleSpec],
         self_type: &CelType,

@@ -1,0 +1,851 @@
+//! Running the installed hooks on one admitted request.
+//!
+//! Mutating phase (after the built-in mutating chain): every
+//! `MutatingAdmissionPolicy` binding (binding-name order), then every
+//! mutating webhook (configuration-name order), on the JSON object. Hooks
+//! with `reinvocationPolicy: IfNeeded` run once more — in a single, final
+//! second pass — when a hook **after** them changed the object
+//! ([`ReinvocationTracker`]); reinvocation is therefore bounded by
+//! [`MAX_MUTATING_PASSES`] and can never loop. On `DELETE` mutating
+//! webhooks see `object: null` / the stored `oldObject` and may veto, never
+//! patch.
+//!
+//! Validating phase (after schema validation and the built-in validating
+//! chain): `ValidatingAdmissionPolicy` bindings, then validating webhooks,
+//! sequentially (the first rejection wins).
+//!
+//! Every webhook call carries a fresh, unique `request.uid` (also each
+//! reinvocation pass) that the response must echo. A hook matched at an
+//! equivalent served version (`matchPolicy: Equivalent`, custom resources)
+//! sees the objects converted to that version, with `requestKind` /
+//! `requestResource` naming the original request; a mutated object is
+//! converted back.
+//!
+//! Policy / webhook warnings reach the response `Warning` headers through a
+//! task-local sink installed by [`crate::ApiPipeline::handle`] while hooks
+//! are configured; audit annotations are recorded
+//! ([`super::AdmissionHooks::audit_records`]).
+
+use core::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use rk_admission::policy::jsonpatch::{
+    BuiltinMergeSchema, MergeSchema, OpenApiMergeSchema, patched,
+};
+use rk_admission::policy::matching::MatchInputs;
+use rk_admission::policy::mutating::{MutateInputs, MutatingPolicyHook, ReinvocationTracker};
+use rk_admission::policy::params::{ParamSnapshot, ParamSource};
+use rk_admission::policy::validating::{EvalInputs, VersionView};
+use rk_admission::policy::webhook::{
+    CompiledWebhook, ReviewResponse, check_immutable_metadata, request_json,
+};
+use rk_admission::policy::{MAX_MUTATING_PASSES, RequestAttrs};
+use rk_admission::{AdmissionError, AdmissionOperation};
+use rk_api_meta::schema::Message;
+use rk_cel::{AuthzCheck, AuthzDecision, CelAuthorizer};
+use rk_client_api::Identity;
+use rk_crd::CompiledCrd;
+use rk_store_api::KvStore;
+use rk_wire::{DecodeOptions, FieldValidation};
+use serde_json::Value;
+
+use super::client::{CallError, Endpoint};
+use super::{AuditRecord, HookSet};
+use crate::admission::{Admit, Gvr};
+use crate::auth::{Authorizer, AuthzAttributes};
+use crate::crd::convert_ctx::with_conversions;
+use crate::error::{ApiError, ApiResult};
+use crate::kind::ApiKind;
+use crate::pipeline::{ApiPipeline, WriteOpts};
+
+tokio::task_local! {
+    static WARNINGS: RefCell<Vec<String>>;
+}
+
+/// Runs `fut` with an admission warning sink; returns its output and the
+/// warnings hooks emitted meanwhile.
+pub(crate) async fn collect_warnings<F: core::future::Future>(fut: F) -> (F::Output, Vec<String>) {
+    WARNINGS
+        .scope(RefCell::new(Vec::new()), async move {
+            let out = fut.await;
+            let w = WARNINGS.with(RefCell::take);
+            (out, w)
+        })
+        .await
+}
+
+fn push_warnings(w: Vec<String>) {
+    if w.is_empty() {
+        return;
+    }
+    let _absent = WARNINGS.try_with(|c| c.borrow_mut().extend(w));
+}
+
+/// `m` as a JSON value.
+pub(crate) fn to_value<M: Message>(m: &M) -> Result<Value, String> {
+    let mut out = Vec::with_capacity(512);
+    rk_wire::encode_json(m, &mut out).map_err(|e| format!("failed to encode object: {e}"))?;
+    serde_json::from_slice(&out).map_err(|e| format!("failed to encode object: {e}"))
+}
+
+/// `v` decoded as `M` (unknown fields ignored).
+pub(crate) fn from_value<M: Message>(v: &Value) -> Result<M, String> {
+    let bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
+    let opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        ..DecodeOptions::default()
+    };
+    let mut ignored = Vec::new();
+    rk_wire::decode_json(&bytes, &opts, &mut ignored).map_err(|e| e.to_string())
+}
+
+fn rejected(e: &AdmissionError) -> ApiError {
+    ApiError::from_status(e.to_status())
+}
+
+/// The `authorizer` CEL library of one request: the pipeline's authorizer
+/// consulted as the requesting user (or the service account a check names).
+struct CelAuthz<'a> {
+    authz: &'a dyn Authorizer,
+    identity: &'a Identity,
+}
+
+impl CelAuthorizer for CelAuthz<'_> {
+    fn authorize(&self, c: &AuthzCheck) -> AuthzDecision {
+        let sa;
+        let identity = match &c.service_account {
+            Some((ns, name)) => {
+                sa = Identity::new(format!("system:serviceaccount:{ns}:{name}"))
+                    .with_group("system:serviceaccounts")
+                    .with_group(format!("system:serviceaccounts:{ns}"))
+                    .with_group("system:authenticated");
+                &sa
+            }
+            None => self.identity,
+        };
+        let attrs = AuthzAttributes {
+            identity,
+            verb: &c.verb,
+            resource_request: c.path.is_none(),
+            api_group: &c.group,
+            resource: &c.resource,
+            subresource: &c.subresource,
+            namespace: &c.namespace,
+            name: &c.name,
+            path: c.path.as_deref().unwrap_or(""),
+        };
+        let r = self.authz.explain_authz(&attrs);
+        AuthzDecision {
+            allowed: r.decision == rk_authz::Decision::Allow,
+            reason: r.reason,
+            error: r.error,
+        }
+    }
+}
+
+/// The served versions of a custom resource request: objects are converted
+/// between them for hooks matched at an equivalent version.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CrVersions<'a> {
+    pub(crate) crd: &'a CompiledCrd,
+}
+
+impl CrVersions<'_> {
+    /// `obj` converted to the served `version` (conversion webhook made
+    /// asynchronously for `strategy: Webhook`).
+    async fn to(&self, obj: &Value, version: &str) -> ApiResult<Value> {
+        let ver = self.crd.served_version(version).ok_or_else(|| {
+            ApiError::internal(format!(
+                "version {version:?} of {} is not served",
+                self.crd.name
+            ))
+        })?;
+        with_conversions(|| crate::crd::object::convert(obj.clone(), self.crd, ver)).await
+    }
+
+    /// Every served version name.
+    pub(crate) fn served(self) -> Vec<String> {
+        self.crd
+            .served_versions()
+            .into_iter()
+            .map(|v| v.name.clone())
+            .collect()
+    }
+}
+
+/// The request presented at an equivalent version.
+struct View {
+    req: RequestAttrs,
+    object: Option<Value>,
+    old: Option<Value>,
+}
+
+/// What one mutating hook did.
+enum Outcome {
+    /// Did not apply (no match, false condition, ignored failure).
+    Skipped,
+    /// Ran without changing the object.
+    Unchanged,
+    /// Produced a different object.
+    Changed(Value),
+}
+
+struct Ns<'a> {
+    labels: Option<&'a BTreeMap<String, String>>,
+    object: Option<&'a Value>,
+}
+
+/// Collected audit annotations of one phase.
+#[derive(Default)]
+struct Audit(Vec<(String, String)>);
+
+impl<S: KvStore> ApiPipeline<S> {
+    /// The policy-engine view of an admitted request (built-in kinds: the
+    /// kind lives in the resource's group / version).
+    pub(crate) fn hook_request(
+        &self,
+        gvr: Gvr<'_>,
+        kind: &str,
+        a: &Admit<'_>,
+        w: &WriteOpts<'_>,
+    ) -> RequestAttrs {
+        RequestAttrs {
+            uid: self.hooks.next_uid(),
+            group: gvr.0.to_owned(),
+            version: gvr.1.to_owned(),
+            resource: gvr.2.to_owned(),
+            subresource: a.sub.to_owned(),
+            kind: kind.to_owned(),
+            name: a.name.to_owned(),
+            namespace: a.ns.to_owned(),
+            operation: a.op,
+            identity: w.identity.clone(),
+            dry_run: w.dry_run,
+            kind_gv: None,
+            served_versions: Vec::new(),
+            original: None,
+        }
+    }
+
+    fn cel_authz<'a>(&'a self, req: &'a RequestAttrs) -> CelAuthz<'a> {
+        CelAuthz {
+            authz: &*self.authz,
+            identity: &req.identity,
+        }
+    }
+
+    /// `req` and its objects at `version` (`None`: the request version, or
+    /// no other served version exists).
+    async fn view_at(
+        req: &RequestAttrs,
+        version: &str,
+        object: Option<&Value>,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+    ) -> ApiResult<Option<View>> {
+        if version == req.version {
+            return Ok(None);
+        }
+        let Some(cv) = versions else {
+            // A payload that is not the stored object (a custom resource's
+            // `autoscaling/v1 Scale`) is the same at every served version:
+            // only the request is presented at `version`.
+            return Ok(Some(View {
+                req: req.at_version(version),
+                object: object.cloned(),
+                old: old.cloned(),
+            }));
+        };
+        let object = match object {
+            Some(o) => Some(cv.to(o, version).await?),
+            None => None,
+        };
+        let old = match old {
+            Some(o) => Some(cv.to(o, version).await?),
+            None => None,
+        };
+        Ok(Some(View {
+            req: req.at_version(version),
+            object,
+            old,
+        }))
+    }
+
+    /// Mutating hooks over a JSON object; `true` when it changed.
+    pub(crate) async fn hooks_mutate(
+        &self,
+        req: &RequestAttrs,
+        object: &mut Value,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+    ) -> ApiResult<bool> {
+        let set = self.hooks.load();
+        if !set.has_mutating() {
+            return Ok(false);
+        }
+        let ns = self.hook_namespace(&req.namespace).await?;
+        let ns = Ns {
+            labels: ns.as_ref().map(|(l, _)| l),
+            object: ns.as_ref().map(|(_, v)| v),
+        };
+        let pols = set.mutating_policies.hooks();
+        let mut reinvocation: Vec<_> = pols.iter().map(MutatingPolicyHook::reinvocation).collect();
+        reinvocation.extend(set.mutating_webhooks.iter().map(|w| w.reinvocation));
+        let total = reinvocation.len();
+        let mut tracker = ReinvocationTracker::new(reinvocation);
+        let mut params = ParamSnapshot::default();
+        let mut audit = Audit::default();
+        let mut changed = false;
+        for pass in 0..MAX_MUTATING_PASSES {
+            if pass > 0 && !tracker.needs_reinvocation() {
+                break;
+            }
+            for i in 0..total {
+                if !tracker.should_invoke(pass, i) {
+                    continue;
+                }
+                let outcome = if let Some(h) = pols.get(i) {
+                    Box::pin(self.invoke_policy(h, req, &ns, object, old, &mut params, versions))
+                        .await?
+                } else if let Some(w) = i
+                    .checked_sub(pols.len())
+                    .and_then(|j| set.mutating_webhooks.get(j))
+                {
+                    Box::pin(self.invoke_mutating_webhook(
+                        w,
+                        req,
+                        &ns,
+                        Some(&*object),
+                        old,
+                        versions,
+                        &mut audit,
+                    ))
+                    .await?
+                } else {
+                    Outcome::Skipped
+                };
+                match outcome {
+                    Outcome::Skipped => {}
+                    Outcome::Unchanged => tracker.record(i, false),
+                    Outcome::Changed(next) => {
+                        *object = next;
+                        changed = true;
+                        tracker.record(i, true);
+                    }
+                }
+            }
+        }
+        self.record(req, audit);
+        Ok(changed)
+    }
+
+    fn record(&self, req: &RequestAttrs, audit: Audit) {
+        self.hooks.record_audit(AuditRecord {
+            request_uid: req.uid.clone(),
+            annotations: audit.0,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_policy(
+        &self,
+        h: &MutatingPolicyHook,
+        req: &RequestAttrs,
+        ns: &Ns<'_>,
+        object: &Value,
+        old: Option<&Value>,
+        params: &mut ParamSnapshot,
+        versions: Option<CrVersions<'_>>,
+    ) -> ApiResult<Outcome> {
+        let inp = MatchInputs {
+            req,
+            object: Some(object),
+            old_object: old,
+            namespace_labels: ns.labels,
+        };
+        // The (policy, binding) match — the binding's `matchResources`
+        // included — is decided once, against the ORIGINAL incoming
+        // request, before any conversion; the converted view is never
+        // re-matched.
+        let Some(version) = h.matched_version(&inp).map_err(|e| rejected(&e))? else {
+            return Ok(Outcome::Skipped);
+        };
+        let view = Self::view_at(req, &version, Some(object), old, versions).await?;
+        let (vreq, vobj, vold) = match &view {
+            Some(v) => (&v.req, v.object.as_ref().unwrap_or(object), v.old.as_ref()),
+            None => (req, object, old),
+        };
+        let request = request_json(vreq, Some(vobj), vold);
+        let inp = MatchInputs {
+            req: vreq,
+            object: Some(vobj),
+            old_object: vold,
+            namespace_labels: ns.labels,
+        };
+        if let Some(q) = h.matched_param_query(inp.req) {
+            if !params.contains(&q) {
+                let r = self.resolve_params(&q).await;
+                params.insert(&q, r);
+            }
+        }
+        // Synchronous evaluation (nothing non-`Send` lives across an await).
+        let next = {
+            let crd_schema = versions
+                .and_then(|cv| cv.crd.served_version(&vreq.version))
+                .map(|v| OpenApiMergeSchema(&v.openapi));
+            let schema: &dyn MergeSchema = match &crd_schema {
+                Some(s) => s,
+                None => &BuiltinMergeSchema,
+            };
+            let authz = self.cel_authz(req);
+            let m = MutateInputs {
+                inp,
+                request: &request,
+                namespace_object: ns.object,
+                merge_schema: schema,
+                authorizer: Some(&authz),
+            };
+            let src: &dyn ParamSource = params;
+            h.invoke_matched(vobj, &m, src).map_err(|e| rejected(&e))?
+        };
+        let Some(next) = next else {
+            return Ok(Outcome::Skipped);
+        };
+        check_immutable_metadata(vobj, &next).map_err(|e| {
+            ApiError::internal(format!(
+                "MutatingAdmissionPolicy '{}' with binding '{}' failed: {e}",
+                h.policy.name, h.binding.name
+            ))
+        })?;
+        if next == *vobj {
+            return Ok(Outcome::Unchanged);
+        }
+        let next = match (view.is_some(), versions) {
+            (true, Some(cv)) => cv.to(&next, &req.version).await?,
+            _ => next,
+        };
+        Ok(if next == *object {
+            Outcome::Unchanged
+        } else {
+            Outcome::Changed(next)
+        })
+    }
+
+    /// The version a webhook matches the request at (`None`: no match);
+    /// errors go through its `failurePolicy`.
+    fn webhook_version(w: &CompiledWebhook, inp: &MatchInputs<'_>) -> ApiResult<Option<String>> {
+        match w.matched_version(inp) {
+            Ok(v) => Ok(v),
+            Err(e) => match w.call_failure(&e) {
+                Some(err) => Err(rejected(&err)),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The webhook's `matchConditions`; errors go through its
+    /// `failurePolicy`.
+    fn conditions_hold(
+        w: &CompiledWebhook,
+        inp: &MatchInputs<'_>,
+        request: &Value,
+        authz: &dyn CelAuthorizer,
+    ) -> ApiResult<bool> {
+        match w.match_conditions_hold(inp, request, Some(authz)) {
+            Ok(b) => Ok(b),
+            Err(e) => match w.call_failure(&e) {
+                Some(err) => Err(rejected(&err)),
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// One mutating webhook. `object == None` on `DELETE`: the webhook may
+    /// veto, a patch is an error.
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_mutating_webhook(
+        &self,
+        w: &CompiledWebhook,
+        req: &RequestAttrs,
+        ns: &Ns<'_>,
+        object: Option<&Value>,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+        audit: &mut Audit,
+    ) -> ApiResult<Outcome> {
+        let inp = MatchInputs {
+            req,
+            object,
+            old_object: old,
+            namespace_labels: ns.labels,
+        };
+        let Some(version) = Self::webhook_version(w, &inp)? else {
+            return Ok(Outcome::Skipped);
+        };
+        let view = Self::view_at(req, &version, object, old, versions).await?;
+        let (vreq, vobj, vold) = match &view {
+            Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
+            None => (req, object, old),
+        };
+        let request = request_json(vreq, vobj, vold);
+        let vinp = MatchInputs {
+            req: vreq,
+            object: vobj,
+            old_object: vold,
+            namespace_labels: ns.labels,
+        };
+        if !Self::conditions_hold(w, &vinp, &request, &self.cel_authz(req))? {
+            return Ok(Outcome::Skipped);
+        }
+        w.check_dry_run(req).map_err(|e| rejected(&e))?;
+        let Some(resp) = self.call_admission_webhook(w, request).await? else {
+            return Ok(Outcome::Unchanged);
+        };
+        if !resp.allowed {
+            return Err(rejected(&w.denial(&resp)));
+        }
+        push_warnings(w.warnings(&resp));
+        audit.0.extend(w.audit_annotations(&resp));
+        let Some(patch) = resp.patch.as_ref() else {
+            return Ok(Outcome::Unchanged);
+        };
+        let Some(cur) = vobj else {
+            if patch.as_array().is_some_and(Vec::is_empty) {
+                return Ok(Outcome::Unchanged);
+            }
+            return Err(ApiError::internal(format!(
+                "admission webhook {:?} attempted to modify the object, which is not supported for this operation",
+                w.name
+            )));
+        };
+        // `patched` bounds the object's size / depth BEFORE cloning it.
+        let next = patched(cur, patch)
+            .and_then(|next| check_immutable_metadata(cur, &next).map(|()| next))
+            .map_err(|e| rejected(&w.hard_failure(&e)))?;
+        if next == *cur {
+            return Ok(Outcome::Unchanged);
+        }
+        let next = match (view.is_some(), versions) {
+            (true, Some(cv)) => cv.to(&next, &req.version).await?,
+            _ => next,
+        };
+        Ok(if object == Some(&next) {
+            Outcome::Unchanged
+        } else {
+            Outcome::Changed(next)
+        })
+    }
+
+    /// One `AdmissionReview` round trip with a fresh `request.uid` the
+    /// response must echo: `Ok(None)` for a call failure ignored under
+    /// `failurePolicy: Ignore`. An unusable `caBundle` (or any other trust
+    /// failure) is a call failure that never sends a byte: `Fail` → `500`,
+    /// `Ignore` → the webhook is skipped.
+    async fn call_admission_webhook(
+        &self,
+        w: &CompiledWebhook,
+        mut request: Value,
+    ) -> ApiResult<Option<ReviewResponse>> {
+        let uid = self.hooks.next_uid();
+        if let Some(o) = request.as_object_mut() {
+            o.insert("uid".to_owned(), Value::from(uid.as_str()));
+        }
+        let r = match self.hooks.client.tls_config(&w.ca_bundle) {
+            Err(e) => Err(e),
+            Ok(_cached) => self.post_review(w, w.review_body(&request)).await,
+        };
+        let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
+        match parsed {
+            Ok(resp) => Ok(Some(resp)),
+            Err(CallError::Trust(e) | CallError::Call(e)) => match w.call_failure(&e) {
+                Some(err) => Err(rejected(&err)),
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn post_review(&self, w: &CompiledWebhook, body: Vec<u8>) -> Result<Vec<u8>, CallError> {
+        let start = Instant::now();
+        let deadline = |t: Duration| {
+            CallError::Call(format!(
+                "context deadline exceeded (timeout {}s)",
+                t.as_secs()
+            ))
+        };
+        let (addrs, server_name) = tokio::time::timeout(w.timeout, self.webhook_address(&w.target))
+            .await
+            .map_err(|_elapsed| deadline(w.timeout))??;
+        let left = w.timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(deadline(w.timeout));
+        }
+        let ep = Endpoint {
+            addrs: &addrs,
+            port: super::target_port(&w.target),
+            server_name: &server_name,
+            path: w.target.path(),
+            ca_bundle: &w.ca_bundle,
+        };
+        self.hooks.client.post(&ep, body, left).await
+    }
+
+    /// Validating policies, then validating webhooks.
+    pub(crate) async fn hooks_validate(
+        &self,
+        req: &RequestAttrs,
+        object: Option<&Value>,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+    ) -> ApiResult<()> {
+        let set = self.hooks.load();
+        if !set.has_validating() {
+            return Ok(());
+        }
+        let ns = self.hook_namespace(&req.namespace).await?;
+        let ns = Ns {
+            labels: ns.as_ref().map(|(l, _)| l),
+            object: ns.as_ref().map(|(_, v)| v),
+        };
+        let inp = MatchInputs {
+            req,
+            object,
+            old_object: old,
+            namespace_labels: ns.labels,
+        };
+        let mut audit = Audit::default();
+        let r = self
+            .validate_all(&set, &inp, &ns, versions, &mut audit)
+            .await;
+        self.record(req, audit);
+        r
+    }
+
+    async fn validate_all(
+        &self,
+        set: &HookSet,
+        inp: &MatchInputs<'_>,
+        ns: &Ns<'_>,
+        versions: Option<CrVersions<'_>>,
+        audit: &mut Audit,
+    ) -> ApiResult<()> {
+        let req = inp.req;
+        Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
+        for w in &set.validating_webhooks {
+            let Some(version) = Self::webhook_version(w, inp)? else {
+                continue;
+            };
+            let view = Self::view_at(req, &version, inp.object, inp.old_object, versions).await?;
+            let (vreq, vobj, vold) = match &view {
+                Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
+                None => (req, inp.object, inp.old_object),
+            };
+            let request = request_json(vreq, vobj, vold);
+            let vinp = MatchInputs {
+                req: vreq,
+                object: vobj,
+                old_object: vold,
+                namespace_labels: ns.labels,
+            };
+            if !Self::conditions_hold(w, &vinp, &request, &self.cel_authz(req))? {
+                continue;
+            }
+            w.check_dry_run(req).map_err(|e| rejected(&e))?;
+            let Some(resp) = self.call_admission_webhook(w, request).await? else {
+                continue;
+            };
+            push_warnings(w.warnings(&resp));
+            audit.0.extend(w.audit_annotations(&resp));
+            if !resp.allowed {
+                return Err(rejected(&w.denial(&resp)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_policies(
+        &self,
+        set: &HookSet,
+        inp: &MatchInputs<'_>,
+        namespace_object: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+        audit: &mut Audit,
+    ) -> ApiResult<()> {
+        if set.validating_policies.is_empty() {
+            return Ok(());
+        }
+        let req = inp.req;
+        let mut params = ParamSnapshot::default();
+        for q in set.validating_policies.param_queries(inp) {
+            if !params.contains(&q) {
+                let r = self.resolve_params(&q).await;
+                params.insert(&q, r);
+            }
+        }
+        // The request at every equivalent version a policy matched at; a
+        // failed conversion leaves its view out (the policy then fails
+        // under its own `failurePolicy`).
+        let mut views = Vec::new();
+        for v in set.validating_policies.matched_versions(inp) {
+            if let Ok(Some(view)) =
+                Self::view_at(req, &v, inp.object, inp.old_object, versions).await
+            {
+                let request = request_json(&view.req, view.object.as_ref(), view.old.as_ref());
+                for q in set.validating_policies.param_queries(&MatchInputs {
+                    req: &view.req,
+                    object: view.object.as_ref(),
+                    old_object: view.old.as_ref(),
+                    namespace_labels: inp.namespace_labels,
+                }) {
+                    if !params.contains(&q) {
+                        let r = self.resolve_params(&q).await;
+                        params.insert(&q, r);
+                    }
+                }
+                views.push(VersionView {
+                    req: view.req,
+                    object: view.object,
+                    old_object: view.old,
+                    request,
+                });
+            }
+        }
+        let request = request_json(req, inp.object, inp.old_object);
+        let authz = self.cel_authz(req);
+        let e = EvalInputs {
+            inp: *inp,
+            request: &request,
+            namespace_object,
+            views: &views,
+            authorizer: Some(&authz),
+        };
+        let d = set.validating_policies.evaluate(&e, &params);
+        push_warnings(d.warnings);
+        audit.0.extend(d.audit_annotations);
+        match d.denial {
+            Some(err) => Err(rejected(&err)),
+            None => Ok(()),
+        }
+    }
+
+    /// `DELETE` hooks over the stored object `old`: mutating webhooks (with
+    /// `object: null`; a veto rejects, a patch is an error), then the
+    /// validating hooks.
+    pub(crate) async fn hooks_delete(
+        &self,
+        req: &RequestAttrs,
+        old: &Value,
+        versions: Option<CrVersions<'_>>,
+    ) -> ApiResult<()> {
+        let set = self.hooks.load();
+        if !set.mutating_webhooks.is_empty() {
+            let nsv = self.hook_namespace(&req.namespace).await?;
+            let ns = Ns {
+                labels: nsv.as_ref().map(|(l, _)| l),
+                object: nsv.as_ref().map(|(_, v)| v),
+            };
+            let mut audit = Audit::default();
+            for w in &set.mutating_webhooks {
+                Box::pin(self.invoke_mutating_webhook(
+                    w,
+                    req,
+                    &ns,
+                    None,
+                    Some(old),
+                    versions,
+                    &mut audit,
+                ))
+                .await?;
+            }
+            self.record(req, audit);
+        }
+        Box::pin(self.hooks_validate(req, None, Some(old), versions)).await
+    }
+
+    /// Mutating hooks over a typed object; a changed RBAC object is
+    /// re-checked for `escalate` / `bind` (a webhook never escalates on the
+    /// requester's behalf).
+    pub(crate) async fn hooks_mutate_typed<K: ApiKind>(
+        &self,
+        a: &Admit<'_>,
+        obj: &mut K,
+        old: Option<&K>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !self.hooks.load().has_mutating() {
+            return Ok(());
+        }
+        let d = K::DEF;
+        let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
+        let mut cur = typed_value(obj)?;
+        let old_v = old.map(typed_value).transpose()?;
+        if self
+            .hooks_mutate(&req, &mut cur, old_v.as_ref(), None)
+            .await?
+        {
+            let mut next: K = from_value(&cur).map_err(|e| {
+                ApiError::internal(format!(
+                    "mutating admission produced an invalid object: {e}"
+                ))
+            })?;
+            next.stamp_type_meta();
+            if a.sub.is_empty() && next.rbac().is_some() {
+                let (url_name, old) = match a.op {
+                    AdmissionOperation::Update => (a.name, old),
+                    _ => ("", None),
+                };
+                Box::pin(self.check_rbac_write::<K>(a.ns, url_name, old, &next, w.identity))
+                    .await?;
+            }
+            *obj = next;
+        }
+        Ok(())
+    }
+
+    /// Validating hooks over a typed object.
+    pub(crate) async fn hooks_validate_typed<K: ApiKind>(
+        &self,
+        a: &Admit<'_>,
+        obj: &K,
+        old: Option<&K>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !self.hooks.load().has_validating() {
+            return Ok(());
+        }
+        let d = K::DEF;
+        let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
+        let cur = typed_value(obj)?;
+        let old = old.map(typed_value).transpose()?;
+        let old = if a.op == AdmissionOperation::Create {
+            None
+        } else {
+            old
+        };
+        self.hooks_validate(&req, Some(&cur), old.as_ref(), None)
+            .await
+    }
+
+    /// `DELETE` hooks over a stored typed object.
+    pub(crate) async fn hooks_delete_typed<K: ApiKind>(
+        &self,
+        a: &Admit<'_>,
+        stored: &K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        let set = self.hooks.load();
+        if !set.has_mutating() && !set.has_validating() {
+            return Ok(());
+        }
+        let d = K::DEF;
+        let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
+        let old = typed_value(stored)?;
+        self.hooks_delete(&req, &old, None).await
+    }
+}
+
+fn typed_value<K: ApiKind>(obj: &K) -> ApiResult<Value> {
+    let mut o = obj.clone();
+    o.stamp_type_meta();
+    to_value(&o).map_err(ApiError::internal)
+}

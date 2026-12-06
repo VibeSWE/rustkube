@@ -24,12 +24,12 @@ use std::collections::{BTreeMap, HashSet};
 use rk_admission::{AdmissionObject, AdmissionOperation};
 use rk_api_autoscaling::{Scale, ScaleSpec, ScaleStatus};
 use rk_api_core::{Binding, Pod, PodCondition};
-use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::validation::{ErrorList, FieldError, FieldPath, TOTAL_ANNOTATION_SIZE_LIMIT};
 use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions};
 use rk_api_policy::{Eviction, PodDisruptionBudget};
 use rk_store_api::{ExpectRev, KvStore};
 
-use crate::admission::Admit;
+use crate::admission::{Admit, BindingRoute};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, label_lookup};
 use crate::pipeline::{
@@ -38,8 +38,107 @@ use crate::pipeline::{
 };
 use crate::registry;
 
+/// Applies an admitted `Binding` to `old` Pod (preconditions, node assignment,
+/// annotation/label copy with overwriting, `PodScheduled=True`, and post-merge
+/// Pod annotation validation matching upstream `setPodNodeAndMetadata`).
+fn apply_binding_to_pod(
+    target_name: &str,
+    b: &Binding,
+    old: &Pod,
+    now: rk_api_meta::Time,
+) -> ApiResult<Pod> {
+    let m = &old.metadata;
+    if !b.metadata.uid.is_empty() && b.metadata.uid != m.uid {
+        return Err(ApiError::precondition_uid(
+            "",
+            "Pod",
+            target_name,
+            &b.metadata.uid,
+            &m.uid,
+        ));
+    }
+    if !b.metadata.resource_version.is_empty() && b.metadata.resource_version != m.resource_version
+    {
+        return Err(ApiError::precondition_rv(
+            "",
+            "Pod",
+            target_name,
+            &b.metadata.resource_version,
+            &m.resource_version,
+        ));
+    }
+    if m.deletion_timestamp.is_some() {
+        return Err(bind_conflict(
+            target_name,
+            &format!("pod {target_name} is being deleted, cannot be assigned to a host"),
+        ));
+    }
+    if !old.spec.node_name.is_empty() {
+        return Err(bind_conflict(
+            target_name,
+            &format!(
+                "pod {target_name} is already assigned to node {:?}",
+                old.spec.node_name
+            ),
+        ));
+    }
+    if !old.spec.scheduling_gates.is_empty() {
+        return Err(bind_conflict(
+            target_name,
+            &format!("pod {target_name} has non-empty .spec.schedulingGates"),
+        ));
+    }
+    let mut new = old.clone();
+    b.target.name.clone_into(&mut new.spec.node_name);
+    let merged_annotations = b.metadata.annotations.as_ref().filter(|a| !a.is_empty());
+    if let Some(ann) = merged_annotations {
+        new.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .extend(ann.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    if let Some(labels) = b.metadata.labels.as_ref().filter(|l| !l.is_empty()) {
+        new.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .extend(labels.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    set_scheduled(&mut new, now);
+    if merged_annotations.is_some() {
+        let ann_path = FieldPath::new("metadata").child("annotations");
+        let mut post_errs =
+            rk_api_core::validation::validate_pod_specific_annotation_updates(&new, old, &ann_path);
+        let total_size = new
+            .metadata
+            .annotations
+            .iter()
+            .flatten()
+            .fold(0_usize, |acc, (k, v)| {
+                acc.saturating_add(k.len()).saturating_add(v.len())
+            });
+        if total_size > TOTAL_ANNOTATION_SIZE_LIMIT {
+            post_errs.push(FieldError::too_long(
+                &ann_path,
+                i64::try_from(TOTAL_ANNOTATION_SIZE_LIMIT).unwrap_or(256 * 1024),
+            ));
+        }
+        if !post_errs.is_empty() {
+            return Err(ApiError::invalid("", "Binding", "", &post_errs));
+        }
+    }
+    Ok(new)
+}
+
 /// `MaxDisruptedPodSize` of the eviction REST.
 const MAX_DISRUPTED_PODS: usize = 2000;
+
+/// The `Scale` an admission phase left behind (a plugin replacing it with
+/// another kind of object is an internal error).
+pub(crate) fn scale_of_admission(ao: &AdmissionObject) -> ApiResult<Scale> {
+    ao.as_scale().cloned().ok_or_else(|| {
+        ApiError::internal("mutating admission replaced the Scale with another kind of object")
+    })
+}
 
 /// `autoscaling/v1.Scale` view of `obj`.
 pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
@@ -153,6 +252,16 @@ fn pdb_selects(pdb: &PodDisruptionBudget, pod: &Pod) -> bool {
         .is_ok_and(|parsed| parsed.matches_with(label_lookup(&pod.metadata)))
 }
 
+/// `s` as the `autoscaling/v1 Scale` admission JSON.
+pub(crate) fn scale_value(s: &Scale) -> ApiResult<serde_json::Value> {
+    let mut v = crate::webhook::dispatch::to_value(s).map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("apiVersion".to_owned(), "autoscaling/v1".into());
+        m.insert("kind".to_owned(), "Scale".into());
+    }
+    Ok(v)
+}
+
 /// `podutil.IsPodReady`.
 fn is_pod_ready(pod: &Pod) -> bool {
     pod.status
@@ -200,17 +309,17 @@ impl<S: KvStore> ApiPipeline<S> {
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             check_scale_uid(&obj, scale, name)?;
-            if !rv.is_empty() && crate::rest::parse_rv_u64(rv) != Some(entry.mod_rev.get()) {
-                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
-            }
-            self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(scale.spec.replicas) {
+            let pinned =
+                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
+                    .map_err(ApiError::storage_race)?;
+            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
             obj.meta_mut().resource_version = rv_string(entry.mod_rev);
             match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
                 Ok((out, _)) => return scale_of(&out),
-                Err(e) if e.code() == 409 && rv.is_empty() => {}
+                Err(e) if e.code() == 409 && !pinned => {}
                 Err(e) => return Err(e),
             }
         }
@@ -244,8 +353,11 @@ impl<S: KvStore> ApiPipeline<S> {
             let read_rv = rv_string(entry.mod_rev);
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
-            self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(scale.spec.replicas) {
+            if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
+                return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
+            }
+            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
             obj.meta_mut().managed_fields = out.obj.parent_managed;
@@ -260,7 +372,14 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Admission of a `/scale` write on the `Scale` objects (sub-resource
-    /// `scale`) instead of the parent kind.
+    /// `scale`) instead of the parent kind (`autoscaling/v1 Scale` of e.g.
+    /// `apps/v1 deployments/scale`), in upstream order: the built-in
+    /// mutating chain and plugins, then the dynamic mutating hooks, and only
+    /// then static validation and the dynamic validating hooks. Every phase
+    /// sees a typed [`AdmissionObject::Scale`]: static validation inspects
+    /// the exact post-mutation `Scale` (replicas and metadata) that will be
+    /// written. Returns the admitted `Scale` (its `spec.replicas` is what
+    /// gets written).
     async fn admit_scale<K: ApiKind>(
         &self,
         obj: &K,
@@ -268,7 +387,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Scale> {
         let old_scale = scale_of(obj)?;
         let a = Admit {
             op: AdmissionOperation::Update,
@@ -276,12 +395,44 @@ impl<S: KvStore> ApiPipeline<S> {
             name,
             sub: "scale",
         };
-        let old_ao = AdmissionObject::other(old_scale.metadata.clone());
-        let mut ao = AdmissionObject::other(scale.metadata.clone());
-        self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
-            .await?;
-        self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
-            .await
+        let old_ao = AdmissionObject::scale(old_scale.clone());
+        let mut out = scale.clone();
+        if self.static_admits() {
+            let mut ao = AdmissionObject::scale(out);
+            self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+                .await?;
+            out = scale_of_admission(&ao)?;
+        }
+        let hooks = self.hooks.active().then(|| {
+            let d = K::DEF;
+            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            req
+        });
+        let old = match &hooks {
+            Some(_) => Some(scale_value(&old_scale)?),
+            None => None,
+        };
+        if let Some(req) = &hooks {
+            let mut v = scale_value(&out)?;
+            Box::pin(self.hooks_mutate(req, &mut v, old.as_ref(), None)).await?;
+            out = crate::webhook::dispatch::from_value(&v).map_err(|e| {
+                ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
+            })?;
+        }
+        if self.static_admits() {
+            // The post-mutation `Scale` (built-in chain, then every dynamic
+            // mutating hook): what static validation approves is written.
+            let ao = AdmissionObject::scale(out);
+            self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
+                .await?;
+            out = scale_of_admission(&ao)?;
+        }
+        if let Some(req) = &hooks {
+            let v = scale_value(&out)?;
+            Box::pin(self.hooks_validate(req, Some(&v), old.as_ref(), None)).await?;
+        }
+        Ok(out)
     }
 
     /// POST `pods/{name}/binding`.
@@ -292,78 +443,84 @@ impl<S: KvStore> ApiPipeline<S> {
         b: &Binding,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !b.metadata.name.is_empty() && b.metadata.name != name {
+        self.bind_with_route(BindingRoute::PodSubresource, ns, name, b, w)
+            .await
+    }
+
+    /// Shared implementation of `POST pods/{name}/binding` and legacy
+    /// `POST bindings` (`BindingREST.Create` / `LegacyBindingREST.Create`),
+    /// preserving the caller's actual route resource identity through mutating
+    /// and validating admission, persisting the post-mutation `Binding`,
+    /// copying both annotations and labels onto the Pod, and running post-merge
+    /// Pod annotation validation before committing.
+    pub(crate) async fn bind_with_route(
+        &self,
+        route: BindingRoute,
+        ns: &str,
+        name: &str,
+        b: &Binding,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if route == BindingRoute::PodSubresource
+            && !b.metadata.name.is_empty()
+            && b.metadata.name != name
+        {
             return Err(ApiError::bad_request(
                 "name in URL does not match name in Binding object",
             ));
         }
-        let errs = rk_api_core::validation::validate_binding(b);
-        if !errs.is_empty() {
-            return Err(ApiError::invalid("", "Binding", name, &errs));
+        let mut b = b.clone();
+        if b.metadata.namespace.is_empty() {
+            b.metadata.namespace = ns.to_owned();
         }
-        self.admit_pod_subresource(ns, name, "binding", AdmissionObject::binding(b.clone()), w)
+        if route == BindingRoute::PodSubresource && b.metadata.name.is_empty() {
+            b.metadata.name = name.to_owned();
+        }
+        // Mutating admission first (built-in chain + plugins + dynamic hooks)
+        // under the actual route resource identity (`pods/binding` vs
+        // `bindings`), so validation and persistence see the mutated Binding.
+        b = self.admit_binding_mutate(route, ns, name, b, w).await?;
+        if route == BindingRoute::PodSubresource
+            && !b.metadata.name.is_empty()
+            && b.metadata.name != name
+        {
+            return Err(ApiError::bad_request(
+                "name in URL does not match name in Binding object",
+            ));
+        }
+        if route == BindingRoute::LegacyBindings && b.metadata.name.is_empty() {
+            return Err(ApiError::bad_request(
+                "metadata.name: Required value: name of the pod to bind",
+            ));
+        }
+        if !b.metadata.namespace.is_empty() && b.metadata.namespace != ns {
+            return Err(ApiError::bad_request(
+                "the namespace of the provided object does not match the namespace sent on the request",
+            ));
+        }
+        let target_name = if route == BindingRoute::PodSubresource {
+            name.to_owned()
+        } else {
+            b.metadata.name.clone()
+        };
+        let errs = rk_api_core::validation::validate_binding(&b);
+        if !errs.is_empty() {
+            return Err(ApiError::invalid("", "Binding", &target_name, &errs));
+        }
+        // Validating admission runs on the post-mutation, schema-valid Binding.
+        self.admit_binding_validate(route, ns, &target_name, &b, w)
             .await?;
-        let key = registry::PODS.key(ns, name);
+        let key = registry::PODS.key(ns, &target_name);
         for _ in 0..MAX_RETRIES {
-            let (entry, old) = self.fetch_obj::<Pod>(ns, name).await?;
-            let m = &old.metadata;
-            if !b.metadata.uid.is_empty() && b.metadata.uid != m.uid {
-                return Err(ApiError::precondition_uid(
-                    "",
-                    "Pod",
-                    name,
-                    &b.metadata.uid,
-                    &m.uid,
-                ));
-            }
-            if !b.metadata.resource_version.is_empty()
-                && b.metadata.resource_version != m.resource_version
-            {
-                return Err(ApiError::precondition_rv(
-                    "",
-                    "Pod",
-                    name,
-                    &b.metadata.resource_version,
-                    &m.resource_version,
-                ));
-            }
-            if m.deletion_timestamp.is_some() {
-                return Err(bind_conflict(
-                    name,
-                    &format!("pod {name} is being deleted, cannot be assigned to a host"),
-                ));
-            }
-            if !old.spec.node_name.is_empty() {
-                return Err(bind_conflict(
-                    name,
-                    &format!(
-                        "pod {name} is already assigned to node {:?}",
-                        old.spec.node_name
-                    ),
-                ));
-            }
-            if !old.spec.scheduling_gates.is_empty() {
-                return Err(bind_conflict(
-                    name,
-                    &format!("pod {name} has non-empty .spec.schedulingGates"),
-                ));
-            }
-            let mut new = old.clone();
-            b.target.name.clone_into(&mut new.spec.node_name);
-            if let Some(ann) = b.metadata.annotations.as_ref().filter(|a| !a.is_empty()) {
-                new.metadata
-                    .annotations
-                    .get_or_insert_with(BTreeMap::new)
-                    .extend(ann.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-            set_scheduled(&mut new, self.now());
+            let (entry, old) = self.fetch_obj::<Pod>(ns, &target_name).await?;
+            let mut new = apply_binding_to_pod(&target_name, &b, &old, self.now())?;
             if w.dry_run {
                 return Ok(());
             }
             let value = encode_stored(&mut new)?;
             if self
                 .write::<Pod>(
-                    name,
+                    &target_name,
                     &key,
                     ExpectRev::Exact(entry.mod_rev),
                     crate::pipeline::put_value::<Pod>(value),
@@ -374,7 +531,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(());
             }
         }
-        Err(ApiError::conflict_modified(qr::<Pod>(), name))
+        Err(ApiError::conflict_modified(qr::<Pod>(), &target_name))
     }
 
     /// POST `pods/{name}/eviction`: PDB-guarded delete (see the module

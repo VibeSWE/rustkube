@@ -909,6 +909,9 @@ impl<'a> TypeChecker<'a> {
         if let Some(res) = try_check_list_optional_time_method(recv, func, args)? {
             return Ok(res);
         }
+        if let Some(res) = try_check_authz_method(func, args)? {
+            return Ok(res);
+        }
         Err(err_msg1(
             CelErrorKind::UnknownIdentifier,
             "unknown method",
@@ -1361,6 +1364,35 @@ fn try_check_list_optional_time_method(
                 require_string(args.first(), func)?;
             }
             CelType::Int
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ty))
+}
+
+/// Kubernetes CEL `authorizer` library methods (receiver-agnostic: the admission
+/// environment declares `authorizer` as `dyn`). Builders and `check()` return `dyn`;
+/// decision accessors return `bool` / `string`.
+fn try_check_authz_method(func: &str, args: &[CelType]) -> Result<Option<CelType>, CelError> {
+    let ty = match func {
+        "path" | "group" | "resource" | "subresource" | "namespace" | "name" | "check" => {
+            require_arity(func, args.len(), 1)?;
+            require_string(args.first(), func)?;
+            CelType::Dyn
+        }
+        "serviceAccount" => {
+            require_arity(func, args.len(), 2)?;
+            require_string(args.first(), func)?;
+            require_string(args.get(1), func)?;
+            CelType::Dyn
+        }
+        "allowed" | "errored" => {
+            require_arity(func, args.len(), 0)?;
+            CelType::Bool
+        }
+        "reason" | "error" => {
+            require_arity(func, args.len(), 0)?;
+            CelType::string()
         }
         _ => return Ok(None),
     };

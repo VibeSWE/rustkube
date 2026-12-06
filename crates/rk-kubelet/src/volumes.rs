@@ -10,10 +10,16 @@
 //! 3. [`VolumeManager::setup`] (sync, fd-only `rk-projected` / `rk-mount`):
 //!    materialises the plans under `<root>/pods/<uid>/volumes/<name>`.
 //! 4. [`container_mounts`] (pure): `volumeMounts` → runtime [`Mount`]s.
+//!
+//! `persistentVolumeClaim` volumes bound to a CSI PV are resolved by
+//! [`fetch_volume_sources`] (PVC → bound PV `spec.csi`), planned as
+//! [`VolumeKind::Csi`] and published by the node's [`CsiVolumeHost`]
+//! (`rustkube-server-single` wires the built-in `local.csi.rustkube.io`
+//! driver behind `rk-volume-manager`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rk_api_authentication::{BoundObjectReference, TokenRequest, TokenRequestSpec};
@@ -25,7 +31,7 @@ use rk_projected::{
     SecretData, SecretProjection, ServiceAccountTokenProjection,
 };
 
-use crate::api::{ConfigMapObj, SecretObj, TokenRequestObj, Typed, time_to_system};
+use crate::api::{ConfigMapObj, PvObj, PvcObj, SecretObj, TokenRequestObj, Typed, time_to_system};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{Mount, VolumeHandle};
@@ -56,6 +62,63 @@ pub enum VolumeKind {
         /// tmpfs-backed (Secret / token bytes never reach disk).
         memory: bool,
     },
+    /// `persistentVolumeClaim` bound to a CSI PV (published by the
+    /// [`CsiVolumeHost`]).
+    Csi(Box<CsiVolume>),
+}
+
+/// A CSI persistent volume a pod's PVC is bound to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CsiVolume {
+    /// Bound PV name.
+    pub pv_name: String,
+    /// `spec.csi.driver`.
+    pub driver: String,
+    /// `spec.csi.volumeHandle`.
+    pub volume_handle: String,
+    /// PV `spec.csi.readOnly` or the pod's `persistentVolumeClaim.readOnly`.
+    pub read_only: bool,
+    /// `spec.csi.fsType`.
+    pub fs_type: String,
+    /// `spec.csi.volumeAttributes`.
+    pub volume_attributes: BTreeMap<String, String>,
+    /// PV `spec.accessModes`.
+    pub access_modes: Vec<String>,
+    /// PV `spec.mountOptions`.
+    pub mount_options: Vec<String>,
+}
+
+/// How a pod's `persistentVolumeClaim` resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimSource {
+    /// Bound to a CSI PV.
+    Csi(CsiVolume),
+    /// Missing or not bound yet (the pod waits; retried).
+    Pending(String),
+    /// Bound to a PV type this kubelet cannot publish.
+    Unsupported(String),
+}
+
+/// Publishes PVC-bound CSI volumes for [`HostVolumeManager`]. Synchronous:
+/// called from the blocking threads volume setup / teardown run on.
+pub trait CsiVolumeHost: Send + Sync + 'static {
+    /// Publishes `volumes` (pod volume name → volume) of `pod_uid`
+    /// (idempotent) and returns each volume's host path.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retried by the pod worker).
+    fn publish(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, PathBuf>>;
+    /// Unpublishes every CSI volume of `pod_uid` (unstaging volumes no
+    /// other pod uses). Idempotent.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`]: the pod's volume directory is kept and the
+    /// teardown retried.
+    fn unpublish(&self, pod_uid: &str) -> Result<()>;
 }
 
 /// One planned volume.
@@ -94,6 +157,20 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// # Errors
     /// [`ErrorKind::Volume`].
     fn list_pods(&self) -> Result<Vec<String>>;
+    /// Writes a kubelet-managed per-pod file (e.g. `etc-resolv.conf`) under
+    /// `<root>/pods/<pod_uid>/<name>` and returns its host path and pinned
+    /// `O_PATH` handle. Cleaned up automatically by [`Self::teardown`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn write_pod_file(
+        &self,
+        _pod_uid: &str,
+        _name: &str,
+        _content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -137,6 +214,8 @@ pub struct VolumeSources {
     pub tokens: BTreeMap<(String, i64), Vec<u8>>,
     /// Lifetime of each token in [`Self::tokens`].
     pub token_lifetimes: BTreeMap<(String, i64), TokenLifetime>,
+    /// `persistentVolumeClaim` resolutions by claim name.
+    pub claims: BTreeMap<String, ClaimSource>,
 }
 
 impl VolumeSources {
@@ -144,6 +223,154 @@ impl VolumeSources {
     #[must_use]
     pub fn next_token_refresh(&self) -> Option<SystemTime> {
         self.token_lifetimes.values().map(|l| l.refresh_at).min()
+    }
+}
+
+/// Claim names of the pod's `persistentVolumeClaim` volumes.
+fn claim_names(pod: &v1::Pod) -> BTreeSet<String> {
+    pod.spec
+        .volumes
+        .iter()
+        .filter_map(|v| v.volume_source.persistent_volume_claim.as_ref())
+        .map(|c| c.claim_name.clone())
+        .collect()
+}
+
+/// PVC → bound PV → `spec.csi`.
+async fn resolve_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ns: &str,
+    claim: &str,
+) -> Result<ClaimSource> {
+    let pvc = match client
+        .get_typed::<PvcObj>(
+            ctx,
+            NamespaceScope::namespaced(ns),
+            claim,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(pvc) => pvc,
+        Err(e) if e.is_not_found() => {
+            return Ok(ClaimSource::Pending(format!(
+                "persistentvolumeclaim {ns}/{claim} not found"
+            )));
+        }
+        Err(e) => return Err(Error::api("get persistentvolumeclaim", e)),
+    };
+    if let Some(why) = claim_unbound(ns, claim, &pvc) {
+        return Ok(ClaimSource::Pending(why));
+    }
+    let pv_name = pvc.spec.volume_name.clone();
+    let pv = match client
+        .get_typed::<PvObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            &pv_name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(pv) => pv,
+        Err(e) if e.is_not_found() => {
+            return Ok(ClaimSource::Pending(format!(
+                "persistentvolume {pv_name} (bound to {ns}/{claim}) not found"
+            )));
+        }
+        Err(e) => return Err(Error::api("get persistentvolume", e)),
+    };
+    if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
+        return Ok(ClaimSource::Pending(why));
+    }
+    Ok(claim_source(&pv_name, &pv))
+}
+
+/// Why the PVC `ns/claim` cannot be used yet (`None`: it is `Bound` to a
+/// named PV). A claim is only mounted once the PV controller completed the
+/// bind: `status.phase == "Bound"` *and* `spec.volumeName` set.
+#[must_use]
+pub fn claim_unbound(ns: &str, claim: &str, pvc: &v1::PersistentVolumeClaim) -> Option<String> {
+    if pvc.spec.volume_name.is_empty() {
+        return Some(format!(
+            "persistentvolumeclaim {ns}/{claim} is not bound yet"
+        ));
+    }
+    if pvc.status.phase != "Bound" {
+        return Some(format!(
+            "persistentvolumeclaim {ns}/{claim} names volume {} but is {:?}, not Bound",
+            pvc.spec.volume_name,
+            if pvc.status.phase.is_empty() {
+                "Pending"
+            } else {
+                pvc.status.phase.as_str()
+            }
+        ));
+    }
+    None
+}
+
+/// Why `pv` is not (or no longer) bound to exactly this `pvc` (`None`: the
+/// two-way bind is complete). Mirrors the upstream kubelet's
+/// `getPVCAndPV`/volume-manager check: the PV's `spec.claimRef` must name
+/// the PVC's namespace and name *and* carry its UID, so a PVC deleted and
+/// recreated under the same name never mounts the previous claim's volume.
+#[must_use]
+pub fn binding_mismatch(
+    pvc: &v1::PersistentVolumeClaim,
+    pv_name: &str,
+    pv: &v1::PersistentVolume,
+) -> Option<String> {
+    let (ns, name, uid) = (
+        &pvc.metadata.namespace,
+        &pvc.metadata.name,
+        &pvc.metadata.uid,
+    );
+    let Some(cref) = pv.spec.claim_ref.as_deref() else {
+        return Some(format!(
+            "persistentvolume {pv_name} has no claimRef: it is not bound to {ns}/{name}"
+        ));
+    };
+    if cref.namespace != *ns || cref.name != *name {
+        return Some(format!(
+            "persistentvolume {pv_name} is bound to {}/{}, not {ns}/{name}",
+            cref.namespace, cref.name
+        ));
+    }
+    if cref.uid.is_empty() || uid.is_empty() {
+        return Some(format!(
+            "persistentvolume {pv_name} claimRef to {ns}/{name} carries no UID yet \
+             (bind not complete)"
+        ));
+    }
+    if cref.uid != *uid {
+        return Some(format!(
+            "persistentvolume {pv_name} is bound to {ns}/{name} with UID {}, but the claim \
+             now has UID {uid} (the claim was recreated)",
+            cref.uid
+        ));
+    }
+    None
+}
+
+/// The [`ClaimSource`] of a bound PV.
+#[must_use]
+pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
+    match &pv.spec.persistent_volume_source.csi {
+        Some(csi) => ClaimSource::Csi(CsiVolume {
+            pv_name: pv_name.to_owned(),
+            driver: csi.driver.clone(),
+            volume_handle: csi.volume_handle.clone(),
+            read_only: csi.read_only,
+            fs_type: csi.fs_type.clone(),
+            volume_attributes: csi.volume_attributes.clone().unwrap_or_default(),
+            access_modes: pv.spec.access_modes.clone(),
+            mount_options: pv.spec.mount_options.clone(),
+        }),
+        None => ClaimSource::Unsupported(format!(
+            "persistentvolume {pv_name} is not a CSI volume (only CSI PVs are supported)"
+        )),
     }
 }
 
@@ -307,6 +534,10 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             }
             Err(e) => return Err(Error::api("get secret", e)),
         }
+    }
+    for claim in claim_names(pod) {
+        let resolved = resolve_claim(client, ctx, ns, &claim).await?;
+        out.claims.insert(claim, resolved);
     }
     let sa = if pod.spec.service_account_name.is_empty() {
         "default"
@@ -633,6 +864,32 @@ pub fn plan_volumes(
                 payload: plan_projected(pod, name, p, sources, facts)?,
                 memory: true,
             }
+        } else if let Some(c) = &src.persistent_volume_claim {
+            match sources.claims.get(&c.claim_name) {
+                Some(ClaimSource::Csi(v)) => {
+                    let mut v = v.clone();
+                    v.read_only |= c.read_only;
+                    VolumeKind::Csi(Box::new(v))
+                }
+                Some(ClaimSource::Unsupported(why)) => {
+                    return Err(err(
+                        ErrorKind::Unsupported,
+                        format!("volume {name:?}: {why}"),
+                    ));
+                }
+                Some(ClaimSource::Pending(why)) => {
+                    return Err(err(ErrorKind::Volume, format!("volume {name:?}: {why}")));
+                }
+                None => {
+                    return Err(err(
+                        ErrorKind::Volume,
+                        format!(
+                            "volume {name:?}: persistentvolumeclaim {} not resolved yet",
+                            c.claim_name
+                        ),
+                    ));
+                }
+            }
         } else {
             return Err(err(
                 ErrorKind::Unsupported,
@@ -661,11 +918,31 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only `mountPropagation: None` (the default; private binds) is
+/// implemented: `HostToContainer` / `Bidirectional` (and unknown values)
+/// are rejected instead of silently running with private propagation.
+///
+/// # Errors
+/// [`ErrorKind::Config`].
+pub fn validate_mount_propagation(vm: &v1::VolumeMount) -> Result<()> {
+    match vm.mount_propagation.as_deref() {
+        None | Some("" | "None") => Ok(()),
+        Some(other) => Err(err(
+            ErrorKind::Config,
+            format!(
+                "volumeMount {:?}: mountPropagation {other:?} is not supported (only \"None\")",
+                vm.name
+            ),
+        )),
+    }
+}
+
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
 /// `read_only` ([`forced_read_only`]) are always bound read-only.
 ///
 /// # Errors
-/// [`ErrorKind::Config`] for unknown volumes / bad `subPath`.
+/// [`ErrorKind::Config`] for unknown volumes / bad `subPath` / unsupported
+/// `mountPropagation`.
 pub fn container_mounts(
     c: &v1::Container,
     vols: &PodVolumes,
@@ -687,6 +964,7 @@ pub fn container_mounts(
                 expand_env(&vm.sub_path_expr)
             };
             validate_sub_path(&sub)?;
+            validate_mount_propagation(vm)?;
             if !vm.mount_path.starts_with('/') {
                 return Err(err(
                     ErrorKind::Config,
@@ -699,6 +977,7 @@ pub fn container_mounts(
                 sub_path: sub,
                 container_path: vm.mount_path.clone(),
                 read_only: vm.read_only || read_only.contains(&vm.name),
+                atomic_writer: read_only.contains(&vm.name),
             })
         })
         .collect()
@@ -828,6 +1107,17 @@ pub struct HostVolumeManager {
     memory_backed: bool,
     locks: [Mutex<StripeState>; VOLUME_LOCK_STRIPES],
     payload_writes: std::sync::atomic::AtomicU64,
+    csi: Option<CsiHost>,
+}
+
+/// The configured [`CsiVolumeHost`] (opaque in `Debug`).
+#[derive(Clone)]
+struct CsiHost(Arc<dyn CsiVolumeHost>);
+
+impl core::fmt::Debug for CsiHost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CsiVolumeHost")
+    }
 }
 
 /// Stripe index of `pod_uid` (stable, `< VOLUME_LOCK_STRIPES`).
@@ -882,7 +1172,73 @@ impl HostVolumeManager {
             memory_backed,
             locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
             payload_writes: std::sync::atomic::AtomicU64::new(0),
+            csi: None,
         }
+    }
+
+    /// Publishes `persistentVolumeClaim` (CSI PV) volumes through `host`;
+    /// without one such volumes fail setup with [`ErrorKind::Unsupported`].
+    #[must_use]
+    pub fn with_csi(mut self, host: Arc<dyn CsiVolumeHost>) -> Self {
+        self.csi = Some(CsiHost(host));
+        self
+    }
+
+    /// Whether a [`CsiVolumeHost`] is configured.
+    #[must_use]
+    pub fn has_csi(&self) -> bool {
+        self.csi.is_some()
+    }
+
+    /// Setup of a pod with CSI volumes: the local kinds first, then the
+    /// CSI host publishes the rest and every published root is pinned.
+    fn setup_with_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        let Some(CsiHost(host)) = &self.csi else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "persistentVolumeClaim (CSI) volumes need a CSI volume host; none is configured",
+            ));
+        };
+        let local: Vec<VolumePlan> = plans
+            .iter()
+            .filter(|p| !matches!(p.kind, VolumeKind::Csi(_)))
+            .cloned()
+            .collect();
+        let mut out = self.setup_local(pod_uid, &local)?;
+        let wanted: Vec<(&str, &CsiVolume)> = plans
+            .iter()
+            .filter_map(|p| match &p.kind {
+                VolumeKind::Csi(v) => Some((p.name.as_str(), v.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let published = host.publish(pod_uid, &wanted)?;
+        for (name, _) in wanted {
+            let path = published.get(name).ok_or_else(|| {
+                err(
+                    ErrorKind::Volume,
+                    format!("volume {name:?}: the CSI volume host returned no path"),
+                )
+            })?;
+            // The publication root (a bind mount, or the driver's symlink
+            // to the volume directory) pinned as a directory.
+            let fd = rk_mount::rustix::fs::open(
+                path,
+                rk_mount::rustix::fs::OFlags::PATH
+                    | rk_mount::rustix::fs::OFlags::DIRECTORY
+                    | rk_mount::rustix::fs::OFlags::CLOEXEC,
+                rk_mount::rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("volume {name:?}: open {}: {e}", path.display()),
+                )
+            })?;
+            out.handles.insert(name.to_owned(), VolumeHandle::new(fd));
+            out.paths.insert(name.to_owned(), path.clone());
+        }
+        Ok(out)
     }
 
     /// Payload (`AtomicWriter`) writes performed so far: unchanged volumes
@@ -952,6 +1308,12 @@ impl HostVolumeManager {
                     fp.write(&f.fs_user.unwrap_or(0).to_le_bytes());
                 }
                 Some(validated)
+            }
+            VolumeKind::Csi(_) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("volume {name:?}: CSI volumes are published by the CSI volume host"),
+                ));
             }
         };
         Ok(Prepared::Owned {
@@ -1202,8 +1564,9 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
         .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
 }
 
-impl VolumeManager for HostVolumeManager {
-    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+impl HostVolumeManager {
+    /// Setup of the locally materialised kinds (everything but CSI).
+    fn setup_local(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
         // Everything that allocates — paths, names, map keys, output slots,
         // payload validation, fingerprints, host-path and existing-volume
         // handles — happens before taking the stripe.
@@ -1238,8 +1601,22 @@ impl VolumeManager for HostVolumeManager {
         }
         Ok(out)
     }
+}
+
+impl VolumeManager for HostVolumeManager {
+    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        if plans.iter().any(|p| matches!(p.kind, VolumeKind::Csi(_))) {
+            return self.setup_with_csi(pod_uid, plans);
+        }
+        self.setup_local(pod_uid, plans)
+    }
 
     fn teardown(&self, pod_uid: &str) -> Result<()> {
+        // CSI publications first: the pod directory is only removed once
+        // nothing is published for the pod any more.
+        if let Some(CsiHost(host)) = &self.csi {
+            host.unpublish(pod_uid)?;
+        }
         self.teardown_counted(pod_uid).map(|_| ())
     }
 
@@ -1271,6 +1648,182 @@ impl VolumeManager for HostVolumeManager {
             }
         }
         Ok(out)
+    }
+
+    fn write_pod_file(
+        &self,
+        pod_uid: &str,
+        name: &str,
+        content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use rk_mount::rustix::fs::{
+            AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat,
+        };
+        use rk_mount::rustix::io::Errno;
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if pod_uid.is_empty()
+            || pod_uid.contains('/')
+            || pod_uid == "."
+            || pod_uid == ".."
+            || name.is_empty()
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+        {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid pod file target {pod_uid:?}/{name:?}"),
+            ));
+        }
+        // Every step below the kubelet-owned `pods_dir` is descriptor-relative
+        // and never follows a symlink: the pod dir is opened `O_NOFOLLOW`, the
+        // temp file is created `O_CREAT|O_EXCL|O_NOFOLLOW` and renamed with
+        // `renameat` within that same directory fd.
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(ErrorKind::Volume, format!("{what} {pod_uid}/{name}: {e}"))
+        };
+        std::fs::create_dir_all(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let pods = openat(CWD, &self.pods_dir, dir_flags, Mode::empty())
+            .map_err(|e| vol_err("open pods dir for", &e))?;
+        match mkdirat(&pods, pod_uid, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(vol_err("mkdir pod dir for", &e)),
+        }
+        let pod_dir = std::fs::File::from(
+            openat(&pods, pod_uid, dir_flags, Mode::empty())
+                .map_err(|e| vol_err("open pod dir for", &e))?,
+        );
+        let final_path = self.pods_dir.join(pod_uid).join(name);
+
+        // Unchanged content: keep the existing inode (and so the identity a
+        // runtime pinned for a running container's bind source).
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if let Ok(fd) = openat(&pod_dir, name, file_flags, Mode::empty()) {
+            let mut cur = std::fs::File::from(fd);
+            let regular = cur.metadata().is_ok_and(|m| m.file_type().is_file());
+            let mut buf = Vec::with_capacity(content.len() + 1);
+            let limit = u64::try_from(content.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if regular
+                && std::io::Read::read_to_end(&mut std::io::Read::take(&mut cur, limit), &mut buf)
+                    .is_ok()
+                && buf == content
+            {
+                let fd = pin_child(&pod_dir, name)?;
+                return Ok(Some((final_path, VolumeHandle::new(fd))));
+            }
+        }
+
+        let tmp = format!(".{name}.tmp");
+        // A stale temp (crash mid-write) is unlinked, never followed.
+        match unlinkat(&pod_dir, tmp.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(vol_err("remove stale temp for", &e)),
+        }
+        {
+            let fd = openat(
+                &pod_dir,
+                tmp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map_err(|e| vol_err("create temp for", &e))?;
+            let mut f = std::fs::File::from(fd);
+            f.write_all(content)
+                .map_err(|e| vol_err("write temp for", &e))?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| vol_err("chmod temp for", &e))?;
+        }
+        renameat(&pod_dir, tmp.as_str(), &pod_dir, name)
+            .map_err(|e| vol_err("rename temp into", &e))?;
+        let fd = pin_child(&pod_dir, name)?;
+        Ok(Some((final_path, VolumeHandle::new(fd))))
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    fn pvc(phase: &str, volume: &str, uid: &str) -> v1::PersistentVolumeClaim {
+        let mut c = v1::PersistentVolumeClaim::default();
+        c.metadata.namespace = "default".to_owned();
+        c.metadata.name = "data".to_owned();
+        c.metadata.uid = uid.to_owned();
+        c.spec.volume_name = volume.to_owned();
+        c.status.phase = phase.to_owned();
+        c
+    }
+
+    fn pv(claim: Option<(&str, &str, &str)>) -> v1::PersistentVolume {
+        let mut v = v1::PersistentVolume::default();
+        v.metadata.name = "pv-1".to_owned();
+        v.spec.claim_ref = claim.map(|(ns, name, uid)| {
+            Box::new(v1::ObjectReference {
+                kind: "PersistentVolumeClaim".to_owned(),
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+                uid: uid.to_owned(),
+                ..v1::ObjectReference::default()
+            })
+        });
+        v
+    }
+
+    #[test]
+    fn only_a_bound_claim_with_a_matching_two_way_bind_is_usable() {
+        let bound = pvc("Bound", "pv-1", "uid-1");
+        assert_eq!(claim_unbound("default", "data", &bound), None);
+        assert_eq!(
+            binding_mismatch(&bound, "pv-1", &pv(Some(("default", "data", "uid-1")))),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_or_unnamed_claims_are_not_mounted() {
+        // `volumeName` pre-set (static binding request) but the PV
+        // controller has not completed the bind.
+        let why = claim_unbound("default", "data", &pvc("Pending", "pv-1", "uid-1")).unwrap();
+        assert!(why.contains("not Bound"), "{why}");
+        let why = claim_unbound("default", "data", &pvc("", "pv-1", "uid-1")).unwrap();
+        assert!(why.contains("Pending"), "{why}");
+        let why = claim_unbound("default", "data", &pvc("Lost", "pv-1", "uid-1")).unwrap();
+        assert!(why.contains("Lost"), "{why}");
+        let why = claim_unbound("default", "data", &pvc("Bound", "", "uid-1")).unwrap();
+        assert!(why.contains("not bound yet"), "{why}");
+    }
+
+    #[test]
+    fn a_pv_bound_to_another_claim_is_refused() {
+        let c = pvc("Bound", "pv-1", "uid-1");
+        let why = binding_mismatch(&c, "pv-1", &pv(None)).unwrap();
+        assert!(why.contains("no claimRef"), "{why}");
+        let why = binding_mismatch(&c, "pv-1", &pv(Some(("other", "data", "uid-1")))).unwrap();
+        assert!(why.contains("other/data"), "{why}");
+        let why = binding_mismatch(&c, "pv-1", &pv(Some(("default", "logs", "uid-1")))).unwrap();
+        assert!(why.contains("default/logs"), "{why}");
+    }
+
+    #[test]
+    fn a_recreated_claim_never_mounts_the_previous_claims_volume() {
+        // The PVC was deleted and recreated with the same name: its UID no
+        // longer matches the PV's claimRef (the PV is Released, not ours).
+        let recreated = pvc("Bound", "pv-1", "uid-2");
+        let why =
+            binding_mismatch(&recreated, "pv-1", &pv(Some(("default", "data", "uid-1")))).unwrap();
+        assert!(why.contains("recreated"), "{why}");
+        // A claimRef (or claim) without a UID is an incomplete bind.
+        let why = binding_mismatch(&recreated, "pv-1", &pv(Some(("default", "data", "")))).unwrap();
+        assert!(why.contains("no UID"), "{why}");
+        let no_uid = pvc("Bound", "pv-1", "");
+        assert!(
+            binding_mismatch(&no_uid, "pv-1", &pv(Some(("default", "data", "uid-1")))).is_some()
+        );
     }
 }
 

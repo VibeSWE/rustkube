@@ -29,29 +29,46 @@
 #![warn(missing_docs)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rk_etcd_shim::backend::{DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_TXN_OPS};
+use rk_etcd_shim::ha::{
+    ClusterMemberInfo, DelayBlockStore, FaultTelemetry, HaClusterHook, dump_ha_wal,
+    fnv1a_64_nonzero, load_tls_identity,
+};
 use rk_etcd_shim::lease::MAX_LEASE_TTL;
 use rk_etcd_shim::{ETCD_SERVER_VERSION, EtcdShim, ListenerGuard, ShimConfig};
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
-use rk_raft_store::{RaftConfig, RaftStore};
+use rk_raft_store::ha::tls::{TlsTransport, TlsTransportConfig};
+use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig, NodeId, ReadConsistency};
+use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore, RaftConfig, RaftStore};
 use rk_store_api::KvStore;
-use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
+use rk_wal::{Geometry, LinuxDirectStore, LinuxStoreConfig, SyncChoice, SyncMode};
 use tokio::net::TcpListener;
 
-/// Environment variable selecting the storage backend (`memory` or `raft`).
+/// Environment variable selecting the storage backend (`memory`, `raft`, or `raft-ha`).
 const BACKEND_ENV: &str = "RK_ETCD_SHIM_BACKEND";
 /// Environment variable that, when `1`/`true`, permits a volatile (`tmpfs`)
-/// `--data-dir` for the `raft` backend (same effect as `--unsafe-no-fsync`).
+/// `--data-dir` for the `raft` / `raft-ha` backend (same effect as `--unsafe-no-fsync`).
 const ALLOW_VOLATILE_ENV: &str = "RK_ETCD_SHIM_ALLOW_VOLATILE";
+/// Environment variable mapping cluster member names to client URLs (`n1=http://...,n2=http://...`).
+const CLUSTER_CLIENT_URLS_ENV: &str = "RK_ETCD_SHIM_CLUSTER_CLIENT_URLS";
+/// Environment variable locating DER mTLS credentials for `raft-ha` (`ca.der`, `node-<id>.{cert,key}.der`).
+const TLS_DIR_ENV: &str = "RK_ETCD_SHIM_TLS_DIR";
+/// Environment variable locating the slow-disk control directory (`<name>.ms`).
+const SLOW_DISK_DIR_ENV: &str = "RK_ETCD_SHIM_SLOW_DISK_DIR";
 /// WAL directory below `--data-dir`.
 const WAL_SUBDIR: &str = "rk-wal";
 /// Checkpoint directory below `--data-dir`.
 const CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
+/// Default SAN DNS suffix for `TlsTransport`.
+const RAFT_TLS_DNS_SUFFIX: &str = "raft.rustkube.local";
+/// Base etcd member ID prefix for HA replicas (`MEMBER_ID_BASE | node_id`).
+const HA_MEMBER_ID_BASE: u64 = 0x2000_0000_0000_0000;
 
 /// Storage engine behind the etcd v3 front end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +77,8 @@ enum BackendKind {
     Memory,
     /// Durable single-voter `rk-raft-store` rooted at `--data-dir`.
     Raft,
+    /// Durable multi-voter `rk-raft-store` HA replica (`HaRaftStore` + mTLS peer transport).
+    RaftHa,
 }
 
 impl BackendKind {
@@ -67,8 +86,9 @@ impl BackendKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "memory" | "mem" | "mvcc" | "rk-mvcc-cacher" => Ok(Self::Memory),
             "raft" | "durable" | "rk-raft-store" | "rk-raft-store-single" => Ok(Self::Raft),
+            "raft-ha" | "ha" | "rk-raft-store-ha" => Ok(Self::RaftHa),
             other => Err(format!(
-                "unknown backend `{other}` (expected `memory` or `raft`)"
+                "unknown backend `{other}` (expected `memory`, `raft`, or `raft-ha`)"
             )),
         }
     }
@@ -77,6 +97,7 @@ impl BackendKind {
         match self {
             Self::Memory => "rk-mvcc-cacher",
             Self::Raft => "rk-raft-store-single",
+            Self::RaftHa => "rk-raft-store-ha",
         }
     }
 }
@@ -100,6 +121,23 @@ fn parse_bool_value(flag: &str, raw: &str) -> Result<bool, String> {
 struct CliOptions {
     listen_client_urls: Vec<String>,
     advertise_client_urls: Vec<String>,
+    listen_peer_urls: Vec<String>,
+    initial_advertise_peer_urls: Vec<String>,
+    initial_cluster: Option<String>,
+    initial_cluster_token: String,
+    cluster_client_urls: Option<String>,
+    tls_dir: Option<PathBuf>,
+    slow_disk_dir: Option<PathBuf>,
+    snapshot_count: Option<u64>,
+    snapshot_catchup_entries: Option<u64>,
+    heartbeat_interval_ms: u64,
+    election_timeout_ms: u64,
+    dump_ha_wal_dirs: Option<Vec<PathBuf>>,
+    /// Client-facing TLS settings seen on the command line (`--client-cert-auth`,
+    /// `--cert-file`, `--key-file`, `--trusted-ca-file`, `--auto-tls`, an
+    /// `https://` / `unixs://` client URL). The shim serves client gRPC in plaintext
+    /// only, so `raft-ha` refuses to start with any of them ([`check_client_tls`]).
+    client_tls: Vec<String>,
     name: String,
     ring_max_bytes: usize,
     ring_max_events: usize,
@@ -124,6 +162,19 @@ impl Default for CliOptions {
         Self {
             listen_client_urls: vec!["http://127.0.0.1:2379".to_owned()],
             advertise_client_urls: Vec::new(),
+            listen_peer_urls: Vec::new(),
+            initial_advertise_peer_urls: Vec::new(),
+            initial_cluster: None,
+            initial_cluster_token: "etcd-cluster".to_owned(),
+            cluster_client_urls: None,
+            tls_dir: None,
+            slow_disk_dir: None,
+            snapshot_count: None,
+            snapshot_catchup_entries: None,
+            heartbeat_interval_ms: 100,
+            election_timeout_ms: 1000,
+            dump_ha_wal_dirs: None,
+            client_tls: Vec::new(),
             name: "default".to_owned(),
             ring_max_bytes: 32 << 20,
             ring_max_events: 131_072,
@@ -143,6 +194,56 @@ impl Default for CliOptions {
             checkpoint_every_entries: RaftConfig::default().checkpoint_every_entries,
         }
     }
+}
+
+/// Parse a Go-style duration string (`100ms`, `1s`, `1m`, `500us`).
+fn parse_go_duration(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v: u64 = ms
+            .parse()
+            .map_err(|e| format!("invalid duration `{raw}`: {e}"))?;
+        return Ok(Duration::from_millis(v));
+    }
+    if let Some(us) = s.strip_suffix("us").or_else(|| s.strip_suffix("µs")) {
+        let v: u64 = us
+            .parse()
+            .map_err(|e| format!("invalid duration `{raw}`: {e}"))?;
+        return Ok(Duration::from_micros(v));
+    }
+    if let Some(ns) = s.strip_suffix("ns") {
+        let v: u64 = ns
+            .parse()
+            .map_err(|e| format!("invalid duration `{raw}`: {e}"))?;
+        return Ok(Duration::from_nanos(v));
+    }
+    if let Some(secs) = s.strip_suffix('s') {
+        let v: u64 = secs
+            .parse()
+            .map_err(|e| format!("invalid duration `{raw}`: {e}"))?;
+        return Ok(Duration::from_secs(v));
+    }
+    if let Some(mins) = s.strip_suffix('m') {
+        let v: u64 = mins
+            .parse()
+            .map_err(|e| format!("invalid duration `{raw}`: {e}"))?;
+        return Ok(Duration::from_secs(v.saturating_mul(60)));
+    }
+    Err(format!("invalid duration `{raw}`"))
+}
+
+fn is_ignored_bool_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--enable-v2"
+            | "--experimental-initial-corrupt-check"
+            | "--peer-client-cert-auth"
+            | "--peer-auto-tls"
+            | "--force-new-cluster"
+            | "--strict-reconfig-check"
+            | "--enable-distributed-tracing"
+            | "--enable-pprof"
+    )
 }
 
 fn split_csv(val: &str) -> Vec<String> {
@@ -165,27 +266,21 @@ fn is_ignored_value_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--wal-dir"
-            | "--listen-peer-urls"
-            | "-listen-peer-urls"
-            | "--initial-advertise-peer-urls"
-            | "-initial-advertise-peer-urls"
             | "--listen-metrics-urls"
-            | "--initial-cluster"
-            | "-initial-cluster"
-            | "--initial-cluster-token"
             | "--initial-cluster-state"
             | "--logger"
             | "--log-outputs"
             | "--auto-compaction-retention"
             | "--auto-compaction-mode"
             | "--quota-backend-bytes"
-            | "--snapshot-count"
-            | "--heartbeat-interval"
-            | "--election-timeout"
             | "--grpc-keepalive-min-time"
             | "--grpc-keepalive-interval"
             | "--grpc-keepalive-timeout"
-            | "--experimental-watch-progress-notify-interval"
+            | "--peer-cert-file"
+            | "--peer-key-file"
+            | "--peer-trusted-ca-file"
+            | "--experimental-compaction-batch-limit"
+            | "--feature-gates"
     )
 }
 
@@ -194,6 +289,9 @@ fn is_ignored_value_flag(flag: &str) -> bool {
 struct CliEnv {
     backend: Option<String>,
     allow_volatile: Option<String>,
+    cluster_client_urls: Option<String>,
+    tls_dir: Option<String>,
+    slow_disk_dir: Option<String>,
 }
 
 impl CliEnv {
@@ -201,6 +299,9 @@ impl CliEnv {
         Self {
             backend: std::env::var(BACKEND_ENV).ok(),
             allow_volatile: std::env::var(ALLOW_VOLATILE_ENV).ok(),
+            cluster_client_urls: std::env::var(CLUSTER_CLIENT_URLS_ENV).ok(),
+            tls_dir: std::env::var(TLS_DIR_ENV).ok(),
+            slow_disk_dir: std::env::var(SLOW_DISK_DIR_ENV).ok(),
         }
     }
 }
@@ -212,10 +313,10 @@ fn parse_storage_flag(
     next_val: &mut impl FnMut(&str) -> Result<String, String>,
 ) -> Result<bool, String> {
     match flag {
-        "--backend" | "-backend" => {
+        "--backend" => {
             opts.backend = BackendKind::parse(&next_val(flag)?)?;
         }
-        "--data-dir" | "-data-dir" => {
+        "--data-dir" => {
             let dir = next_val(flag)?;
             if dir.is_empty() {
                 return Err("--data-dir must not be empty".to_owned());
@@ -234,6 +335,111 @@ fn parse_storage_flag(
         "--checkpoint-every-entries" => {
             opts.checkpoint_every_entries = parse_flag_value(flag, &next_val(flag)?)?;
         }
+        "--snapshot-count" => {
+            opts.snapshot_count = Some(parse_flag_value(flag, &next_val(flag)?)?);
+        }
+        // etcd >= 3.6 renamed the flag; upstream e2e passes the new name to a 3.7 binary.
+        "--snapshot-catchup-entries" | "--experimental-snapshot-catchup-entries" => {
+            opts.snapshot_catchup_entries = Some(parse_flag_value(flag, &next_val(flag)?)?);
+        }
+        "--heartbeat-interval" => {
+            opts.heartbeat_interval_ms = parse_flag_value(flag, &next_val(flag)?)?;
+        }
+        "--election-timeout" => {
+            opts.election_timeout_ms = parse_flag_value(flag, &next_val(flag)?)?;
+        }
+        "--listen-peer-urls" => {
+            opts.listen_peer_urls = split_csv(&next_val(flag)?);
+        }
+        "--initial-advertise-peer-urls" => {
+            opts.initial_advertise_peer_urls = split_csv(&next_val(flag)?);
+        }
+        "--initial-cluster" => {
+            opts.initial_cluster = Some(next_val(flag)?);
+        }
+        "--initial-cluster-token" => {
+            opts.initial_cluster_token = next_val(flag)?;
+        }
+        "--rk-cluster-client-urls" => {
+            opts.cluster_client_urls = Some(next_val(flag)?);
+        }
+        "--rk-tls-dir" => {
+            opts.tls_dir = Some(PathBuf::from(next_val(flag)?));
+        }
+        "--rk-slow-disk-dir" => {
+            opts.slow_disk_dir = Some(PathBuf::from(next_val(flag)?));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn apply_cli_env(opts: &mut CliOptions, env: &CliEnv) -> Result<(), String> {
+    if let Some(raw) = env.backend.as_deref().filter(|v| !v.trim().is_empty()) {
+        opts.backend = BackendKind::parse(raw).map_err(|e| format!("{BACKEND_ENV}: {e}"))?;
+    }
+    opts.allow_volatile = env_truthy(env.allow_volatile.as_deref());
+    if let Some(raw) = env
+        .cluster_client_urls
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        opts.cluster_client_urls = Some(raw.to_owned());
+    }
+    if let Some(raw) = env.tls_dir.as_deref().filter(|v| !v.trim().is_empty()) {
+        opts.tls_dir = Some(PathBuf::from(raw));
+    }
+    if let Some(raw) = env
+        .slow_disk_dir
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        opts.slow_disk_dir = Some(PathBuf::from(raw));
+    }
+    Ok(())
+}
+
+fn parse_tuning_flag(
+    opts: &mut CliOptions,
+    flag: &str,
+    next_val: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<bool, String> {
+    match flag {
+        "--ring-max-bytes" => opts.ring_max_bytes = parse_flag_value(flag, &next_val(flag)?)?,
+        "--ring-max-events" => opts.ring_max_events = parse_flag_value(flag, &next_val(flag)?)?,
+        "--watch-queue-capacity" => {
+            opts.watch_queue_capacity = parse_flag_value(flag, &next_val(flag)?)?;
+        }
+        "--watch-progress-interval-ms" => {
+            let ms: u64 = parse_flag_value(flag, &next_val(flag)?)?;
+            opts.watch_progress_interval = Duration::from_millis(ms);
+        }
+        "--watch-progress-notify-interval" | "--experimental-watch-progress-notify-interval" => {
+            opts.watch_progress_interval = parse_go_duration(&next_val(flag)?)?;
+        }
+        "--min-lease-ttl" => {
+            let secs: i64 = parse_flag_value(flag, &next_val(flag)?)?;
+            if !(1..=MAX_LEASE_TTL).contains(&secs) {
+                return Err(format!(
+                    "--min-lease-ttl must be in 1..={MAX_LEASE_TTL}, got {secs}"
+                ));
+            }
+            opts.min_lease_ttl_secs = secs;
+        }
+        "--max-request-bytes" => {
+            let bytes: usize = parse_flag_value(flag, &next_val(flag)?)?;
+            if bytes == 0 {
+                return Err("--max-request-bytes must be > 0".to_owned());
+            }
+            opts.max_request_bytes = bytes;
+        }
+        "--max-txn-ops" => {
+            let ops: usize = parse_flag_value(flag, &next_val(flag)?)?;
+            if ops == 0 {
+                return Err("--max-txn-ops must be > 0".to_owned());
+            }
+            opts.max_txn_ops = ops;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -241,10 +447,7 @@ fn parse_storage_flag(
 
 fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
-    if let Some(raw) = env.backend.as_deref().filter(|v| !v.trim().is_empty()) {
-        opts.backend = BackendKind::parse(raw).map_err(|e| format!("{BACKEND_ENV}: {e}"))?;
-    }
-    opts.allow_volatile = env_truthy(env.allow_volatile.as_deref());
+    apply_cli_env(&mut opts, env)?;
     let mut iter = args.into_iter().skip(1).peekable();
 
     while let Some(arg) = iter.next() {
@@ -252,9 +455,23 @@ fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
             opts.show_help = true;
             return Ok(opts);
         }
-        if arg == "--version" || arg == "-version" {
+        // Like Go's `flag` package (etcd), `-flag` and `--flag` are the same flag:
+        // normalize once so every match below (notably the fail-closed client-TLS
+        // checks) sees one spelling.
+        let arg = normalize_flag_dashes(arg);
+        if arg == "--version" {
             opts.show_version = true;
             return Ok(opts);
+        }
+        if arg == "--dump-ha-wal" {
+            let mut dirs = Vec::new();
+            while iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                if let Some(d) = iter.next() {
+                    dirs.push(PathBuf::from(d));
+                }
+            }
+            opts.dump_ha_wal_dirs = Some(dirs);
+            continue;
         }
 
         let (flag, inline_val) = match arg.split_once('=') {
@@ -271,61 +488,46 @@ fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
             }
         };
 
-        if parse_storage_flag(&mut opts, &flag, &mut next_val)? {
+        if parse_storage_flag(&mut opts, &flag, &mut next_val)?
+            || parse_tuning_flag(&mut opts, &flag, &mut next_val)?
+        {
             continue;
         }
         match flag.as_str() {
-            "--listen-client-urls" | "-listen-client-urls" => {
+            "--listen-client-urls" => {
                 opts.listen_client_urls = split_csv(&next_val(&flag)?);
             }
-            "--advertise-client-urls" | "-advertise-client-urls" => {
+            "--advertise-client-urls" => {
                 opts.advertise_client_urls = split_csv(&next_val(&flag)?);
             }
-            "--name" | "-name" => {
+            "--name" => {
                 opts.name = next_val(&flag)?;
             }
-            "--log-level" | "-log-level" => {
+            "--log-level" => {
                 if matches!(next_val(&flag)?.as_str(), "error" | "fatal" | "panic") {
                     opts.quiet = true;
                 }
             }
-            "--ring-max-bytes" => {
-                opts.ring_max_bytes = parse_flag_value(&flag, &next_val(&flag)?)?;
-            }
-            "--ring-max-events" => {
-                opts.ring_max_events = parse_flag_value(&flag, &next_val(&flag)?)?;
-            }
-            "--watch-queue-capacity" => {
-                opts.watch_queue_capacity = parse_flag_value(&flag, &next_val(&flag)?)?;
-            }
-            "--watch-progress-interval-ms" => {
-                let ms: u64 = parse_flag_value(&flag, &next_val(&flag)?)?;
-                opts.watch_progress_interval = Duration::from_millis(ms);
-            }
-            "--min-lease-ttl" => {
-                let secs: i64 = parse_flag_value(&flag, &next_val(&flag)?)?;
-                if !(1..=MAX_LEASE_TTL).contains(&secs) {
-                    return Err(format!(
-                        "--min-lease-ttl must be in 1..={MAX_LEASE_TTL}, got {secs}"
-                    ));
+            "--client-cert-auth" | "--auto-tls" => {
+                let on = match inline_val.as_deref() {
+                    Some(v) => parse_bool_value(&flag, v)?,
+                    None => match iter
+                        .next_if(|next| matches!(next.as_str(), "true" | "false" | "1" | "0"))
+                    {
+                        Some(v) => parse_bool_value(&flag, &v)?,
+                        None => true,
+                    },
+                };
+                if on {
+                    opts.client_tls.push(flag.clone());
                 }
-                opts.min_lease_ttl_secs = secs;
             }
-            "--max-request-bytes" | "-max-request-bytes" => {
-                let bytes: usize = parse_flag_value(&flag, &next_val(&flag)?)?;
-                if bytes == 0 {
-                    return Err("--max-request-bytes must be > 0".to_owned());
+            "--cert-file" | "--key-file" | "--trusted-ca-file" | "--client-crl-file" => {
+                if !next_val(&flag)?.trim().is_empty() {
+                    opts.client_tls.push(flag.clone());
                 }
-                opts.max_request_bytes = bytes;
             }
-            "--max-txn-ops" | "-max-txn-ops" => {
-                let ops: usize = parse_flag_value(&flag, &next_val(&flag)?)?;
-                if ops == 0 {
-                    return Err("--max-txn-ops must be > 0".to_owned());
-                }
-                opts.max_txn_ops = ops;
-            }
-            "--unsafe-no-fsync" | "-unsafe-no-fsync" => {
+            "--unsafe-no-fsync" => {
                 // Bare flag = `true`; `=<v>` (or a following `true|false|1|0`) is
                 // parsed strictly. An explicit flag overrides
                 // `RK_ETCD_SHIM_ALLOW_VOLATILE` in both directions.
@@ -339,7 +541,7 @@ fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
                     },
                 };
             }
-            "--enable-v2" | "--experimental-initial-corrupt-check" => {
+            other if is_ignored_bool_flag(other) => {
                 // Accepted for etcd flag compatibility; no effect.
                 if inline_val.is_none() {
                     let _ = iter.next_if(|next| matches!(next.as_str(), "true" | "false"));
@@ -365,7 +567,52 @@ fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
             opts.listen_client_urls.len()
         ));
     }
+    collect_tls_client_urls(&mut opts);
+    check_client_tls(&opts)?;
     Ok(opts)
+}
+
+/// Records every `https://` / `unixs://` client URL (listen AND advertise) as a
+/// client-TLS setting, which `raft-ha` refuses ([`check_client_tls`]).
+fn collect_tls_client_urls(opts: &mut CliOptions) {
+    for (flag, urls) in [
+        ("--listen-client-urls", &opts.listen_client_urls),
+        ("--advertise-client-urls", &opts.advertise_client_urls),
+    ] {
+        for url in urls {
+            let u = url.trim();
+            if u.starts_with("https://") || u.starts_with("unixs://") {
+                opts.client_tls.push(format!("{flag}={u}"));
+            }
+        }
+    }
+}
+
+/// Rewrites a single-dash flag (`-client-cert-auth[=v]`) to its double-dash spelling;
+/// `--flag`, a lone `-`, and non-flag arguments are returned unchanged.
+fn normalize_flag_dashes(arg: String) -> String {
+    if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") {
+        format!("-{arg}")
+    } else {
+        arg
+    }
+}
+
+/// `raft-ha` fails closed on client TLS: serving the requested TLS / client-cert
+/// authentication as plaintext, unauthenticated gRPC would silently drop the security
+/// the operator asked for. (The offline `--dump-ha-wal` mode serves nothing.)
+fn check_client_tls(opts: &CliOptions) -> Result<(), String> {
+    if opts.backend == BackendKind::RaftHa
+        && opts.dump_ha_wal_dirs.is_none()
+        && !opts.client_tls.is_empty()
+    {
+        return Err(format!(
+            "--backend=raft-ha serves client gRPC in plaintext only and refuses client TLS \
+             settings instead of silently ignoring them: {}",
+            opts.client_tls.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Parsed `--listen-client-urls` endpoint.
@@ -375,6 +622,27 @@ enum ListenSpec {
     Tcp(SocketAddr),
     /// `unix://<path>` / `unix:<path>` Unix-domain socket.
     Unix(PathBuf),
+}
+
+fn resolve_tcp_url(url: &str) -> Result<SocketAddr, String> {
+    let trimmed = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or_else(|| url.trim());
+    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    let addrs: Vec<SocketAddr> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve address `{url}`: {e}"))?
+        .collect();
+    // Prefer IPv4 when `localhost` resolves to both 127.0.0.1 and ::1 so Rust
+    // listeners and Go peer proxies always agree on loopback family.
+    addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| format!("no socket address resolved for `{url}`"))
 }
 
 fn parse_listen_url(url: &str) -> Result<ListenSpec, String> {
@@ -389,17 +657,23 @@ fn parse_listen_url(url: &str) -> Result<ListenSpec, String> {
         }
         return Ok(ListenSpec::Unix(PathBuf::from(path)));
     }
-    let trimmed = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
-    host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve client listen address `{url}`: {e}"))?
-        .next()
-        .map(ListenSpec::Tcp)
-        .ok_or_else(|| format!("no socket address resolved for `{url}`"))
+    resolve_tcp_url(url).map(ListenSpec::Tcp)
+}
+
+fn parse_name_url_map(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((name, url)) = entry.split_once('=') else {
+            return Err(format!("expected `name=url` entry, got `{entry}`"));
+        };
+        let name = name.trim();
+        let url = url.trim();
+        if name.is_empty() || url.is_empty() {
+            return Err(format!("empty name or url in `{entry}`"));
+        }
+        out.insert(name.to_owned(), url.to_owned());
+    }
+    Ok(out)
 }
 
 fn print_help() {
@@ -410,7 +684,17 @@ fn print_help() {
            --listen-client-urls URL              Client listen URL (default: http://127.0.0.1:2379)\n\
            --advertise-client-urls URL[,URL...]  Advertised client URLs for MemberList\n\
            --name NAME                           Member name (default: default)\n\
-           --backend memory|raft                 Storage backend (default: ${BACKEND_ENV} or memory)\n\
+           --backend memory|raft|raft-ha         Storage backend (default: ${BACKEND_ENV} or memory)\n\
+           --listen-peer-urls URL                raft-ha: peer mTLS listen URL\n\
+           --initial-cluster SPEC                raft-ha: name=peer_url,... cluster topology\n\
+           --initial-cluster-token TOKEN         raft-ha: cluster identity token\n\
+           --snapshot-count N                    raft-ha: snapshot cadence in applied entries\n\
+           --snapshot-catchup-entries N          raft-ha: entries retained before snapshot transfer\n\
+                                                 (alias: --experimental-snapshot-catchup-entries)\n\
+           --rk-cluster-client-urls SPEC         raft-ha: name=client_url,... peer client map\n\
+           --rk-tls-dir DIR                      raft-ha: DER mTLS credentials dir\n\
+           --rk-slow-disk-dir DIR                raft-ha: optional slow-disk delay control dir\n\
+           --dump-ha-wal DIR [DIR...]            Read-only merge/dump of HA WALs as JSON\n\
            --data-dir DIR                        raft: durable store root (default: NAME.etcd); memory: ignored\n\
            --unsafe-no-fsync                     raft: permit a volatile (tmpfs) data dir (also ${ALLOW_VOLATILE_ENV}=1)\n\
            --wal-segment-bytes BYTES             raft: WAL segment size (default: {wal_seg})\n\
@@ -420,6 +704,8 @@ fn print_help() {
            --ring-max-events N                   DeltaRing event cap (default: 131072)\n\
            --watch-queue-capacity N              Per-watcher queue cap (default: 4096)\n\
            --watch-progress-interval-ms MS       Progress notify interval (default: 10000)\n\
+           --watch-progress-notify-interval DUR  Progress notify interval as a Go duration\n\
+                                                 (alias: --experimental-watch-progress-notify-interval)\n\
            --min-lease-ttl SECS                  Minimum lease TTL clamp in 1..={MAX_LEASE_TTL} (default: 1)\n\
            --max-request-bytes BYTES             Max request size in bytes (default: {DEFAULT_MAX_REQUEST_BYTES})\n\
            --max-txn-ops N                       Max operations per Txn (default: {DEFAULT_MAX_TXN_OPS})\n\
@@ -492,6 +778,252 @@ fn open_raft_store(
     Ok(store)
 }
 
+/// Opened 3-voter HA store plus its live cluster hook and resolved `ShimConfig` identity.
+struct OpenedHa {
+    store: Arc<HaRaftStore>,
+    cluster: Arc<HaClusterHook>,
+    cluster_id: u64,
+    member_id: u64,
+    advertise_peer_urls: Vec<String>,
+}
+
+struct HaTopology {
+    cluster_id: u64,
+    self_node_id: NodeId,
+    self_member_id: u64,
+    voters: Vec<NodeId>,
+    peer_addrs: BTreeMap<NodeId, SocketAddr>,
+    members: Vec<ClusterMemberInfo>,
+    peer_listen_addr: SocketAddr,
+}
+
+fn resolve_ha_topology(opts: &CliOptions) -> Result<HaTopology, String> {
+    let initial_cluster = opts
+        .initial_cluster
+        .as_deref()
+        .ok_or_else(|| "--initial-cluster is required for --backend=raft-ha".to_owned())?;
+    let peer_map = parse_name_url_map(initial_cluster)?;
+    if peer_map.is_empty() {
+        return Err("--initial-cluster must not be empty".to_owned());
+    }
+    let client_map = match &opts.cluster_client_urls {
+        Some(raw) => parse_name_url_map(raw)?,
+        None => BTreeMap::new(),
+    };
+    let peer_listen_url = opts
+        .listen_peer_urls
+        .first()
+        .ok_or_else(|| "--listen-peer-urls is required for --backend=raft-ha".to_owned())?;
+    let peer_listen_addr = resolve_tcp_url(peer_listen_url)?;
+
+    let cluster_id = fnv1a_64_nonzero(opts.initial_cluster_token.as_bytes());
+    let mut voters = Vec::with_capacity(peer_map.len());
+    let mut peer_addrs = BTreeMap::new();
+    let mut members = Vec::with_capacity(peer_map.len());
+    let mut self_node_id = None;
+
+    for (idx, (name, peer_url)) in peer_map.iter().enumerate() {
+        let node_id = (idx + 1) as NodeId;
+        let member_id = HA_MEMBER_ID_BASE | node_id;
+        voters.push(node_id);
+        peer_addrs.insert(node_id, resolve_tcp_url(peer_url)?);
+        let client_urls = if let Some(u) = client_map.get(name) {
+            vec![u.clone()]
+        } else if name == &opts.name {
+            if opts.advertise_client_urls.is_empty() {
+                opts.listen_client_urls.clone()
+            } else {
+                opts.advertise_client_urls.clone()
+            }
+        } else {
+            Vec::new()
+        };
+        if name == &opts.name {
+            self_node_id = Some(node_id);
+        }
+        members.push(ClusterMemberInfo {
+            member_id,
+            node_id,
+            name: name.clone(),
+            peer_urls: vec![peer_url.clone()],
+            client_urls,
+        });
+    }
+
+    let self_node_id = self_node_id.ok_or_else(|| {
+        format!(
+            "member --name `{}` not found in --initial-cluster `{initial_cluster}`",
+            opts.name
+        )
+    })?;
+    Ok(HaTopology {
+        cluster_id,
+        self_node_id,
+        self_member_id: HA_MEMBER_ID_BASE | self_node_id,
+        voters,
+        peer_addrs,
+        members,
+        peer_listen_addr,
+    })
+}
+
+/// Opens one durable multi-voter [`HaRaftStore`] replica with real mTLS peer transport.
+fn open_raft_ha_store(
+    opts: &CliOptions,
+    data_dir: &Path,
+    mvcc: MvccConfig,
+) -> Result<OpenedHa, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("create --data-dir `{}`: {e}", data_dir.display()))?;
+
+    let topo = resolve_ha_topology(opts)?;
+    let tls_dir = opts.tls_dir.as_deref().ok_or_else(|| {
+        format!("--rk-tls-dir (or {TLS_DIR_ENV}) is required for --backend=raft-ha")
+    })?;
+    let identity = load_tls_identity(tls_dir, topo.self_node_id)?;
+    let peer_listener = std::net::TcpListener::bind(topo.peer_listen_addr)
+        .map_err(|e| format!("bind peer listener `{}`: {e}", topo.peer_listen_addr))?;
+
+    let mut wal_cfg = LinuxStoreConfig::new(data_dir.join(WAL_SUBDIR));
+    wal_cfg.geometry = Geometry {
+        segment_len: opts.wal_segment_bytes,
+        slots: opts.wal_slots.max(8),
+    };
+    if opts.allow_volatile {
+        wal_cfg.allow_volatile = true;
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+    }
+    let raw_wal = LinuxDirectStore::open(wal_cfg)
+        .map_err(|e| format!("open HA WAL at `{}`: {e}", data_dir.display()))?;
+    let slow_file = opts
+        .slow_disk_dir
+        .as_ref()
+        .map(|d| d.join(format!("{}.ms", opts.name)));
+    let telemetry = Arc::new(FaultTelemetry::default());
+    let wal_store = DelayBlockStore::with_telemetry(raw_wal, slow_file, Arc::clone(&telemetry));
+
+    let ckpts = DirCheckpointStore::open_with(
+        data_dir.join(CHECKPOINT_SUBDIR),
+        DirCheckpointOptions {
+            allow_volatile: opts.allow_volatile,
+        },
+    )
+    .map_err(|e| format!("open HA checkpoints at `{}`: {e}", data_dir.display()))?;
+
+    let tick_ms: u64 = 10;
+    let heartbeat_ticks = (opts.heartbeat_interval_ms / tick_ms).clamp(1, 50) as u32;
+    let election_ticks = (opts.election_timeout_ms / tick_ms)
+        .max(u64::from(heartbeat_ticks) + 2)
+        .clamp(6, 200) as u32;
+
+    let mut ha = HaConfig::new(topo.cluster_id, topo.self_node_id, &topo.voters);
+    ha.mvcc = mvcc;
+    ha.checkpoint_every_entries = opts.snapshot_count.unwrap_or(1000);
+    ha.log_retain_entries = opts.snapshot_catchup_entries.unwrap_or(100);
+    ha.node.heartbeat_ticks = heartbeat_ticks;
+    ha.node.election_ticks = election_ticks;
+    ha.node.snapshot_chunk_bytes = 64 * 1024;
+    ha.node.seed = topo.cluster_id
+        ^ topo.self_node_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from(std::process::id()).wrapping_mul(0x517c_c1b7_2722_0a95);
+
+    let mut store_cfg = HaStoreConfig::new(ha);
+    store_cfg.tick = Duration::from_millis(tick_ms);
+    // `EtcdBackend` invokes `read_index()` explicitly for linearizable reads/writes,
+    // allowing `Range(serializable=true)` and `Status` to remain local and non-blocking.
+    store_cfg.read_consistency = ReadConsistency::Serializable;
+
+    let mut tcfg = TlsTransportConfig::new(topo.cluster_id, topo.self_node_id, identity);
+    tcfg.dns_suffix = RAFT_TLS_DNS_SUFFIX.to_owned();
+    tcfg.peers = topo
+        .peer_addrs
+        .into_iter()
+        .filter(|(id, _)| *id != topo.self_node_id)
+        .collect();
+    tcfg.connect_timeout = Duration::from_millis(500);
+    tcfg.io_timeout = Duration::from_millis(1000);
+    tcfg.backoff_min = Duration::from_millis(20);
+    tcfg.backoff_max = Duration::from_millis(200);
+    tcfg.thread_stack_bytes = 512 * 1024;
+
+    let store = HaRaftStore::open(store_cfg, wal_store, ckpts, move |inbound| {
+        TlsTransport::start(tcfg, peer_listener, inbound)
+    })
+    .map_err(|e| format!("open HaRaftStore at `{}`: {e}", data_dir.display()))?;
+    let store = Arc::new(store);
+    let cluster = Arc::new(
+        HaClusterHook::new(Arc::clone(&store), topo.self_member_id, topo.members)
+            .with_telemetry(telemetry),
+    );
+    let advertise_peer_urls = if opts.initial_advertise_peer_urls.is_empty() {
+        opts.listen_peer_urls.clone()
+    } else {
+        opts.initial_advertise_peer_urls.clone()
+    };
+
+    if !opts.quiet {
+        eprintln!(
+            "rk-etcd-shim: rk-raft-store-ha opened `{}` (node_id={}, cluster_id={:#x}, voters={:?}, revision={})",
+            data_dir.display(),
+            topo.self_node_id,
+            topo.cluster_id,
+            topo.voters,
+            store.current_revision().get(),
+        );
+    }
+
+    Ok(OpenedHa {
+        store,
+        cluster,
+        cluster_id: topo.cluster_id,
+        member_id: topo.self_member_id,
+        advertise_peer_urls,
+    })
+}
+
+/// Serves an HA replica until `SIGTERM`/`SIGINT`, printing etcd's expected ready line
+/// once the listener is bound and the cluster has observed a leader.
+async fn serve_ha_until_signal(
+    store: Arc<HaRaftStore>,
+    cluster: Arc<HaClusterHook>,
+    mut shim_cfg: ShimConfig,
+    listen: ListenSpec,
+    quiet: bool,
+) -> std::io::Result<ListenerGuard> {
+    let ListenSpec::Tcp(addr) = listen else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "raft-ha requires a TCP --listen-client-urls endpoint",
+        ));
+    };
+    let listener = TcpListener::bind(addr).await?;
+    if shim_cfg.advertise_client_urls.is_empty() {
+        shim_cfg.advertise_client_urls = vec![format!("http://{}", listener.local_addr()?)];
+    }
+    let (backend_state, handle) =
+        EtcdShim::new(store, shim_cfg).serve_on_with_cluster(listener, Arc::clone(&cluster))?;
+
+    // Wait briefly for cluster leadership so upstream `e2e.EtcdProcessCluster` only
+    // observes `"ready to serve client requests"` once the replica joined quorum.
+    let _ = cluster.resolve_leader_node(Duration::from_secs(15)).await;
+
+    if !quiet {
+        eprintln!(
+            "rk-etcd-shim listening on {} (etcd v{ETCD_SERVER_VERSION} compat, backend={}, advertise={:?}) - ready to serve client requests",
+            handle.endpoint_url(),
+            BackendKind::RaftHa.label(),
+            backend_state.config().advertise_client_urls,
+        );
+    }
+    wait_shutdown_signal().await;
+    if !quiet {
+        eprintln!("rk-etcd-shim: shutting down (draining connections)");
+    }
+    let guard = handle.shutdown_retaining_listener().await;
+    drop(backend_state);
+    Ok(guard)
+}
+
 /// Serves `store` until `SIGTERM`/`SIGINT`, then shuts the gRPC server down
 /// gracefully: stop accepting, end watch / keep-alive streams, drain in-flight
 /// connections for at most [`rk_etcd_shim::SHUTDOWN_DRAIN_DEADLINE`], abort the rest.
@@ -519,7 +1051,7 @@ async fn serve_until_signal<S: KvStore>(
     };
     if !quiet {
         eprintln!(
-            "rk-etcd-shim listening on {} (etcd v{ETCD_SERVER_VERSION} compat, backend={}, advertise={:?})",
+            "rk-etcd-shim listening on {} (etcd v{ETCD_SERVER_VERSION} compat, backend={}, advertise={:?}) - ready to serve client requests",
             handle.endpoint_url(),
             backend.label(),
             backend_state.config().advertise_client_urls,
@@ -532,6 +1064,66 @@ async fn serve_until_signal<S: KvStore>(
     let guard = handle.shutdown_retaining_listener().await;
     drop(backend_state);
     Ok(guard)
+}
+
+async fn run_backend(
+    opts: CliOptions,
+    listen: ListenSpec,
+    mut shim_cfg: ShimConfig,
+    mvcc_cfg: MvccConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = opts
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("{}.etcd", opts.name)));
+    match opts.backend {
+        BackendKind::Memory => {
+            let store = Arc::new(MvccCacher::with_config(mvcc_cfg));
+            let guard =
+                serve_until_signal(store, shim_cfg, listen, opts.backend, opts.quiet).await?;
+            drop(guard);
+        }
+        BackendKind::Raft => {
+            let store = Arc::new(
+                open_raft_store(&opts, &data_dir, mvcc_cfg).map_err(std::io::Error::other)?,
+            );
+            let served = serve_until_signal(
+                Arc::clone(&store),
+                shim_cfg,
+                listen,
+                opts.backend,
+                opts.quiet,
+            )
+            .await;
+            tokio::task::spawn_blocking(move || store.shutdown()).await?;
+            if !opts.quiet {
+                eprintln!("rk-etcd-shim: rk-raft-store shut down cleanly");
+            }
+            drop(served?);
+        }
+        BackendKind::RaftHa => {
+            let opened =
+                open_raft_ha_store(&opts, &data_dir, mvcc_cfg).map_err(std::io::Error::other)?;
+            shim_cfg.cluster_id = opened.cluster_id;
+            shim_cfg.member_id = opened.member_id;
+            shim_cfg.advertise_peer_urls = opened.advertise_peer_urls;
+            let store = opened.store;
+            let served = serve_ha_until_signal(
+                Arc::clone(&store),
+                opened.cluster,
+                shim_cfg,
+                listen,
+                opts.quiet,
+            )
+            .await;
+            tokio::task::spawn_blocking(move || store.shutdown()).await?;
+            if !opts.quiet {
+                eprintln!("rk-etcd-shim: rk-raft-store-ha shut down cleanly");
+            }
+            drop(served?);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -554,6 +1146,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Go Version: rust-{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if let Some(dirs) = &opts.dump_ha_wal_dirs {
+        match dump_ha_wal(
+            dirs,
+            opts.wal_segment_bytes,
+            opts.wal_slots.max(8),
+            opts.allow_volatile,
+        ) {
+            Ok(json) => {
+                println!("{json}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("rk-etcd-shim --dump-ha-wal: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let mvcc_cfg = MvccConfig {
         ring_max_bytes: opts.ring_max_bytes,
@@ -561,7 +1170,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch_queue_capacity: opts.watch_queue_capacity,
         ..MvccConfig::default()
     };
-
     let listen = match opts.listen_client_urls.first().map(|u| parse_listen_url(u)) {
         Some(Ok(spec)) => spec,
         Some(Err(e)) => {
@@ -573,25 +1181,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-
-    // Open (and recover) the durable store before accepting any client.
-    let raft = match opts.backend {
-        BackendKind::Memory => None,
-        BackendKind::Raft => {
-            let data_dir = opts
-                .data_dir
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(format!("{}.etcd", opts.name)));
-            match open_raft_store(&opts, &data_dir, mvcc_cfg) {
-                Ok(store) => Some(Arc::new(store)),
-                Err(e) => {
-                    eprintln!("rk-etcd-shim: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-    };
-
     let shim_cfg = ShimConfig {
         member_name: opts.name.clone(),
         advertise_client_urls: opts.advertise_client_urls.clone(),
@@ -603,34 +1192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..ShimConfig::default()
     };
 
-    match raft {
-        None => {
-            let store = Arc::new(MvccCacher::with_config(mvcc_cfg));
-            let guard =
-                serve_until_signal(store, shim_cfg, listen, opts.backend, opts.quiet).await?;
-            drop(guard);
-        }
-        Some(store) => {
-            let served = serve_until_signal(
-                Arc::clone(&store),
-                shim_cfg,
-                listen,
-                opts.backend,
-                opts.quiet,
-            )
-            .await;
-            // Flush queued writes, join the writer + checkpoint threads and release
-            // the WAL lock (blocking: off the async workers).
-            tokio::task::spawn_blocking(move || store.shutdown()).await?;
-            if !opts.quiet {
-                eprintln!("rk-etcd-shim: rk-raft-store shut down cleanly");
-            }
-            // Only now release the endpoint (unlinks a Unix socket file): a restarted
-            // server never binds it while this one may still be flushing the WAL.
-            drop(served?);
-        }
-    }
-    Ok(())
+    run_backend(opts, listen, shim_cfg, mvcc_cfg).await
 }
 
 #[cfg(test)]
@@ -654,6 +1216,7 @@ mod tests {
         let env = CliEnv {
             backend: Some("raft".to_owned()),
             allow_volatile: Some("1".to_owned()),
+            ..CliEnv::default()
         };
         let parsed = parse_args(
             args(&[
@@ -677,6 +1240,7 @@ mod tests {
         let bad = CliEnv {
             backend: Some("sqlite".to_owned()),
             allow_volatile: None,
+            ..CliEnv::default()
         };
         assert!(parse_args(args(&["etcd"]), &bad).is_err());
     }
@@ -723,6 +1287,7 @@ mod tests {
             let env = CliEnv {
                 backend: None,
                 allow_volatile: env.map(ToOwned::to_owned),
+                ..CliEnv::default()
             };
             parse_args(args(a), &env).map(|o| o.allow_volatile)
         };
@@ -826,5 +1391,178 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn raft_ha_flags_and_dump_wal_parse() {
+        let env = CliEnv {
+            backend: Some("raft-ha".to_owned()),
+            tls_dir: Some("/tmp/tls".to_owned()),
+            cluster_client_urls: Some(
+                "n0=http://127.0.0.1:20000,n1=http://127.0.0.1:20005".to_owned(),
+            ),
+            slow_disk_dir: Some("/tmp/slow".to_owned()),
+            ..CliEnv::default()
+        };
+        let parsed = parse_args(
+            args(&[
+                "etcd",
+                "--name=n0",
+                "--listen-client-urls=http://127.0.0.1:20000",
+                "--listen-peer-urls=https://127.0.0.1:20001",
+                "--initial-cluster=n0=https://127.0.0.1:20003,n1=https://127.0.0.1:20008",
+                "--initial-cluster-token=tok-1",
+                "--snapshot-count=50",
+                "--experimental-snapshot-catchup-entries=20",
+                "--heartbeat-interval=29",
+                "--election-timeout=271",
+                "--experimental-watch-progress-notify-interval=100ms",
+                "--peer-client-cert-auth",
+                "--data-dir=/tmp/d0",
+            ]),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(parsed.backend, BackendKind::RaftHa);
+        assert_eq!(parsed.snapshot_count, Some(50));
+        assert_eq!(parsed.snapshot_catchup_entries, Some(20));
+        assert_eq!(parsed.heartbeat_interval_ms, 29);
+        assert_eq!(parsed.election_timeout_ms, 271);
+        assert_eq!(parsed.watch_progress_interval, Duration::from_millis(100));
+        assert_eq!(parsed.tls_dir, Some(PathBuf::from("/tmp/tls")));
+        assert_eq!(parsed.slow_disk_dir, Some(PathBuf::from("/tmp/slow")));
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/d0")));
+
+        let dump = parse_args_test(args(&[
+            "rk-etcd-shim",
+            "--dump-ha-wal",
+            "/tmp/m0",
+            "/tmp/m1",
+            "/tmp/m2",
+            "--unsafe-no-fsync",
+        ]))
+        .unwrap();
+        assert_eq!(
+            dump.dump_ha_wal_dirs,
+            Some(vec![
+                PathBuf::from("/tmp/m0"),
+                PathBuf::from("/tmp/m1"),
+                PathBuf::from("/tmp/m2"),
+            ])
+        );
+        assert!(dump.allow_volatile);
+    }
+
+    fn ha_env() -> CliEnv {
+        CliEnv {
+            backend: Some("raft-ha".to_owned()),
+            tls_dir: Some("/tmp/tls".to_owned()),
+            ..CliEnv::default()
+        }
+    }
+
+    /// P1-4 (R2): upstream e2e passes the etcd >= 3.6 flag names to a 3.7 binary; both
+    /// the current and the `--experimental-` spellings must be honored (an unknown
+    /// flag would otherwise be skipped silently with its value).
+    #[test]
+    fn snapshot_catchup_and_progress_interval_accept_both_spellings() {
+        for (catchup, progress) in [
+            (
+                "--snapshot-catchup-entries",
+                "--watch-progress-notify-interval",
+            ),
+            (
+                "--experimental-snapshot-catchup-entries",
+                "--experimental-watch-progress-notify-interval",
+            ),
+        ] {
+            for inline in [true, false] {
+                let mut a = vec!["etcd".to_owned()];
+                if inline {
+                    a.push(format!("{catchup}=20"));
+                    a.push(format!("{progress}=150ms"));
+                } else {
+                    a.extend([catchup.to_owned(), "20".to_owned()]);
+                    a.extend([progress.to_owned(), "150ms".to_owned()]);
+                }
+                a.push("--data-dir=/tmp/d0".to_owned());
+                let parsed = parse_args(a, &ha_env()).unwrap();
+                assert_eq!(parsed.snapshot_catchup_entries, Some(20), "{catchup}");
+                assert_eq!(
+                    parsed.watch_progress_interval,
+                    Duration::from_millis(150),
+                    "{progress}"
+                );
+                assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/d0")));
+            }
+        }
+    }
+
+    /// P1-8 (R2): `raft-ha` refuses client TLS settings instead of silently serving
+    /// plaintext, unauthenticated gRPC; peer TLS flags and other backends are unaffected.
+    #[test]
+    fn raft_ha_fails_closed_on_client_tls() {
+        for bad in [
+            vec!["--client-cert-auth"],
+            vec!["--client-cert-auth=true"],
+            vec!["--client-cert-auth", "true"],
+            vec!["--auto-tls"],
+            vec!["--cert-file=/tmp/server.crt"],
+            vec!["--key-file", "/tmp/server.key"],
+            vec!["--trusted-ca-file=/tmp/ca.crt"],
+            vec!["--listen-client-urls=https://127.0.0.1:2379"],
+            // P1-4 (R3): Go-style single-dash spellings and TLS advertise URLs.
+            vec!["-client-cert-auth"],
+            vec!["-client-cert-auth=true"],
+            vec!["-auto-tls"],
+            vec!["-cert-file=/tmp/server.crt"],
+            vec!["-key-file", "/tmp/server.key"],
+            vec!["-trusted-ca-file", "/tmp/ca.crt"],
+            vec!["-listen-client-urls=https://127.0.0.1:2379"],
+            vec!["--advertise-client-urls=https://127.0.0.1:2379"],
+            vec!["-advertise-client-urls", "unixs:///tmp/etcd.sock"],
+            vec!["--advertise-client-urls=http://a:2379,https://b:2379"],
+        ] {
+            let mut a = vec!["etcd"];
+            a.extend(bad.iter().copied());
+            let err = parse_args(args(&a), &ha_env()).unwrap_err();
+            assert!(err.contains("refuses client TLS"), "{bad:?}: {err}");
+        }
+        // Explicitly disabled client auth and peer-only TLS are fine.
+        let ok = parse_args(
+            args(&[
+                "etcd",
+                "--client-cert-auth=false",
+                "--peer-client-cert-auth",
+                "--peer-cert-file=/tmp/p.crt",
+                "--peer-key-file=/tmp/p.key",
+                "--listen-client-urls=http://127.0.0.1:2379",
+            ]),
+            &ha_env(),
+        )
+        .unwrap();
+        assert!(ok.client_tls.is_empty());
+        let ok = parse_args(
+            args(&[
+                "etcd",
+                "-client-cert-auth=false",
+                "-advertise-client-urls=http://127.0.0.1:2379",
+                "-listen-client-urls",
+                "http://127.0.0.1:2379",
+            ]),
+            &ha_env(),
+        )
+        .unwrap();
+        assert!(ok.client_tls.is_empty());
+        assert_eq!(ok.advertise_client_urls, ["http://127.0.0.1:2379"]);
+        // The other backends keep their historical plaintext-compat behavior.
+        let mem = parse_args_test(args(&["etcd", "--cert-file=/tmp/server.crt"])).unwrap();
+        assert_eq!(mem.backend, BackendKind::Memory);
+        // `--dump-ha-wal` serves nothing.
+        let dump = parse_args(
+            args(&["etcd", "--dump-ha-wal", "/tmp/m0", "--cert-file=/tmp/c"]),
+            &ha_env(),
+        );
+        assert!(dump.is_ok());
     }
 }

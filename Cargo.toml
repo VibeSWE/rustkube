@@ -35,15 +35,25 @@
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (node, naming contract, zero dependencies):
+#     crates/rk-crilog      rotated CRI log names (`<attempt>.log.<stamp>`): one formatter/parser/order
+#                           for the rustkube-rt writer and the rk-kubelet-streaming follower
 #   Tier 1 (node, CSI plugin manager + volume reconciler, tokio + bare hyper HTTP/2 UDS):
 #     crates/rk-csi-node    inotify plugins_registry watcher, kubelet registration handshake,
 #                           CSI v1 Identity/Node gRPC over UDS (hand-rolled proto3, no tonic/prost)
 #     crates/rk-volume-manager per-volume actor DSW/ASW reconciler: stage/publish ordering,
 #                           vol_data.json journal + mountinfo crash reconstruction
+#     crates/rk-csi-local   built-in local.csi.rustkube.io CSI v1 driver: btrfs subvolumes + qgroups
+#                           (portable fallback), btrfs/FICLONE snapshots, in-place local-path adoption
 #   Tier 1 (patch engines, zero async runtime / zero I/O):
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
+#     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 1 (metrics engine, tokio + bare hyper HTTPS client, zero storage writes):
+#     crates/rk-metrics-api built-in metrics.k8s.io/v1beta1: kubelet /metrics/resource parser
+#                           (in-process or HTTPS/mTLS scrapes), bounded two-sample rate store,
+#                           NodeMetrics/PodMetrics/Table rendering (served by rk-apiserver)
 #   Tier 1 (storage binding library, zero async runtime / zero I/O):
 #     crates/rk-volume-binding shared VolumeBinding library (Track 09): PV matching, WFFC topology,
 #                           assume cache, CSI limits, VolumeAttachment naming
@@ -114,7 +124,10 @@ members = [
     "crates/rk-raft-store",
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
+    "crates/rk-crd",
+    "crates/rk-metrics-api",
     "crates/rk-mount",
+    "crates/rk-crilog",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
@@ -151,6 +164,7 @@ members = [
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
+    "crates/rk-csi-local",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -201,7 +215,10 @@ default-members = [
     "crates/rk-raft-store",
     "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
+    "crates/rk-crd",
+    "crates/rk-metrics-api",
     "crates/rk-mount",
+    "crates/rk-crilog",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
@@ -233,6 +250,7 @@ default-members = [
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
+    "crates/rk-csi-local",
 ]
 
 [workspace.package]
@@ -289,9 +307,12 @@ rk-raft-store = { path = "crates/rk-raft-store" }
 rk-raft-store-snapshot = { path = "crates/rk-raft-store-snapshot" }
 rk-wire = { path = "crates/rk-wire" }
 rk-ssa = { path = "crates/rk-ssa" }
+rk-crd = { path = "crates/rk-crd" }
+rk-metrics-api = { path = "crates/rk-metrics-api" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
+rk-crilog = { path = "crates/rk-crilog" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
 rk-informer = { path = "crates/rk-informer" }
@@ -312,8 +333,10 @@ rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
+rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
+rk-csi-local = { path = "crates/rk-csi-local" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

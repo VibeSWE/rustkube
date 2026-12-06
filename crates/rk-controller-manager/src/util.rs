@@ -4,14 +4,44 @@
 
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
-use rk_api_core::{Pod, PodTemplateSpec};
+use rk_api_core::{Event, EventSource, ObjectReference, Pod, PodTemplateSpec};
 use rk_api_meta::{IntOrString, LabelSelector, ObjectMeta, OwnerReference, Time};
 use rk_client_api::{ClientError, RequestContext};
 use rk_controller_runtime::{ControllerError, RuntimeClock};
+use tokio::sync::mpsc;
 
 use crate::resource::{ApiKind, Kube};
+
+/// Default bounded capacity of the asynchronous Event recorder channel.
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded non-blocking handle used by controllers to enqueue `core/v1`
+/// [`Event`] objects for asynchronous persistence by a background recorder
+/// task. When the queue is full (or closed), events are dropped best-effort so
+/// reconciliation never stalls on slow or hanging Event writes.
+#[derive(Clone, Debug)]
+pub struct EventRecorder {
+    tx: mpsc::Sender<Kube<Event>>,
+}
+
+impl EventRecorder {
+    /// Creates a bounded [`EventRecorder`] and its draining receiver.
+    #[must_use]
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<Kube<Event>>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (Self { tx }, rx)
+    }
+
+    /// Enqueues `event` without awaiting. Returns `true` if queued, or `false`
+    /// if dropped because the bounded channel was full or closed.
+    pub fn try_record(&self, event: Event) -> bool {
+        self.tx.try_send(Kube::new(event)).is_ok()
+    }
+}
 
 /// Upstream `controller.kubernetes.io/pod-deletion-cost` annotation.
 pub const POD_DELETION_COST_ANNOTATION: &str = "controller.kubernetes.io/pod-deletion-cost";
@@ -29,6 +59,8 @@ pub struct ControllerContext<C, S> {
     pub request: RequestContext,
     /// Wall + monotonic clock.
     pub clock: RuntimeClock,
+    /// Optional bounded non-blocking Event recorder (attached by [`crate::ControllerManager`]).
+    pub event_recorder: Option<EventRecorder>,
 }
 
 impl<C, S> ControllerContext<C, S> {
@@ -40,7 +72,24 @@ impl<C, S> ControllerContext<C, S> {
             sink,
             request,
             clock,
+            event_recorder: None,
         }
+    }
+
+    /// The same handles under another request identity (a controller that
+    /// runs as its own principal, see
+    /// [`crate::ControllerManagerConfig::controller_requests`]).
+    #[must_use]
+    pub fn with_request(mut self, request: RequestContext) -> Self {
+        self.request = request;
+        self
+    }
+
+    /// Attaches a bounded non-blocking [`EventRecorder`] to this context.
+    #[must_use]
+    pub fn with_event_recorder(mut self, recorder: EventRecorder) -> Self {
+        self.event_recorder = Some(recorder);
+        self
     }
 
     /// Current wall-clock time truncated to whole seconds (the `metav1.Time`
@@ -48,6 +97,104 @@ impl<C, S> ControllerContext<C, S> {
     #[must_use]
     pub fn now(&self) -> Time {
         now_time(&self.clock)
+    }
+}
+
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static PROCESS_EVENT_SALT: OnceLock<u64> = OnceLock::new();
+
+fn process_event_salt() -> u64 {
+    *PROCESS_EVENT_SALT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::collections::hash_map::RandomState::new().hash_one((
+            std::process::id(),
+            nanos,
+            0x9e37_79b9_7f4a_7c15_u64,
+        ))
+    })
+}
+
+fn event_entropy(seq: u64, salt: u64) -> u64 {
+    std::collections::hash_map::RandomState::new().hash_one((std::process::id(), salt, seq))
+}
+
+/// Builds a DNS-1123 subdomain-safe, process-unique `Event.metadata.name`.
+#[must_use]
+fn build_event_name(involved_name: &str, secs: u64, seq: u64, entropy: u64) -> String {
+    // 16-hex-char process+call entropy suffix guarantees two controller-manager
+    // processes emitting in the same second never collide.
+    let suffix = format!(".{secs:x}{seq:x}.{entropy:016x}");
+    let max_prefix = 253usize.saturating_sub(suffix.len());
+    let mut prefix: String = involved_name.chars().take(max_prefix).collect();
+    while prefix.ends_with(['-', '.']) {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        prefix.push_str("event");
+    }
+    format!("{prefix}{suffix}")
+}
+
+/// Builds an `ObjectReference` suitable for `Event.involvedObject`.
+#[must_use]
+pub fn object_ref<T: ApiKind>(obj: &T) -> ObjectReference {
+    let meta = obj.meta();
+    ObjectReference {
+        kind: T::KIND.to_owned(),
+        namespace: meta.namespace.clone(),
+        name: meta.name.clone(),
+        uid: meta.uid.clone(),
+        api_version: T::API_VERSION.to_owned(),
+        resource_version: meta.resource_version.clone(),
+        field_path: String::new(),
+    }
+}
+
+impl<C, S> ControllerContext<C, S> {
+    /// Enqueues a best-effort legacy `core/v1` `Event` into the bounded
+    /// non-blocking [`EventRecorder`] (matching upstream
+    /// `client-go/tools/record`). Never awaits network I/O and drops
+    /// best-effort if the queue is full or no recorder is attached so slow
+    /// Event writes never stall reconciliation.
+    pub fn emit_event(
+        &self,
+        component: &str,
+        involved: ObjectReference,
+        event_type: &str,
+        reason: &str,
+        message: String,
+    ) {
+        let Some(recorder) = &self.event_recorder else {
+            return;
+        };
+        let now_micro = self.clock.now_wall_micro();
+        let now = Time::from_unix_seconds(now_micro.unix_seconds());
+        let seq = EVENT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let ns = if involved.namespace.is_empty() {
+            "default".to_owned()
+        } else {
+            involved.namespace.clone()
+        };
+        let secs = u64::try_from(now_micro.unix_seconds().max(0)).unwrap_or(0);
+        let entropy = event_entropy(seq, process_event_salt());
+        let mut ev = Event::default();
+        ev.metadata.name = build_event_name(&involved.name, secs, seq, entropy);
+        ev.metadata.namespace = ns;
+        ev.involved_object = involved;
+        ev.reason = reason.to_owned();
+        ev.message = message;
+        ev.source = EventSource {
+            component: component.to_owned(),
+            host: String::new(),
+        };
+        ev.first_timestamp = now;
+        ev.last_timestamp = now;
+        ev.count = 1;
+        ev.type_ = event_type.to_owned();
+        ev.reporting_component = component.to_owned();
+        let _ = recorder.try_record(ev);
     }
 }
 
@@ -703,5 +850,42 @@ mod tests {
         );
         owner.deletion_timestamp = Some(Time::from_unix_seconds(1));
         assert_eq!(classify_claim(&owner, &child, false), ClaimDecision::Ignore);
+    }
+
+    #[test]
+    fn event_names_are_process_unique_and_dns_bounded() {
+        // Two instances emitting at the exact same timestamp and sequence with
+        // different salts must never produce colliding Event names.
+        let e1 = event_entropy(1, 0x1111_2222_3333_4444);
+        let e2 = event_entropy(1, 0xaaaa_bbbb_cccc_dddd);
+        let n1 = build_event_name("web-rs", 1_700_000_000, 1, e1);
+        let n2 = build_event_name("web-rs", 1_700_000_000, 1, e2);
+        assert_ne!(n1, n2);
+        assert!(n1.len() <= 253 && n2.len() <= 253);
+        assert!(
+            n1.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'),
+            "{n1}"
+        );
+
+        let long = "a".repeat(300);
+        let bounded = build_event_name(&long, 1_700_000_000, 42, e1);
+        assert!(bounded.len() <= 253, "len={}", bounded.len());
+        assert!(bounded.starts_with("aaa"));
+
+        let empty = build_event_name("---.", 1_700_000_000, 1, e1);
+        assert!(empty.starts_with("event."));
+    }
+
+    #[test]
+    fn event_recorder_drops_non_blocking_when_full() {
+        let (rec, mut rx) = EventRecorder::channel(2);
+        assert!(rec.try_record(Event::default()));
+        assert!(rec.try_record(Event::default()));
+        // Third send must drop immediately without blocking.
+        assert!(!rec.try_record(Event::default()));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }

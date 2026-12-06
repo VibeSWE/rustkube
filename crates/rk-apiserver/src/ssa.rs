@@ -61,8 +61,11 @@ impl Tracking<'_> {
     }
 }
 
-/// `managerOrUserAgent`: the explicit `fieldManager`, else the `User-Agent`
-/// up to the first `/`, printable characters only, capped at 128 bytes.
+/// `managerOrUserAgent` (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go:259-284`):
+/// the explicit `fieldManager`, else the `User-Agent` up to the first `/`,
+/// printable characters only, capped at 128 bytes. An empty result becomes
+/// `"unknown"` inside `rk_ssa::smd` (matching upstream
+/// `staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/buildmanagerinfo.go:70-72`).
 #[must_use]
 pub fn manager_or_user_agent(manager: &str, user_agent: &str) -> String {
     if !manager.is_empty() {
@@ -148,6 +151,7 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "approval" => FieldScope::Only(STATUS),
         "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
         _ => FieldScope::All,
     }
@@ -187,6 +191,7 @@ fn target<'a, K: ApiKind>(
         scope: scope::<K>(sub),
         now,
         empty,
+        registry: None,
     }
 }
 
@@ -413,6 +418,133 @@ pub(crate) fn apply<K: ApiKind>(
     })
 }
 
+/// The server-side apply / field-tracking context of one custom resource
+/// version (its structural schema as a dynamic SMD registry).
+#[derive(Clone, Copy)]
+pub(crate) struct CrTarget<'a> {
+    /// The version's dynamic registry ([`rk_ssa::Registry::with_dynamic`]).
+    pub reg: &'a rk_ssa::Registry,
+    /// `group/version`.
+    pub api_version: &'a str,
+    /// Kind.
+    pub kind: &'a str,
+    /// The version serves `/status` (the main resource never owns it).
+    pub status: bool,
+}
+
+fn cr_target<'a>(
+    c: &CrTarget<'a>,
+    manager: &'a str,
+    sub: &'a str,
+    now: Time,
+) -> Option<Target<'a>> {
+    const STATUS: &[&str] = &["status"];
+    let descriptor =
+        rk_ssa::MessageDescriptor::new(&rk_ssa::BUILTIN, rk_api_meta::ObjectMeta::MSG)?;
+    let scope = match sub {
+        "status" => FieldScope::Only(STATUS),
+        _ if c.status => FieldScope::Exclude(STATUS),
+        _ => FieldScope::All,
+    };
+    Some(Target {
+        descriptor,
+        api_version: c.api_version,
+        kind: c.kind,
+        manager,
+        subresource: sub,
+        scope,
+        now,
+        empty: None,
+        registry: Some(c.reg),
+    })
+}
+
+/// The live side of a custom resource write.
+pub(crate) struct CrLive<'a> {
+    /// The live object (unstructured JSON).
+    pub obj: &'a serde_json::Value,
+    /// Its managed fields.
+    pub managed: &'a [ManagedFieldsEntry],
+    /// Its uid.
+    pub uid: &'a str,
+}
+
+fn json_value(v: &serde_json::Value) -> ApiResult<Value> {
+    let bytes = serde_json::to_vec(v)
+        .map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))?;
+    value_of(&bytes)
+}
+
+/// `UpdateNoErrors` of a custom resource write: the new managed fields
+/// (`None` = untouched).
+pub(crate) fn cr_track(
+    c: &CrTarget<'_>,
+    live: Option<&CrLive<'_>>,
+    new: &serde_json::Value,
+    new_managed: &[ManagedFieldsEntry],
+    manager: &str,
+    sub: &str,
+    now: Time,
+) -> Option<Vec<ManagedFieldsEntry>> {
+    let t = cr_target(c, manager, sub, now)?;
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let (lv, managed, uid) = match live {
+        Some(l) => (json_value(l.obj).ok()?, l.managed, l.uid),
+        None => (json_value(&empty).ok()?, &[][..], ""),
+    };
+    let nv = json_value(new).ok()?;
+    let side = Side {
+        value: lv,
+        managed,
+        uid,
+    };
+    tracked(&t, &side, &nv, new_managed)
+}
+
+/// A custom resource server-side apply result.
+pub(crate) struct CrApplied {
+    /// The applied object (canonical JSON).
+    pub json: Vec<u8>,
+    /// Its new managed fields.
+    pub managed: Vec<ManagedFieldsEntry>,
+    /// Strict-decoding warnings.
+    pub warnings: Vec<String>,
+    /// The configuration's pinned `metadata.resourceVersion`.
+    pub pinned: Option<String>,
+}
+
+/// Server-side apply of `req` onto a custom resource (`live = None`: the
+/// object does not exist yet), typed by the version's structural schema
+/// (`x-kubernetes-list-type` / `-list-map-keys` / `-map-type`).
+pub(crate) fn cr_apply(
+    c: &CrTarget<'_>,
+    live: Option<&CrLive<'_>>,
+    req: &ApplyRequest<'_>,
+) -> ApiResult<CrApplied> {
+    let t = cr_target(c, req.manager, req.sub, req.now)
+        .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let side = match live {
+        Some(l) => Side {
+            value: json_value(l.obj)?,
+            managed: l.managed,
+            uid: l.uid,
+        },
+        None => Side {
+            value: json_value(&empty)?,
+            managed: &[],
+            uid: "",
+        },
+    };
+    let out = apply_values(&t, &side, req)?;
+    Ok(CrApplied {
+        json: out.json,
+        managed: out.managed,
+        warnings: out.warnings,
+        pinned: out.pinned,
+    })
+}
+
 /// `spec.replicas` of every scalable parent kind.
 const PARENT_REPLICAS: &[&str] = &["spec", "replicas"];
 
@@ -434,26 +566,31 @@ pub(crate) fn apply_scale<K: ApiKind>(
     scale: &Scale,
     req: &ApplyRequest<'_>,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
-    apply_scale_kernel(
+    apply_scale_at(
         K::DEF.api_version(),
         &parent.meta().managed_fields,
         scale,
         req,
+        PARENT_REPLICAS,
     )
 }
 
-/// The non-generic body of [`apply_scale`].
-fn apply_scale_kernel(
+/// [`apply_scale`] for any parent (custom resources): `parent_version` is
+/// the parent's `apiVersion` and `replicas` the path of its replicas field
+/// (the CRD's `specReplicasPath` segments), whose owners become `Scale`
+/// `spec.replicas` managers and back.
+pub(crate) fn apply_scale_at(
     parent_version: &str,
     parent_managed: &[ManagedFieldsEntry],
     scale: &Scale,
     req: &ApplyRequest<'_>,
+    replicas: &[&str],
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
     let descriptor = crate::patch::descriptor::<Scale>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let to_api = |e: smd::SsaError| ApiError::from_status(e.into_status());
-    let scale_managed = smd::scale_to_subresource(parent_managed, parent_version, PARENT_REPLICAS)
-        .map_err(to_api)?;
+    let scale_managed =
+        smd::scale_to_subresource(parent_managed, parent_version, replicas).map_err(to_api)?;
     let empty = to_value(&Scale::default())?;
     let t = Target {
         descriptor,
@@ -464,6 +601,7 @@ fn apply_scale_kernel(
         scope: FieldScope::All,
         now: req.now,
         empty: Some(&empty),
+        registry: None,
     };
     let side = Side {
         value: to_value(scale)?,
@@ -472,13 +610,9 @@ fn apply_scale_kernel(
     };
     let out = apply_values(&t, &side, req)?;
     let applied: Scale = decode_applied(&out.json)?;
-    let parent_managed = smd::scale_from_subresource(
-        parent_managed,
-        &out.managed,
-        parent_version,
-        PARENT_REPLICAS,
-    )
-    .map_err(to_api)?;
+    let parent_managed =
+        smd::scale_from_subresource(parent_managed, &out.managed, parent_version, replicas)
+            .map_err(to_api)?;
     Ok(ApplyOutcome {
         obj: ScaleApplied {
             scale: applied,

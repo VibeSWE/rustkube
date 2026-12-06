@@ -1,0 +1,4 @@
+{{ .Chart.Name }} {{ .Chart.Version }} installed as release "{{ .Release.Name }}" (revision {{ .Release.Revision }}).
+
+The frontend is Ready only while it can fetch the backend payload through
+http://{{ include "rk-two-tier.backendHost" . }}:{{ .Values.backend.port }}

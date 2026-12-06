@@ -13,11 +13,22 @@
 //!   evicted immediately (the floor advances to its revision) rather than kept
 //!   resident above budget.
 //!
+//! A per-key revision index (`key -> ascending (revision, first delta offset)`) is
+//! maintained incrementally on push and trimmed on eviction, so it never outlives the
+//! deltas it points at: [`DeltaRing::first_change_after`] answers "first change to
+//! `key` after `rev`" in `O(1)` for an untouched key and `O(log k)` (k = retained
+//! revisions touching it) otherwise, then jumps straight to the key's first delta in
+//! that revision's batch: it never scans unrelated keys' history or batch members.
+//!
+//! Index memory stays proportional to what is retained: a batch that cannot fit the
+//! budgets at all is never indexed, and the index map and its per-key deques are
+//! shrunk once eviction / compaction leaves them mostly empty.
+//!
 //! Byte accounting charges what the ring alone keeps alive: the superseded `prev`
 //! value/key (the live `cur` buffer is shared with the tree and charged when it is
 //! itself superseded) plus a fixed per-delta overhead.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -64,10 +75,24 @@ impl Delta {
         }
     }
 
-    fn charge(&self) -> usize {
-        DELTA_OVERHEAD_BYTES + self.key.len() + self.prev.as_ref().map_or(0, |p| p.value.len())
+    fn checked_charge(&self) -> Option<usize> {
+        DELTA_OVERHEAD_BYTES
+            .checked_add(self.key.len())?
+            .checked_add(self.prev.as_ref().map_or(0, |p| p.value.len()))
     }
 }
+
+/// One per-key index entry: the revision touching the key and the offset of the
+/// key's *first* delta within that revision's batch (its `prev` is the pre-batch
+/// value even when the batch writes the key several times).
+type KeyRev = (u64, usize);
+const _: () = assert!(core::mem::size_of::<KeyRev>() <= 16);
+
+/// Per-key deques with capacity above this (and more than 4x their length) are
+/// shrunk after eviction pops.
+const KEY_REVS_SHRINK_MIN_CAP: usize = 16;
+/// The key index map is shrunk once its capacity exceeds this and 4x its length.
+const KEY_INDEX_SHRINK_MIN_CAP: usize = 64;
 
 /// One revision slot in [`DeltaRing`]: either a single-key [`Delta`] or an atomic
 /// multi-key batch committed at the same revision.
@@ -75,6 +100,10 @@ impl Delta {
 enum RingEntry {
     Single(Arc<Delta>),
     Batch(Vec<Arc<Delta>>),
+}
+
+fn sum_charges(mut charges: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    charges.try_fold(0usize, |acc, c| acc.checked_add(c?))
 }
 
 impl RingEntry {
@@ -85,10 +114,10 @@ impl RingEntry {
         }
     }
 
-    fn charge(&self) -> usize {
+    fn checked_charge(&self) -> Option<usize> {
         match self {
-            RingEntry::Single(d) => d.charge(),
-            RingEntry::Batch(ds) => ds.iter().map(|d| d.charge()).sum(),
+            RingEntry::Single(d) => d.checked_charge(),
+            RingEntry::Batch(ds) => sum_charges(ds.iter().map(|d| d.checked_charge())),
         }
     }
 
@@ -111,11 +140,18 @@ impl RingEntry {
 #[derive(Debug)]
 pub struct DeltaRing {
     deltas: VecDeque<RingEntry>,
+    /// Retained revisions touching each key (ascending, deduplicated) with the
+    /// key's first delta offset in that revision. Exactly the keys of the retained
+    /// deltas: bounded by [`Self::len`].
+    key_revs: HashMap<Bytes, VecDeque<KeyRev>>,
     floor: u64,
     events: usize,
     charged: usize,
     max_events: usize,
     max_bytes: usize,
+    /// Most keys ever indexed at once (test introspection of transient growth).
+    #[cfg(test)]
+    peak_indexed_keys: usize,
 }
 
 /// Alias used by the storage track documents.
@@ -126,11 +162,14 @@ impl DeltaRing {
     pub fn new(floor: u64, max_events: usize, max_bytes: usize) -> Self {
         DeltaRing {
             deltas: VecDeque::new(),
+            key_revs: HashMap::new(),
             floor,
             events: 0,
             charged: 0,
             max_events: max_events.max(1),
             max_bytes,
+            #[cfg(test)]
+            peak_indexed_keys: 0,
         }
     }
 
@@ -186,22 +225,96 @@ impl DeltaRing {
             entry.as_slice().iter().all(|d| d.rev == entry.rev()),
             "all deltas in a batch must share the same revision"
         );
-        self.charged += entry.charge();
-        self.events += entry.len();
-        self.deltas.push_back(entry);
-        // Strict budgets: even the just-pushed delta/batch is evicted when it alone
-        // exceeds the event or byte budget (its history is compacted away, floor == head).
-        while self.events > self.max_events || self.charged > self.max_bytes {
-            self.evict_front();
+        let rev = entry.rev();
+        let len = entry.len();
+        let Some(charge) = entry.checked_charge() else {
+            self.evict_all_through(rev);
+            return self.floor;
+        };
+        // Strict budgets: a delta/batch that alone exceeds the event or byte budget
+        // can never be retained. Every older entry would be evicted before it, so
+        // drop all history and advance the floor to its revision (floor == head)
+        // without ever indexing its keys.
+        if len > self.max_events || charge > self.max_bytes {
+            self.evict_all_through(rev);
+            return self.floor;
         }
+        // Evict oldest entries before adding `charge` and `len`, so neither running
+        // total can overflow `usize` (even when budgets approach `usize::MAX`).
+        let max_existing_events = self.max_events - len;
+        let max_existing_bytes = self.max_bytes - charge;
+        let mut evicted = false;
+        while self.events > max_existing_events || self.charged > max_existing_bytes {
+            self.evict_front();
+            evicted = true;
+        }
+        if evicted {
+            self.shrink_key_index();
+        }
+        self.charged += charge;
+        self.events += len;
+        for (i, d) in entry.as_slice().iter().enumerate() {
+            let revs = self.key_revs.entry(d.key.clone()).or_default();
+            // A key written several times in one batch is indexed once, at its
+            // first offset (whose `prev` is the pre-batch value).
+            if revs.back().map(|&(r, _)| r) != Some(d.rev) {
+                revs.push_back((d.rev, i));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.peak_indexed_keys = self.peak_indexed_keys.max(self.key_revs.len());
+        }
+        self.deltas.push_back(entry);
         self.floor
+    }
+
+    /// Drop all retained history (releasing index memory) and set the floor to `rev`.
+    #[cold]
+    #[inline(never)]
+    fn evict_all_through(&mut self, rev: u64) {
+        self.deltas.clear();
+        self.deltas.shrink_to(64);
+        self.key_revs = HashMap::new();
+        self.events = 0;
+        self.charged = 0;
+        self.floor = rev;
+    }
+
+    /// Release key-index bucket memory once eviction left the map mostly empty.
+    fn shrink_key_index(&mut self) {
+        let (len, cap) = (self.key_revs.len(), self.key_revs.capacity());
+        if len == 0 {
+            if cap > 0 {
+                self.key_revs = HashMap::new();
+            }
+        } else if cap > KEY_INDEX_SHRINK_MIN_CAP && cap > len.saturating_mul(4) {
+            self.key_revs.shrink_to_fit();
+        }
     }
 
     fn evict_front(&mut self) {
         if let Some(entry) = self.deltas.pop_front() {
-            self.charged -= entry.charge();
+            self.charged -= entry.checked_charge().unwrap_or(0);
             self.events -= entry.len();
-            self.floor = entry.rev();
+            let rev = entry.rev();
+            for d in entry.as_slice() {
+                let key: &[u8] = &d.key;
+                if let Some(revs) = self.key_revs.get_mut(key) {
+                    if revs.front().map(|&(r, _)| r) == Some(rev) {
+                        revs.pop_front();
+                    }
+                    if revs.is_empty() {
+                        self.key_revs.remove(key);
+                    } else if revs.capacity() > KEY_REVS_SHRINK_MIN_CAP
+                        && revs.capacity() > revs.len().saturating_mul(4)
+                    {
+                        // A surviving key keeps no peak (hot-key burst) capacity.
+                        revs.shrink_to_fit();
+                    }
+                }
+            }
+            self.floor = rev;
         }
     }
 
@@ -215,6 +328,7 @@ impl DeltaRing {
             // Keep memory bounded after large bursts.
             self.deltas.shrink_to(64);
         }
+        self.shrink_key_index();
         self.floor
     }
 
@@ -251,6 +365,42 @@ impl DeltaRing {
     /// when `after >= head` or `until <= after`). Never panics.
     pub fn range(&self, after: u64, until: u64) -> impl Iterator<Item = &Arc<Delta>> {
         self.range_revs(after, until).flat_map(|(_, ds)| ds.iter())
+    }
+
+    /// The earliest retained delta for `key` committed after `after` (its `prev` is
+    /// the value of `key` as of `after`), or `None` when no retained revision in
+    /// `(after, head]` touched `key`, plus the number of deltas examined.
+    ///
+    /// `O(1)` for a key with no retained history (one hash miss, zero deltas
+    /// examined), otherwise `O(log k)` over the `k` retained revisions touching
+    /// `key` plus one direct access to the key's first delta in that revision
+    /// (exactly one delta examined): never a scan of unrelated keys' deltas, even
+    /// inside a large multi-key batch.
+    pub fn first_change_after(&self, key: &[u8], after: u64) -> (Option<&Arc<Delta>>, u64) {
+        let Some(revs) = self.key_revs.get(key) else {
+            return (None, 0);
+        };
+        let Some(&(rev, first)) = revs.get(revs.partition_point(|&(r, _)| r <= after)) else {
+            return (None, 0);
+        };
+        let Some(batch) = self.get_rev(rev) else {
+            return (None, 0);
+        };
+        match batch.get(first) {
+            Some(d) if d.key.as_ref() == key => (Some(d), 1),
+            _ => {
+                debug_assert!(
+                    false,
+                    "key_revs offset must point to key's first delta in batch"
+                );
+                (None, 0)
+            }
+        }
+    }
+
+    /// Distinct keys in the per-key revision index (test / stats introspection).
+    pub fn indexed_keys(&self) -> usize {
+        self.key_revs.len()
     }
 
     /// Fail with `410 Gone` if `rev` is below the floor.
@@ -345,6 +495,41 @@ mod tests {
         assert_eq!((z.len(), z.charged_bytes()), (0, 0));
     }
 
+    fn kd(rev: u64, key: &'static [u8]) -> Arc<Delta> {
+        Arc::new(Delta {
+            rev,
+            key: Bytes::from_static(key),
+            prev: None,
+            cur: Some(Arc::new(KvEntry {
+                key: Bytes::from_static(key),
+                value: Bytes::new(),
+                create_rev: Revision(rev),
+                mod_rev: Revision(rev),
+                version: 1,
+            })),
+        })
+    }
+
+    #[test]
+    fn key_index_tracks_retained_history_exactly() {
+        let mut r = DeltaRing::new(0, 4, usize::MAX);
+        r.push(kd(1, b"a"));
+        // One batch touching `a` twice and `b` once indexes `a` once.
+        r.push_batch(vec![kd(2, b"a"), kd(2, b"b"), kd(2, b"a")]);
+        assert_eq!(r.indexed_keys(), 2);
+        assert_eq!(r.first_change_after(b"a", 0).0.map(|d| d.rev), Some(1));
+        assert_eq!(r.first_change_after(b"a", 1).0.map(|d| d.rev), Some(2));
+        assert_eq!(r.first_change_after(b"a", 2).1, 0);
+        assert!(r.first_change_after(b"a", 2).0.is_none());
+        assert_eq!(r.first_change_after(b"zz", 0).1, 0);
+        // Budget eviction (4 events) drops rev 1 and its index entry.
+        r.push(kd(3, b"c"));
+        assert_eq!(r.floor(), 1);
+        assert_eq!(r.first_change_after(b"a", 0).0.map(|d| d.rev), Some(2));
+        r.compact(3);
+        assert_eq!(r.indexed_keys(), 0, "index never outlives the ring");
+    }
+
     #[test]
     fn range_beyond_head_is_empty_not_a_panic() {
         let r = DeltaRing::new(9, 4, usize::MAX);
@@ -387,5 +572,225 @@ mod tests {
         assert_eq!((r2.len(), r2.head()), (2, 101));
         assert_eq!(r2.push_batch(vec![d(102, 0), d(102, 0)]), 101);
         assert_eq!((r2.len(), r2.floor(), r2.head()), (2, 101, 102));
+    }
+
+    fn kv(key: &Bytes, value: Bytes, rev: u64) -> Arc<KvEntry> {
+        Arc::new(KvEntry {
+            key: key.clone(),
+            value,
+            create_rev: Revision(1),
+            mod_rev: Revision(rev),
+            version: 1,
+        })
+    }
+
+    fn put_delta(rev: u64, key: &Bytes, prev: Option<Arc<KvEntry>>, cur: Bytes) -> Arc<Delta> {
+        Arc::new(Delta {
+            rev,
+            key: key.clone(),
+            prev,
+            cur: Some(kv(key, cur, rev)),
+        })
+    }
+
+    fn keys(n: usize) -> Vec<Bytes> {
+        (0..n)
+            .map(|i| Bytes::from(format!("/registry/k/{i:05}")))
+            .collect()
+    }
+
+    /// R5 P1-1: a historical read of a key in a 1,024-key batch jumps straight to
+    /// the key's first delta in that batch (1 examined per key, not 524,800 total),
+    /// and a key written twice in the batch still reads its pre-batch value.
+    #[test]
+    fn intra_batch_lookup_is_o1_via_first_delta_offset() {
+        const N: usize = 1024;
+        const REPEATED: usize = 500;
+        let ks = keys(N);
+        let mut r = DeltaRing::new(0, usize::MAX, usize::MAX);
+        let v1: Vec<Arc<KvEntry>> = ks
+            .iter()
+            .enumerate()
+            .map(|(i, k)| kv(k, Bytes::from(format!("v1-{i}")), 1))
+            .collect();
+        r.push_batch(
+            ks.iter()
+                .zip(&v1)
+                .map(|(k, v)| put_delta(1, k, None, v.value.clone()))
+                .collect(),
+        );
+        let mut batch: Vec<Arc<Delta>> = ks
+            .iter()
+            .zip(&v1)
+            .map(|(k, v)| put_delta(2, k, Some(Arc::clone(v)), Bytes::from_static(b"v2")))
+            .collect();
+        // The repeated write's `prev` is the in-batch value, not the pre-batch one.
+        let rk = ks.get(REPEATED).unwrap();
+        let in_batch = batch.get(REPEATED).unwrap().cur.clone();
+        batch.push(put_delta(2, rk, in_batch, Bytes::from_static(b"v3")));
+        r.push_batch(batch);
+        assert_eq!(r.indexed_keys(), N);
+
+        let mut examined = 0;
+        for (k, v) in ks.iter().zip(&v1) {
+            let (change, n) = r.first_change_after(k, 1);
+            examined += n;
+            let prev = change.and_then(|d| d.prev.as_ref()).unwrap();
+            assert_eq!(prev.value, v.value, "pre-batch value of {k:?}");
+        }
+        assert_eq!(examined, N as u64, "exactly one delta examined per key");
+    }
+
+    /// R5 P1-2: a batch that cannot fit the ring at all is never indexed, and the
+    /// key index releases its buckets once eviction empties (or mostly empties) it.
+    #[test]
+    fn oversized_batch_never_grows_the_key_index() {
+        const N: usize = 65_536;
+        let ks = keys(N);
+        let mut r = DeltaRing::new(0, 1, 1024);
+        r.push(put_delta(1, ks.first().unwrap(), None, Bytes::new()));
+        assert_eq!(r.indexed_keys(), 1);
+        let created: Vec<Arc<Delta>> = ks
+            .iter()
+            .map(|k| put_delta(2, k, None, Bytes::from_static(b"v")))
+            .collect();
+        assert_eq!(r.push_batch(created.clone()), 2);
+        let deleted: Vec<Arc<Delta>> = created
+            .iter()
+            .map(|d| {
+                Arc::new(Delta {
+                    rev: 3,
+                    key: d.key.clone(),
+                    prev: d.cur.clone(),
+                    cur: None,
+                })
+            })
+            .collect();
+        assert_eq!(r.push_batch(deleted), 3);
+        assert!(r.is_empty());
+        assert_eq!(
+            (r.floor(), r.head(), r.len(), r.charged_bytes()),
+            (3, 3, 0, 0)
+        );
+        assert_eq!(r.indexed_keys(), 0);
+        assert_eq!(
+            r.peak_indexed_keys, 1,
+            "oversized batches are never indexed"
+        );
+        assert!(
+            r.key_revs.capacity() <= KEY_INDEX_SHRINK_MIN_CAP,
+            "stale key-index capacity {}",
+            r.key_revs.capacity()
+        );
+        // Dense indexing continues.
+        r.push(put_delta(4, ks.first().unwrap(), None, Bytes::new()));
+        assert_eq!((r.floor(), r.head(), r.indexed_keys()), (3, 4, 1));
+
+        // A batch that fits is indexed, and evicting it shrinks the index map.
+        let mut big = DeltaRing::new(1, N, usize::MAX);
+        big.push_batch(created);
+        assert_eq!(big.indexed_keys(), N);
+        big.push(put_delta(3, ks.first().unwrap(), None, Bytes::new()));
+        assert_eq!((big.floor(), big.indexed_keys()), (2, 1));
+        assert!(
+            big.key_revs.capacity() <= KEY_INDEX_SHRINK_MIN_CAP,
+            "stale key-index capacity {}",
+            big.key_revs.capacity()
+        );
+    }
+
+    /// R5 P1-3: rotating a hot key through 512 keys (512 updates each, then an
+    /// all-key batch) and partially compacting leaves no peak deque capacity on
+    /// the surviving keys.
+    #[test]
+    fn partial_compaction_shrinks_surviving_key_deques() {
+        const K: usize = 512;
+        const UPDATES: usize = 512;
+        let ks = keys(K);
+        let mut r = DeltaRing::new(0, usize::MAX, 200 * 1024);
+        let mut rev = 0;
+        for hot in &ks {
+            for _ in 0..UPDATES {
+                rev += 1;
+                r.push(put_delta(rev, hot, None, Bytes::new()));
+            }
+            rev += 1;
+            r.push_batch(
+                ks.iter()
+                    .map(|k| put_delta(rev, k, None, Bytes::new()))
+                    .collect(),
+            );
+        }
+        assert_eq!(r.head(), rev);
+        r.compact(rev - 1);
+        assert_eq!(r.indexed_keys(), K);
+        assert!(r.key_revs.values().all(|revs| revs.len() == 1));
+        let retained: usize = r.key_revs.values().map(VecDeque::capacity).sum();
+        assert!(
+            retained <= K * KEY_REVS_SHRINK_MIN_CAP,
+            "retained deque capacity {retained} across {K} keys"
+        );
+    }
+
+    /// R6 P1-2: batch byte-charge summation detects `usize` overflow instead of
+    /// wrapping past a small byte budget, and pre-eviction prevents
+    /// `self.charged + charge` overflow when approaching `usize::MAX`.
+    #[test]
+    fn checked_charge_overflow_and_pre_eviction_avoid_wrap() {
+        assert_eq!(sum_charges([Some(10), Some(20)].into_iter()), Some(30));
+        assert_eq!(
+            sum_charges([Some(usize::MAX - 10), Some(11)].into_iter()),
+            None
+        );
+        assert_eq!(sum_charges([Some(10), None, Some(20)].into_iter()), None);
+
+        // 4,096 deltas sharing one 1 MiB `prev` entry (4 GiB + 397,312 B logical
+        // charge; wraps past 2 MiB on 32-bit without checked accumulation).
+        let shared_prev = kv(
+            &Bytes::from_static(b"k"),
+            Bytes::from(vec![b'x'; 1024 * 1024]),
+            1,
+        );
+        let mut r = DeltaRing::new(0, 10_000, 2 * 1024 * 1024);
+        r.push(put_delta(
+            1,
+            &Bytes::from_static(b"seed"),
+            None,
+            Bytes::new(),
+        ));
+        assert_eq!(r.indexed_keys(), 1);
+        let huge_batch: Vec<Arc<Delta>> = (0..4096)
+            .map(|i| {
+                let k = Bytes::from(format!("{i:04}"));
+                Arc::new(Delta {
+                    rev: 2,
+                    key: k,
+                    prev: Some(Arc::clone(&shared_prev)),
+                    cur: None,
+                })
+            })
+            .collect();
+        assert_eq!(r.push_batch(huge_batch), 2);
+        assert!(r.is_empty());
+        assert_eq!((r.floor(), r.head(), r.charged_bytes()), (2, 2, 0));
+        assert_eq!(r.peak_indexed_keys, 1, "oversized batch is never indexed");
+
+        // Pre-eviction before adding charge ensures `self.charged + charge` never
+        // exceeds `max_bytes` (so it cannot overflow `usize` even at `usize::MAX`)
+        // and drops old keys before indexing the new entry.
+        let small = put_delta(2, &Bytes::from_static(b"b"), None, Bytes::new());
+        let small_charge = small.checked_charge().unwrap();
+        let mut exact = DeltaRing::new(0, 10, small_charge);
+        exact.push(put_delta(1, &Bytes::from_static(b"a"), None, Bytes::new()));
+        assert_eq!(exact.charged_bytes(), small_charge);
+        assert_eq!(exact.push(small), 1);
+        assert_eq!(
+            (exact.floor(), exact.head(), exact.charged_bytes()),
+            (1, 2, small_charge)
+        );
+        assert_eq!(
+            exact.peak_indexed_keys, 1,
+            "old key evicted before new key indexed"
+        );
     }
 }

@@ -33,6 +33,9 @@
 //!   so it can not starve a healthy standby.
 //! * Unique default leader identity ([`default_holder_identity`]:
 //!   `<hostname>_<uuid>`), so two managers never share a holder identity.
+//! * Workload controllers (DaemonSet, StatefulSet, Job, Disruption,
+//!   NodeLifecycle) are on by default; their `apps` / `batch` / `policy`
+//!   caches are created only when the controller is enabled.
 //! * Garbage-collector coverage for EVERY kind in the [`ResourceRegistry`]:
 //!   typed informers for the shared built-in caches plus metadata monitors
 //!   for every other registered kind, including kinds registered while the
@@ -50,18 +53,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_api_apps::{Deployment, ReplicaSet};
-use rk_api_core::{ConfigMap, Namespace, Node, Pod, Secret, Service, ServiceAccount};
+use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_batch::Job;
+use rk_api_coordination::Lease;
+use rk_api_core::{
+    ConfigMap, Event, Namespace, Node, Pod, ReplicationController, Secret, Service, ServiceAccount,
+};
 use rk_api_discovery::EndpointSlice;
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
-use rk_client_api::{GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient};
+use rk_api_policy::PodDisruptionBudget;
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+use rk_client_api::{
+    CreateOptions, GroupVersionResource, Identity, NamespaceScope, RequestContext, ResourceObject,
+    RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
     DEFAULT_EXPECTATIONS_TIMEOUT, DryRunWriteSink, LeaderElectionConfig, LeaseElector, LeaseTerm,
-    LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock,
+    LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock, WriteSink,
 };
 use rk_informer::{
-    FactoryHandle, SharedIndexInformer, SharedInformerFactory, ShutdownController, ShutdownSignal,
+    FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
+    ShutdownSignal,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -80,9 +92,16 @@ use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, Term
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
-    PvcObj, PvcProtectionController,
+    PvcObj, PvcProtectionController, VacProtectionController,
 };
-use crate::util::ControllerContext;
+use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
+use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
+use crate::workloads::{
+    DaemonSetController, DaemonSetInformers, DisruptionController, DisruptionInformers,
+    JobController, JobInformers, NodeLifecycleConfig, NodeLifecycleController,
+    NodeLifecycleInformers, StatefulSetController, StatefulSetInformers,
+};
 
 /// Controllers the manager can run (upstream `--controllers` names).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -107,13 +126,25 @@ pub enum ControllerName {
     PvcProtection,
     /// `persistentvolume-protection` (Track 09; opt-in).
     PvProtection,
+    /// `volumeattributesclass-protection` (opt-in).
+    VacProtection,
     /// `persistentvolume-attach-detach` (Track 09; opt-in).
     AttachDetach,
+    /// `daemonset`.
+    DaemonSet,
+    /// `statefulset`.
+    StatefulSet,
+    /// `job` (also runs TTL-after-finished cleanup).
+    Job,
+    /// `disruption` (PodDisruptionBudget status).
+    Disruption,
+    /// `node-lifecycle` (node health, condition taints, taint eviction).
+    NodeLifecycle,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 17] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -121,9 +152,15 @@ impl ControllerName {
         Self::ServiceAccount,
         Self::RootCaPublisher,
         Self::GarbageCollector,
+        Self::DaemonSet,
+        Self::StatefulSet,
+        Self::Job,
+        Self::Disruption,
+        Self::NodeLifecycle,
         Self::PersistentVolumeBinder,
         Self::PvcProtection,
         Self::PvProtection,
+        Self::VacProtection,
         Self::AttachDetach,
     ];
 
@@ -132,7 +169,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 7] = [
+    pub const DEFAULT: [Self; 12] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -140,6 +177,11 @@ impl ControllerName {
         Self::ServiceAccount,
         Self::RootCaPublisher,
         Self::GarbageCollector,
+        Self::DaemonSet,
+        Self::StatefulSet,
+        Self::Job,
+        Self::Disruption,
+        Self::NodeLifecycle,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -150,6 +192,7 @@ impl ControllerName {
             Self::PersistentVolumeBinder
                 | Self::PvcProtection
                 | Self::PvProtection
+                | Self::VacProtection
                 | Self::AttachDetach
         )
     }
@@ -168,7 +211,13 @@ impl ControllerName {
             Self::PersistentVolumeBinder => "persistentvolume-binder-controller",
             Self::PvcProtection => "persistentvolumeclaim-protection-controller",
             Self::PvProtection => "persistentvolume-protection-controller",
+            Self::VacProtection => "volumeattributesclass-protection-controller",
             Self::AttachDetach => "persistentvolume-attach-detach-controller",
+            Self::DaemonSet => "daemonset-controller",
+            Self::StatefulSet => "statefulset-controller",
+            Self::Job => "job-controller",
+            Self::Disruption => "disruption-controller",
+            Self::NodeLifecycle => "node-lifecycle-controller",
         }
     }
 
@@ -209,6 +258,14 @@ pub struct ControllerManagerConfig {
     pub clock: RuntimeClock,
     /// Request identity for every API call.
     pub request: RequestContext,
+    /// Controllers that act as their OWN principal instead of
+    /// [`Self::request`] (upstream runs each controller under its own
+    /// `system:controller:*` role). Honoured for the Namespace controller
+    /// and the garbage collector — the two that work on every served
+    /// resource, custom ones included, and therefore need wildcard rules no
+    /// other controller should hold. Their shared informers (built-in kinds)
+    /// and Events still use [`Self::request`].
+    pub controller_requests: Vec<(ControllerName, RequestContext)>,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
     /// Upper bound on draining a controller once its leadership term is lost
@@ -222,6 +279,11 @@ pub struct ControllerManagerConfig {
     /// ended without a server answer (the POST may still commit); measured
     /// on [`Self::clock`].
     pub ambiguous_create_fence: Duration,
+    /// NodeLifecycle: grace periods, zone-aware eviction rates and the
+    /// default `not-ready` / `unreachable` toleration.
+    pub node_lifecycle: NodeLifecycleConfig,
+    /// Disruption: how long an eviction's `disruptedPods` entry lasts.
+    pub pdb_deletion_timeout: Duration,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -238,11 +300,15 @@ impl Default for ControllerManagerConfig {
             max_endpoints_per_slice: DEFAULT_MAX_ENDPOINTS_PER_SLICE,
             namespace_requeue: DEFAULT_CONTENT_REQUEUE,
             clock: RuntimeClock::System,
-            request: RequestContext::new(Identity::kube_controller_manager()),
+            request: RequestContext::new(Identity::kube_controller_manager())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            controller_requests: Vec::new(),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
+            node_lifecycle: NodeLifecycleConfig::default(),
+            pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
         }
     }
 }
@@ -318,6 +384,53 @@ fn parse_num(flag: &str, v: &str) -> Result<usize, ControllerError> {
         .ok_or_else(|| bad_flag(format!("{flag}: expected a positive integer, got {v:?}")))
 }
 
+/// `40s`, `2m`, `1h` or bare seconds.
+fn parse_duration(flag: &str, v: &str) -> Result<Duration, ControllerError> {
+    let (num, mult) = if let Some(n) = v.strip_suffix('h') {
+        (n, 3600)
+    } else if let Some(n) = v.strip_suffix('m') {
+        (n, 60)
+    } else {
+        (v.strip_suffix('s').unwrap_or(v), 1)
+    };
+    num.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .map(Duration::from_secs)
+        .ok_or_else(|| bad_flag(format!("{flag}: expected a duration like 40s, got {v:?}")))
+}
+
+fn parse_f64(flag: &str, v: &str) -> Result<f64, ControllerError> {
+    v.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .ok_or_else(|| bad_flag(format!("{flag}: expected a non-negative number, got {v:?}")))
+}
+
+/// Node-lifecycle / disruption flags; `Ok(false)` when `flag` is not one.
+fn parse_workload_flag(
+    cfg: &mut ControllerManagerConfig,
+    flag: &str,
+    v: &str,
+) -> Result<bool, ControllerError> {
+    let nl = &mut cfg.node_lifecycle;
+    match flag {
+        "--node-monitor-grace-period" => nl.grace_period = parse_duration(flag, v)?,
+        "--node-startup-grace-period" => nl.startup_grace_period = parse_duration(flag, v)?,
+        "--node-eviction-rate" => nl.eviction_rate = parse_f64(flag, v)?,
+        "--secondary-node-eviction-rate" => nl.secondary_eviction_rate = parse_f64(flag, v)?,
+        "--large-cluster-size-threshold" => nl.large_cluster_threshold = parse_num(flag, v)?,
+        "--unhealthy-zone-threshold" => nl.unhealthy_zone_threshold = parse_f64(flag, v)?,
+        "--default-not-ready-toleration-seconds" => {
+            nl.default_toleration_seconds =
+                Some(i64::try_from(parse_duration(flag, v)?.as_secs()).unwrap_or(i64::MAX));
+        }
+        "--pdb-deletion-timeout" => cfg.pdb_deletion_timeout = parse_duration(flag, v)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_bool(flag: &str, v: Option<&str>) -> Result<bool, ControllerError> {
     match v {
         None | Some("true") => Ok(true),
@@ -363,7 +476,11 @@ impl ControllerManagerConfig {
     /// `--leader-elect[=bool]`, `--leader-elect-resource-name=`,
     /// `--leader-elect-resource-namespace=`, `--leader-elect-identity=`
     /// (default: a unique [`default_holder_identity`]), `--root-ca-pem=`
-    /// (inline PEM).
+    /// (inline PEM), and the workload flags `--node-monitor-grace-period=`,
+    /// `--node-startup-grace-period=`, `--node-eviction-rate=`,
+    /// `--secondary-node-eviction-rate=`, `--large-cluster-size-threshold=`,
+    /// `--unhealthy-zone-threshold=`, `--default-not-ready-toleration-seconds=`
+    /// and `--pdb-deletion-timeout=`.
     pub fn parse_args<I, A>(args: I) -> Result<Self, ControllerError>
     where
         I: IntoIterator<Item = A>,
@@ -402,7 +519,15 @@ impl ControllerManagerConfig {
                 "--leader-elect-resource-namespace" => le_ns = need(value)?,
                 "--leader-elect-identity" => le_id = need(value)?,
                 "--root-ca-pem" => cfg.root_ca_pem = Some(need(value)?),
-                other => return Err(bad_flag(format!("unknown flag {other:?}"))),
+                other => {
+                    let known = match value {
+                        Some(v) => parse_workload_flag(&mut cfg, other, v)?,
+                        None => false,
+                    };
+                    if !known {
+                        return Err(bad_flag(format!("unknown flag {other:?}")));
+                    }
+                }
             }
         }
         if le {
@@ -411,6 +536,16 @@ impl ControllerManagerConfig {
             cfg.leader_election = Some(c);
         }
         Ok(cfg)
+    }
+
+    /// The request identity `name` acts with: its entry in
+    /// [`Self::controller_requests`], else [`Self::request`].
+    #[must_use]
+    pub fn request_for(&self, name: ControllerName) -> RequestContext {
+        self.controller_requests
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| self.request.clone(), |(_, r)| r.clone())
     }
 
     /// `true` if `name` is enabled (the root-CA publisher additionally needs a bundle).
@@ -569,6 +704,61 @@ struct Informers {
     /// Storage caches, created only for enabled storage controllers (the
     /// `storage.k8s.io` kinds only when a controller needs them).
     storage: StorageInformers,
+    /// Workload caches, created only for enabled workload controllers.
+    workloads: WorkloadInformers,
+}
+
+/// Workload-controller caches (each kind only when a controller needs it,
+/// so an API server not serving `apps` / `batch` / `policy` kinds never
+/// blocks the manager's informer sync).
+#[derive(Default)]
+struct WorkloadInformers {
+    revisions: Option<SharedIndexInformer<Kube<ControllerRevision>>>,
+    daemonsets: Option<SharedIndexInformer<Kube<DaemonSet>>>,
+    statefulsets: Option<SharedIndexInformer<Kube<StatefulSet>>>,
+    pvcs: Option<SharedIndexInformer<PvcObj>>,
+    jobs: Option<SharedIndexInformer<Kube<Job>>>,
+    pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
+    rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
+    /// `kube-node-lease` Leases (NodeLifecycle heartbeats).
+    node_leases: Option<SharedIndexInformer<Kube<Lease>>>,
+}
+
+impl WorkloadInformers {
+    fn new<C: RkClient + Clone + 'static>(
+        f: &SharedInformerFactory<C>,
+        cfg: &ControllerManagerConfig,
+    ) -> Result<Self, ControllerError> {
+        let on = |n: ControllerName| cfg.is_enabled(n);
+        let (ds, sts) = (
+            on(ControllerName::DaemonSet),
+            on(ControllerName::StatefulSet),
+        );
+        let pdb = on(ControllerName::Disruption);
+        let opt = |want: bool| want.then_some(());
+        Ok(Self {
+            revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
+            daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
+            statefulsets: opt(sts || pdb).map(|()| f.informer()).transpose()?,
+            pvcs: opt(sts).map(|()| f.informer()).transpose()?,
+            jobs: opt(on(ControllerName::Job))
+                .map(|()| f.informer())
+                .transpose()?,
+            pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
+            rcs: opt(pdb).map(|()| f.informer()).transpose()?,
+            node_leases: opt(on(ControllerName::NodeLifecycle))
+                .map(|()| {
+                    f.informer_with(
+                        InformerConfig::default()
+                            .with_request_context(cfg.request.clone())
+                            .with_scope(NamespaceScope::namespaced(
+                                NODE_LEASE_NAMESPACE.to_owned(),
+                            )),
+                    )
+                })
+                .transpose()?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -576,6 +766,7 @@ struct StorageInformers {
     pvs: Option<SharedIndexInformer<PvObj>>,
     pvcs: Option<SharedIndexInformer<PvcObj>>,
     classes: Option<SharedIndexInformer<Kube<StorageClass>>>,
+    vacs: Option<SharedIndexInformer<Kube<VolumeAttributesClass>>>,
     attach: Option<AttachDetachInformers>,
 }
 
@@ -600,6 +791,11 @@ impl StorageInformers {
         } else {
             None
         };
+        let vacs = if on(ControllerName::VacProtection) {
+            Some(f.informer()?)
+        } else {
+            None
+        };
         let attach = if on(ControllerName::AttachDetach) {
             Some(AttachDetachInformers {
                 nodes: nodes.clone(),
@@ -617,6 +813,7 @@ impl StorageInformers {
             pvs: Some(pvs),
             pvcs: Some(pvcs),
             classes,
+            vacs,
             attach,
         })
     }
@@ -636,6 +833,7 @@ impl Informers {
         let pods = f.informer()?;
         let nodes = f.informer()?;
         let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
+        let workloads = WorkloadInformers::new(f, cfg)?;
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -648,6 +846,7 @@ impl Informers {
             cms: f.informer()?,
             secrets: f.informer()?,
             storage,
+            workloads,
         })
     }
 }
@@ -738,6 +937,7 @@ where
         &self,
         inf: &Informers,
         sink: &ManagerWriteSink<C, F>,
+        event_recorder: EventRecorder,
         gc_wiring: &mut Option<GcWiring>,
     ) -> Result<Vec<Entry>, ControllerError> {
         let cfg = &self.config;
@@ -746,7 +946,8 @@ where
             sink.clone(),
             cfg.request.clone(),
             cfg.clock.clone(),
-        );
+        )
+        .with_event_recorder(event_recorder);
         let w = cfg.workers;
         let mut out = Vec::new();
         for name in ControllerName::ALL
@@ -792,7 +993,8 @@ where
                     )
                 }
                 ControllerName::Namespace => {
-                    let r = NamespaceController::new(ctx.clone(), &inf.nss, cfg.registry.clone())
+                    let ctx = ctx.clone().with_request(cfg.request_for(name));
+                    let r = NamespaceController::new(ctx, &inf.nss, cfg.registry.clone())
                         .with_requeue(cfg.namespace_requeue);
                     entry(name, r.into_controller(config, &inf.nss)?)
                 }
@@ -806,7 +1008,8 @@ where
                     entry(name, r.into_controller(config, &inf.nss, &inf.cms)?)
                 }
                 ControllerName::GarbageCollector => {
-                    let gc = GarbageCollector::new(ctx.clone(), cfg.registry.clone());
+                    let ctx = ctx.clone().with_request(cfg.request_for(name));
+                    let gc = GarbageCollector::new(ctx, cfg.registry.clone());
                     let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
                     let mut typed = Vec::new();
@@ -828,6 +1031,11 @@ where
                     *gc_wiring = Some(GcWiring { state, typed });
                     e
                 }
+                ControllerName::DaemonSet
+                | ControllerName::StatefulSet
+                | ControllerName::Job
+                | ControllerName::Disruption
+                | ControllerName::NodeLifecycle => build_workload(name, &ctx, config, inf, cfg)?,
                 storage => build_storage(storage, &ctx, config, inf, cfg)?,
             };
             out.push(e);
@@ -845,6 +1053,7 @@ where
     /// forever, starving a healthy standby.
     ///
     /// Must be called within a Tokio runtime.
+    #[allow(clippy::too_many_lines)]
     pub fn start(self) -> Result<ManagerHandle, ControllerError> {
         if self.config.leader_election.is_some()
             && !self.config.dry_run
@@ -854,36 +1063,75 @@ where
         {
             return Err(no_controllers_enabled(&self.config));
         }
-        let factory = SharedInformerFactory::new(self.client.clone());
+        // Every typed informer lists/watches as the configured controller
+        // identity (`config.request`), exactly the principal the controllers
+        // write with: reads and writes are authorized against one RBAC subject.
+        let factory = SharedInformerFactory::with_default_config(
+            self.client.clone(),
+            InformerConfig::default().with_request_context(self.config.request.clone()),
+        );
         let inf = Informers::new(&factory, &self.config)?;
         let slot = TermSlot::default();
         let dry_run = DryRunWriteSink::new();
         let sink = self.build_sink(&slot, &dry_run);
+        let (event_recorder_tx, event_recorder_rx) =
+            EventRecorder::channel(DEFAULT_EVENT_QUEUE_CAPACITY);
         let mut gc_wiring = None;
-        let entries = self.build_controllers(&inf, &sink, &mut gc_wiring)?;
+        let entries = self.build_controllers(&inf, &sink, event_recorder_tx, &mut gc_wiring)?;
         let informers = factory.start()?;
         let global = ShutdownController::new();
+        let alive = Arc::new(AtomicBool::new(true));
+        let event_recorder = Some(tokio::spawn(run_event_recorder(
+            sink.clone(),
+            self.config.request.clone(),
+            event_recorder_rx,
+            global.signal(),
+        )));
         let mut gc_gate = None;
         let gc_monitors = gc_wiring.as_ref().map(|w| {
             // Raise the gate for every monitored kind BEFORE any controller
             // runs — and, through a synchronous registry hook, inside every
-            // later `register()` — so the collector is gated until the whole
-            // graph is populated.
-            gc_gate = Some(gc_monitor::install_gate(
-                &self.config.registry,
-                &w.state,
-                &w.typed,
-            ));
-            tokio::spawn(gc_monitor::supervise(
-                self.client.clone(),
-                self.config.request.clone(),
-                self.config.registry.clone(),
-                w.state.clone(),
-                w.typed.clone(),
-                global.signal(),
-            ))
+            // later `register()` / `refresh()` — so the collector is gated
+            // until the whole graph (including any replacement CRD monitor) is
+            // populated.
+            let (guard, tracker) =
+                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &w.typed);
+            gc_gate = Some(guard);
+            let client = self.client.clone();
+            let request = self.config.request_for(ControllerName::GarbageCollector);
+            let registry = self.config.registry.clone();
+            let state = w.state.clone();
+            let typed = w.typed.clone();
+            let shutdown = global.signal();
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
+            tokio::spawn(async move {
+                let _guard = alive_guard;
+                gc_monitor::supervise(client, request, registry, state, typed, tracker, shutdown)
+                    .await;
+            })
         });
         let gc_state = gc_wiring.map(|w| w.state);
+        // With an authoritative discovery source the registry follows the
+        // server's served resources (see `discovery`); the CRD watch runs as
+        // the collector, the one principal that may read every resource.
+        // Raise the collector gate synchronously BEFORE any controller starts
+        // so GC never acts before the first discovery refresh registers all
+        // served CRDs and non-builtin groups.
+        let discovery_sync = self.config.registry.has_discovery_source().then(|| {
+            if let Some(state) = &gc_state {
+                state.monitor_started();
+            }
+            let client = self.client.clone();
+            let request = self.config.request_for(ControllerName::GarbageCollector);
+            let registry = self.config.registry.clone();
+            let gc_state = gc_state.clone();
+            let shutdown = global.signal();
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
+            tokio::spawn(async move {
+                let _guard = alive_guard;
+                crate::discovery::run(client, request, registry, gc_state, shutdown).await;
+            })
+        });
         let entries: Arc<[Entry]> = Arc::from(entries);
         let elector = match (&self.config.leader_election, self.config.dry_run) {
             (Some(le), false) => {
@@ -907,7 +1155,9 @@ where
             let shutdown = elector_stop.signal();
             let results: Arc<Mutex<RunResults>> = Arc::default();
             let out = Arc::clone(&results);
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
             let task = tokio::spawn(async move {
+                let _guard = alive_guard;
                 let res = elector
                     .run_loop(shutdown, move |term| {
                         let entries = Arc::clone(&entries);
@@ -929,8 +1179,13 @@ where
             for e in entries.iter() {
                 let ctrl = Arc::clone(&e.ctrl);
                 let signal = e.stop.signal();
+                let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
                 // PERF-ALLOW(spawn-in-loop): one long-lived task per enabled controller (<= ControllerName::ALL.len()), each individually stoppable
-                tasks.insert(e.name, tokio::spawn(ctrl.run(signal)));
+                let handle = tokio::spawn(async move {
+                    let _guard = alive_guard;
+                    ctrl.run(signal).await
+                });
+                tasks.insert(e.name, handle);
             }
             None
         };
@@ -945,12 +1200,129 @@ where
             dry_run: self.config.dry_run.then_some(dry_run),
             gc_state,
             gc_monitors,
+            discovery_sync,
             gc_gate,
+            event_recorder,
             slot,
             elector: elector.map(|e| e as Arc<dyn LeaderView>),
             registry: self.config.registry.clone(),
+            alive,
         })
     }
+}
+
+/// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
+/// or every sender is dropped. Cancels any in-flight Event write promptly when
+/// `stop` fires so a slow or hanging Event sink never stalls manager shutdown.
+async fn run_event_recorder<S: WriteSink>(
+    sink: S,
+    request: RequestContext,
+    mut rx: tokio::sync::mpsc::Receiver<Kube<Event>>,
+    mut stop: ShutdownSignal,
+) {
+    let opts = CreateOptions::default();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            maybe_ev = rx.recv() => {
+                let Some(ev) = maybe_ev else { return; };
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    res = sink.create_typed(&request, &ev, &opts) => {
+                        drop(res);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_workload_informer(name: ControllerName) -> ControllerError {
+    ControllerError::invalid_config(format!("{name}: workload informers were not created"))
+}
+
+/// Builds one workload controller (DaemonSet, StatefulSet, Job,
+/// Disruption, NodeLifecycle).
+fn build_workload<C, F>(
+    name: ControllerName,
+    ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let w = &inf.workloads;
+    let missing = || missing_workload_informer(name);
+    let expectations =
+        || ControllerExpectations::with_ttl(DEFAULT_EXPECTATIONS_TIMEOUT, cfg.clock.clone());
+    Ok(match name {
+        ControllerName::DaemonSet => {
+            let i = DaemonSetInformers {
+                daemonsets: w.daemonsets.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+                nodes: inf.nodes.clone(),
+                revisions: w.revisions.clone().ok_or_else(missing)?,
+            };
+            let r = DaemonSetController::new(ctx.clone(), &i, expectations()?);
+            let reset = r.term_reset_hook();
+            let mut e = entry_arc(name, r.into_controller(config, &i)?);
+            e.pre_term = Some(Arc::new(reset));
+            e
+        }
+        ControllerName::StatefulSet => {
+            let i = StatefulSetInformers {
+                sets: w.statefulsets.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+                revisions: w.revisions.clone().ok_or_else(missing)?,
+                pvcs: w.pvcs.clone().ok_or_else(missing)?,
+            };
+            entry_arc(
+                name,
+                StatefulSetController::new(ctx.clone(), &i).into_controller(config, &i)?,
+            )
+        }
+        ControllerName::Job => {
+            let i = JobInformers {
+                jobs: w.jobs.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let r = JobController::new(ctx.clone(), &i, expectations()?);
+            let reset = r.term_reset_hook();
+            let mut e = entry_arc(name, r.into_controller(config, &i)?);
+            e.pre_term = Some(Arc::new(reset));
+            e
+        }
+        ControllerName::Disruption => {
+            let i = DisruptionInformers {
+                pdbs: w.pdbs.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+                replicasets: inf.rss.clone(),
+                deployments: inf.deps.clone(),
+                statefulsets: w.statefulsets.clone().ok_or_else(missing)?,
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+            };
+            let r = DisruptionController::new(ctx.clone(), &i)
+                .with_deletion_timeout(cfg.pdb_deletion_timeout)
+                .with_registry(cfg.registry.clone());
+            entry_arc(name, r.into_controller(config, &i)?)
+        }
+        _ => {
+            let i = NodeLifecycleInformers {
+                nodes: inf.nodes.clone(),
+                pods: inf.pods.clone(),
+                leases: w.node_leases.clone().ok_or_else(missing)?,
+            };
+            let r = NodeLifecycleController::new(ctx.clone(), &i, cfg.node_lifecycle.clone());
+            entry_arc(name, r.into_controller(config, &i)?)
+        }
+    })
 }
 
 /// Builds one Track 09 storage controller.
@@ -984,6 +1356,11 @@ where
         ControllerName::PvProtection => {
             let r = PvProtectionController::new(ctx.clone(), pvs);
             entry(name, r.into_controller(config, pvs)?)
+        }
+        ControllerName::VacProtection => {
+            let vacs = s.vacs.as_ref().ok_or_else(missing)?;
+            let r = VacProtectionController::new(ctx.clone(), vacs, pvcs, pvs);
+            entry(name, r.into_controller(config, vacs, pvcs, pvs)?)
         }
         _ => {
             let a = s.attach.as_ref().ok_or_else(missing)?;
@@ -1163,12 +1540,27 @@ pub struct ManagerHandle {
     dry_run: Option<DryRunWriteSink>,
     gc_state: Option<GcState>,
     gc_monitors: Option<JoinHandle<()>>,
+    /// The registry's discovery sync (only with a discovery source).
+    discovery_sync: Option<JoinHandle<()>>,
     /// Owns the collector's registry hook; dropped on shutdown (or with the
     /// handle) so the shared registry releases this manager's graph.
     gc_gate: Option<RegisterHookGuard>,
+    /// Background task draining the bounded controller Event queue.
+    event_recorder: Option<JoinHandle<()>>,
     slot: TermSlot,
     elector: Option<Arc<dyn LeaderView>>,
     registry: ResourceRegistry,
+    /// Remains `true` while every spawned controller / leader task is alive;
+    /// flipped to `false` as soon as any task exits or panics.
+    alive: Arc<AtomicBool>,
+}
+
+struct ManagerAliveGuard(Arc<AtomicBool>);
+
+impl Drop for ManagerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl fmt::Debug for ManagerHandle {
@@ -1213,6 +1605,13 @@ impl ManagerHandle {
     #[must_use]
     pub const fn registry(&self) -> &ResourceRegistry {
         &self.registry
+    }
+
+    /// Live liveness flag (`true` while every controller task is running,
+    /// `false` once any task exits or shuts down).
+    #[must_use]
+    pub fn liveness(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
     }
 
     /// `true` while this manager holds a valid leadership term (always `true`
@@ -1294,12 +1693,30 @@ impl ManagerHandle {
                 }
             }
         }
+        if let Some(d) = self.discovery_sync.take() {
+            if let Err(e) = d.await {
+                report
+                    .informer_errors
+                    .push(ControllerError::cancelled(format!(
+                        "discovery sync failed: {e}"
+                    )));
+            }
+        }
         if let Some(m) = self.gc_monitors.take() {
             if let Err(e) = m.await {
                 report
                     .informer_errors
                     .push(ControllerError::cancelled(format!(
                         "gc monitors failed: {e}"
+                    )));
+            }
+        }
+        if let Some(rec) = self.event_recorder.take() {
+            if let Err(e) = rec.await {
+                report
+                    .informer_errors
+                    .push(ControllerError::cancelled(format!(
+                        "event recorder failed: {e}"
                     )));
             }
         }
@@ -1347,6 +1764,27 @@ mod tests {
         );
         assert!(!cfg.is_enabled(ControllerName::RootCaPublisher));
         assert!(ControllerManagerConfig::parse_args(["--bogus"]).is_err());
+        assert!(ControllerManagerConfig::parse_args(["--bogus=1"]).is_err());
+        let nl = ControllerManagerConfig::parse_args([
+            "--node-monitor-grace-period=50s",
+            "--node-startup-grace-period=2m",
+            "--node-eviction-rate=0.5",
+            "--large-cluster-size-threshold=10",
+            "--default-not-ready-toleration-seconds=30",
+            "--pdb-deletion-timeout=60",
+        ])
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(nl.node_lifecycle.grace_period, Duration::from_secs(50));
+        assert_eq!(
+            nl.node_lifecycle.startup_grace_period,
+            Duration::from_secs(120)
+        );
+        assert!(nl.node_lifecycle.eviction_rate > 0.49);
+        assert_eq!(nl.node_lifecycle.large_cluster_threshold, 10);
+        assert_eq!(nl.node_lifecycle.default_toleration_seconds, Some(30));
+        assert_eq!(nl.pdb_deletion_timeout, Duration::from_secs(60));
+        assert!(ControllerManagerConfig::parse_args(["--node-eviction-rate=-1"]).is_err());
+        assert!(ControllerManagerConfig::parse_args(["--node-monitor-grace-period=soon"]).is_err());
         assert!(ControllerManagerConfig::parse_args(["--controllers=nope"]).is_err());
         let only =
             ControllerManagerConfig::parse_args(["--controllers=deployment,replicaset-controller"]);
@@ -1390,9 +1828,20 @@ mod tests {
     fn storage_controllers_are_opt_in() {
         let star = parse_controllers("*").unwrap_or_default();
         assert_eq!(star, ControllerName::DEFAULT.to_vec());
+        for c in [
+            ControllerName::DaemonSet,
+            ControllerName::StatefulSet,
+            ControllerName::Job,
+            ControllerName::Disruption,
+            ControllerName::NodeLifecycle,
+        ] {
+            assert!(star.contains(&c), "{c} is on by default");
+        }
+        let without = parse_controllers("*,-node-lifecycle").unwrap_or_default();
+        assert!(!without.contains(&ControllerName::NodeLifecycle));
         assert!(star.iter().all(|c| !c.is_storage()));
         let with = parse_controllers(
-            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,persistentvolume-attach-detach",
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach",
         )
         .unwrap_or_default();
         assert_eq!(with, ControllerName::ALL.to_vec());
@@ -1400,5 +1849,56 @@ mod tests {
             ControllerManagerConfig::default().controllers,
             ControllerName::DEFAULT.to_vec()
         );
+    }
+
+    /// R4 P2-1: `ManagerHandle::liveness()` tracks both the GC monitor
+    /// supervisor and the discovery sync supervisor; if either exits or
+    /// aborts, liveness flips to `false` so `ComponentHealthTracker` reports
+    /// `controller-manager` as `Unhealthy`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_and_gc_supervisor_exit_flips_liveness_false() {
+        use rk_client_api::ContentFormat;
+        use rk_client_api::mock::MockClient;
+
+        for abort_discovery in [false, true] {
+            let registry = ResourceRegistry::builtin();
+            registry.set_discovery_source(Arc::new(|| {
+                Box::pin(async { Ok(ResourceRegistry::builtin().all()) })
+            }));
+            let cfg = ControllerManagerConfig {
+                controllers: vec![ControllerName::GarbageCollector],
+                registry,
+                ..ControllerManagerConfig::default()
+            };
+            let handle = ControllerManager::new(MockClient::with_format(ContentFormat::Json), cfg)
+                .start()
+                .unwrap_or_else(|e| panic!("start failed: {e}"));
+            let liveness = handle.liveness();
+            assert!(liveness.load(Ordering::Acquire), "manager starts healthy");
+
+            if abort_discovery {
+                let task = handle
+                    .discovery_sync
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("discovery_sync missing"));
+                task.abort();
+            } else {
+                let task = handle
+                    .gc_monitors
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("gc_monitors missing"));
+                task.abort();
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while liveness.load(Ordering::Acquire) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "liveness stayed true after abort_discovery={abort_discovery}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _report = handle.shutdown().await;
+        }
     }
 }

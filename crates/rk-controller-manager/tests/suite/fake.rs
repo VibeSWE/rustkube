@@ -15,23 +15,26 @@
 //! to the pre-created [`FAKE_NODE`].
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_api_apps::{Deployment, ReplicaSet};
+use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_batch::Job;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition, PodIP,
-    Secret, Service, ServiceAccount,
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
+    PodIP, ReplicationController, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
+use rk_api_policy::PodDisruptionBudget;
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -89,6 +92,25 @@ macro_rules! obj_impl {
             obj_impl!(@status $t, $($mode)?);
         }
     };
+    (@status $t:ty, deployment) => {
+        fn take_status(&mut self, from: &dyn Obj) {
+            if let Some(o) = from.as_any().downcast_ref::<Self>() {
+                self.0.status = o.0.status.clone();
+            }
+        }
+        fn spec_eq(&self, other: &dyn Obj) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| {
+                o.0.spec == self.0.spec
+                    && o.0.metadata.annotations.as_ref().filter(|a| !a.is_empty())
+                        == self
+                            .0
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .filter(|a| !a.is_empty())
+            })
+        }
+    };
     (@status $t:ty, status) => {
         fn take_status(&mut self, from: &dyn Obj) {
             if let Some(o) = from.as_any().downcast_ref::<Self>() {
@@ -115,12 +137,13 @@ macro_rules! obj_impl {
 
 obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
-obj_impl!(Deployment, status);
+obj_impl!(Deployment, deployment);
 obj_impl!(Service, status);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
 obj_impl!(Lease, spec);
 obj_impl!(ConfigMap,);
+obj_impl!(Event,);
 obj_impl!(Secret,);
 obj_impl!(ServiceAccount,);
 obj_impl!(EndpointSlice,);
@@ -130,6 +153,14 @@ obj_impl!(StorageClass,);
 obj_impl!(CSINode, spec);
 obj_impl!(CSIDriver, spec);
 obj_impl!(VolumeAttachment, status);
+obj_impl!(VolumeAttributesClass,);
+obj_impl!(StatefulSet, status);
+obj_impl!(DaemonSet, status);
+obj_impl!(ControllerRevision,);
+obj_impl!(Job, status);
+obj_impl!(ReplicationController, status);
+obj_impl!(PodDisruptionBudget, status);
+obj_impl!(CertificateSigningRequest, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -416,6 +447,9 @@ struct State {
 /// One recorded collection DELETE: `(collection, propagationPolicy)`.
 pub(crate) type CollectionDelete = (String, Option<String>);
 
+/// An injected `GET` failure: `(group/resource, name, hit counter)`.
+type GetFault = (String, String, Arc<AtomicUsize>);
+
 /// Fake API server (cheaply cloneable handle).
 #[derive(Clone)]
 pub(crate) struct FakeServer {
@@ -453,8 +487,14 @@ pub(crate) struct FakeServer {
     list_delays: Arc<Mutex<Vec<(String, Duration)>>>,
     /// `(kind key, name)`: GETs of that object never return.
     hang_gets: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(kind key, name, hits)`: GETs of that object answer `500`.
+    get_faults: Arc<Mutex<Vec<GetFault>>>,
     /// GETs currently parked by [`Self::hang_get`].
     pub(crate) hung_gets: Arc<AtomicUsize>,
+    /// Kind keys whose CREATEs stay pending indefinitely.
+    hang_creates: Arc<Mutex<Vec<String>>>,
+    /// CREATEs parked by [`Self::hang_creates`].
+    pub(crate) hung_creates: Arc<AtomicUsize>,
     /// `(kind key, namespace)` of every collection DELETE served.
     collection_deletes: Arc<Mutex<Vec<CollectionDelete>>>,
     /// One-shot hook run when a collection DELETE (plain or fenced)
@@ -480,6 +520,8 @@ pub(crate) struct FakeServer {
     paused_get_responses: Arc<Mutex<Vec<PausedGetResponse>>>,
     /// `(kind key, name)` of every GET served.
     get_log: Arc<Mutex<Vec<(String, String)>>>,
+    /// Caller usernames of every LIST / WATCH served (informer identity).
+    pub(crate) reader_users: Arc<Mutex<BTreeSet<String>>>,
     /// One-shot `(kind key, name)`: the DELETE is applied, then answered
     /// `500` (response lost).
     lost_deletes: Arc<Mutex<Vec<(String, String)>>>,
@@ -487,6 +529,9 @@ pub(crate) struct FakeServer {
     node_reports: Arc<Mutex<Vec<NodeReport>>>,
     /// Per-object DELETE faults (see [`Self::fail_deletes_of`]).
     named_delete_faults: Arc<Mutex<Vec<DeleteFaultEntry>>>,
+    /// `(kind key, namespace, name)` -> `(uid, replicas)` served by the
+    /// `/scale` subresource (see [`Self::set_scale`]).
+    scales: Arc<Mutex<HashMap<String, (String, i32)>>>,
     /// `(kind key, name)` of every DELETE received.
     delete_log: Arc<Mutex<Vec<(String, String)>>>,
 }
@@ -560,7 +605,33 @@ impl FakeServer {
             true,
         );
         reg("coordination.k8s.io", "leases", decode_box::<Lease>, true);
-        reg("batch", "jobs", decode_generic, true);
+        reg("apps", "statefulsets", decode_box::<StatefulSet>, true);
+        reg("apps", "daemonsets", decode_box::<DaemonSet>, true);
+        reg(
+            "apps",
+            "controllerrevisions",
+            decode_box::<ControllerRevision>,
+            true,
+        );
+        reg("batch", "jobs", decode_box::<Job>, true);
+        reg(
+            "",
+            "replicationcontrollers",
+            decode_box::<ReplicationController>,
+            true,
+        );
+        reg(
+            "policy",
+            "poddisruptionbudgets",
+            decode_box::<PodDisruptionBudget>,
+            true,
+        );
+        reg(
+            "certificates.k8s.io",
+            "certificatesigningrequests",
+            decode_box::<CertificateSigningRequest>,
+            false,
+        );
         // Track 09 storage kinds (+ what the scheduler writes / watches).
         reg(
             "",
@@ -595,11 +666,17 @@ impl FakeServer {
         );
         reg(
             "storage.k8s.io",
+            "volumeattributesclasses",
+            decode_box::<VolumeAttributesClass>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
             "csistoragecapacities",
             decode_generic,
             true,
         );
-        reg("", "events", decode_generic, true);
+        reg("", "events", decode_box::<Event>, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
@@ -621,7 +698,10 @@ impl FakeServer {
             write_hooks: Arc::default(),
             list_delays: Arc::default(),
             hang_gets: Arc::default(),
+            get_faults: Arc::default(),
             hung_gets: Arc::default(),
+            hang_creates: Arc::default(),
+            hung_creates: Arc::default(),
             collection_deletes: Arc::default(),
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
@@ -633,10 +713,12 @@ impl FakeServer {
             named_create_faults: Arc::default(),
             paused_get_responses: Arc::default(),
             get_log: Arc::default(),
+            reader_users: Arc::default(),
             lost_deletes: Arc::default(),
             node_reports: Arc::default(),
             named_delete_faults: Arc::default(),
             delete_log: Arc::default(),
+            scales: Arc::default(),
         };
         server.create_now(Node {
             metadata: ObjectMeta {
@@ -646,6 +728,23 @@ impl FakeServer {
             ..Node::default()
         });
         server
+    }
+
+    /// Serves `GET .../<resource>/<name>/scale` for any (even unregistered,
+    /// custom) resource as an `autoscaling/v1` `Scale`.
+    pub(crate) fn set_scale(
+        &self,
+        group: &str,
+        resource: &str,
+        ns: &str,
+        name: &str,
+        uid: &str,
+        replicas: i32,
+    ) {
+        self.scales.lock().unwrap().insert(
+            format!("{}/{ns}/{name}", gvr_key(group, resource)),
+            (uid.to_owned(), replicas),
+        );
     }
 
     fn with_kind<R>(&self, group: &str, resource: &str, f: impl FnOnce(&mut KindStore) -> R) -> R {
@@ -1082,6 +1181,11 @@ impl FakeServer {
 
     async fn park_create(&self, collection: &CollectionRef) {
         let key = Self::kind_key(&collection.gvr);
+        let hang = self.hang_creates.lock().unwrap().contains(&key);
+        if hang {
+            self.hung_creates.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         let parked = {
             let mut p = self.paused_creates.lock().unwrap();
             p.iter()
@@ -1266,12 +1370,37 @@ impl FakeServer {
             .push((gvr_key(group, resource), d));
     }
 
+    /// Every GET of `group/resource` `name` answers `500 InternalError`
+    /// until [`Self::clear_get_faults`]; the returned counter counts them.
+    pub(crate) fn fail_gets_of(&self, group: &str, resource: &str, name: &str) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        self.get_faults.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            Arc::clone(&hits),
+        ));
+        hits
+    }
+
+    /// Removes every [`Self::fail_gets_of`] fault.
+    pub(crate) fn clear_get_faults(&self) {
+        self.get_faults.lock().unwrap().clear();
+    }
+
     /// GETs of `group/resource` `name` never return (a wedged read).
     pub(crate) fn hang_get(&self, group: &str, resource: &str, name: &str) {
         self.hang_gets
             .lock()
             .unwrap()
             .push((gvr_key(group, resource), name.to_owned()));
+    }
+
+    /// CREATEs of `group/resource` stay pending indefinitely (`std::future::pending()`).
+    pub(crate) fn hang_creates(&self, group: &str, resource: &str) {
+        self.hang_creates
+            .lock()
+            .unwrap()
+            .push(gvr_key(group, resource));
     }
 
     /// Stops serving the kind (e.g. its CRD was deleted): its objects are
@@ -1487,6 +1616,25 @@ impl FakeServer {
         pod.spec.node_name.clone_from(&binding.0.target.name);
         let out = self.update_now(pod);
         Ok(RawObject::from_body(encode_kube(&Kube::new(out))))
+    }
+
+    /// Synchronous RV-checked typed update (`Err` on conflict).
+    pub(crate) fn try_update_now<T: ApiKind>(&self, obj: T) -> Result<T, ClientError>
+    where
+        Kube<T>: Obj,
+    {
+        let target = ObjectRef::new(
+            Kube::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            obj.meta().name.clone(),
+        );
+        let incoming: Box<dyn Obj> = Box::new(Kube::new(obj));
+        let raw = plain(self.do_update(&target, incoming, None, true, None))?;
+        Ok(Kube::<T>::decode(&raw.body).unwrap().0)
     }
 
     pub(crate) fn update_now<T: ApiKind>(&self, obj: T) -> T
@@ -1773,7 +1921,13 @@ impl FakeServer {
             pod.status.pod_ip.clone_from(&ip);
             pod.status.pod_ips = vec![PodIP { ip }];
             if pod.spec.node_name.is_empty() {
-                FAKE_NODE.clone_into(&mut pod.spec.node_name);
+                // Instant scheduler: a DaemonSet pod goes to its
+                // `metadata.name` affinity target, everything else to
+                // the fake node.
+                let node = rk_controller_manager::workloads::daemonset::target_node(pod)
+                    .unwrap_or(FAKE_NODE)
+                    .to_owned();
+                pod.spec.node_name = node;
             }
             pod.status.start_time = Some(t);
             pod.status.conditions = vec![PodCondition {
@@ -1984,6 +2138,35 @@ impl FakeServer {
                 incoming
             }
             Some(Subresource::Status) => {
+                // Match upstream `deploymentStatusStrategy.PrepareForUpdate`
+                // (`pkg/registry/apps/deployment/strategy.go:159-177`):
+                // `/status` keeps the stored `spec` and `metadata.labels` (plus
+                // immutable server-owned metadata without bumping `generation`),
+                // while accepting status and metadata changes such as
+                // `metadata.annotations` and `metadata.finalizers`.
+                if let (Some(dst), Some(src)) = (
+                    incoming.as_any_mut().downcast_mut::<Kube<Deployment>>(),
+                    old.as_any().downcast_ref::<Kube<Deployment>>(),
+                ) {
+                    dst.0.spec.clone_from(&src.0.spec);
+                    dst.0.metadata.labels.clone_from(&src.0.metadata.labels);
+                    dst.0.metadata.uid.clone_from(&src.0.metadata.uid);
+                    dst.0
+                        .metadata
+                        .namespace
+                        .clone_from(&src.0.metadata.namespace);
+                    dst.0.metadata.name.clone_from(&src.0.metadata.name);
+                    dst.0.metadata.creation_timestamp = src.0.metadata.creation_timestamp;
+                    dst.0.metadata.deletion_timestamp = src.0.metadata.deletion_timestamp;
+                    dst.0.metadata.generation = src.0.metadata.generation;
+                    incoming
+                } else {
+                    let mut m = old.clone_box();
+                    m.take_status(incoming.as_ref());
+                    m
+                }
+            }
+            Some(Subresource::Custom(s)) if s == "approval" => {
                 let mut m = old.clone_box();
                 m.take_status(incoming.as_ref());
                 m
@@ -2474,6 +2657,21 @@ impl RkClient for FakeServer {
             .lock()
             .unwrap()
             .push((key.clone(), target.name.clone()));
+        let fault = self
+            .get_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, n, _)| *k == key && *n == target.name)
+            .map(|(_, _, hits)| Arc::clone(hits));
+        if let Some(hits) = fault {
+            hits.fetch_add(1, Ordering::SeqCst);
+            return Err(status_err(
+                500,
+                "InternalError",
+                "injected get failure".to_owned(),
+            ));
+        }
         let held = {
             let mut p = self.paused_get_responses.lock().unwrap();
             p.iter()
@@ -2493,10 +2691,14 @@ impl RkClient for FakeServer {
 
     async fn list(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         let key = Self::kind_key(&collection.gvr);
         let paused = {
             let mut p = self.paused_lists.lock().unwrap();
@@ -2577,10 +2779,14 @@ impl RkClient for FakeServer {
 
     async fn watch(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
     ) -> Result<Self::Watch, ClientError> {
+        self.reader_users
+            .lock()
+            .unwrap()
+            .insert(ctx.caller_identity().username.clone());
         self.do_watch(collection, opts)
     }
 
@@ -2593,6 +2799,23 @@ impl RkClient for FakeServer {
     ) -> Result<RawObject, ClientError> {
         match subresource {
             Subresource::Status => RkClient::get(self, ctx, target, opts).await,
+            Subresource::Scale => {
+                let ns = scope_ns(&target.namespace).unwrap_or_default();
+                let key = format!(
+                    "{}/{ns}/{}",
+                    gvr_key(&target.gvr.group, &target.gvr.resource),
+                    target.name
+                );
+                let Some((uid, replicas)) = self.scales.lock().unwrap().get(&key).cloned() else {
+                    return Err(not_found(&target.name));
+                };
+                let mut scale = rk_api_autoscaling::Scale::default();
+                scale.metadata.name.clone_from(&target.name);
+                scale.metadata.namespace = ns;
+                scale.metadata.uid = uid;
+                scale.spec.replicas = replicas;
+                Ok(RawObject::from_body(encode_kube(&Kube::new(scale))))
+            }
             _ => Err(status_err(
                 405,
                 "MethodNotAllowed",

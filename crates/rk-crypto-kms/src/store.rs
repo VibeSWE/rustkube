@@ -791,6 +791,10 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         self.inner.current_revision()
     }
 
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+
     fn compacted_revision(&self) -> Revision {
         self.inner.compacted_revision()
     }
@@ -843,6 +847,40 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
 
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
         self.watch_list_typed(prefix)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self.inner.subscribe_prefixes(prefixes, from_rev)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self.inner.watch_list_prefixes(prefixes)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        Ok(EncryptedWatch {
+            inner: self
+                .inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)?,
+            cell: Arc::clone(&self.cell),
+            pending: None,
+        })
     }
 }
 
@@ -924,6 +962,23 @@ impl<W: WatchCursor> WatchCursor for EncryptedWatch<W> {
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         self.poll_event_typed(cx)
             .map_err(EncStoreError::into_store_error)
+    }
+
+    /// The inner cursor's last event is the one delivered (a retried event is
+    /// re-delivered unchanged), so its end-of-revision signal applies as is.
+    fn rev_has_more(&self) -> bool {
+        self.inner.rev_has_more()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.inner.confirmed_progress(store_progress)
     }
 }
 

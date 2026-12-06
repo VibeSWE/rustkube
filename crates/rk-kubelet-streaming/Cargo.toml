@@ -8,7 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 # Tier 2 subsystem service (`cargo xtask dep-lint`): Tier-0/1 libraries only
-# (`rk-stream` framing, `rk-authn` / `rk-authz` policy, `rk-metrics` encoder). The
+# (`rk-stream` framing, `rk-authn` / `rk-authz` policy, `rk-metrics` encoder, the
+# `rk-crilog` rotated-log naming contract it shares with the runtime's writer). The
 # container runtime is reached exclusively through the `StreamingBackend` seam or the
 # `SCM_RIGHTS` helper socket (`scm`), never by linking a Tier-3 runtime crate.
 [dependencies]
@@ -20,6 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rk-authn.workspace = true
 rk-authz.workspace = true
 rk-client-api.workspace = true
+rk-crilog.workspace = true
 rk-metrics.workspace = true
 rk-stream.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "pipe", "pty", "termios", "thread"] }
@@ -38,5 +40,76 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 name = "suite"
 path = "tests/suite/main.rs"
 
-[lints]
-workspace = true
+# Lints mirror `[workspace.lints]` verbatim (Cargo cannot partially override
+# `workspace = true`).
+[lints.rust]
+# ONLY deviation from `[workspace.lints]`: `deny` (not `forbid`) so the single
+# audited `sys` module can `#[allow(unsafe_code)]` Linux `fcntl(F_SETLEASE)` to
+# establish writer completion before switching rotated log generations (`src/sys.rs`).
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
+
+disallowed_methods = "deny"
+unwrap_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"

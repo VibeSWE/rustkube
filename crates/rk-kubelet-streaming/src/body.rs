@@ -1,9 +1,9 @@
 //! Compact HTTP response body (static buffer or bounded streaming channel) and status
 //! response builders.
 
-use core::convert::Infallible;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::io;
 
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
@@ -19,8 +19,8 @@ use crate::route::{AllowedMethods, RouteError};
 pub(crate) enum ResBody {
     /// Complete payload (taken on first poll; `None` for empty bodies).
     Full(Option<Bytes>),
-    /// Streaming payload with bounded channel backpressure.
-    Stream(mpsc::Receiver<Bytes>),
+    /// Streaming payload with bounded channel backpressure and explicit stream error propagation.
+    Stream(mpsc::Receiver<io::Result<Bytes>>),
 }
 
 impl ResBody {
@@ -37,22 +37,24 @@ impl ResBody {
         }
     }
 
-    pub(crate) const fn stream(rx: mpsc::Receiver<Bytes>) -> Self {
+    pub(crate) const fn stream(rx: mpsc::Receiver<io::Result<Bytes>>) -> Self {
         Self::Stream(rx)
     }
 }
 
 impl Body for ResBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         match self.get_mut() {
             Self::Full(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
-            Self::Stream(rx) => rx.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b)))),
+            Self::Stream(rx) => rx
+                .poll_recv(cx)
+                .map(|opt| opt.map(|res| res.map(Frame::data))),
         }
     }
 
@@ -107,7 +109,7 @@ pub(crate) fn bytes_with_type(
 pub(crate) fn stream(
     status: StatusCode,
     content_type: &'static str,
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<io::Result<Bytes>>,
 ) -> Response<ResBody> {
     let mut resp = Response::new(ResBody::stream(rx));
     *resp.status_mut() = status;

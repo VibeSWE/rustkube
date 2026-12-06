@@ -667,6 +667,89 @@ fn utf8_impersonation_header_values_are_accepted() {
     });
 }
 
+/// P1-2 / P2-2 hardening on `rk_apiserver::ApiServer`:
+/// - Non-UTF-8 and duplicate `Authorization` headers fail closed with `401`
+///   even when the configured `AuthenticatorChain` enables anonymous fallback.
+/// - Non-UTF-8 `Impersonate-*` headers do not mask a `401` authentication failure.
+#[test]
+fn authorization_header_malformed_and_duplicate_fail_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn send_raw(addr: SocketAddr, req: &[u8]) -> (u16, String) {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(req).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(T, tcp.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let code = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    rt().block_on(async {
+        let api = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let authn = ChainAuthenticator::new(
+            rk_authn::AuthenticatorChain::new().with_allow_anonymous(true),
+            Arc::clone(&api) as Arc<dyn rk_apiserver::BoundObjectSource>,
+        );
+        let srv = ApiServer::new(api)
+            .with_authenticator(authn)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Uncredentialed GET /version -> 200 (anonymous allowed).
+        let (ok_code, ok_text) = send_raw(
+            addr,
+            format!("GET /version HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(ok_code, 200, "{ok_text}");
+
+        // Non-UTF-8 Authorization header -> 401 (never dropped to None / anonymous).
+        let mut non_utf8_auth =
+            format!("GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
+        non_utf8_auth.extend_from_slice(b"\xff\xfe\r\nconnection: close\r\n\r\n");
+        let (code, text) = send_raw(addr, &non_utf8_auth).await;
+        assert_eq!(
+            code, 401,
+            "non-UTF-8 Authorization must return 401: {text}"
+        );
+
+        // Duplicate Authorization headers -> 401 (never picks first header silently).
+        let dup_auth = format!(
+            "GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer first\r\nauthorization: Bearer second\r\nconnection: close\r\n\r\n"
+        );
+        let (code, text) = send_raw(addr, dup_auth.as_bytes()).await;
+        assert_eq!(
+            code, 401,
+            "duplicate Authorization headers must return 401: {text}"
+        );
+
+        // Non-UTF-8 Impersonate-* + bad bearer -> 401 (never masks 401 with 400).
+        let mut imp_and_bad_auth = format!(
+            "GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer bad\r\nimpersonate-user: "
+        )
+        .into_bytes();
+        imp_and_bad_auth.extend_from_slice(b"\xff\xfe\r\nconnection: close\r\n\r\n");
+        let (code, text) = send_raw(addr, &imp_and_bad_auth).await;
+        assert_eq!(
+            code, 401,
+            "non-UTF-8 Impersonate-* must not mask 401: {text}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
 /// Token authenticator for live HTTP APF tests (`admin-token` -> `system:masters`
 /// exempt; `bob-token` -> regular authenticated user `bob`).
 struct ApfTestAuthn;
@@ -2369,6 +2452,228 @@ fn unsatisfiable_accept_encoding_rejects_before_mutating() {
             .collect();
         by_name.sort_unstable();
         assert_eq!(by_name, [("keep-a", "orig-a"), ("keep-b", "orig-b")]);
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn w3_future_rv_watch_http_timeout_and_watchlist_error() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Regular watch from a far-future RV returns HTTP 200 (not 504),
+        // stays open for timeoutSeconds=1, and closes with an empty body.
+        let started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion=999999999999999999&timeoutSeconds=1"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(body.is_empty(), "expected empty body, got {body:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "watch closed too early ({:?})",
+            started.elapsed()
+        );
+
+        // 2. Regular watch from a near-future RV wakes and delivers once writes pass it.
+        let (code, seed) = c.json("POST", CMS, &cm("seed")).await;
+        assert_eq!(code, 201, "{seed}");
+        let cur: u64 = seed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = cur + 2;
+        let mut resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion={target}&timeoutSeconds=5"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(c.json("POST", CMS, &cm("skip-1")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("skip-2")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("deliver-3")).await.0, 201);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert_eq!(ev[0]["type"], "ADDED");
+        assert_eq!(ev[0]["object"]["metadata"]["name"], "deliver-3");
+        drop(resp);
+
+        // 3. WatchList (`sendInitialEvents=true`) from a far-future RV returns
+        // HTTP 200, waits ~3s, then emits a watch ERROR event with code 504.
+        let wl_started = std::time::Instant::now();
+        let mut resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=6"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert!(
+            wl_started.elapsed() >= Duration::from_secs(2),
+            "WatchList failed too early ({:?})",
+            wl_started.elapsed()
+        );
+        assert_eq!(ev[0]["type"], "ERROR", "{ev:?}");
+        assert_eq!(ev[0]["object"]["code"], 504, "{ev:?}");
+        assert_eq!(ev[0]["object"]["reason"], "Timeout", "{ev:?}");
+        assert_eq!(
+            ev[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{ev:?}"
+        );
+
+        // 4. P1-7: WatchList with unreachable future RV and short timeoutSeconds=1
+        // must still deliver the 504 ResourceVersionTooLarge watch ERROR frame
+        // instead of closing with an empty body before WaitFresh resolves.
+        let short_started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=1"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(
+            short_started.elapsed() >= Duration::from_secs(2),
+            "WatchList with timeoutSeconds=1 closed too early ({:?})",
+            short_started.elapsed()
+        );
+        let text = String::from_utf8_lossy(&body);
+        let evs: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(evs.len(), 1, "expected 504 ERROR frame, got {text:?}");
+        assert_eq!(evs[0]["type"], "ERROR", "{evs:?}");
+        assert_eq!(evs[0]["object"]["code"], 504, "{evs:?}");
+        assert_eq!(
+            evs[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{evs:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// R3 P1-1 (HTTP pump): a future-RV WatchList with `timeoutSeconds=i64::MAX`
+/// must not overflow `Instant::now() + timeout` when WaitFresh resolves (either
+/// delivering its `504 ResourceVersionTooLarge` frame or catching up and
+/// streaming its initial-events-end bookmark).
+#[test]
+fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Reachable future RV + timeoutSeconds=i64::MAX catches up and
+        // rearms the watch timeout without panicking.
+        let (code, seed) = c.json("POST", CMS, &cm("max-timeout-seed")).await;
+        assert_eq!(code, 201, "{seed}");
+        let cur: u64 = seed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = cur + 1;
+        let mut resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds={}",
+                    i64::MAX
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(c.json("POST", CMS, &cm("max-timeout-bump")).await.0, 201);
+        let mut buf = Vec::new();
+        let evs = read_events(resp.body_mut(), &mut buf, 3).await;
+        assert!(
+            evs.iter().any(|e| {
+                e["type"] == "BOOKMARK"
+                    && e["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+            }),
+            "expected initial-events-end bookmark without panic: {evs:?}"
+        );
+        drop(resp);
+
+        // 2. Unreachable future RV + timeoutSeconds=i64::MAX delivers clean 504.
+        let resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds={}",
+                    i64::MAX
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        let evs: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            evs.len(),
+            1,
+            "expected 504 ERROR frame on timeoutSeconds=i64::MAX, got {text:?}"
+        );
+        assert_eq!(evs[0]["type"], "ERROR", "{evs:?}");
+        assert_eq!(evs[0]["object"]["code"], 504, "{evs:?}");
+        assert_eq!(
+            evs[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{evs:?}"
+        );
 
         srv.shutdown().await;
     });

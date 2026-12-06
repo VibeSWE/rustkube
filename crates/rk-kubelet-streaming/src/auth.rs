@@ -71,6 +71,16 @@ pub trait KubeletAuthenticator: Send + Sync + 'static {
     /// # Errors
     /// Human-readable reason (returned in the `401` body; never include secrets).
     fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String>;
+
+    /// Async authentication hook (e.g. for live bound-object JWT token review).
+    /// Defaults to calling [`Self::authenticate`].
+    fn authenticate_async<'a>(
+        &'a self,
+        creds: &'a Credentials<'a>,
+    ) -> crate::backend::BoxFuture<'a, Result<Identity, String>> {
+        let res = self.authenticate(creds);
+        Box::pin(async move { res })
+    }
 }
 
 /// [`KubeletAuthenticator`] backed by [`rk_authn::AuthenticatorChain`] (X.509 mTLS +

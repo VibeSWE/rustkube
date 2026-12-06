@@ -270,13 +270,13 @@ proptest! {
     }
 
     #[test]
-    fn json_patch_copy_bombs_stay_bounded(n in 1usize..80, blob in 1usize..2048) {
-        let original = doc(&format!(r#"{{"a":"{}"}}"#, "z".repeat(blob)));
-        let ops: Vec<&str> = (0..n).map(|i| if i % 2 == 0 {
-            r#"{"op":"copy","from":"","path":"/l"}"#
-        } else {
-            r#"{"op":"copy","from":"/l","path":"/r"}"#
-        }).collect();
+    fn json_patch_copy_bombs_stay_bounded(n in 1usize..40, blob in 1usize..2048) {
+        let original = doc(&format!(r#"{{"a":"{}","l":[]}}"#, "z".repeat(blob)));
+        let mut ops = vec![r#"{"op":"copy","from":"/a","path":"/l/-"}"#];
+        ops.extend(std::iter::repeat_n(
+            r#"{"op":"copy","from":"/l","path":"/l/-"}"#,
+            n,
+        ));
         let patch = format!("[{}]", ops.join(","));
         let limits = PatchLimits { max_copy_bytes: 256 * 1024, ..PatchLimits::default() };
         match apply_patch_with_limits(PatchKind::JsonPatch, &original, patch.as_bytes(), None, &limits) {

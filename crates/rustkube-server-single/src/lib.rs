@@ -2,11 +2,17 @@
 //!
 //! Wires `rk-apiserver` (backed by durable `rk-raft-store` or ephemeral
 //! in-memory storage), persistent ECDSA P-256 PKI + atomic `admin.kubeconfig`,
-//! full `AuthenticatorChain` (mTLS X.509 + SA JWT + bootstrap tokens, anonymous
-//! denied), live `rk-authz` RBAC + node-scoped `AuthorizerChain`, compiled-in
+//! full `AuthenticatorChain` (mTLS X.509 + SA JWT + bootstrap tokens +
+//! configurable `system:anonymous`), live `rk-authz` RBAC + node-scoped `AuthorizerChain`, compiled-in
 //! `rk-admission` plugins, complete request-outcome in-process audit sink,
 //! idempotent cluster bootstrap, `rk-scheduler`, and `rk-kubelet` inside one
 //! process over the authenticated `RkClient` `AuditingLoopback` transport.
+//!
+//! Container logs (`kubectl logs [-f]`, `pods/log`) are served the upstream
+//! way: the HTTPS API authorizes the request and relays it to the node's
+//! kubelet HTTPS endpoint (`rk-kubelet-streaming`, started with the kubelet),
+//! which follows the runtime's CRI log files. `pods/log` is the only connect
+//! subresource served and listed in discovery (`kubelet_api` module docs).
 //!
 //! Every `Loopback` write — from bootstrap (`system:rk-bootstrap`), RBAC syncer
 //! (`system:rk-rbac-syncer`), controllers (`system:controller:node-controller`,
@@ -27,28 +33,37 @@
     )
 )]
 
+mod addons;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod controllers;
+pub mod csi;
 pub mod error;
 mod https;
+mod kubelet_api;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod node_graph;
+pub mod node_role;
 pub mod pki;
+#[cfg(target_os = "linux")]
+mod proxy_owner;
+pub mod rbac_migration;
 pub mod server;
+pub mod storage_protection;
 
 pub use audit::{
     AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
 };
 pub use config::{
-    APISERVER_SERVICE_RANGE, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
-    DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_METRICS_BIND_ADDR, DEFAULT_NODE_NAME,
-    DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR,
-    DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode,
-    WalSync, WalTuning,
+    APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
+    DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
+    DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET,
+    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, ManagedRuntime, RuntimeMode,
+    ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
 pub use pki::ClusterPki;

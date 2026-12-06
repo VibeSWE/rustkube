@@ -1195,3 +1195,342 @@ fn any_repeated_small_overwrites_zero_scratch_allocs() {
         );
     }
 }
+
+/// Regression (P1-9): warmed `decode_json_into` on nested inline structs
+/// (`NamedRuleWithOperations` -> `RuleWithOperations` -> `Rule`) and on a
+/// 10-sibling inline struct exceeding `Seen`'s 8 direct inline bitsets must
+/// perform **0 heap allocations** (zero allocations for `Reader::path` and
+/// `Seen::inline` overflow).
+#[test]
+fn decode_json_into_nested_inline_is_zero_alloc() {
+    use rk_api_admissionregistration::{NamedRuleWithOperations, Rule, RuleWithOperations};
+    use rk_api_meta::schema::{
+        FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, Message, NO_FIELD, NO_MSG, Schema,
+        Shape, Value, ValueVisitor, ValueVisitorMut,
+    };
+    use rk_wire::url::FieldValidation;
+    use rk_wire::{DecodeOptions, json::decode_json_into};
+
+    let strict = DecodeOptions::with_validation(FieldValidation::Strict);
+    let mut warnings = Vec::new();
+
+    // 1. `{"scope":null}` on `NamedRuleWithOperations` (previously allocated once for `Reader::path`).
+    let mut rule = NamedRuleWithOperations::default();
+    assert_steady_state_zero_allocs(
+        "decode_json_into(NamedRuleWithOperations {scope:null})",
+        || {
+            warnings.clear();
+            decode_json_into(br#"{"scope":null}"#, &strict, &mut rule, &mut warnings).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(rule.rule_with_operations.rule.scope, None);
+        },
+    );
+
+    // 2. Full nested inline payload (direct + depth-1 inline + depth-2 inline) into warmed struct,
+    //    with POPULATED repeated strings in EVERY repeated field (operations, apiGroups,
+    //    apiVersions, resources, resourceNames) plus scope.
+    let mut warmed = NamedRuleWithOperations {
+        resource_names: vec![String::with_capacity(32)],
+        rule_with_operations: RuleWithOperations {
+            operations: vec![String::with_capacity(32)],
+            rule: Rule {
+                api_groups: vec![String::with_capacity(32)],
+                api_versions: vec![String::with_capacity(32)],
+                resources: vec![String::with_capacity(32)],
+                scope: Some(String::with_capacity(32)),
+            },
+        },
+    };
+    let full_payload_1 = br#"{"resourceNames":["target-a"],"operations":["CREATE"],"apiGroups":["apps"],"apiVersions":["v1"],"resources":["deployments"],"scope":"Namespaced"}"#;
+    let full_payload_2 = br#"{"resourceNames":["target-b"],"operations":["UPDATE"],"apiGroups":["batch"],"apiVersions":["v1"],"resources":["jobs"],"scope":"Cluster"}"#;
+    // Warm with first populated payload (fits inside pre-warmed capacities).
+    warnings.clear();
+    decode_json_into(full_payload_1, &strict, &mut warmed, &mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(warmed.resource_names, vec!["target-a"]);
+    assert_eq!(warmed.rule_with_operations.operations, vec!["CREATE"]);
+    assert_eq!(warmed.rule_with_operations.rule.api_groups, vec!["apps"]);
+    assert_eq!(warmed.rule_with_operations.rule.api_versions, vec!["v1"]);
+    assert_eq!(
+        warmed.rule_with_operations.rule.resources,
+        vec!["deployments"]
+    );
+    assert_eq!(
+        warmed.rule_with_operations.rule.scope.as_deref(),
+        Some("Namespaced")
+    );
+
+    // Second populated decode into the warmed struct MUST perform 0 heap allocations.
+    assert_steady_state_zero_allocs(
+        "decode_json_into(NamedRuleWithOperations populated repeated fields)",
+        || {
+            warnings.clear();
+            decode_json_into(full_payload_2, &strict, &mut warmed, &mut warnings).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(warmed.resource_names.as_slice(), ["target-b"]);
+            assert_eq!(
+                warmed.rule_with_operations.operations.as_slice(),
+                ["UPDATE"]
+            );
+            assert_eq!(
+                warmed.rule_with_operations.rule.api_groups.as_slice(),
+                ["batch"]
+            );
+            assert_eq!(
+                warmed.rule_with_operations.rule.api_versions.as_slice(),
+                ["v1"]
+            );
+            assert_eq!(
+                warmed.rule_with_operations.rule.resources.as_slice(),
+                ["jobs"]
+            );
+            assert_eq!(
+                warmed.rule_with_operations.rule.scope.as_deref(),
+                Some("Cluster")
+            );
+        },
+    );
+
+    // Verify `ResetForReuse` clears reused element storage on `[null]` with 0 allocations.
+    assert_steady_state_zero_allocs(
+        "decode_json_into(NamedRuleWithOperations null repeated element)",
+        || {
+            warnings.clear();
+            decode_json_into(
+                br#"{"operations":[null]}"#,
+                &strict,
+                &mut warmed,
+                &mut warnings,
+            )
+            .unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(warmed.rule_with_operations.operations.as_slice(), [""]);
+        },
+    );
+
+    // Restore `operations` to `["CREATE"]` with 0 allocations, then verify
+    // transactional error preservation: type error, budget error, AND delimiter
+    // error MUST leave `operations == ["CREATE"]` completely unchanged.
+    assert_steady_state_zero_allocs(
+        "decode_json_into(NamedRuleWithOperations restore CREATE)",
+        || {
+            warnings.clear();
+            decode_json_into(
+                br#"{"operations":["CREATE"]}"#,
+                &strict,
+                &mut warmed,
+                &mut warnings,
+            )
+            .unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(
+                warmed.rule_with_operations.operations.as_slice(),
+                ["CREATE"]
+            );
+        },
+    );
+
+    let err_type = decode_json_into(
+        br#"{"operations":["PATCH", 123]}"#,
+        &strict,
+        &mut warmed,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err_type.kind(), rk_wire::WireErrorKind::Json);
+    assert!(
+        err_type.detail().contains("operations[1]"),
+        "expected exact element path in error: {err_type}"
+    );
+    assert_eq!(warmed.rule_with_operations.operations, vec!["CREATE"]);
+
+    let tight_budget = DecodeOptions {
+        max_elements: 1,
+        ..strict
+    };
+    let err_budget = decode_json_into(
+        br#"{"operations":["PATCH", "DELETE"]}"#,
+        &tight_budget,
+        &mut warmed,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err_budget.kind(), rk_wire::WireErrorKind::TooLarge);
+    assert_eq!(warmed.rule_with_operations.operations, vec!["CREATE"]);
+
+    let err_delim = decode_json_into(
+        br#"{"operations":["DELETE"] true}"#,
+        &strict,
+        &mut warmed,
+        &mut warnings,
+    )
+    .unwrap_err();
+    assert_eq!(err_delim.kind(), rk_wire::WireErrorKind::Json);
+    assert_eq!(warmed.rule_with_operations.operations, vec!["CREATE"]);
+
+    // 3. Synthetic 10-sibling inline struct: exercises >4 siblings (P1-8) AND
+    //    `Seen::inline` overflow beyond 8 inline bitset buckets (P1-9) with 0 heap allocations.
+    macro_rules! def_leaf_inline {
+        ($ty:ident, $msg_id:expr, $field_name:literal) => {
+            #[derive(Clone, Debug, Default, PartialEq, Eq)]
+            struct $ty {
+                val: i32,
+            }
+            impl Value for $ty {
+                fn accept<V: ValueVisitor>(&self, v: &mut V) {
+                    v.message(self);
+                }
+                fn accept_mut<V: ValueVisitorMut>(&mut self, v: &mut V) {
+                    v.message(self);
+                }
+            }
+            impl Message for $ty {
+                const MSG: u16 = $msg_id;
+                const FIELD_COUNT: u8 = 1;
+                fn schema() -> Option<Schema> {
+                    static FIELDS: [FieldDesc; 1] = [FieldDesc::new(
+                        1,
+                        0,
+                        $field_name.len() as u8,
+                        Kind::I32,
+                        Shape::Value,
+                        NO_MSG,
+                        0,
+                    )];
+                    static PROTO_ORDER: [u8; 1] = [0];
+                    static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+                    Some(Schema {
+                        id: Self::MSG,
+                        name: stringify!($ty),
+                        fields: &FIELDS,
+                        proto_order: &PROTO_ORDER,
+                        tag_lut: &TAG_LUT,
+                        names: $field_name.as_bytes(),
+                        flags: 0,
+                    })
+                }
+                fn visit_field<V: FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+                    if idx == 0 {
+                        v.field(0, &self.val);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, v: &mut V) -> bool {
+                    if idx == 0 {
+                        v.field(0, &mut self.val);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+    }
+
+    def_leaf_inline!(Sib0, 0xfef0, "s0");
+    def_leaf_inline!(Sib1, 0xfef1, "s1");
+    def_leaf_inline!(Sib2, 0xfef2, "s2");
+    def_leaf_inline!(Sib3, 0xfef3, "s3");
+    def_leaf_inline!(Sib4, 0xfef4, "s4");
+    def_leaf_inline!(Sib5, 0xfef5, "s5");
+    def_leaf_inline!(Sib6, 0xfef6, "s6");
+    def_leaf_inline!(Sib7, 0xfef7, "s7");
+    def_leaf_inline!(Sib8, 0xfef8, "s8");
+    def_leaf_inline!(Sib9, 0xfef9, "s9");
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct TenSiblingInline {
+        a0: Sib0,
+        a1: Sib1,
+        a2: Sib2,
+        a3: Sib3,
+        a4: Sib4,
+        a5: Sib5,
+        a6: Sib6,
+        a7: Sib7,
+        a8: Sib8,
+        a9: Sib9,
+    }
+    impl Value for TenSiblingInline {
+        fn accept<V: ValueVisitor>(&self, v: &mut V) {
+            v.message(self);
+        }
+        fn accept_mut<V: ValueVisitorMut>(&mut self, v: &mut V) {
+            v.message(self);
+        }
+    }
+    impl Message for TenSiblingInline {
+        const MSG: u16 = 0xfefa;
+        const FIELD_COUNT: u8 = 10;
+        fn schema() -> Option<Schema> {
+            static FIELDS: [FieldDesc; 10] = [
+                FieldDesc::new(1, 0, 0, Kind::Msg, Shape::Value, Sib0::MSG, INLINE),
+                FieldDesc::new(2, 0, 0, Kind::Msg, Shape::Value, Sib1::MSG, INLINE),
+                FieldDesc::new(3, 0, 0, Kind::Msg, Shape::Value, Sib2::MSG, INLINE),
+                FieldDesc::new(4, 0, 0, Kind::Msg, Shape::Value, Sib3::MSG, INLINE),
+                FieldDesc::new(5, 0, 0, Kind::Msg, Shape::Value, Sib4::MSG, INLINE),
+                FieldDesc::new(6, 0, 0, Kind::Msg, Shape::Value, Sib5::MSG, INLINE),
+                FieldDesc::new(7, 0, 0, Kind::Msg, Shape::Value, Sib6::MSG, INLINE),
+                FieldDesc::new(8, 0, 0, Kind::Msg, Shape::Value, Sib7::MSG, INLINE),
+                FieldDesc::new(9, 0, 0, Kind::Msg, Shape::Value, Sib8::MSG, INLINE),
+                FieldDesc::new(10, 0, 0, Kind::Msg, Shape::Value, Sib9::MSG, INLINE),
+            ];
+            static PROTO_ORDER: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            static TAG_LUT: [u8; 11] = [NO_FIELD, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            Some(Schema {
+                id: Self::MSG,
+                name: "TenSiblingInline",
+                fields: &FIELDS,
+                proto_order: &PROTO_ORDER,
+                tag_lut: &TAG_LUT,
+                names: b"",
+                flags: 0,
+            })
+        }
+        fn visit_field<V: FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+            match idx {
+                0 => v.field(0, &self.a0),
+                1 => v.field(1, &self.a1),
+                2 => v.field(2, &self.a2),
+                3 => v.field(3, &self.a3),
+                4 => v.field(4, &self.a4),
+                5 => v.field(5, &self.a5),
+                6 => v.field(6, &self.a6),
+                7 => v.field(7, &self.a7),
+                8 => v.field(8, &self.a8),
+                9 => v.field(9, &self.a9),
+                _ => return false,
+            }
+            true
+        }
+        fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, v: &mut V) -> bool {
+            match idx {
+                0 => v.field(0, &mut self.a0),
+                1 => v.field(1, &mut self.a1),
+                2 => v.field(2, &mut self.a2),
+                3 => v.field(3, &mut self.a3),
+                4 => v.field(4, &mut self.a4),
+                5 => v.field(5, &mut self.a5),
+                6 => v.field(6, &mut self.a6),
+                7 => v.field(7, &mut self.a7),
+                8 => v.field(8, &mut self.a8),
+                9 => v.field(9, &mut self.a9),
+                _ => return false,
+            }
+            true
+        }
+    }
+
+    let mut ten = TenSiblingInline::default();
+    let ten_json = br#"{"s0":1,"s1":2,"s2":3,"s3":4,"s4":5,"s5":6,"s6":7,"s7":8,"s8":9,"s9":10}"#;
+    assert_steady_state_zero_allocs("decode_json_into(TenSiblingInline overflow)", || {
+        warnings.clear();
+        decode_json_into(ten_json, &strict, &mut ten, &mut warnings).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(ten.a0.val, 1);
+        assert_eq!(ten.a4.val, 5);
+        assert_eq!(ten.a9.val, 10);
+    });
+}

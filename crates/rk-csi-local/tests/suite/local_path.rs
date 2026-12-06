@@ -1,0 +1,451 @@
+//! In-place `rancher.io/local-path` adoption.
+
+use std::collections::BTreeMap;
+
+use rk_api_core::{HostPathVolumeSource, PersistentVolume};
+use rk_csi_local::local_path::{
+    CTX_ORIGIN, CTX_PATH, LOCAL_PATH_PROVISIONER, PARAM_PVC_NAME, PARAM_PVC_NAMESPACE,
+    PROVISIONED_BY_ANNOTATION, migrate_pv,
+};
+use rk_csi_local::proto::{CreateSnapshotRequest, DeleteVolumeRequest};
+use rk_csi_local::{AdoptedDeletePolicy, CloneMethod, DRIVER_NAME, InodeId, LocalDriver, Origin};
+use rk_csi_node::Code;
+use rk_csi_node::csi::{NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
+
+use crate::common::{
+    MIB, create_req, fingerprint, ino, local_path_dir, portable, portable_config, publish_req,
+    stage_req,
+};
+
+pub(crate) fn local_path_pv(name: &str, path: &str, node: &str) -> PersistentVolume {
+    let mut pv = PersistentVolume::default();
+    pv.metadata.name = name.to_owned();
+    pv.metadata.annotations = Some(BTreeMap::from([(
+        PROVISIONED_BY_ANNOTATION.to_owned(),
+        LOCAL_PATH_PROVISIONER.to_owned(),
+    )]));
+    pv.spec.storage_class_name = "local-path".to_owned();
+    pv.spec.persistent_volume_source.host_path = Some(Box::new(HostPathVolumeSource {
+        path: path.to_owned(),
+        type_: Some("DirectoryOrCreate".to_owned()),
+    }));
+    pv.spec.capacity = Some(BTreeMap::from([(
+        "storage".to_owned(),
+        rk_api_meta::Quantity::parse("2Gi").unwrap(),
+    )]));
+    let req = rk_api_core::NodeSelectorRequirement {
+        key: "kubernetes.io/hostname".into(),
+        operator: "In".into(),
+        values: vec![node.to_owned()],
+    };
+    let term = rk_api_core::NodeSelectorTerm {
+        match_expressions: vec![req],
+        ..Default::default()
+    };
+    let sel = rk_api_core::NodeSelector {
+        node_selector_terms: Some(vec![term]),
+    };
+    pv.spec.node_affinity = Some(Box::new(rk_api_core::VolumeNodeAffinity {
+        required: Some(Box::new(sel)),
+    }));
+    pv
+}
+
+#[test]
+fn migrated_local_path_pv_is_published_in_place_without_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-0b1f", "default", "data-web-0");
+    let before = fingerprint(&dir);
+    let dir_id = ino(&dir);
+
+    let pv = local_path_pv("pvc-0b1f", dir.to_str().unwrap(), "node-a");
+    let m = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
+    assert_eq!(m.volume_id, "pvc-0b1f");
+    assert_eq!(m.capacity_bytes, 2 << 30);
+    assert_eq!(m.node.as_deref(), Some("node-a"));
+    assert_eq!(m.dir.as_ref().unwrap().pvc_name, "data-web-0");
+    assert_eq!(m.csi.driver, DRIVER_NAME);
+    assert_eq!(m.csi.volume_handle, "pvc-0b1f");
+    let ctx = m.csi.volume_attributes.clone().unwrap();
+    assert_eq!(ctx.get(CTX_PATH).map(String::as_str), dir.to_str());
+    assert_eq!(ctx.get(CTX_ORIGIN).map(String::as_str), Some("local-path"));
+
+    // Kubelet flow: stage at the global path, publish at the pod target.
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    d.node_stage_volume(&stage_req("pvc-0b1f", &staging, &ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("pvc-0b1f", &staging, &target, &ctx))
+        .unwrap();
+    // Idempotent repeats.
+    d.node_stage_volume(&stage_req("pvc-0b1f", &staging, &ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("pvc-0b1f", &staging, &target, &ctx))
+        .unwrap();
+
+    // Zero copy: the pod sees the very inode local-path created.
+    assert_eq!(ino(&target), dir_id);
+    assert_eq!(ino(&staging), dir_id);
+    assert_eq!(ino(&target.join("db.sqlite")), ino(&dir.join("db.sqlite")));
+    assert_eq!(
+        std::fs::read(target.join("sub/notes.txt")).unwrap(),
+        b"hello from local-path"
+    );
+    let rec = d.volume("pvc-0b1f").unwrap();
+    assert_eq!(
+        rec.identity,
+        InodeId {
+            dev: dir_id.0,
+            ino: dir_id.1
+        }
+    );
+    assert!(
+        matches!(rec.origin, Origin::LocalPath { ref namespace, .. } if namespace == "default")
+    );
+    assert_eq!(rec.capacity_bytes, 2 << 30);
+    // Nothing was created under the driver's own storage.
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("storage/volumes"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // Writes through the publication land in the original directory.
+    std::fs::write(target.join("written-by-pod"), b"x").unwrap();
+    assert_eq!(std::fs::read(dir.join("written-by-pod")).unwrap(), b"x");
+    std::fs::remove_file(dir.join("written-by-pod")).unwrap();
+
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-0b1f".into(),
+        target_path: target.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-0b1f".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert!(std::fs::symlink_metadata(&target).is_err());
+    assert!(staging.is_dir() && std::fs::read_dir(&staging).unwrap().next().is_none());
+    // Every pre-existing entry is untouched: same inode, mtime and bytes.
+    assert_eq!(fingerprint(&dir), before);
+    assert_eq!(ino(&dir), dir_id);
+}
+
+#[test]
+fn create_volume_with_pvc_metadata_adopts_existing_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-77", "apps", "cache");
+    let before = fingerprint(&dir);
+    let mut req = create_req("pvc-77", MIB);
+    req.parameters = BTreeMap::from([
+        (PARAM_PVC_NAMESPACE.to_owned(), "apps".to_owned()),
+        (PARAM_PVC_NAME.to_owned(), "cache".to_owned()),
+    ]);
+    let v = d.create_volume(&req).unwrap().volume.unwrap();
+    assert_eq!(
+        v.volume_context.get(CTX_ORIGIN).map(String::as_str),
+        Some("local-path")
+    );
+    assert_eq!(
+        v.volume_context.get(CTX_PATH).map(String::as_str),
+        dir.to_str()
+    );
+    assert_eq!(d.create_volume(&req).unwrap().volume.unwrap(), v);
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("storage/volumes"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fingerprint(&dir), before);
+    // Adoption cannot be combined with a content source.
+    let mut bad = req.clone();
+    bad.name = "pvc-78".into();
+    std::fs::create_dir(lp.join("pvc-78_apps_cache")).unwrap();
+    bad.volume_content_source = Some(rk_csi_local::proto::VolumeContentSource::snapshot("s"));
+    assert_eq!(
+        d.create_volume(&bad).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    // No matching directory: a fresh volume is provisioned instead.
+    let mut fresh = req;
+    fresh.name = "pvc-79".into();
+    let v = d.create_volume(&fresh).unwrap().volume.unwrap();
+    assert_eq!(
+        v.volume_context.get(CTX_ORIGIN).map(String::as_str),
+        Some("provisioned")
+    );
+}
+
+#[test]
+fn adoption_is_confined_beneath_local_path_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let outside = tmp.path().join("outside-secret");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("shadow"), b"secret").unwrap();
+    let staging = tmp.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let ctx = |p: &str| {
+        BTreeMap::from([
+            (CTX_PATH.to_owned(), p.to_owned()),
+            (CTX_ORIGIN.to_owned(), "local-path".to_owned()),
+        ])
+    };
+    let try_stage = |id: &str, p: &str| {
+        d.node_stage_volume(&stage_req(id, &staging, &ctx(p)))
+            .unwrap_err()
+    };
+    // `..` is rejected lexically, before any syscall.
+    let e = try_stage("v1", &format!("{}/x/../../outside-secret", lp.display()));
+    assert_eq!(e.code(), Code::InvalidArgument, "{e}");
+    // Outside every root.
+    let e = try_stage("v2", outside.to_str().unwrap());
+    assert_eq!(e.code(), Code::PermissionDenied, "{e}");
+    // A symlink inside the root pointing out: refused (final O_NOFOLLOW) ...
+    std::os::unix::fs::symlink(&outside, lp.join("pvc-evil_default_x")).unwrap();
+    let e = try_stage("v3", lp.join("pvc-evil_default_x").to_str().unwrap());
+    assert!(
+        matches!(e.code(), Code::FailedPrecondition | Code::PermissionDenied),
+        "{e}"
+    );
+    // ... and escaping through an intermediate component is EXDEV.
+    std::os::unix::fs::symlink(&outside, lp.join("hop")).unwrap();
+    std::fs::create_dir(outside.join("pvc-x_default_y")).unwrap();
+    let e = try_stage("v4", lp.join("hop/pvc-x_default_y").to_str().unwrap());
+    assert_eq!(e.code(), Code::PermissionDenied, "{e}");
+    // Nothing got adopted or published.
+    assert!(d.volumes().is_empty());
+    assert!(staging.is_dir() && std::fs::read_dir(&staging).unwrap().next().is_none());
+    // The start-up scan skips the symlinked "PV directory" too.
+    assert!(d.adopt_all_local_path().unwrap().is_empty());
+    assert_eq!(std::fs::read(outside.join("shadow")).unwrap(), b"secret");
+}
+
+#[test]
+fn startup_scan_adopts_and_restart_keeps_adopted_volumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = portable_config(tmp.path());
+    c.adopt_local_path_on_start = true;
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let a = local_path_dir(&lp, "pvc-a", "ns1", "one");
+    let b = local_path_dir(&lp, "pvc-b", "ns2", "two");
+    std::fs::create_dir(lp.join("not-a-pv-dir")).unwrap();
+    let fa = fingerprint(&a);
+    let d = LocalDriver::open(c.clone()).unwrap();
+    assert_eq!(d.recovery_report().adopted, ["pvc-a", "pvc-b"]);
+    d.adopt_local_path("pvc-a", &a, 0).unwrap();
+    assert_eq!(
+        d.adopt_local_path("pvc-a", &b, 0).unwrap_err().code(),
+        Code::AlreadyExists
+    );
+    drop(d);
+    // Restart: recovered from records, nothing re-adopted, identity intact.
+    let d = LocalDriver::open(c.clone()).unwrap();
+    let r = d.recovery_report();
+    assert_eq!(r.recovered_volumes, ["pvc-a", "pvc-b"]);
+    assert!(r.adopted.is_empty() && r.abnormal.is_empty(), "{r:?}");
+    assert_eq!(d.volume("pvc-a").unwrap().identity, {
+        let (dev, ino) = ino(&a);
+        InodeId { dev, ino }
+    });
+    assert_eq!(fingerprint(&a), fa);
+    drop(d);
+    // The directory is replaced behind the driver's back: the record is
+    // kept (never forget an adopted PV) and flagged abnormal.
+    std::fs::rename(&b, lp.join("moved-away")).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let d = LocalDriver::open(c).unwrap();
+    let r = d.recovery_report();
+    assert_eq!(r.abnormal.len(), 1, "{r:?}");
+    assert_eq!(r.abnormal[0].0, "pvc-b");
+    assert!(d.volume("pvc-b").is_some());
+    let staging = tmp.path().join("st");
+    std::fs::create_dir(&staging).unwrap();
+    let e = d
+        .node_stage_volume(&stage_req("pvc-b", &staging, &BTreeMap::new()))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+}
+
+#[test]
+fn snapshot_of_adopted_directory_is_isolated_reflink_or_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-s", "default", "data");
+    d.adopt_local_path("pvc-s", &dir, 0).unwrap();
+    let before = fingerprint(&dir);
+    let sn = d
+        .create_snapshot(&CreateSnapshotRequest {
+            source_volume_id: "pvc-s".into(),
+            name: "snap-lp".into(),
+            ..CreateSnapshotRequest::default()
+        })
+        .unwrap();
+    assert!(sn.snapshot.unwrap().ready_to_use);
+    let rec = d.snapshot("snap-lp").unwrap();
+    // Reflink where the filesystem supports FICLONE (btrfs/xfs), byte copy
+    // on tmpfs/ext4 CI hosts; either way the source is untouched.
+    let reflink_fs = rk_csi_local::storage::is_btrfs(&dir);
+    if reflink_fs {
+        assert_eq!(rec.method, CloneMethod::Reflink);
+    } else {
+        assert!(matches!(
+            rec.method,
+            CloneMethod::Reflink | CloneMethod::Copy
+        ));
+    }
+    assert_eq!(fingerprint(&dir), before);
+    std::fs::write(rec.path.join("db.sqlite"), b"changed in snapshot").unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("db.sqlite")).unwrap(),
+        vec![7u8; 64 * 1024]
+    );
+    std::fs::write(dir.join("sub/notes.txt"), b"changed at source").unwrap();
+    assert_eq!(
+        std::fs::read(rec.path.join("sub/notes.txt")).unwrap(),
+        b"hello from local-path"
+    );
+
+    // With the copy fallback disabled, a filesystem without FICLONE fails
+    // cleanly instead of silently copying.
+    drop(d);
+    let mut c = portable_config(tmp.path());
+    c.snapshot_copy_fallback = false;
+    let d = LocalDriver::open(c).unwrap();
+    let r = d.create_snapshot(&CreateSnapshotRequest {
+        source_volume_id: "pvc-s".into(),
+        name: "snap-strict".into(),
+        ..CreateSnapshotRequest::default()
+    });
+    match (rec.method, r) {
+        (CloneMethod::Reflink, Ok(_)) => {}
+        (CloneMethod::Copy, Err(e)) => {
+            assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+            assert!(d.snapshot("snap-strict").is_none());
+            assert!(!tmp.path().join("storage/snapshots/snap-strict").exists());
+        }
+        (m, r) => panic!("unexpected {m:?} / {r:?}"),
+    }
+}
+
+#[test]
+fn adopted_delete_policy_delete_and_retain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = portable_config(tmp.path());
+    c.adopted_delete_policy = AdoptedDeletePolicy::Retain;
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let keep = local_path_dir(&lp, "pvc-keep", "d", "k");
+    let gone = local_path_dir(&lp, "pvc-gone", "d", "g");
+    let d = LocalDriver::open(c.clone()).unwrap();
+    d.adopt_local_path("pvc-keep", &keep, 0).unwrap();
+    let del = |d: &LocalDriver, id: &str| {
+        d.delete_volume(&DeleteVolumeRequest {
+            volume_id: id.into(),
+            ..DeleteVolumeRequest::default()
+        })
+        .unwrap();
+    };
+    del(&d, "pvc-keep");
+    assert!(keep.join("db.sqlite").exists() && d.volume("pvc-keep").is_none());
+    drop(d);
+    c.adopted_delete_policy = AdoptedDeletePolicy::Delete;
+    let d = LocalDriver::open(c).unwrap();
+    d.adopt_local_path("pvc-gone", &gone, 0).unwrap();
+    del(&d, "pvc-gone");
+    assert!(!gone.exists());
+    assert!(lp.is_dir() && keep.is_dir());
+}
+
+#[test]
+fn adoption_is_exclusive_by_identity_and_subtree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-a", "ns", "a");
+    d.adopt_local_path("pvc-a", &dir, 0).unwrap();
+    // Same directory under another id; a nested child; the parent of an
+    // adopted directory: all overlap → ALREADY_EXISTS.
+    let nested = local_path_dir(&dir, "pvc-n", "ns", "n");
+    for (id, p) in [("pvc-b", &dir), ("pvc-n", &nested)] {
+        let e = d.adopt_local_path(id, p, 0).unwrap_err();
+        assert_eq!(e.code(), Code::AlreadyExists, "{id}: {e}");
+    }
+    let outer = lp.join("outer");
+    let inner = local_path_dir(&outer, "pvc-i", "ns", "i");
+    d.adopt_local_path("pvc-i", &inner, 0).unwrap();
+    let e = d.adopt_local_path("pvc-o", &outer, 0).unwrap_err();
+    assert_eq!(e.code(), Code::AlreadyExists, "{e}");
+    // An alias reached through a directory symlink resolves to the same
+    // canonical inode: refused too (or never followed).
+    std::os::unix::fs::symlink(&lp, lp.join("alias")).unwrap();
+    let e = d
+        .adopt_local_path("pvc-c", &lp.join("alias").join(dir.file_name().unwrap()), 0)
+        .unwrap_err();
+    assert!(
+        matches!(
+            e.code(),
+            Code::AlreadyExists | Code::PermissionDenied | Code::FailedPrecondition
+        ),
+        "{e}"
+    );
+    // The local-path root itself is never a volume.
+    assert!(d.adopt_local_path("pvc-root", &lp, 0).is_err());
+    let ids: Vec<String> = d.volumes().into_iter().map(|v| v.id).collect();
+    assert_eq!(ids, ["pvc-a", "pvc-i"]);
+}
+
+#[test]
+fn startup_adopted_volume_takes_its_size_and_retain_is_not_readopted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = portable_config(tmp.path());
+    c.adopt_local_path_on_start = true;
+    c.adopted_delete_policy = AdoptedDeletePolicy::Retain;
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-z", "ns", "data");
+    let d = LocalDriver::open(c.clone()).unwrap();
+    assert_eq!(d.recovery_report().adopted, ["pvc-z"]);
+    assert_eq!(d.volume("pvc-z").unwrap().capacity_bytes, 0);
+    // The CO's CreateVolume for the PV (with its size) is accepted.
+    let mut req = create_req("pvc-z", 5 * MIB);
+    req.parameters
+        .insert(PARAM_PVC_NAMESPACE.to_owned(), "ns".to_owned());
+    req.parameters
+        .insert(PARAM_PVC_NAME.to_owned(), "data".to_owned());
+    let v = d.create_volume(&req).unwrap().volume.unwrap();
+    assert_eq!(v.capacity_bytes, i64::try_from(5 * MIB).unwrap());
+    assert_eq!(d.volume("pvc-z").unwrap().capacity_bytes, 5 * MIB);
+    // A different PVC claiming the same PV name is refused.
+    req.parameters
+        .insert(PARAM_PVC_NAME.to_owned(), "other".to_owned());
+    assert_eq!(
+        d.create_volume(&req).unwrap_err().code(),
+        Code::AlreadyExists
+    );
+    // Released with Retain: the data stays and the start-up scan does not
+    // silently re-adopt it …
+    d.delete_volume(&DeleteVolumeRequest {
+        volume_id: "pvc-z".into(),
+        ..DeleteVolumeRequest::default()
+    })
+    .unwrap();
+    drop(d);
+    let d = LocalDriver::open(c.clone()).unwrap();
+    assert!(d.recovery_report().adopted.is_empty());
+    assert!(d.volume("pvc-z").is_none() && dir.join("db.sqlite").exists());
+    // … until it is adopted explicitly again.
+    d.adopt_local_path("pvc-z", &dir, 0).unwrap();
+    drop(d);
+    let d = LocalDriver::open(c).unwrap();
+    assert_eq!(d.recovery_report().recovered_volumes, ["pvc-z"]);
+}

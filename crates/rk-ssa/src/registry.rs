@@ -87,13 +87,37 @@ impl GroupTables {
 #[derive(Debug)]
 pub struct Registry {
     groups: &'static [GroupTables],
+    /// The structural schema of a custom resource version
+    /// ([`crate::smd::DynSchema`]): when set, [`crate::smd::Target`]s over
+    /// this registry are rooted at its root node.
+    dynamic: Option<crate::smd::DynSchema>,
 }
 
 impl Registry {
     /// Registry over `groups` (any order, non-overlapping id ranges).
     #[must_use]
     pub const fn new(groups: &'static [GroupTables]) -> Self {
-        Self { groups }
+        Self {
+            groups,
+            dynamic: None,
+        }
+    }
+
+    /// Registry over `groups` whose objects are custom resources described
+    /// by `schema` (its `metadata` resolves to the `ObjectMeta` of
+    /// `groups`).
+    #[must_use]
+    pub fn with_dynamic(groups: &'static [GroupTables], schema: crate::smd::DynSchema) -> Self {
+        Self {
+            groups,
+            dynamic: Some(schema),
+        }
+    }
+
+    /// The custom resource schema, if this is a dynamic registry.
+    #[must_use]
+    pub fn dynamic(&self) -> Option<&crate::smd::DynSchema> {
+        self.dynamic.as_ref()
     }
 
     /// The group owning `msg`.

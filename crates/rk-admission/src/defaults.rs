@@ -54,7 +54,11 @@ pub fn apply_object_defaults(attrs: &AdmissionAttributes, obj: &mut AdmissionObj
         | AdmissionObject::Lease(_)
         | AdmissionObject::Eviction(_)
         | AdmissionObject::PriorityClass(_)
+        | AdmissionObject::CertificateSigningRequest(_)
+        | AdmissionObject::Ingress(_)
         | AdmissionObject::Connect(_)
-        | AdmissionObject::Other(_) => {}
+        | AdmissionObject::Other(_)
+        | AdmissionObject::Custom(_)
+        | AdmissionObject::Scale(_) => {}
     }
 }

@@ -79,7 +79,7 @@ pub fn resource_list_of(
     version: &str,
 ) -> ApiResult<APIResourceList> {
     let v = snap
-        .version(group, version)
+        .served_version(group, version)
         .ok_or_else(ApiError::route_not_found)?;
     let mut resources = Vec::with_capacity(v.resources.len() * 2);
     for r in &v.resources {
@@ -125,7 +125,7 @@ pub fn group_list_of(snap: &CatalogSnapshot) -> APIGroupList {
     APIGroupList {
         type_meta: TypeMeta::new("v1", "APIGroupList"),
         groups: Some(
-            snap.groups()
+            snap.served_groups()
                 .iter()
                 .filter(|g| !g.name.is_empty())
                 .map(api_group)
@@ -143,7 +143,7 @@ pub fn group_list() -> APIGroupList {
 /// `/apis/{group}` of `snap`.
 pub fn group_of(snap: &CatalogSnapshot, name: &str) -> ApiResult<APIGroup> {
     let g = snap
-        .group(name)
+        .served_group(name)
         .filter(|g| !g.name.is_empty())
         .ok_or_else(ApiError::route_not_found)?;
     let mut out = api_group(g);
@@ -164,7 +164,7 @@ pub fn api_versions_of(snap: &CatalogSnapshot) -> APIVersions {
     APIVersions {
         type_meta: TypeMeta::new("", "APIVersions"),
         versions: Some(
-            snap.group("")
+            snap.served_group("")
                 .map(|g| g.versions.iter().map(|v| v.version.clone()).collect())
                 .unwrap_or_default(),
         ),

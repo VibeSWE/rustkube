@@ -14,15 +14,26 @@
 //! subresources), the generated `KINDS` tables (categories) and upstream
 //! group priorities (`kube-aggregator` `apiservicePriorities`), which order
 //! `/apis` and aggregated discovery exactly like kube-apiserver.
+//!
+//! **Aggregation overlay** ([`ApiCatalog::set_remote`]): group-versions
+//! served by remote extension API servers (`APIService`s with
+//! `spec.service`, see [`crate::aggregation`]) are kept apart from the local
+//! groups. Discovery reads the merged view ([`CatalogSnapshot::served_groups`]:
+//! a remote group-version replaces a local one of the same name, groups are
+//! ordered by `groupPriorityMinimum` and versions by `versionPriority` then
+//! kube-aware version order, like `kube-aggregator`), while the local view
+//! ([`CatalogSnapshot::groups`]) keeps driving OpenAPI generation, onto which
+//! the validated remote OpenAPI documents are merged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::error::ApiError;
 use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
-    self, ResourceDef, ResourceId, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE, SUB_SCALE, SUB_STATUS,
+    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE,
+    SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -69,6 +80,10 @@ pub struct ResourceInfo {
     /// OpenAPI v3 structural schema of the kind (CRD-style). `None` resolves
     /// the built-in generated tables by `group/version/kind`.
     pub schema: Option<Arc<serde_json::Value>>,
+    /// Served as JSON only, without watch (the built-in
+    /// `metrics.k8s.io/v1beta1` resources): OpenAPI operations then list
+    /// only `application/json` and no watch parameters.
+    pub json_only: bool,
 }
 
 /// One served version of a group.
@@ -91,12 +106,119 @@ pub struct GroupInfo {
     pub versions: Vec<VersionInfo>,
 }
 
+/// One group-version served by a remote extension API server (an
+/// `apiregistration.k8s.io/v1` `APIService` with `spec.service`), overlaid
+/// on the local catalog for discovery and merged into OpenAPI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteVersion {
+    /// API group (never `""`).
+    pub group: String,
+    /// API version.
+    pub version: String,
+    /// `spec.groupPriorityMinimum`.
+    pub group_priority_minimum: i32,
+    /// `spec.versionPriority`.
+    pub version_priority: i32,
+    /// Resources of the extension's `/apis/<group>/<version>` discovery
+    /// document (empty before the first successful fetch).
+    pub resources: Vec<ResourceInfo>,
+    /// The last discovery fetch failed (or none succeeded yet): aggregated
+    /// discovery reports `freshness: Stale`.
+    pub stale: bool,
+    /// Validated OpenAPI v2 contribution: `{"paths": …, "definitions": …}`
+    /// with only paths under `/apis/<group>/<version>`.
+    pub openapi_v2: Option<Arc<serde_json::Value>>,
+    /// Validated OpenAPI v3 document of `apis/<group>/<version>`.
+    pub openapi_v3: Option<Arc<serde_json::Value>>,
+}
+
+/// `(group, version)` → remote group-version.
+pub type RemoteVersions = BTreeMap<(String, String), Arc<RemoteVersion>>;
+
+/// Upstream default `versionPriority` of a local group-version
+/// (`apiVersionPriorities`: GA `15`, beta `9`, alpha / other `1`), used to
+/// order local versions next to remote ones.
+#[must_use]
+pub fn default_version_priority(version: &str) -> i32 {
+    let Some(rest) = version.strip_prefix('v') else {
+        return 1;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    match rest.get(digits..) {
+        Some("") if digits > 0 => 15,
+        Some(q) if digits > 0 && q.starts_with("beta") => 9,
+        _ => 1,
+    }
+}
+
+/// The `versionPriority` of a local group-version's automanaged
+/// `APIService`: [`default_version_priority`] for built-ins, upstream
+/// `crdregistration`'s `100` for CRD group-versions — so a CRD version and
+/// a remote version of one group order exactly like their `APIService`s.
+fn local_version_priority(group: &str, version: &str) -> i32 {
+    if crate::aggregation::is_builtin_gv(group, version) {
+        default_version_priority(version)
+    } else {
+        crate::aggregation::CRD_VERSION_PRIORITY
+    }
+}
+
+/// The merged discovery view: `local` with every remote group-version
+/// replacing (or adding) its local namesake. A group's priority is the
+/// highest of its own and its remote `groupPriorityMinimum`s; groups with a
+/// remote version order their versions by `versionPriority` (local versions
+/// take [`default_version_priority`]) then kube-aware version order.
+fn overlay(local: &[GroupInfo], remote: &RemoteVersions) -> Vec<GroupInfo> {
+    let mut groups = local.to_vec();
+    let mut prio: BTreeMap<(String, String), i32> = BTreeMap::new();
+    let mut mixed: BTreeSet<String> = BTreeSet::new();
+    for r in remote.values() {
+        let gi = match groups.iter().position(|g| g.name == r.group) {
+            Some(i) => i,
+            None => {
+                groups.push(GroupInfo {
+                    name: r.group.clone(),
+                    priority: r.group_priority_minimum,
+                    versions: Vec::new(),
+                });
+                groups.len() - 1
+            }
+        };
+        let Some(g) = groups.get_mut(gi) else {
+            continue;
+        };
+        g.priority = g.priority.max(r.group_priority_minimum);
+        g.versions.retain(|v| v.version != r.version);
+        g.versions.push(VersionInfo {
+            version: r.version.clone(),
+            resources: r.resources.clone(),
+        });
+        prio.insert((r.group.clone(), r.version.clone()), r.version_priority);
+        mixed.insert(r.group.clone());
+    }
+    for g in groups.iter_mut().filter(|g| mixed.contains(&g.name)) {
+        let p = |v: &VersionInfo| {
+            prio.get(&(g.name.clone(), v.version.clone()))
+                .copied()
+                .unwrap_or_else(|| local_version_priority(&g.name, &v.version))
+        };
+        let mut keyed: Vec<(i32, VersionInfo)> = g.versions.drain(..).map(|v| (p(&v), v)).collect();
+        keyed.sort_by(|(pa, a), (pb, b)| {
+            pb.cmp(pa)
+                .then_with(|| kube_version_order(&a.version, &b.version))
+        });
+        g.versions = keyed.into_iter().map(|(_, v)| v).collect();
+    }
+    groups.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.name.cmp(&b.name)));
+    groups
+}
+
 /// Upstream `kube-aggregator` group priorities; CRD / unknown groups get
 /// `1000` (`crdregistration` `GroupPriorityMinimum`).
 #[must_use]
 pub fn group_priority(group: &str) -> i32 {
     match group {
-        "" => 18000,
+        "" | "apiregistration.k8s.io" => 18000,
         "apps" => 17800,
         "events.k8s.io" => 17750,
         "authentication.k8s.io" => 17700,
@@ -166,7 +288,7 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-const CRUD_VERBS: [&str; 8] = [
+pub(crate) const CRUD_VERBS: [&str; 8] = [
     "create",
     "delete",
     "deletecollection",
@@ -177,7 +299,13 @@ const CRUD_VERBS: [&str; 8] = [
     "watch",
 ];
 
-fn sub(name: &str, group: &str, version: &str, kind: &str, verbs: &[&str]) -> SubresourceInfo {
+pub(crate) fn sub(
+    name: &str,
+    group: &str,
+    version: &str,
+    kind: &str,
+    verbs: &[&str],
+) -> SubresourceInfo {
     SubresourceInfo {
         name: name.to_owned(),
         group: group.to_owned(),
@@ -211,6 +339,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
         (d.group, d.version, d.kind)
     };
     let mut subresources = Vec::new();
+    if d.has(SUB_APPROVAL) {
+        subresources.push(sub("approval", "", "", d.kind, &["get", "patch", "update"]));
+    }
     if d.has(SUB_BINDING) {
         subresources.push(sub("binding", "", "", "Binding", &["create"]));
     }
@@ -244,6 +375,7 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
         storage_version_hash: storage_version_hash(sg, sv, sk),
         subresources,
         delete_returns_object: d.return_deleted,
+        json_only: false,
         schema: None,
     }
 }
@@ -306,6 +438,7 @@ fn review_resource(resource: &str, singular: &str, kind: &str, namespaced: bool)
         storage_version_hash: String::new(),
         subresources: Vec::new(),
         delete_returns_object: false,
+        json_only: false,
         schema: None,
     }
 }
@@ -430,6 +563,8 @@ struct State {
     /// `(group, version)`s installed or replaced after the bundle was
     /// loaded: the bundle no longer describes them.
     overridden: BTreeSet<(String, String)>,
+    /// The aggregation overlay ([`ApiCatalog::set_remote`]).
+    remote: RemoteVersions,
 }
 
 /// An immutable view of the served APIs.
@@ -437,6 +572,10 @@ struct State {
 pub struct CatalogSnapshot {
     generation: u64,
     groups: Vec<GroupInfo>,
+    /// The merged discovery view (`None`: no remote group-version, the
+    /// local groups are served as they are).
+    served: Option<Vec<GroupInfo>>,
+    remote: RemoteVersions,
     bundle: Option<Arc<OpenApiBundle>>,
     overridden: BTreeSet<(String, String)>,
     pub(crate) caches: SnapshotCaches,
@@ -444,9 +583,12 @@ pub struct CatalogSnapshot {
 
 impl CatalogSnapshot {
     fn new(generation: u64, st: State) -> Self {
+        let served = (!st.remote.is_empty()).then(|| overlay(&st.groups, &st.remote));
         Self {
             generation,
             groups: st.groups,
+            served,
+            remote: st.remote,
             bundle: st.bundle,
             overridden: st.overridden,
             caches: SnapshotCaches::default(),
@@ -458,7 +600,54 @@ impl CatalogSnapshot {
             groups: self.groups.clone(),
             bundle: self.bundle.clone(),
             overridden: self.overridden.clone(),
+            remote: self.remote.clone(),
         }
+    }
+
+    /// Every group discovery serves (local groups merged with the remote
+    /// overlay), in discovery order.
+    #[must_use]
+    pub fn served_groups(&self) -> &[GroupInfo] {
+        self.served.as_deref().unwrap_or(&self.groups)
+    }
+
+    /// Group `name` as discovery serves it.
+    #[must_use]
+    pub fn served_group(&self, name: &str) -> Option<&GroupInfo> {
+        self.served_groups().iter().find(|g| g.name == name)
+    }
+
+    /// `group/version` as discovery serves it.
+    #[must_use]
+    pub fn served_version(&self, group: &str, version: &str) -> Option<&VersionInfo> {
+        self.served_group(group)?
+            .versions
+            .iter()
+            .find(|v| v.version == version)
+    }
+
+    /// The remote (aggregated) group-versions.
+    #[must_use]
+    pub const fn remote(&self) -> &RemoteVersions {
+        &self.remote
+    }
+
+    /// Remote group-version `group/version`, if one is registered.
+    #[must_use]
+    pub fn remote_version(&self, group: &str, version: &str) -> Option<&RemoteVersion> {
+        if self.remote.is_empty() {
+            return None;
+        }
+        self.remote
+            .get(&(group.to_owned(), version.to_owned()))
+            .map(AsRef::as_ref)
+    }
+
+    /// Whether `group/version` is remote and its discovery is stale
+    /// (aggregated discovery `freshness: Stale`).
+    #[must_use]
+    pub fn is_stale(&self, group: &str, version: &str) -> bool {
+        self.remote_version(group, version).is_some_and(|r| r.stale)
     }
 
     /// Whether `group/version` was installed or replaced after the OpenAPI
@@ -580,6 +769,84 @@ impl ApiCatalog {
         });
     }
 
+    /// Per-resource merge into `group/version`: upserts `upsert` (by
+    /// resource name) and withdraws the resources named in `remove`, leaving
+    /// every other resource of the group-version — built-in ones included —
+    /// untouched (a new group is created with `priority`; an existing
+    /// group keeps its own). A group-version left without resources stops
+    /// being served. With an OpenAPI bundle loaded, only the merged
+    /// resources' own paths and schemas are generated onto the bundled
+    /// document of the group-version (unlike [`Self::install`]). `false`
+    /// when nothing changed.
+    pub fn merge_resources(
+        &self,
+        group: &str,
+        priority: i32,
+        version: &str,
+        upsert: &[ResourceInfo],
+        remove: &[&str],
+    ) -> bool {
+        self.update(|st| {
+            let gi = match st.groups.iter().position(|g| g.name == group) {
+                Some(i) => i,
+                None if upsert.is_empty() => return false,
+                None => {
+                    st.groups.push(GroupInfo {
+                        name: group.to_owned(),
+                        priority,
+                        versions: Vec::new(),
+                    });
+                    st.groups.len() - 1
+                }
+            };
+            let Some(g) = st.groups.get_mut(gi) else {
+                return false;
+            };
+            let vi = match g.versions.iter().position(|v| v.version == version) {
+                Some(i) => i,
+                None if upsert.is_empty() => return false,
+                None => {
+                    g.versions.push(VersionInfo {
+                        version: version.to_owned(),
+                        resources: Vec::new(),
+                    });
+                    g.versions.len() - 1
+                }
+            };
+            let Some(v) = g.versions.get_mut(vi) else {
+                return false;
+            };
+            let mut changed = false;
+            let before = v.resources.len();
+            v.resources
+                .retain(|r| !remove.contains(&r.resource.as_str()));
+            changed |= before != v.resources.len();
+            for r in upsert {
+                match v.resources.iter_mut().find(|x| x.resource == r.resource) {
+                    Some(x) if x == r => {}
+                    Some(x) => {
+                        *x = r.clone();
+                        changed = true;
+                    }
+                    None => {
+                        v.resources.push(r.clone());
+                        changed = true;
+                    }
+                }
+            }
+            // Merged resources never take over a bundled group-version:
+            // their paths and schemas are generated per resource for
+            // whatever the bundle lacks (`bundle::missing_resources`), so
+            // the bundle's own entries stay verbatim and withdrawing the
+            // last merged resource restores the bundled document exactly.
+            if changed && v.resources.is_empty() {
+                st.overridden
+                    .retain(|(og, ov)| !(og == group && ov == version));
+            }
+            changed
+        })
+    }
+
     /// Stops serving `group/version`; `false` if it was not served.
     pub fn uninstall(&self, group: &str, version: &str) -> bool {
         self.update(|st| {
@@ -609,6 +876,19 @@ impl ApiCatalog {
     /// [`CONNECT_SUBRESOURCES`] in legacy and aggregated discovery and
     /// OpenAPI; `false` when nothing changed.
     pub fn set_connect_subresources(&self, served: bool) -> bool {
+        self.set_connect_where(served, |_, _| true)
+    }
+
+    /// [`Self::set_connect_subresources`] for exactly one of them
+    /// (`resource/subresource`, e.g. `pods/log`), for a server that proxies
+    /// only part of the connect surface: discovery must list what is really
+    /// served, nothing more. `false` when nothing changed (also for a pair that
+    /// is not in [`CONNECT_SUBRESOURCES`]).
+    pub fn set_connect_subresource(&self, resource: &str, subresource: &str, served: bool) -> bool {
+        self.set_connect_where(served, |r, s| r == resource && s == subresource)
+    }
+
+    fn set_connect_where(&self, served: bool, pick: impl Fn(&str, &str) -> bool) -> bool {
         self.update(|st| {
             let Some(v) = st
                 .groups
@@ -620,6 +900,9 @@ impl ApiCatalog {
             };
             let mut changed = false;
             for (res, name, kind, verbs) in CONNECT_SUBRESOURCES {
+                if !pick(res, name) {
+                    continue;
+                }
                 let Some(r) = v.resources.iter_mut().find(|r| r.resource == res) else {
                     continue;
                 };
@@ -658,6 +941,44 @@ impl ApiCatalog {
         }
     }
 
+    /// Serves (`true`) or withdraws (`false`) the storage-less legacy core
+    /// `v1` resources `bindings` (create only) and `componentstatuses`
+    /// (`get` / `list`, short name `cs`) in legacy and aggregated discovery
+    /// and OpenAPI, with upstream's discovery shape; `false` when nothing
+    /// changed.
+    pub fn set_legacy_core_apis(&self, served: bool) -> bool {
+        self.update(|st| {
+            let Some(v) = st
+                .groups
+                .iter_mut()
+                .find(|g| g.name.is_empty())
+                .and_then(|g| g.versions.iter_mut().find(|v| v.version == "v1"))
+            else {
+                return false;
+            };
+            let before = v.resources.len();
+            v.resources
+                .retain(|r| !matches!(r.resource.as_str(), "bindings" | "componentstatuses"));
+            let had = before - v.resources.len();
+            if served {
+                v.resources
+                    .push(review_resource("bindings", "binding", "Binding", true));
+                let mut cs = review_resource(
+                    "componentstatuses",
+                    "componentstatus",
+                    "ComponentStatus",
+                    false,
+                );
+                cs.list_kind = "ComponentStatusList".to_owned();
+                cs.verbs = vec!["get".to_owned(), "list".to_owned()];
+                cs.short_names = vec!["cs".to_owned()];
+                v.resources.push(cs);
+                v.resources.sort_by(|a, b| a.resource.cmp(&b.resource));
+            }
+            had != if served { 2 } else { 0 }
+        })
+    }
+
     /// Serves (`true`) or withdraws (`false`) the core `v1`
     /// `serviceaccounts/token` (`authentication.k8s.io/v1.TokenRequest`)
     /// subresource in legacy and aggregated discovery and OpenAPI.
@@ -692,6 +1013,23 @@ impl ApiCatalog {
             } else {
                 false
             }
+        })
+    }
+
+    /// Replaces the aggregation overlay (remote group-versions served by
+    /// extension API servers); `false` when nothing changed. Remote entries
+    /// for the core group (`""`) are ignored.
+    pub fn set_remote(&self, remote: RemoteVersions) -> bool {
+        let remote: RemoteVersions = remote
+            .into_iter()
+            .filter(|((g, _), _)| !g.is_empty())
+            .collect();
+        self.update(|st| {
+            if st.remote == remote {
+                return false;
+            }
+            st.remote.clone_from(&remote);
+            true
         })
     }
 
@@ -745,11 +1083,15 @@ mod tests {
                 "apps",
                 "events.k8s.io",
                 "autoscaling",
+                "batch",
+                "certificates.k8s.io",
                 "networking.k8s.io",
                 "policy",
                 "rbac.authorization.k8s.io",
+                "storage.k8s.io",
                 "scheduling.k8s.io",
                 "coordination.k8s.io",
+                "node.k8s.io",
                 "discovery.k8s.io"
             ]
         );
@@ -809,6 +1151,17 @@ mod tests {
         assert!(is_connect_subresource("", "v1", "pods", "exec"));
         assert!(!is_connect_subresource("", "v1", "pods", "status"));
         assert!(!is_connect_subresource("apps", "v1", "pods", "exec"));
+
+        // One of them alone (a server that proxies only `pods/log`).
+        assert!(c.set_connect_subresource("pods", "log", true));
+        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "log", "status"]);
+        assert_eq!(subs(&c, "services"), ["status"]);
+        assert_eq!(subs(&c, "nodes"), ["status"]);
+        assert!(!c.set_connect_subresource("pods", "log", true));
+        assert!(!c.set_connect_subresource("pods", "status", true));
+        assert!(!c.set_connect_subresource("pods", "nosuch", true));
+        assert!(c.set_connect_subresource("pods", "log", false));
+        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
     }
 
     #[test]
@@ -829,5 +1182,132 @@ mod tests {
         assert!(c.uninstall("apps", "v1"));
         assert!(c.snapshot().group("apps").is_none());
         assert!(!c.uninstall("apps", "v1"));
+    }
+
+    fn remote(
+        group: &str,
+        version: &str,
+        gpm: i32,
+        vp: i32,
+    ) -> ((String, String), Arc<RemoteVersion>) {
+        (
+            (group.to_owned(), version.to_owned()),
+            Arc::new(RemoteVersion {
+                group: group.to_owned(),
+                version: version.to_owned(),
+                group_priority_minimum: gpm,
+                version_priority: vp,
+                resources: Vec::new(),
+                stale: true,
+                openapi_v2: None,
+                openapi_v3: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn mixed_crd_and_remote_versions_order_like_their_apiservices() {
+        let cat = ApiCatalog::builtin();
+        // A CRD-like local group-version (any resource will do).
+        let some = cat.snapshot().version("apps", "v1").unwrap().resources[..1].to_vec();
+        cat.install(
+            "stable.example.com",
+            1000,
+            &VersionInfo {
+                version: "v1".to_owned(),
+                resources: some,
+            },
+        );
+        // CRD `v1` (`versionPriority` 100) outranks a remote `v2` at 15,
+        // even though `v2` sorts first by kube-aware version order.
+        assert!(
+            cat.set_remote(
+                [remote("stable.example.com", "v2", 1000, 15)]
+                    .into_iter()
+                    .collect()
+            )
+        );
+        let snap = cat.snapshot();
+        let vs: Vec<&str> = snap
+            .served_group("stable.example.com")
+            .unwrap()
+            .versions
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(vs, ["v1", "v2"]);
+        // A built-in version keeps its default priority (GA: 15): a tie
+        // with a remote GA version is broken by kube-aware version order.
+        assert!(cat.set_remote([remote("apps", "v2", 17800, 15)].into_iter().collect()));
+        let snap = cat.snapshot();
+        let vs: Vec<&str> = snap
+            .served_group("apps")
+            .unwrap()
+            .versions
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(vs, ["v2", "v1"]);
+    }
+
+    #[test]
+    fn remote_overlay_orders_by_priority_and_replaces_local_versions() {
+        let cat = ApiCatalog::builtin();
+        let before = cat.snapshot();
+        let local = before.served_groups().to_vec();
+        assert!(
+            cat.set_remote(
+                [
+                    remote("wardle.example.com", "v1alpha1", 1000, 15),
+                    remote("wardle.example.com", "v1beta1", 1000, 20),
+                    // Outranks every built-in group.
+                    remote("metrics.k8s.io", "v1beta1", 50_000, 100),
+                    // Takes over the built-in `scheduling.k8s.io/v1`.
+                    remote("scheduling.k8s.io", "v1", 100, 15),
+                    // The legacy core group is never remote.
+                    remote("", "v1", 1, 1),
+                ]
+                .into_iter()
+                .collect()
+            )
+        );
+        // Same overlay again: no new generation.
+        let snap = cat.snapshot();
+        assert!(!cat.set_remote(snap.remote().clone()));
+        let names: Vec<&str> = snap
+            .served_groups()
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        // Group priority (desc): 50000 outranks even the legacy group's 18000
+        // (which discovery serves separately under `/api`).
+        assert_eq!(names.first(), Some(&"metrics.k8s.io"));
+        assert!(names.contains(&""));
+        assert_eq!(names.last(), Some(&"wardle.example.com"));
+        // Versions inside a group by `versionPriority` (desc).
+        let w = snap.served_group("wardle.example.com").unwrap();
+        let vs: Vec<&str> = w.versions.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!(vs, ["v1beta1", "v1alpha1"]);
+        assert!(snap.is_stale("wardle.example.com", "v1beta1"));
+        // A remote group-version replaces the local one in discovery only;
+        // the local catalog (OpenAPI / storage) is untouched.
+        assert!(
+            snap.served_version("scheduling.k8s.io", "v1")
+                .unwrap()
+                .resources
+                .is_empty()
+        );
+        assert!(
+            !snap
+                .version("scheduling.k8s.io", "v1")
+                .unwrap()
+                .resources
+                .is_empty()
+        );
+        assert!(snap.remote_version("", "v1").is_none());
+        assert_eq!(snap.groups(), before.groups());
+        // Clearing the overlay restores the built-in discovery.
+        assert!(cat.set_remote(RemoteVersions::new()));
+        assert_eq!(cat.snapshot().served_groups(), local.as_slice());
     }
 }

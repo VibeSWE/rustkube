@@ -33,6 +33,7 @@
 )]
 
 mod ast;
+mod authz;
 pub mod cost;
 pub mod error;
 pub mod eval;
@@ -45,6 +46,7 @@ mod stdlib;
 pub mod typecheck;
 pub mod value;
 
+pub use authz::{AuthzCheck, AuthzDecision, CelAuthorizer};
 pub use cost::{
     CostEstimate, DEFAULT_PER_CRD_COST_BUDGET, DEFAULT_PER_RULE_COST_BUDGET,
     DEFAULT_RUNTIME_COST_BUDGET, MAX_K8S_OBJECT_BYTES,

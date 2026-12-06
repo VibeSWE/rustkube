@@ -552,6 +552,26 @@ impl<S: BlockStore> BlockStore for ReadOnlyProbe<'_, S> {
     }
 }
 
+/// What [`WalWriter::scan_entries_read_only`] recovered from one member's WAL.
+#[derive(Clone, Debug, Default)]
+pub struct ScannedWal {
+    /// Highest persisted commit index (hard states and snapshot reset markers).
+    pub commit: u64,
+    /// Highest term persisted anywhere (hard states, markers, entries).
+    pub term: u64,
+    /// Highest durable Raft hard-state term (`HardState` records only). It can exceed
+    /// every surviving entry and marker term (a vote in a newer term with no entry of
+    /// it yet), and a WAL oracle must still treat it as the current term.
+    pub hard_state_term: u64,
+    /// Latest snapshot reset marker `(index, term)`, if any: entries at or below its
+    /// index are held only when they provably match it (see the scan's docs).
+    pub snapshot: Option<(u64, u64)>,
+    /// Oldest surviving WAL record index (`> 1` once the ring recycled its prefix).
+    pub first_wal_index: u64,
+    /// Held log entries, ascending by index.
+    pub entries: Vec<HaEntry>,
+}
+
 impl<S: BlockStore> WalWriter<S> {
     /// Validates `geo` and returns `(max_record_len, ring_bytes)` without touching media,
     /// so [`crate::ha::Replica::open`] can reject out-of-range WAL limits before any
@@ -575,6 +595,96 @@ impl<S: BlockStore> WalWriter<S> {
     ) -> Result<Recovered> {
         let (_, rec) = WalWriter::open(ReadOnlyProbe(store), floor, chain_break, base)?;
         Ok(rec)
+    }
+
+    /// Scans `store` read-only (no byte written, no floor check) across every surviving
+    /// WAL record, applying the replay's Raft semantics, so offline tools (e.g. the
+    /// etcd-shim quorum WAL oracle) can inspect a member's persisted log:
+    ///
+    /// * an entry at `i` drops every held entry `>= i` first (leader overwrite);
+    /// * a snapshot reset marker `(S, T)` keeps the held prefix `<= S` **only** when the
+    ///   held entry at `S` has term `T` (Log Matching then proves the whole prefix is the
+    ///   snapshot's committed history); otherwise every held entry is dropped — a stale
+    ///   pre-install suffix of another term must never be presented as history. The log
+    ///   then restarts after `S`, and entries at or below `S` replayed later are
+    ///   superseded and ignored;
+    /// * a ring whose prefix was already recycled is scanned from its oldest surviving
+    ///   record ([`ScannedWal::first_wal_index`] `> 1`): the missing prefix is reported,
+    ///   never an error, so callers can rely on other members' evidence.
+    pub fn scan_entries_read_only(
+        store: &mut S,
+        chain_break: ChainBreakPolicy,
+    ) -> Result<ScannedWal> {
+        let mut wal = WalEngine::open_read_only(ReadOnlyProbe(store), chain_break)
+            .map_err(|e| wal_err("scan HA WAL", e))?;
+        let mut out = ScannedWal {
+            first_wal_index: wal.first_index(),
+            ..ScannedWal::default()
+        };
+        let mut entries: std::collections::BTreeMap<u64, HaEntry> =
+            std::collections::BTreeMap::new();
+        let mut failure: Option<Error> = None;
+        let from = wal.first_index().max(1);
+        if from <= wal.durable_index() {
+            wal.replay(from, u64::MAX, |rec| {
+                let corrupt = |e| codec_err(ErrorKind::EntryCorrupt, "decode HA WAL record", e);
+                match rec.kind {
+                    WalRecordKind::HardState => match decode_hs(rec.data).map_err(corrupt) {
+                        Ok(hs) => {
+                            out.commit = out.commit.max(hs.commit);
+                            out.term = out.term.max(hs.term);
+                            out.hard_state_term = out.hard_state_term.max(hs.term);
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            return ControlFlow::Break(());
+                        }
+                    },
+                    WalRecordKind::Checkpoint => match decode_mark(rec.data).map_err(corrupt) {
+                        Ok((index, term)) => {
+                            let consistent = entries.get(&index).is_some_and(|e| e.term == term);
+                            if consistent {
+                                drop(entries.split_off(&index.saturating_add(1)));
+                            } else {
+                                entries.clear();
+                            }
+                            out.snapshot = Some((index, term));
+                            out.commit = out.commit.max(index);
+                            out.term = out.term.max(term);
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            return ControlFlow::Break(());
+                        }
+                    },
+                    WalRecordKind::Entry => {
+                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt) {
+                            Ok(e) => {
+                                let idx = e.index;
+                                if out.snapshot.is_some_and(|(s, _)| idx <= s) {
+                                    // Superseded by the snapshot it restarted from.
+                                    return ControlFlow::Continue(());
+                                }
+                                drop(entries.split_off(&idx));
+                                out.term = out.term.max(e.term);
+                                entries.insert(idx, e);
+                            }
+                            Err(e) => {
+                                failure = Some(e);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .map_err(|e| wal_err("scan HA WAL", e))?;
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        out.entries = entries.into_values().collect();
+        Ok(out)
     }
 
     /// Opens `rk-wal` at `floor` (the restored snapshot's WAL floor) and replays the HA
@@ -909,6 +1019,128 @@ mod tests {
         assert_eq!((rec.log.first_index(), rec.log.last_index()), (11, 11));
         // Without the snapshot the marker is unrecoverable.
         assert!(WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).is_err());
+    }
+
+    /// P2-3 (etcd-shim R2): a snapshot reset marker whose term conflicts with the held
+    /// entry at its index drops the whole stale prefix; a matching one keeps it.
+    #[test]
+    fn scan_drops_a_stale_prefix_on_a_snapshot_term_conflict() {
+        let geo = Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        };
+        for (marker_term, expect) in [
+            (2u64, vec![(5u64, 2u64)]),
+            (1, vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 2)]),
+        ] {
+            let mut mem = MemStore::new(geo).unwrap();
+            let mut side = MemCheckpointStore::default();
+            {
+                let (mut w, _) =
+                    WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+                write(
+                    &mut w,
+                    &mut side,
+                    &job(1, None, (1..=5).map(|i| noop(1, i)).collect(), 1),
+                );
+                write(
+                    &mut w,
+                    &mut side,
+                    &job(2, Some((4, marker_term)), vec![noop(2, 5)], 2),
+                );
+                // A replayed entry at or below the snapshot is superseded.
+                write(&mut w, &mut side, &job(3, None, vec![noop(2, 3)], 2));
+            }
+            let scan =
+                WalWriter::scan_entries_read_only(&mut mem, ChainBreakPolicy::Refuse).unwrap();
+            assert_eq!(scan.snapshot, Some((4, marker_term)));
+            assert_eq!(scan.term, 2);
+            assert!(scan.commit >= 4);
+            let got: Vec<_> = scan.entries.iter().map(|e| (e.index, e.term)).collect();
+            assert_eq!(got, expect, "marker term {marker_term}");
+        }
+    }
+
+    /// P1-3 (etcd-shim R3): the durable hard-state term is reported on its own, even
+    /// when it exceeds every surviving entry term (a vote in a newer, entry-less term).
+    #[test]
+    fn scan_reports_a_hard_state_term_above_every_entry_term() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            write(
+                &mut w,
+                &mut side,
+                &job(1, None, (1..=3).map(|i| noop(1, i)).collect(), 1),
+            );
+            write(&mut w, &mut side, &job(2, None, Vec::new(), 5));
+        }
+        let scan = WalWriter::scan_entries_read_only(&mut mem, ChainBreakPolicy::Refuse).unwrap();
+        assert_eq!(scan.hard_state_term, 5);
+        assert_eq!(scan.entries.iter().map(|e| e.term).max(), Some(1));
+    }
+
+    /// P2-3 (etcd-shim R2): a ring that already recycled its prefix is scanned from
+    /// its oldest surviving record instead of failing with `MissingPrefix`.
+    #[test]
+    fn scan_survives_a_recycled_prefix() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let big = |term: u64, index: u64| {
+            HaEntry::store(
+                term,
+                index,
+                EntryKind::Put(crate::PutEntry {
+                    key: Bytes::from(format!("/k/{index:08}")),
+                    value: Bytes::from(vec![b'a'; 8 << 10]),
+                    create_rev: rk_store_api::Revision(index + 1),
+                    mod_rev: rk_store_api::Revision(index + 1),
+                    version: 1,
+                    lease_ttl_secs: None,
+                }),
+            )
+            .unwrap()
+        };
+        let mut last = 0u64;
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            for seq in 1..=60u64 {
+                let j = job(seq, None, vec![big(1, last + 1), big(1, last + 2)], 1);
+                match w.persist(&j, &mut side) {
+                    Ok(_) => {}
+                    Err(PersistFailure::RingFull) => {
+                        // A snapshot covers everything so far: recycle the ring.
+                        let floor = w.wal().durable_index();
+                        w.advance_floor(floor).unwrap();
+                        w.persist(&j, &mut side).unwrap();
+                    }
+                    Err(PersistFailure::Fatal(e)) => panic!("{e}"),
+                }
+                last += 2;
+            }
+        }
+        // The pre-R2 scan opened at floor 0 and failed here.
+        assert!(WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).is_err());
+        let scan = WalWriter::scan_entries_read_only(&mut mem, ChainBreakPolicy::Refuse).unwrap();
+        assert!(scan.first_wal_index > 1, "{}", scan.first_wal_index);
+        let first = scan.entries.first().map(|e| e.index).unwrap();
+        assert!(first > 1);
+        assert_eq!(scan.entries.last().map(|e| e.index), Some(last));
+        assert!(
+            scan.entries.iter().zip(first..).all(|(e, i)| e.index == i),
+            "surviving entries are contiguous"
+        );
     }
 
     fn at(index: u64, term: u64) -> ReplayBase {

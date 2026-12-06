@@ -132,6 +132,27 @@ impl AsyncWrite for Conn {
 #[derive(Debug)]
 pub(crate) struct ConnGuard {
     _cancel: oneshot::Sender<()>,
+    /// A concurrency slot held for the connection's lifetime (aggregated
+    /// requests, [`crate::aggregation::AggregationConfig::max_in_flight`]).
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl ConnGuard {
+    /// A guard whose drop resolves the receiving half of `cancel` (the
+    /// connection task's cancellation signal).
+    pub(crate) const fn new(cancel: oneshot::Sender<()>) -> Self {
+        Self {
+            _cancel: cancel,
+            _permit: None,
+        }
+    }
+
+    /// Also releases `permit` when the connection ends.
+    #[must_use]
+    pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self._permit = Some(permit);
+        self
+    }
 }
 
 /// Streamed upstream response body (`pods/log`, proxied responses).
@@ -340,7 +361,7 @@ impl Dialer {
                 .map_err(|_elapsed| gateway_timeout("response headers"))?,
         }
         .map_err(bad_gateway)?;
-        Ok((resp, ConnGuard { _cancel: guard }))
+        Ok((resp, ConnGuard::new(guard)))
     }
 }
 

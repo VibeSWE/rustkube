@@ -148,7 +148,14 @@ pub const ST_NOSYMFOLLOW: StatVfsMountFlags = StatVfsMountFlags::from_bits_retai
 /// [`Error::Sys`] if `fstatvfs` fails.
 pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
     let vfs = fs::fstatvfs(fd).map_err(Error::sys("fstatvfs"))?;
-    let have = vfs.f_flag;
+    Ok(mount_flags_from_statvfs(vfs.f_flag))
+}
+
+/// The pure half of [`inherited_mount_flags`]: `fstatvfs` `f_flag` bits as
+/// the `MS_*` flags a `MS_REMOUNT | MS_BIND` must carry to keep them
+/// (including [`ST_NOSYMFOLLOW`] -> `MS_NOSYMFOLLOW`).
+#[must_use]
+pub fn mount_flags_from_statvfs(have: StatVfsMountFlags) -> MountFlags {
     let mut flags = MountFlags::empty();
     for (st, ms) in [
         (StatVfsMountFlags::RDONLY, MountFlags::RDONLY),
@@ -167,7 +174,7 @@ pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
         // The kernel defaults a remount to `relatime`; keep `strictatime`.
         flags |= MountFlags::STRICTATIME;
     }
-    Ok(flags)
+    flags
 }
 
 /// Mount ID (`statx(STATX_MNT_ID)`, the `/proc/self/mountinfo` ID) of the
@@ -193,12 +200,19 @@ pub fn mount_id(fd: impl AsFd) -> Result<u64> {
 /// active mountpoint, including a same-filesystem bind mount.
 ///
 /// Uses `STATX_ATTR_MOUNT_ROOT` when the kernel reports it, else compares
-/// `STATX_MNT_ID`s, else `st_dev`.
+/// `STATX_MNT_ID`s. Without either (pre-5.8 kernels) a differing `st_dev`
+/// still proves a distinct mount, but an *equal* `st_dev` cannot rule out a
+/// same-filesystem bind mount: the `mnt_id:` lines of
+/// `/proc/self/fdinfo/<fd>` for **both pinned fds** (no path re-lookup of
+/// either inode) are compared instead, and if they cannot be read this
+/// fails closed with [`Error::Unsupported`] — it never answers "not a
+/// mountpoint" on unverified mount identity.
 ///
 /// # Errors
-/// [`Error::Sys`] if `statx`/`fstat` fails.
+/// [`Error::Sys`] if `statx`/`fstat` fails; [`Error::Unsupported`] if
+/// `st_dev` is equal and `/proc/self/fdinfo` cannot provide both mount IDs.
 pub fn is_mount_root(parent: impl AsFd, child: impl AsFd) -> Result<bool> {
-    let child = child.as_fd();
+    let (parent, child) = (parent.as_fd(), child.as_fd());
     let stx = fs::statx(child, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
         .map_err(Error::sys("statx"))?;
     if stx
@@ -212,7 +226,46 @@ pub fn is_mount_root(parent: impl AsFd, child: impl AsFd) -> Result<bool> {
     }
     let a = fs::fstat(parent).map_err(Error::sys("fstat"))?;
     let b = fs::fstat(child).map_err(Error::sys("fstat"))?;
-    Ok(a.st_dev != b.st_dev)
+    mount_root_fallback(a.st_dev == b.st_dev, || {
+        (fdinfo_mount_id(parent), fdinfo_mount_id(child))
+    })
+}
+
+/// The no-`statx`-mount-identity decision of [`is_mount_root`]: different
+/// devices are always distinct mounts; on the same device the two
+/// `fdinfo` mount IDs (`(parent, child)`, read lazily) decide, and a missing
+/// one fails closed.
+fn mount_root_fallback(
+    same_dev: bool,
+    fdinfo_ids: impl FnOnce() -> (Option<u64>, Option<u64>),
+) -> Result<bool> {
+    if !same_dev {
+        return Ok(true);
+    }
+    match fdinfo_ids() {
+        (Some(parent), Some(child)) => Ok(parent != child),
+        _ => Err(Error::Unsupported {
+            what: "mount identity of an equal-st_dev fd pair (no STATX_ATTR_MOUNT_ROOT, \
+                   STATX_MNT_ID or /proc/self/fdinfo mnt_id)",
+            errno: Errno::NOSYS,
+        }),
+    }
+}
+
+/// `mnt_id:` of the pinned `fd` from `/proc/self/fdinfo/<fd>` (Linux >=
+/// 3.15); `None` if unreadable or absent. The kernel resolves the fd number
+/// to the open file itself, so the pinned inode is never re-looked-up.
+fn fdinfo_mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    let info = std::fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    parse_fdinfo_mnt_id(&info)
+}
+
+/// Parses the `mnt_id:\t<n>` line of a `/proc/<pid>/fdinfo/<fd>` file.
+fn parse_fdinfo_mnt_id(info: &[u8]) -> Option<u64> {
+    info.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"mnt_id:"))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Detaches `mount` after `cause`; a failed detach is surfaced as
@@ -276,9 +329,43 @@ impl DetachedTree {
         self.recursive
     }
 
-    /// Attaches the clone on top of the mount point pinned by `target` with
-    /// `move_mount(tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH |
-    /// MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs` to the pinned mount.
+    /// Sets recursive propagation on the still-detached clone, through its
+    /// `/proc/self/fd` magic link (`mount(NULL, "/proc/self/fd/N", NULL,
+    /// MS_REC | MS_PRIVATE|MS_SLAVE|MS_SHARED)`).
+    ///
+    /// `open_tree(OPEN_TREE_CLONE)` of a *shared* mount yields a clone that is
+    /// born a member of the source's peer group: once it is attached (and,
+    /// depending on the kernel version, even while it is detached) a mount
+    /// created beneath the source propagates into it. Applying
+    /// [`Propagation::RPrivate`] here (or [`Propagation::RSlave`]) severs (or
+    /// downgrades) that membership before [`Self::attach`] makes the clone
+    /// reachable from any path. Callers that keep a clone detached for a while
+    /// should call this right after [`clone_tree`].
+    ///
+    /// # Errors
+    /// [`Error::Sys`] (`EINVAL` on kernels that refuse propagation changes on
+    /// a mount outside the caller's mount namespace: callers must treat that
+    /// as fatal, never attach the clone anyway).
+    pub fn set_propagation(&self, propagation: Propagation) -> Result<()> {
+        mount::mount_change(proc_fd_path(self.fd.as_fd()), propagation.flags()).map_err(Error::sys(
+            "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED) on detached tree",
+        ))
+    }
+
+    /// Applies `attrs.propagation` to the still-detached clone
+    /// ([`Self::set_propagation`]), attaches it on top of the mount point
+    /// pinned by `target` with `move_mount(tree, "", target, "",
+    /// MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs`
+    /// to the pinned mount.
+    ///
+    /// Propagation is set *before* `move_mount`: a clone of a shared host
+    /// mount has left the host's peer group (the default
+    /// [`Propagation::RPrivate`]) before it is reachable in the target mount
+    /// namespace, so neither it nor the copies `move_mount` propagates to the
+    /// peers of a shared `target` can receive host mounts. If that change
+    /// fails nothing is attached (fail closed). Propagation is applied once
+    /// more after `move_mount`, because attaching below a shared mount makes
+    /// the attached tree shared again.
     ///
     /// Flags already in effect on the source mount (`ro`, `noexec`, ...) are
     /// preserved; see [`AttachedMount::remount_bind`].
@@ -294,6 +381,7 @@ impl DetachedTree {
                 errno: Errno::OPNOTSUPP,
             });
         }
+        self.set_propagation(attrs.propagation)?;
         mount::move_mount(
             &self.fd,
             "",
@@ -653,8 +741,72 @@ mod tests {
     }
 
     #[test]
+    fn fdinfo_mnt_id_is_parsed() {
+        let info = b"pos:\t0\nflags:\t02100000\nmnt_id:\t123\nino:\t256\n";
+        assert_eq!(parse_fdinfo_mnt_id(info), Some(123));
+        assert_eq!(parse_fdinfo_mnt_id(b"mnt_id: 456"), Some(456));
+        assert_eq!(parse_fdinfo_mnt_id(b"pos:\t0\nflags:\t0\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id(b"mnt_id:\tx\n"), None);
+        assert_eq!(parse_fdinfo_mnt_id(b""), None);
+    }
+
+    #[test]
+    fn equal_dev_fallback_decides_by_fdinfo_mount_ids_or_fails_closed() {
+        // Distinct mount IDs on one device: a same-filesystem bind mount.
+        assert!(mount_root_fallback(true, || (Some(123), Some(456))).unwrap());
+        assert!(!mount_root_fallback(true, || (Some(123), Some(123))).unwrap());
+        // Unverifiable mount identity on equal `st_dev` is never `Ok(false)`.
+        for ids in [(None, Some(1)), (Some(1), None), (None, None)] {
+            let err = mount_root_fallback(true, || ids).unwrap_err();
+            assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        }
+        // A different device is a distinct mount without consulting fdinfo.
+        assert!(mount_root_fallback(false, || (None, None)).unwrap());
+    }
+
+    #[test]
+    fn real_fdinfo_reports_the_mount_id_of_a_pinned_fd() {
+        let dir = fs::open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let from_fdinfo = fdinfo_mount_id(dir.as_fd()).expect("/proc/self/fdinfo mnt_id");
+        if let Ok(from_statx) = mount_id(&dir) {
+            assert_eq!(from_fdinfo, from_statx);
+        }
+        let same = fs::open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(fdinfo_mount_id(same.as_fd()), Some(from_fdinfo));
+        // The fallback agrees: same mount, same device -> not a mount root.
+        assert!(
+            !mount_root_fallback(true, || (
+                fdinfo_mount_id(dir.as_fd()),
+                fdinfo_mount_id(same.as_fd())
+            ))
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn st_nosymfollow_matches_kernel_abi() {
         assert_eq!(ST_NOSYMFOLLOW.bits(), 0x2000);
         assert_eq!(MountFlags::NOSYMFOLLOW.bits(), 256);
+    }
+
+    /// R4 P1-2: `ST_NOSYMFOLLOW` survives the statvfs -> `MS_*` mapping
+    /// every pinned-fd remount builds on.
+    #[test]
+    fn statvfs_mapping_preserves_nosymfollow() {
+        let f = mount_flags_from_statvfs(ST_NOSYMFOLLOW | StatVfsMountFlags::NOSUID);
+        assert!(f.contains(MountFlags::NOSYMFOLLOW | MountFlags::NOSUID));
+        assert!(
+            !mount_flags_from_statvfs(StatVfsMountFlags::empty()).contains(MountFlags::NOSYMFOLLOW)
+        );
     }
 }

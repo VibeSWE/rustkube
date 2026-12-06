@@ -21,6 +21,10 @@
 //!   impersonation, before any body is read — to the optional
 //!   [`NodeProxy`](crate::node_proxy::NodeProxy) ([`ApiServer::with_node_proxy`]);
 //!   connections are served with HTTP/1.1 upgrade support.
+//! * Requests for a group-version a remote `APIService` serves are proxied
+//!   — after authentication and impersonation, before any body is read —
+//!   to its extension API server ([`crate::aggregation`]); a pipeline with
+//!   the aggregation layer also gets its background controller.
 //! * Discovery / OpenAPI documents answer `If-None-Match` with `304` and
 //!   carry their `ETag` / `Vary` / `Cache-Control` / `Content-Encoding`
 //!   headers ([`RestResponse::headers`](crate::rest::RestResponse)).
@@ -53,7 +57,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfConfig, ApfController, ApfError, Permit, WorkEstimate};
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -198,6 +202,19 @@ pub struct ObservedImpersonation {
     pub groups: Vec<String>,
 }
 
+/// HTTP upgrade headers observed on one handled request/response (allocated
+/// only when an `Upgrade` header is present on the request or response).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedUpgrade {
+    /// Request `Upgrade` header (`""` when absent).
+    pub request_upgrade: String,
+    /// Response `Upgrade` header (`""` when absent).
+    pub response_upgrade: String,
+    /// Negotiated response subprotocol (`Sec-WebSocket-Protocol` or
+    /// `X-Stream-Protocol-Version`, `""` when absent).
+    pub protocol: String,
+}
+
 /// HTTP metadata recorded for one handled request when a request observer is
 /// installed via [`ApiServer::with_request_observer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,6 +246,8 @@ pub struct ObservedRequest {
     pub cache_control: String,
     /// Impersonation headers when present (`None` on ordinary requests).
     pub impersonation: Option<Box<ObservedImpersonation>>,
+    /// Upgrade headers when present (`None` on ordinary non-upgrade requests).
+    pub upgrade: Option<Box<ObservedUpgrade>>,
 }
 
 /// Callback invoked once per handled HTTP request when configured on
@@ -384,9 +403,14 @@ where
         self
     }
 
-    /// Binds `addr` and serves.
+    /// Binds `addr` and serves. With the aggregation layer, the stored
+    /// `APIService` routes are published before the listener accepts (a
+    /// failure is retried before the first request is routed).
     pub async fn bind(self, addr: SocketAddr) -> std::io::Result<ServerHandle> {
         let l = TcpListener::bind(addr).await?;
+        if self.pipeline.aggregation_needs_load() {
+            let _retried_on_first_request = Box::pin(self.pipeline.aggregation_load()).await;
+        }
         self.serve(l)
     }
 
@@ -405,6 +429,13 @@ where
             body_read_timeout: self.body_read_timeout,
             stop: stop_rx,
         });
+        if self.pipeline.aggregation_enabled() {
+            // The availability / registration controller lives as long as
+            // the server (it stops with the shutdown signal).
+            drop(tokio::spawn(
+                Arc::clone(&self.pipeline).run_aggregation_controller(shared.stop.clone()),
+            ));
+        }
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
         let task = tokio::spawn(accept_loop(
             listener,
@@ -748,6 +779,11 @@ where
                 .then(|| Box::new(ObservedImpersonation { user, uid, groups }))
         })
         .flatten();
+    let request_upgrade = if shared.observer.is_some() {
+        header(&req, http::header::UPGRADE).to_owned()
+    } else {
+        String::new()
+    };
     let meta = RequestMeta {
         method,
         head,
@@ -760,6 +796,30 @@ where
     };
     let (resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
     if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
+        let response_upgrade = resp_header(&resp, http::header::UPGRADE);
+        let protocol = {
+            let ws = resp_header(
+                &resp,
+                http::header::HeaderName::from_static("sec-websocket-protocol"),
+            );
+            if ws.is_empty() {
+                resp_header(
+                    &resp,
+                    http::header::HeaderName::from_static("x-stream-protocol-version"),
+                )
+            } else {
+                ws
+            }
+        };
+        let upgrade =
+            (!request_upgrade.is_empty() || !response_upgrade.is_empty() || !protocol.is_empty())
+                .then(|| {
+                    Box::new(ObservedUpgrade {
+                        request_upgrade,
+                        response_upgrade,
+                        protocol,
+                    })
+                });
         obs(&ObservedRequest {
             method: method_str,
             target,
@@ -774,11 +834,32 @@ where
             content_encoding: resp_header(&resp, http::header::CONTENT_ENCODING),
             cache_control: resp_header(&resp, http::header::CACHE_CONTROL),
             impersonation,
+            upgrade,
         });
     }
     resp
 }
 
+/// Extracts a single valid UTF-8 `Authorization` header value, or returns a
+/// fail-closed sentinel (`Some("\0")`) when a non-UTF-8 or duplicate
+/// `Authorization` header is present so presented malformed credentials never
+/// downgrade to anonymous authentication.
+#[must_use]
+pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String> {
+    let mut auth_headers = headers.get_all(http::header::AUTHORIZATION).iter();
+    match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(v), None) => match v.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => Some("\0".to_owned()),
+        },
+        (Some(_), Some(_)) => Some("\0".to_owned()),
+    }
+}
+
+// One linear request flow (authn → impersonation → proxies → APF → body →
+// pipeline); splitting it would only thread its locals through helpers.
+#[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
     certs: &[Vec<u8>],
@@ -789,11 +870,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let authorization = req
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
     let mut imp_err: Option<ApiError> = None;
@@ -803,20 +880,17 @@ where
             continue;
         }
         // A malformed (non-UTF-8) `Impersonate-*` value must never be
-        // skipped: that would run the request as the original caller. Valid
-        // non-ASCII UTF-8 (`Renée`) is accepted like Go's string headers;
-        // `HeaderValue::to_str` would reject it.
+        // skipped: that would run the request as the original caller. Save
+        // the parse error in `imp_err` so it is returned after authentication
+        // succeeds (never masking a 401). Valid non-ASCII UTF-8 (`Renée`) is
+        // accepted like Go's string headers; `HeaderValue::to_str` would reject it.
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return (
-                build(
-                    error_response(
-                        meta.accept,
-                        &ApiError::bad_request(format!("invalid {name} header value")),
-                    ),
-                    meta.head,
-                ),
-                false,
-            );
+            if imp_err.is_none() {
+                imp_err = Some(ApiError::bad_request(format!(
+                    "invalid {name} header value"
+                )));
+            }
+            continue;
         };
         if let Err(e) = imp.add_header(name, v) {
             if imp_err.is_none() {
@@ -844,6 +918,32 @@ where
         }
         Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
     };
+    // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
+    // Routes are (re)loaded before a request is routed — at first and after
+    // a failed post-write relist. While that fails, `/apis…` requests are
+    // `503`: never routed by stale routes, never served locally (the
+    // pipeline refuses percent-encoded spellings the same way); other paths
+    // are never aggregated.
+    let mut routable = true;
+    if shared.pipeline.aggregation_needs_load() {
+        if let Err(e) = Box::pin(shared.pipeline.aggregation_load()).await {
+            if req.uri().path().starts_with("/apis") {
+                return (build(error_response(meta.accept, &e), meta.head), false);
+            }
+            routable = false;
+        }
+    }
+    let route = if routable {
+        shared.pipeline.aggregation_route(req.uri().path())
+    } else {
+        None
+    };
+    if let Some(route) = route {
+        return (
+            Box::pin(proxy_aggregated(shared, route, &identity, req, meta)).await,
+            false,
+        );
+    }
     // Long-running connect/proxy subresources bypass APF seat acquisition
     // (matching upstream Kubernetes APF longRunningRequestCheck semantics).
     if let Some(np) = &shared.node_proxy {
@@ -906,7 +1006,7 @@ where
         // only its headers are sent, so no DATA frame is ever emitted.
         RestReply::Watch(w) if meta.head => {
             permit.finish_watch_init();
-            let mut resp = watch_headers(w.content_type, ResBody::Empty);
+            let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Empty);
             permit.write_http_headers(resp.headers_mut());
             resp
         }
@@ -915,13 +1015,70 @@ where
     (resp, dry_run)
 }
 
+/// Proxies a request for a remote `APIService`'s group-version to its
+/// extension API server ([`crate::aggregation::proxy`]), before any body is
+/// read. Like every API request it passes API Priority and Fairness first
+/// (classified exactly like local requests), except long-running ones —
+/// decided by the request attributes alone (watches, `proxy`, connect
+/// subresources: upstream `longRunningRequestCheck`), never by a
+/// client-supplied `Upgrade` header, so an ordinary resource request cannot
+/// bypass APF by attaching one; the seat is held until the response headers
+/// (for discovery: the whole buffered document) arrive.
+async fn proxy_aggregated<S>(
+    shared: &Arc<Shared<S>>,
+    route: Arc<crate::aggregation::Route>,
+    identity: &rk_client_api::Identity,
+    req: Request<Incoming>,
+    meta: &RequestMeta<'_>,
+) -> Response<ResBody>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let attrs =
+        match crate::aggregation::proxy::request_attrs_of(req.method().as_str(), meta.target) {
+            Ok(a) => a,
+            Err(e) => return build(error_response(meta.accept, &e), meta.head),
+        };
+    let permit = if attrs.long_running {
+        None
+    } else {
+        let apf_req = crate::rest::apf_request_info(
+            req.method().as_str(),
+            meta.method,
+            meta.target,
+            req.uri(),
+            identity,
+        );
+        match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
+            Ok(p) => Some(p),
+            Err(err) => return apf_rejected_response(&err, meta.head),
+        }
+    };
+    let stop = shared.stop.clone();
+    let mut resp = Box::pin(crate::aggregation::proxy::serve(
+        &shared.pipeline,
+        route,
+        identity,
+        &attrs,
+        req,
+        stop,
+    ))
+    .await
+    .unwrap_or_else(|e| build(error_response(meta.accept, &e), meta.head));
+    if let Some(p) = &permit {
+        p.write_http_headers(resp.headers_mut());
+    }
+    resp
+}
+
 fn stream_watch<S: KvStore>(
     w: WatchResponse,
     shared: &Shared<S>,
     permit: Permit,
 ) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
-    let mut resp = watch_headers(w.content_type, ResBody::Stream(rx));
+    let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Stream(rx));
     permit.write_http_headers(resp.headers_mut());
     let init_permit = if w.stream.initial_events_done() {
         permit.finish_watch_init();
@@ -929,9 +1086,11 @@ fn stream_watch<S: KvStore>(
     } else {
         Some(permit)
     };
+    let pipeline = Arc::clone(&shared.pipeline);
     tokio::spawn(pump(
         w,
         tx,
+        move || pipeline.store().watch_progress_revision(),
         shared.bookmark_interval,
         shared.stop.clone(),
         init_permit,
@@ -940,8 +1099,9 @@ fn stream_watch<S: KvStore>(
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
-/// for `HEAD`).
-fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+/// for `HEAD`) and the request's `Warning` headers (e.g. a deprecated
+/// custom resource version).
+fn watch_headers(ct: &'static str, warnings: &[String], body: ResBody) -> Response<ResBody> {
     let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -949,6 +1109,11 @@ fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
+    for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
+        if let Some(v) = warning_value(w) {
+            resp.headers_mut().append(http::header::WARNING, v);
+        }
+    }
     resp
 }
 
@@ -964,6 +1129,7 @@ fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
 
 enum Step {
     Event(Option<WatchOut>),
+    FreshReady,
     Tick,
     Stop,
 }
@@ -972,6 +1138,12 @@ enum Step {
 /// ends, `timeoutSeconds` elapses, the client disconnects or the server
 /// shuts down. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
+///
+/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
+/// timeout starts once freshness resolves (matching upstream `get.go:283` +
+/// `watch.go:404`) so a short `timeoutSeconds` does not discard the `504
+/// ResourceVersionTooLarge` frame; client disconnect and server shutdown are
+/// still honored during the wait.
 ///
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
 /// unset-RV initial-snapshot watches), `init_permit` stays held until the
@@ -982,11 +1154,14 @@ enum Step {
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
+    progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
     mut init_permit: Option<Permit>,
 ) {
-    let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
+    let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let mut timer_armed = !w.stream.is_waiting_fresh();
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     loop {
@@ -1001,16 +1176,37 @@ async fn pump(
                         permit.finish_watch_init();
                     }
                 }
-                p
-            }) => Step::Event(ev),
-            _ = tick.tick() => Step::Tick,
-            () = &mut deadline => Step::Stop,
+                match p {
+                    Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
+                    Poll::Pending if !timer_armed && !w.stream.is_waiting_fresh() => {
+                        Poll::Ready(Step::FreshReady)
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }) => ev,
+            _ = tick.tick(), if timer_armed => Step::Tick,
+            () = &mut deadline, if timer_armed => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
+        let rearm = !timer_armed && !w.stream.is_waiting_fresh();
         let ev = match step {
-            Step::Event(Some(ev)) => ev,
-            Step::Tick => match w.stream.progress_bookmark() {
+            Step::Event(Some(ev)) => {
+                if rearm && ev.event != EventType::Error {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                ev
+            }
+            Step::FreshReady => {
+                if rearm {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                continue;
+            }
+            // Sampled before the drain check inside `progress_bookmark_at`.
+            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
                 Some(ev) => ev,
                 None => continue,
             },
@@ -1035,7 +1231,7 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline => false,
+            () = &mut deadline, if timer_armed => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {

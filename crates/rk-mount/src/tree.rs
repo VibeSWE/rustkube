@@ -105,8 +105,57 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
             .map_err(Error::sys("fstat"))?
             .st_dev,
     );
-    // Each frame: (open directory, its name in the parent frame, rescans).
-    let mut stack: Vec<(Dir, Vec<u8>, u32)> = vec![(root, name.as_bytes().to_vec(), 0)];
+    drain(parent, root, Some(name.as_bytes().to_vec()), dev)
+}
+
+/// Empties the directory pinned by `dir` (any fd on it, `O_PATH`
+/// included) without removing `dir` itself: every entry is reached with
+/// `*at` syscalls relative to an already-open directory fd, symlinks are
+/// unlinked (never followed), sub-directories are opened with
+/// `O_NOFOLLOW | RESOLVE_NO_XDEV` and must share `dir`'s `st_dev`. Nothing
+/// is ever resolved by path name from outside `dir`, so a rename or swap of
+/// `dir`'s name (or of any ancestor) cannot redirect the removal: exactly
+/// the pinned inode's contents are removed. Callers remove the then-empty
+/// directory with a verified `unlinkat(parent, name, AT_REMOVEDIR)`.
+///
+/// # Errors
+/// [`Error::TooDeep`]; [`Error::Sys`] (`EBUSY` for a nested mount point,
+/// `ENOTEMPTY` when entries keep appearing).
+pub fn remove_dir_contents(dir: impl AsFd) -> Result<()> {
+    let fd = fs::openat(
+        dir.as_fd(),
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(Error::sys("openat(.)"))?;
+    #[allow(clippy::useless_conversion)]
+    let dev = u64::from(fs::fstat(&fd).map_err(Error::sys("fstat"))?.st_dev);
+    let root = Dir::new(fd).map_err(Error::sys("opendir"))?;
+    drain(dir.as_fd(), root, None, dev)
+}
+
+fn has_entries(dir: &mut Dir) -> Result<bool> {
+    dir.rewind();
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(Error::sys("getdents64"))?;
+        let n = entry.file_name().to_bytes();
+        if n != b"." && n != b".." {
+            dir.rewind();
+            return Ok(true);
+        }
+    }
+    dir.rewind();
+    Ok(false)
+}
+
+/// Removes everything beneath `root` (an open directory on device `dev`)
+/// and then `root` itself as `root_name` in `parent` — or, for `None`,
+/// leaves the (verified empty) `root` in place.
+fn drain(parent: BorrowedFd<'_>, root: Dir, root_name: Option<Vec<u8>>, dev: u64) -> Result<()> {
+    // Each frame: (open directory, its name in the parent frame — `None`
+    // for a pinned root that is kept —, rescans).
+    let mut stack: Vec<(Dir, Option<Vec<u8>>, u32)> = vec![(root, root_name, 0)];
     while let Some((dir, _, _)) = stack.last_mut() {
         match dir.read() {
             Some(entry) => {
@@ -135,7 +184,7 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
                                 limit: DEFAULT_MAX_DEPTH,
                             });
                         }
-                        stack.push((sub, child, 0));
+                        stack.push((sub, Some(child), 0));
                     }
                     Err(errno) => {
                         return Err(Error::Sys {
@@ -146,8 +195,22 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
                 }
             }
             None => {
-                let Some((done, done_name, rescans)) = stack.pop() else {
+                let Some((mut done, done_name, rescans)) = stack.pop() else {
                     break;
+                };
+                let Some(done_name) = done_name else {
+                    // The kept root: done once it is verifiably empty.
+                    if has_entries(&mut done)? {
+                        if rescans < MAX_RESCANS {
+                            stack.push((done, None, rescans + 1));
+                        } else {
+                            return Err(Error::Sys {
+                                op: "remove_dir_contents",
+                                errno: Errno::NOTEMPTY,
+                            });
+                        }
+                    }
+                    continue;
                 };
                 let parent_fd = match stack.last() {
                     Some((p, _, _)) => p.fd().map_err(Error::sys("dirfd"))?,
@@ -156,9 +219,8 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
                 match fs::unlinkat(parent_fd, done_name.as_slice(), AtFlags::REMOVEDIR) {
                     Ok(()) | Err(Errno::NOENT) => {}
                     Err(Errno::NOTEMPTY) if rescans < MAX_RESCANS => {
-                        let mut done = done;
                         done.rewind();
-                        stack.push((done, done_name, rescans + 1));
+                        stack.push((done, Some(done_name), rescans + 1));
                     }
                     Err(errno) => {
                         return Err(Error::Sys {

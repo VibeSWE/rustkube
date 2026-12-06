@@ -16,6 +16,8 @@
 //! * [`CsiPluginRegistry`]: thread-safe `driver name → RegisteredCsiDriver`
 //!   map (endpoint, capabilities, node id, attach limit, topology) and the
 //!   `CSINode` driver-info builder.
+//! * [`server`]: unary gRPC server over UDS (production in-process drivers
+//!   such as `rk-csi-local` expose their CSI socket with it).
 //! * [`mock`]: in-process stock-compatible `node-driver-registrar` and CSI
 //!   driver over real UDS gRPC, for integration tests.
 //!
@@ -40,6 +42,7 @@ pub mod mock;
 pub mod proto;
 pub mod registration;
 pub mod registry;
+pub mod server;
 pub mod status;
 pub mod watcher;
 

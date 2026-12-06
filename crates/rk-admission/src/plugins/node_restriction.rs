@@ -170,7 +170,7 @@ pub fn admit(
         ("coordination.k8s.io", "leases") => admit_lease(attrs, obj, caller_node),
         ("storage.k8s.io", "csinodes") => admit_csi_node(attrs, obj, caller_node),
         ("resource.k8s.io", "resourceslices") => admit_resource_slice(attrs, obj),
-        ("certificates.k8s.io", "certificatesigningrequests") => admit_csr(attrs, obj),
+        ("certificates.k8s.io", "certificatesigningrequests") => admit_csr(attrs, obj, caller_node),
         _ => Ok(()),
     }
 }
@@ -925,9 +925,28 @@ fn admit_service_account(
     Ok(())
 }
 
+/// Resolves the CSI driver name for a PVC-backed volume (`pvc -> pv -> csi.driver`).
+fn csi_driver_from_pvc(
+    namespace: &str,
+    claim_name: &str,
+    state: &dyn ClusterStateLookup,
+) -> Option<String> {
+    if claim_name.is_empty() {
+        return None;
+    }
+    let pvc = state.get_pvc(namespace, claim_name)?;
+    if pvc.spec.volume_name.is_empty() {
+        return None;
+    }
+    let pv = state.get_pv(&pvc.spec.volume_name)?;
+    let driver = &pv.spec.persistent_volume_source.csi.as_deref()?.driver;
+    (!driver.is_empty()).then(|| driver.clone())
+}
+
 /// Checks whether `pod.spec.volumes` references `audience` via a projected
-/// `serviceAccountToken` volume or an inline CSI volume whose `CSIDriver`
-/// declares `audience` in `spec.tokenRequests` (upstream `admission.go:765-820`).
+/// `serviceAccountToken` volume or a CSI volume (inline, PVC-backed, or
+/// generic-ephemeral PVC-backed) whose `CSIDriver` declares `audience` in
+/// `spec.tokenRequests` (upstream `admission.go:765-860`).
 fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLookup) -> bool {
     for vol in &pod.spec.volumes {
         if let Some(proj) = vol.volume_source.projected.as_deref() {
@@ -939,9 +958,22 @@ fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLo
                 }
             }
         }
-        if let Some(csi) = vol.volume_source.csi.as_deref() {
-            if !csi.driver.is_empty() && state.csi_driver_has_token_audience(&csi.driver, audience)
-            {
+        let driver = if let Some(eph) = vol.volume_source.ephemeral.as_deref() {
+            if eph.volume_claim_template.is_some() {
+                let claim_name = format!("{}-{}", pod.metadata.name, vol.name);
+                csi_driver_from_pvc(&pod.metadata.namespace, &claim_name, state)
+            } else {
+                None
+            }
+        } else if let Some(pvc) = vol.volume_source.persistent_volume_claim.as_deref() {
+            csi_driver_from_pvc(&pod.metadata.namespace, &pvc.claim_name, state)
+        } else if let Some(csi) = vol.volume_source.csi.as_deref() {
+            (!csi.driver.is_empty()).then(|| csi.driver.clone())
+        } else {
+            None
+        };
+        if let Some(driver) = driver {
+            if state.csi_driver_has_token_audience(&driver, audience) {
                 return true;
             }
         }
@@ -1118,15 +1150,47 @@ fn admit_resource_slice(
     Ok(())
 }
 
-fn admit_csr(attrs: &AdmissionAttributes, obj: &AdmissionObject) -> Result<(), AdmissionError> {
-    if attrs.operation == AdmissionOperation::Create {
-        let name = attrs.effective_name(obj);
-        return Err(AdmissionError::forbidden(
+/// Upstream `admitCSR`: a node may only create a
+/// `kubernetes.io/kubelet-serving` or
+/// `kubernetes.io/kube-apiserver-client-kubelet` CSR whose (parsed,
+/// signature-verified) subject `CN` is exactly `system:node:<caller_node>`;
+/// other signers are left to the signer's own validation.
+fn admit_csr(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    caller_node: &str,
+) -> Result<(), AdmissionError> {
+    if attrs.operation != AdmissionOperation::Create {
+        return Ok(());
+    }
+    let name = attrs.effective_name(obj);
+    let forbidden = |msg: &str| {
+        AdmissionError::forbidden(
             PLUGIN_NAME,
             GroupResource::new("certificates.k8s.io", "certificatesigningrequests"),
             name,
+            msg,
+        )
+    };
+    let Some(csr) = obj.as_certificate_signing_request() else {
+        return Err(forbidden(
             "unexpected object type for CertificateSigningRequest",
         ));
+    };
+    let signer = csr.spec.signer_name.as_str();
+    if signer != rk_authn::SIGNER_KUBELET_SERVING
+        && signer != rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+    {
+        return Ok(());
+    }
+    let request = csr.spec.request.as_deref().unwrap_or_default();
+    let parsed = rk_authn::parse_csr_pem_first(request)
+        .map_err(|e| forbidden(&format!("unable to parse csr: {e}")))?;
+    let want = format!("{NODE_USER_PREFIX}{caller_node}");
+    if parsed.subject_cn.as_deref() != Some(want.as_str()) {
+        return Err(forbidden(&format!(
+            "can only create a node CSR with CN={want}"
+        )));
     }
     Ok(())
 }

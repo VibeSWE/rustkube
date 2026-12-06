@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "https://github.com/etcd-io/etcd",
+  "upstream_commit": "ba12fade988899cbf8e708feb38d23b0954f4587",
+  "target_scenarios": [
+    {
+      "name": "KubernetesHighTraffic/ClusterOfSize3",
+      "traffic": "traffic.Kubernetes",
+      "profile": "KeyValueHigh+WatchDefault+CompactionDefault",
+      "cluster_size": 3
+    },
+    {
+      "name": "KubernetesLowTraffic/ClusterOfSize3",
+      "traffic": "traffic.Kubernetes",
+      "profile": "KeyValueMedium+WatchDefault+CompactionDefault",
+      "cluster_size": 3
+    },
+    {
+      "name": "KubernetesCreateDelete/ClusterOfSize3",
+      "traffic": "traffic.KubernetesCreateDelete",
+      "profile": "KeyValueMedium+WatchDefault+CompactionDefault",
+      "cluster_size": 3
+    }
+  ],
+  "black_box_active": [
+    {
+      "name": "Kill",
+      "upstream_symbol": "failpoint.KillFailpoint",
+      "category": "kill-restart",
+      "description": "SIGKILL a member process mid-traffic, wait for exit, and restart it from durable rk-wal and rk-checkpoints."
+    },
+    {
+      "name": "BlackholePeerNetwork",
+      "upstream_symbol": "failpoint.BlackholePeerNetwork",
+      "category": "blackhole",
+      "description": "Blackhole TX and RX on a member's mTLS peer proxy for 1s, then restore traffic."
+    },
+    {
+      "name": "BlackholeUntilSnapshot",
+      "upstream_symbol": "failpoint.BlackholeUntilSnapshot",
+      "category": "blackhole-snapshot",
+      "description": "Blackhole a member's peer proxy until the remaining quorum advances past snapshot_count + catchup_entries, forcing zstd InstallSnapshot catch-up."
+    },
+    {
+      "name": "DelayPeerNetwork",
+      "upstream_symbol": "failpoint.DelayPeerNetwork",
+      "category": "network-latency",
+      "description": "Inject 75ms +/- 50ms latency on TX and RX of a member's peer proxy for 1s."
+    },
+    {
+      "name": "DropPeerNetwork",
+      "upstream_symbol": "failpoint.DropPeerNetwork",
+      "category": "packet-drop",
+      "description": "Drop 50% of peer proxy frames on a member for 1s."
+    },
+    {
+      "name": "NetworkPartitionLeader",
+      "upstream_symbol": "rk.blackbox.NetworkPartitionLeader",
+      "category": "partition",
+      "description": "Identify the active Raft leader via Maintenance.Status, blackhole its peer proxy TX+RX to force leader failover to the remaining 2 voters, wait for a new leader term, then heal."
+    },
+    {
+      "name": "SlowDiskFsync",
+      "upstream_symbol": "rk.blackbox.SlowDiskFsync",
+      "category": "slow-disk",
+      "description": "Inject 250ms-400ms WAL fsync latency into one voter via DelayBlockStore while quorum continues serving traffic, then remove latency."
+    }
+  ],
+  "not_applicable": [
+    {
+      "name": "BeforeCommitPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; crash/persistence boundaries in RustKube are verified in rk-raft-store DST."
+    },
+    {
+      "name": "AfterCommitPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; crash/persistence boundaries in RustKube are verified in rk-raft-store DST."
+    },
+    {
+      "name": "RaftBeforeSavePanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; crash/persistence boundaries in RustKube are verified in rk-raft-store DST."
+    },
+    {
+      "name": "RaftAfterSavePanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; crash/persistence boundaries in RustKube are verified in rk-raft-store DST."
+    },
+    {
+      "name": "DefragBeforeCopyPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "DefragNonBlockBeforeCopyPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "DefragNonBlockBeforeCatchup",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "DefragBeforeRenamePanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendBeforePreCommitHookPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendAfterPreCommitHookPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendBeforeStartDBTxnPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendAfterStartDBTxnPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendBeforeWritebackBufPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "BackendAfterWritebackBufPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd bbolt-specific Go gofail hook; rk-raft-store does not use bbolt."
+    },
+    {
+      "name": "CompactBeforeCommitScheduledCompactPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "CompactAfterCommitScheduledCompactPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "CompactBeforeSetFinishedCompactPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "BatchCompactBeforeSetFinishedCompactPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook (compactBeforeSetFinishedCompact during multi-batch compaction); compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "CompactAfterSetFinishedCompactPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "CompactBeforeCommitBatchPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "CompactAfterCommitBatchPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; compaction durability is covered by rk-raft-store DST and Kill."
+    },
+    {
+      "name": "RaftBeforeLeaderSendPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; covered black-box by Kill and NetworkPartitionLeader."
+    },
+    {
+      "name": "RaftBeforeFollowerSendPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; covered black-box by Kill and BlackholePeerNetwork."
+    },
+    {
+      "name": "RaftBeforeApplySnapPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; snapshot apply crash recovery is covered in rk-raft-store DST and BlackholeUntilSnapshot."
+    },
+    {
+      "name": "RaftAfterApplySnapPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; snapshot apply crash recovery is covered in rk-raft-store DST and BlackholeUntilSnapshot."
+    },
+    {
+      "name": "RaftAfterWALReleasePanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; WAL release crash recovery is covered in rk-raft-store DST."
+    },
+    {
+      "name": "RaftBeforeSaveSnapPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; snapshot publication crash recovery is covered in rk-raft-store DST."
+    },
+    {
+      "name": "RaftAfterSaveSnapPanic",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; snapshot publication crash recovery is covered in rk-raft-store DST."
+    },
+    {
+      "name": "BeforeApplyOneConfChangeSleep",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "RaftBeforeSaveSleep",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; slow WAL persistence is covered black-box by SlowDiskFsync."
+    },
+    {
+      "name": "RaftAfterSaveSleep",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook; slow WAL persistence is covered black-box by SlowDiskFsync."
+    },
+    {
+      "name": "ApplyBeforeOpenSnapshot",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "SleepBeforeSendWatchResponse",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "SleepBeforeSyncWatchers",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "SleepBeforeMoveVictims",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "SleepBeforeProgressIfSync",
+      "status": "N/A",
+      "category": "etcd-internal-gofail",
+      "reason": "etcd-internal Go gofail hook."
+    },
+    {
+      "name": "MemberReplace",
+      "status": "N/A",
+      "category": "etcd-dynamic-membership-rpc",
+      "reason": "Requires etcd MemberRemove/MemberAdd RPCs; rk-raft-store membership changes are tested in rk-raft-store HA suite."
+    },
+    {
+      "name": "MemberDowngrade",
+      "status": "N/A",
+      "category": "etcd-release-upgrade",
+      "reason": "Requires previous upstream etcd release binary (EtcdLastRelease)."
+    },
+    {
+      "name": "MemberDowngradeUpgrade",
+      "status": "N/A",
+      "category": "etcd-release-upgrade",
+      "reason": "Requires previous upstream etcd release binary (EtcdLastRelease)."
+    }
+  ]
+}

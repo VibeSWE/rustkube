@@ -10,13 +10,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use prost::Message;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
+    WatchCursor, WatchEvent,
 };
 use tokio::sync::{RwLock, watch};
 use tokio::time::Instant;
 use tonic::Status;
 
 use crate::error::{self, ShimResult};
+use crate::ha::HaClusterHook;
 use crate::lease::{LeaseManager, StagedLeaseOp};
 use crate::proto::etcdserverpb::{
     self, AlarmRequest, AlarmResponse, CompactionRequest, CompactionResponse, Compare,
@@ -41,6 +43,13 @@ pub const DEFAULT_DB_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_TXN_OPS: usize = 128;
 /// Default maximum request size in bytes (1.5 MiB, matching etcd `--max-request-bytes`).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1_572_864;
+/// Attempts of a snapshot-fenced write (`Txn`, `DeleteRange`, read-modify `Put`)
+/// before answering `Unavailable`: a fence conflict means another write was ordered
+/// between the snapshot and the commit, so the request is re-evaluated from scratch.
+const FENCED_WRITE_ATTEMPTS: u32 = 5;
+/// `Unimplemented` message for lease RPCs in `raft-ha` mode (see [`EtcdBackend::lease_grant`]).
+pub const MSG_HA_LEASES_UNSUPPORTED: &str =
+    "etcdserver: leases are not replicated by rk-etcd-shim --backend=raft-ha";
 
 /// Configuration for [`EtcdBackend`] and the standalone `rk-etcd-shim` server.
 #[derive(Clone, Debug)]
@@ -172,6 +181,8 @@ pub struct EtcdBackend<S: KvStore> {
     store: EtcdRevisions<S>,
     leases: Arc<LeaseManager>,
     config: ShimConfig,
+    /// Optional 3-voter HA cluster metadata & follower-to-leader write forwarder.
+    cluster: Option<Arc<HaClusterHook>>,
     /// Async read-write lock guaranteeing strict serializability for multi-key
     /// `Txn`, `DeleteRange`, `LeaseRevoke`, and `Compact`, and ensuring watch
     /// progress barriers only observe revisions whose fan-out has completed.
@@ -193,16 +204,19 @@ pub struct EtcdBackend<S: KvStore> {
 /// restart through [`EtcdBackend::effective_compact_rev`]'s implicit term. The one
 /// ambiguous case is `Compact(2)` right after the first write: its store target is the
 /// empty-store revision itself, which is also the floor of a never-compacted store.
-/// [`rk_raft_store::RaftStore`] tells the two apart ([`rk_raft_store::RaftStore::compacted_rev`]
-/// is [`rk_raft_store::NEVER_COMPACTED`] until a `Compact` entry commits, and every
-/// acknowledged one is in the WAL), so for it the explicit floor is recovered here.
+/// [`rk_raft_store::RaftStore`] and [`rk_raft_store::ha::HaRaftStore`] tell the two apart
+/// (`compacted_rev()` is [`rk_raft_store::NEVER_COMPACTED`] until a `Compact` entry commits,
+/// and every acknowledged one is in the WAL), so for them the explicit floor is recovered here.
 /// Any other store keeps state only in memory and has nothing to recover.
 fn durable_explicit_compact_rev<S: KvStore>(store: &S) -> u64 {
     let any: &dyn std::any::Any = store;
-    let Some(raft) = any.downcast_ref::<rk_raft_store::RaftStore>() else {
+    let floor = if let Some(raft) = any.downcast_ref::<rk_raft_store::RaftStore>() {
+        raft.compacted_rev()
+    } else if let Some(ha) = any.downcast_ref::<rk_raft_store::ha::HaRaftStore>() {
+        ha.compacted_rev()
+    } else {
         return 0;
     };
-    let floor = raft.compacted_rev();
     if floor < Revision::INITIAL {
         return 0;
     }
@@ -212,6 +226,9 @@ fn durable_explicit_compact_rev<S: KvStore>(store: &S) -> u64 {
 /// Mutable state accumulated during Phase 1 (read-only pre-validation) of a `Txn`.
 struct TxnPlan {
     snapshot_rev: u64,
+    /// When `Some`, pin every `rev == 0` read inside the `Txn` to this atomic
+    /// linearizable snapshot revision (used in HA mode after `read_index()`).
+    pinned_at: Option<Revision>,
     put_keys: HashSet<Bytes>,
     del_ranges: Vec<KeyRange>,
     deleted_keys: HashSet<Bytes>,
@@ -259,17 +276,54 @@ enum DeleteLeaseKeysOutcome {
 impl<S: KvStore> EtcdBackend<S> {
     /// Construct a new backend wrapping `store`.
     pub fn new(store: Arc<S>, config: ShimConfig) -> Self {
+        Self::new_inner(store, config, None)
+    }
+
+    /// Construct a new backend wrapping `store` with live HA cluster metadata and
+    /// follower-to-leader write forwarding.
+    pub fn with_cluster(store: Arc<S>, config: ShimConfig, cluster: Arc<HaClusterHook>) -> Self {
+        Self::new_inner(store, config, Some(cluster))
+    }
+
+    fn new_inner(store: Arc<S>, config: ShimConfig, cluster: Option<Arc<HaClusterHook>>) -> Self {
         let leases = Arc::new(LeaseManager::new(config.min_lease_ttl_secs));
         let explicit = durable_explicit_compact_rev(store.as_ref());
         Self {
             store: EtcdRevisions::new(store),
             leases,
             config,
+            cluster,
             rw_lock: RwLock::new(()),
             explicit_compact_rev: AtomicU64::new(explicit),
             watcher_pins: Arc::new(Mutex::new(WatcherPinTable::default())),
             shutdown: watch::Sender::new(false),
         }
+    }
+
+    /// Current Raft term (live from `HaClusterHook` in HA mode, else static config).
+    #[must_use]
+    pub fn raft_term(&self) -> u64 {
+        self.cluster
+            .as_ref()
+            .map_or(self.config.raft_term, |c| c.raft_term())
+    }
+
+    /// `true` when this member knows a Raft leader (always `true` outside HA mode).
+    #[must_use]
+    pub fn has_leader(&self) -> bool {
+        self.cluster.as_ref().is_none_or(|c| c.has_leader())
+    }
+
+    /// `true` when this server is healthy for `/grpc.health.v1.Health/Check`.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        !self.is_shutting_down() && self.cluster.as_ref().is_none_or(|c| c.is_healthy())
+    }
+
+    /// Optional HA cluster hook.
+    #[must_use]
+    pub fn cluster(&self) -> Option<&Arc<HaClusterHook>> {
+        self.cluster.as_ref()
     }
 
     /// Broadcast server shutdown: every watch and lease keep-alive stream ends its
@@ -314,25 +368,24 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Highest explicitly compacted revision (`0` if `Compact` has not been called).
     pub fn explicit_compact_rev(&self) -> u64 {
+        if let Some(c) = &self.cluster {
+            let floor = c.compacted_rev();
+            if floor >= Revision::INITIAL {
+                return to_etcd(floor).get().saturating_add(1);
+            }
+            return 0;
+        }
         self.explicit_compact_rev.load(Ordering::Acquire)
     }
 
     /// Effective etcd compaction floor across explicit `Compact` and implicit
-    /// store compaction (e.g. `DeltaRing` budget eviction). While nothing was
-    /// compacted it is the empty-store revision ([`ETCD_INITIAL_REVISION`]), so
-    /// every committed revision `>= 1` stays readable, exactly like a fresh etcd.
-    ///
-    /// Because `KvStore` retains watch deltas strictly after `store_floor`
-    /// (`(store_floor, head]`), whenever implicit eviction advances `store_floor`
-    /// above the empty-store revision, the earliest replayable revision is
-    /// `store_floor + 1` — even when `store_floor == head` (ring emptied by a
-    /// single oversized batch, so `head` itself is evicted and retrying a watch
-    /// at `store_floor + 1` enters live tail cleanly). For explicit
-    /// `Compact(target)`, the store is compacted to `target - 1`, so
-    /// `store_floor + 1 == target == explicit`.
+    /// store compaction (e.g. `DeltaRing` budget eviction or snapshot install).
+    /// While nothing was compacted it is the empty-store revision
+    /// ([`ETCD_INITIAL_REVISION`]), so every committed revision `>= 1` stays
+    /// readable, exactly like a fresh etcd.
     pub fn effective_compact_rev(&self) -> u64 {
         let store_floor = self.store.compacted_revision().get();
-        let explicit = self.explicit_compact_rev.load(Ordering::Acquire);
+        let explicit = self.explicit_compact_rev();
         let implicit = if store_floor > ETCD_INITIAL_REVISION {
             store_floor.saturating_add(1)
         } else {
@@ -379,11 +432,14 @@ impl<S: KvStore> EtcdBackend<S> {
         self.leases.prune_below(self.lease_prune_floor());
     }
 
-    /// Sample the current revision under the backend read barrier, guaranteeing
-    /// every write at `<= returned_rev` has already completed watch fan-out.
+    /// Sample the watch-progress revision under the backend read barrier,
+    /// guaranteeing every write at `<= returned_rev` has already completed watch
+    /// fan-out on this member ([`KvStore::watch_progress_revision`]): local writes
+    /// hold the write lock until fan-out, and a replicated store (HA follower apply)
+    /// publishes its fan-out watermark only after the events are queued.
     pub async fn read_barrier_revision(&self) -> u64 {
         let _guard = self.rw_lock.read().await;
-        self.store.current_revision().get()
+        self.store.watch_progress_revision().get()
     }
 
     /// Build a [`ResponseHeader`] at `revision`.
@@ -392,7 +448,7 @@ impl<S: KvStore> EtcdBackend<S> {
             cluster_id: self.config.cluster_id,
             member_id: self.config.member_id,
             revision: revision as i64,
-            raft_term: self.config.raft_term,
+            raft_term: self.raft_term(),
         }
     }
 
@@ -425,6 +481,21 @@ impl<S: KvStore> EtcdBackend<S> {
         }
     }
 
+    /// Fail closed on every lease RPC in `raft-ha` mode.
+    ///
+    /// Leases live in the per-member [`LeaseManager`] and are not replicated through
+    /// Raft, so a lease granted (or attached, renewed, revoked or expired) on one member
+    /// would be invisible or diverge on the others. The upstream robustness
+    /// `Kubernetes` / `KubernetesCreateDelete` traffic never uses leases, so `raft-ha`
+    /// rejects them explicitly with `Unimplemented` instead of serving
+    /// member-local, inconsistent lease state.
+    pub fn reject_leases_in_ha(&self) -> ShimResult<()> {
+        if self.cluster.is_some() {
+            return Err(Box::new(Status::unimplemented(MSG_HA_LEASES_UNSUPPORTED)));
+        }
+        Ok(())
+    }
+
     fn check_request_bytes(&self, msg: &impl Message) -> ShimResult<()> {
         if self.config.max_request_bytes > 0 && msg.encoded_len() > self.config.max_request_bytes {
             return Err(error::request_too_large());
@@ -436,14 +507,37 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Handle `/etcdserverpb.KV/Range`.
     pub async fn range(&self, req: RangeRequest) -> ShimResult<RangeResponse> {
+        let read_index_done = if !req.serializable && self.cluster.is_some() {
+            let _ = self
+                .store
+                .read_index()
+                .await
+                .map_err(error::map_store_error)?;
+            true
+        } else {
+            false
+        };
         let _guard = self.rw_lock.read().await;
-        self.range_locked(&req, None).await
+        self.range_locked_inner(&req, None, None, read_index_done)
+            .await
     }
 
     async fn range_locked(
         &self,
         req: &RangeRequest,
         staged_overlay: Option<&BTreeMap<Bytes, Option<KeyValue>>>,
+        pinned_at: Option<Revision>,
+    ) -> ShimResult<RangeResponse> {
+        self.range_locked_inner(req, staged_overlay, pinned_at, false)
+            .await
+    }
+
+    async fn range_locked_inner(
+        &self,
+        req: &RangeRequest,
+        staged_overlay: Option<&BTreeMap<Bytes, Option<KeyValue>>>,
+        pinned_at: Option<Revision>,
+        read_index_done: bool,
     ) -> ShimResult<RangeResponse> {
         let range = KeyRange::classify(&req.key, &req.range_end)?;
         let Ok(sort_order) = etcdserverpb::range_request::SortOrder::try_from(req.sort_order)
@@ -455,7 +549,8 @@ impl<S: KvStore> EtcdBackend<S> {
             return Err(error::invalid_sort_option());
         };
 
-        if !req.serializable && staged_overlay.is_none() {
+        if !req.serializable && !read_index_done && staged_overlay.is_none() && pinned_at.is_none()
+        {
             let _ = self
                 .store
                 .read_index()
@@ -463,7 +558,8 @@ impl<S: KvStore> EtcdBackend<S> {
                 .map_err(error::map_store_error)?;
         }
 
-        let current_rev = self.store.current_revision().get();
+        let current_rev =
+            pinned_at.map_or_else(|| self.store.current_revision().get(), Revision::get);
         let compacted_rev = self.effective_compact_rev();
         let at = if req.revision > 0 {
             let rev = req.revision as u64;
@@ -475,7 +571,7 @@ impl<S: KvStore> EtcdBackend<S> {
             }
             Some(Revision(rev))
         } else {
-            None
+            pinned_at
         };
 
         let has_rev_filter = req.min_mod_revision > 0
@@ -499,14 +595,14 @@ impl<S: KvStore> EtcdBackend<S> {
             limit,
         };
 
-        let active_overlay = if at.is_none() {
+        let active_overlay = if req.revision <= 0 {
             staged_overlay.filter(|ov| !ov.is_empty())
         } else {
             None
         };
 
         let (mut kvs, total_count, read_rev) = if let Some(ov) = active_overlay {
-            self.fetch_range_with_overlay(&range, current_rev, ov, scan_opts)
+            self.fetch_range_with_overlay(&range, at, current_rev, ov, scan_opts)
                 .await?
         } else {
             self.fetch_range_direct(&range, at, current_rev, scan_opts)
@@ -514,9 +610,9 @@ impl<S: KvStore> EtcdBackend<S> {
         };
 
         // For historical reads, etcd reports the current store revision in header;
-        // for latest reads (`at == None`), use the exact read snapshot revision so
+        // for latest reads (`req.revision <= 0`), use the exact read snapshot revision so
         // list-then-watch is strictly linearizable.
-        let header_rev = if at.is_some() {
+        let header_rev = if req.revision > 0 {
             self.store.current_revision().get().max(read_rev)
         } else {
             read_rev
@@ -554,16 +650,17 @@ impl<S: KvStore> EtcdBackend<S> {
     async fn fetch_range_with_overlay(
         &self,
         range: &KeyRange,
+        at: Option<Revision>,
         current_rev: u64,
         ov: &BTreeMap<Bytes, Option<KeyValue>>,
         opts: RangeScanOpts,
     ) -> ShimResult<(Vec<KeyValue>, i64, u64)> {
         let (base_kvs, r) = match range {
-            KeyRange::Empty => (Vec::new(), current_rev),
+            KeyRange::Empty => (Vec::new(), at.map_or(current_rev, Revision::get)),
             KeyRange::Single(key) => {
                 let (entry, r) = self
                     .store
-                    .get(key, None)
+                    .get(key, at)
                     .await
                     .map_err(error::map_store_error)?;
                 let v = entry
@@ -575,7 +672,7 @@ impl<S: KvStore> EtcdBackend<S> {
             _ => {
                 let page = self
                     .store
-                    .list_page(range.scan_prefix(), None, 0, None)
+                    .list_page(range.scan_prefix(), None, 0, at)
                     .await
                     .map_err(error::map_store_error)?;
                 let mut v = Vec::new();
@@ -685,172 +782,366 @@ impl<S: KvStore> EtcdBackend<S> {
         }
     }
 
-    /// Handle `/etcdserverpb.KV/Put`.
-    pub async fn put(&self, req: PutRequest) -> ShimResult<PutResponse> {
-        self.check_request_bytes(&req)?;
-        validate_put_request(&req)?;
-        let _guard = self.rw_lock.write().await;
-
-        let existing = if req.ignore_value || req.ignore_lease || req.prev_kv {
-            let (entry, _) = self
-                .store
-                .get(&req.key, None)
-                .await
-                .map_err(error::map_store_error)?;
-            entry
-        } else {
-            None
-        };
-
-        let value: Bytes = if req.ignore_value {
-            let Some(prev) = &existing else {
-                return Err(error::key_not_found());
-            };
-            prev.value.clone()
-        } else {
-            Bytes::copy_from_slice(&req.value)
-        };
-
-        let lease_id = if req.ignore_lease {
-            if existing.is_none() {
-                return Err(error::key_not_found());
-            }
-            self.leases.lease_for_key(&req.key)
-        } else {
-            if req.lease != 0 && !self.leases.exists(req.lease) {
-                return Err(error::lease_not_found());
-            }
-            req.lease
-        };
-
-        let prev_kv = if req.prev_kv {
-            existing.as_ref().map(|e| self.entry_to_kv(e))
-        } else {
-            None
-        };
-
-        let key_bytes = Bytes::copy_from_slice(&req.key);
-        let pre_rev = self.store.current_revision().get();
-        let expected_rev = pre_rev.saturating_add(1);
-        let staged = [StagedLeaseOp::Put {
-            key: key_bytes.clone(),
-            lease_id,
-        }];
-        self.leases.stage_batch_history(expected_rev, &staged);
-
-        let batch_req = BatchTxnRequest {
-            ops: vec![BatchOp::put(key_bytes, value)],
-            return_flags: TxnReturnFlags {
-                return_prev: false,
-                return_current: false,
-            },
-        };
-
-        let resp = match self.store.batch_txn(batch_req).await {
-            Ok(r) => r,
-            Err(e) => {
-                if matches!(e, StoreError::UncertainWrite) {
-                    self.reconcile_uncertain_batch(pre_rev, expected_rev, &staged)
-                        .await;
-                } else {
-                    self.leases.rollback_batch_history(expected_rev, &staged);
-                }
-                return Err(error::map_store_error(e));
-            }
-        };
-
-        let rev = resp.rev.get();
-        if resp.mutated {
-            self.leases.commit_batch(expected_rev, rev, &staged);
-        } else {
-            self.leases.rollback_batch_history(expected_rev, &staged);
-        }
-
-        Ok(PutResponse {
-            header: Some(self.header(rev)),
-            prev_kv,
-        })
+    fn is_not_leader_err(err: &StoreError) -> bool {
+        matches!(err, StoreError::Transient(msg) if msg.contains("not the raft leader"))
     }
 
-    /// Handle `/etcdserverpb.KV/DeleteRange`.
-    pub async fn delete_range(&self, req: DeleteRangeRequest) -> ShimResult<DeleteRangeResponse> {
-        self.check_request_bytes(&req)?;
-        let _guard = self.rw_lock.write().await;
+    /// Resolve a remote leader node to forward a write to, or `Ok(None)` if this
+    /// member should execute the write locally.
+    async fn resolve_forward_target(&self, forwarded: bool) -> ShimResult<Option<u64>> {
+        let Some(cluster) = &self.cluster else {
+            return Ok(None);
+        };
+        if cluster.is_leader() {
+            return Ok(None);
+        }
+        if forwarded {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        }
+        let Some(leader) = cluster
+            .resolve_leader_node(Duration::from_millis(200))
+            .await
+        else {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        };
+        if leader == cluster.store().id() {
+            Ok(None)
+        } else {
+            Ok(Some(leader))
+        }
+    }
 
-        let range = KeyRange::classify(&req.key, &req.range_end)?;
-        let targets: Vec<KvEntry> = match &range {
-            KeyRange::Empty => Vec::new(),
-            KeyRange::Single(key) => {
+    fn rewrite_member_id(&self, header: &mut Option<ResponseHeader>) {
+        if let Some(h) = header.as_mut() {
+            h.member_id = self.config.member_id;
+        }
+    }
+
+    /// Handle `/etcdserverpb.KV/Put`.
+    pub async fn put(&self, req: PutRequest) -> ShimResult<PutResponse> {
+        self.put_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.KV/Put`, optionally forwarding to the HA leader when
+    /// `forwarded == false`.
+    pub async fn put_maybe_forwarded(
+        &self,
+        req: PutRequest,
+        forwarded: bool,
+    ) -> ShimResult<PutResponse> {
+        self.check_request_bytes(&req)?;
+        validate_put_request(&req)?;
+        if req.lease != 0 {
+            self.reject_leases_in_ha()?;
+        }
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            return self.forward_put(leader, req).await;
+        }
+        match self.put_local(&req).await {
+            Ok(resp) => Ok(resp),
+            Err(LocalWriteErr::NotLeader) if !forwarded => {
+                if let Some(leader) = self.resolve_forward_target(false).await? {
+                    self.forward_put(leader, req).await
+                } else {
+                    Err(Box::new(Status::unavailable("etcdserver: no leader")))
+                }
+            }
+            Err(LocalWriteErr::NotLeader) => {
+                Err(Box::new(Status::unavailable("etcdserver: no leader")))
+            }
+            Err(LocalWriteErr::Status(s)) => Err(s),
+        }
+    }
+
+    async fn forward_put(&self, leader: u64, req: PutRequest) -> ShimResult<PutResponse> {
+        let Some(cluster) = &self.cluster else {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        };
+        let mut client = cluster.peer_client(leader).await?;
+        match client.put_forwarded(req).await {
+            Ok(mut resp) => {
+                self.rewrite_member_id(&mut resp.header);
+                Ok(resp)
+            }
+            Err(e) => {
+                cluster.evict_peer_client(leader).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn put_local(&self, req: &PutRequest) -> Result<PutResponse, LocalWriteErr> {
+        let _guard = self.rw_lock.write().await;
+        let need_pre_read = req.ignore_value || req.ignore_lease || req.prev_kv;
+        for attempt in 0..FENCED_WRITE_ATTEMPTS {
+            let pinned_at = if self.cluster.is_some() && need_pre_read {
+                let ri = self
+                    .store
+                    .read_index()
+                    .await
+                    .map_err(LocalWriteErr::from_store)?;
+                Some(ri)
+            } else {
+                None
+            };
+
+            let existing = if need_pre_read {
                 let (entry, _) = self
                     .store
-                    .get(key, None)
+                    .get(&req.key, pinned_at)
                     .await
-                    .map_err(error::map_store_error)?;
-                entry.into_iter().collect()
-            }
-            _ => {
-                let page = self
-                    .store
-                    .list_page(range.scan_prefix(), None, 0, None)
-                    .await
-                    .map_err(error::map_store_error)?;
-                page.entries
-                    .into_iter()
-                    .filter(|e| range.matches(&e.key))
-                    .collect()
-            }
-        };
+                    .map_err(LocalWriteErr::from_store)?;
+                entry
+            } else {
+                None
+            };
 
-        if targets.is_empty() {
-            return Ok(DeleteRangeResponse {
-                header: Some(self.current_header()),
-                deleted: 0,
-                prev_kvs: Vec::new(),
-            });
-        }
+            let value: Bytes = if req.ignore_value {
+                let Some(prev) = &existing else {
+                    return Err(LocalWriteErr::Status(error::key_not_found()));
+                };
+                prev.value.clone()
+            } else {
+                Bytes::copy_from_slice(&req.value)
+            };
 
-        let prev_kvs: Vec<KeyValue> = if req.prev_kv {
-            targets.iter().map(|e| self.entry_to_kv(e)).collect()
-        } else {
-            Vec::new()
-        };
-        let keys: Vec<Bytes> = targets.iter().map(|e| e.key.clone()).collect();
-        let ops: Vec<BatchOp> = keys.iter().cloned().map(BatchOp::delete).collect();
-        let pre_rev = self.store.current_revision().get();
+            let lease_id = if req.ignore_lease {
+                if existing.is_none() {
+                    return Err(LocalWriteErr::Status(error::key_not_found()));
+                }
+                self.leases.lease_for_key(&req.key)
+            } else {
+                if req.lease != 0 && !self.leases.exists(req.lease) {
+                    return Err(LocalWriteErr::Status(error::lease_not_found()));
+                }
+                req.lease
+            };
 
-        let resp = match self
-            .store
-            .batch_txn(BatchTxnRequest {
-                ops,
+            let prev_kv = if req.prev_kv {
+                existing.as_ref().map(|e| self.entry_to_kv(e))
+            } else {
+                None
+            };
+
+            let key_bytes = Bytes::copy_from_slice(&req.key);
+            let pre_rev =
+                pinned_at.map_or_else(|| self.store.current_revision().get(), Revision::get);
+            let expected_rev = pre_rev.saturating_add(1);
+            let staged = [StagedLeaseOp::Put {
+                key: key_bytes.clone(),
+                lease_id,
+            }];
+            self.leases.stage_batch_history(expected_rev, &staged);
+
+            let op = BatchOp::put(key_bytes, value);
+            let batch_req = BatchTxnRequest {
+                ops: vec![op],
                 return_flags: TxnReturnFlags {
                     return_prev: false,
                     return_current: false,
                 },
-            })
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                if matches!(e, StoreError::UncertainWrite) {
-                    if let Some(post_rev) = self.reconcile_uncertain_deletes(pre_rev, &keys).await {
-                        self.leases.record_deletes(&keys, post_rev);
-                    }
+                // A read-modify put (`prev_kv` / `ignore_*`) commits right after the
+                // snapshot it read, so its `prev_kv` and carried value/lease are exact.
+                expect_head: need_pre_read.then_some(Revision(pre_rev)),
+            };
+
+            let resp = match self.store.batch_txn(batch_req).await {
+                Ok(r) => r,
+                Err(StoreError::Conflict { .. }) if attempt + 1 < FENCED_WRITE_ATTEMPTS => {
+                    self.leases.rollback_batch_history(expected_rev, &staged);
+                    continue;
                 }
-                return Err(error::map_store_error(e));
+                Err(e) => {
+                    if matches!(e, StoreError::UncertainWrite) {
+                        self.reconcile_uncertain_batch(pre_rev, expected_rev, &staged)
+                            .await;
+                    } else {
+                        self.leases.rollback_batch_history(expected_rev, &staged);
+                    }
+                    return Err(LocalWriteErr::from_store(e));
+                }
+            };
+
+            let rev = resp.rev.get();
+            if resp.mutated {
+                self.leases.commit_batch(expected_rev, rev, &staged);
+            } else {
+                self.leases.rollback_batch_history(expected_rev, &staged);
             }
-        };
 
-        let rev = resp.rev.get();
-        let deleted = resp.results.iter().filter(|r| r.mutated).count() as i64;
-        if resp.mutated {
-            self.leases.record_deletes(&keys, rev);
+            return Ok(PutResponse {
+                header: Some(self.header(rev)),
+                prev_kv,
+            });
         }
+        Err(LocalWriteErr::Status(Box::new(Status::unavailable(
+            "etcdserver: concurrent leader change conflict",
+        ))))
+    }
 
-        Ok(DeleteRangeResponse {
-            header: Some(self.header(rev)),
-            deleted,
-            prev_kvs,
-        })
+    /// Handle `/etcdserverpb.KV/DeleteRange`.
+    pub async fn delete_range(&self, req: DeleteRangeRequest) -> ShimResult<DeleteRangeResponse> {
+        self.delete_range_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.KV/DeleteRange`, optionally forwarding to the HA leader.
+    pub async fn delete_range_maybe_forwarded(
+        &self,
+        req: DeleteRangeRequest,
+        forwarded: bool,
+    ) -> ShimResult<DeleteRangeResponse> {
+        self.check_request_bytes(&req)?;
+        let _ = KeyRange::classify(&req.key, &req.range_end)?;
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            return self.forward_delete_range(leader, req).await;
+        }
+        match self.delete_range_local(&req).await {
+            Ok(resp) => Ok(resp),
+            Err(LocalWriteErr::NotLeader) if !forwarded => {
+                if let Some(leader) = self.resolve_forward_target(false).await? {
+                    self.forward_delete_range(leader, req).await
+                } else {
+                    Err(Box::new(Status::unavailable("etcdserver: no leader")))
+                }
+            }
+            Err(LocalWriteErr::NotLeader) => {
+                Err(Box::new(Status::unavailable("etcdserver: no leader")))
+            }
+            Err(LocalWriteErr::Status(s)) => Err(s),
+        }
+    }
+
+    async fn forward_delete_range(
+        &self,
+        leader: u64,
+        req: DeleteRangeRequest,
+    ) -> ShimResult<DeleteRangeResponse> {
+        let Some(cluster) = &self.cluster else {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        };
+        let mut client = cluster.peer_client(leader).await?;
+        match client.delete_range_forwarded(req).await {
+            Ok(mut resp) => {
+                self.rewrite_member_id(&mut resp.header);
+                Ok(resp)
+            }
+            Err(e) => {
+                cluster.evict_peer_client(leader).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn delete_range_local(
+        &self,
+        req: &DeleteRangeRequest,
+    ) -> Result<DeleteRangeResponse, LocalWriteErr> {
+        let _guard = self.rw_lock.write().await;
+        let range = KeyRange::classify(&req.key, &req.range_end).map_err(LocalWriteErr::Status)?;
+        for attempt in 0..FENCED_WRITE_ATTEMPTS {
+            let pinned_at = if self.cluster.is_some() {
+                let ri = self
+                    .store
+                    .read_index()
+                    .await
+                    .map_err(LocalWriteErr::from_store)?;
+                Some(ri)
+            } else {
+                None
+            };
+
+            let targets: Vec<KvEntry> = match &range {
+                KeyRange::Empty => Vec::new(),
+                KeyRange::Single(key) => {
+                    let (entry, _) = self
+                        .store
+                        .get(key, pinned_at)
+                        .await
+                        .map_err(LocalWriteErr::from_store)?;
+                    entry.into_iter().collect()
+                }
+                _ => {
+                    let page = self
+                        .store
+                        .list_page(range.scan_prefix(), None, 0, pinned_at)
+                        .await
+                        .map_err(LocalWriteErr::from_store)?;
+                    page.entries
+                        .into_iter()
+                        .filter(|e| range.matches(&e.key))
+                        .collect()
+                }
+            };
+
+            if targets.is_empty() {
+                let header_rev =
+                    pinned_at.map_or_else(|| self.store.current_revision().get(), Revision::get);
+                return Ok(DeleteRangeResponse {
+                    header: Some(self.header(header_rev)),
+                    deleted: 0,
+                    prev_kvs: Vec::new(),
+                });
+            }
+
+            let prev_kvs: Vec<KeyValue> = if req.prev_kv {
+                targets.iter().map(|e| self.entry_to_kv(e)).collect()
+            } else {
+                Vec::new()
+            };
+            let keys: Vec<Bytes> = targets.iter().map(|e| e.key.clone()).collect();
+            let ops: Vec<BatchOp> = targets
+                .iter()
+                .map(|e| BatchOp::delete(e.key.clone()).with_expect(ExpectRev::Exact(e.mod_rev)))
+                .collect();
+            let pre_rev =
+                pinned_at.map_or_else(|| self.store.current_revision().get(), Revision::get);
+
+            // Fenced on the scan snapshot: a key inserted into the range (or any other
+            // write) after the scan conflicts, and the range is re-scanned, so the
+            // delete is atomic over the whole range exactly like etcd's.
+            let resp = match self
+                .store
+                .batch_txn(BatchTxnRequest {
+                    ops,
+                    return_flags: TxnReturnFlags {
+                        return_prev: false,
+                        return_current: false,
+                    },
+                    expect_head: Some(Revision(pre_rev)),
+                })
+                .await
+            {
+                Ok(r) => r,
+                Err(StoreError::Conflict { .. }) if attempt + 1 < FENCED_WRITE_ATTEMPTS => {
+                    continue;
+                }
+                Err(e) => {
+                    if matches!(e, StoreError::UncertainWrite) {
+                        if let Some(post_rev) =
+                            self.reconcile_uncertain_deletes(pre_rev, &keys).await
+                        {
+                            self.leases.record_deletes(&keys, post_rev);
+                        }
+                    }
+                    return Err(LocalWriteErr::from_store(e));
+                }
+            };
+
+            let rev = resp.rev.get();
+            let deleted = resp.results.iter().filter(|r| r.mutated).count() as i64;
+            if resp.mutated {
+                self.leases.record_deletes(&keys, rev);
+            }
+
+            return Ok(DeleteRangeResponse {
+                header: Some(self.header(rev)),
+                deleted,
+                prev_kvs,
+            });
+        }
+        Err(LocalWriteErr::Status(Box::new(Status::unavailable(
+            "etcdserver: concurrent leader change conflict",
+        ))))
     }
 
     /// Handle `/etcdserverpb.KV/Txn`.
@@ -865,63 +1156,149 @@ impl<S: KvStore> EtcdBackend<S> {
     /// 2. Commit all staged mutations in ONE single `store.batch_txn` revision
     ///    with pre-staged lease history so watchers never observe `lease: 0`.
     pub async fn txn(&self, req: EtcdTxnRequest) -> ShimResult<TxnResponse> {
+        self.txn_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.KV/Txn`, optionally forwarding to the HA leader.
+    pub async fn txn_maybe_forwarded(
+        &self,
+        req: EtcdTxnRequest,
+        forwarded: bool,
+    ) -> ShimResult<TxnResponse> {
         self.check_request_bytes(&req)?;
         let _ = validate_txn_static(&req, self.config.max_txn_ops, &BranchWrites::default())?;
+        if txn_attaches_lease(&req) {
+            self.reject_leases_in_ha()?;
+        }
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            return self.forward_txn(leader, req).await;
+        }
+        match self.txn_local(&req).await {
+            Ok(resp) => Ok(resp),
+            Err(LocalWriteErr::NotLeader) if !forwarded => {
+                if let Some(leader) = self.resolve_forward_target(false).await? {
+                    self.forward_txn(leader, req).await
+                } else {
+                    Err(Box::new(Status::unavailable("etcdserver: no leader")))
+                }
+            }
+            Err(LocalWriteErr::NotLeader) => {
+                Err(Box::new(Status::unavailable("etcdserver: no leader")))
+            }
+            Err(LocalWriteErr::Status(s)) => Err(s),
+        }
+    }
+
+    async fn forward_txn(&self, leader: u64, req: EtcdTxnRequest) -> ShimResult<TxnResponse> {
+        let Some(cluster) = &self.cluster else {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        };
+        let mut client = cluster.peer_client(leader).await?;
+        match client.txn_forwarded(req).await {
+            Ok(mut resp) => {
+                if let Some(mut header) = resp.header {
+                    header.member_id = self.config.member_id;
+                    stamp_txn_header(&mut resp, header);
+                }
+                Ok(resp)
+            }
+            Err(e) => {
+                cluster.evict_peer_client(leader).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn txn_local(&self, req: &EtcdTxnRequest) -> Result<TxnResponse, LocalWriteErr> {
         let _guard = self.rw_lock.write().await;
 
-        let snapshot_rev = self.store.current_revision().get();
-        let mut plan = TxnPlan {
-            snapshot_rev,
-            put_keys: HashSet::new(),
-            del_ranges: Vec::new(),
-            deleted_keys: HashSet::new(),
-            batch_ops: Vec::new(),
-            lease_ops: Vec::new(),
-            overlay: BTreeMap::new(),
-        };
-
-        let mut resp = self.plan_txn_locked(&req, &mut plan).await?;
-
-        let final_rev = if plan.batch_ops.is_empty() {
-            snapshot_rev
-        } else {
-            let expected_rev = snapshot_rev.saturating_add(1);
-            self.leases
-                .stage_batch_history(expected_rev, &plan.lease_ops);
-
-            let batch_req = BatchTxnRequest {
-                ops: plan.batch_ops,
-                return_flags: TxnReturnFlags {
-                    return_prev: false,
-                    return_current: false,
-                },
+        for attempt in 0..FENCED_WRITE_ATTEMPTS {
+            let (snapshot_rev, pinned_at) = if self.cluster.is_some() {
+                let ri = self
+                    .store
+                    .read_index()
+                    .await
+                    .map_err(LocalWriteErr::from_store)?;
+                (ri.get(), Some(ri))
+            } else {
+                (self.store.current_revision().get(), None)
             };
-            let commit_resp = match self.store.batch_txn(batch_req).await {
-                Ok(r) => r,
-                Err(e) => {
-                    if matches!(e, StoreError::UncertainWrite) {
-                        self.reconcile_uncertain_batch(snapshot_rev, expected_rev, &plan.lease_ops)
-                            .await;
-                    } else {
+
+            let mut plan = TxnPlan {
+                snapshot_rev,
+                pinned_at,
+                put_keys: HashSet::new(),
+                del_ranges: Vec::new(),
+                deleted_keys: HashSet::new(),
+                batch_ops: Vec::new(),
+                lease_ops: Vec::new(),
+                overlay: BTreeMap::new(),
+            };
+
+            let mut resp = self
+                .plan_txn_locked(req, &mut plan)
+                .await
+                .map_err(LocalWriteErr::Status)?;
+
+            let final_rev = if plan.batch_ops.is_empty() {
+                snapshot_rev
+            } else {
+                let expected_rev = snapshot_rev.saturating_add(1);
+                self.leases
+                    .stage_batch_history(expected_rev, &plan.lease_ops);
+
+                // Every compare, range and delete scan of the plan was evaluated at
+                // `snapshot_rev`: fence the commit on it so no write the plan did
+                // not observe (e.g. `x = 1` racing `if x = 0 then put y`, or a key
+                // inserted into a deleted range) is ordered in between. A conflict
+                // re-plans the whole `Txn` against a fresh snapshot.
+                let batch_req = BatchTxnRequest {
+                    ops: plan.batch_ops,
+                    return_flags: TxnReturnFlags {
+                        return_prev: false,
+                        return_current: false,
+                    },
+                    expect_head: Some(Revision(snapshot_rev)),
+                };
+                let commit_resp = match self.store.batch_txn(batch_req).await {
+                    Ok(r) => r,
+                    Err(StoreError::Conflict { .. }) if attempt + 1 < FENCED_WRITE_ATTEMPTS => {
                         self.leases
                             .rollback_batch_history(expected_rev, &plan.lease_ops);
+                        continue;
                     }
-                    return Err(error::map_store_error(e));
+                    Err(e) => {
+                        if matches!(e, StoreError::UncertainWrite) {
+                            self.reconcile_uncertain_batch(
+                                snapshot_rev,
+                                expected_rev,
+                                &plan.lease_ops,
+                            )
+                            .await;
+                        } else {
+                            self.leases
+                                .rollback_batch_history(expected_rev, &plan.lease_ops);
+                        }
+                        return Err(LocalWriteErr::from_store(e));
+                    }
+                };
+                let rev = commit_resp.rev.get();
+                if commit_resp.mutated {
+                    self.leases.commit_batch(expected_rev, rev, &plan.lease_ops);
+                } else {
+                    self.leases
+                        .rollback_batch_history(expected_rev, &plan.lease_ops);
                 }
+                rev
             };
-            let rev = commit_resp.rev.get();
-            if commit_resp.mutated {
-                self.leases.commit_batch(expected_rev, rev, &plan.lease_ops);
-            } else {
-                self.leases
-                    .rollback_batch_history(expected_rev, &plan.lease_ops);
-            }
-            rev
-        };
 
-        let final_header = self.header(final_rev);
-        stamp_txn_header(&mut resp, final_header);
-        Ok(resp)
+            let final_header = self.header(final_rev);
+            stamp_txn_header(&mut resp, final_header);
+            return Ok(resp);
+        }
+        Err(LocalWriteErr::Status(Box::new(Status::unavailable(
+            "etcdserver: concurrent leader change conflict",
+        ))))
     }
 
     fn plan_txn_locked<'a>(
@@ -932,7 +1309,7 @@ impl<S: KvStore> EtcdBackend<S> {
         Box::pin(async move {
             let mut succeeded = true;
             for cmp in &req.compare {
-                if !self.eval_compare_locked(cmp).await? {
+                if !self.eval_compare_locked(cmp, plan.pinned_at).await? {
                     succeeded = false;
                     break;
                 }
@@ -950,7 +1327,9 @@ impl<S: KvStore> EtcdBackend<S> {
             for op in ops {
                 let res = match &op.request {
                     Some(etcdserverpb::request_op::Request::RequestRange(r)) => {
-                        let range_resp = self.range_locked(r, Some(&plan.overlay)).await?;
+                        let range_resp = self
+                            .range_locked(r, Some(&plan.overlay), plan.pinned_at)
+                            .await?;
                         ResponseOp {
                             response: Some(etcdserverpb::response_op::Response::ResponseRange(
                                 range_resp,
@@ -1003,7 +1382,7 @@ impl<S: KvStore> EtcdBackend<S> {
 
         let (existing, _) = self
             .store
-            .get(&p.key, None)
+            .get(&p.key, plan.pinned_at)
             .await
             .map_err(error::map_store_error)?;
 
@@ -1045,7 +1424,15 @@ impl<S: KvStore> EtcdBackend<S> {
             lease: lease_id,
         };
         plan.overlay.insert(key_bytes.clone(), Some(predicted_kv));
-        plan.batch_ops.push(BatchOp::put(key_bytes.clone(), value));
+        let mut batch_op = BatchOp::put(key_bytes.clone(), value);
+        if plan.pinned_at.is_some() {
+            batch_op = batch_op.with_expect(
+                existing
+                    .as_ref()
+                    .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev)),
+            );
+        }
+        plan.batch_ops.push(batch_op);
         plan.lease_ops.push(StagedLeaseOp::Put {
             key: key_bytes,
             lease_id,
@@ -1076,7 +1463,7 @@ impl<S: KvStore> EtcdBackend<S> {
             KeyRange::Single(key) => {
                 let (entry, _) = self
                     .store
-                    .get(key, None)
+                    .get(key, plan.pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
                 entry.into_iter().collect()
@@ -1084,7 +1471,7 @@ impl<S: KvStore> EtcdBackend<S> {
             _ => {
                 let page = self
                     .store
-                    .list_page(range.scan_prefix(), None, 0, None)
+                    .list_page(range.scan_prefix(), None, 0, plan.pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
                 page.entries
@@ -1106,7 +1493,11 @@ impl<S: KvStore> EtcdBackend<S> {
                 prev_kvs.push(self.entry_to_kv(&entry));
             }
             plan.overlay.insert(entry.key.clone(), None);
-            plan.batch_ops.push(BatchOp::delete(entry.key.clone()));
+            let mut batch_op = BatchOp::delete(entry.key.clone());
+            if plan.pinned_at.is_some() {
+                batch_op = batch_op.with_expect(ExpectRev::Exact(entry.mod_rev));
+            }
+            plan.batch_ops.push(batch_op);
             plan.lease_ops
                 .push(StagedLeaseOp::Delete { key: entry.key });
         }
@@ -1123,7 +1514,11 @@ impl<S: KvStore> EtcdBackend<S> {
         })
     }
 
-    async fn eval_compare_locked(&self, cmp: &Compare) -> ShimResult<bool> {
+    async fn eval_compare_locked(
+        &self,
+        cmp: &Compare,
+        pinned_at: Option<Revision>,
+    ) -> ShimResult<bool> {
         let range = KeyRange::classify(&cmp.key, &cmp.range_end)?;
         let Ok(result_op) = etcdserverpb::compare::CompareResult::try_from(cmp.result) else {
             return Err(Box::new(Status::invalid_argument(
@@ -1141,7 +1536,7 @@ impl<S: KvStore> EtcdBackend<S> {
             KeyRange::Single(key) => {
                 let (entry, _) = self
                     .store
-                    .get(key, None)
+                    .get(key, pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
                 entry.map(|e| self.entry_to_kv(&e)).into_iter().collect()
@@ -1149,7 +1544,7 @@ impl<S: KvStore> EtcdBackend<S> {
             _ => {
                 let page = self
                     .store
-                    .list_page(range.scan_prefix(), None, 0, None)
+                    .list_page(range.scan_prefix(), None, 0, pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
                 page.entries
@@ -1202,19 +1597,84 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Handle `/etcdserverpb.KV/Compact`.
     pub async fn compact(&self, req: CompactionRequest) -> ShimResult<CompactionResponse> {
+        self.compact_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.KV/Compact`, optionally forwarding to the HA leader.
+    pub async fn compact_maybe_forwarded(
+        &self,
+        req: CompactionRequest,
+        forwarded: bool,
+    ) -> ShimResult<CompactionResponse> {
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            return self.forward_compact(leader, req).await;
+        }
+        match self.compact_local(&req).await {
+            Ok(resp) => Ok(resp),
+            Err(LocalWriteErr::NotLeader) if !forwarded => {
+                if let Some(leader) = self.resolve_forward_target(false).await? {
+                    self.forward_compact(leader, req).await
+                } else {
+                    Err(Box::new(Status::unavailable("etcdserver: no leader")))
+                }
+            }
+            Err(LocalWriteErr::NotLeader) => {
+                Err(Box::new(Status::unavailable("etcdserver: no leader")))
+            }
+            Err(LocalWriteErr::Status(s)) => Err(s),
+        }
+    }
+
+    async fn forward_compact(
+        &self,
+        leader: u64,
+        req: CompactionRequest,
+    ) -> ShimResult<CompactionResponse> {
+        let Some(cluster) = &self.cluster else {
+            return Err(Box::new(Status::unavailable("etcdserver: no leader")));
+        };
+        let mut client = cluster.peer_client(leader).await?;
+        match client.compact_forwarded(req).await {
+            Ok(mut resp) => {
+                self.rewrite_member_id(&mut resp.header);
+                Ok(resp)
+            }
+            Err(e) => {
+                cluster.evict_peer_client(leader).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn compact_local(
+        &self,
+        req: &CompactionRequest,
+    ) -> Result<CompactionResponse, LocalWriteErr> {
         let _guard = self.rw_lock.write().await;
         if req.revision <= 0 {
-            return Err(error::compacted());
+            return Err(LocalWriteErr::Status(error::compacted()));
         }
         let target = req.revision as u64;
-        let head = self.store.current_revision().get();
-        let floor = self.effective_compact_rev();
+        let head = if self.cluster.is_some() {
+            self.store
+                .read_index()
+                .await
+                .map_err(LocalWriteErr::from_store)?
+                .get()
+        } else {
+            self.store.current_revision().get()
+        };
+        let floor = if self.cluster.is_some() {
+            self.explicit_compact_rev().max(ETCD_INITIAL_REVISION)
+        } else {
+            self.effective_compact_rev()
+        };
 
         if target > head {
-            return Err(error::future_rev());
+            return Err(LocalWriteErr::Status(error::future_rev()));
         }
         if target <= floor {
-            return Err(error::compacted());
+            return Err(LocalWriteErr::Status(error::compacted()));
         }
 
         // Compact the underlying store to `target - 1` (clamped at the empty-store revision)
@@ -1226,7 +1686,7 @@ impl<S: KvStore> EtcdBackend<S> {
             .store
             .compact(Revision(store_target))
             .await
-            .map_err(error::map_store_error)?;
+            .map_err(LocalWriteErr::from_store)?;
         self.explicit_compact_rev.store(target, Ordering::Release);
         self.prune_lease_history();
 
@@ -1239,6 +1699,7 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Handle `/etcdserverpb.Lease/LeaseGrant`.
     pub async fn lease_grant(&self, req: LeaseGrantRequest) -> ShimResult<LeaseGrantResponse> {
+        self.reject_leases_in_ha()?;
         let (id, ttl) = self.leases.grant(req.id, req.ttl)?;
         Ok(LeaseGrantResponse {
             header: Some(self.current_header()),
@@ -1254,6 +1715,7 @@ impl<S: KvStore> EtcdBackend<S> {
     /// the write lock, and ONLY removes the lease from [`LeaseManager`] if the
     /// store commit succeeds.
     pub async fn lease_revoke(&self, req: LeaseRevokeRequest) -> ShimResult<LeaseRevokeResponse> {
+        self.reject_leases_in_ha()?;
         let _guard = self.rw_lock.write().await;
         let Some(keys) = self.leases.peek_lease_keys(req.id) else {
             return Err(error::lease_not_found());
@@ -1282,6 +1744,7 @@ impl<S: KvStore> EtcdBackend<S> {
         &self,
         req: LeaseTimeToLiveRequest,
     ) -> ShimResult<LeaseTimeToLiveResponse> {
+        self.reject_leases_in_ha()?;
         let header = Some(self.current_header());
         match self.leases.time_to_live(req.id, req.keys) {
             Some((ttl, granted_ttl, keys)) => Ok(LeaseTimeToLiveResponse {
@@ -1303,6 +1766,7 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Handle `/etcdserverpb.Lease/LeaseLeases`.
     pub async fn lease_leases(&self, _req: LeaseLeasesRequest) -> ShimResult<LeaseLeasesResponse> {
+        self.reject_leases_in_ha()?;
         let leases = self
             .leases
             .list_ids()
@@ -1365,6 +1829,7 @@ impl<S: KvStore> EtcdBackend<S> {
                     return_prev: false,
                     return_current: false,
                 },
+                expect_head: None,
             })
             .await
         {
@@ -1460,14 +1925,22 @@ impl<S: KvStore> EtcdBackend<S> {
         let db_size_in_use = data_bytes.max(4096);
         let db_size = db_size_in_use.max(16_384);
 
+        let (leader, raft_term, raft_index, raft_applied_index) = match &self.cluster {
+            Some(c) => {
+                let (commit, applied) = c.raft_indices();
+                (c.leader_member_id(), c.raft_term(), commit, applied)
+            }
+            None => (self.config.member_id, self.config.raft_term, rev, rev),
+        };
+
         Ok(StatusResponse {
             header: Some(self.header(rev)),
             version: ETCD_SERVER_VERSION.to_owned(),
             db_size,
-            leader: self.config.member_id,
-            raft_index: rev,
-            raft_term: self.config.raft_term,
-            raft_applied_index: rev,
+            leader,
+            raft_index,
+            raft_term,
+            raft_applied_index,
             errors: Vec::new(),
             db_size_in_use,
             is_learner: false,
@@ -1483,7 +1956,7 @@ impl<S: KvStore> EtcdBackend<S> {
         })
     }
 
-    /// Handle `/etcdserverpb.Maintenance/Hash`.
+    /// Handle `/etcdserverpb.Maintenance/Hash`: framed hash of the live keyspace.
     pub async fn hash(&self, _req: HashRequest) -> ShimResult<HashResponse> {
         let _guard = self.rw_lock.read().await;
         let page = self
@@ -1491,43 +1964,114 @@ impl<S: KvStore> EtcdBackend<S> {
             .list_page(b"", None, 0, None)
             .await
             .map_err(error::map_store_error)?;
-        let hash = fnv1a_32_entries(&page.entries);
+        let mut h = FramedHash::new();
+        for e in &page.entries {
+            h.live(e);
+        }
         Ok(HashResponse {
             header: Some(self.header(page.rev.get())),
-            hash,
+            hash: h.finish(),
         })
     }
 
     /// Handle `/etcdserverpb.Maintenance/HashKV`.
+    ///
+    /// Mirrors upstream `server/storage/mvcc/hash.go`: the hash covers every MVCC
+    /// record this member retains up to the target revision — the version of each
+    /// live key as of the compaction floor `C` (upstream's `keep` set) plus **every**
+    /// record in `(C, target]`, superseded puts and deletion tombstones included — so
+    /// two members that agree on the latest values but diverged in history disagree.
+    /// Records are framed unambiguously ([`FramedHash`]: tag + length-prefixed key and
+    /// value), so `a=bc` never collides with `ab=c`.
+    ///
+    /// `compact_revision` is this member's **effective** history floor
+    /// ([`Self::effective_compact_rev`]: the explicit `Compact` watermark or any higher
+    /// floor the local store actually has, e.g. after a restart from a snapshot), i.e.
+    /// exactly the `C` the hash starts from.
     pub async fn hash_kv(&self, req: HashKvRequest) -> ShimResult<HashKvResponse> {
         let _guard = self.rw_lock.read().await;
+        if self.cluster.is_some() {
+            let _ = self
+                .store
+                .read_index()
+                .await
+                .map_err(error::map_store_error)?;
+        }
         let current_rev = self.store.current_revision().get();
-        let compacted_rev = self.effective_compact_rev();
-        let at = if req.revision > 0 {
+        let floor = self.effective_compact_rev();
+        let target = if req.revision > 0 {
             let target = req.revision as u64;
             if target > current_rev {
                 return Err(error::future_rev());
             }
-            if target < compacted_rev && target < current_rev {
+            if target < floor && target < current_rev {
                 return Err(error::compacted());
             }
-            Some(Revision(target))
+            target
         } else {
-            None
+            current_rev
         };
-        let page = self
-            .store
-            .list_page(b"", None, 0, at)
-            .await
-            .map_err(error::map_store_error)?;
-        let hash = fnv1a_32_entries(&page.entries);
-        let header_rev = self.store.current_revision().get().max(page.rev.get());
+        let base = floor.min(target);
+        let hash = self.hash_retained_history(base, target).await?;
+        let header_rev = self.store.current_revision().get().max(target);
         Ok(HashKvResponse {
             header: Some(self.header(header_rev)),
             hash,
-            compact_revision: compacted_rev.min(header_rev) as i64,
-            hash_revision: page.rev.get() as i64,
+            compact_revision: base as i64,
+            hash_revision: target as i64,
         })
+    }
+
+    /// Framed hash of the state at `base` plus every record in `(base, target]`.
+    async fn hash_retained_history(&self, base: u64, target: u64) -> ShimResult<u32> {
+        let mut h = FramedHash::new();
+        h.u64(base);
+        h.u64(target);
+        let page = self
+            .store
+            .list_page(b"", None, 0, Some(Revision(base)))
+            .await
+            .map_err(error::map_store_error)?;
+        for e in &page.entries {
+            h.live(e);
+        }
+        if target <= base {
+            return Ok(h.finish());
+        }
+        // `(base, target]` replays from the store's retained history (never counted
+        // against the live queue); everything up to `target <= head` is ready now.
+        let mut cursor = self
+            .store
+            .subscribe(b"", Revision(base))
+            .map_err(error::map_store_error)?;
+        let mut last = base;
+        loop {
+            let ev = match cursor.try_next() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => return Err(error::map_store_error(e)),
+            };
+            let rev = ev.rev().get();
+            if rev > target {
+                break;
+            }
+            match ev {
+                WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => {
+                    h.live(&entry);
+                }
+                WatchEvent::Deleted { prev, rev } => h.tombstone(rev.get(), &prev.key),
+                WatchEvent::Bookmark { .. } => continue,
+            }
+            last = rev;
+        }
+        if last != target {
+            // Every revision in `(base, target]` is a mutation: missing any of them
+            // means the retained history is incomplete — never hash a partial view.
+            return Err(Box::new(Status::unavailable(format!(
+                "etcdserver: HashKV history incomplete: replayed up to {last}, target {target}"
+            ))));
+        }
+        Ok(h.finish())
     }
 
     // ------------------------------------------------------------- Cluster RPC
@@ -1541,16 +2085,35 @@ impl<S: KvStore> EtcdBackend<S> {
                 .await
                 .map_err(error::map_store_error)?;
         }
-        Ok(MemberListResponse {
-            header: Some(self.current_header()),
-            members: vec![Member {
+        let members = match &self.cluster {
+            Some(c) => c.members(),
+            None => vec![Member {
                 id: self.config.member_id,
                 name: self.config.member_name.clone(),
                 peer_urls: self.config.advertise_peer_urls.clone(),
                 client_urls: self.config.advertise_client_urls.clone(),
                 is_learner: false,
             }],
+        };
+        Ok(MemberListResponse {
+            header: Some(self.current_header()),
+            members,
         })
+    }
+}
+
+enum LocalWriteErr {
+    NotLeader,
+    Status(Box<Status>),
+}
+
+impl LocalWriteErr {
+    fn from_store(err: StoreError) -> Self {
+        if EtcdBackend::<rk_mvcc_cacher::MvccCacher>::is_not_leader_err(&err) {
+            Self::NotLeader
+        } else {
+            Self::Status(error::map_store_error(err))
+        }
     }
 }
 
@@ -1701,6 +2264,20 @@ fn validate_branch_static(
     Ok(local)
 }
 
+/// `true` when any `Put` in either branch (recursively) attaches a lease.
+fn txn_attaches_lease(req: &EtcdTxnRequest) -> bool {
+    req.success
+        .iter()
+        .chain(&req.failure)
+        .any(|op| match &op.request {
+            Some(etcdserverpb::request_op::Request::RequestPut(p)) => p.lease != 0,
+            Some(etcdserverpb::request_op::Request::RequestTxn(nested)) => {
+                txn_attaches_lease(nested)
+            }
+            _ => false,
+        })
+}
+
 fn validate_put_request(req: &PutRequest) -> ShimResult<()> {
     if req.key.is_empty() {
         return Err(error::empty_key());
@@ -1756,21 +2333,68 @@ fn stamp_txn_header(resp: &mut TxnResponse, header: ResponseHeader) {
     }
 }
 
-/// Deterministic FNV-1a 32-bit hash over key/value/revision state (for `Hash`/`HashKV`).
-fn fnv1a_32_entries(entries: &[KvEntry]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    let feed = |h: &mut u32, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u32::from(b);
-            *h = h.wrapping_mul(0x0100_0193);
-        }
-    };
-    for e in entries {
-        feed(&mut hash, &e.key);
-        feed(&mut hash, &e.value);
-        feed(&mut hash, &e.create_rev.get().to_le_bytes());
-        feed(&mut hash, &e.mod_rev.get().to_le_bytes());
-        feed(&mut hash, &e.version.to_le_bytes());
+/// Deterministic, unambiguously framed FNV-1a 32-bit hasher for `Hash` / `HashKV`.
+///
+/// Every record is `tag, revision, len(key), key, ...` with fixed-width integers and
+/// length-prefixed byte strings, so no two distinct record sequences feed the same
+/// byte stream (e.g. key `a` + value `bc` vs key `ab` + value `c`).
+#[derive(Clone, Copy, Debug)]
+pub struct FramedHash(u32);
+
+impl Default for FramedHash {
+    fn default() -> Self {
+        Self::new()
     }
-    hash
+}
+
+impl FramedHash {
+    const LIVE: u8 = b'P';
+    const TOMBSTONE: u8 = b'D';
+
+    /// Empty hash state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(0x811c_9dc5)
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u32::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0193);
+        }
+    }
+
+    /// Feed a fixed-width integer.
+    pub fn u64(&mut self, v: u64) {
+        self.raw(&v.to_le_bytes());
+    }
+
+    /// Feed a length-prefixed byte string.
+    pub fn field(&mut self, bytes: &[u8]) {
+        self.u64(bytes.len() as u64);
+        self.raw(bytes);
+    }
+
+    /// Feed a put record (a key's version at `entry.mod_rev`).
+    pub fn live(&mut self, entry: &KvEntry) {
+        self.raw(&[Self::LIVE]);
+        self.u64(entry.mod_rev.get());
+        self.field(&entry.key);
+        self.u64(entry.create_rev.get());
+        self.u64(entry.version);
+        self.field(&entry.value);
+    }
+
+    /// Feed a deletion tombstone of `key` at `rev`.
+    pub fn tombstone(&mut self, rev: u64, key: &[u8]) {
+        self.raw(&[Self::TOMBSTONE]);
+        self.u64(rev);
+        self.field(key);
+    }
+
+    /// The 32-bit digest.
+    #[must_use]
+    pub const fn finish(self) -> u32 {
+        self.0
+    }
 }

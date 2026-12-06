@@ -1083,3 +1083,31 @@ async fn p2_12_lease_release_failure_is_reported() {
     let lease = server.get::<Lease>("kube-system", "kcm").unwrap();
     assert_eq!(lease.spec.holder_identity.as_deref(), Some(""));
 }
+
+/// coredns-stock R1 P1-5: every typed informer lists and watches as the
+/// configured controller identity (`config.request`), the same principal the
+/// controllers write with — never the built-in `system:kube-controller-manager`
+/// default — so reads and writes are authorized against one RBAC subject.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_5_informers_use_the_configured_controller_identity() {
+    let server = FakeServer::new();
+    let mut cfg = base_config(&[
+        ControllerName::ReplicaSet,
+        ControllerName::Deployment,
+        ControllerName::EndpointSlice,
+        ControllerName::Namespace,
+        ControllerName::RootCaPublisher,
+        ControllerName::GarbageCollector,
+        ControllerName::NodeLifecycle,
+    ]);
+    cfg.request = RequestContext::new(rk_client_api::Identity::new("system:rk-controller-manager"));
+    let h = start(&server, cfg).await;
+    let users = server.reader_users.lock().unwrap().clone();
+    stop(h).await;
+    assert!(!users.is_empty(), "no informer LIST/WATCH observed");
+    assert_eq!(
+        users.into_iter().collect::<Vec<_>>(),
+        ["system:rk-controller-manager"],
+        "informers must read as the configured identity only"
+    );
+}

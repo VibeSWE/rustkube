@@ -41,6 +41,17 @@ pub enum NftOp {
         /// Table name.
         name: String,
     },
+    /// R4 P1-3: exclusive `NFT_MSG_NEWTABLE` (`NLM_F_CREATE | NLM_F_EXCL`)
+    /// carrying the creating applier's owner marker as `NFTA_TABLE_USERDATA`
+    /// ([`crate::NftBatch::create_table_exclusive`]).
+    CreateTableExclusive {
+        /// Netfilter family (`NFPROTO_INET`).
+        family: u8,
+        /// Table name.
+        name: String,
+        /// Per-instance owner marker (`1..=NFT_USERDATA_MAXLEN` bytes).
+        owner: Vec<u8>,
+    },
     /// `NFT_MSG_DELTABLE`.
     DeleteTable {
         /// Netfilter family (`NFPROTO_INET`).
@@ -210,6 +221,13 @@ pub(crate) fn encode_op_into_batch(batch: &mut NftBatch, op: &NftOp) -> Result<(
     match op {
         NftOp::AddTable { family, name } => {
             batch.add_table(*family, name)?;
+        }
+        NftOp::CreateTableExclusive {
+            family,
+            name,
+            owner,
+        } => {
+            batch.create_table_exclusive(*family, name, owner)?;
         }
         NftOp::DeleteTable { family, name } => {
             batch.delete_table(*family, name)?;

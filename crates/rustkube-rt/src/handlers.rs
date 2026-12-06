@@ -25,6 +25,34 @@ const LIST_CHUNK: usize = 64;
 /// refusing with a retryable `FailedPrecondition`.
 const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// P1-2: the first isolation field of `s` the active mode `iso` cannot
+/// enforce, or `None`. `--isolation none` launches plain host processes: it
+/// never applies a rootfs (or its read-only remount), bind mounts, a
+/// uid/gid/supplementary-group identity or a capability set (`0` is the
+/// full-isolation "drop every capability" contract). Such a spec is refused
+/// at create **and** re-validated before every launch or exec of a
+/// *persisted* container, so a journal written under `--isolation full` and
+/// reopened under `--isolation none` never turns a confined container into
+/// an unconfined host process. (`none` cannot create a spec carrying any of
+/// these fields, so every such persisted spec came from a stricter mode.)
+#[must_use]
+pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static str> {
+    if iso == Isolation::Full {
+        return None;
+    }
+    [
+        (!s.rootfs.is_empty(), "rootfs"),
+        (s.readonly_rootfs, "readOnlyRootFilesystem"),
+        (!s.mounts.is_empty(), "mounts"),
+        (s.uid != 0, "uid"),
+        (s.gid != 0, "gid"),
+        (!s.groups.is_empty(), "supplementary groups"),
+        (s.capabilities != 0, "capability set"),
+    ]
+    .into_iter()
+    .find_map(|(set, field)| set.then_some(field))
+}
+
 /// Validates a container spec against the runtime's isolation mode, including that
 /// both its `ContainerCreated` event and its per-container compacted snapshot record
 /// fit [`crate::journal::MAX_RECORD`] ([`crate::journal::container_fits`]), so a
@@ -58,13 +86,58 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             ));
         }
     }
-    if iso == Isolation::None && (!s.rootfs.is_empty() || s.readonly_rootfs) {
-        return bad("rootfs requires --isolation full");
+    if let Some(field) = isolation_violation(s, iso) {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{field} requires --isolation full (rootfs and mounts require --isolation full)"
+            ),
+        ));
     }
     if s.readonly_rootfs && s.rootfs.is_empty() {
         // Host-binary mode has no root of its own to make read-only: refuse instead of
         // reporting a read-only root that is not.
         return bad("readonly_rootfs requires a rootfs");
+    }
+    if !s.mounts.is_empty() && s.rootfs.is_empty() {
+        return bad("mounts require a rootfs");
+    }
+    for m in &s.mounts {
+        if m.source_root.is_empty()
+            || m.source_root.contains('\0')
+            || !ids::is_normalized_absolute(Path::new(&m.source_root))
+        {
+            return bad("mount source_root must be a normalized absolute NUL-free path");
+        }
+        if !is_strict_relative(&m.sub_path) {
+            return bad("mount sub_path must be relative without '.', '..' or empty components");
+        }
+        if m.container_path.is_empty()
+            || m.container_path == "/"
+            || m.container_path.contains('\0')
+            || !ids::is_normalized_absolute(Path::new(&m.container_path))
+        {
+            return bad(
+                "mount container_path must be a non-root normalized absolute NUL-free path",
+            );
+        }
+        if m.is_legacy_unpinned() {
+            // P1-1/P1-4: a mount without a pinned root identity is a path-only
+            // (`127db85`) grant; it is never authorized for a launch.
+            return bad(LEGACY_MOUNT_NEEDS_AUTHORIZATION);
+        }
+        if crate::launch::is_proc_destination(Path::new(&m.container_path)) {
+            // P1-2: `/proc` is the kernel interface the read-only-root check and
+            // the payload rely on; no volume may shadow any part of it.
+            return bad("mount container_path must not be /proc or below it");
+        }
+    }
+    let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
+    dsts.sort_unstable();
+    if dsts.windows(2).any(|w| w.first() == w.get(1)) {
+        // P1-3: two binds on one destination would leave the first one
+        // shadowed (its final-destination mount-id check could never pass).
+        return bad("duplicate mount container_path");
     }
     if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
         return bad("cpu_period_us must be >= 1000");
@@ -73,6 +146,53 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         return bad(
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
         );
+    }
+    Ok(())
+}
+
+/// Error text for a mount without a pinned `root_identity` (a path-only
+/// grant decoded from a pre-confinement `127db85` record).
+pub const LEGACY_MOUNT_NEEDS_AUTHORIZATION: &str = "mount has no pinned root_identity \
+     (path-only grant from a pre-upgrade record): fresh kubelet authorization required, \
+     recreate the container";
+
+/// `true` for an empty path or a strictly relative one whose components are
+/// all normal names (no `.`/`..`/empty components, no leading `/`, no NUL).
+#[must_use]
+pub fn is_strict_relative(p: &str) -> bool {
+    p.is_empty()
+        || (p.len() <= 4096
+            && !p.contains('\0')
+            && p.split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
+}
+
+/// Mounts are only accepted when rt has a `--volume-root` and every
+/// `source_root` lies strictly below it (re-checked by the launcher on the
+/// pinned `--volume-root` fd at every launch, including recovered ones).
+///
+/// # Errors
+/// `InvalidArgument` with the reason.
+pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
+    if s.mounts.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = volume_root else {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "mounts require rt --volume-root (none configured: bind mounts disabled)",
+        ));
+    };
+    for m in &s.mounts {
+        if !ids::is_strictly_below(Path::new(&m.source_root), root) {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "mount source_root {:?} is not strictly below rt --volume-root",
+                    m.source_root
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -103,8 +223,21 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
     Ok(())
 }
 
-/// Splits `items` into frames that each encode within `MAX_FRAME`; `mk(chunk, last)`.
+/// Splits `items` into frames that each encode within `MAX_FRAME` at [`api::API_VERSION`];
+/// `mk(chunk, last)`.
 pub fn chunk_frames<T: Clone>(
+    req_id: u32,
+    items: &[T],
+    mk: &dyn Fn(Vec<T>, bool) -> Response,
+    out: &mut Vec<Vec<u8>>,
+) {
+    chunk_frames_version(api::API_VERSION, req_id, items, mk, out);
+}
+
+/// Splits `items` into frames that each encode within `MAX_FRAME` at protocol `version`;
+/// `mk(chunk, last)`.
+pub fn chunk_frames_version<T: Clone>(
+    version: u8,
     req_id: u32,
     items: &[T],
     mk: &dyn Fn(Vec<T>, bool) -> Response,
@@ -113,8 +246,9 @@ pub fn chunk_frames<T: Clone>(
     let mut scratch = Vec::new();
     let mut rest = items;
     if rest.is_empty() {
-        api::encode_frame(
+        api::encode_frame_version(
             &mut scratch,
+            version,
             &Frame::Response {
                 req_id,
                 resp: mk(Vec::new(), true),
@@ -128,7 +262,7 @@ pub fn chunk_frames<T: Clone>(
         loop {
             let (head, tail) = rest.split_at(n);
             let resp = mk(head.to_vec(), tail.is_empty());
-            api::encode_frame(&mut scratch, &Frame::Response { req_id, resp });
+            api::encode_frame_version(&mut scratch, version, &Frame::Response { req_id, resp });
             if scratch.len() <= api::MAX_FRAME || n == 1 {
                 out.push(std::mem::take(&mut scratch));
                 rest = tail;
@@ -157,6 +291,7 @@ fn container_status(
     rec: &ContainerRec,
     id: ContainerId,
     incomplete: bool,
+    logs_drained: bool,
 ) -> Option<ContainerStatus> {
     Some(ContainerStatus {
         id,
@@ -169,10 +304,15 @@ fn container_status(
         exit: rec.exit,
         log_path: rec.spec.log_path.clone(),
         log_incomplete: incomplete,
+        logs_drained: Some(logs_drained),
     })
 }
 
 impl Rt {
+    fn conn_proto(&self, i: usize) -> u8 {
+        self.conns.get(i).map_or(api::API_VERSION_V1, |c| c.proto)
+    }
+
     /// Queues one response (+ fds) on connection `i`.
     pub(crate) fn reply(&mut self, i: usize, req_id: u32, resp: Response, fds: Vec<OwnedFd>) {
         let flow = match self.conns.get_mut(i) {
@@ -223,8 +363,10 @@ impl Rt {
             }
             Request::ListSandboxes => {
                 let list = self.sandbox_statuses();
+                let ver = self.conn_proto(i);
                 let mut frames = Vec::new();
-                chunk_frames(
+                chunk_frames_version(
+                    ver,
                     req_id,
                     &list,
                     &|list, last| Response::Sandboxes { list, more: !last },
@@ -253,8 +395,10 @@ impl Rt {
         match req {
             Request::ListContainers(pod) => {
                 let list = self.container_statuses(pod.as_ref());
+                let ver = self.conn_proto(i);
                 let mut frames = Vec::new();
-                chunk_frames(
+                chunk_frames_version(
+                    ver,
                     req_id,
                     &list,
                     &|list, last| Response::Containers { list, more: !last },
@@ -327,8 +471,10 @@ impl Rt {
     fn snapshot(&mut self, i: usize, req_id: u32) {
         let sb = self.sandbox_statuses();
         let cs = self.container_statuses(None);
+        let ver = self.conn_proto(i);
         let mut frames = Vec::new();
-        chunk_frames(
+        chunk_frames_version(
+            ver,
             req_id,
             &sb,
             &|sandboxes, _| Response::SnapshotChunk {
@@ -338,7 +484,8 @@ impl Rt {
             &mut frames,
         );
         if !cs.is_empty() {
-            chunk_frames(
+            chunk_frames_version(
+                ver,
                 req_id,
                 &cs,
                 &|containers, _| Response::SnapshotChunk {
@@ -349,8 +496,9 @@ impl Rt {
             );
         }
         let mut end = Vec::new();
-        api::encode_frame(
+        api::encode_frame_version(
             &mut end,
+            ver,
             &Frame::Response {
                 req_id,
                 resp: Response::SnapshotEnd {
@@ -386,12 +534,13 @@ impl Rt {
             .iter()
             .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
             .filter_map(|(id, c)| {
+                let live = self.live(id);
                 let incomplete = c.log_incomplete
                     || self.log_incomplete.contains(id)
-                    || self
-                        .live(id)
-                        .is_some_and(crate::supervise::Live::log_incomplete);
-                container_status(c, *id, incomplete)
+                    || live.is_some_and(crate::supervise::Live::log_incomplete);
+                let logs_drained = c.state == ContainerState::Exited
+                    && live.is_none_or(crate::supervise::Live::logs_drained);
+                container_status(c, *id, incomplete, logs_drained)
             })
             .collect()
     }
@@ -426,6 +575,7 @@ impl Rt {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
+        validate_mount_roots(&spec, self.cfg.volume_root.as_deref())?;
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -441,7 +591,19 @@ impl Rt {
                 "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
             ));
         }
-        self.append(EventKind::ContainerCreated(Box::new(spec)))
+        // R4 P1-1: the creating isolation mode is durable BEFORE the
+        // container is journaled, so no journaled container lacks it; R5
+        // P1-5: bound to this instance's `created_ns` (the event timestamp).
+        let created_ns = crate::util::now_ns();
+        self.iso_ledger
+            .record(id, created_ns, self.cfg.isolation)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::Internal,
+                    format!("persist isolation ledger: {e}"),
+                )
+            })?;
+        self.append_at(EventKind::ContainerCreated(Box::new(spec)), created_ns)
             .map_err(|e| journal_err(&e))?;
         Ok(())
     }
@@ -502,6 +664,7 @@ impl Rt {
         let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
+        self.iso_ledger.forget(id);
         if let Some(leaf) = leaf {
             let _ = self.remove_leaf(*id, leaf);
         }
@@ -688,6 +851,48 @@ impl Rt {
 mod tests {
     use super::*;
 
+    /// R4 P1-1: `CreateContainer` durably records the creating
+    /// `--isolation` mode in the ledger next to the journal (before the
+    /// container is journaled); `RemoveContainer` forgets it.
+    #[test]
+    fn create_records_and_remove_forgets_isolation_mode() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("isoledger-create");
+        let pod = PodUid::new("p1").unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        rt.create_sandbox(&crate::api::SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+        })
+        .unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        let created_ns = rt.journal.state().containers[&id].created_ns;
+        assert_eq!(
+            rt.iso_ledger.mode_of(&id, created_ns),
+            Some(Isolation::None)
+        );
+        let ledger = dir.join("journal").join(crate::isoledger::LEDGER_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            format!("rk-isolation-ledger v2\nc1\t{created_ns}\tnone\n")
+        );
+        rt.remove_container(&id).unwrap();
+        assert_eq!(rt.iso_ledger.mode_of(&id, created_ns), None);
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            "rk-isolation-ledger v2\n"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// R4: a pod UID whose previous incarnation's cgroup is still parked in
     /// `busy_pods` cannot be recreated (one synchronous cleanup pass, then a retryable
     /// `Unavailable`); and a stale `busy_pods` entry for a *live* sandbox is dropped by
@@ -775,6 +980,65 @@ mod tests {
         s.rootfs = "/rootfs".into();
         assert!(validate_container_spec(&s, Isolation::Full).is_ok());
         assert!(validate_container_spec(&s, Isolation::None).is_err());
+        // P1-2: `none` never accepts an identity/capability contract it
+        // cannot apply (so a persisted spec carrying one came from `full`).
+        assert!(validate_container_spec(&spec(), Isolation::None).is_ok());
+        let identity: [fn(&mut ContainerSpec); 4] = [
+            |s| s.uid = 65534,
+            |s| s.gid = 65534,
+            |s| s.groups = vec![1],
+            |s| s.capabilities = 1 << 10,
+        ];
+        for f in identity {
+            let mut s = spec();
+            f(&mut s);
+            let (code, msg) = validate_container_spec(&s, Isolation::None).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(msg.contains("requires --isolation full"), "{msg}");
+            assert!(validate_container_spec(&s, Isolation::Full).is_ok());
+        }
+    }
+
+    /// P1-1/P1-2/P1-3/P1-4: every mount must carry a pinned identity (a
+    /// legacy path-only grant needs fresh authorization), never target
+    /// `/proc`, and never share a destination with another mount.
+    #[test]
+    fn mount_contract_validation() {
+        use crate::api::MountSpec;
+        let mount = |dst: &str| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: dst.into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+        };
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        s.mounts = vec![mount("/a"), mount("/a/b")];
+        validate_container_spec(&s, Isolation::Full).unwrap();
+        for bad_mounts in [
+            vec![MountSpec {
+                root_identity: None,
+                ..mount("/a")
+            }],
+            vec![mount("/proc")],
+            vec![mount("/proc/self/mountinfo")],
+            vec![mount("/a"), mount("/a")],
+        ] {
+            s.mounts = bad_mounts;
+            let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument, "{:?}", s.mounts);
+        }
+        s.mounts = vec![MountSpec {
+            root_identity: None,
+            ..mount("/a")
+        }];
+        let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
+        assert!(e.1.contains("fresh kubelet authorization"), "{}", e.1);
+        // `/procfoo` is not under `/proc`.
+        s.mounts = vec![mount("/procfoo")];
+        validate_container_spec(&s, Isolation::Full).unwrap();
     }
 
     #[test]

@@ -1404,13 +1404,25 @@ class Runner:
         evs = parse_watch_body(r_wl.stdout)
         end_bm_rv = _assert_watchlist_initial_events(evs, {"wl-a", "wl-b"}, "WatchList")
 
-        # 2. WatchList validation errors: missing allowWatchBookmarks or missing resourceVersionMatch=NotOlderThan -> 422.
+        # 2. WatchList without `allowWatchBookmarks=true` is permitted by upstream
+        #    KEP-3157 / `ValidateListOptions`: streams initial ADDED events and omits
+        #    the synthetic `k8s.io/initial-events-end` BOOKMARK.
+        #    Missing `resourceVersionMatch=NotOlderThan` still fails with 422.
         r_no_bm = self.run_kubectl(
             "get",
             "--raw",
-            f"/api/v1/namespaces/{self.ns}/configmaps?watch=1&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+            f"/api/v1/namespaces/{self.ns}/configmaps?watch=1&timeoutSeconds=2"
+            "&labelSelector=wl%3D1&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+            timeout=20,
         )
-        expect(r_no_bm.returncode != 0 and "allowwatchbookmarks" in r_no_bm.stderr.lower(), f"missing allowWatchBookmarks err: {r_no_bm.stderr!r}")
+        expect(r_no_bm.returncode == 0, f"WatchList without allowWatchBookmarks failed: {r_no_bm.stderr!r}")
+        no_bm_evs = parse_watch_body(r_no_bm.stdout)
+        expect(
+            [e.get("type") for e in no_bm_evs] == ["ADDED", "ADDED"]
+            and {e["object"]["metadata"]["name"] for e in no_bm_evs} == {"wl-a", "wl-b"}
+            and not any(e.get("type") == "BOOKMARK" for e in no_bm_evs),
+            f"expected initial ADDED events without BOOKMARK when allowWatchBookmarks omitted, got: {no_bm_evs}",
+        )
 
         r_no_rvm = self.run_kubectl(
             "get",

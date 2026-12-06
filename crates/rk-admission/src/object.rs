@@ -9,6 +9,8 @@ use rk_api_authentication::{SelfSubjectReview, TokenRequest, TokenReview};
 use rk_api_authorization::{
     LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview, SubjectAccessReview,
 };
+use rk_api_autoscaling::Scale;
+use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
@@ -16,6 +18,7 @@ use rk_api_core::{
     ServiceAccount, ServiceProxyOptions,
 };
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata};
+use rk_api_networking::Ingress;
 use rk_api_policy::Eviction;
 use rk_client_api::{GroupVersionResource, Identity, Subresource};
 
@@ -321,6 +324,25 @@ pub struct ConnectRequest {
     pub options: ConnectOptions,
 }
 
+/// An unstructured (custom resource) admission object: typed `metadata`
+/// plus every other top-level member as canonical JSON.
+///
+/// A mutating plugin may rewrite `metadata` and / or `content` (keeping it
+/// a JSON object); the API server re-prunes and re-defaults the result
+/// against the custom resource's structural schema before validating it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomObject {
+    /// `apiVersion` (`group/version`).
+    pub api_version: String,
+    /// `kind`.
+    pub kind: String,
+    /// `metadata`.
+    pub metadata: ObjectMeta,
+    /// The object without `apiVersion` / `kind` / `metadata` (e.g.
+    /// `{"spec":{…},"status":{…}}`), as a JSON object.
+    pub content_json: String,
+}
+
 /// Static-dispatch typed Phase-1 admission object enum.
 ///
 /// Every variant boxes its API struct so `size_of::<AdmissionObject>() <= 24 B`,
@@ -365,6 +387,10 @@ pub enum AdmissionObject {
     Eviction(Box<Eviction>),
     /// `scheduling.k8s.io/v1` `PriorityClass`.
     PriorityClass(Box<PriorityClass>),
+    /// `certificates.k8s.io/v1` `CertificateSigningRequest`.
+    CertificateSigningRequest(Box<CertificateSigningRequest>),
+    /// `networking.k8s.io/v1` `Ingress`.
+    Ingress(Box<Ingress>),
     /// `apps/v1` `Deployment`.
     Deployment(Box<Deployment>),
     /// `apps/v1` `ReplicaSet`.
@@ -375,6 +401,12 @@ pub enum AdmissionObject {
     Connect(Box<ConnectRequest>),
     /// Any other Phase-1/CRD object carrying [`PartialObjectMetadata`].
     Other(Box<PartialObjectMetadata>),
+    /// A custom resource (unstructured content).
+    Custom(Box<CustomObject>),
+    /// `autoscaling/v1` `Scale` (the `/scale` subresource payload of a
+    /// custom resource: `spec.replicas`, `status.replicas`,
+    /// `status.selector`).
+    Scale(Box<Scale>),
 }
 
 const _: () = assert!(core::mem::size_of::<AdmissionObject>() <= 24);
@@ -494,6 +526,18 @@ impl AdmissionObject {
         Self::PriorityClass(Box::new(pc))
     }
 
+    /// Wraps a [`CertificateSigningRequest`].
+    #[must_use]
+    pub fn certificate_signing_request(csr: CertificateSigningRequest) -> Self {
+        Self::CertificateSigningRequest(Box::new(csr))
+    }
+
+    /// Wraps a `networking.k8s.io/v1` [`Ingress`].
+    #[must_use]
+    pub fn ingress(ingress: Ingress) -> Self {
+        Self::Ingress(Box::new(ingress))
+    }
+
     /// Wraps a [`Deployment`].
     #[must_use]
     pub fn deployment(deploy: Deployment) -> Self {
@@ -516,6 +560,58 @@ impl AdmissionObject {
     #[must_use]
     pub fn connect(metadata: ObjectMeta, options: ConnectOptions) -> Self {
         Self::Connect(Box::new(ConnectRequest { metadata, options }))
+    }
+
+    /// Wraps a custom resource.
+    #[must_use]
+    pub fn custom(obj: CustomObject) -> Self {
+        Self::Custom(Box::new(obj))
+    }
+
+    /// Returns `Some(&CustomObject)` for a custom resource.
+    #[inline]
+    #[must_use]
+    pub fn as_custom(&self) -> Option<&CustomObject> {
+        match self {
+            Self::Custom(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut CustomObject)` for a custom resource.
+    #[inline]
+    #[must_use]
+    pub fn as_custom_mut(&mut self) -> Option<&mut CustomObject> {
+        match self {
+            Self::Custom(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Wraps an `autoscaling/v1` [`Scale`].
+    #[must_use]
+    pub fn scale(scale: Scale) -> Self {
+        Self::Scale(Box::new(scale))
+    }
+
+    /// Returns `Some(&Scale)` for a `/scale` payload.
+    #[inline]
+    #[must_use]
+    pub fn as_scale(&self) -> Option<&Scale> {
+        match self {
+            Self::Scale(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut Scale)` for a `/scale` payload.
+    #[inline]
+    #[must_use]
+    pub fn as_scale_mut(&mut self) -> Option<&mut Scale> {
+        match self {
+            Self::Scale(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Wraps an arbitrary object represented by its [`ObjectMeta`].
@@ -551,11 +647,15 @@ impl AdmissionObject {
             Self::Lease(o) => &o.metadata,
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
+            Self::CertificateSigningRequest(o) => &o.metadata,
+            Self::Ingress(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
             Self::DaemonSet(o) => &o.metadata,
             Self::Connect(o) => &o.metadata,
             Self::Other(o) => &o.metadata,
+            Self::Custom(o) => &o.metadata,
+            Self::Scale(o) => &o.metadata,
         }
     }
 
@@ -583,11 +683,15 @@ impl AdmissionObject {
             Self::Lease(o) => &mut o.metadata,
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
+            Self::CertificateSigningRequest(o) => &mut o.metadata,
+            Self::Ingress(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
             Self::DaemonSet(o) => &mut o.metadata,
             Self::Connect(o) => &mut o.metadata,
             Self::Other(o) => &mut o.metadata,
+            Self::Custom(o) => &mut o.metadata,
+            Self::Scale(o) => &mut o.metadata,
         }
     }
 
@@ -635,6 +739,16 @@ impl AdmissionObject {
     #[inline]
     #[must_use]
     pub fn as_pvc(&self) -> Option<&PersistentVolumeClaim> {
+        match self {
+            Self::PersistentVolumeClaim(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut PersistentVolumeClaim)` if this object is a [`PersistentVolumeClaim`].
+    #[inline]
+    #[must_use]
+    pub fn as_pvc_mut(&mut self) -> Option<&mut PersistentVolumeClaim> {
         match self {
             Self::PersistentVolumeClaim(p) => Some(p),
             _ => None,
@@ -801,6 +915,36 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&CertificateSigningRequest)` for a CSR.
+    #[inline]
+    #[must_use]
+    pub fn as_certificate_signing_request(&self) -> Option<&CertificateSigningRequest> {
+        match self {
+            Self::CertificateSigningRequest(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&Ingress)` for a `networking.k8s.io/v1` `Ingress`.
+    #[inline]
+    #[must_use]
+    pub fn as_ingress(&self) -> Option<&Ingress> {
+        match self {
+            Self::Ingress(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut Ingress)` for a `networking.k8s.io/v1` `Ingress`.
+    #[inline]
+    #[must_use]
+    pub fn as_ingress_mut(&mut self) -> Option<&mut Ingress> {
+        match self {
+            Self::Ingress(i) => Some(i),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&ConnectOptions)` for a `CONNECT` object.
     #[inline]
     #[must_use]
@@ -830,6 +974,7 @@ impl AdmissionObject {
             Self::Namespace(_)
                 | Self::Node(_)
                 | Self::PriorityClass(_)
+                | Self::CertificateSigningRequest(_)
                 | Self::SelfSubjectReview(_)
                 | Self::TokenReview(_)
                 | Self::SelfSubjectAccessReview(_)
@@ -932,5 +1077,17 @@ impl From<ReplicaSet> for AdmissionObject {
 impl From<DaemonSet> for AdmissionObject {
     fn from(v: DaemonSet) -> Self {
         Self::daemon_set(v)
+    }
+}
+
+impl From<CertificateSigningRequest> for AdmissionObject {
+    fn from(v: CertificateSigningRequest) -> Self {
+        Self::certificate_signing_request(v)
+    }
+}
+
+impl From<Ingress> for AdmissionObject {
+    fn from(v: Ingress) -> Self {
+        Self::ingress(v)
     }
 }

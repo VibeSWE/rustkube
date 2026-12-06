@@ -194,8 +194,46 @@ run_step "kubectl-table-and-negotiation syntax check" env PYTHONPYCACHEPREFIX="$
 run_step "kubectl-table-and-negotiation run.sh syntax check" bash -n tools/kubectl-table-and-negotiation/run.sh
 run_step "kubectl-logs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-logs/test_logs.py
 run_step "kubectl-logs run.sh syntax check" bash -n tools/kubectl-logs/run.sh
+run_step "kubectl-krew-plugins syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-krew-plugins/test_krew_plugins.py
+run_step "kubectl-krew-plugins run.sh syntax check" bash -n tools/kubectl-krew-plugins/run.sh
+run_step "kubectl-krew-plugins pins.json check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/kubectl-krew-plugins/pins.json"))'
+run_step "kubectl-krew-plugins self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
+run_step "kubectl-krew-plugins self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
+run_step "kubectl-port-forward-proxy syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-port-forward-proxy/test_port_forward_proxy.py
+run_step "kubectl-port-forward-proxy run.sh syntax check" bash -n tools/kubectl-port-forward-proxy/run.sh
+run_step "kubectl-rollout-scale-events syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-rollout-scale-events/test_rollout_scale_events.py
+run_step "kubectl-rollout-scale-events run.sh syntax check" bash -n tools/kubectl-rollout-scale-events/run.sh
+run_step "kubectl-exec-attach-cp syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-exec-attach-cp/test_exec_attach_cp.py
+run_step "kubectl-exec-attach-cp run.sh syntax check" bash -n tools/kubectl-exec-attach-cp/run.sh
+run_step "kubectl-core-green unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
+run_step "kubectl-core-green unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
+run_step "kubectl-core-green run_core_green.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-core-green/run_core_green.py
+run_step "kubectl-core-green run.sh syntax check" bash -n tools/kubectl-core-green/run.sh
+run_step "kubectl-crd syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crd/test_crd.py
+run_step "kubectl-crd run.sh syntax check" bash -n tools/kubectl-crd/run.sh
+run_step "kubectl-top syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-top/test_top.py
+run_step "kubectl-top run.sh syntax check" bash -n tools/kubectl-top/run.sh
+run_step "served-surface unit tests (fixture + comparison)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/served-surface/test_unit.py
+run_step "served-surface syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/served-surface/test_served_surface.py tools/served-surface/record_upstream.py
+run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
+run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh
+run_step "single-node-crash-recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/single-node-crash-recovery/harness.py tools/single-node-crash-recovery/node_agent.py tools/single-node-crash-recovery/test_harness.py
+run_step "single-node-crash-recovery unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/single-node-crash-recovery/test_harness.py
+run_step "coredns-stock run.sh syntax check" bash -n tools/coredns-stock/run.sh
+run_step "coredns-stock syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/coredns-stock/test_coredns_stock.py tools/coredns-stock/test_unit.py
+run_step "coredns-stock unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
+run_step "coredns-stock unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
+run_step "helm-chart-installs run.sh syntax check" bash -n tools/helm-chart-installs/run.sh
+run_step "helm-chart-installs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/helm-chart-installs/test_helm_chart_installs.py tools/helm-chart-installs/test_unit.py
+run_step "helm-chart-installs unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
+run_step "helm-chart-installs unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
+run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
+run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
+run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
+run_step "controller-runtime-operator run.sh syntax check" bash -n tools/controller-runtime-operator/run.sh
+run_step "etcd-robustness-k8s JSON manifest check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/etcd-robustness-k8s/versions.json")); json.load(open("tools/etcd-robustness-k8s/failpoints_manifest.json"))'
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

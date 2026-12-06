@@ -418,26 +418,58 @@ impl ClusterCa {
         spec: &LeafCertSpec,
         clock: &dyn Clock,
     ) -> AuthResult<SignedCertificate> {
-        validate_dn_component("leaf common_name", &spec.common_name)?;
-        for org in &spec.organizations {
-            validate_dn_component("leaf organization", org)?;
-        }
-        if let Some(uid) = &spec.uid {
-            validate_dn_component("leaf uid", uid)?;
-        }
-        for dns in &spec.dns_names {
-            if dns.is_empty() || !dns.is_ascii() || dns.bytes().any(|b| b.is_ascii_control()) {
-                return Err(AuthError::invalid_argument(format!(
-                    "invalid SAN DNS name {dns:?}"
-                )));
-            }
-        }
-        if spec.validity_secs == 0 {
-            return Err(AuthError::invalid_argument(
-                "leaf validity_secs must be greater than zero",
-            ));
-        }
+        validate_leaf_spec(spec)?;
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_err| AuthError::crypto("failed to generate P-256 leaf keypair"))?;
+        let key_pkcs8_der = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| {
+                    AuthError::crypto("failed to parse generated P-256 leaf keypair")
+                })?;
+        let serial = random_positive_serial(&rng)?;
+        let issued = self.issue(spec, leaf_kp.public_key().as_ref(), &serial, clock, &rng)?;
+        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+        Ok(SignedCertificate {
+            cert_der: issued.cert_der,
+            cert_pem: issued.cert_pem,
+            key_pkcs8_der,
+            key_pem,
+            not_before_unix: issued.not_before_unix,
+            not_after_unix: issued.not_after_unix,
+            serial_hex: issued.serial_hex,
+        })
+    }
 
+    /// Signs an X.509 v3 leaf certificate for an EXTERNALLY held ECDSA P-256
+    /// key (`uncompressed_point`, e.g. the verified public key of a
+    /// `certificates.k8s.io/v1` CSR, see [`crate::csr::ParsedCsr`]).
+    ///
+    /// The serial number is **time-ordered** ([`time_ordered_serial`]): a
+    /// later issuance by this process always carries a strictly greater
+    /// serial than an earlier one (and is still 64 bits random), so a rotated
+    /// kubelet client certificate is distinguishable by serial alone.
+    pub fn sign_public_key(
+        &self,
+        spec: &LeafCertSpec,
+        uncompressed_point: &[u8],
+        clock: &dyn Clock,
+    ) -> AuthResult<IssuedCertificate> {
+        validate_leaf_spec(spec)?;
+        let rng = SystemRandom::new();
+        let serial = time_ordered_serial(&rng)?;
+        self.issue(spec, uncompressed_point, &serial, clock, &rng)
+    }
+
+    fn issue(
+        &self,
+        spec: &LeafCertSpec,
+        leaf_pub: &[u8],
+        serial: &[u8; 16],
+        clock: &dyn Clock,
+        rng: &SystemRandom,
+    ) -> AuthResult<IssuedCertificate> {
         let now = clock.now_unix_secs();
         if now < self.not_before_unix {
             return Err(AuthError::not_yet_valid(
@@ -450,30 +482,20 @@ impl ClusterCa {
             ));
         }
 
-        let rng = SystemRandom::new();
-        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-            .map_err(|_err| AuthError::crypto("failed to generate P-256 leaf keypair"))?;
-        let key_pkcs8_der = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
-        let leaf_kp =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
-                .map_err(|_err| {
-                    AuthError::crypto("failed to parse generated P-256 leaf keypair")
-                })?;
-
         let skew = i64::try_from(spec.not_before_skew_secs)
             .map_err(|_err| AuthError::invalid_argument("leaf not_before_skew_secs overflow"))?;
         let validity = i64::try_from(spec.validity_secs)
             .map_err(|_err| AuthError::invalid_argument("leaf validity_secs overflow"))?;
         let not_before_unix = now.saturating_sub(skew);
+        // A leaf never outlives its issuing CA.
         let not_after_unix = now
             .checked_add(validity)
-            .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?;
+            .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?
+            .min(self.not_after_unix);
 
         let subject_der =
             der::encode_name_with_uid(&spec.common_name, &spec.organizations, spec.uid.as_deref());
-        let leaf_pub = leaf_kp.public_key().as_ref();
         let leaf_ski = compute_ski(leaf_pub);
-        let serial = random_positive_serial(&rng)?;
 
         let exts = build_leaf_extensions(
             spec.usages,
@@ -483,7 +505,7 @@ impl ClusterCa {
             &spec.ip_addresses,
         );
         let tbs = build_tbs_certificate(
-            &serial,
+            serial,
             &self.subject_der,
             not_before_unix,
             not_after_unix,
@@ -491,21 +513,90 @@ impl ClusterCa {
             leaf_pub,
             &exts,
         )?;
-        let cert_der = sign_tbs(&tbs, &self.key_pair, &rng)?;
+        let cert_der = sign_tbs(&tbs, &self.key_pair, rng)?;
         let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
-        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
-        let serial_hex = encode_hex(&serial);
-
-        Ok(SignedCertificate {
+        Ok(IssuedCertificate {
             cert_der,
             cert_pem,
-            key_pkcs8_der,
-            key_pem,
             not_before_unix,
             not_after_unix,
-            serial_hex,
+            serial_hex: encode_hex(serial),
         })
     }
+}
+
+/// An X.509 v3 leaf certificate issued for an externally held key
+/// ([`ClusterCa::sign_public_key`]); carries no private key material.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuedCertificate {
+    /// DER-encoded leaf certificate.
+    pub cert_der: Vec<u8>,
+    /// PEM-encoded leaf certificate (`-----BEGIN CERTIFICATE-----`).
+    pub cert_pem: String,
+    /// Certificate `notBefore` (Unix seconds).
+    pub not_before_unix: i64,
+    /// Certificate `notAfter` (Unix seconds).
+    pub not_after_unix: i64,
+    /// Lowercase hex representation of the certificate serial number.
+    pub serial_hex: String,
+}
+
+fn validate_leaf_spec(spec: &LeafCertSpec) -> AuthResult<()> {
+    validate_dn_component("leaf common_name", &spec.common_name)?;
+    for org in &spec.organizations {
+        validate_dn_component("leaf organization", org)?;
+    }
+    if let Some(uid) = &spec.uid {
+        validate_dn_component("leaf uid", uid)?;
+    }
+    for dns in &spec.dns_names {
+        if dns.is_empty() || !dns.is_ascii() || dns.bytes().any(|b| b.is_ascii_control()) {
+            return Err(AuthError::invalid_argument(format!(
+                "invalid SAN DNS name {dns:?}"
+            )));
+        }
+    }
+    if spec.validity_secs == 0 {
+        return Err(AuthError::invalid_argument(
+            "leaf validity_secs must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+/// Last time-ordered serial prefix handed out by this process (nanoseconds).
+static LAST_SERIAL_NANOS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A strictly positive 16-byte serial: 8 bytes of a process-monotonic
+/// wall-clock nanosecond counter (big-endian) followed by 8 random bytes.
+/// Serials minted later in the same process compare strictly greater
+/// (byte-wise, all serials are 16 bytes with a non-zero, non-negative
+/// leading byte until the year 2262).
+pub fn time_ordered_serial(rng: &SystemRandom) -> AuthResult<[u8; 16]> {
+    use core::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX >> 1))
+        & (u64::MAX >> 1);
+    let mut prev = LAST_SERIAL_NANOS.load(Ordering::Relaxed);
+    let nanos = loop {
+        let next = now.max(prev.saturating_add(1)) & (u64::MAX >> 1);
+        match LAST_SERIAL_NANOS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next,
+            Err(actual) => prev = actual,
+        }
+    };
+    let mut serial = [0u8; 16];
+    let (hi, lo) = serial.split_at_mut(8);
+    hi.copy_from_slice(&nanos.max(1 << 56).to_be_bytes());
+    rng.fill(lo)
+        .map_err(|_err| AuthError::crypto("failed to generate random certificate serial"))?;
+    Ok(serial)
 }
 
 /// Atomically writes secret key/kubeconfig bytes with `0o600` permissions (Unix).

@@ -1,5 +1,7 @@
 //! `rk-apiserver` integration suite (one test binary).
 //!
+//! * [`admission_policy_webhooks`] — admission / conversion webhooks over
+//!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
@@ -41,11 +43,42 @@
 //!   v2 / v3 serving: negotiation, ETag / `304`, gzip, gnostic protobuf,
 //!   `?hash=` caching, `openapi.gz` bundles, live catalog invalidation and
 //!   non-resource RBAC.
+//! * [`crd`] — `apiextensions.k8s.io/v1` CRDs and dynamic custom
+//!   resources (discovery / OpenAPI publication, CRUD, watch, SSA,
+//!   `/status`, `/scale`, Tables, conversion, finalization, reload).
+//! * [`crd_r2`] — regression tests for the `rk-crd` R1 review findings
+//!   (apply-create authorization, admission of custom resources, reserved
+//!   names and isolated storage, cross-pipeline CRD following, finalizer
+//!   write economy, per-resource catalog merging, watch cancellation,
+//!   storage splicing, CEL / selectable-field / scale validation, patch
+//!   ordering and retries, atomic SSA maps, metadata-only watches).
+//! * [`crd_r3`] — regression tests for the `rk-crd` R2 review findings
+//!   (full `Scale` admission, cleanup fenced on the CRD key, complete
+//!   built-in name reservation, dry runs never reconcile, OpenAPI merged
+//!   into bundled documents, exact-key CRD watch binding, storage-only
+//!   status fields, pinned JSON patches).
+//! * [`crd_r4`] — regression tests for the `rk-crd` R3 review findings.
+//! * [`crd_r5`] — regression tests for the `rk-crd` R4 review findings
+//!   (CRD-binding overflow recovery without a WatchList snapshot, `$ref`s
+//!   of retained operations into regenerated bundled CRD paths, `{ns}`
+//!   namespace templates, linear `/status` list correlation).
+//! * [`crd_r6`] — regression tests for the `rk-crd` R5 review findings
+//!   (`$ref`s into pruned `/status` paths, unbounded `$ref` chains,
+//!   `namespaces/{name}/<plural>` templates, literal `$ref` data).
 //! * [`node_proxy`] — `pods/{log,exec,attach,portforward,proxy}`,
 //!   `services/proxy`, `nodes/proxy` through a real mTLS
 //!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
 //!   kubelet certificate verification, exact subresource RBAC).
+//! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
+//!   aggregation layer in front of real mTLS mock extension servers
+//!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
+//!   availability reasons, streaming proxying, merged discovery / OpenAPI;
+//!   its child `aggregation::metrics_api` covers the built-in
+//!   `metrics.k8s.io/v1beta1` (`rk-metrics-api`) over HTTPS: RBAC, APF,
+//!   discovery / OpenAPI, selectors, Tables, zero storage writes, a
+//!   kubelet mTLS scrape, and metrics-server takeover / fallback.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -60,9 +93,19 @@
     missing_docs
 )]
 
+mod admission_n4_w5;
+mod admission_policy_webhooks;
+mod aggregation;
 mod common;
 mod compat;
 mod conformance;
+mod crd;
+mod crd_r2;
+mod crd_r3;
+mod crd_r4;
+mod crd_r5;
+mod crd_r6;
+mod csr_signer;
 mod discovery_openapi;
 mod http;
 mod loopback;
@@ -73,6 +116,7 @@ mod r5;
 mod r6;
 mod r7;
 mod semantics;
+mod served_r2;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;

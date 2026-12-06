@@ -26,6 +26,13 @@
 //! * [`node_proxy`] — upgrade-aware connect subresources (`pods/log`,
 //!   `pods/exec|attach|portforward` over WebSocket v5 / SPDY/3.1,
 //!   `pods|services|nodes/proxy`) to verified-mTLS kubelets and backends.
+//! * [`aggregation`] — opt-in `apiregistration.k8s.io/v1` `APIService`s
+//!   and the aggregation layer: availability, front-proxy mTLS proxying to
+//!   extension API servers, merged discovery / OpenAPI and the
+//!   `extension-apiserver-authentication` ConfigMap.
+//! * [`metrics_api`] — opt-in built-in `metrics.k8s.io/v1beta1`
+//!   ([`rk_metrics_api`]): read-only, never written to storage, and
+//!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -40,15 +47,19 @@
 
 pub mod admission;
 pub mod aggregated;
+pub mod aggregation;
 pub mod alloc;
 pub mod auth;
 mod auth_review;
 pub mod catalog;
+pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
 pub mod httpcache;
 pub mod kind;
+pub mod legacy_core;
 pub mod loopback;
+pub mod metrics_api;
 pub mod node_proxy;
 pub mod openapi;
 pub mod patch;
@@ -62,19 +73,26 @@ pub mod ssa;
 pub mod subresource;
 pub(crate) mod table;
 pub mod watch;
+pub mod webhook;
 
 pub use admission::AdmissionPlugin;
+pub use aggregation::{
+    AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders, ResolveContext,
+    ServiceResolver, StaticResolver, Target, Unavailable,
+};
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
     ImpersonationRequest,
 };
 pub use catalog::{
-    ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo, SubresourceInfo, VersionInfo,
+    ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
+    VersionInfo,
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
+pub use legacy_core::{COMPONENT_STATUS_DEPRECATION, ComponentHealth, ComponentStatusSource};
 pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
@@ -83,12 +101,16 @@ pub use pipeline::{
     UpdateMode, WriteOpts,
 };
 pub use registry::{ResourceDef, ResourceId};
-pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
+pub use rest::{
+    PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut,
+};
 pub use server::{
-    ApiServer, ObservedImpersonation, ObservedRequest, RequestObserver, ServerHandle, TlsConfig,
+    ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,
+    ServerHandle, TlsConfig,
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};
+pub use webhook::{AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, WebhookOptions};
 
 /// The default single-process pipeline over the in-memory MVCC store.
 pub type InMemoryPipeline = ApiPipeline<rk_mvcc_cacher::MvccCacher>;

@@ -18,7 +18,12 @@
 //!   ⇒ `SIGKILL` + reap the payload, `cgroup.kill` + `rmdir` its leaf. After the ACK the
 //!   launcher **exits**; the container reparents to the anchor.
 //! * `init` (internal) — `unshare(CLONE_NEWNS [| CLONE_NEWCGROUP])`, `/` → `MS_PRIVATE`;
-//!   with a rootfs: recursive self-bind, fresh `proc`, `tmpfs` `/dev`
+//!   with a rootfs: recursive self-bind, pinned by an `O_PATH` fd that every later
+//!   rootfs step is relative to; `MS_NODEV` added to the self-bind and every copied
+//!   submount on **every** launch (verified via `mountinfo` and `ST_NODEV`);
+//!   `proc`/`dev`/`sys` created and opened beneath that fd with
+//!   `RESOLVE_NO_SYMLINKS` (an image symlink is refused) and mounted on the pinned
+//!   fds; fresh `proc` (`PROC_SUPER_MAGIC` + mount id re-checked after pivot), `tmpfs` `/dev`
 //!   (`nosuid,nodev,noexec`) with bind-mounted `null zero full random urandom tty`
 //!   (separate bind mounts of the host nodes, so they keep working under the tmpfs's
 //!   `MS_NODEV`, while any node `mknod`ed onto `/dev` is unusable), `/dev/shm`,
@@ -58,9 +63,9 @@
 //!   back `SCM_RIGHTS[pidfd, stdin_w, stdout_r, stderr_r]` (or `[pidfd, pty_master]`)
 //!   with [`EXEC_NONDUMPABLE_VERIFIED`] in `aux`, and wait for the same commit ACK (EOF
 //!   ⇒ `SIGKILL` + reap the session).
-//! * `sandbox` — `unshare(NET|IPC|UTS)`, `sethostname`, and bind-mounts
-//!   `/proc/self/ns/{net,ipc,uts}` onto `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause
-//!   processes), then exits.
+//! * `sandbox` — `unshare(NET|IPC|UTS)`, brings loopback `lo` UP via `NETLINK_ROUTE`,
+//!   `sethostname`, and bind-mounts `/proc/self/ns/{net,ipc,uts}` onto
+//!   `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause processes), then exits.
 //!
 //! Rollback: any failure after the payload exists (`init` error, `pidfd_open`, the
 //! `Launched` send) `SIGKILL`s and reaps it, moves the launcher back to its original
@@ -219,6 +224,15 @@ pub struct LaunchSpec {
     pub caps: Option<u64>,
     /// `KEY=VALUE` environment.
     pub env: Vec<OsString>,
+    /// Authorized pod-volumes root (`--volume-root`): every mount
+    /// `source_root` must lie strictly below it. Lexical only: the launcher
+    /// never re-opens it by pathname (see [`PinnedVolumeRoot`]).
+    pub volume_root: Option<PathBuf>,
+    /// `(st_dev, st_ino)` of the `--volume-root` directory rt pinned
+    /// (`--volume-root-ident`); the fd rt hands over must match it.
+    pub volume_root_ident: Option<(u64, u64)>,
+    /// Bind mounts (the [`crate::api::MountSpec`] confinement contract).
+    pub mounts: Vec<LaunchMount>,
     /// Allocate a pty (`exec` only).
     pub tty: bool,
     /// Sandbox hostname (`sandbox` only).
@@ -227,8 +241,74 @@ pub struct LaunchSpec {
     pub argv: Vec<OsString>,
 }
 
+/// One bind mount as the launcher receives it: the confinement contract of
+/// [`crate::api::MountSpec`], re-validated descriptor-relative at every launch.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchMount {
+    /// Volume root, strictly below `--volume-root`.
+    pub source_root: PathBuf,
+    /// Strictly relative path beneath `source_root` (empty = the root).
+    pub sub_path: String,
+    /// Absolute destination inside the rootfs (resolved `RESOLVE_IN_ROOT`).
+    pub container_path: PathBuf,
+    /// Read-only bind (enforced on the pinned mount itself).
+    pub read_only: bool,
+    /// `sub_path` may follow symlinks that stay beneath `source_root`.
+    pub subpath_symlinks_beneath: bool,
+    /// Expected `(st_dev, st_ino)` of `source_root`.
+    pub root_identity: Option<(u64, u64)>,
+}
+
+impl LaunchMount {
+    fn opts_arg(&self) -> &'static str {
+        match (self.read_only, self.subpath_symlinks_beneath) {
+            (true, false) => "ro",
+            (false, false) => "rw",
+            (true, true) => "ro,symlinks-beneath",
+            (false, true) => "rw,symlinks-beneath",
+        }
+    }
+
+    fn parse_args(it: &mut dyn Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut next = |what: &str| it.next().ok_or_else(|| bad(what));
+        let opts = next("--mount opts")?;
+        let (read_only, subpath_symlinks_beneath) = match opts.to_str() {
+            Some("ro") => (true, false),
+            Some("rw") => (false, false),
+            Some("ro,symlinks-beneath") => (true, true),
+            Some("rw,symlinks-beneath") => (false, true),
+            _ => return Err(bad("bad --mount opts")),
+        };
+        let source_root = PathBuf::from(next("--mount source_root")?);
+        let sub_path = next("--mount sub_path")?
+            .into_string()
+            .map_err(|_| bad("bad --mount sub_path"))?;
+        let container_path = PathBuf::from(next("--mount container_path")?);
+        let ident = next("--mount identity")?;
+        let root_identity = match ident.to_str() {
+            Some("-") => None,
+            Some(_) => Some(parse_ident(&ident).ok_or_else(|| bad("bad --mount identity"))?),
+            None => return Err(bad("bad --mount identity")),
+        };
+        Ok(Self {
+            source_root,
+            sub_path,
+            container_path,
+            read_only,
+            subpath_symlinks_beneath,
+            root_identity,
+        })
+    }
+}
+
 fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, m.to_owned())
+}
+
+/// Parses a `dev:ino` identity argument.
+fn parse_ident(v: &OsStr) -> Option<(u64, u64)> {
+    let (d, i) = v.to_str()?.split_once(':')?;
+    Some((d.parse().ok()?, i.parse().ok()?))
 }
 
 fn num<T: std::str::FromStr>(v: Option<OsString>, what: &str) -> io::Result<T> {
@@ -294,6 +374,13 @@ impl LaunchSpec {
                 self.caps = Some(u64::from_str_radix(hex, 16).map_err(|_| bad("bad --caps"))?);
             }
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
+            "--volume-root" => self.volume_root = Some(path(it.next())?),
+            "--volume-root-ident" => {
+                let v = it.next().ok_or_else(|| bad("--volume-root-ident"))?;
+                self.volume_root_ident =
+                    Some(parse_ident(&v).ok_or_else(|| bad("bad --volume-root-ident"))?);
+            }
+            "--mount" => self.mounts.push(LaunchMount::parse_args(it)?),
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
                 self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
@@ -366,6 +453,26 @@ impl LaunchSpec {
         }
         if let Some(h) = &self.hostname {
             kv("--hostname", h.as_ref());
+        }
+        if let Some(v) = &self.volume_root {
+            a.push("--volume-root".into());
+            a.push(v.as_os_str().to_owned());
+        }
+        if let Some((d, i)) = self.volume_root_ident {
+            a.push("--volume-root-ident".into());
+            a.push(format!("{d}:{i}").into());
+        }
+        for m in &self.mounts {
+            a.push("--mount".into());
+            a.push(m.opts_arg().into());
+            a.push(m.source_root.as_os_str().to_owned());
+            a.push(m.sub_path.clone().into());
+            a.push(m.container_path.as_os_str().to_owned());
+            a.push(
+                m.root_identity
+                    .map_or_else(|| "-".to_owned(), |(d, i)| format!("{d}:{i}"))
+                    .into(),
+            );
         }
         for (k, on) in [
             ("--readonly-rootfs", self.readonly_rootfs),
@@ -471,7 +578,8 @@ fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
     }
 }
 
-/// Reads the `init` status pipe: `Ok(())` on EOF without data (execve succeeded).
+/// Reads the `init` status socket: `Ok(())` on EOF without data (execve
+/// succeeded), else the one datagram `init` reported.
 fn read_init_status(st_r: &OwnedFd) -> io::Result<()> {
     if !wait_readable(Some(st_r.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(io::Error::new(
@@ -479,13 +587,16 @@ fn read_init_status(st_r: &OwnedFd) -> io::Result<()> {
             "init setup timed out",
         ));
     }
-    let mut msg = Vec::new();
-    let mut f = std::fs::File::from(st_r.try_clone()?);
-    let _ = Read::take(&mut f, 4096).read_to_end(&mut msg);
-    if msg.is_empty() {
-        Ok(())
-    } else {
-        Err(io::Error::other(String::from_utf8_lossy(&msg).into_owned()))
+    let mut buf = vec![0u8; 4096];
+    let n = loop {
+        match rustix::io::read(st_r, &mut buf[..]) {
+            Err(rustix::io::Errno::INTR) => {}
+            r => break r?,
+        }
+    };
+    match buf.get(..n) {
+        None | Some([]) => Ok(()),
+        Some(msg) => Err(io::Error::other(String::from_utf8_lossy(msg).into_owned())),
     }
 }
 
@@ -510,6 +621,227 @@ fn await_commit(sock: BorrowedFd<'_>, id: ContainerId, pid: i32) -> io::Result<(
     }
 }
 
+/// Record rt (to the launcher) and the launcher (to `init`) use to hand over
+/// the pinned `--volume-root` fd (`SCM_RIGHTS`, exactly one fd, matching id).
+pub const VOLUME_ROOT_HANDOFF: wire::Op = wire::Op::Entry;
+
+/// Prefix of a launcher setup-error report: a raw `SOCK_SEQPACKET` datagram
+/// (never a [`wire::Msg`], whose `RKA` magic it cannot match) sent on the
+/// control socket right before a failing `container`/`exec` launcher exits,
+/// so rt surfaces the real cause instead of "exited without handoff".
+pub const LAUNCH_ERROR_MAGIC: [u8; 4] = *b"RKLE";
+/// Longest error text a [`LAUNCH_ERROR_MAGIC`] report carries (UTF-8, cut on
+/// a char boundary).
+pub const MAX_LAUNCH_ERROR: usize = 2048;
+
+/// `--volume-root`, opened **once** and pinned (P1-1).
+///
+/// rt walks the configured path from `/` with `openat2(RESOLVE_BENEATH |
+/// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` and `O_DIRECTORY |
+/// O_NOFOLLOW` — no component may be a symlink — records the directory's
+/// `(st_dev, st_ino)` and retains the `O_PATH` fd for its whole life (the
+/// kubelet may create the directory lazily: rt then pins it at first use and
+/// keeps that pin). Every launch with mounts receives a dup of **that** fd
+/// over the control socket ([`VOLUME_ROOT_HANDOFF`]); the launcher verifies
+/// its identity against `--volume-root-ident` and passes it on to `init`
+/// the same way. Mount sources are resolved beneath this fd only — the
+/// pathname is never re-opened, so swapping a component of it for a symlink
+/// after the pin redirects nothing.
+#[derive(Debug)]
+pub struct PinnedVolumeRoot {
+    path: PathBuf,
+    fd: OwnedFd,
+    ident: (u64, u64),
+}
+
+fn fd_ident(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok((st.st_dev, st.st_ino))
+}
+
+impl PinnedVolumeRoot {
+    /// Pins `path` with a symlink-refusing walk from `/`.
+    ///
+    /// # Errors
+    /// A non-normalized or root path, a symlink in any component, or a
+    /// missing / non-directory target.
+    pub fn pin(path: &Path) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        if !crate::ids::is_normalized_absolute(path) {
+            return Err(bad("--volume-root must be a normalized absolute path"));
+        }
+        let rel = path_str(path, "--volume-root")?.trim_start_matches('/');
+        if rel.is_empty() {
+            return Err(bad("--volume-root must not be /"));
+        }
+        let slash = rustix::fs::open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let fd = rk_mount::open_beneath_no_symlinks(
+            &slash,
+            rel,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        )
+        .map_err(rk_err(
+            "pin --volume-root (walk from / with RESOLVE_NO_SYMLINKS)",
+        ))?;
+        let ident = fd_ident(fd.as_fd())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            fd,
+            ident,
+        })
+    }
+
+    /// Adopts a pinned fd received over a control socket: it must be a
+    /// directory with exactly the `expected` identity.
+    ///
+    /// # Errors
+    /// Wrong type or identity, or a non-normalized `path`.
+    pub fn adopt(path: &Path, fd: OwnedFd, expected: (u64, u64)) -> io::Result<Self> {
+        use rustix::fs::FileType;
+        if !crate::ids::is_normalized_absolute(path) {
+            return Err(bad("--volume-root must be a normalized absolute path"));
+        }
+        let st = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(bad("pinned --volume-root fd is not a directory"));
+        }
+        if (st.st_dev, st.st_ino) != expected {
+            return Err(bad(
+                "pinned --volume-root fd does not match --volume-root-ident",
+            ));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            fd,
+            ident: expected,
+        })
+    }
+
+    /// The configured path (lexical prefix of every `source_root`).
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `(st_dev, st_ino)` recorded at pin time.
+    #[must_use]
+    pub fn ident(&self) -> (u64, u64) {
+        self.ident
+    }
+
+    /// The pinned directory fd.
+    #[must_use]
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// Receives the pinned `--volume-root` fd ([`VOLUME_ROOT_HANDOFF`]) on `sock`
+/// and adopts it against `spec`'s `--volume-root` / `--volume-root-ident`.
+///
+/// # Errors
+/// Missing flags, timeout, EOF, a foreign record or an identity mismatch.
+pub fn receive_volume_root(
+    sock: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+    id: ContainerId,
+) -> io::Result<PinnedVolumeRoot> {
+    let path = spec
+        .volume_root
+        .as_deref()
+        .ok_or_else(|| bad("bind mounts require --volume-root"))?;
+    let ident = spec
+        .volume_root_ident
+        .ok_or_else(|| bad("bind mounts require --volume-root-ident"))?;
+    if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no pinned --volume-root fd handed over",
+        ));
+    }
+    match wire::recv(sock)? {
+        Some((m, mut fds)) if m.op == VOLUME_ROOT_HANDOFF && m.id == id && fds.count() == 1 => {
+            let fd = fds
+                .take1()
+                .ok_or_else(|| bad("pinned --volume-root fd missing"))?;
+            PinnedVolumeRoot::adopt(path, fd, ident)
+        }
+        Some(_) => Err(bad(
+            "unexpected record instead of the pinned --volume-root fd",
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "control socket closed before the pinned --volume-root fd",
+        )),
+    }
+}
+
+/// Encodes a [`LAUNCH_ERROR_MAGIC`] report for `err` (bounded, valid UTF-8).
+#[must_use]
+pub fn encode_launch_error(err: &str) -> Vec<u8> {
+    let mut end = err.len().min(MAX_LAUNCH_ERROR);
+    while !err.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(LAUNCH_ERROR_MAGIC.len() + end);
+    out.extend_from_slice(&LAUNCH_ERROR_MAGIC);
+    out.extend_from_slice(err.get(..end).unwrap_or_default().as_bytes());
+    out
+}
+
+/// Best-effort: sends `err` as a [`LAUNCH_ERROR_MAGIC`] datagram on `sock`.
+fn report_launch_error(sock: BorrowedFd<'_>, err: &io::Error) {
+    let _ = rustix::net::send(
+        sock,
+        &encode_launch_error(&err.to_string()),
+        rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
+    );
+}
+
+/// One record from a launcher's control socket.
+#[derive(Debug)]
+pub enum LauncherRecord {
+    /// A protocol record (`Launched`, ...).
+    Msg(wire::Msg, wire::Fds),
+    /// A structured setup error the launcher reported before exiting.
+    Error(String),
+}
+
+/// Receives the next launcher record: a [`LAUNCH_ERROR_MAGIC`] report is
+/// recognised by peeking (without consuming any `SCM_RIGHTS`), everything
+/// else goes through [`wire::recv`]. `Ok(None)` is EOF.
+///
+/// # Errors
+/// Socket errors or a malformed protocol record.
+pub fn recv_launcher_record(sock: BorrowedFd<'_>) -> io::Result<Option<LauncherRecord>> {
+    use rustix::net::RecvFlags;
+    let mut head = [0u8; LAUNCH_ERROR_MAGIC.len()];
+    let (n, _) = loop {
+        match rustix::net::recv(sock, &mut head, RecvFlags::PEEK) {
+            Err(rustix::io::Errno::INTR) => {}
+            r => break r?,
+        }
+    };
+    if n == head.len() && head == LAUNCH_ERROR_MAGIC {
+        let mut buf = vec![0u8; LAUNCH_ERROR_MAGIC.len() + MAX_LAUNCH_ERROR];
+        let (n, _) = loop {
+            match rustix::net::recv(sock, &mut buf[..], RecvFlags::empty()) {
+                Err(rustix::io::Errno::INTR) => {}
+                r => break r?,
+            }
+        };
+        let text = buf.get(LAUNCH_ERROR_MAGIC.len()..n).unwrap_or_default();
+        return Ok(Some(LauncherRecord::Error(
+            String::from_utf8_lossy(text).into_owned(),
+        )));
+    }
+    Ok(wire::recv(sock)?.map(|(m, f)| LauncherRecord::Msg(m, f)))
+}
+
 /// `container` mode.
 ///
 /// # Errors
@@ -522,6 +854,12 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     if !full && (spec.rootfs.is_some() || spec.cgroup.is_some() || spec.sandbox.is_some()) {
         return Err(bad("--isolation none cannot use rootfs/cgroup/sandbox"));
     }
+    // P1-1: the pinned `--volume-root` fd comes from rt, never from a path walk.
+    let vroot = if spec.mounts.is_empty() {
+        None
+    } else {
+        Some(receive_volume_root(sock, spec, id)?)
+    };
     let mut f = 0;
     let leaf = match &spec.cgroup {
         Some(p) => {
@@ -531,7 +869,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         }
         None => None,
     };
-    let res = launch_payload(sock, spec, id, full, f);
+    let res = launch_payload(sock, spec, id, full, f, vroot.as_ref());
     if res.is_err() {
         if let Some(g) = &leaf {
             g.rollback();
@@ -546,6 +884,7 @@ fn launch_payload(
     id: ContainerId,
     full: bool,
     mut f: u32,
+    vroot: Option<&PinnedVolumeRoot>,
 ) -> io::Result<()> {
     if spec.readonly_rootfs && spec.rootfs.is_none() {
         return Err(bad("readonly_rootfs requires a rootfs"));
@@ -571,7 +910,15 @@ fn launch_payload(
     let cloexec = rustix::pipe::PipeFlags::CLOEXEC;
     let (out_r, out_w) = rustix::pipe::pipe_with(cloexec)?;
     let (err_r, err_w) = rustix::pipe::pipe_with(cloexec)?;
-    let (st_r, st_w) = rustix::pipe::pipe_with(cloexec)?;
+    // `init`'s status channel: a `SOCK_SEQPACKET` pair (EOF exactly when the
+    // payload `execve` closed init's `CLOEXEC` end), which also carries the
+    // pinned `--volume-root` fd to `init` (`SCM_RIGHTS`).
+    let (st_r, st_w) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )?;
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg("init")
         .args(spec.to_args())
@@ -586,6 +933,12 @@ fn launch_payload(
         Ok(fd) => fd,
         Err(e) => return Err(kill_child(&mut child, e.into())),
     };
+    if let Some(v) = vroot {
+        let handoff = Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0);
+        if let Err(e) = wire::send(&st_r, &handoff, &[v.fd()]) {
+            return Err(kill_child(&mut child, e));
+        }
+    }
     if let Err(e) = read_init_status(&st_r) {
         return Err(kill_child(&mut child, e));
     }
@@ -620,26 +973,6 @@ fn kill_child(child: &mut Child, err: io::Error) -> io::Error {
 // init (pid 1 inside the container, then execve)
 // ---------------------------------------------------------------------------
 
-fn ensure_dir(p: &Path) -> io::Result<()> {
-    match std::fs::create_dir(p) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
-        _ => Ok(()),
-    }
-}
-
-fn ensure_file(p: &Path) -> io::Result<()> {
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(p)
-    {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Result<T> {
     r.map_err(|e| {
         let e: io::Error = e.into();
@@ -647,40 +980,149 @@ fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Resul
     })
 }
 
-fn setup_dev(root: &Path) -> io::Result<()> {
-    let dev = root.join("dev");
-    step("mkdir /dev", ensure_dir(&dev))?;
+/// `statfs(2)` `f_type` of sysfs.
+pub const SYSFS_MAGIC: i64 = 0x6265_6572;
+
+const PIN_DIR: rustix::fs::OFlags = rustix::fs::OFlags::PATH
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+/// P1-1: creates (if missing) and pins the directory `name` **directly
+/// beneath the pinned rootfs fd**, refusing symlinks: `mkdirat` never
+/// follows an existing entry, and the pin is an `openat2(RESOLVE_BENEATH |
+/// RESOLVE_NO_SYMLINKS)` `O_PATH | O_DIRECTORY` fd, so an image whose
+/// `/proc`, `/dev` or `/sys` is a symlink (absolute, relative or chained)
+/// fails with `ELOOP` instead of steering the mount out of the rootfs. The
+/// kernel interfaces are then mounted **on that fd** (`/proc/self/fd/N` of
+/// the trusted, pre-pivot host procfs), never on a re-walked path string.
+///
+/// # Errors
+/// `name` is not one plain component, is a symlink or not a directory,
+/// resolves to the rootfs root itself, or creation fails.
+pub fn pin_rootfs_dir(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+    pin_rootfs_dir_opt(rootfs, name)?
+        .ok_or_else(|| bad(&format!("rootfs /{name}: cannot be created")))
+}
+
+/// [`pin_rootfs_dir`] for an optional mountpoint: `Ok(None)` when `name` is
+/// absent **and** cannot be created (e.g. a read-only image root); an
+/// existing entry is pinned exactly as by [`pin_rootfs_dir`] (a symlink
+/// is always refused).
+///
+/// # Errors
+/// As [`pin_rootfs_dir`], except for a failed `mkdirat` of a missing entry.
+pub fn pin_rootfs_dir_opt(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(bad("rootfs mountpoint must be one plain component"));
+    }
+    match rustix::fs::mkdirat(rootfs, name, rustix::fs::Mode::from_raw_mode(0o755)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => {
+            // Nothing there and nothing creatable: only an optional
+            // mountpoint may be skipped (a dangling symlink is EEXIST).
+            return match rustix::fs::statat(rootfs, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                _ => Err(io::Error::new(
+                    io::Error::from(e).kind(),
+                    format!("rootfs /{name}: mkdirat: {e}"),
+                )),
+            };
+        }
+    }
+    let fd = rk_mount::open_beneath_no_symlinks(rootfs, name, PIN_DIR).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rootfs /{name} must be a real directory, never a symlink \
+                 (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS): {e}"
+            ),
+        )
+    })?;
+    let st = rustix::fs::fstat(&fd)?;
+    let root_st = rustix::fs::fstat(rootfs)?;
+    if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino) {
+        return Err(bad(&format!("rootfs /{name} resolves to the rootfs root")));
+    }
+    Ok(Some(fd))
+}
+
+/// Re-opens the freshly mounted `name` beneath `parent` (no symlinks) and
+/// checks it is a mount of the expected filesystem `magic`; returns the fd
+/// and its mount id.
+fn reopen_mounted(parent: BorrowedFd<'_>, name: &str, magic: i64) -> io::Result<(OwnedFd, u64)> {
+    let fd = rk_mount::open_beneath_no_symlinks(parent, name, PIN_DIR)
+        .map_err(rk_err("re-open mounted kernel interface"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type != magic {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("/{name}: mounted filesystem has f_type {f_type:#x}, want {magic:#x}"),
+        ));
+    }
+    let id = rk_mount::mount_id(&fd).map_err(rk_err("mount id"))?;
+    Ok((fd, id))
+}
+
+/// `mount(2)` onto the exact directory pinned by `target`.
+fn mount_on(
+    target: &OwnedFd,
+    source: &str,
+    fstype: &str,
+    flags: MountFlags,
+    data: Option<&std::ffi::CStr>,
+) -> rustix::io::Result<()> {
+    rustix::mount::mount(source, proc_fd_path(target.as_fd()), fstype, flags, data)
+}
+
+/// The container's `/dev`, built entirely through fds (P1-1): the tmpfs
+/// lands on the pinned `dev` directory and every node, `shm` and symlink is
+/// created relative to the fd of **that fresh tmpfs** (verified by
+/// `f_type`), so no image-controlled path is ever walked.
+fn setup_dev(rootfs: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let target = step("pin /dev", pin_rootfs_dir(rootfs, "dev"))?;
     // `nodev`: a node `mknod`ed onto this tmpfs cannot be opened. The six standard
     // nodes below are *separate bind mounts* of the host's devtmpfs nodes, whose own
     // vfsmounts (not this tmpfs's flags) govern opening them, so they keep working.
     step(
         "mount /dev tmpfs",
-        rustix::mount::mount(
+        mount_on(
+            &target,
             "tmpfs",
-            &dev,
             "tmpfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::STRICTATIME,
-            c"mode=755,size=65536k",
+            Some(c"mode=755,size=65536k"),
         ),
     )?;
+    let (dev, _) = step(
+        "verify /dev tmpfs",
+        reopen_mounted(rootfs, "dev", rk_mount::TMPFS_MAGIC),
+    )?;
     for n in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let target = dev.join(n);
-        step("create dev node", ensure_file(&target))?;
+        let created = rustix::fs::openat(
+            &dev,
+            n,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        );
+        step("create dev node", created)?;
+        let node = rk_mount::open_beneath_no_symlinks(&dev, n, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("pin dev node"))?;
         step(
             "bind dev node",
-            rustix::mount::mount_bind(Path::new("/dev").join(n), &target),
+            rustix::mount::mount_bind(Path::new("/dev").join(n), proc_fd_path(node.as_fd())),
         )?;
     }
-    let shm = dev.join("shm");
-    step("mkdir /dev/shm", ensure_dir(&shm))?;
+    let shm = step("pin /dev/shm", pin_rootfs_dir(dev.as_fd(), "shm"))?;
     step(
         "mount /dev/shm",
-        rustix::mount::mount(
-            "shm",
+        mount_on(
             &shm,
+            "shm",
             "tmpfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            c"mode=1777,size=65536k",
+            Some(c"mode=1777,size=65536k"),
         ),
     )?;
     for (name, target) in [
@@ -689,49 +1131,792 @@ fn setup_dev(root: &Path) -> io::Result<()> {
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        let _ = std::os::unix::fs::symlink(target, dev.join(name));
+        let _ = rustix::fs::symlinkat(target, &dev, name);
     }
     Ok(())
 }
 
-fn setup_rootfs(root: &Path) -> io::Result<()> {
+fn rk_err(what: &'static str) -> impl FnOnce(rk_mount::Error) -> io::Error {
+    move |e| {
+        let kind = match e.errno() {
+            Some(rk_mount::Errno::NOENT) => io::ErrorKind::NotFound,
+            Some(rk_mount::Errno::PERM | rk_mount::Errno::ACCESS) => {
+                io::ErrorKind::PermissionDenied
+            }
+            _ => io::ErrorKind::InvalidInput,
+        };
+        io::Error::new(kind, format!("{what}: {e}"))
+    }
+}
+
+fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
+    p.to_str()
+        .ok_or_else(|| bad(&format!("{what} is not UTF-8")))
+}
+
+/// Opens the bind source of `m` strictly descriptor-relative (P0 host
+/// isolation; see [`crate::api::MountSpec`]):
+///
+/// 1. `source_root` must be strictly below the pinned `--volume-root`
+///    (lexically); it is opened from the **pinned fd** ([`PinnedVolumeRoot`],
+///    never the pathname) with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+/// 2. Its `(st_dev, st_ino)` must equal `root_identity`, which is
+///    **mandatory**: a mount without one is a legacy path-only grant that
+///    needs fresh kubelet authorization.
+/// 3. `sub_path` (strictly relative, no `..`) is opened beneath that root fd
+///    with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (or `RESOLVE_BENEATH` only
+///    for kubelet-owned atomic-writer volumes): an escaping symlink that a
+///    sibling container planted in a shared volume fails with `EXDEV`/`ELOOP`.
+///
+/// The returned `O_PATH` fd pins the verified inode: the bind is cloned from
+/// it (`open_tree`), never from a re-resolved pathname.
+///
+/// # Errors
+/// Any violation of the contract; nothing is mounted.
+pub fn open_mount_source(vroot: &PinnedVolumeRoot, m: &LaunchMount) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, OFlags};
+    let (dev, ino) = m
+        .root_identity
+        .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
+    let volume_root = vroot.path();
+    if !crate::ids::is_normalized_absolute(volume_root)
+        || !crate::ids::is_strictly_below(&m.source_root, volume_root)
+    {
+        return Err(bad("mount source_root is not strictly below --volume-root"));
+    }
+    let rel = m
+        .source_root
+        .strip_prefix(volume_root)
+        .map_err(|_| bad("mount source_root is not strictly below --volume-root"))?;
+    let rel = path_str(rel, "mount source_root")?;
+    if !crate::handlers::is_strict_relative(rel) || rel.is_empty() {
+        return Err(bad(
+            "mount source_root must be a normalized child of --volume-root",
+        ));
+    }
+    let root = rk_mount::open_beneath_no_symlinks(vroot.fd(), rel, OFlags::PATH).map_err(
+        rk_err("open mount source_root (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)"),
+    )?;
+    if fd_ident(root.as_fd())? != (dev, ino) {
+        return Err(bad(
+            "mount source_root identity changed since the kubelet pinned it",
+        ));
+    }
+    if m.sub_path.is_empty() {
+        return Ok(root);
+    }
+    if !crate::handlers::is_strict_relative(&m.sub_path) {
+        return Err(bad("mount sub_path must be strictly relative without '..'"));
+    }
+    let src = if m.subpath_symlinks_beneath {
+        rk_mount::resolve_subpath_beneath(&root, &m.sub_path)
+            .map(rk_mount::Resolved::into_fd)
+            .map_err(rk_err("open mount sub_path (RESOLVE_BENEATH)"))?
+    } else {
+        rk_mount::resolve_subpath_beneath_strict(&root, &m.sub_path)
+            .map(rk_mount::Resolved::into_fd)
+            .map_err(rk_err(
+                "open mount sub_path (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)",
+            ))?
+    };
+    let st = rustix::fs::fstat(&src)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+        return Err(bad("mount source must not be a symlink"));
+    }
+    Ok(src)
+}
+
+/// `true` if `dst` is `/proc` or lies below it (lexically): no volume may
+/// shadow any part of the kernel interface (P1-2).
+#[must_use]
+pub fn is_proc_destination(dst: &Path) -> bool {
+    dst.starts_with("/proc")
+}
+
+/// `statfs(2)` `f_type` of procfs.
+pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+
+/// Normal components of an absolute container destination (UTF-8).
+fn dest_components(dst: &Path) -> io::Result<Vec<&str>> {
+    let s = path_str(dst, "mount destination")?;
+    if !crate::ids::is_normalized_absolute(dst) {
+        return Err(bad("mount destination must be normalized absolute"));
+    }
+    let comps: Vec<&str> = s.split('/').filter(|c| !c.is_empty()).collect();
+    if comps.is_empty() {
+        return Err(bad("mount destination must not be the container root /"));
+    }
+    Ok(comps)
+}
+
+fn fd_link(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+    std::fs::read_link(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&fd)
+    ))
+}
+
+/// Components of `dst` **after** kernel resolution inside the rootfs, in
+/// the mount tree as it is *now*: the longest existing prefix is opened with
+/// `RESOLVE_IN_ROOT` (symlinks clamped to the rootfs, already-attached
+/// mounts traversed) and its real in-root path is extended by the not yet
+/// existing trailing components.
+///
+/// # Errors
+/// Resolution failures other than `ENOENT`/`ENOTDIR`.
+pub fn resolved_dest_components(rootfs: BorrowedFd<'_>, dst: &Path) -> io::Result<Vec<String>> {
+    use rustix::fs::OFlags;
+    let comps = dest_components(dst)?;
+    let root_link = fd_link(rootfs)?;
+    for k in (1..=comps.len()).rev() {
+        let prefix = comps.get(..k).unwrap_or_default().join("/");
+        match rk_mount::open_in_root(rootfs, &prefix, OFlags::PATH) {
+            Ok(fd) => {
+                let link = fd_link(fd.as_fd())?;
+                let inner = link
+                    .strip_prefix(&root_link)
+                    .map_err(|_| bad("mount destination resolved outside the rootfs"))?;
+                let mut out: Vec<String> = inner
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                out.extend(
+                    comps
+                        .get(k..)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|c| (*c).to_owned()),
+                );
+                return Ok(out);
+            }
+            Err(e)
+                if matches!(
+                    e.errno(),
+                    Some(rk_mount::Errno::NOENT | rk_mount::Errno::NOTDIR)
+                ) => {}
+            Err(e) => return Err(rk_err("resolve mount destination")(e)),
+        }
+    }
+    Ok(comps.iter().map(|c| (*c).to_owned()).collect())
+}
+
+/// Depth of [`resolved_dest_components`].
+///
+/// # Errors
+/// As [`resolved_dest_components`].
+pub fn resolved_dest_depth(rootfs: BorrowedFd<'_>, dst: &Path) -> io::Result<usize> {
+    resolved_dest_components(rootfs, dst).map(|c| c.len())
+}
+
+/// A pending bind destination: its clean lexical components and its
+/// current resolution ([`resolved_dest_components`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DestKey {
+    /// Lexical components of the requested `container_path`.
+    pub lexical: Vec<String>,
+    /// Components after in-root resolution against the current mount tree.
+    pub resolved: Vec<String>,
+}
+
+fn is_strict_ancestor(a: &[String], b: &[String]) -> bool {
+    a.len() < b.len() && b.starts_with(a)
+}
+
+/// Index into `keys` of the bind to attach next (P1-3): one that no other
+/// pending bind must precede — no other key is a strict ancestor of it
+/// **lexically** (`/a` before `/a/b`, even if `/a/b` currently resolves
+/// elsewhere through a symlink the `/a` volume will replace) **or after
+/// resolution** (a destination reached through a symlinked parent after the
+/// real parent). Ties: shallowest resolved, then shallowest lexical, then
+/// request order. If every key has an ancestor (cyclic aliases), the
+/// shallowest resolved one wins; the final mount-id check then fails closed
+/// if anything ended up shadowed.
+#[must_use]
+pub fn next_mount(keys: &[DestKey]) -> usize {
+    let rank = |k: usize| {
+        keys.get(k).map_or((usize::MAX, usize::MAX, k), |d| {
+            (d.resolved.len(), d.lexical.len(), k)
+        })
+    };
+    let blocked = |k: usize| {
+        let Some(me) = keys.get(k) else {
+            return true;
+        };
+        keys.iter().enumerate().any(|(j, o)| {
+            j != k
+                && (is_strict_ancestor(&o.lexical, &me.lexical)
+                    || is_strict_ancestor(&o.resolved, &me.resolved))
+        })
+    };
+    (0..keys.len())
+        .filter(|&k| !blocked(k))
+        .min_by_key(|&k| rank(k))
+        .or_else(|| (0..keys.len()).min_by_key(|&k| rank(k)))
+        .unwrap_or(0)
+}
+
+fn dest_key(rootfs: BorrowedFd<'_>, dst: &Path) -> io::Result<DestKey> {
+    Ok(DestKey {
+        lexical: dest_components(dst)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        resolved: resolved_dest_components(rootfs, dst)?,
+    })
+}
+
+/// Indices of `dsts` in application order against a **static** tree
+/// (repeated [`next_mount`]); [`apply_bind_mounts`] re-resolves after every
+/// attach instead.
+///
+/// # Errors
+/// As [`resolved_dest_components`].
+pub fn mount_order(rootfs: BorrowedFd<'_>, dsts: &[&Path]) -> io::Result<Vec<usize>> {
+    let mut pending: Vec<(usize, DestKey)> = Vec::with_capacity(dsts.len());
+    for (i, d) in dsts.iter().enumerate() {
+        pending.push((i, dest_key(rootfs, d)?));
+    }
+    let mut order = Vec::with_capacity(dsts.len());
+    while !pending.is_empty() {
+        let keys: Vec<DestKey> = pending.iter().map(|(_, k)| k.clone()).collect();
+        let (i, _) = pending.remove(next_mount(&keys).min(pending.len() - 1));
+        order.push(i);
+    }
+    Ok(order)
+}
+
+/// Opens (creating if missing) the bind destination `dst` strictly
+/// descriptor-relative under the pinned `rootfs` fd: every lookup is
+/// `openat2(RESOLVE_IN_ROOT)` from `rootfs` (symlinks — including ones a
+/// sibling planted in an already-mounted writable volume — are clamped to the
+/// rootfs, never followed onto the host), missing directories are created
+/// with `mkdirat` on the pinned parent fd, a missing file with
+/// `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`. The returned `O_PATH` fd is the
+/// exact mountpoint `move_mount` attaches to (no later pathname walk).
+///
+/// # Errors
+/// A destination that resolves to the rootfs root itself or into procfs, a
+/// file/directory type mismatch with the source, or any
+/// resolution/creation failure.
+pub fn open_mount_target(
+    rootfs: BorrowedFd<'_>,
+    dst: &Path,
+    want_dir: bool,
+) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let comps = dest_components(dst)?;
+    let rel = comps.join("/");
+    let fd = match rk_mount::open_in_root(rootfs, &rel, OFlags::PATH) {
+        Ok(fd) => fd,
+        Err(e) if e.errno() == Some(rk_mount::Errno::NOENT) => {
+            let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
+            let mut parent =
+                rk_mount::open_in_root(rootfs, ".", dir_flags).map_err(rk_err("open rootfs"))?;
+            let (last, parents) = comps.split_last().ok_or_else(|| bad("empty destination"))?;
+            for (i, c) in parents.iter().enumerate() {
+                let prefix = comps.get(..=i).unwrap_or_default().join("/");
+                parent = match rk_mount::open_in_root(rootfs, &prefix, dir_flags) {
+                    Ok(fd) => fd,
+                    Err(e) if e.errno() == Some(rk_mount::Errno::NOENT) => {
+                        match rustix::fs::mkdirat(&parent, *c, Mode::from_raw_mode(0o755)) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(e) => return Err(step_err("mkdirat mount parent", &e.into())),
+                        }
+                        rk_mount::open_in_root(rootfs, &prefix, dir_flags)
+                            .map_err(rk_err("open created mount parent"))?
+                    }
+                    Err(e) => return Err(rk_err("resolve mount parent")(e)),
+                };
+            }
+            if want_dir {
+                match rustix::fs::mkdirat(&parent, *last, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(step_err("mkdirat mount target", &e.into())),
+                }
+            } else {
+                match rustix::fs::openat(
+                    &parent,
+                    *last,
+                    OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::WRONLY
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o644),
+                ) {
+                    Ok(_) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(step_err("create mount target file", &e.into())),
+                }
+            }
+            rk_mount::open_in_root(rootfs, &rel, OFlags::PATH)
+                .map_err(rk_err("open created mount target"))?
+        }
+        Err(e) => return Err(rk_err("resolve mount destination")(e)),
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    let root_st = rustix::fs::fstat(rootfs)?;
+    if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino) {
+        return Err(bad("mount destination resolves to the container root /"));
+    }
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type == PROC_SUPER_MAGIC {
+        return Err(bad("mount destination resolves into /proc"));
+    }
+    let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+    if is_dir != want_dir {
+        return Err(bad(if want_dir {
+            "mount destination is not a directory but the source is"
+        } else {
+            "mount destination is a directory but the source is not"
+        }));
+    }
+    Ok(fd)
+}
+
+fn step_err(what: &'static str, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// A bind mount attached pre-`pivot_root`: its pinned root fd and mount id
+/// (the read-only-root pass skips user mounts by id; every bind's
+/// `nodev`/`nosuid`/`ro` flags are re-verified on the fd after it).
+struct AppliedMount {
+    index: usize,
+    fd: OwnedFd,
+    mount_id: u64,
+    read_only: bool,
+}
+
+/// P0: every ordinary pod-volume bind is `nodev,nosuid` (plus `ro` when
+/// requested), `rprivate`. A non-privileged container keeps the default
+/// `CAP_MKNOD`; on a `nodev` volume a node it creates can never be opened,
+/// so no host device is reachable through a disk-backed `emptyDir` or any
+/// other pod volume, and set-id binaries planted in a shared volume never
+/// gain privileges.
+#[must_use]
+pub const fn pod_volume_attrs(read_only: bool) -> rk_mount::MountAttrs {
+    rk_mount::MountAttrs::hardened().read_only(read_only)
+}
+
+/// Checks the **effective** `fstatvfs(2)` flags of an attached pod-volume
+/// bind: `ST_NODEV` and `ST_NOSUID` always, `ST_RDONLY` when requested.
+///
+/// # Errors
+/// A missing flag.
+pub fn check_volume_flags(f: rustix::fs::StatVfsMountFlags, read_only: bool) -> io::Result<()> {
+    use rustix::fs::StatVfsMountFlags as F;
+    if !f.contains(F::NODEV) {
+        return Err(bad("pod volume bind mount is missing ST_NODEV"));
+    }
+    if !f.contains(F::NOSUID) {
+        return Err(bad("pod volume bind mount is missing ST_NOSUID"));
+    }
+    if read_only && !f.contains(F::RDONLY) {
+        return Err(bad("read-only bind mount is writable"));
+    }
+    Ok(())
+}
+
+fn verify_volume_flags(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
+    check_volume_flags(rustix::fs::fstatvfs(fd)?.f_flag, read_only)
+}
+
+/// A bind mount source opened beneath [`PinnedVolumeRoot`] and cloned into a
+/// detached mount tree (`open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`)
+/// **before** `unshare(CLONE_NEWNS)`: Linux's `open_tree` returns `EINVAL`
+/// when given an fd from another mount namespace, whereas a detached tree has
+/// no mount namespace and can be `move_mount`ed after `unshare(CLONE_NEWNS)`.
+#[derive(Debug)]
+struct StagedMount {
+    tree: rk_mount::DetachedTree,
+    is_dir: bool,
+}
+
+/// Opens every bind source beneath the pinned `--volume-root` and clones each
+/// into a detached [`rk_mount::DetachedTree`] while still in `vroot`'s mount
+/// namespace.
+///
+/// Every clone is made `MS_PRIVATE | MS_REC` right here, while detached: a
+/// clone of a *shared* host mount is born in the host's peer group, and must
+/// have left it long before the `move_mount` in [`apply_bind_mounts`] (after
+/// `unshare(CLONE_NEWNS)` and the whole rootfs setup) makes it part of the
+/// container's mount tree — otherwise a host submount created beneath the
+/// source could propagate into the container's volume. A failure aborts the
+/// launch (fail closed).
+fn prepare_bind_mounts(
+    vroot: Option<&PinnedVolumeRoot>,
+    mounts: &[LaunchMount],
+) -> io::Result<Vec<Option<StagedMount>>> {
+    use rustix::fs::FileType;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vroot = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
+    let mut staged = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let fd = step("open mount source", open_mount_source(vroot, m))?;
+        let is_dir =
+            FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
+        let tree = rk_mount::clone_tree(&fd, false).map_err(rk_err("bind mount (open_tree)"))?;
+        tree.set_propagation(rk_mount::Propagation::RPrivate)
+            .map_err(rk_err("bind mount (MS_PRIVATE on detached tree)"))?;
+        staged.push(Some(StagedMount { tree, is_dir }));
+    }
+    Ok(staged)
+}
+
+/// Attaches the pre-cloned detached bind trees one at a time in [`next_mount`]
+/// order, **re-resolving** every pending destination after each attach (a child
+/// is resolved only once its lexical and resolved parents are mounted). Each
+/// detached tree is attached onto the pinned destination with
+/// [`pod_volume_attrs`] (`MS_PRIVATE | MS_REC` once more on the detached tree,
+/// then `move_mount`); its effective flags are verified on the attached fd.
+/// Finally every destination must still resolve to exactly its own attached
+/// mount (mount-id equality): nothing shadowed, nothing redirected.
+fn apply_bind_mounts(
+    rootfs: BorrowedFd<'_>,
+    mounts: &[LaunchMount],
+    staged: &mut [Option<StagedMount>],
+) -> io::Result<Vec<AppliedMount>> {
+    use rustix::fs::OFlags;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pending: Vec<usize> = (0..mounts.len()).collect();
+    let mut applied: Vec<AppliedMount> = Vec::with_capacity(mounts.len());
+    while !pending.is_empty() {
+        let mut keys = Vec::with_capacity(pending.len());
+        for &i in &pending {
+            let m = mounts.get(i).ok_or_else(|| bad("mount index"))?;
+            keys.push(step("order mounts", dest_key(rootfs, &m.container_path))?);
+        }
+        let i = pending.remove(next_mount(&keys).min(pending.len() - 1));
+        let (Some(m), Some(src)) = (mounts.get(i), staged.get_mut(i).and_then(Option::take)) else {
+            return Err(bad("mount index"));
+        };
+        let target = step(
+            "open mount target",
+            open_mount_target(rootfs, &m.container_path, src.is_dir),
+        )?;
+        let attached = src
+            .tree
+            .attach(&target, &pod_volume_attrs(m.read_only))
+            .map_err(rk_err("bind mount (make private + move_mount)"))?;
+        let mount_id = rk_mount::mount_id(attached.root()).map_err(rk_err("mount id"))?;
+        let fd = attached.into_fd();
+        verify_volume_flags(&fd, m.read_only)?;
+        applied.push(AppliedMount {
+            index: i,
+            fd,
+            mount_id,
+            read_only: m.read_only,
+        });
+    }
+    for a in &applied {
+        let m = mounts.get(a.index).ok_or_else(|| bad("mount index"))?;
+        let rel = dest_components(&m.container_path)?.join("/");
+        let fd = rk_mount::open_in_root(rootfs, &rel, OFlags::PATH)
+            .map_err(rk_err("re-resolve final mount destination"))?;
+        if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != a.mount_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "mount destination {} does not resolve to its attached mount \
+                     (shadowed or redirected by another bind)",
+                    m.container_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(applied)
+}
+
+/// Opens the **host** `/proc/self/mountinfo` right after `unshare(NEWNS)`,
+/// before any container mount exists (P1-2). The seq file is bound to this
+/// task and generated at read time, so reading it later (still pre-pivot)
+/// lists every mount of the new namespace with full host paths — and no
+/// container volume, which only ever lands below the rootfs, can shadow it.
+fn open_trusted_mountinfo() -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = step(
+        "open trusted mountinfo",
+        rustix::fs::open(
+            "/proc/self/mountinfo",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    )?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(bad("trusted mountinfo is not on procfs"));
+    }
+    Ok(fd)
+}
+
+fn read_trusted_mountinfo(fd: &OwnedFd) -> io::Result<String> {
+    use std::io::Seek;
+    let mut f = std::fs::File::from(fd.try_clone()?);
+    f.seek(io::SeekFrom::Start(0))?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+fn proc_fd_path(fd: BorrowedFd<'_>) -> String {
+    format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd))
+}
+
+/// `readOnlyRootFilesystem`, applied **pre-`pivot_root`** from the trusted
+/// mountinfo fd (P1-2): every mount at or below the rootfs (except the
+/// `/proc` and `/dev` trees and the user binds, which carry their own
+/// requested mode) is opened from `/` with `RESOLVE_NO_SYMLINKS`, checked to
+/// be exactly that mount (mount id) and `MS_REMOUNT | MS_BIND | MS_RDONLY`ed
+/// through its fd; a second trusted read then requires every one of them to
+/// be `ro`.
+fn make_rootfs_readonly(
+    rootfd: BorrowedFd<'_>,
+    mi: &OwnedFd,
+    applied: &[AppliedMount],
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let canon = fd_link(rootfd)?;
+    let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
+    let user: Vec<u64> = applied.iter().map(|a| a.mount_id).collect();
+    let mut covered = Vec::new();
+    let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in readonly_targets_under(&info, &canon) {
+        if user.contains(&t.id) {
+            continue;
+        }
+        let rel = path_str(&t.abs, "read-only mount point")?.trim_start_matches('/');
+        let fd = rk_mount::open_beneath_no_symlinks(&slash, rel, OFlags::PATH)
+            .map_err(rk_err("open read-only target (RESOLVE_NO_SYMLINKS)"))?;
+        if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != t.id {
+            // Stacked under another mount at the same point (listed on its
+            // own): invisible to the container.
+            covered.push(t.id);
+            continue;
+        }
+        // R4 P1-2: the remount flags come from the pinned fd's live
+        // per-mount flags (keeping `MS_NOSYMFOLLOW`), not the mountinfo text.
+        let flags = readonly_remount_flags(
+            rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?,
+        );
+        step(
+            "remount read-only",
+            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
+        )?;
+    }
+    let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in readonly_targets_under(&info, &canon) {
+        if !t.ro && !user.contains(&t.id) && !covered.contains(&t.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "readOnlyRootFilesystem: {} is still writable",
+                    t.inner.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `MS_REMOUNT | MS_BIND` flags for `readOnlyRootFilesystem`: the mount's
+/// `inherited` per-mount flags ([`rk_mount::inherited_mount_flags`] of the
+/// pinned fd) plus `MS_RDONLY`, never clearing a restriction such as
+/// `MS_NOSYMFOLLOW` (R4 P1-2).
+#[must_use]
+pub fn readonly_remount_flags(inherited: MountFlags) -> MountFlags {
+    inherited | MountFlags::BIND | MountFlags::RDONLY
+}
+
+/// `MS_REMOUNT | MS_BIND` flags adding `MS_NODEV` to the `inherited`
+/// per-mount flags (P0-2), never clearing a restriction such as
+/// `MS_NOSYMFOLLOW` (R4 P1-2).
+#[must_use]
+pub fn nodev_remount_flags(inherited: MountFlags) -> MountFlags {
+    inherited | MountFlags::BIND | MountFlags::NODEV
+}
+
+/// `ST_RDONLY` check of the container's actual root mount.
+///
+/// # Errors
+/// `/` is writable.
+pub fn check_root_readonly(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
+    if f.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+        Ok(())
+    } else {
+        Err(bad(
+            "readOnlyRootFilesystem requested but the root mount / is not ST_RDONLY",
+        ))
+    }
+}
+
+/// `ST_NODEV` check of the container's actual root mount (P0-2).
+///
+/// # Errors
+/// `/` permits device nodes.
+pub fn check_root_nodev(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
+    if f.contains(rustix::fs::StatVfsMountFlags::NODEV) {
+        Ok(())
+    } else {
+        Err(bad(
+            "container root mount / is not ST_NODEV (a writable image root would \
+             let CAP_MKNOD reach host devices)",
+        ))
+    }
+}
+
+/// `statfs(2)` + mount-id check of the container's `/proc` (P1-1).
+///
+/// # Errors
+/// `f_type` is not procfs, or the mount is not the one the launcher mounted.
+pub fn check_container_proc(f_type: i64, mount_id: u64, want_id: Option<u64>) -> io::Result<()> {
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(bad("container /proc is not PROC_SUPER_MAGIC"));
+    }
+    if want_id.is_some_and(|w| w != mount_id) {
+        return Err(bad(
+            "container /proc is not the procfs the launcher mounted",
+        ));
+    }
+    Ok(())
+}
+
+/// P0-2: every mount of the container rootfs (the recursive self-bind and
+/// each submount it copied) is `MS_REMOUNT | MS_BIND`ed with `MS_NODEV`
+/// added to its **inherited** flags (never widened), on **every** launch —
+/// including a reused overlay that was mounted without `nodev`. A
+/// non-privileged container keeps containerd's default `CAP_MKNOD`; on a
+/// `nodev` root a node it creates can never be opened. Submounts are
+/// reached from `/` with `RESOLVE_NO_SYMLINKS` and must be exactly the
+/// listed mount (mount id); a second trusted `mountinfo` read then requires
+/// `nodev` on every visible one and `fstatvfs` `ST_NODEV` on the pinned
+/// rootfs fd.
+fn harden_rootfs_nodev(rootfd: &OwnedFd, mi: &OwnedFd) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let canon = fd_link(rootfd.as_fd())?;
+    let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
+    let root_id = rk_mount::mount_id(rootfd).map_err(rk_err("mount id"))?;
+    let mut covered = Vec::new();
+    let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in mounts_under(&info, &canon) {
+        let fd = if t.id == root_id {
+            rootfd.try_clone()?
+        } else {
+            let rel = path_str(&t.abs, "rootfs mount point")?.trim_start_matches('/');
+            let fd = rk_mount::open_beneath_no_symlinks(&slash, rel, OFlags::PATH)
+                .map_err(rk_err("open rootfs mount (RESOLVE_NO_SYMLINKS)"))?;
+            if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != t.id {
+                // Stacked under another mount at the same point: invisible
+                // to the container.
+                covered.push(t.id);
+                continue;
+            }
+            fd
+        };
+        let flags =
+            nodev_remount_flags(rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?);
+        step(
+            "remount rootfs nodev",
+            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
+        )?;
+    }
+    let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in mounts_under(&info, &canon) {
+        if !t.flags.contains(MountFlags::NODEV) && !covered.contains(&t.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("container rootfs mount {} is not nodev", t.inner.display()),
+            ));
+        }
+    }
+    check_root_nodev(rustix::fs::fstatvfs(rootfd)?.f_flag)
+}
+
+/// What the pre-pivot rootfs setup leaves for the post-pivot checks.
+struct RootfsSetup {
+    applied: Vec<AppliedMount>,
+    proc_mount_id: u64,
+}
+
+fn setup_rootfs(
+    spec: &LaunchSpec,
+    root: &Path,
+    staged: &mut [Option<StagedMount>],
+    mountinfo: &OwnedFd,
+) -> io::Result<RootfsSetup> {
+    use rustix::fs::Mode;
     step(
         "bind rootfs",
         rustix::mount::mount_bind_recursive(root, root),
     )?;
-    let proc_dir = root.join("proc");
-    step("mkdir /proc", ensure_dir(&proc_dir))?;
+    // P1-1: every later rootfs operation is relative to this pinned fd of
+    // the self-bind (the host-chosen `root` path is walked exactly once).
+    let rootfd = step(
+        "open rootfs",
+        rustix::fs::open(root, PIN_DIR, Mode::empty()),
+    )?;
+    harden_rootfs_nodev(&rootfd, mountinfo)?;
+    let proc_target = step("pin /proc", pin_rootfs_dir(rootfd.as_fd(), "proc"))?;
     step(
         "mount /proc",
-        rustix::mount::mount(
+        mount_on(
+            &proc_target,
             "proc",
-            &proc_dir,
             "proc",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
             None,
         ),
     )?;
-    setup_dev(root)?;
-    let sys_dir = root.join("sys");
-    if ensure_dir(&sys_dir).is_ok() {
-        let _ = rustix::mount::mount(
+    let (_, proc_mount_id) = step(
+        "verify /proc",
+        reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
+    )?;
+    setup_dev(rootfd.as_fd())?;
+    if let Some(sys) = step("pin /sys", pin_rootfs_dir_opt(rootfd.as_fd(), "sys"))? {
+        let _ = mount_on(
+            &sys,
             "sysfs",
-            &sys_dir,
             "sysfs",
             MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
             None,
         );
     }
-    step("chdir rootfs", rustix::process::chdir(root))?;
+    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged)?;
+    if spec.readonly_rootfs {
+        make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
+    }
+    step("chdir rootfs", rustix::process::fchdir(&rootfd))?;
     step("pivot_root", rustix::process::pivot_root(".", "."))?;
     step(
         "umount old root",
         rustix::mount::unmount(".", UnmountFlags::DETACH),
     )?;
-    step("chdir /", rustix::process::chdir("/"))
+    step("chdir /", rustix::process::chdir("/"))?;
+    Ok(RootfsSetup {
+        applied,
+        proc_mount_id,
+    })
 }
 
-fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
+fn build_mounts(spec: &LaunchSpec, vroot: Option<&PinnedVolumeRoot>) -> io::Result<()> {
+    use rustix::fs::Mode;
+    if spec.readonly_rootfs && spec.rootfs.is_none() {
+        return Err(bad("readonly_rootfs requires a rootfs"));
+    }
+    if !spec.mounts.is_empty() && spec.rootfs.is_none() {
+        return Err(bad("mounts require a rootfs"));
+    }
+    // Clone every bind source into a detached mount tree while still in
+    // `vroot`'s mount namespace: Linux `open_tree(OPEN_TREE_CLONE)` rejects
+    // fds belonging to a different mount namespace with `EINVAL`, whereas a
+    // detached tree has no mount namespace and attaches cleanly after
+    // `unshare(CLONE_NEWNS)`.
+    let mut staged = prepare_bind_mounts(vroot, &spec.mounts)?;
     let mut uf = UnshareFlags::NEWNS;
     if spec.cgroup.is_some() {
         uf |= UnshareFlags::NEWCGROUP;
@@ -744,33 +1929,47 @@ fn build_mounts(spec: &LaunchSpec) -> io::Result<()> {
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
         ),
     )?;
-    match &spec.rootfs {
-        Some(root) => setup_rootfs(root)?,
-        None => step(
-            "mount /proc",
-            rustix::mount::mount(
-                "proc",
-                "/proc",
-                "proc",
-                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-                None,
-            ),
-        )?,
-    }
-    if spec.readonly_rootfs {
-        if spec.rootfs.is_none() {
-            return Err(bad("readonly_rootfs requires a rootfs"));
+    let setup = match &spec.rootfs {
+        Some(root) => {
+            // P1-2 / P0-2: captured before any container mount exists (see
+            // `open_trusted_mountinfo`); never the container's own `/proc`.
+            let mountinfo = open_trusted_mountinfo()?;
+            Some(setup_rootfs(spec, root, &mut staged, &mountinfo)?)
         }
-        let info = step(
-            "read mountinfo",
-            std::fs::read_to_string("/proc/self/mountinfo"),
-        )?;
-        for (point, flags) in readonly_targets(&info) {
+        None => {
             step(
-                "remount read-only",
-                rustix::mount::mount_remount(&point, flags, ""),
+                "mount /proc",
+                rustix::mount::mount(
+                    "proc",
+                    "/proc",
+                    "proc",
+                    MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                    None,
+                ),
             )?;
+            None
         }
+    };
+    // Post-pivot, right before identity + `execve`: the actual root mount
+    // and `/proc`, on their own fds.
+    let slash = step("open /", rustix::fs::open("/", PIN_DIR, Mode::empty()))?;
+    let proc = rk_mount::open_beneath_no_symlinks(&slash, "proc", PIN_DIR)
+        .map_err(rk_err("open container /proc"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let proc_type = rustix::fs::fstatfs(&proc)?.f_type as i64;
+    let proc_id = rk_mount::mount_id(&proc).map_err(rk_err("mount id"))?;
+    check_container_proc(proc_type, proc_id, setup.as_ref().map(|s| s.proc_mount_id))?;
+    let Some(setup) = setup else {
+        return Ok(());
+    };
+    let root_flags = rustix::fs::fstatvfs(&slash)?.f_flag;
+    check_root_nodev(root_flags)?;
+    if spec.readonly_rootfs {
+        check_root_readonly(root_flags)?;
+    }
+    // Re-verify every bind's effective flags on its pinned fd after pivot.
+    for a in &setup.applied {
+        verify_volume_flags(&a.fd, a.read_only)?;
     }
     Ok(())
 }
@@ -802,36 +2001,107 @@ pub fn unescape_mountinfo(field: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
+/// One parsed `mountinfo` line: mount id, unescaped mount point, the
+/// `MS_BIND | MS_RDONLY` remount flags preserving its current
+/// `nosuid`/`nodev`/`noexec`/atime flags (a remount never *widens* a mount),
+/// and whether it is already `ro`.
+fn parse_mountinfo_line(line: &str) -> Option<(u64, PathBuf, MountFlags, bool)> {
+    let mut it = line.split(' ');
+    let id = it.next()?.parse::<u64>().ok()?;
+    let (point, opts) = (it.nth(3)?, it.next()?);
+    let mut flags = MountFlags::BIND | MountFlags::RDONLY;
+    let mut ro = false;
+    for o in opts.split(',') {
+        flags |= match o {
+            "ro" => {
+                ro = true;
+                MountFlags::empty()
+            }
+            "nosuid" => MountFlags::NOSUID,
+            "nodev" => MountFlags::NODEV,
+            "noexec" => MountFlags::NOEXEC,
+            "noatime" => MountFlags::NOATIME,
+            "nodiratime" => MountFlags::NODIRATIME,
+            "relatime" => MountFlags::RELATIME,
+            "strictatime" => MountFlags::STRICTATIME,
+            "nosymfollow" => MountFlags::NOSYMFOLLOW,
+            _ => MountFlags::empty(),
+        };
+    }
+    Some((id, unescape_mountinfo(point), flags, ro))
+}
+
+/// Container-relative paths whose trees the read-only root never touches
+/// (kernel interfaces with their own flags).
+const READONLY_SKIP: [&str; 2] = ["/proc", "/dev"];
+
 /// Every mount the read-only root must cover, in `mountinfo` order (parents first):
-/// `/` and all submounts except the `/proc` and `/dev` trees (kernel interfaces with
-/// their own flags). Each comes with `MS_BIND | MS_RDONLY` plus its current
-/// `nosuid`/`nodev`/`noexec`/atime flags, so a remount never *widens* a mount.
+/// `/` and all submounts except the `/proc` and `/dev` trees, with the remount flags
+/// of [`parse_mountinfo_line`]. `mountinfo` is read from inside the container root.
 #[must_use]
 pub fn readonly_targets(mountinfo: &str) -> Vec<(PathBuf, MountFlags)> {
+    readonly_targets_with_ids(mountinfo)
+        .into_iter()
+        .map(|(_, p, f)| (p, f))
+        .collect()
+}
+
+/// [`readonly_targets`] with each mount's `mountinfo` id (field 1).
+#[must_use]
+pub fn readonly_targets_with_ids(mountinfo: &str) -> Vec<(u64, PathBuf, MountFlags)> {
+    readonly_targets_under(mountinfo, Path::new("/"))
+        .into_iter()
+        .map(|t| (t.id, t.inner, t.flags))
+        .collect()
+}
+
+/// A mount the read-only root covers ([`readonly_targets_under`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoTarget {
+    /// `mountinfo` mount id.
+    pub id: u64,
+    /// Mount point as listed (host path, pre-`pivot_root`).
+    pub abs: PathBuf,
+    /// The same point as the container will see it (`/` = the rootfs).
+    pub inner: PathBuf,
+    /// Remount flags.
+    pub flags: MountFlags,
+    /// Already read-only.
+    pub ro: bool,
+}
+
+/// Every mount at or below `root` (component-wise) in a **host-path**
+/// `mountinfo` (the trusted pre-pivot view), minus the container's `/proc`
+/// and `/dev` trees, in `mountinfo` order (parents first).
+#[must_use]
+pub fn readonly_targets_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
+    let mut v = mounts_under(mountinfo, root);
+    v.retain(|t| !READONLY_SKIP.iter().any(|skip| t.inner.starts_with(skip)));
+    v
+}
+
+/// Every mount at or below `root` (component-wise) in a **host-path**
+/// `mountinfo`, in `mountinfo` order (parents first); `flags` carries the
+/// mount's current `nosuid`/`nodev`/`noexec`/atime flags (P0-2 checks
+/// `MountFlags::NODEV` on each).
+#[must_use]
+pub fn mounts_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
     let mut v = Vec::new();
     for line in mountinfo.lines() {
-        let mut it = line.split(' ');
-        let (Some(point), Some(opts)) = (it.nth(4), it.next()) else {
+        let Some((id, abs, flags, ro)) = parse_mountinfo_line(line) else {
             continue;
         };
-        let point = unescape_mountinfo(point);
-        if ["/proc", "/dev"].iter().any(|skip| point.starts_with(skip)) {
+        let Ok(rest) = abs.strip_prefix(root) else {
             continue;
-        }
-        let mut flags = MountFlags::BIND | MountFlags::RDONLY;
-        for o in opts.split(',') {
-            flags |= match o {
-                "nosuid" => MountFlags::NOSUID,
-                "nodev" => MountFlags::NODEV,
-                "noexec" => MountFlags::NOEXEC,
-                "noatime" => MountFlags::NOATIME,
-                "nodiratime" => MountFlags::NODIRATIME,
-                "relatime" => MountFlags::RELATIME,
-                "strictatime" => MountFlags::STRICTATIME,
-                _ => MountFlags::empty(),
-            };
-        }
-        v.push((point, flags));
+        };
+        let inner = Path::new("/").join(rest);
+        v.push(RoTarget {
+            id,
+            abs,
+            inner,
+            flags,
+            ro,
+        });
     }
     v
 }
@@ -1287,12 +2557,23 @@ fn report(status: Option<&OwnedFd>, msg: &str) {
 /// `init` mode (pid 1 of the container). Only returns on failure.
 #[must_use]
 pub fn run_init(spec: &LaunchSpec) -> u8 {
-    // fd 0 is the status pipe: keep a CLOEXEC dup (vanishes on successful execve).
+    // fd 0 is the status socket: keep a CLOEXEC dup (vanishes on successful execve).
     let status = rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3).ok();
     let res = (|| -> io::Result<Command> {
         let identity = IdentityPlan::new(spec)?;
         if spec.iso() == Isolation::Full {
-            build_mounts(spec)?;
+            // P1-1: the launcher hands over rt's pinned `--volume-root` fd
+            // (`SCM_RIGHTS`, `CLOEXEC`: it never reaches the payload).
+            let vroot = if spec.mounts.is_empty() {
+                None
+            } else {
+                let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+                let st = status
+                    .as_ref()
+                    .ok_or_else(|| bad("no launcher status channel"))?;
+                Some(receive_volume_root(st.as_fd(), spec, id)?)
+            };
+            build_mounts(spec, vroot.as_ref())?;
         }
         let devnull = step(
             "open /dev/null",
@@ -1614,7 +2895,154 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
 // sandbox mode
 // ---------------------------------------------------------------------------
 
+const NLMSG_HDRLEN: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_ACK: u16 = 0x0004;
+const RTM_NEWLINK: u16 = 16;
+const IFF_UP: u32 = 1;
+const IFLA_IFNAME: u16 = 3;
+/// `nlmsghdr` (16 B) + `ifinfomsg` (16 B) + `nlattr` `IFLA_IFNAME` `"lo\0"` (8 B padded).
+const LOOPBACK_UP_MSG_LEN: u32 = 40;
+/// Sequence number of the single request sent on the one-shot socket.
+const LOOPBACK_UP_SEQ: u32 = 1;
+
+/// Encodes the `NETLINK_ROUTE` `RTM_NEWLINK` (`NLM_F_REQUEST | NLM_F_ACK`)
+/// request that sets `IFF_UP` (`ifi_flags` = `ifi_change` = `IFF_UP`) on the
+/// interface named `"lo"` (`IFLA_IFNAME`, `ifi_index` 0).
+const fn encode_set_loopback_up_msg(seq: u32) -> [u8; LOOPBACK_UP_MSG_LEN as usize] {
+    let [l0, l1, l2, l3] = LOOPBACK_UP_MSG_LEN.to_ne_bytes();
+    let [t0, t1] = RTM_NEWLINK.to_ne_bytes();
+    let [f0, f1] = (NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes();
+    let [s0, s1, s2, s3] = seq.to_ne_bytes();
+    let [u0, u1, u2, u3] = IFF_UP.to_ne_bytes();
+    let [al0, al1] = 7_u16.to_ne_bytes(); // 4-byte nlattr header + "lo\0"
+    let [at0, at1] = IFLA_IFNAME.to_ne_bytes();
+    [
+        // struct nlmsghdr: len, type, flags, seq, pid = 0
+        l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, 0, 0, 0, 0,
+        // struct ifinfomsg: family = AF_UNSPEC, pad, type = 0, index = 0, flags, change
+        0, 0, 0, 0, 0, 0, 0, 0, u0, u1, u2, u3, u0, u1, u2, u3,
+        // struct nlattr: len = 7, type = IFLA_IFNAME, "lo\0", 1 B padding
+        al0, al1, at0, at1, b'l', b'o', 0, 0,
+    ]
+}
+
+/// `struct nlmsgerr` ACK: `nlmsghdr` (16 B) + `i32` errno (4 B) + the echoed
+/// request `nlmsghdr` (16 B).
+const NLMSG_ACK_LEN: usize = 36;
+
+/// Scans one `NETLINK_ROUTE` datagram for the `NLMSG_ERROR` acknowledging
+/// `seq`: `Ok(true)` for a zero errno (ACK), `Ok(false)` if the datagram holds
+/// no answer to `seq`.
+///
+/// Framing is validated as the scan advances, and the scan stops at the
+/// first `NLMSG_ERROR` for `seq`: bytes after that reply are not inspected,
+/// and an `NLMSG_ERROR` for another sequence number is skipped like any
+/// other unrelated message.
+///
+/// # Errors
+/// The kernel's (negated) errno, or `InvalidData` when the scan meets a
+/// partial message header, a length below the header size or beyond the
+/// datagram, or a matching `NLMSG_ERROR` shorter than the full
+/// [`NLMSG_ACK_LEN`] (errno + echoed request header).
+fn parse_netlink_ack(mut buf: &[u8], seq: u32) -> io::Result<bool> {
+    while !buf.is_empty() {
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, _, _, _, _]) =
+            buf.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated netlink message header",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        let Some(msg) = buf.get(..nl_len).filter(|_| nl_len >= NLMSG_HDRLEN) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed netlink message length",
+            ));
+        };
+        if u16::from_ne_bytes([t0, t1]) == NLMSG_ERROR
+            && u32::from_ne_bytes([s0, s1, s2, s3]) == seq
+        {
+            let Some(errno) = msg
+                .get(NLMSG_HDRLEN..NLMSG_ACK_LEN)
+                .and_then(|p| p.first_chunk::<4>())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated NLMSG_ERROR",
+                ));
+            };
+            return match i32::from_ne_bytes(*errno) {
+                0 => Ok(true),
+                e => Err(io::Error::from_raw_os_error(e.saturating_neg())),
+            };
+        }
+        // NLMSG_ALIGN(nl_len); alignment padding cut off at the end of the
+        // datagram ends the scan.
+        buf = buf.get((nl_len + 3) & !3..).unwrap_or(&[]);
+    }
+    Ok(false)
+}
+
+/// Brings the loopback interface `lo` `IFF_UP` in the caller's current network
+/// namespace with one `NETLINK_ROUTE` `RTM_NEWLINK` request (zero `ip`
+/// subprocesses), waiting for the kernel's ACK.
+///
+/// # Errors
+/// Socket errors, or the kernel's errno from the `NLMSG_ERROR` reply (`EPERM`
+/// without `CAP_NET_ADMIN` in the namespace).
+fn set_loopback_up() -> io::Result<()> {
+    use rustix::io::Errno;
+    use rustix::net::netlink::SocketAddrNetlink;
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+
+    // Protocol `None` (0) is `NETLINK_ROUTE`.
+    let sock = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::bind(&sock, &SocketAddrNetlink::new(0, 0))?;
+
+    let msg = encode_set_loopback_up_msg(LOOPBACK_UP_SEQ);
+    loop {
+        match rustix::net::send(&sock, &msg, SendFlags::empty()) {
+            Ok(n) if n == msg.len() => break,
+            Ok(_) => return Err(bad("short netlink send")),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut recv_buf = [0_u8; 512];
+    loop {
+        let n = match rustix::net::recv(&sock, recv_buf.as_mut_slice(), RecvFlags::empty()) {
+            Ok((n, _)) => n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(datagram) = recv_buf.get(..n).filter(|d| !d.is_empty()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF on netlink socket",
+            ));
+        };
+        if parse_netlink_ack(datagram, LOOPBACK_UP_SEQ)? {
+            return Ok(());
+        }
+    }
+}
+
 /// `sandbox` mode: pins fresh `net`/`ipc`/`uts` namespaces under `dir`.
+///
+/// `unshare(CLONE_NEWNET)` leaves the new namespace's `lo` DOWN, where every
+/// loopback connection fails with `ENETUNREACH` (e.g. CoreDNS `plugin/health`
+/// dialing its own `:8080`); it is brought UP here, before the namespace is
+/// pinned, so no container ever joins a sandbox without a working loopback.
 ///
 /// # Errors
 /// Any failure (partial pins are undone).
@@ -1623,6 +3051,7 @@ pub fn run_sandbox(dir: &Path, hostname: &str, iso: Isolation) -> io::Result<()>
         return Ok(());
     }
     sys::unshare_namespaces(UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
+    step("bring loopback lo UP", set_loopback_up())?;
     rustix::system::sethostname(hostname.as_bytes())?;
     for (name, _) in SANDBOX_NAMESPACES {
         let target = dir.join(name);
@@ -1700,6 +3129,10 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
     match res {
         Ok(()) => 0,
         Err(e) => {
+            // P1-7: rt reads this structured report instead of a bare EOF.
+            if matches!(mode.to_str(), Some("container" | "exec")) {
+                report_launch_error(io::stdin().as_fd(), &e);
+            }
             let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
             1
         }
@@ -1713,6 +3146,594 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rk-launch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn lm(source_root: &Path, sub_path: &str) -> LaunchMount {
+        use std::os::unix::fs::MetadataExt;
+        LaunchMount {
+            source_root: source_root.to_path_buf(),
+            sub_path: sub_path.to_owned(),
+            container_path: PathBuf::from("/mnt/x"),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some(
+                std::fs::symlink_metadata(source_root).map_or((0, 0), |m| (m.dev(), m.ino())),
+            ),
+        }
+    }
+
+    fn ident(p: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).unwrap();
+        (m.dev(), m.ino())
+    }
+
+    /// P0-1: the launcher re-opens every source strictly descriptor-relative
+    /// under `--volume-root`; symlink escapes planted inside a (shared,
+    /// writable) volume are rejected at launch time, never followed.
+    #[test]
+    fn mount_source_symlink_escapes_are_rejected_at_launch() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("src");
+        let vroot = base.join("pods");
+        let vol = vroot.join("uid-1/volumes/kubernetes.io~empty-dir/shared");
+        std::fs::create_dir_all(vol.join("dir")).unwrap();
+        std::fs::write(vol.join("dir/file"), b"ok").unwrap();
+        let host_secret = base.join("host-secret");
+        std::fs::create_dir_all(&host_secret).unwrap();
+        symlink(&host_secret, vol.join("abs-escape")).unwrap();
+        symlink("../../../../../host-secret", vol.join("rel-escape")).unwrap();
+        symlink("dir", vol.join("in-tree")).unwrap();
+        symlink("/etc", vol.join("dir/etc")).unwrap();
+
+        // Plain sub_path and the whole root open fine.
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let vr = &pin;
+        open_mount_source(vr, &lm(&vol, "dir/file")).unwrap();
+        open_mount_source(vr, &lm(&vol, "")).unwrap();
+        // Identity pinning: matching passes, any other inode fails.
+        let mut m = lm(&vol, "dir");
+        m.root_identity = Some(ident(&vol));
+        open_mount_source(vr, &m).unwrap();
+        m.root_identity = Some(ident(&host_secret));
+        let e = open_mount_source(vr, &m).unwrap_err();
+        assert!(e.to_string().contains("identity"), "{e}");
+
+        // Escapes and any symlink on a writable volume: rejected.
+        for sub in [
+            "abs-escape",
+            "rel-escape",
+            "in-tree/file",
+            "dir/etc",
+            "dir/etc/passwd",
+        ] {
+            let e = open_mount_source(vr, &lm(&vol, sub)).unwrap_err();
+            assert!(
+                e.to_string().contains("RESOLVE_NO_SYMLINKS") || e.to_string().contains("escape"),
+                "{sub}: {e}"
+            );
+        }
+        // Atomic-writer policy: in-tree symlinks resolve, escapes still fail.
+        let mut beneath = lm(&vol, "in-tree/file");
+        beneath.subpath_symlinks_beneath = true;
+        open_mount_source(vr, &beneath).unwrap();
+        for sub in ["abs-escape", "rel-escape", "dir/etc/passwd"] {
+            beneath.sub_path = sub.to_owned();
+            let e = open_mount_source(vr, &beneath).unwrap_err();
+            assert!(e.to_string().contains("escapes"), "{sub}: {e}");
+        }
+        // Lexical `..` never reaches the kernel.
+        for sub in ["../x", "dir/../../x", "/etc", "a//b", "./dir"] {
+            assert!(open_mount_source(vr, &lm(&vol, sub)).is_err(), "{sub}");
+        }
+        // source_root outside --volume-root, equal to it, or through a
+        // symlinked component: rejected.
+        assert!(open_mount_source(vr, &lm(&host_secret, "")).is_err());
+        assert!(open_mount_source(vr, &lm(&vroot, "")).is_err());
+        // P1-1/P1-4: identity is mandatory (a legacy path-only grant).
+        let mut legacy = lm(&vol, "");
+        legacy.root_identity = None;
+        let e = open_mount_source(vr, &legacy).unwrap_err();
+        assert!(e.to_string().contains("fresh kubelet authorization"), "{e}");
+        symlink(&host_secret, vroot.join("uid-2")).unwrap();
+        let e = open_mount_source(vr, &lm(&vroot.join("uid-2"), "")).unwrap_err();
+        assert!(e.to_string().contains("RESOLVE_NO_SYMLINKS"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn open_dir(p: &Path) -> OwnedFd {
+        rustix::fs::open(
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    /// P1-1: destinations resolving to `/` are rejected; creation never walks
+    /// a symlink onto the host (absolute and `..` targets are clamped to the
+    /// rootfs).
+    #[test]
+    fn mount_target_rejects_root_and_clamps_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("dst");
+        let root = base.join("rootfs");
+        let host = base.join("host");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        symlink("../../..", root.join("dotdot")).unwrap();
+        symlink(&host, root.join("abs-host")).unwrap();
+        symlink("../../host", root.join("etc/rel-host")).unwrap();
+        let rootfs = open_dir(&root);
+
+        for d in ["/to-root", "/dotdot", "/etc/.."] {
+            let e = open_mount_target(rootfs.as_fd(), Path::new(d), true).unwrap_err();
+            assert!(
+                e.to_string().contains("container root") || e.to_string().contains("normalized"),
+                "{d}: {e}"
+            );
+        }
+        // An escaping parent whose clamped in-root target does not exist is a
+        // dangling link: fail closed, nothing created anywhere.
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/abs-host/new/dir"), true).is_err());
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc/rel-host/f"), false).is_err());
+        assert_eq!(
+            std::fs::read_dir(&host).unwrap().count(),
+            0,
+            "host was written"
+        );
+        // Escaping parents are clamped into the rootfs: the host dir stays empty.
+        let clamped = root.join(host.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&clamped).unwrap();
+        std::fs::create_dir_all(root.join("host")).unwrap();
+        open_mount_target(rootfs.as_fd(), Path::new("/abs-host/new/dir"), true).unwrap();
+        open_mount_target(rootfs.as_fd(), Path::new("/etc/rel-host/f"), false).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&host).unwrap().count(),
+            0,
+            "host was written"
+        );
+        assert!(clamped.join("new/dir").is_dir());
+        assert!(root.join("host/f").is_file());
+        // A dangling escaping final symlink is never created through.
+        symlink(host.join("planted"), root.join("etc/resolv.conf")).unwrap();
+        let fd = open_mount_target(rootfs.as_fd(), Path::new("/etc/resolv.conf"), false);
+        assert!(!host.join("planted").exists());
+        drop(fd);
+        // Type mismatches fail closed.
+        std::fs::write(root.join("etc/hosts"), b"").unwrap();
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc/hosts"), true).is_err());
+        assert!(open_mount_target(rootfs.as_fd(), Path::new("/etc"), false).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-1: `--volume-root` is pinned by a symlink-refusing walk from `/`:
+    /// a symlink in **any** component is rejected, the pinned fd keeps naming
+    /// the original directory after the path is swapped for a symlink, and a
+    /// handed-over fd must match the recorded identity.
+    #[test]
+    fn volume_root_pin_refuses_symlinked_components() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("pin");
+        let real = base.join("real");
+        let vroot = real.join("pods");
+        let vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/v");
+        std::fs::create_dir_all(&vol).unwrap();
+        symlink(&real, base.join("link")).unwrap();
+        // A symlinked intermediate component and a symlinked final one.
+        let e = PinnedVolumeRoot::pin(&base.join("link/pods")).unwrap_err();
+        assert!(e.to_string().contains("RESOLVE_NO_SYMLINKS"), "{e}");
+        symlink(&vroot, base.join("pods-link")).unwrap();
+        assert!(PinnedVolumeRoot::pin(&base.join("pods-link")).is_err());
+        assert!(PinnedVolumeRoot::pin(Path::new("/")).is_err());
+        assert!(PinnedVolumeRoot::pin(Path::new("rel/pods")).is_err());
+        assert!(PinnedVolumeRoot::pin(&base.join("missing")).is_err());
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        assert_eq!(pin.ident(), ident(&vroot));
+        // Replace a component of the configured path by a symlink to an
+        // attacker tree with the same layout: a fresh pin is refused, and
+        // the retained pin still resolves only the original volume.
+        let evil = base.join("evil");
+        std::fs::create_dir_all(evil.join("pods/u1/volumes/kubernetes.io~empty-dir/v")).unwrap();
+        std::fs::rename(&real, base.join("real.moved")).unwrap();
+        symlink(&evil, &real).unwrap();
+        let e = PinnedVolumeRoot::pin(&vroot).unwrap_err();
+        assert!(e.to_string().contains("RESOLVE_NO_SYMLINKS"), "{e}");
+        let moved_vol = base.join("real.moved/pods/u1/volumes/kubernetes.io~empty-dir/v");
+        let mut m = lm(&vol, "");
+        m.root_identity = Some(ident(&moved_vol));
+        let fd = open_mount_source(&pin, &m).unwrap();
+        assert_eq!(
+            {
+                let st = rustix::fs::fstat(&fd).unwrap();
+                (st.st_dev, st.st_ino)
+            },
+            ident(&moved_vol)
+        );
+        // Adopting a handed-over fd: type and identity are verified.
+        let dup = pin.fd().try_clone_to_owned().unwrap();
+        PinnedVolumeRoot::adopt(&vroot, dup, pin.ident()).unwrap();
+        let dup = pin.fd().try_clone_to_owned().unwrap();
+        assert!(PinnedVolumeRoot::adopt(&vroot, dup, (1, 2)).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-1: the pinned fd travels rt -> launcher -> init over `SCM_RIGHTS`
+    /// with the matching id; anything else is refused.
+    #[test]
+    fn volume_root_handoff_over_control_socket() {
+        let base = scratch("handoff");
+        let vroot = base.join("pods");
+        std::fs::create_dir_all(&vroot).unwrap();
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        let spec = LaunchSpec {
+            id: Some(id),
+            volume_root: Some(vroot.clone()),
+            volume_root_ident: Some(pin.ident()),
+            ..LaunchSpec::default()
+        };
+        let pair = || {
+            rustix::net::socketpair(
+                rustix::net::AddressFamily::UNIX,
+                rustix::net::SocketType::SEQPACKET,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap()
+        };
+        let (a, b) = pair();
+        wire::send(&a, &Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0), &[pin.fd()]).unwrap();
+        let got = receive_volume_root(b.as_fd(), &spec, id).unwrap();
+        assert_eq!(got.ident(), pin.ident());
+        // Wrong id, no fd, wrong identity, EOF: refused.
+        let other = ContainerId::new("c2").unwrap();
+        let (a, b) = pair();
+        wire::send(&a, &Msg::for_id(VOLUME_ROOT_HANDOFF, other, 0), &[pin.fd()]).unwrap();
+        assert!(receive_volume_root(b.as_fd(), &spec, id).is_err());
+        let (a, b) = pair();
+        wire::send(&a, &Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0), &[]).unwrap();
+        assert!(receive_volume_root(b.as_fd(), &spec, id).is_err());
+        let (a, b) = pair();
+        let foreign = rustix::fs::open(
+            &base,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        wire::send(
+            &a,
+            &Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0),
+            &[foreign.as_fd()],
+        )
+        .unwrap();
+        let e = receive_volume_root(b.as_fd(), &spec, id).unwrap_err();
+        assert!(e.to_string().contains("--volume-root-ident"), "{e}");
+        let (a, b) = pair();
+        drop(a);
+        assert!(receive_volume_root(b.as_fd(), &spec, id).is_err());
+        let mut no_ident = spec.clone();
+        no_ident.volume_root_ident = None;
+        assert!(receive_volume_root(b.as_fd(), &no_ident, id).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-7: a failing launcher's structured setup error reaches rt verbatim
+    /// (bounded, UTF-8 safe) and is told apart from protocol records.
+    #[test]
+    fn launch_error_reports_round_trip() {
+        let (a, b) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let cause = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "container setup failed: open mount source: open mount sub_path \
+             (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS): ELOOP",
+        );
+        report_launch_error(a.as_fd(), &cause);
+        let id = ContainerId::new("c1").unwrap();
+        wire::send(&a, &Msg::for_id(Op::Launched, id, 7), &[]).unwrap();
+        match recv_launcher_record(b.as_fd()).unwrap() {
+            Some(LauncherRecord::Error(e)) => assert_eq!(e, cause.to_string()),
+            other => panic!("{other:?}"),
+        }
+        match recv_launcher_record(b.as_fd()).unwrap() {
+            Some(LauncherRecord::Msg(m, _)) => assert_eq!((m.op, m.pid), (Op::Launched, 7)),
+            other => panic!("{other:?}"),
+        }
+        drop(a);
+        assert!(recv_launcher_record(b.as_fd()).unwrap().is_none());
+        // Oversized text is cut on a char boundary.
+        let long = "é".repeat(MAX_LAUNCH_ERROR);
+        let enc = encode_launch_error(&long);
+        assert!(enc.len() <= LAUNCH_ERROR_MAGIC.len() + MAX_LAUNCH_ERROR);
+        assert!(std::str::from_utf8(enc.get(4..).unwrap()).is_ok());
+    }
+
+    /// P0: ordinary pod-volume binds always request and verify `nodev` +
+    /// `nosuid` (plus `ro` when asked) on the attached mount.
+    #[test]
+    fn pod_volume_binds_are_nodev_nosuid() {
+        use rustix::fs::StatVfsMountFlags as F;
+        for ro in [false, true] {
+            let a = pod_volume_attrs(ro);
+            assert!(a.nodev && a.nosuid, "{a:?}");
+            assert_eq!(a.read_only, ro);
+            assert!(!a.noexec);
+            assert_eq!(a.propagation, rk_mount::Propagation::RPrivate);
+        }
+        check_volume_flags(F::NODEV | F::NOSUID, false).unwrap();
+        check_volume_flags(F::NODEV | F::NOSUID | F::RDONLY, true).unwrap();
+        let e = check_volume_flags(F::NOSUID, false).unwrap_err();
+        assert!(e.to_string().contains("ST_NODEV"), "{e}");
+        let e = check_volume_flags(F::NODEV, false).unwrap_err();
+        assert!(e.to_string().contains("ST_NOSUID"), "{e}");
+        assert!(check_volume_flags(F::NODEV | F::NOSUID, true).is_err());
+        assert!(check_volume_flags(F::RDONLY, true).is_err());
+    }
+
+    /// R4 P1-2: the read-only and `nodev` rootfs remounts build on the pinned
+    /// fd's inherited flags ([`rk_mount::inherited_mount_flags`] /
+    /// [`rk_mount::mount_flags_from_statvfs`]), so `MS_NOSYMFOLLOW` is never
+    /// cleared; `mountinfo`'s `nosymfollow` option is recognised too.
+    #[test]
+    fn rootfs_remounts_preserve_nosymfollow() {
+        use rustix::fs::StatVfsMountFlags as S;
+        let inherited = rk_mount::mount_flags_from_statvfs(
+            rk_mount::ST_NOSYMFOLLOW | S::NOSUID | S::NODEV | S::RELATIME,
+        );
+        let ro = readonly_remount_flags(inherited);
+        assert!(
+            ro.contains(
+                MountFlags::NOSYMFOLLOW
+                    | MountFlags::RDONLY
+                    | MountFlags::BIND
+                    | MountFlags::NOSUID
+            ),
+            "{ro:?}"
+        );
+        let nd = nodev_remount_flags(rk_mount::mount_flags_from_statvfs(rk_mount::ST_NOSYMFOLLOW));
+        assert!(nd.contains(MountFlags::NOSYMFOLLOW | MountFlags::NODEV | MountFlags::BIND));
+        assert!(!nd.contains(MountFlags::RDONLY));
+        let mi = "40 1 0:20 / /r rw,nosuid,nosymfollow - overlay o rw\n";
+        let t = mounts_under(mi, Path::new("/r"));
+        assert!(
+            t[0].flags
+                .contains(MountFlags::NOSYMFOLLOW | MountFlags::NOSUID)
+        );
+    }
+
+    /// P1-2: the read-only root is computed from the **host-path** trusted
+    /// mountinfo (a volume can never stand in for it), limited to the rootfs
+    /// subtree, and the root mount itself must report `ST_RDONLY`.
+    #[test]
+    fn readonly_root_uses_trusted_host_mountinfo() {
+        let mi = "\
+1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+40 1 0:20 / /run/rk/rootfs/c1 rw,relatime - overlay o rw
+41 40 259:1 /usr /run/rk/rootfs/c1/usr rw,nosuid,relatime - ext4 /dev/x rw
+42 40 0:21 / /run/rk/rootfs/c1/proc rw,nosuid,nodev,noexec - proc proc rw
+43 42 0:30 / /run/rk/rootfs/c1/proc/self/mountinfo rw,nodev,nosuid - ext4 /dev/v rw
+44 40 0:22 / /run/rk/rootfs/c1/dev rw,nosuid - tmpfs tmpfs rw
+45 40 0:31 / /run/rk/rootfs/c1/data rw,nosuid,nodev - ext4 /dev/v rw
+46 1 0:32 / /run/rk/rootfs/c10 rw - overlay o rw
+47 40 0:23 / /run/rk/rootfs/c1/sys ro,nosuid,nodev,noexec - sysfs sysfs ro
+";
+        let t = readonly_targets_under(mi, Path::new("/run/rk/rootfs/c1"));
+        let ids: Vec<u64> = t.iter().map(|x| x.id).collect();
+        // Host `/`, the sibling `c10`, `/proc` (incl. any shadowing volume)
+        // and `/dev` are never targets; the user volume `/data` is listed
+        // (it is skipped by mount id at apply time).
+        assert_eq!(ids, [40, 41, 45, 47]);
+        assert_eq!(t[0].inner, PathBuf::from("/"));
+        assert_eq!(t[1].inner, PathBuf::from("/usr"));
+        assert_eq!(t[1].abs, PathBuf::from("/run/rk/rootfs/c1/usr"));
+        assert!(t[1].flags.contains(MountFlags::NOSUID | MountFlags::RDONLY));
+        assert!(!t[0].ro && t[3].ro);
+        use rustix::fs::StatVfsMountFlags as F;
+        check_root_readonly(F::RDONLY | F::NOSUID).unwrap();
+        let e = check_root_readonly(F::NOSUID).unwrap_err();
+        assert!(e.to_string().contains("ST_RDONLY"), "{e}");
+        assert!(is_proc_destination(Path::new("/proc")));
+        assert!(is_proc_destination(Path::new("/proc/self/mountinfo")));
+        assert!(!is_proc_destination(Path::new("/procfs")));
+    }
+
+    /// P0-2: the nodev pass sees the rootfs and **every** submount (the
+    /// `/proc`/`/dev` skip of the read-only pass does not apply), reads each
+    /// mount's current `nodev`, and `/` must report `ST_NODEV` before exec.
+    #[test]
+    fn rootfs_nodev_covers_every_submount() {
+        let mi = "\
+1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+40 1 0:20 / /run/rk/rootfs/c1 rw,relatime - overlay o rw
+48 40 0:20 / /run/rk/rootfs/c1 rw,nodev,relatime - overlay o rw
+41 48 259:1 /usr /run/rk/rootfs/c1/usr rw,nosuid,relatime - ext4 /dev/x rw
+44 48 0:22 / /run/rk/rootfs/c1/dev rw,nosuid,nodev - tmpfs tmpfs rw
+46 1 0:32 / /run/rk/rootfs/c10 rw - overlay o rw
+";
+        let t = mounts_under(mi, Path::new("/run/rk/rootfs/c1"));
+        let ids: Vec<u64> = t.iter().map(|x| x.id).collect();
+        assert_eq!(ids, [40, 48, 41, 44]);
+        let nodev: Vec<bool> = t
+            .iter()
+            .map(|x| x.flags.contains(MountFlags::NODEV))
+            .collect();
+        assert_eq!(nodev, [false, true, false, true]);
+        // The read-only pass still skips `/dev`.
+        let ro: Vec<u64> = readonly_targets_under(mi, Path::new("/run/rk/rootfs/c1"))
+            .iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(ro, [40, 48, 41]);
+        use rustix::fs::StatVfsMountFlags as F;
+        check_root_nodev(F::NODEV | F::NOSUID).unwrap();
+        let e = check_root_nodev(F::NOSUID | F::RDONLY).unwrap_err();
+        assert!(e.to_string().contains("ST_NODEV"), "{e}");
+    }
+
+    /// P1-1: `proc`, `dev` and `sys` are created/pinned strictly beneath the
+    /// pinned rootfs fd; an image symlink (absolute, relative, dangling or
+    /// to a directory inside the rootfs) or a non-directory is refused, and
+    /// the container's `/proc` must be procfs and the launcher's own mount.
+    #[test]
+    fn rootfs_kernel_mountpoints_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("pinproc");
+        let root = base.join("rootfs");
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let rootfd = rustix::fs::open(&root, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        // Missing: created, then pinned (a real directory inside the rootfs).
+        let p = pin_rootfs_dir(rootfd.as_fd(), "proc").unwrap();
+        assert_eq!(fd_link(p.as_fd()).unwrap(), root.join("proc"));
+        // Existing real directory: pinned.
+        let d = pin_rootfs_dir(rootfd.as_fd(), "dev").unwrap();
+        assert_eq!(fd_link(d.as_fd()).unwrap(), root.join("dev"));
+        std::fs::remove_dir(root.join("proc")).unwrap();
+        for (name, target) in [
+            ("proc", base.join("outside")),
+            ("proc", PathBuf::from("/x")),
+            ("proc", PathBuf::from("x")),
+            ("proc", PathBuf::from("/nonexistent-dangling")),
+            ("sys", PathBuf::from("/proc")),
+        ] {
+            let _ = std::fs::remove_file(root.join(name));
+            symlink(&target, root.join(name)).unwrap();
+            let e = pin_rootfs_dir(rootfd.as_fd(), name).unwrap_err();
+            assert!(
+                e.to_string().contains(&format!("rootfs /{name}"))
+                    && e.to_string().contains("RESOLVE_NO_SYMLINKS"),
+                "{name} -> {target:?}: {e}"
+            );
+            // An optional mountpoint is refused just the same.
+            assert!(pin_rootfs_dir_opt(rootfd.as_fd(), name).is_err());
+            // Nothing was created through the link.
+            assert!(!base.join("outside").join(name).exists());
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("sys"), b"file").unwrap();
+        assert!(pin_rootfs_dir(rootfd.as_fd(), "sys").is_err());
+        for bad_name in ["", ".", "..", "a/b"] {
+            assert!(pin_rootfs_dir(rootfd.as_fd(), bad_name).is_err());
+        }
+        // `/proc` must be procfs and exactly the launcher's mount.
+        check_container_proc(PROC_SUPER_MAGIC, 7, Some(7)).unwrap();
+        check_container_proc(PROC_SUPER_MAGIC, 7, None).unwrap();
+        assert!(check_container_proc(PROC_SUPER_MAGIC, 8, Some(7)).is_err());
+        let e = check_container_proc(0xEF53, 7, Some(7)).unwrap_err();
+        assert!(e.to_string().contains("PROC_SUPER_MAGIC"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-3: `/a/b` (initially a symlink to `/x`) and `/a`, requested in
+    /// reverse order: the lexical parent `/a` is attached first, the child is
+    /// resolved only afterwards.
+    #[test]
+    fn nested_binds_honor_lexical_parents() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("lex");
+        let root = base.join("rootfs");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        symlink("/x", root.join("a/b")).unwrap();
+        let rootfs = open_dir(&root);
+        let f = rootfs.as_fd();
+        let k_ab = dest_key(f, Path::new("/a/b")).unwrap();
+        assert_eq!(k_ab.resolved, ["x"]);
+        assert_eq!(k_ab.lexical, ["a", "b"]);
+        // Resolved depth alone ties (1 vs 1) and would keep `/a/b` first.
+        assert_eq!(resolved_dest_depth(f, Path::new("/a")).unwrap(), 1);
+        let order = mount_order(f, &[Path::new("/a/b"), Path::new("/a")]).unwrap();
+        assert_eq!(order, vec![1, 0]);
+        // Pure selection: lexical and resolved ancestry both block.
+        let key = |l: &[&str], r: &[&str]| DestKey {
+            lexical: l.iter().map(|s| (*s).to_owned()).collect(),
+            resolved: r.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert_eq!(
+            next_mount(&[key(&["a", "b"], &["x"]), key(&["a"], &["a"])]),
+            1
+        );
+        assert_eq!(
+            next_mount(&[
+                key(&["l", "sub"], &["deep", "er", "dir", "sub"]),
+                key(&["deep", "er", "dir"], &["deep", "er", "dir"]),
+            ]),
+            1
+        );
+        assert_eq!(next_mount(&[key(&["b"], &["b"]), key(&["a"], &["a"])]), 0);
+        // Cyclic aliases: never panics, shallowest resolved wins.
+        assert_eq!(
+            next_mount(&[key(&["p"], &["q", "r"]), key(&["q"], &["p", "s", "t"])]),
+            0
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// P1-1: nested binds are ordered by their *resolved* depth, so a
+    /// destination reached through a symlinked parent is mounted after the
+    /// shallower real path it lives under.
+    #[test]
+    fn mount_order_uses_resolved_destination_depth() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("order");
+        let root = base.join("rootfs");
+        std::fs::create_dir_all(root.join("deep/er/dir")).unwrap();
+        std::fs::create_dir_all(root.join("var")).unwrap();
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        symlink("/deep/er/dir", root.join("l")).unwrap();
+        symlink("../run", root.join("var/run")).unwrap();
+        let rootfs = open_dir(&root);
+        let f = rootfs.as_fd();
+        assert_eq!(resolved_dest_depth(f, Path::new("/l/sub")).unwrap(), 4);
+        assert_eq!(
+            resolved_dest_depth(f, Path::new("/deep/er/dir")).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolved_dest_depth(f, Path::new("/var/run/x/y")).unwrap(),
+            3
+        );
+        assert_eq!(resolved_dest_depth(f, Path::new("/new/a")).unwrap(), 2);
+        // Raw depth would mount `/l/sub` (2) before `/deep/er/dir` (3) and
+        // shadow it; resolved depth applies the parent first.
+        let order = mount_order(f, &[Path::new("/l/sub"), Path::new("/deep/er/dir")]).unwrap();
+        assert_eq!(order, vec![1, 0]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn readonly_targets_carry_mount_ids() {
+        let mi = "\
+22 1 0:20 / / rw,relatime - overlay o rw
+31 22 0:40 / /dev/shm/ro-vol ro,relatime - ext4 /dev/x rw
+32 22 0:41 / /data rw,relatime - ext4 /dev/x rw
+";
+        let t = readonly_targets_with_ids(mi);
+        let ids: Vec<u64> = t.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, [22, 32]);
+        assert_eq!(t[1].1, PathBuf::from("/data"));
     }
 
     /// P1-4 (first-pod R1): when setgroups(2) cannot be called, the inherited
@@ -1812,6 +3833,10 @@ mod tests {
             "--env",
             "A=b",
             "--readonly-rootfs",
+            "--volume-root",
+            "/v/pods",
+            "--volume-root-ident",
+            "2049:77",
             "--",
             "/bin/sh",
             "-c",
@@ -1822,10 +3847,13 @@ mod tests {
         assert_eq!(a.limits.memory_max, 8 << 20);
         assert_eq!((a.uid, a.gid, a.caps), (Some(1000), Some(1000), Some(0x20)));
         assert_eq!(a.argv, os(&["/bin/sh", "-c", "exit 0"]));
+        assert_eq!(a.volume_root_ident, Some((2049, 77)));
         assert_eq!(LaunchSpec::parse(a.to_args()).unwrap(), a);
         assert!(LaunchSpec::parse(os(&["--id", "a/b"])).is_err());
         assert!(LaunchSpec::parse(os(&["--bogus"])).is_err());
         assert!(LaunchSpec::parse(os(&["--caps", "zz"])).is_err());
+        assert!(LaunchSpec::parse(os(&["--volume-root-ident", "1"])).is_err());
+        assert!(LaunchSpec::parse(os(&["--volume-root-ident", "a:b"])).is_err());
     }
 
     #[test]
@@ -1903,12 +3931,197 @@ mod tests {
     }
 
     #[test]
+    fn prepare_bind_mounts_checks_vroot_and_build_mounts_checks_rootfs() {
+        assert!(prepare_bind_mounts(None, &[]).unwrap().is_empty());
+        let m = LaunchMount {
+            source_root: PathBuf::from("/v/pods/u1/volumes/v"),
+            sub_path: String::new(),
+            container_path: PathBuf::from("/data"),
+            read_only: true,
+            root_identity: Some((1, 2)),
+            subpath_symlinks_beneath: false,
+        };
+        let e = prepare_bind_mounts(None, std::slice::from_ref(&m)).unwrap_err();
+        assert!(e.to_string().contains("--volume-root"), "{e}");
+        let spec = LaunchSpec {
+            mounts: vec![m],
+            ..LaunchSpec::default()
+        };
+        let e = build_mounts(&spec, None).unwrap_err();
+        assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
+    }
+
+    #[test]
     fn describe_bits() {
         assert_eq!(applied::describe(0), "none");
         assert_eq!(
             applied::describe(applied::PID | crate::cgroup::applied::LEAF),
             "pid,cgroup-leaf"
         );
+    }
+
+    /// The exact wire bytes of the `RTM_NEWLINK` "`lo` up" request, and the
+    /// `NLMSG_ERROR` (ACK / errno) decoder.
+    #[test]
+    fn loopback_up_netlink_msg_and_ack_codec() {
+        let msg = encode_set_loopback_up_msg(42);
+        let mut want = Vec::new();
+        // struct nlmsghdr { u32 len; u16 type; u16 flags; u32 seq; u32 pid; }
+        want.extend_from_slice(&40_u32.to_ne_bytes());
+        want.extend_from_slice(&16_u16.to_ne_bytes()); // RTM_NEWLINK
+        want.extend_from_slice(&5_u16.to_ne_bytes()); // NLM_F_REQUEST | NLM_F_ACK
+        want.extend_from_slice(&42_u32.to_ne_bytes());
+        want.extend_from_slice(&0_u32.to_ne_bytes());
+        // struct ifinfomsg { u8 family; u8 pad; u16 type; i32 index; u32 flags; u32 change; }
+        want.extend_from_slice(&[0, 0]);
+        want.extend_from_slice(&0_u16.to_ne_bytes());
+        want.extend_from_slice(&0_i32.to_ne_bytes());
+        want.extend_from_slice(&1_u32.to_ne_bytes()); // IFF_UP
+        want.extend_from_slice(&1_u32.to_ne_bytes()); // change mask: IFF_UP only
+        // struct nlattr { u16 len; u16 type; } + "lo\0", padded to 4 bytes
+        want.extend_from_slice(&7_u16.to_ne_bytes());
+        want.extend_from_slice(&3_u16.to_ne_bytes()); // IFLA_IFNAME
+        want.extend_from_slice(b"lo\0\0");
+        assert_eq!(msg.as_slice(), want.as_slice());
+        assert_eq!(msg.len() % 4, 0, "netlink messages are 4-byte aligned");
+
+        // `NLMSG_ERROR`: header + i32 errno + the echoed request header.
+        let reply = |msg_type: u16, seq: u32, errno: i32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&36_u32.to_ne_bytes());
+            b.extend_from_slice(&msg_type.to_ne_bytes());
+            b.extend_from_slice(&0_u16.to_ne_bytes());
+            b.extend_from_slice(&seq.to_ne_bytes());
+            b.extend_from_slice(&0_u32.to_ne_bytes());
+            b.extend_from_slice(&errno.to_ne_bytes());
+            b.extend_from_slice(&[0; 16]);
+            b
+        };
+        assert!(parse_netlink_ack(&reply(NLMSG_ERROR, 42, 0), 42).unwrap());
+        // Another sequence number, another message type, an empty datagram: no answer yet.
+        assert!(!parse_netlink_ack(&reply(NLMSG_ERROR, 99, 0), 42).unwrap());
+        assert!(!parse_netlink_ack(&reply(RTM_NEWLINK, 42, 0), 42).unwrap());
+        assert!(!parse_netlink_ack(&[], 42).unwrap());
+        // The ACK is found behind an unrelated message in the same datagram.
+        let mut two = reply(RTM_NEWLINK, 7, 0);
+        two.extend_from_slice(&reply(NLMSG_ERROR, 42, 0));
+        assert!(parse_netlink_ack(&two, 42).unwrap());
+        // Kernel errors surface as their errno (`-ENODEV`, `-EPERM`).
+        for errno in [19, 1] {
+            let e = parse_netlink_ack(&reply(NLMSG_ERROR, 42, -errno), 42).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(errno));
+        }
+        // Malformed datagrams fail closed: an `NLMSG_ERROR` without its errno,
+        // a length below the header size, a length beyond the datagram.
+        let header = |len: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&len.to_ne_bytes());
+            b.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+            b.extend_from_slice(&0_u16.to_ne_bytes());
+            b.extend_from_slice(&42_u32.to_ne_bytes());
+            b.extend_from_slice(&0_u32.to_ne_bytes());
+            b
+        };
+        for len in [16, 8, 64] {
+            let e = parse_netlink_ack(&header(len), 42).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "len={len}");
+        }
+        // R11: a zero errno WITHOUT the echoed request header (20 B) is not
+        // an ACK, and a partial message header is never "no answer yet".
+        let mut short_ack = header(20);
+        short_ack.extend_from_slice(&0_i32.to_ne_bytes());
+        let e = parse_netlink_ack(&short_ack, 42).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "20-byte ACK");
+        let full = reply(NLMSG_ERROR, 42, 0);
+        for cut in [1, 15] {
+            let e = parse_netlink_ack(full.get(..cut).unwrap(), 42).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "cut={cut}");
+        }
+        // ... also behind a complete unrelated message.
+        let mut tail = reply(RTM_NEWLINK, 7, 0);
+        tail.extend_from_slice(full.get(..15).unwrap());
+        let e = parse_netlink_ack(&tail, 42).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::InvalidData,
+            "partial trailing header"
+        );
+    }
+
+    /// One TCP connection to this network namespace's own `127.0.0.1` (what
+    /// CoreDNS `plugin/health` does): `ENETUNREACH` while `lo` is DOWN.
+    fn loopback_roundtrip() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = listener.local_addr()?.port();
+        std::net::TcpStream::connect(("127.0.0.1", port)).map(drop)
+    }
+
+    /// Body of [`run_sandbox_brings_loopback_up`], run as uid 0 of a fresh
+    /// user + mount namespace.
+    fn sandbox_loopback_inner() {
+        let dir = scratch("sandbox-lo");
+        run_sandbox(&dir, "lo-host", Isolation::Full).unwrap();
+        // This thread now lives in the sandbox's net/ipc/uts namespaces.
+        assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
+        loopback_roundtrip().expect("loopback must work in the sandbox netns");
+        assert_eq!(unpin_sandbox(&dir), SANDBOX_NAMESPACES.len());
+
+        // Control: a bare `unshare(CLONE_NEWNET)` leaves `lo` DOWN, which the
+        // probe detects, and `set_loopback_up` alone repairs it.
+        sys::unshare_namespaces(UnshareFlags::NEWNET).unwrap();
+        let e = loopback_roundtrip().expect_err("lo is DOWN in a fresh netns");
+        assert_eq!(e.raw_os_error(), Some(101), "ENETUNREACH expected: {e}");
+        set_loopback_up().unwrap();
+        loopback_roundtrip().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `run_sandbox` leaves `lo` UP in the network namespace it creates (real
+    /// kernel, real netlink). Needs `CAP_SYS_ADMIN`/`CAP_NET_ADMIN`, so the test
+    /// re-executes itself under `unshare -Urm` and self-skips where
+    /// unprivileged user namespaces are unavailable.
+    #[test]
+    fn run_sandbox_brings_loopback_up() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_RT_TEST_SANDBOX_LO_INNER";
+        const NAME: &str = "launch::tests::run_sandbox_brings_loopback_up";
+        if std::env::var_os(INNER).is_some() {
+            sandbox_loopback_inner();
+            return;
+        }
+        let userns = Command::new("unshare")
+            .args(["-Urm", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !userns.is_ok_and(|s| s.success()) {
+            assert!(
+                std::env::var_os("RK_REQUIRE_USERNS").is_none(),
+                "RK_REQUIRE_USERNS is set but `unshare -Urm` is not permitted"
+            );
+            eprintln!("SKIP run_sandbox_brings_loopback_up: `unshare -Urm` is not permitted here");
+            return;
+        }
+        let out = Command::new("unshare")
+            .args(["-Urm", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run failed ({}):\n{text}",
+            out.status
+        );
+        eprintln!("run_sandbox_brings_loopback_up: verified in a fresh user+net namespace");
     }
 
     proptest! {

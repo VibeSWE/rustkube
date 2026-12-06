@@ -9,6 +9,9 @@
     clippy::cognitive_complexity
 )]
 
+#[path = "suite/k3s_crd_corpus.rs"]
+mod k3s_crd_corpus;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -1320,8 +1323,8 @@ fn p1_4_static_cost_optional_props_range_and_sets() {
     // 3. sets.contains / intersects / equivalent are priced as O(M * N).
     let sets_big_env = CompileEnv::new(CelType::object(
         ObjectSchema::new()
-            .with_field("a", CelType::list_bounded(CelType::Int, 2_000))
-            .with_field("b", CelType::list_bounded(CelType::Int, 2_000)),
+            .with_field("a", CelType::list_bounded(CelType::Int, 4_000))
+            .with_field("b", CelType::list_bounded(CelType::Int, 4_000)),
     ));
     assert_eq!(
         CompiledProgram::compile("sets.contains(self.a, self.b)", &sets_big_env)
@@ -3245,9 +3248,18 @@ fn r6_fix2_elem_eq_cost_depth_cutoff_and_hidden_preserved_fields() {
         );
     }
 
-    // Unbounded preserve-unknown-fields singleton set exceeds default 1M budget (3 MiB / 6 * 3 > 1M),
+    // Unbounded preserve-unknown-fields singleton set exceeds a 1M budget (3 MiB / 6 * 3 > 1M),
     // and under a generous static budget its static_max_cost >= actual_runtime_cost.
-    let err = CompiledProgram::compile("self.unboundedA != self.unboundedB", &env).unwrap_err();
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
+    let err = CompiledProgram::compile_with_config(
+        "self.unboundedA != self.unboundedB",
+        &env,
+        &one_m_cfg,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), CelErrorKind::CostBudgetExceeded);
     let generous_cfg = CompileConfig {
         static_cost_budget: 20_000_000,
@@ -4423,8 +4435,12 @@ fn r10_computed_string_size_preserved_through_containers_optionals_and_comprehen
     }
 
     // String transforms (`lowerAscii`, `upperAscii`, `trim`) on a 3.6M-byte computed string
-    // incur 3 * 360k = 1.08M cost units (> default 1M budget), so default compile rejects them
+    // incur 3 * 360k = 1.08M cost units (> 1M budget), so a 1M static budget rejects them
     // and an expanded budget satisfies `cost_used <= estimated_cost().max`.
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
     let big_cfg = CompileConfig {
         static_cost_budget: 2_000_000,
         runtime_cost_budget: 2_000_000,
@@ -4435,11 +4451,11 @@ fn r10_computed_string_size_preserved_through_containers_optionals_and_comprehen
         "''.startsWith((self + self).upperAscii())",
         "''.startsWith((self + self).trim())",
     ] {
-        let err = CompiledProgram::compile(expr, &env).unwrap_err();
+        let err = CompiledProgram::compile_with_config(expr, &env, &one_m_cfg).unwrap_err();
         assert_eq!(
             err.kind(),
             CelErrorKind::CostBudgetExceeded,
-            "expected default 1M budget rejection for {expr}, got {err:?}"
+            "expected 1M budget rejection for {expr}, got {err:?}"
         );
         let prog = CompiledProgram::compile_with_config(expr, &env, &big_cfg).unwrap();
         let outcome = prog
@@ -4717,12 +4733,16 @@ fn r12_fix5_ternary_map_value_does_not_inflate_filtered_key_bound() {
     }
 
     // Joining `{'k': self}` with a non-empty list `[self]` MUST preserve `self`'s 3 MiB bound
-    // and reject under the default 1M budget, and indexing `['k']` MUST still preserve value `self`.
+    // and reject under a 1M budget, and indexing `['k']` MUST still preserve value `self`.
+    let one_m_cfg = CompileConfig {
+        static_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
     for expr in [
         "(true ? {'k': self} : [self]).filter(k, true)[0].split('').reverse().size() == 1",
         "(true ? {'k': self} : [])['k'].split('').reverse().size() == 1",
     ] {
-        let err = CompiledProgram::compile(expr, &env).unwrap_err();
+        let err = CompiledProgram::compile_with_config(expr, &env, &one_m_cfg).unwrap_err();
         assert_eq!(
             err.kind(),
             CelErrorKind::CostBudgetExceeded,
@@ -6386,4 +6406,375 @@ fn r20_recursive_eq_is_symmetric_under_materialized_docref_swap() {
             prog.estimated_cost().max
         );
     }
+}
+
+/// Kubernetes `MutatingAdmissionPolicy` message construction
+/// (`Object{…}`, `Object.spec{…}`, `JSONPatch{…}`) desugars to string-keyed
+/// maps over `dyn` variables.
+#[test]
+fn message_construction_desugars_to_string_keyed_maps() {
+    let env = CompileEnv::new(CelType::Dyn)
+        .without_old_self()
+        .with_var("object", CelType::Dyn);
+    let prog = CompiledProgram::compile(
+        "Object{metadata: Object.metadata{labels: {'a': 'b'}}, spec: Object.spec{replicas: object.spec.replicas + 1,}}",
+        &env,
+    )
+    .expect("compile");
+    let obj = DynDoc::parse_str(r#"{"spec": {"replicas": 2}}"#).unwrap();
+    let null = DynDoc::parse_str("null").unwrap();
+    let extra = [ExtraVar {
+        name: "object",
+        value: obj.root_ref(),
+    }];
+    let mut scratch = EvalScratch::new();
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
+    let out = prog.eval_with_context(&ctx, &mut scratch).unwrap().value;
+    let EvalValue::Map(entries) = out else {
+        panic!("expected map, got {out:?}");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, EvalValue::String("metadata".to_owned()));
+    let EvalValue::Map(spec) = &entries[1].1 else {
+        panic!("expected spec map");
+    };
+    assert_eq!(
+        spec[0],
+        (EvalValue::String("replicas".to_owned()), EvalValue::Int(3))
+    );
+
+    let patch = CompiledProgram::compile(
+        "[JSONPatch{op: 'add', path: '/metadata/labels/x', value: 'y'}]",
+        &env,
+    )
+    .expect("compile JSONPatch");
+    let out = patch.eval_with_context(&ctx, &mut scratch).unwrap().value;
+    let EvalValue::List(ops) = out else {
+        panic!("expected list");
+    };
+    assert_eq!(ops.len(), 1);
+
+    for bad in [
+        "Object{1: 2}",
+        "Object{a 1}",
+        "Object.{a: 1}",
+        "Object{a: 1",
+    ] {
+        assert!(CompiledProgram::compile(bad, &env).is_err(), "{bad}");
+    }
+}
+
+/// Only `Object`, `Object.<path>` and `JSONPatch` message types can be constructed; any other
+/// `Name{…}` / `Name.x{…}` is a compile-time syntax error naming the type.
+#[test]
+fn message_construction_rejects_unknown_message_types() {
+    let env = CompileEnv::new(CelType::Dyn)
+        .without_old_self()
+        .with_var("object", CelType::Dyn);
+    for (bad, name) in [
+        ("Objekt{a: 1}", "Objekt"),
+        ("JSONPatch.x{}", "JSONPatch.x"),
+        ("foo{}", "foo"),
+        ("Objekt.spec{a: 1}", "Objekt.spec"),
+        ("[1, object{a: 1}]", "object"),
+    ] {
+        let err = CompiledProgram::compile(bad, &env).expect_err(bad);
+        assert_eq!(err.kind(), CelErrorKind::SyntaxError, "{bad}: {err}");
+        assert!(
+            err.message().contains("unknown message type"),
+            "{bad}: {err}"
+        );
+        assert!(err.message().ends_with(name), "{bad}: {err}");
+    }
+    for good in [
+        "Object{}",
+        "Object.spec.template{a: 1}",
+        "JSONPatch{op: 'add', path: '/a', value: 1}",
+        "Object{spec: Object.spec{replicas: object.spec.replicas}}",
+    ] {
+        CompiledProgram::compile(good, &env).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+fn charged_env() -> CompileEnv {
+    CompileEnv::new(CelType::Dyn)
+        .without_old_self()
+        .with_var("object", CelType::Dyn)
+}
+
+/// `eval_with_context_charged` reports the runtime cost consumed on success AND failure.
+#[test]
+fn eval_with_context_charged_reports_cost_on_failure() {
+    let env = charged_env();
+    let obj = DynDoc::parse_str(r#"{"spec": {"replicas": 2}}"#).unwrap();
+    let null = DynDoc::parse_str("null").unwrap();
+    let extra = [ExtraVar {
+        name: "object",
+        value: obj.root_ref(),
+    }];
+    let mut scratch = EvalScratch::new();
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
+
+    for failing in [
+        "[1, 2, 3].map(x, x * 2).size() > 0 && 1 / 0 == 1",
+        "[1, 2, 3].map(x, x * 2).size() > 0 && object.missing == 1",
+    ] {
+        let prog = CompiledProgram::compile(failing, &env).expect(failing);
+        let (res, cost) = prog.eval_with_context_charged(&ctx, &mut scratch);
+        assert!(res.is_err(), "{failing}: {res:?}");
+        assert!(cost > 0, "{failing}: cost {cost}");
+        // The plain entry point still fails identically.
+        assert!(prog.eval_with_context(&ctx, &mut scratch).is_err());
+    }
+
+    // Success: identical value and cost as `eval_with_context`.
+    let ok = CompiledProgram::compile("[1, 2, 3].map(x, x * object.spec.replicas)", &env).unwrap();
+    let (res, cost) = ok.eval_with_context_charged(&ctx, &mut scratch);
+    let outcome = ok.eval_with_context(&ctx, &mut scratch).unwrap();
+    assert_eq!(res.unwrap(), outcome.value);
+    assert_eq!(cost, outcome.cost_used);
+    assert!(cost > 0);
+
+    // Budget exhaustion: charged cost is at least the budget.
+    let ctx_small = ctx.with_cost_budget(5);
+    let heavy =
+        CompiledProgram::compile("[1, 2, 3, 4, 5, 6].map(x, x * 2).size() > 0", &env).unwrap();
+    let (res, cost) = heavy.eval_with_context_charged(&ctx_small, &mut scratch);
+    assert_eq!(res.unwrap_err().kind(), CelErrorKind::CostBudgetExceeded);
+    assert!(cost >= 5, "cost {cost}");
+}
+
+/// `selected_fields` discovers `ident.f` / `has(ident.f)` / `ident.?f` / `ident['f']`
+/// syntactically, ignoring string literals and shadowing comprehension variables.
+#[test]
+fn selected_fields_discovers_ast_field_references() {
+    let env = CompileEnv::new(CelType::Dyn)
+        .without_old_self()
+        .with_var("variables", CelType::Dyn)
+        .with_var("object", CelType::Dyn);
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let fields = |src: &str| {
+        CompiledProgram::compile_with_config(src, &env, &cfg)
+            .unwrap_or_else(|e| panic!("{src}: {e}"))
+            .selected_fields("variables")
+    };
+    assert_eq!(fields("variables . limit > 1"), ["limit"]);
+    assert_eq!(fields("'variables.x' == variables.y"), ["y"]);
+    assert_eq!(
+        fields("has(variables.a) && variables['b'] == 1"),
+        ["a", "b"]
+    );
+    assert_eq!(
+        fields("variables.?c.orValue(0) == variables.a && variables.c == 1 && variables.d.e == 1"),
+        ["c", "a", "d"]
+    );
+    // Dynamic index and non-literal keys are not references; the index expression is scanned.
+    assert_eq!(
+        fields("variables[object.k] == variables[variables.z]"),
+        ["z"]
+    );
+    // Shadowing comprehension variable: the body is skipped, the range is not.
+    assert_eq!(
+        fields("variables.items.all(variables, variables.ok) && object.spec.x == 1"),
+        ["items"]
+    );
+    assert_eq!(fields("object.list.exists(v, v == variables.w)"), ["w"]);
+    assert!(fields("object.variables.x == 1").is_empty());
+    assert!(fields("[1].map(x, x)").is_empty());
+}
+
+/// Recording test authorizer: allows `get`/`list`, denies others with a reason, errors for
+/// resource `broken`.
+#[derive(Default)]
+struct RecordingAuthz {
+    seen: std::sync::Mutex<Vec<rk_cel::AuthzCheck>>,
+}
+
+impl rk_cel::CelAuthorizer for RecordingAuthz {
+    fn authorize(&self, check: &rk_cel::AuthzCheck) -> rk_cel::AuthzDecision {
+        self.seen.lock().unwrap().push(check.clone());
+        if check.resource == "broken" {
+            return rk_cel::AuthzDecision {
+                allowed: false,
+                reason: String::new(),
+                error: "boom".to_owned(),
+            };
+        }
+        let allowed = matches!(check.verb.as_str(), "get" | "list");
+        rk_cel::AuthzDecision {
+            allowed,
+            reason: if allowed { "ok" } else { "nope" }.to_owned(),
+            error: String::new(),
+        }
+    }
+}
+
+fn authz_env() -> CompileEnv {
+    CompileEnv::new(CelType::Dyn)
+        .without_old_self()
+        .with_var("authorizer", CelType::Dyn)
+}
+
+fn authz_eval(src: &str, authz: Option<&RecordingAuthz>) -> Result<EvalValue, rk_cel::CelError> {
+    let prog = CompiledProgram::compile(src, &authz_env()).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let null = DynDoc::parse_str("null").unwrap();
+    let mut scratch = EvalScratch::new();
+    let mut ctx = EvalContext::new(null.root_ref(), None);
+    if let Some(a) = authz {
+        ctx = ctx.with_authorizer(a);
+    }
+    prog.eval_with_context(&ctx, &mut scratch).map(|o| o.value)
+}
+
+/// Kubernetes CEL `authorizer` library: builders, decisions, host hook, error paths.
+#[test]
+fn authorizer_library_consults_host_hook() {
+    let env = authz_env();
+    let typed = |src: &str| {
+        CompiledProgram::compile(src, &env)
+            .unwrap_or_else(|e| panic!("{src}: {e}"))
+            .result_type()
+            .clone()
+    };
+    assert_eq!(
+        typed("authorizer.group('').resource('pods').check('get').allowed()"),
+        CelType::Bool
+    );
+    assert_eq!(
+        typed("authorizer.path('/x').check('get').errored()"),
+        CelType::Bool
+    );
+    assert!(matches!(
+        typed("authorizer.group('').resource('pods').check('get').reason()"),
+        CelType::String { .. }
+    ));
+    assert!(matches!(
+        typed("authorizer.path('/x').check('get').error()"),
+        CelType::String { .. }
+    ));
+    assert!(CompiledProgram::compile("authorizer.group(1)", &env).is_err());
+    assert!(CompiledProgram::compile("authorizer.serviceAccount('ns')", &env).is_err());
+    assert!(
+        CompiledProgram::compile("authorizer.path('/x').check('get').allowed(1)", &env).is_err()
+    );
+
+    let authz = RecordingAuthz::default();
+
+    // Full resource check.
+    let v = authz_eval(
+        "authorizer.group('apps').resource('deployments').subresource('scale')\
+         .namespace('ns1').name('web').check('update').allowed()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(false));
+    let last = authz.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last,
+        rk_cel::AuthzCheck {
+            service_account: None,
+            path: None,
+            group: "apps".to_owned(),
+            resource: "deployments".to_owned(),
+            subresource: "scale".to_owned(),
+            namespace: "ns1".to_owned(),
+            name: "web".to_owned(),
+            verb: "update".to_owned(),
+        }
+    );
+
+    // Denied decision accessors.
+    let v = authz_eval(
+        "authorizer.group('').resource('pods').check('delete').reason()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::String("nope".to_owned()));
+    let v = authz_eval(
+        "authorizer.group('').resource('pods').check('delete').errored()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(false));
+
+    // Non-resource path check.
+    let v = authz_eval(
+        "authorizer.path('/healthz').check('get').allowed()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(true));
+    let last = authz.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.path.as_deref(), Some("/healthz"));
+    assert_eq!(last.verb, "get");
+    assert!(last.group.is_empty() && last.resource.is_empty());
+
+    // Service-account impersonation.
+    let v = authz_eval(
+        "authorizer.serviceAccount('kube-system', 'ctrl').group('').resource('pods')\
+         .namespace('default').check('list').allowed() && \
+         authorizer.serviceAccount('kube-system', 'ctrl').group('').resource('pods')\
+         .check('list').reason() == 'ok'",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(true));
+    let last = authz.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last.service_account,
+        Some(("kube-system".to_owned(), "ctrl".to_owned()))
+    );
+    assert_eq!(last.resource, "pods");
+
+    // Errored decision.
+    let v = authz_eval(
+        "authorizer.group('').resource('broken').check('get').errored()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(true));
+    let v = authz_eval(
+        "authorizer.group('').resource('broken').check('get').error()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::String("boom".to_owned()));
+    let v = authz_eval(
+        "authorizer.group('').resource('broken').check('get').allowed()",
+        Some(&authz),
+    )
+    .unwrap();
+    assert_eq!(v, EvalValue::Bool(false));
+
+    // Wrong builder stage: evaluation errors, never panics; only the two valid inner
+    // `.check('get')` calls below reach the hook.
+    let before = authz.seen.lock().unwrap().len();
+    for bad in [
+        "authorizer.check('get')",
+        "authorizer.group('').check('get')",
+        "authorizer.resource('pods')",
+        "authorizer.path('/x').resource('pods')",
+        "authorizer.group('').resource('pods').allowed()",
+        "authorizer.group('').resource('pods').check('get').check('get')",
+        "authorizer.group('').resource('pods').check('get').name('x')",
+        "authorizer.allowed()",
+    ] {
+        assert!(authz_eval(bad, Some(&authz)).is_err(), "{bad}");
+    }
+    assert_eq!(authz.seen.lock().unwrap().len(), before + 2);
+
+    // No host hook bound.
+    let err = authz_eval(
+        "authorizer.group('').resource('pods').check('get').allowed()",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.message()
+            .contains("authorizer is not available in this context"),
+        "{err}"
+    );
 }

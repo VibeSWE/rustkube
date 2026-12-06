@@ -7,6 +7,7 @@
 //! * [`managed`] — `metadata.managedFields`, [`apply`] (conflicts, force,
 //!   pruning) and [`track_update`] (ownership of non-apply writes).
 
+pub mod dynschema;
 pub mod fieldset;
 pub mod managed;
 pub(crate) mod schema;
@@ -15,6 +16,7 @@ mod tests;
 pub mod value;
 pub(crate) mod walk;
 
+pub use dynschema::DynSchema;
 pub use fieldset::{FieldSet, Path, PathElement};
 pub use managed::{
     ANCIENT_CHANGES, Applied, BEFORE_FIRST_APPLY, CAUSE_FIELD_MANAGER_CONFLICT, Conflict,

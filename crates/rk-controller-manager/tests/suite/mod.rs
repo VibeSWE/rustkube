@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+mod csr_pin;
 mod fake;
 mod regress;
 mod regress_r10;
@@ -23,6 +24,7 @@ mod regress_r7;
 mod regress_r8;
 mod regress_r9;
 mod storage;
+mod workloads;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -521,6 +523,149 @@ async fn deployment_recreate_rollback_and_history_limit() {
     );
     assert_eq!(mixed.load(Ordering::SeqCst), 0);
     stop(h).await;
+}
+
+/// Regression test for PA-1 / WV7 / DL5 / CD5: the Deployment controller
+/// persists `deployment.kubernetes.io/revision` through `/status` (matching
+/// upstream `pkg/controller/deployment/sync.go:171-188,289-298`), so a fresh
+/// Deployment stays at `generation = 1` / `observedGeneration = 1` and each
+/// rollout advances generation by 1 (`1 -> 2 -> 3`, never `2 -> 4 -> 6`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deployment_revision_via_status_preserves_generation_parity() {
+    assert!(
+        ControllerManagerConfig::default()
+            .request
+            .user_agent
+            .starts_with("kube-controller-manager/"),
+        "default ControllerManagerConfig must set kube-controller-manager User-Agent"
+    );
+    let server = FakeServer::new();
+    make_ns(&server, "gen").await;
+    let h = start(
+        &server,
+        base_config(&[ControllerName::Deployment, ControllerName::ReplicaSet]),
+    )
+    .await;
+
+    let mut d = Deployment {
+        metadata: meta("gen", "web"),
+        ..Deployment::default()
+    };
+    d.spec.replicas = Some(2);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+    eventually(&server, "gen", "initial rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d1 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d1.metadata.generation, 1);
+    assert_eq!(d1.status.observed_generation, 1);
+    assert_eq!(d1.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+
+    // Template change -> generation 2 (not 4).
+    let mut upd = d1.clone();
+    upd.spec.template = template("web", "v2");
+    server.update_obj(upd).await.unwrap();
+    eventually(&server, "gen", "v2 rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v2")
+    })
+    .await;
+    let d2 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d2.metadata.generation, 2);
+    assert_eq!(d2.status.observed_generation, 2);
+    assert_eq!(d2.metadata.annotation(REVISION_ANNOTATION), Some("2"));
+
+    // Template back to v1 (exercises existing-new-RS branch) -> generation 3 (not 6).
+    let mut upd2 = d2.clone();
+    upd2.spec.template = template("web", "v1");
+    server.update_obj(upd2).await.unwrap();
+    eventually(&server, "gen", "back to v1", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d3 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d3.metadata.generation, 3);
+    assert_eq!(d3.status.observed_generation, 3);
+    assert_eq!(d3.metadata.annotation(REVISION_ANNOTATION), Some("3"));
+
+    stop(h).await;
+}
+
+/// Regression test mirroring upstream `deploymentStatusStrategy.PrepareForUpdate`
+/// (`pkg/registry/apps/deployment/strategy.go:159-177`): a `/status` update
+/// keeps stored `spec`, `metadata.labels`, and `metadata.generation` while
+/// accepting `status` and metadata changes such as `finalizers` and `annotations`.
+#[tokio::test]
+async fn deployment_status_update_preserves_spec_labels_and_accepts_finalizers_and_annotations() {
+    let server = FakeServer::new();
+    make_ns(&server, "st").await;
+
+    let mut d = Deployment {
+        metadata: meta("st", "web"),
+        ..Deployment::default()
+    };
+    d.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "web".to_owned());
+    d.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert("existing".to_owned(), "keep".to_owned());
+    d.metadata.finalizers = vec!["example.com/keep".to_owned()];
+    d.spec.replicas = Some(1);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+
+    let mut upd = server.get::<Deployment>("st", "web").unwrap();
+    upd.spec.replicas = Some(9);
+    upd.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "mutated".to_owned());
+    upd.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(REVISION_ANNOTATION.to_owned(), "1".to_owned());
+    upd.metadata.finalizers.push("example.com/added".to_owned());
+    upd.status.observed_generation = 1;
+    upd.status.replicas = 1;
+
+    let stored = server.update_status_now(upd);
+    assert_eq!(
+        stored.spec.replicas,
+        Some(1),
+        "status update must keep spec"
+    );
+    assert_eq!(
+        stored
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app"))
+            .map(String::as_str),
+        Some("web"),
+        "status update must keep labels"
+    );
+    assert_eq!(
+        stored.metadata.generation, 1,
+        "status update must not bump generation"
+    );
+    assert_eq!(stored.status.observed_generation, 1);
+    assert_eq!(stored.status.replicas, 1);
+    assert_eq!(stored.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+    assert_eq!(stored.metadata.annotation("existing"), Some("keep"));
+    assert_eq!(
+        stored.metadata.finalizers,
+        vec![
+            "example.com/keep".to_owned(),
+            "example.com/added".to_owned()
+        ],
+        "status update must accept finalizer changes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1159,4 +1304,114 @@ async fn leader_election_gates_and_fences_writes() {
     )
     .await;
     stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deployment_and_replicaset_emit_scaling_and_pod_events() {
+    let server = FakeServer::new();
+    make_ns(&server, "ev").await;
+    let h = start(
+        &server,
+        base_config(&[ControllerName::Deployment, ControllerName::ReplicaSet]),
+    )
+    .await;
+    server.create_obj(deployment("ev", "web", 2, "v1")).await;
+    eventually(&server, "ev", "initial rollout complete", || {
+        deployment_done(&server, "ev", "web", 2, "v1")
+    })
+    .await;
+
+    let mut d = server.get::<Deployment>("ev", "web").unwrap();
+    d.spec.replicas = Some(0);
+    server.update_obj(d).await.unwrap();
+    eventually(&server, "ev", "scaled to zero", || {
+        server.list::<Pod>(Some("ev")).is_empty()
+    })
+    .await;
+
+    eventually(&server, "ev", "events recorded", || {
+        let evs = server.list::<rk_api_core::Event>(Some("ev"));
+        let has_scale_up = evs.iter().any(|e| {
+            e.involved_object.kind == "Deployment"
+                && e.involved_object.name == "web"
+                && e.reason == "ScalingReplicaSet"
+                && e.message.contains("Scaled up replica set")
+        });
+        let has_scale_down = evs.iter().any(|e| {
+            e.involved_object.kind == "Deployment"
+                && e.involved_object.name == "web"
+                && e.reason == "ScalingReplicaSet"
+                && e.message.contains("Scaled down replica set")
+        });
+        let has_create = evs
+            .iter()
+            .any(|e| e.involved_object.kind == "ReplicaSet" && e.reason == "SuccessfulCreate");
+        let has_delete = evs
+            .iter()
+            .any(|e| e.involved_object.kind == "ReplicaSet" && e.reason == "SuccessfulDelete");
+        has_scale_up && has_scale_down && has_create && has_delete
+    })
+    .await;
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicaset_scale_down_does_not_stall_on_hanging_event_writes() {
+    let server = FakeServer::new();
+    make_ns(&server, "ev-hang").await;
+    let h = start(&server, base_config(&[ControllerName::ReplicaSet])).await;
+
+    let mut rs = ReplicaSet {
+        metadata: meta("ev-hang", "web-rs"),
+        ..ReplicaSet::default()
+    };
+    rs.spec.replicas = Some(3);
+    rs.spec.selector = selector("web-hang");
+    rs.spec.template = template("web-hang", "v1");
+    server.create_obj(rs).await;
+    eventually(&server, "ev-hang", "3 ready pods", || {
+        live_pods(&server, "ev-hang").len() == 3
+            && server
+                .get::<ReplicaSet>("ev-hang", "web-rs")
+                .is_some_and(|r| r.status.ready_replicas == 3)
+    })
+    .await;
+
+    // Make every subsequent `POST /api/v1/.../events` stay pending forever.
+    server.hang_creates("", "events");
+
+    // Scale ReplicaSet down from 3 to 0; ALL 3 Pods must be deleted promptly
+    // without stalling behind the hung Event write.
+    let mut cur = server.get::<ReplicaSet>("ev-hang", "web-rs").unwrap();
+    cur.spec.replicas = Some(0);
+    server.update_obj(cur).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pods_empty = live_pods(&server, "ev-hang").is_empty();
+            let rs_zero = server
+                .get::<ReplicaSet>("ev-hang", "web-rs")
+                .is_some_and(|r| r.status.replicas == 0);
+            if pods_empty && rs_zero {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ReplicaSet scale-down from 3 to 0 stalled on hanging Event POST");
+
+    eventually(
+        &server,
+        "ev-hang",
+        "background event recorder hit hung sink",
+        || server.hung_creates.load(Ordering::SeqCst) >= 1,
+    )
+    .await;
+
+    // Manager shutdown must cancel the in-flight hung Event POST cleanly.
+    let report = tokio::time::timeout(Duration::from_secs(5), h.shutdown())
+        .await
+        .expect("ControllerManager::shutdown stalled on hanging Event POST");
+    assert!(report.is_clean(), "unclean shutdown: {report:?}");
 }

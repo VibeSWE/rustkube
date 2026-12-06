@@ -448,6 +448,17 @@ impl<'a> Parser<'a> {
                         args_start,
                         args_len,
                     })
+                } else if let Some(skip) = self.message_type_tail() {
+                    // `Object{…}` / `Object.spec{…}` / `JSONPatch{…}` message
+                    // construction (Kubernetes `MutatingAdmissionPolicy`
+                    // `ApplyConfiguration` / `JSONPatch` mutations).
+                    // Only those two message types exist in that environment.
+                    let dotted = skip > 1;
+                    if name != "Object" && (name != "JSONPatch" || dotted) {
+                        return Err(self.err_unknown_message_type(name, skip, off));
+                    }
+                    self.pos += skip;
+                    self.parse_message_literal()
                 } else {
                     let idx = self.arena.intern_str(name)?;
                     self.push(Expr::Ident(idx))
@@ -582,6 +593,108 @@ impl<'a> Parser<'a> {
                         CelErrorKind::SyntaxError,
                         self.peek_offset(),
                         "expected ',' or '}' in map literal",
+                    ));
+                }
+            }
+        }
+        let (start, len) = self.arena.push_map_entries(&entries)?;
+        self.push(Expr::Map { start, len })
+    }
+
+    /// Number of tokens after a leading identifier that complete a message
+    /// type name followed by `{` (`(.Ident)* {`), or `None` when the
+    /// identifier does not start a message construction.
+    fn message_type_tail(&self) -> Option<usize> {
+        let mut i = self.pos;
+        loop {
+            match self.tokens.get(i).map(|t| &t.kind) {
+                Some(TokenKind::LBrace) => return Some(i + 1 - self.pos),
+                Some(TokenKind::Dot) => {
+                    if !matches!(
+                        self.tokens.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(_))
+                    ) {
+                        return None;
+                    }
+                    i += 2;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Cold diagnostic for `Name{…}` / `Name.a.b{…}` with an unsupported message type
+    /// (`skip` tokens after the leading identifier, as returned by [`Self::message_type_tail`]).
+    #[cold]
+    #[inline(never)]
+    fn err_unknown_message_type(&self, name: &str, skip: usize, off: usize) -> CelError {
+        let mut full = name.to_owned();
+        for tok in self
+            .tokens
+            .iter()
+            .skip(self.pos)
+            .take(skip.saturating_sub(1))
+        {
+            match &tok.kind {
+                TokenKind::Dot => full.push('.'),
+                TokenKind::Ident(seg) => full.push_str(seg),
+                _ => {}
+            }
+        }
+        err_at1(
+            CelErrorKind::SyntaxError,
+            off,
+            "unknown message type (expected Object, Object.<field>... or JSONPatch)",
+            &full,
+        )
+    }
+
+    /// Parses the field initializers of a message construction (after its
+    /// `{`), desugared to a map literal with string keys: the message type
+    /// name only documents intent (`Object.spec{replicas: 3}` evaluates to
+    /// `{"replicas": 3}`), exactly the shape a JSON / apply-configuration
+    /// consumer sees.
+    fn parse_message_literal(&mut self) -> Result<ExprId, CelError> {
+        let mut entries = Vec::new();
+        loop {
+            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                self.advance();
+                break;
+            }
+            let off = self.peek_offset();
+            let TokenKind::Ident(field) = self.peek_kind() else {
+                return Err(err_at(
+                    CelErrorKind::SyntaxError,
+                    off,
+                    "expected field name in message construction",
+                ));
+            };
+            self.advance();
+            let key_idx = self.arena.intern_str(field)?;
+            let key = self.push(Expr::StringLit(key_idx))?;
+            if !matches!(self.peek_kind(), TokenKind::Colon) {
+                return Err(err_at(
+                    CelErrorKind::SyntaxError,
+                    self.peek_offset(),
+                    "expected ':' after message field name",
+                ));
+            }
+            self.advance();
+            let value = self.parse_conditional()?;
+            entries.push(MapEntryExpr { key, value });
+            match self.peek_kind() {
+                TokenKind::Comma => {
+                    self.advance();
+                }
+                TokenKind::RBrace => {
+                    self.advance();
+                    break;
+                }
+                _ => {
+                    return Err(err_at(
+                        CelErrorKind::SyntaxError,
+                        self.peek_offset(),
+                        "expected ',' or '}' in message construction",
                     ));
                 }
             }

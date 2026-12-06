@@ -1,4 +1,4 @@
-//! Built-in Phase-1 resource registry (35 resources over 10 API groups).
+//! Built-in resource registry (36 resources over 11 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -21,6 +21,8 @@ pub const SUB_BINDING: u8 = 1 << 2;
 pub const SUB_EVICTION: u8 = 1 << 3;
 /// `namespaces/finalize`.
 pub const SUB_FINALIZE: u8 = 1 << 4;
+/// `certificatesigningrequests/approval`.
+pub const SUB_APPROVAL: u8 = 1 << 5;
 
 /// Stable identifier of every registered resource (static dispatch key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +63,31 @@ pub enum ResourceId {
     PodDisruptionBudgets,
     HorizontalPodAutoscalers,
     PriorityClasses,
+    CertificateSigningRequests,
+    // ---- served-surface additions (kept together; see `ALL`) --------------
+    /// `batch/v1` `jobs`.
+    Jobs,
+    /// `storage.k8s.io/v1` `storageclasses`.
+    StorageClasses,
+    /// `storage.k8s.io/v1` `csidrivers`.
+    CsiDrivers,
+    /// `storage.k8s.io/v1` `csinodes`.
+    CsiNodes,
+    /// `storage.k8s.io/v1` `csistoragecapacities`.
+    CsiStorageCapacities,
+    /// `storage.k8s.io/v1` `volumeattachments`.
+    VolumeAttachments,
+    /// `storage.k8s.io/v1` `volumeattributesclasses`.
+    VolumeAttributesClasses,
+    /// `node.k8s.io/v1` `runtimeclasses`.
+    RuntimeClasses,
+    /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
+    /// served only by a pipeline built with CRDs enabled, never in
+    /// [`ALL`]).
+    CustomResourceDefinitions,
+    /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
+    /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
+    ApiServices,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -125,6 +152,12 @@ impl ResourceDef {
             ("policy", _) => "policy/v1",
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
+            ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
+            ("batch", _) => "batch/v1",
+            ("storage.k8s.io", _) => "storage.k8s.io/v1",
+            ("node.k8s.io", _) => "node.k8s.io/v1",
+            ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
+            ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             _ => "",
         }
     }
@@ -158,6 +191,47 @@ impl ResourceDef {
             k.push('/');
         }
         k
+    }
+
+    /// Pre-upgrade storage prefix whose unexpired entries remain readable on
+    /// `GET` / `LIST` after prefix unification (e.g. `events.k8s.io/v1`
+    /// persisted under `/registry/events.k8s.io/events/` before unifying onto
+    /// `/registry/events/`).
+    #[must_use]
+    pub const fn legacy_prefix(&self) -> Option<&'static str> {
+        match self.id {
+            ResourceId::Events | ResourceId::EventsV1 => Some("/registry/events.k8s.io/events/"),
+            _ => None,
+        }
+    }
+
+    /// Pre-upgrade storage key of one object, if this resource has a legacy
+    /// read prefix.
+    #[must_use]
+    pub fn legacy_key(&self, namespace: &str, name: &str) -> Option<String> {
+        let prefix = self.legacy_prefix()?;
+        let mut k = String::with_capacity(prefix.len() + namespace.len() + name.len() + 1);
+        k.push_str(prefix);
+        if self.namespaced {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        k.push_str(name);
+        Some(k)
+    }
+
+    /// Pre-upgrade collection prefix (`namespace = ""` lists every namespace),
+    /// if this resource has a legacy read prefix.
+    #[must_use]
+    pub fn legacy_collection_prefix(&self, namespace: &str) -> Option<String> {
+        let prefix = self.legacy_prefix()?;
+        let mut k = String::with_capacity(prefix.len() + namespace.len() + 1);
+        k.push_str(prefix);
+        if self.namespaced && !namespace.is_empty() {
+            k.push_str(namespace);
+            k.push('/');
+        }
+        Some(k)
     }
 
     /// Whether `label` is a supported field-selector label.
@@ -282,8 +356,10 @@ def!(ENDPOINTSLICES, EndpointSlices, "discovery.k8s.io", "v1", "endpointslices",
     prefix = "/registry/endpointslices/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = []);
 def!(EVENTS_V1, EventsV1, "events.k8s.io", "v1", "events", "event", "Event", "EventList",
-    ns = true, prefix = "/registry/events.k8s.io/events/", sub = 0, gen = false, ret = false,
-    cou = true, uu = true, ttl = 3600, short = ["ev"], fields = []);
+    ns = true, prefix = "/registry/events/", sub = 0, gen = false, ret = false,
+    cou = true, uu = true, ttl = 3600, short = ["ev"], fields = ["regarding.kind",
+    "regarding.namespace", "regarding.name", "regarding.uid", "regarding.apiVersion",
+    "regarding.resourceVersion", "regarding.fieldPath", "reason", "reportingController", "type"]);
 
 // ---- rbac.authorization.k8s.io/v1 ------------------------------------------
 def!(ROLES, Roles, "rbac.authorization.k8s.io", "v1", "roles", "role", "Role", "RoleList",
@@ -335,8 +411,69 @@ def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclass
     prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
     uu = true, ttl = 0, short = ["pc"], fields = []);
 
+// ---- certificates.k8s.io/v1 --------------------------------------------------
+def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.io", "v1",
+    "certificatesigningrequests", "certificatesigningrequest", "CertificateSigningRequest",
+    "CertificateSigningRequestList", ns = false,
+    prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS | SUB_APPROVAL,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
+    fields = ["spec.signerName"]);
+
+// ---- batch/v1 ----------------------------------------------------------------
+// `cronjobs` stay unserved: their owner node (`rk-controllers-rest`) is not
+// done (`tools/served-surface/surface.json`).
+def!(JOBS, Jobs, "batch", "v1", "jobs", "job", "Job", "JobList", ns = true,
+    prefix = "/registry/jobs/", sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true,
+    ttl = 0, short = [], fields = ["status.successful"]);
+
+// ---- storage.k8s.io/v1 -------------------------------------------------------
+def!(STORAGECLASSES, StorageClasses, "storage.k8s.io", "v1", "storageclasses", "storageclass",
+    "StorageClass", "StorageClassList", ns = false, prefix = "/registry/storageclasses/", sub = 0,
+    gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["sc"], fields = []);
+def!(CSIDRIVERS, CsiDrivers, "storage.k8s.io", "v1", "csidrivers", "csidriver", "CSIDriver",
+    "CSIDriverList", ns = false, prefix = "/registry/csidrivers/", sub = 0, gen = false,
+    ret = true, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(CSINODES, CsiNodes, "storage.k8s.io", "v1", "csinodes", "csinode", "CSINode",
+    "CSINodeList", ns = false, prefix = "/registry/csinodes/", sub = SUB_STATUS, gen = false,
+    ret = true, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(CSISTORAGECAPACITIES, CsiStorageCapacities, "storage.k8s.io", "v1", "csistoragecapacities",
+    "csistoragecapacity", "CSIStorageCapacity", "CSIStorageCapacityList", ns = true,
+    prefix = "/registry/csistoragecapacities/", sub = 0, gen = false, ret = false, cou = false,
+    uu = false, ttl = 0, short = [], fields = []);
+def!(VOLUMEATTACHMENTS, VolumeAttachments, "storage.k8s.io", "v1", "volumeattachments",
+    "volumeattachment", "VolumeAttachment", "VolumeAttachmentList", ns = false,
+    prefix = "/registry/volumeattachments/", sub = SUB_STATUS, gen = false, ret = true,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VOLUMEATTRIBUTESCLASSES, VolumeAttributesClasses, "storage.k8s.io", "v1",
+    "volumeattributesclasses", "volumeattributesclass", "VolumeAttributesClass",
+    "VolumeAttributesClassList", ns = false, prefix = "/registry/volumeattributesclasses/",
+    sub = 0, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["vac"],
+    fields = []);
+
+// ---- node.k8s.io/v1 ----------------------------------------------------------
+def!(RUNTIMECLASSES, RuntimeClasses, "node.k8s.io", "v1", "runtimeclasses", "runtimeclass",
+    "RuntimeClass", "RuntimeClassList", ns = false, prefix = "/registry/runtimeclasses/", sub = 0,
+    gen = false, ret = false, cou = true, uu = false, ttl = 0, short = [], fields = []);
+
+// ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
+def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
+    "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
+    "CustomResourceDefinitionList", ns = false,
+    prefix = "/registry/apiextensions.k8s.io/customresourcedefinitions/", sub = SUB_STATUS,
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["crd", "crds"], fields = []);
+
+// ---- apiregistration.k8s.io/v1 (opt-in) -------------------------------------
+// Upstream `kube-aggregator` storage: `/registry/apiregistration.k8s.io/apiservices/<name>`;
+// no generation tracking (`apiServerStrategy` never bumps it), and no
+// unconditional update (`AllowUnconditionalUpdate() == false`: a PUT must
+// carry `metadata.resourceVersion`).
+def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "apiservice",
+    "APIService", "APIServiceList", ns = false,
+    prefix = "/registry/apiregistration.k8s.io/apiservices/", sub = SUB_STATUS, gen = false,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 35] = [
+pub static ALL: [&ResourceDef; 44] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -372,19 +509,33 @@ pub static ALL: [&ResourceDef; 35] = [
     &PODDISRUPTIONBUDGETS,
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
+    &CERTIFICATESIGNINGREQUESTS,
+    // Served-surface additions.
+    &JOBS,
+    &STORAGECLASSES,
+    &CSIDRIVERS,
+    &CSINODES,
+    &CSISTORAGECAPACITIES,
+    &VOLUMEATTACHMENTS,
+    &VOLUMEATTRIBUTESCLASSES,
+    &RUNTIMECLASSES,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 10] = [
+pub static GROUPS: [(&str, &str); 14] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v1"),
     ("policy", "v1"),
     ("rbac.authorization.k8s.io", "v1"),
+    ("certificates.k8s.io", "v1"),
     ("networking.k8s.io", "v1"),
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
     ("scheduling.k8s.io", "v1"),
+    ("batch", "v1"),
+    ("storage.k8s.io", "v1"),
+    ("node.k8s.io", "v1"),
     ("", "v1"),
 ];
 
@@ -394,6 +545,39 @@ pub fn lookup(group: &str, version: &str, resource: &str) -> Option<&'static Res
     ALL.iter()
         .copied()
         .find(|d| d.resource == resource && d.group == group && d.version == version)
+}
+
+/// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds`.
+#[must_use]
+pub fn lookup_with(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+) -> Option<&'static ResourceDef> {
+    lookup_opt(group, version, resource, crds, false)
+}
+
+/// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
+/// [`APISERVICES`] when `aggregation`.
+#[must_use]
+pub fn lookup_opt(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+    aggregation: bool,
+) -> Option<&'static ResourceDef> {
+    let is = |d: &ResourceDef| d.group == group && d.version == version && d.resource == resource;
+    lookup(group, version, resource).or_else(|| {
+        if crds && is(&CUSTOMRESOURCEDEFINITIONS) {
+            Some(&CUSTOMRESOURCEDEFINITIONS)
+        } else if aggregation && is(&APISERVICES) {
+            Some(&APISERVICES)
+        } else {
+            None
+        }
+    })
 }
 
 /// Every resource served under `group/version`.
@@ -555,6 +739,50 @@ macro_rules! with_kind {
             }
             __Rid::PriorityClasses => {
                 type $K = $crate::kind::types::PriorityClass;
+                $body
+            }
+            __Rid::CertificateSigningRequests => {
+                type $K = $crate::kind::types::CertificateSigningRequest;
+                $body
+            }
+            __Rid::Jobs => {
+                type $K = $crate::kind::types::Job;
+                $body
+            }
+            __Rid::StorageClasses => {
+                type $K = $crate::kind::types::StorageClass;
+                $body
+            }
+            __Rid::CsiDrivers => {
+                type $K = $crate::kind::types::CSIDriver;
+                $body
+            }
+            __Rid::CsiNodes => {
+                type $K = $crate::kind::types::CSINode;
+                $body
+            }
+            __Rid::CsiStorageCapacities => {
+                type $K = $crate::kind::types::CSIStorageCapacity;
+                $body
+            }
+            __Rid::VolumeAttachments => {
+                type $K = $crate::kind::types::VolumeAttachment;
+                $body
+            }
+            __Rid::VolumeAttributesClasses => {
+                type $K = $crate::kind::types::VolumeAttributesClass;
+                $body
+            }
+            __Rid::RuntimeClasses => {
+                type $K = $crate::kind::types::RuntimeClass;
+                $body
+            }
+            __Rid::CustomResourceDefinitions => {
+                type $K = $crate::kind::types::CustomResourceDefinition;
+                $body
+            }
+            __Rid::ApiServices => {
+                type $K = $crate::kind::types::APIService;
                 $body
             }
         }

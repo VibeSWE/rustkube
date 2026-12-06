@@ -11,6 +11,7 @@ publish.workspace = true
 # `rk-kubelet` policy core with the Tier-3 `rustkube-rt` supervisor client.
 [dependencies]
 rk-kubelet.workspace = true
+rk-mount.workspace = true
 rustix = { workspace = true, features = ["event", "process"] }
 rustkube-oci.workspace = true
 rustkube-rt.workspace = true

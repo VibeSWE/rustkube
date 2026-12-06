@@ -1390,15 +1390,24 @@ dependencies = [
 name = "rk-admission"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "proptest",
+ "rk-api-admissionregistration",
  "rk-api-apps",
  "rk-api-authentication",
  "rk-api-authorization",
+ "rk-api-autoscaling",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-networking",
  "rk-api-policy",
+ "rk-authn",
+ "rk-cel",
  "rk-client-api",
+ "rk-dyndoc",
+ "serde_json",
 ]
 
 [[package]]
@@ -1637,27 +1646,45 @@ dependencies = [
  "ring",
  "rk-admission",
  "rk-apf",
+ "rk-api-admissionregistration",
+ "rk-api-apiextensions",
+ "rk-api-apiregistration",
  "rk-api-apps",
  "rk-api-authentication",
  "rk-api-authorization",
  "rk-api-autoscaling",
+ "rk-api-batch",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-events",
+ "rk-api-flowcontrol",
+ "rk-api-internal",
+ "rk-api-lifecycle",
  "rk-api-meta",
  "rk-api-networking",
+ "rk-api-node",
  "rk-api-policy",
  "rk-api-rbac",
+ "rk-api-resource",
  "rk-api-scheduling",
+ "rk-api-storage",
+ "rk-api-storagemigration",
  "rk-authn",
  "rk-authz",
  "rk-authz-eval",
+ "rk-cel",
  "rk-client-api",
+ "rk-controller-manager",
+ "rk-crd",
  "rk-dst",
+ "rk-dyndoc",
  "rk-kubelet-streaming",
  "rk-meta-soa",
+ "rk-metrics-api",
  "rk-mvcc-cacher",
+ "rk-schema",
  "rk-ssa",
  "rk-store-api",
  "rk-stream",
@@ -1697,6 +1724,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rk-api-authorization",
+ "rk-api-core",
  "rk-api-meta",
  "rk-api-rbac",
  "rk-authz-eval",
@@ -1750,6 +1778,7 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-wire",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
  "tempfile",
@@ -1776,11 +1805,16 @@ version = "0.0.1"
 dependencies = [
  "rk-admission",
  "rk-api-apps",
+ "rk-api-autoscaling",
+ "rk-api-batch",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
+ "rk-api-policy",
  "rk-api-storage",
+ "rk-authn",
  "rk-client-api",
  "rk-controller-runtime",
  "rk-informer",
@@ -1788,6 +1822,8 @@ dependencies = [
  "rk-ssa",
  "rk-volume-binding",
  "rk-wire",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1807,6 +1843,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-crd"
+version = "0.0.1"
+dependencies = [
+ "rk-api-apiextensions",
+ "rk-api-meta",
+ "rk-cel",
+ "rk-dyndoc",
+ "rk-schema",
+ "rk-ssa",
+ "rk-wire",
+ "serde_json",
+]
+
+[[package]]
+name = "rk-crilog"
+version = "0.0.1"
+
+[[package]]
 name = "rk-crypto-kms"
 version = "0.0.1"
 dependencies = [
@@ -1821,6 +1875,23 @@ dependencies = [
  "socket2 0.6.5",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "rk-csi-local"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "libc",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-csi-node",
+ "rk-mount",
+ "rk-volume-manager",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1912,6 +1983,7 @@ dependencies = [
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-node",
  "rk-client-api",
  "rk-cni",
  "rk-informer",
@@ -1937,6 +2009,7 @@ dependencies = [
  "rk-authn",
  "rk-authz",
  "rk-client-api",
+ "rk-crilog",
  "rk-metrics",
  "rk-stream",
  "rustix 1.1.6",
@@ -1954,6 +2027,27 @@ version = "0.0.1"
 [[package]]
 name = "rk-metrics"
 version = "0.0.1"
+
+[[package]]
+name = "rk-metrics-api"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-api-meta",
+ "rk-kubelet-streaming",
+ "rk-meta-soa",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "rk-mount"
@@ -2229,6 +2323,7 @@ dependencies = [
  "rk-api-scheduling",
  "rk-api-storage",
  "rk-api-storagemigration",
+ "serde_json",
 ]
 
 [[package]]
@@ -2287,10 +2382,29 @@ dependencies = [
 name = "rustkube"
 version = "0.0.1"
 dependencies = [
+ "rk-api-certificates",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+ "rk-authn",
+ "rk-client-api",
+ "rk-client-remote",
+ "rk-cni",
+ "rk-controller-manager",
+ "rk-informer",
+ "rk-kubelet",
+ "rk-proxy",
  "rk-raft-store",
  "rk-raft-store-snapshot",
  "rk-store-api",
  "rk-wal",
+ "rustix 1.1.6",
+ "rustkube-kubelet-rt",
+ "rustkube-oci",
+ "rustkube-server-single",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2306,6 +2420,7 @@ name = "rustkube-kubelet-rt"
 version = "0.0.1"
 dependencies = [
  "rk-kubelet",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-oci",
  "rustkube-rt",
@@ -2341,6 +2456,8 @@ name = "rustkube-rt"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-crilog",
+ "rk-mount",
  "rustix 1.1.6",
  "rustkube-anchor",
 ]
@@ -2357,27 +2474,39 @@ dependencies = [
  "hyper-util",
  "ring",
  "rk-admission",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
+ "rk-api-discovery",
  "rk-api-meta",
+ "rk-api-networking",
  "rk-api-rbac",
+ "rk-api-scheduling",
+ "rk-api-storage",
  "rk-apiserver",
  "rk-authn",
  "rk-authz",
  "rk-client-api",
  "rk-client-remote",
  "rk-cni",
+ "rk-controller-manager",
+ "rk-csi-local",
+ "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
+ "rk-kubelet-streaming",
  "rk-metrics",
+ "rk-proxy",
  "rk-raft-store",
  "rk-scheduler",
  "rk-store-api",
+ "rk-volume-manager",
  "rk-wal",
  "rk-wire",
  "rustix 1.1.6",
  "rustkube-kubelet-rt",
  "rustkube-oci",
+ "rustkube-rt",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

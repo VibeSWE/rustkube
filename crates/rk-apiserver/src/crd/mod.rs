@@ -1,0 +1,814 @@
+//! Opt-in `apiextensions.k8s.io/v1` CustomResourceDefinitions
+//! ([`ApiPipeline::with_crds`]) and the dynamic custom resources they
+//! declare.
+//!
+//! * `customresourcedefinitions` (+ `/status`) are an ordinary typed kind
+//!   ([`crate::kind::types::CustomResourceDefinition`], strategy and
+//!   validation from [`rk_crd`]): CRUD, watch, list, JSON / merge /
+//!   strategic patch and server-side apply come from the generic pipeline.
+//! * After every CRD write the pipeline reconciles synchronously (before the
+//!   response is returned): the naming controller (`NamesAccepted`,
+//!   `status.acceptedNames`, built-in names reserved), the establishing
+//!   controller (`Established`; never for — and revoked from — a CRD whose
+//!   served names are reserved by a built-in resource), the compiled
+//!   [`rk_crd::TypeRegistry`] snapshot (one atomic swap), the served-API
+//!   catalog (discovery + OpenAPI merged per resource into built-in
+//!   group-versions, ETags rotate) and the finalization controller
+//!   (`customresourcecleanup.apiextensions.k8s.io`: `Terminating`, every
+//!   custom resource deleted while honouring their finalizers, then the
+//!   finalizer removed so the CRD goes away and is unregistered).
+//! * The pipeline **follows persisted CRD changes** made by anyone sharing
+//!   the store (another `ApiPipeline`, a restore): a store watch cursor on
+//!   the CRD prefix is polled (non-blocking) before every custom resource,
+//!   discovery and OpenAPI request, and any event — or a failed or pending
+//!   reconcile ([`CrdState::needs_reconcile`]) — re-runs the controllers.
+//!   Until the first load succeeds, custom resource / discovery / OpenAPI
+//!   requests are answered `503` (and the load is retried on the next
+//!   request); built-in resources are always served. A dry-run request
+//!   (`?dryRun=All`, or a DELETE / deletecollection whose body
+//!   `DeleteOptions` carries `dryRun`) never runs the (writing)
+//!   controllers: it only loads the persisted CRDs into memory and leaves
+//!   the state dirty for the next real request.
+//! * Custom resources are served by [`rest`] from the registry snapshot:
+//!   JSON objects stored at the storage version under the isolated
+//!   [`rk_crd::CR_STORAGE_ROOT`] (`/registry/crds/<group>/<plural>/`),
+//!   which no built-in prefix can share. Every write is fenced in its own
+//!   store transaction on the CRD's storage key still being at exactly the
+//!   `mod_revision` it was resolved from ([`rk_crd::CompiledCrd::mod_rev`],
+//!   a compare-only [`rk_store_api::WriteOp::Check`]): deletion marking,
+//!   a storage-version switch or a delete + recreate bumps that revision in
+//!   the very commit of the CRD write, so a racing custom resource write
+//!   never lands (it reloads the CRD: `405` for a create on a terminating
+//!   CRD, re-encoding at the new storage version otherwise).
+//! * [`ApiPipeline::load_crds`] (also run lazily before the first request)
+//!   reloads persisted CRDs and resumes interrupted finalizations.
+
+pub(crate) mod convert_ctx;
+pub(crate) mod object;
+pub(crate) mod rest;
+pub(crate) mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use rk_api_apiextensions::CustomResourceDefinition;
+use rk_client_api::Identity;
+use rk_crd::status::{find_condition, is_condition_true, reconcile_names};
+use rk_crd::{BuiltinNames, CompiledCrd, CompiledVersion, TypeRegistry, condition, set_condition};
+use rk_store_api::{KvStore, WatchCursor};
+
+use crate::catalog::{
+    CRUD_VERBS, ResourceInfo, VersionInfo, builtin_resource, group_priority, storage_version_hash,
+    sub,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::pipeline::{ApiPipeline, UpdateMode, WriteOpts};
+use crate::registry;
+
+/// The CRD machinery of one pipeline (`W`: the store's watch cursor).
+pub(crate) struct CrdState<W> {
+    /// The served-type snapshot.
+    pub(crate) registry: rk_crd::CrdRegistry,
+    /// Serializes reconciles.
+    sync: tokio::sync::Mutex<()>,
+    /// The first load succeeded.
+    loaded: AtomicBool,
+    /// The last reconcile failed (or never ran): the next request retries.
+    dirty: AtomicBool,
+    /// Store watch on the CRD prefix (`None`: re-subscribe and reload).
+    cursor: Mutex<Option<W>>,
+    /// The last reconcile error (`None` after a success).
+    last_error: Mutex<Option<String>>,
+    /// The `(group, version)` → custom resource names merged into the
+    /// catalog.
+    installed: Mutex<BTreeMap<(String, String), BTreeSet<String>>>,
+}
+
+impl<W> Default for CrdState<W> {
+    fn default() -> Self {
+        Self {
+            registry: rk_crd::CrdRegistry::default(),
+            sync: tokio::sync::Mutex::new(()),
+            loaded: AtomicBool::new(false),
+            dirty: AtomicBool::new(true),
+            cursor: Mutex::new(None),
+            last_error: Mutex::new(None),
+            installed: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<W: WatchCursor> CrdState<W> {
+    /// The first load has not succeeded yet, or the last reconcile failed
+    /// (two atomic loads: the only CRD cost of a built-in request).
+    #[inline]
+    pub(crate) fn needs_reconcile(&self) -> bool {
+        !self.loaded.load(Ordering::Acquire) || self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Whether persisted CRDs were loaded.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    /// Drains the CRD watch (non-blocking): `true` when anything changed
+    /// since the last reconcile (or the watch is gone).
+    fn poll_changed(&self) -> bool {
+        let mut g = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(c) = g.as_mut() else {
+            return true;
+        };
+        let mut changed = false;
+        loop {
+            match c.try_next() {
+                Ok(Some(_)) => changed = true,
+                Ok(None) => return changed,
+                Err(_) => {
+                    *g = None;
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Forces the next request to reconcile (a write observed that the
+    /// snapshot is behind the store).
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Whether the last reconcile failed (or a dry run / stale write left
+    /// work for the next real request).
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    fn record(&self, r: &ApiResult<()>) {
+        let mut e = self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match r {
+            Ok(()) => {
+                *e = None;
+                self.loaded.store(true, Ordering::Release);
+                self.dirty.store(false, Ordering::Release);
+            }
+            Err(err) => {
+                *e = Some(err.message().to_owned());
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Controller rounds one [`ApiPipeline::reconcile_crds`] runs before it
+/// yields (staying dirty when the last round still had work).
+pub(crate) const MAX_RECONCILE_ROUNDS: usize = 16;
+
+/// Identity of the in-process CRD controllers.
+fn controller_identity() -> Identity {
+    let mut id = Identity::new("system:apiextensions-controller");
+    id.groups.push("system:masters".to_owned());
+    id
+}
+
+/// The names of every resource this server serves itself (reserved for
+/// CRDs on top of [`rk_crd::reserved::UPSTREAM`]).
+static SERVED_BUILTINS: LazyLock<Vec<BuiltinNames>> = LazyLock::new(|| {
+    registry::ALL
+        .iter()
+        .copied()
+        .chain(core::iter::once(&registry::CUSTOMRESOURCEDEFINITIONS))
+        .map(|d| BuiltinNames {
+            group: d.group,
+            plural: d.resource,
+            singular: d.singular,
+            kind: d.kind,
+            short_names: d.short_names,
+        })
+        .collect()
+});
+
+/// [`SERVED_BUILTINS`] plus the built-in `metrics.k8s.io/v1beta1` `nodes` /
+/// `pods` (reserved while [`ApiPipeline::with_metrics_api`] is enabled).
+static SERVED_BUILTINS_WITH_METRICS: LazyLock<Vec<BuiltinNames>> = LazyLock::new(|| {
+    SERVED_BUILTINS
+        .iter()
+        .copied()
+        .chain(crate::metrics_api::RESERVED_NAMES)
+        .collect()
+});
+
+/// The names reserved by this server's built-in resources (with the
+/// built-in metrics API's when `metrics` is enabled).
+pub(crate) fn served_builtins(metrics: bool) -> &'static [BuiltinNames] {
+    if metrics {
+        &SERVED_BUILTINS_WITH_METRICS
+    } else {
+        &SERVED_BUILTINS
+    }
+}
+
+/// `prefix` overlaps (is, contains or is contained in) a built-in storage
+/// prefix or the CRD prefix.
+pub(crate) fn overlaps_builtin_storage(prefix: &str) -> bool {
+    registry::ALL
+        .iter()
+        .map(|d| d.prefix)
+        .chain([
+            registry::CUSTOMRESOURCEDEFINITIONS.prefix,
+            rk_crd::CRD_PREFIX,
+        ])
+        .any(|b| b.starts_with(prefix) || prefix.starts_with(b))
+}
+
+/// The names `crd` serves (`status.acceptedNames`, falling back to
+/// `spec.names` before the naming controller ran).
+fn served_names(
+    crd: &CustomResourceDefinition,
+) -> &rk_api_apiextensions::CustomResourceDefinitionNames {
+    if crd.status.accepted_names.plural.is_empty() {
+        &crd.spec.names
+    } else {
+        &crd.status.accepted_names
+    }
+}
+
+/// `Established`, unless a served name is reserved by a built-in resource
+/// of `reserved` (then the CRD is never routed, whatever its stored status
+/// says).
+pub(crate) fn effectively_established(
+    crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
+) -> bool {
+    is_condition_true(crd, condition::ESTABLISHED)
+        && !rk_crd::reserved::names_reserved(&crd.spec.group, served_names(crd), reserved)
+}
+
+/// The `mod_revision` of a stored CRD (its `resourceVersion`).
+pub(crate) fn crd_mod_rev(crd: &CustomResourceDefinition) -> u64 {
+    crd.metadata.resource_version.parse().unwrap_or(0)
+}
+
+/// Being deleted (`deletionTimestamp` or `Terminating=True`).
+pub(crate) fn crd_terminating(crd: &CustomResourceDefinition) -> bool {
+    crd.metadata.deletion_timestamp.is_some() || is_condition_true(crd, condition::TERMINATING)
+}
+
+/// `stale` re-pointed at the stored `crd` without recompiling when only
+/// its revision / lifecycle flags moved (same uid, generation and served
+/// names), `None` when it must be recompiled.
+pub(crate) fn refresh_compiled(
+    stale: &CompiledCrd,
+    crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
+) -> Option<CompiledCrd> {
+    let same = stale.uid == crd.metadata.uid
+        && stale.generation == crd.metadata.generation
+        && &stale.names == served_names(crd);
+    same.then(|| {
+        let mut c = stale.clone();
+        c.mod_rev = crd_mod_rev(crd);
+        c.established = effectively_established(crd, reserved);
+        c.terminating = crd_terminating(crd);
+        c
+    })
+}
+
+/// [`rk_crd::compile_crd`] with the server's own reserved names applied.
+pub(crate) fn compile_served(
+    crd: &CustomResourceDefinition,
+    reserved: &[BuiltinNames],
+) -> Result<CompiledCrd, rk_api_meta::validation::ErrorList> {
+    let mut c = rk_crd::compile_crd(crd)?;
+    c.established = effectively_established(crd, reserved);
+    Ok(c)
+}
+
+/// `group/version/resource` is served by a built-in resource (the
+/// built-in metrics API's included when `metrics` is enabled).
+fn is_builtin(group: &str, version: &str, resource: &str, metrics: bool) -> bool {
+    registry::lookup_with(group, version, resource, true).is_some()
+        || (metrics && crate::metrics_api::is_metrics_resource(group, version, resource))
+}
+
+/// The catalog entry of custom resource version `v` of `crd`.
+fn cr_resource_info(crd: &CompiledCrd, v: &CompiledVersion) -> ResourceInfo {
+    let n = &crd.names;
+    let mut subresources = Vec::new();
+    if v.scale.is_some() {
+        subresources.push(sub(
+            "scale",
+            "autoscaling",
+            "v1",
+            "Scale",
+            &["get", "patch", "update"],
+        ));
+    }
+    if v.status {
+        subresources.push(sub("status", "", "", &n.kind, &["get", "patch", "update"]));
+    }
+    subresources.sort_by(|a, b| a.name.cmp(&b.name));
+    ResourceInfo {
+        resource: n.plural.clone(),
+        singular: n.singular.clone(),
+        kind: n.kind.clone(),
+        list_kind: n.list_kind.clone(),
+        namespaced: crd.namespaced,
+        verbs: CRUD_VERBS.iter().map(|v| (*v).to_owned()).collect(),
+        short_names: n.short_names.clone(),
+        categories: n.categories.clone(),
+        storage_version_hash: storage_version_hash(&crd.group, &crd.storage_version, &n.kind),
+        subresources,
+        delete_returns_object: true,
+        json_only: false,
+        schema: Some(Arc::clone(&v.openapi)),
+    }
+}
+
+impl<S: KvStore> ApiPipeline<S>
+where
+    S::Watch: 'static,
+{
+    /// Serves `apiextensions.k8s.io/v1` `customresourcedefinitions` and the
+    /// custom resources they define (off by default: the built-in Phase-1
+    /// catalog is unchanged unless enabled).
+    #[must_use]
+    pub fn with_crds(mut self) -> Self {
+        self.crds = Some(Arc::new(CrdState::default()));
+        let v = VersionInfo {
+            version: "v1".to_owned(),
+            resources: vec![builtin_resource(&registry::CUSTOMRESOURCEDEFINITIONS)],
+        };
+        self.catalog
+            .install(rk_crd::GROUP, group_priority(rk_crd::GROUP), &v);
+        self
+    }
+
+    /// Whether CRDs are served.
+    #[must_use]
+    pub fn crds_enabled(&self) -> bool {
+        self.crds.is_some()
+    }
+
+    /// The current served custom-resource type snapshot (`None` when CRDs
+    /// are disabled).
+    #[must_use]
+    pub fn crd_types(&self) -> Option<Arc<TypeRegistry>> {
+        self.crds.as_ref().map(|s| s.registry.load())
+    }
+
+    /// The error of the last failed CRD reconcile (`None` when the last one
+    /// succeeded or CRDs are disabled); a failed reconcile is retried by
+    /// the next request.
+    #[must_use]
+    pub fn crd_reconcile_error(&self) -> Option<String> {
+        self.crds.as_ref().and_then(|s| {
+            s.last_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Startup recovery: reloads every persisted CRD into the type
+    /// registry and the catalog and resumes interrupted finalizations
+    /// (idempotent; also run lazily before the first request).
+    pub async fn load_crds(&self) -> ApiResult<()> {
+        self.reconcile_crds().await
+    }
+
+    /// Whether the CRD state still has work for the next real (non dry
+    /// run) request: a failed / pending reconcile, or a change only a dry
+    /// run observed (`false` when CRDs are disabled).
+    #[must_use]
+    pub fn crd_reconcile_pending(&self) -> bool {
+        self.crds.as_ref().is_some_and(|s| s.is_dirty())
+    }
+
+    /// Cold path of every request while [`CrdState::needs_reconcile`]:
+    /// retries the (initial) load; a failure is recorded and gates custom
+    /// resource / discovery serving ([`Self::crd_ready`]). A `dryRun`
+    /// request only loads ([`Self::load_crds_read_only`]).
+    pub(crate) async fn ensure_crds_loaded_slow(&self, dry_run: bool) {
+        let _recorded = if dry_run {
+            self.load_crds_read_only().await
+        } else {
+            self.reconcile_crds().await
+        };
+    }
+
+    /// Follows persisted CRD changes: reconciles when the CRD watch saw an
+    /// event, the last reconcile failed or nothing was loaded yet (a dry
+    /// run only loads, leaving the reconcile to the next real request).
+    pub(crate) async fn crd_refresh(&self, dry_run: bool) -> ApiResult<()> {
+        let Some(st) = &self.crds else {
+            return Ok(());
+        };
+        if st.needs_reconcile() || st.poll_changed() {
+            if dry_run {
+                return self.load_crds_read_only().await;
+            }
+            return self.reconcile_crds().await;
+        }
+        Ok(())
+    }
+
+    /// The read-only load of a `dryRun=All` request that found the state
+    /// cold or dirty: the persisted CRDs are listed and published into the
+    /// in-memory type registry and catalog — **no** store write (no status,
+    /// finalizer or custom resource change) — and the state stays dirty so
+    /// the next real request runs the controllers.
+    async fn load_crds_read_only(&self) -> ApiResult<()> {
+        let Some(st) = self.crds.clone() else {
+            return Ok(());
+        };
+        let _guard = st.sync.lock().await;
+        self.arm_crd_watch(&st);
+        let out = match self.list_all::<CustomResourceDefinition>("").await {
+            Ok(crds) => {
+                self.publish_crds(&st, &crds);
+                st.loaded.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                *st.last_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(e.message().to_owned());
+                Err(e)
+            }
+        };
+        st.mark_dirty();
+        out
+    }
+
+    /// [`Self::crd_refresh`], then `503` until the first load succeeded.
+    pub(crate) async fn crd_ready(&self, dry_run: bool) -> ApiResult<()> {
+        let refreshed = self.crd_refresh(dry_run).await;
+        match &self.crds {
+            Some(st) if !st.is_loaded() => Err(ApiError::unavailable(format!(
+                "CustomResourceDefinitions are not loaded yet: {}",
+                refreshed
+                    .err()
+                    .map_or_else(String::new, |e| e.message().to_owned())
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs the naming, establishing and finalization controllers over
+    /// every stored CRD until they converge (at most
+    /// [`MAX_RECONCILE_ROUNDS`]), then publishes the type registry and the
+    /// catalog. The outcome is recorded ([`Self::crd_reconcile_error`]); a
+    /// failure — or running out of rounds while a round still had work
+    /// (e.g. cleanup deletes losing their compare-and-swap every round) —
+    /// leaves the state dirty so the next request resumes independently of
+    /// further CRD writes.
+    pub async fn reconcile_crds(&self) -> ApiResult<()> {
+        let Some(st) = self.crds.clone() else {
+            return Ok(());
+        };
+        let _guard = st.sync.lock().await;
+        self.arm_crd_watch(&st);
+        let mut out = Ok(());
+        let mut converged = false;
+        for _ in 0..MAX_RECONCILE_ROUNDS {
+            match Box::pin(self.reconcile_once(&st)).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    converged = true;
+                    break;
+                }
+                Err(e) => {
+                    out = Err(e);
+                    break;
+                }
+            }
+        }
+        st.record(&out);
+        if !converged {
+            // Unfinished work (a failure is dirty already): the next real
+            // request resumes it.
+            st.mark_dirty();
+        }
+        out
+    }
+
+    /// (Re)subscribes the CRD watch, or drains it: the list that follows
+    /// observes everything the drained events announced.
+    fn arm_crd_watch(&self, st: &CrdState<S::Watch>) {
+        let mut g = st.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = g.as_mut() {
+            loop {
+                match c.try_next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
+            }
+        }
+        *g = self
+            .store
+            .subscribe(rk_crd::CRD_PREFIX.as_bytes(), self.store.current_revision())
+            .ok();
+    }
+
+    /// One controller round; `true` when it wrote anything (re-run).
+    async fn reconcile_once(&self, st: &CrdState<S::Watch>) -> ApiResult<bool> {
+        let mut crds = self.list_all::<CustomResourceDefinition>("").await?;
+        crds.sort_by(|a, b| {
+            (a.metadata.creation_timestamp, &a.metadata.name)
+                .cmp(&(b.metadata.creation_timestamp, &b.metadata.name))
+        });
+        let now = self.now();
+        let mut wrote = false;
+        for i in 0..crds.len() {
+            let Some(cur) = crds.get(i) else {
+                continue;
+            };
+            let mut next = cur.clone();
+            if !reconcile_names(&mut next, crds.iter(), now, self.crd_reserved_names()) {
+                continue;
+            }
+            wrote = true;
+            match self.crd_write(next, UpdateMode::Status).await? {
+                Some(out) => {
+                    if let Some(slot) = crds.get_mut(i) {
+                        *slot = out;
+                    }
+                }
+                None => return Ok(true),
+            }
+        }
+        self.publish_crds(st, &crds);
+        for crd in &crds {
+            let finalizing = crd.metadata.deletion_timestamp.is_some()
+                && crd
+                    .metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == rk_crd::CLEANUP_FINALIZER);
+            if finalizing && Box::pin(self.finalize_crd(st, crd.clone())).await? {
+                wrote = true;
+            }
+        }
+        Ok(wrote)
+    }
+
+    /// Internal CRD write (`Ok(None)` on a conflict / concurrent delete:
+    /// the caller re-runs the round).
+    async fn crd_write(
+        &self,
+        crd: CustomResourceDefinition,
+        mode: UpdateMode,
+    ) -> ApiResult<Option<CustomResourceDefinition>> {
+        let id = controller_identity();
+        let w = WriteOpts::new(&id, false);
+        let name = crd.metadata.name.clone();
+        match Box::pin(self.update::<CustomResourceDefinition>("", &name, crd, mode, &w)).await {
+            Ok((out, _)) => Ok(Some(out)),
+            Err(e) if matches!(e.code(), 404 | 409) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Compiles changed CRDs into the type registry (all changes in one
+    /// swap) and re-publishes the catalog. Every entry carries the exact
+    /// `mod_revision` of its CRD (the write fence); a CRD whose served
+    /// names are reserved by a built-in is never established.
+    pub(crate) fn publish_crds(&self, st: &CrdState<S::Watch>, crds: &[CustomResourceDefinition]) {
+        let reserved = self.crd_reserved_names();
+        let snap = st.registry.load();
+        let mut seen = BTreeSet::new();
+        let mut upserts = Vec::new();
+        let mut removes = Vec::new();
+        for crd in crds {
+            seen.insert(crd.metadata.name.as_str());
+            let cur = snap.get(&crd.metadata.name);
+            if let Some(next) = cur.and_then(|c| refresh_compiled(c, crd, reserved)) {
+                let unchanged = cur.is_some_and(|c| {
+                    c.mod_rev == next.mod_rev
+                        && c.established == next.established
+                        && c.terminating == next.terminating
+                });
+                if !unchanged {
+                    upserts.push(next);
+                }
+                continue;
+            }
+            match compile_served(crd, reserved) {
+                Ok(c) => upserts.push(c),
+                // A stored CRD this server cannot compile is not served.
+                Err(_) => removes.push(crd.metadata.name.clone()),
+            }
+        }
+        for c in snap.iter() {
+            if !seen.contains(c.name.as_str()) {
+                removes.push(c.name.clone());
+            }
+        }
+        st.registry.apply(upserts, &removes);
+        self.sync_crd_catalog(st);
+    }
+
+    /// Merges the served custom resources of the current registry snapshot
+    /// into the catalog **per resource**: a CRD in a built-in group-version
+    /// (`coordination.k8s.io/v1`) adds / withdraws only its own resource,
+    /// never the built-in ones next to it.
+    fn sync_crd_catalog(&self, st: &CrdState<S::Watch>) {
+        let metrics = self.metrics_api.is_some();
+        let reg = st.registry.load();
+        let mut want: BTreeMap<(String, String), Vec<ResourceInfo>> = BTreeMap::new();
+        for crd in reg.iter().filter(|c| c.established) {
+            for v in crd.versions.iter().filter(|v| v.served) {
+                if is_builtin(&crd.group, &v.name, &crd.names.plural, metrics) {
+                    continue;
+                }
+                want.entry((crd.group.clone(), v.name.clone()))
+                    .or_default()
+                    .push(cr_resource_info(crd, v));
+            }
+        }
+        let mut installed = st.installed.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: BTreeSet<(String, String)> =
+            want.keys().chain(installed.keys()).cloned().collect();
+        let snap = self.catalog.snapshot();
+        for (g, v) in keys {
+            let wanted = want.remove(&(g.clone(), v.clone())).unwrap_or_default();
+            let names: BTreeSet<String> = wanted.iter().map(|r| r.resource.clone()).collect();
+            let prev = installed.get(&(g.clone(), v.clone()));
+            let remove: Vec<&str> = prev
+                .into_iter()
+                .flatten()
+                .filter(|n| !names.contains(*n) && !is_builtin(&g, &v, n, metrics))
+                .map(String::as_str)
+                .collect();
+            let upsert: Vec<ResourceInfo> = wanted
+                .into_iter()
+                .filter(|r| snap.resource(&g, &v, &r.resource) != Some(r))
+                .collect();
+            if !remove.is_empty() || !upsert.is_empty() {
+                let priority = snap
+                    .group(&g)
+                    .map_or_else(|| group_priority(&g), |gi| gi.priority);
+                self.catalog
+                    .merge_resources(&g, priority, &v, &upsert, &remove);
+            }
+            if names.is_empty() {
+                installed.remove(&(g, v));
+            } else {
+                installed.insert((g, v), names);
+            }
+        }
+    }
+
+    /// The finalization controller for one deleting CRD; `true` when it
+    /// wrote the CRD (or must re-run the round).
+    ///
+    /// Creates can no longer commit: the deletion marking moved the CRD's
+    /// `mod_revision`, which every custom resource write is fenced on.
+    /// Every instance delete is fenced on exactly the revision of `crd`
+    /// written here **and** on the instance's listed revision, so nothing
+    /// is touched once the CRD changed (or was removed and recreated) —
+    /// the round is re-run instead. A failed delete fails the round (the
+    /// state stays dirty and the next request retries). `Terminating`
+    /// moves `InstanceDeletionInProgress` → `InstanceDeletionCheck` once and
+    /// stays there while finalizer-held instances remain (its message is
+    /// only rewritten when the count changes), so a round in which every
+    /// remaining instance is already deleting writes nothing and the
+    /// controller stops until a custom resource write re-triggers it.
+    ///
+    /// Instances live only under the CRD's own isolated
+    /// `/registry/crds/<group>/<plural>/` prefix. A CRD that is not
+    /// `Established` **now** may still own instances there — its
+    /// `Established` was revoked because a newer built-in reserved its served
+    /// names after instances were created — so the prefix is probed and,
+    /// when anything is stored, cleaned exactly like an established CRD's
+    /// before the finalizer is removed: a recreated CRD of the same name
+    /// never resurrects them. Only an empty prefix is `NeverEstablished`.
+    async fn finalize_crd(
+        &self,
+        st: &CrdState<S::Watch>,
+        mut crd: CustomResourceDefinition,
+    ) -> ApiResult<bool> {
+        let now = self.now();
+        let mut wrote = false;
+        let compiled = st
+            .registry
+            .load()
+            .get(&crd.metadata.name)
+            .filter(|c| c.uid == crd.metadata.uid)
+            .cloned();
+        let scan = match compiled {
+            Some(c)
+                if is_condition_true(&crd, condition::ESTABLISHED)
+                    || Box::pin(self.has_custom_resources(&c)).await? =>
+            {
+                Some(c)
+            }
+            _ => None,
+        };
+        match scan {
+            Some(c) => {
+                let in_progress = find_condition(&crd, condition::TERMINATING).is_some_and(|t| {
+                    t.status == "True"
+                        && matches!(
+                            t.reason.as_str(),
+                            "InstanceDeletionInProgress" | "InstanceDeletionCheck"
+                        )
+                });
+                if !in_progress
+                    && set_condition(
+                        &mut crd,
+                        condition::TERMINATING,
+                        "True",
+                        "InstanceDeletionInProgress",
+                        "CustomResource deletion is in progress",
+                        now,
+                    )
+                {
+                    wrote = true;
+                    match self.crd_write(crd, UpdateMode::Status).await? {
+                        Some(out) => crd = out,
+                        None => return Ok(true),
+                    }
+                }
+                // Fenced on exactly this revision of the terminating CRD.
+                let mut fenced = CompiledCrd::clone(&c);
+                fenced.mod_rev = crd_mod_rev(&crd);
+                fenced.terminating = true;
+                let out = Box::pin(self.delete_all_custom_resources(&Arc::new(fenced))).await?;
+                if out.raced {
+                    // The CRD or an instance changed since they were read:
+                    // nothing more was touched; re-run the round.
+                    return Ok(true);
+                }
+                let remaining = out.remaining;
+                if remaining > 0 {
+                    let msg = format!(
+                        "could not confirm zero CustomResources remaining: {remaining} remaining"
+                    );
+                    if set_condition(
+                        &mut crd,
+                        condition::TERMINATING,
+                        "True",
+                        "InstanceDeletionCheck",
+                        &msg,
+                        now,
+                    ) {
+                        wrote = true;
+                        let _ = self.crd_write(crd, UpdateMode::Status).await?;
+                    }
+                    return Ok(wrote);
+                }
+                set_condition(
+                    &mut crd,
+                    condition::TERMINATING,
+                    "False",
+                    "InstanceDeletionCompleted",
+                    "removed all instances",
+                    now,
+                );
+            }
+            None => {
+                set_condition(
+                    &mut crd,
+                    condition::TERMINATING,
+                    "False",
+                    "NeverEstablished",
+                    "resource was never established",
+                    now,
+                );
+            }
+        }
+        let Some(mut crd) = self.crd_write(crd, UpdateMode::Status).await? else {
+            return Ok(true);
+        };
+        crd.metadata
+            .finalizers
+            .retain(|f| f != rk_crd::CLEANUP_FINALIZER);
+        let _ = self.crd_write(crd, UpdateMode::Main).await?;
+        Ok(true)
+    }
+
+    /// `ApiError` when `crd` cannot accept creates.
+    pub(crate) fn check_not_terminating(crd: &CompiledCrd, verb: &str) -> ApiResult<()> {
+        if !crd.terminating {
+            return Ok(());
+        }
+        Err(terminating_error(crd, verb))
+    }
+}
+
+/// `405`: `verb` is refused while `crd` is terminating.
+#[cold]
+#[inline(never)]
+pub(crate) fn terminating_error(crd: &CompiledCrd, verb: &str) -> ApiError {
+    let mut s = ApiError::method_not_supported(object::cr_gr(crd), verb).into_status();
+    s.message = format!("{verb} not allowed while custom resource definition is terminating");
+    ApiError::from_status(s)
+}

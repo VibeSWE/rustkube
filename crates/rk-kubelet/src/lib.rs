@@ -51,6 +51,7 @@ pub mod api;
 pub mod clock;
 pub mod config;
 pub mod context;
+pub mod dns;
 pub mod downward;
 pub mod error;
 pub mod events;
@@ -70,6 +71,7 @@ pub use config::KubeletConfig;
 pub use context::{Deps, KubeletEnv, PodRegistry, WorkerStage};
 pub use error::{Error, ErrorKind, Result};
 pub use manager::{Kubelet, KubeletStats};
+pub use status::KubeletPodLookup;
 
 const _: () = assert!(core::mem::size_of::<Error>() <= 24);
 const _: () = assert!(core::mem::size_of::<WorkerStage>() == 1);

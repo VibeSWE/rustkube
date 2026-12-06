@@ -196,6 +196,9 @@ impl SimKvStore {
     }
 
     fn commit(g: &mut Inner, req: &TxnRequest) -> Result<TxnOutcome, StoreError> {
+        if req.op.is_check() {
+            return Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN));
+        }
         let prev = g.live(&req.key).cloned();
         let ok = match req.expect {
             ExpectRev::Any => true,
@@ -256,7 +259,7 @@ impl SimKvStore {
                 };
                 (Some(entry), ev)
             }
-            WriteOp::Delete => (
+            WriteOp::Delete | WriteOp::Check => (
                 None,
                 WatchEvent::Deleted {
                     prev: prev.clone().expect("checked above"),
@@ -293,6 +296,11 @@ impl SimKvStore {
     }
 
     fn commit_batch(g: &mut Inner, req: &BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        if let Err(e) = req.check_head(Revision(g.rev)) {
+            g.trace
+                .push(format!("batch_txn ops={} -> HEAD CONFLICT", req.ops.len()));
+            return Err(e);
+        }
         if req.ops.is_empty() {
             return Ok(BatchTxnResponse {
                 rev: Revision(g.rev),
@@ -311,6 +319,7 @@ impl SimKvStore {
         let any_mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => g.live(&op.key).is_some(),
+            WriteOp::Check => false,
         });
         if !any_mutates {
             let results = req
@@ -337,6 +346,15 @@ impl SimKvStore {
         g.rev = next_rev.get();
         let mut results = Vec::with_capacity(req.ops.len());
         for (op, stored_val) in req.ops.iter().zip(prepared_vals) {
+            if op.op.is_check() {
+                // Compare-only: evaluated above, never written.
+                results.push(BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                });
+                continue;
+            }
             results.push(Self::apply_batch_op(
                 g,
                 &op.key,
@@ -378,7 +396,7 @@ impl SimKvStore {
                     };
                     prepared.push(Some(stored_val));
                 }
-                WriteOp::Delete => prepared.push(None),
+                WriteOp::Delete | WriteOp::Check => prepared.push(None),
             }
         }
         Ok(prepared)
@@ -641,7 +659,18 @@ impl KvStore for SimKvStore {
             prefix: Bytes::copy_from_slice(prefix),
             after: from_rev.get(),
             pending: VecDeque::new(),
+            more_in_rev: false,
         })
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<SimWatch, StoreError> {
+        // `SimKvStore::subscribe` natively honors future `from_rev` as `after`
+        // without clamping or bounded-queue overflow.
+        self.subscribe_prefixes(prefixes, from_rev)
     }
 
     fn watch_list(&self, prefix: &[u8]) -> Result<SimWatch, StoreError> {
@@ -670,6 +699,7 @@ impl KvStore for SimKvStore {
             prefix: Bytes::copy_from_slice(prefix),
             after: g.rev,
             pending,
+            more_in_rev: false,
         })
     }
 }
@@ -681,6 +711,8 @@ pub struct SimWatch {
     prefix: Bytes,
     after: u64,
     pending: VecDeque<WatchEvent>,
+    /// The last delivered event is followed by more events of its revision.
+    more_in_rev: bool,
 }
 
 impl SimWatch {
@@ -691,6 +723,24 @@ impl SimWatch {
 }
 
 impl WatchCursor for SimWatch {
+    fn rev_has_more(&self) -> bool {
+        self.more_in_rev
+    }
+
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        if !self.pending.is_empty() || self.more_in_rev {
+            return None;
+        }
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.after < g.compacted {
+            return None;
+        }
+        Some(Revision(self.after.min(g.rev).min(store_progress.get())))
+    }
+
     fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         if let Some(ev) = self.pending.pop_front() {
             let more_same_rev = self
@@ -700,6 +750,7 @@ impl WatchCursor for SimWatch {
             if !more_same_rev {
                 self.after = self.after.max(ev.rev().get());
             }
+            self.more_in_rev = more_same_rev && !matches!(ev, WatchEvent::Bookmark { .. });
             return Poll::Ready(Ok(ev));
         }
         let g = self
@@ -731,6 +782,7 @@ impl WatchCursor for SimWatch {
             if self.pending.is_empty() {
                 self.after = target_rev;
             }
+            self.more_in_rev = !self.pending.is_empty();
             return Poll::Ready(Ok(first));
         }
         // Nothing for this prefix in (after, rev]: advance so compaction of
@@ -809,6 +861,49 @@ mod tests {
         assert_eq!(
             block_on(s.txn(TxnRequest::delete("/r/zz", None))),
             Err(StoreError::NotFound)
+        );
+    }
+
+    #[test]
+    fn batch_check_ops_fence_without_writing() {
+        use rk_store_api::{BatchOp, ExpectRev};
+        let s = SimKvStore::quiet();
+        let fence = block_on(s.txn(TxnRequest::create("/k/crd", "v")))
+            .unwrap()
+            .committed_rev()
+            .unwrap();
+        let stale = ExpectRev::Exact(Revision(fence.get() + 1));
+        let e = block_on(s.batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::put(&b"/k/o"[..], &b"x"[..]),
+            BatchOp::check(&b"/k/crd"[..], stale),
+        ])))
+        .unwrap_err();
+        assert_eq!(
+            e,
+            StoreError::Conflict {
+                current: Some(fence)
+            }
+        );
+        let ok = block_on(s.batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::put(&b"/k/o"[..], &b"x"[..]),
+            BatchOp::check(&b"/k/crd"[..], ExpectRev::Exact(fence)),
+        ])))
+        .unwrap();
+        assert_eq!(ok.results.len(), 2);
+        assert!(ok.results[0].mutated && !ok.results[1].mutated);
+        let crd = block_on(s.get(b"/k/crd", None)).unwrap().0.unwrap();
+        assert_eq!(crd.mod_rev, fence);
+        let only = block_on(s.batch_txn(BatchTxnRequest::new(vec![BatchOp::check(
+            &b"/k/crd"[..],
+            ExpectRev::Exact(fence),
+        )])))
+        .unwrap();
+        assert!(!only.mutated);
+        let mut t = TxnRequest::put("/k/crd", "v");
+        t.op = WriteOp::Check;
+        assert_eq!(
+            block_on(s.txn(t)),
+            Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN))
         );
     }
 

@@ -15,6 +15,9 @@
 //!   Kubernetes `authentication.k8s.io/v1` `TokenRequest` / `TokenReview` handlers.
 //! * [`oidc`] — Upstream-compatible OIDC discovery (`/.well-known/openid-configuration`)
 //!   and JWKS (`/openid/v1/jwks`) documents.
+//! * [`csr`] — PKCS#10 kubelet CSR generation, strict signature-verified parsing, and
+//!   upstream `IsKubeletClientCSR` / `IsKubeletServingCSR` validation (TLS bootstrap +
+//!   client certificate rotation).
 //! * [`chain`] — [`AuthenticatorChain`] composing X.509, ServiceAccount JWT, and
 //!   constant-time (`subtle::ConstantTimeEq`) [`BootstrapTokenAuthenticator`] with
 //!   **anonymous requests denied by default (HTTP 401)**.
@@ -34,6 +37,7 @@
 pub mod ca;
 pub mod chain;
 pub mod clock;
+pub mod csr;
 pub mod der;
 pub mod error;
 pub mod jwt;
@@ -43,8 +47,8 @@ pub mod x509;
 
 pub use ca::{
     CaBootstrapConfig, ClusterCa, DEFAULT_CA_VALIDITY_SECS, DEFAULT_LEAF_VALIDITY_SECS,
-    DEFAULT_NOT_BEFORE_SKEW_SECS, LeafCertSpec, LeafKeyUsage, SignedCertificate,
-    write_public_file_atomic, write_secret_file_atomic,
+    DEFAULT_NOT_BEFORE_SKEW_SECS, IssuedCertificate, LeafCertSpec, LeafKeyUsage, SignedCertificate,
+    time_ordered_serial, write_public_file_atomic, write_secret_file_atomic,
 };
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
@@ -52,6 +56,14 @@ pub use chain::{
     parse_bearer_header,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
+pub use csr::{
+    CsrSubject, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, GeneratedCsr, ParsedCsr,
+    SIGNER_KUBE_APISERVER_CLIENT, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING,
+    basic_constraints_extension, generate_csr, generate_csr_with_extensions,
+    generate_node_client_csr, parse_csr_der, parse_csr_pem, parse_csr_pem_first,
+    parse_csr_subject_der, parse_csr_subject_pem, public_key_sha256_hex, sha256_hex,
+    validate_kubelet_client_csr, validate_kubelet_serving_csr, verify_pkcs10_pem,
+};
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,
     parse_certificate,

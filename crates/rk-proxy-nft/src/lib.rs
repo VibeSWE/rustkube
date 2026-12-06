@@ -33,16 +33,18 @@ pub mod backend;
 pub mod conntrack;
 pub mod error;
 pub mod fwmark;
+pub mod ownership;
 pub mod transaction;
 pub mod wire;
 
 pub use applier::{
     ApplyKind, ApplyReport, CHAIN_DNAT_SINGLE_V4, CHAIN_DNAT_SINGLE_V6, CHAIN_MARK_MASQ_V4,
-    CHAIN_MARK_MASQ_V6, ProxyNftApplier, SET_HAIRPIN_V4, SET_HAIRPIN_V6, SET_NODEPORT_ADDRS_V4,
-    SET_NODEPORT_ADDRS_V6, SET_NODEPORT_DROP_V4, SET_NODEPORT_DROP_V6, SET_NODEPORT_REJECT_V4,
-    SET_NODEPORT_REJECT_V6, SET_NODEPORT_VMAP_V4, SET_NODEPORT_VMAP_V6, SET_SVC_DNAT_SINGLE_V4,
-    SET_SVC_DNAT_SINGLE_V6, SET_SVC_DROP_V4, SET_SVC_DROP_V6, SET_SVC_REJECT_V4, SET_SVC_REJECT_V6,
-    SET_SVC_VMAP_V4, SET_SVC_VMAP_V6, generation_object_name,
+    CHAIN_MARK_MASQ_V6, OWNER_MARKER_PREFIX, OwnedTeardown, ProxyNftApplier, SET_HAIRPIN_V4,
+    SET_HAIRPIN_V6, SET_NODEPORT_ADDRS_V4, SET_NODEPORT_ADDRS_V6, SET_NODEPORT_DROP_V4,
+    SET_NODEPORT_DROP_V6, SET_NODEPORT_REJECT_V4, SET_NODEPORT_REJECT_V6, SET_NODEPORT_VMAP_V4,
+    SET_NODEPORT_VMAP_V6, SET_SVC_DNAT_SINGLE_V4, SET_SVC_DNAT_SINGLE_V6, SET_SVC_DROP_V4,
+    SET_SVC_DROP_V6, SET_SVC_REJECT_V4, SET_SVC_REJECT_V6, SET_SVC_VMAP_V4, SET_SVC_VMAP_V6,
+    TableOwnershipState, generation_object_name,
 };
 pub use backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, FakeBatchRecord, FakeChainState, FakeNftBackend,
@@ -69,6 +71,7 @@ pub use fwmark::{
     RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK,
     TAILSCALE_SUBNET_MARK, nft_bitwise_and_params, nft_bitwise_or_params,
 };
+pub use ownership::{OWNERSHIP_NAME_PREFIX, TableOwnership};
 pub use transaction::{
     CutoverGroup, NftOp, NftTransaction, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD,
     PRIO_SRCNAT, RUSTKUBE_TABLE, encode_dispatch_key, encode_endpoint, encode_endpoint_v4,
@@ -83,11 +86,13 @@ pub use wire::{
     NFNL_BATCH_END_LEN, NFNL_BATCH_GENID, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END,
     NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFT_MSG_DELCHAIN,
     NFT_MSG_DELRULE, NFT_MSG_DELSET, NFT_MSG_DELSETELEM, NFT_MSG_DELTABLE, NFT_MSG_GETCHAIN,
-    NFT_MSG_GETGEN, NFT_MSG_GETSET, NFT_MSG_NEWCHAIN, NFT_MSG_NEWGEN, NFT_MSG_NEWRULE,
-    NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR,
-    NLM_F_ACK, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch,
-    NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec, align4, decode_batch_headers,
+    NFT_MSG_GETGEN, NFT_MSG_GETSET, NFT_MSG_GETTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWGEN,
+    NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFT_USERDATA_MAXLEN,
+    NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR, NFTA_TABLE_USERDATA, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftExpr,
+    RTN_LOCAL, SetElem, SetElemData, SetSpec, TableOwnerProbe, align4, decode_batch_headers,
     encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
-    encode_ifname16, nft_msg_type, nla_iter, parse_batch_ack, parse_chain_dump_datagram,
-    parse_genid_reply, parse_set_dump_datagram, validate_ifname, validate_nft_name,
+    encode_gettable_dump_request, encode_ifname16, nft_msg_type, nla_iter, parse_batch_ack,
+    parse_chain_dump_datagram, parse_genid_reply, parse_set_dump_datagram,
+    parse_table_dump_datagram, validate_ifname, validate_nft_name,
 };

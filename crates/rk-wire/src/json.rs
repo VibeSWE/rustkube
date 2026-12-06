@@ -1053,6 +1053,132 @@ enum Seg {
     Index(usize),
 }
 
+/// Stack-inline nesting path capacity on [`Reader`] (zero heap allocations for
+/// normal Kubernetes nesting depths; spills to `overflow` beyond 64 levels).
+const INLINE_PATH_CAP: usize = 64;
+
+struct PathStack {
+    inline: [Seg; INLINE_PATH_CAP],
+    len: usize,
+    overflow: Vec<Seg>,
+}
+
+impl PathStack {
+    fn new() -> Self {
+        Self {
+            inline: [Seg::Index(0); INLINE_PATH_CAP],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, seg: Seg) {
+        if self.overflow.is_empty() {
+            if let Some(slot) = self.inline.get_mut(self.len) {
+                *slot = seg;
+                self.len += 1;
+                return;
+            }
+        }
+        self.overflow.push(seg);
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn last(&self) -> Option<Seg> {
+        if let Some(&seg) = self.overflow.last() {
+            Some(seg)
+        } else if self.len > 0 {
+            self.inline.get(self.len - 1).copied()
+        } else {
+            None
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Seg> + '_ {
+        self.inline
+            .get(..self.len)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
+
+/// Reusable stack-inline overflow storage for [`Seen::inline`] when a single
+/// object flattens more than 8 `(MsgId, word)` inline buckets.
+const INLINE_SEEN_OVERFLOW_CAP: usize = 64;
+
+struct SeenOverflow {
+    inline: [(MsgId, u16); INLINE_SEEN_OVERFLOW_CAP],
+    len: usize,
+    heap: Vec<(MsgId, usize)>,
+}
+
+impl SeenOverflow {
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_SEEN_OVERFLOW_CAP],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len + self.heap.len()
+    }
+
+    #[inline]
+    fn truncate(&mut self, base: usize) {
+        if base < self.len {
+            self.len = base;
+            self.heap.clear();
+        } else {
+            self.heap.truncate(base - self.len);
+        }
+    }
+
+    fn insert(&mut self, base: usize, msg: MsgId, idx: usize) -> bool {
+        let inline_start = base.min(self.len);
+        if let Ok(idx_u16) = u16::try_from(idx) {
+            if self
+                .inline
+                .get(inline_start..self.len)
+                .is_some_and(|s| s.contains(&(msg, idx_u16)))
+            {
+                return true;
+            }
+        }
+        let heap_start = base.saturating_sub(self.len);
+        if self
+            .heap
+            .get(heap_start..)
+            .is_some_and(|s| s.contains(&(msg, idx)))
+        {
+            return true;
+        }
+        if self.heap.is_empty() {
+            if let (Ok(idx_u16), Some(slot)) = (u16::try_from(idx), self.inline.get_mut(self.len)) {
+                *slot = (msg, idx_u16);
+                self.len += 1;
+                return false;
+            }
+        }
+        self.heap.push((msg, idx));
+        false
+    }
+}
+
 /// Decoder state; also the [`ValueVisitorMut`] that decodes one value.
 pub(crate) struct Reader<'a> {
     s: &'a [u8],
@@ -1063,16 +1189,31 @@ pub(crate) struct Reader<'a> {
     /// Element / memory amplification budget ([`Budget`]).
     budget: Budget,
     err: Option<WireError>,
-    path: Vec<Seg>,
+    path: PathStack,
+    seen_overflow: SeenOverflow,
     issues: Vec<String>,
+    /// Total non-ignored field diagnostics seen (counted before
+    /// `MAX_FIELD_DIAGNOSTICS` capping and deduplication) so transactional
+    /// list rollbacks under `FieldValidation::Strict` never miss violations
+    /// after the diagnostic cap is reached.
+    strict_violations: usize,
     key: String,
 }
 
-/// Duplicate-field tracking for one object (256 direct + 64 inline fields).
-#[derive(Default)]
+/// Maximum inline struct nesting depth flattened into a single JSON object
+/// (e.g. `NamedRuleWithOperations` -> `RuleWithOperations` -> `Rule`).
+const MAX_INLINE_DEPTH: u8 = 8;
+
+/// Duplicate-field tracking for one object (256 direct fields + up to 8
+/// distinct `(MsgId, idx / 64)` inline bitset buckets on the stack, zero heap
+/// allocation in the common case, spilling into [`Reader::seen_overflow`] with
+/// watermark truncation for even larger inline fan-outs).
 struct Seen {
     direct: [u64; 4],
-    inline: u64,
+    inline_keys: [(MsgId, u8); 8],
+    inline_bits: [u64; 8],
+    inline_len: u8,
+    overflow_base: usize,
 }
 
 fn mark(word: &mut u64, bit: usize) -> bool {
@@ -1083,12 +1224,40 @@ fn mark(word: &mut u64, bit: usize) -> bool {
 }
 
 impl Seen {
+    fn new(overflow_base: usize) -> Self {
+        Self {
+            direct: [0; 4],
+            inline_keys: [(0, 0); 8],
+            inline_bits: [0; 8],
+            inline_len: 0,
+            overflow_base,
+        }
+    }
+
     fn direct(&mut self, idx: usize) -> bool {
         self.direct.get_mut(idx / 64).is_some_and(|w| mark(w, idx))
     }
 
-    fn inline(&mut self, idx: usize) -> bool {
-        idx < 64 && mark(&mut self.inline, idx)
+    fn inline(&mut self, overflow: &mut SeenOverflow, msg: MsgId, idx: usize) -> bool {
+        if let Ok(word) = u8::try_from(idx / 64) {
+            let key = (msg, word);
+            let len = usize::from(self.inline_len);
+            if let Some(keys) = self.inline_keys.get(..len) {
+                if let Some(slot) = keys.iter().position(|&k| k == key) {
+                    return self.inline_bits.get_mut(slot).is_some_and(|w| mark(w, idx));
+                }
+            }
+            if len < self.inline_keys.len() {
+                if let (Some(key_slot), Some(bit_slot)) =
+                    (self.inline_keys.get_mut(len), self.inline_bits.get_mut(len))
+                {
+                    *key_slot = key;
+                    self.inline_len += 1;
+                    return mark(bit_slot, idx);
+                }
+            }
+        }
+        overflow.insert(self.overflow_base, msg, idx)
     }
 }
 
@@ -1178,8 +1347,10 @@ impl<'a> Reader<'a> {
             validation: opts.validation,
             budget: Budget::new(opts),
             err: None,
-            path: Vec::new(),
+            path: PathStack::new(),
+            seen_overflow: SeenOverflow::new(),
             issues: Vec::new(),
+            strict_violations: 0,
             key: String::new(),
         })
     }
@@ -1266,11 +1437,7 @@ impl<'a> Reader<'a> {
     fn path_string(&self, extra: Option<(usize, usize)>) -> String {
         let mut out = String::new();
         let mut k = String::new();
-        let segs = self
-            .path
-            .iter()
-            .copied()
-            .chain(extra.map(|(a, b)| Seg::Key(a, b)));
+        let segs = self.path.iter().chain(extra.map(|(a, b)| Seg::Key(a, b)));
         for seg in segs {
             match seg {
                 Seg::Name(n) => push_name(&mut out, n),
@@ -1323,8 +1490,11 @@ impl<'a> Reader<'a> {
     #[cold]
     #[inline(never)]
     fn issue(&mut self, what: &str, key: (usize, usize)) {
-        if self.validation == FieldValidation::Ignore || self.issues.len() >= MAX_FIELD_DIAGNOSTICS
-        {
+        if self.validation == FieldValidation::Ignore {
+            return;
+        }
+        self.strict_violations = self.strict_violations.saturating_add(1);
+        if self.issues.len() >= MAX_FIELD_DIAGNOSTICS {
             return;
         }
         let p = self.path_string(Some(key));
@@ -1549,7 +1719,8 @@ fn find_field(schema: &Schema, key: &[u8]) -> Option<usize> {
     })
 }
 
-/// Indexes of the inline fields of `schema` (at most 4 are probed).
+/// Indexes of all inline fields of `schema` (nesting depth is bounded by
+/// [`MAX_INLINE_DEPTH`]).
 fn inline_fields(schema: &Schema) -> impl Iterator<Item = usize> + '_ {
     schema
         .fields
@@ -1557,7 +1728,6 @@ fn inline_fields(schema: &Schema) -> impl Iterator<Item = usize> + '_ {
         .enumerate()
         .filter(|(_, f)| is_inline(**f))
         .map(|(i, _)| i)
-        .take(4)
 }
 
 pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
@@ -1586,14 +1756,15 @@ pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
     if !r.open(b'{', schema.name) {
         return;
     }
-    let mut seen = Seen::default();
+    let mut seen = Seen::new(r.seen_overflow.len());
     let mut first = true;
     while let Some(tok) = r.next_member(&mut first) {
         read_member(r, m, &schema, tok, &mut seen);
         if !r.ok() {
-            return;
+            break;
         }
     }
+    r.seen_overflow.truncate(seen.overflow_base);
 }
 
 fn read_member<M: Message>(
@@ -1616,10 +1787,11 @@ fn read_member<M: Message>(
             r: &mut *r,
             tok,
             seen: &mut *seen,
+            depth: 0,
             found: false,
         };
         m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
-        if probe.found {
+        if probe.found || !r.ok() {
             return;
         }
     }
@@ -1635,11 +1807,14 @@ fn decode_field<M: Message>(r: &mut Reader<'_>, m: &mut M, idx: usize, name: &'s
     r.path.pop();
 }
 
-/// Routes a key into an inline struct's fields.
+/// Routes a key into an inline struct's fields, recursing across nested
+/// `json:",inline"` embeddings (e.g. `NamedRuleWithOperations` ->
+/// `RuleWithOperations` -> `Rule`).
 struct InlineProbe<'p, 'a> {
     r: &'p mut Reader<'a>,
     tok: (usize, usize),
     seen: &'p mut Seen,
+    depth: u8,
     found: bool,
 }
 
@@ -1663,14 +1838,25 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
         let Some(schema) = M::schema() else {
             return;
         };
-        let Some(idx) = find_field(&schema, self.r.key_bytes(self.tok)) else {
+        if let Some(idx) = find_field(&schema, self.r.key_bytes(self.tok)) {
+            self.found = true;
+            if self.seen.inline(&mut self.r.seen_overflow, M::MSG, idx) {
+                self.r.issue("duplicate", self.tok);
+            }
+            decode_field(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
             return;
-        };
-        self.found = true;
-        if self.seen.inline(idx) {
-            self.r.issue("duplicate", self.tok);
         }
-        decode_field(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
+        if self.depth >= MAX_INLINE_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        for idx in inline_fields(&schema) {
+            v.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), self);
+            if self.found || !self.r.ok() {
+                break;
+            }
+        }
+        self.depth -= 1;
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
         if let Some(inner) = v.as_mut() {
@@ -1693,6 +1879,101 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
 impl FieldVisitorMut for Reader<'_> {
     fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
         value.accept_mut(self);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SimpleElemKind {
+    Bool,
+    I32,
+    I64,
+    U32,
+    U64,
+    F64,
+    String,
+}
+
+struct SimpleElemProbe(Option<SimpleElemKind>);
+
+impl ValueVisitor for SimpleElemProbe {
+    fn bool(&mut self, _: bool) {
+        self.0 = Some(SimpleElemKind::Bool);
+    }
+    fn i32(&mut self, _: i32) {
+        self.0 = Some(SimpleElemKind::I32);
+    }
+    fn i64(&mut self, _: i64) {
+        self.0 = Some(SimpleElemKind::I64);
+    }
+    fn u32(&mut self, _: u32) {
+        self.0 = Some(SimpleElemKind::U32);
+    }
+    fn u64(&mut self, _: u64) {
+        self.0 = Some(SimpleElemKind::U64);
+    }
+    fn f64(&mut self, _: f64) {
+        self.0 = Some(SimpleElemKind::F64);
+    }
+    fn str(&mut self, _: &str) {
+        self.0 = Some(SimpleElemKind::String);
+    }
+    fn bytes(&mut self, _: &[u8]) {}
+    fn well_known<W: WellKnown>(&mut self, _: &W) {}
+    fn message<M: Message>(&mut self, _: &M) {}
+    fn option<T: Value + Default>(&mut self, _: Option<&T>) {}
+    fn list<T: Value + Default>(&mut self, _: &[T]) {}
+    fn map<T: Value + Default>(&mut self, _: &BTreeMap<String, T>) {}
+}
+
+struct ResetForReuse;
+
+impl FieldVisitorMut for ResetForReuse {
+    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+impl ValueVisitorMut for ResetForReuse {
+    fn bool(&mut self, v: &mut bool) {
+        *v = false;
+    }
+    fn i32(&mut self, v: &mut i32) {
+        *v = 0;
+    }
+    fn i64(&mut self, v: &mut i64) {
+        *v = 0;
+    }
+    fn u32(&mut self, v: &mut u32) {
+        *v = 0;
+    }
+    fn u64(&mut self, v: &mut u64) {
+        *v = 0;
+    }
+    fn f64(&mut self, v: &mut f64) {
+        *v = 0.0;
+    }
+    fn string(&mut self, v: &mut String) {
+        v.clear();
+    }
+    fn bytes(&mut self, v: &mut Vec<u8>) {
+        v.clear();
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &mut W) {
+        *v = W::default();
+    }
+    fn message<M: Message>(&mut self, v: &mut M) {
+        for idx in 0..M::FIELD_COUNT {
+            v.visit_field_mut(idx, self);
+        }
+    }
+    fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
+        *v = None;
+    }
+    fn list<T: Value + Default>(&mut self, v: &mut Vec<T>) {
+        v.clear();
+    }
+    fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
+        v.clear();
     }
 }
 
@@ -1943,23 +2224,104 @@ impl ValueVisitorMut for Reader<'_> {
         if !self.open(b'[', "array") {
             return;
         }
-        let mut tmp = Vec::new();
+        if let Some(first_elem) = v.first() {
+            let mut probe = SimpleElemProbe(None);
+            first_elem.accept(&mut probe);
+            if let Some(kind) = probe.0 {
+                // Zero-alloc pre-validation scan of syntax, element types,
+                // budget, and enclosing delimiter before mutating any warmed
+                // slot in `v`. Any error leaves `v` completely untouched.
+                let saved_i = self.i;
+                let saved_depth = self.depth;
+                let mut pre_idx = 0usize;
+                let mut pre_first = true;
+                while self.next_elem(&mut pre_first) {
+                    if !self.charge(core::mem::size_of::<T>()) {
+                        return;
+                    }
+                    self.path.push(Seg::Index(pre_idx));
+                    self.validate_simple_elem(kind);
+                    self.path.pop();
+                    if !self.ok() {
+                        return;
+                    }
+                    pre_idx += 1;
+                }
+                if !self.ok() || !self.expect_enclosing_delimiter() {
+                    return;
+                }
+                // Replay into `v` reusing warmed element storage with 0 allocs;
+                // budget was already charged during pre-validation.
+                self.i = saved_i;
+                self.depth = saved_depth;
+                let mut idx = 0usize;
+                let mut first = true;
+                while self.next_elem(&mut first) {
+                    self.path.push(Seg::Index(idx));
+                    if let Some(slot) = v.get_mut(idx) {
+                        slot.accept_mut(&mut ResetForReuse);
+                        slot.accept_mut(self);
+                    } else {
+                        let mut item = T::default();
+                        item.accept_mut(self);
+                        v.push(item);
+                    }
+                    self.path.pop();
+                    idx += 1;
+                }
+                v.truncate(idx);
+                return;
+            }
+            // Non-scalar / nested element list with existing elements: decode
+            // into a fresh Vec so any error (including StrictDecoding issues)
+            // leaves `v` untouched.
+            let saved_violations = self.strict_violations;
+            let mut tmp = Vec::new();
+            let mut first = true;
+            while self.next_elem(&mut first) {
+                if !self.charge(core::mem::size_of::<T>()) {
+                    return;
+                }
+                let mut item = T::default();
+                self.path.push(Seg::Index(tmp.len()));
+                item.accept_mut(self);
+                self.path.pop();
+                if !self.ok() {
+                    return;
+                }
+                tmp.push(item);
+            }
+            let strict_clean = self.validation != FieldValidation::Strict
+                || self.strict_violations == saved_violations;
+            if self.ok() && self.expect_enclosing_delimiter() && strict_clean {
+                *v = tmp;
+            }
+            return;
+        }
+        // Initially empty `v`: decode directly (preserving any pre-allocated
+        // Vec capacity) and clear back to empty on any error (including
+        // StrictDecoding issues).
+        let saved_violations = self.strict_violations;
         let mut first = true;
         while self.next_elem(&mut first) {
             if !self.charge(core::mem::size_of::<T>()) {
+                v.clear();
                 return;
             }
             let mut item = T::default();
-            self.path.push(Seg::Index(tmp.len()));
+            self.path.push(Seg::Index(v.len()));
             item.accept_mut(self);
             self.path.pop();
             if !self.ok() {
+                v.clear();
                 return;
             }
-            tmp.push(item);
+            v.push(item);
         }
-        if self.ok() && self.expect_enclosing_delimiter() {
-            *v = tmp;
+        let strict_clean = self.validation != FieldValidation::Strict
+            || self.strict_violations == saved_violations;
+        if !self.ok() || !self.expect_enclosing_delimiter() || !strict_clean {
+            v.clear();
         }
     }
     fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
@@ -2007,6 +2369,49 @@ impl ValueVisitorMut for Reader<'_> {
 }
 
 impl Reader<'_> {
+    /// Zero-alloc validation of a single scalar or `String` array element,
+    /// recording the exact same type/syntax/delimiter error as decoding.
+    fn validate_simple_elem(&mut self, kind: SimpleElemKind) {
+        match kind {
+            SimpleElemKind::Bool => {
+                let mut dummy = false;
+                self.bool(&mut dummy);
+            }
+            SimpleElemKind::I32 => {
+                let mut dummy = 0_i32;
+                self.i32(&mut dummy);
+            }
+            SimpleElemKind::I64 => {
+                let mut dummy = 0_i64;
+                self.i64(&mut dummy);
+            }
+            SimpleElemKind::U32 => {
+                let mut dummy = 0_u32;
+                self.u32(&mut dummy);
+            }
+            SimpleElemKind::U64 => {
+                let mut dummy = 0_u64;
+                self.u64(&mut dummy);
+            }
+            SimpleElemKind::F64 => {
+                let mut dummy = 0.0_f64;
+                self.f64(&mut dummy);
+            }
+            SimpleElemKind::String => {
+                if self.take_null() {
+                    let _ = self.expect_enclosing_delimiter();
+                } else if self.peek() != Some(b'"') {
+                    self.type_error("string");
+                } else if let Some(end) = scan_string(self.s, self.i) {
+                    self.i = end;
+                    let _ = self.expect_enclosing_delimiter();
+                } else {
+                    self.syntax("invalid string literal");
+                }
+            }
+        }
+    }
+
     /// Charges one decoded element against the amplification budget;
     /// `false` (and the error recorded) once it is exhausted.
     #[inline]

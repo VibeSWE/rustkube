@@ -33,6 +33,21 @@
 //!   [`storage::AttachDetachController`] (CSI `VolumeAttachment`s, safe
 //!   detach, `volumesAttached`, CSINode limits), sharing `rk-volume-binding`
 //!   with the scheduler's `VolumeBinding` plugin.
+//! * **[`workloads`] (Phase 2, on by default):**
+//!   [`workloads::DaemonSetController`] (selector / affinity / taint
+//!   placement, RollingUpdate `maxSurge`/`maxUnavailable`, OnDelete),
+//!   [`workloads::StatefulSetController`] (OrderedReady / Parallel,
+//!   stable identity, claim templates + retention policy, partitioned
+//!   RollingUpdate, OnDelete), [`workloads::JobController`] (NonIndexed /
+//!   Indexed, backoff, pod failure policy, suspend, deadline, TTL after
+//!   finished), [`workloads::DisruptionController`] (PodDisruptionBudget
+//!   status) and [`workloads::NodeLifecycleController`] (grace periods,
+//!   condition taints, zone-rate-limited NoExecute tainting, taint
+//!   eviction), all sharing `ControllerRevision` history and a
+//!   [`workloads::DeadlineTimer`] on the injected runtime clock.
+//! * **[`csr`] (agent join):** `certificates.k8s.io/v1` kubelet CSR
+//!   auto-approver (`nodeclient` / `selfnodeclient` policy) and cluster-CA
+//!   signer for `kube-apiserver-client-kubelet` / `kubelet-serving`.
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
@@ -49,7 +64,9 @@
     )
 )]
 
+pub mod csr;
 pub mod deployment;
+pub mod discovery;
 pub mod endpointslice;
 pub mod gc;
 mod gc_monitor;
@@ -63,6 +80,7 @@ pub mod serviceaccount;
 pub mod sink;
 pub mod storage;
 pub mod util;
+pub mod workloads;
 
 pub use deployment::DeploymentController;
 pub use endpointslice::EndpointSliceController;
@@ -72,7 +90,9 @@ pub use manager::{
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
-pub use registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
+pub use registry::{
+    DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
+};
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
@@ -82,4 +102,4 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
-pub use util::ControllerContext;
+pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};

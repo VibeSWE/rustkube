@@ -4,13 +4,20 @@
 //! `ServiceAccount`, `DefaultTolerationSeconds`, `TaintNodesByCondition`,
 //! `Priority`, `LimitRanger`, `NodeRestriction`, `BuiltinDefaulting`),
 //! 2-phase chain ordering, HTTP `Status` error fidelity, and `proptest`
-//! idempotence / panic-freedom invariants.
+//! idempotence / panic-freedom invariants, plus [`policy`]: dynamic
+//! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
+//! webhook configuration validation and the AdmissionReview codec).
 
 #![allow(
     clippy::unwrap_used,
     clippy::too_many_lines,
     clippy::cognitive_complexity
 )]
+
+#[path = "suite/cert_and_ingress.rs"]
+mod cert_and_ingress;
+#[path = "suite/policy.rs"]
+mod policy;
 
 use std::collections::BTreeMap;
 
@@ -709,23 +716,29 @@ fn taint_nodes_by_condition_adds_not_ready_taint_idempotently() {
     assert_eq!(obj, snap);
 }
 
-/// `StorageObjectInUseProtection`: protection finalizers on PVC / PV Create
-/// only (idempotent), opt-in (never part of `AdmissionConfig::all`).
+/// `StorageObjectInUseProtection`: protection finalizers on PVC / PV / VAC
+/// Create only (idempotent), enabled by default in `AdmissionConfig::all`.
 #[test]
 fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
     use rk_admission::plugins::storage_object_in_use_protection::{
-        PLUGIN_NAME, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, finalizer_for,
+        PLUGIN_NAME, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, VAC_PROTECTION_FINALIZER,
+        finalizer_for,
     };
     assert_eq!(
         BuiltinPlugin::StorageObjectInUseProtection.as_str(),
         PLUGIN_NAME
     );
-    assert!(!AdmissionConfig::all().is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
     assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::NodeRestriction));
-    let cfg = AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, true);
-    assert!(cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    let cfg =
+        AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, false);
+    assert!(!cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
     assert!(cfg.is_enabled(BuiltinPlugin::DefaultTolerationSeconds));
     assert_eq!(finalizer_for("storage.k8s.io", "persistentvolumes"), None);
+    assert_eq!(
+        finalizer_for("storage.k8s.io", "volumeattributesclasses"),
+        Some(VAC_PROTECTION_FINALIZER)
+    );
 
     let chain = AdmissionChain::with_config(AdmissionConfig::only(
         BuiltinPlugin::StorageObjectInUseProtection,
@@ -819,7 +832,26 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
         vec![PV_PROTECTION_FINALIZER.to_owned()]
     );
 
-    // Other kinds are untouched; the plugin is off by default.
+    // VolumeAttributesClass gets `kubernetes.io/vac-protection`.
+    let vac_attrs = AdmissionAttributes::new(
+        GroupVersionResource::new("storage.k8s.io", "v1", "volumeattributesclasses"),
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    )
+    .with_name("gold");
+    let mut vac = AdmissionObject::other(ObjectMeta {
+        name: "gold".to_owned(),
+        ..ObjectMeta::default()
+    });
+    chain
+        .admit(&vac_attrs, &mut vac, None, &state)
+        .expect("admit vac");
+    assert_eq!(
+        vac.metadata().finalizers,
+        vec![VAC_PROTECTION_FINALIZER.to_owned()]
+    );
+
+    // Other kinds are untouched; disabling the plugin skips finalizer injection.
     let mut node = AdmissionObject::node(make_node("n", &[]));
     chain
         .admit(
@@ -834,9 +866,11 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
         name: "vol".to_owned(),
         ..ObjectMeta::default()
     });
-    AdmissionChain::new()
-        .admit_mutate(&pv_attrs, &mut off, None, &state)
-        .expect("default chain");
+    AdmissionChain::with_config(
+        AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, false),
+    )
+    .admit_mutate(&pv_attrs, &mut off, None, &state)
+    .expect("disabled chain");
     assert!(off.metadata().finalizers.is_empty());
 }
 
@@ -1743,6 +1777,81 @@ fn node_restriction_token_request_lease_pvc_csinode_resourceslice_csr() {
         chain
             .admit(&csr_attrs, &mut csr_obj, None, &state)
             .expect_err("untyped CSR from node must fail closed")
+            .is_forbidden()
+    );
+}
+
+#[test]
+fn node_restriction_csr_cn_must_match_caller_node() {
+    use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
+    let chain = AdmissionChain::new();
+    let state = FakeClusterState::with_defaults();
+    let node1_id = Identity::node("node-1").expect("valid node identity");
+    let gvr = GroupVersionResource::new("certificates.k8s.io", "v1", "certificatesigningrequests");
+    let csr = |cn_node: &str, signer: &str| {
+        let g = rk_authn::generate_node_client_csr(cn_node).expect("csr");
+        AdmissionObject::CertificateSigningRequest(Box::new(CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: format!("csr-{cn_node}"),
+                ..ObjectMeta::default()
+            },
+            spec: CertificateSigningRequestSpec {
+                request: Some(g.csr_pem.into_bytes()),
+                signer_name: signer.to_owned(),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        }))
+    };
+    let attrs = |name: &str| {
+        AdmissionAttributes::new(gvr.clone(), AdmissionOperation::Create, node1_id.clone())
+            .with_name(name)
+    };
+    let client = rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+    chain
+        .admit(
+            &attrs("csr-node-1"),
+            &mut csr("node-1", client),
+            None,
+            &state,
+        )
+        .expect("node may request its own client certificate");
+    chain
+        .admit(
+            &attrs("csr-node-1"),
+            &mut csr("node-1", rk_authn::SIGNER_KUBELET_SERVING),
+            None,
+            &state,
+        )
+        .expect("node may request its own serving certificate");
+    let err = chain
+        .admit(
+            &attrs("csr-node-2"),
+            &mut csr("node-2", client),
+            None,
+            &state,
+        )
+        .expect_err("forged CN for another node must be forbidden");
+    assert!(err.is_forbidden(), "{err:?}");
+    assert!(err.to_string().contains("CN=system:node:node-1"), "{err}");
+    // A non-kubelet signer is left to the signer's own validation.
+    chain
+        .admit(
+            &attrs("csr-node-2"),
+            &mut csr("node-2", "example.com/custom"),
+            None,
+            &state,
+        )
+        .expect("other signers are not restricted by NodeRestriction");
+    // Garbage request for a kubelet signer: forbidden.
+    let mut bad = csr("node-1", client);
+    if let AdmissionObject::CertificateSigningRequest(c) = &mut bad {
+        c.spec.request = Some(b"garbage".to_vec());
+    }
+    assert!(
+        chain
+            .admit(&attrs("csr-node-1"), &mut bad, None, &state)
+            .expect_err("unparsable request")
             .is_forbidden()
     );
 }

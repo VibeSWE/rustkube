@@ -24,13 +24,16 @@
 //! are unescaped with `~1` -> `/` and `~0` -> `~` in one left-to-right pass
 //! (`~01` -> `~1`), any other `~` sequence (`~2`, a trailing `~`) is a
 //! malformed pointer (RFC 6901 §3), indexes reject leading zeros and signs,
-//! `-` is only valid for `add`, and the whole-document pointer `""` is
-//! supported. Unlike v4, `add` / `replace` / `test` without `value` fail
-//! instead of writing `null`. `test` compares by JSON value (RFC 6902 §4.6:
-//! `1` equals `1.0`, also nested in objects and arrays); the one v4 quirk
-//! kept is that `test` of an absent *object member* against `null` passes,
-//! while an invalid array index (out of range, `-`, malformed) is an error
-//! even against `null`, exactly like v4's `partialArray.get`.
+//! and `-` is only valid for `add`. Matching `evanphx/json-patch.v4`, the
+//! empty root pointer `""` is rejected (422) by `add`, `remove`, `move`, and
+//! `copy` (`findObject` requires a leading `'/'`), accepted by `replace` only
+//! for object or array values, and accepted by `test`. Unlike v4, `add` /
+//! `replace` / `test` without `value` fail instead of writing `null`. `test`
+//! compares by JSON value (RFC 6902 §4.6: `1` equals `1.0`, also nested in
+//! objects and arrays); the one v4 quirk kept is that `test` of an absent
+//! *object member* against `null` passes, while an invalid array index (out of
+//! range, `-`, malformed) is an error even against `null`, exactly like v4's
+//! `partialArray.get`.
 
 use std::borrow::Cow;
 
@@ -366,7 +369,11 @@ fn depth_error(limits: &PatchLimits) -> PatchError {
 }
 
 fn missing(path: &[Key<'_>]) -> PatchError {
-    invalid(format!("doc is missing path: \"/{}\"", path.join("/")))
+    if path.is_empty() {
+        invalid("doc is missing path: \"\"")
+    } else {
+        invalid(format!("doc is missing path: \"/{}\"", path.join("/")))
+    }
 }
 
 /// Walks to the container addressed by `toks`, expanding along the way.
@@ -397,8 +404,9 @@ fn child_mut<'s, 'a>(cur: &'s mut Ov<'a>, tok: &str) -> Option<&'s mut Ov<'a>> {
 
 fn add<'a>(root: &mut Ov<'a>, path: &[Key<'a>], v: Ov<'a>) -> Result<(), PatchError> {
     let Some((last, parent)) = path.split_last() else {
-        *root = v;
-        return Ok(());
+        return Err(invalid(
+            "add operation does not apply: doc is missing path: \"\"",
+        ));
     };
     match container_mut(root, parent)? {
         Ov::Obj(m) => match map_position(m, last) {
@@ -443,6 +451,9 @@ fn remove<'a>(root: &mut Ov<'a>, path: &[Key<'a>]) -> Result<Ov<'a>, PatchError>
 
 fn replace<'a>(root: &mut Ov<'a>, path: &[Key<'a>], v: Ov<'a>) -> Result<(), PatchError> {
     let Some((last, parent)) = path.split_last() else {
+        if !matches!(v.kind(), ValueKind::Object | ValueKind::Array) {
+            return Err(invalid("replace operation value must be object or array"));
+        }
         *root = v;
         return Ok(());
     };
@@ -551,6 +562,16 @@ fn move_op<'a>(
     path: &[Key<'a>],
     limits: &PatchLimits,
 ) -> Result<(), PatchError> {
+    if from.is_empty() {
+        return Err(invalid(
+            "move operation does not apply: doc is missing from path: \"\"",
+        ));
+    }
+    if path.is_empty() {
+        return Err(invalid(
+            "move operation does not apply: doc is missing destination path: \"\"",
+        ));
+    }
     if from == path {
         return get(root, from).map(drop).ok_or_else(|| missing(from));
     }
@@ -572,6 +593,16 @@ fn copy_op<'a>(
     path: &[Key<'a>],
     st: &mut State<'_>,
 ) -> Result<(), PatchError> {
+    if from.is_empty() {
+        return Err(invalid(
+            "copy operation does not apply: doc is missing from path: \"\"",
+        ));
+    }
+    if path.is_empty() {
+        return Err(invalid(
+            "copy operation does not apply: doc is missing destination path: \"\"",
+        ));
+    }
     let src = get(root, from).ok_or_else(|| missing(from))?;
     // Meter the exact encoded size against the remaining budget *before*
     // cloning anything; the walk stops as soon as the budget is exceeded.

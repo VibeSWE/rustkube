@@ -1,0 +1,564 @@
+//! Request matching shared by admission webhooks and admission policies:
+//! upstream `rules.Matcher` (`operations`, `apiGroups`, `apiVersions`,
+//! `resources` with `*` / `<res>/*` / `*/<sub>` subresource forms, `scope`),
+//! `matchPolicy: Equivalent` (served versions only), `namespaceSelector` (namespace labels, the
+//! object itself for `namespaces`, always matching other cluster-scoped
+//! resources), `objectSelector` (new **or** old object labels) and policy
+//! `matchResources` (`resourceRules` + `resourceNames`,
+//! `excludeResourceRules`).
+
+use std::collections::BTreeMap;
+
+use rk_api_admissionregistration::{MatchResources, NamedRuleWithOperations, RuleWithOperations};
+use rk_api_meta::LabelSelector;
+use rk_client_api::Identity;
+use serde_json::Value;
+
+use super::MatchPolicy;
+use crate::object::AdmissionOperation;
+
+/// The request coordinates a dynamic admission hook is matched and
+/// evaluated against (the `AdmissionRequest` of `AdmissionReview`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestAttrs {
+    /// Unique request id (`request.uid`).
+    pub uid: String,
+    /// Resource group (`""` = core).
+    pub group: String,
+    /// Resource version.
+    pub version: String,
+    /// Plural resource.
+    pub resource: String,
+    /// Subresource (`""` when none).
+    pub subresource: String,
+    /// Object kind (e.g. `Pod`).
+    pub kind: String,
+    /// Object name (may be empty on `CREATE` with `generateName`).
+    pub name: String,
+    /// Object namespace (`""` for cluster-scoped requests).
+    pub namespace: String,
+    /// Operation.
+    pub operation: AdmissionOperation,
+    /// Authenticated caller.
+    pub identity: Identity,
+    /// `dryRun=All`.
+    pub dry_run: bool,
+    /// Group / version of `kind` when they differ from the resource's (a
+    /// subresource object such as `autoscaling/v1 Scale` on
+    /// `apps/v1 deployments/scale`); `None`: `group` / `version`.
+    pub kind_gv: Option<(String, String)>,
+    /// Every **served** version of `group` / `resource` (the request
+    /// version included): the only versions `matchPolicy: Equivalent` may
+    /// match a rule at. Empty: the request version only.
+    pub served_versions: Vec<String>,
+    /// The coordinates the request was actually sent with when it is
+    /// presented to a hook at an equivalent version (`requestKind` /
+    /// `requestResource` / `requestSubResource`); `None`: this request.
+    pub original: Option<Box<RequestCoords>>,
+}
+
+/// Group / version / kind and group / version / resource of a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestCoords {
+    /// Kind group.
+    pub kind_group: String,
+    /// Kind version.
+    pub kind_version: String,
+    /// Kind.
+    pub kind: String,
+    /// Resource group.
+    pub group: String,
+    /// Resource version.
+    pub version: String,
+    /// Resource.
+    pub resource: String,
+    /// Subresource.
+    pub subresource: String,
+}
+
+impl RequestAttrs {
+    /// `true` for requests on the `namespaces` resource itself.
+    #[must_use]
+    pub fn is_namespace_resource(&self) -> bool {
+        self.group.is_empty() && self.resource == "namespaces" && self.subresource.is_empty()
+    }
+
+    /// `(group, version)` of [`Self::kind`].
+    #[must_use]
+    pub fn kind_group_version(&self) -> (&str, &str) {
+        match &self.kind_gv {
+            Some((g, v)) => (g, v),
+            None => (&self.group, &self.version),
+        }
+    }
+
+    /// This request's own coordinates.
+    #[must_use]
+    pub fn coords(&self) -> RequestCoords {
+        let (kg, kv) = self.kind_group_version();
+        RequestCoords {
+            kind_group: kg.to_owned(),
+            kind_version: kv.to_owned(),
+            kind: self.kind.clone(),
+            group: self.group.clone(),
+            version: self.version.clone(),
+            resource: self.resource.clone(),
+            subresource: self.subresource.clone(),
+        }
+    }
+
+    /// The coordinates the request was sent with (`requestKind` /
+    /// `requestResource`).
+    #[must_use]
+    pub fn request_coords(&self) -> RequestCoords {
+        self.original
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| self.coords())
+    }
+
+    /// Whether `version` is served for this request's resource.
+    #[must_use]
+    pub fn serves(&self, version: &str) -> bool {
+        version == self.version || self.served_versions.iter().any(|v| v == version)
+    }
+
+    /// This request as presented at the equivalent served `version`
+    /// (`kind` / `resource` at `version`, `requestKind` / `requestResource`
+    /// keeping the original coordinates).
+    #[must_use]
+    pub fn at_version(&self, version: &str) -> Self {
+        let mut out = self.clone();
+        if version == self.version {
+            return out;
+        }
+        out.original = Some(Box::new(self.request_coords()));
+        out.version = version.to_owned();
+        out
+    }
+}
+
+/// Inputs of one match decision.
+#[derive(Clone, Copy, Debug)]
+pub struct MatchInputs<'a> {
+    /// The request.
+    pub req: &'a RequestAttrs,
+    /// The (new) object, if any (`None` on `DELETE`).
+    pub object: Option<&'a Value>,
+    /// The old object, if any (`UPDATE` / `DELETE`).
+    pub old_object: Option<&'a Value>,
+    /// Labels of the request namespace (`None` when cluster-scoped or the
+    /// namespace does not exist).
+    pub namespace_labels: Option<&'a BTreeMap<String, String>>,
+}
+
+/// `metadata.labels` of a JSON object (empty when absent).
+#[must_use]
+pub fn labels_of(obj: &Value) -> BTreeMap<String, String> {
+    obj.get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn any_or(list: &[String], want: &str) -> bool {
+    list.iter().any(|v| v == "*" || v == want)
+}
+
+fn resource_matches(rules: &[String], resource: &str, sub: &str) -> bool {
+    rules.iter().any(|r| {
+        let (res, rsub) = r.split_once('/').unwrap_or((r.as_str(), ""));
+        (res == "*" || res == resource) && (rsub == "*" || rsub == sub)
+    })
+}
+
+fn scope_matches(scope: Option<&str>, req: &RequestAttrs) -> bool {
+    match scope.unwrap_or("*") {
+        "Cluster" => req.namespace.is_empty(),
+        "Namespaced" => !req.namespace.is_empty(),
+        _ => true,
+    }
+}
+
+/// Upstream `rules.Matcher.Matches` at the request version.
+#[must_use]
+pub fn rule_matches(rule: &RuleWithOperations, req: &RequestAttrs) -> bool {
+    rule_matches_at(rule, req, &req.version)
+}
+
+fn rule_matches_at(rule: &RuleWithOperations, req: &RequestAttrs, version: &str) -> bool {
+    let r = &rule.rule;
+    any_or(&rule.operations, req.operation.as_str())
+        && any_or(&r.api_groups, &req.group)
+        && any_or(&r.api_versions, version)
+        && resource_matches(&r.resources, &req.resource, &req.subresource)
+        && scope_matches(r.scope.as_deref(), req)
+}
+
+/// The equivalent **served** version (other than the request's) at which
+/// `rule` matches `req`: the first of the rule's `apiVersions` that the
+/// resource actually serves. An unserved version named by a rule never
+/// matches (so it can neither widen an inclusion nor suppress enforcement
+/// through an exclusion).
+fn equivalent_version<'r>(rule: &'r RuleWithOperations, req: &RequestAttrs) -> Option<&'r str> {
+    rule.rule
+        .api_versions
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v != "*" && *v != req.version && req.serves(v))
+        .find(|v| rule_matches_at(rule, req, v))
+}
+
+/// The version at which `rules` match `req` under `policy`: the request
+/// version for an exact match (preferred), else (`Equivalent`) the first
+/// served equivalent version a rule names; `None` when nothing matches.
+#[must_use]
+pub fn rules_match_version(
+    rules: &[RuleWithOperations],
+    policy: MatchPolicy,
+    req: &RequestAttrs,
+) -> Option<String> {
+    if rules.iter().any(|r| rule_matches(r, req)) {
+        return Some(req.version.clone());
+    }
+    if policy != MatchPolicy::Equivalent {
+        return None;
+    }
+    rules
+        .iter()
+        .find_map(|r| equivalent_version(r, req))
+        .map(str::to_owned)
+}
+
+/// Whether any of `rules` matches `req` under `policy`.
+#[must_use]
+pub fn rules_match(rules: &[RuleWithOperations], policy: MatchPolicy, req: &RequestAttrs) -> bool {
+    rules_match_version(rules, policy, req).is_some()
+}
+
+fn selector(sel: &LabelSelector, labels: &BTreeMap<String, String>) -> Result<bool, String> {
+    sel.matches(labels)
+        .map_err(|e| format!("invalid label selector: {e}"))
+}
+
+/// `namespaceSelector`: `None` / empty matches everything; a `namespaces`
+/// request matches against the namespace object's own labels; any other
+/// cluster-scoped request always matches.
+///
+/// # Errors
+/// An invalid selector.
+pub fn namespace_selector_matches(
+    sel: Option<&LabelSelector>,
+    inp: &MatchInputs<'_>,
+) -> Result<bool, String> {
+    let Some(sel) = sel.filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    if inp.req.is_namespace_resource() {
+        let obj = inp.object.or(inp.old_object);
+        return selector(sel, &obj.map(labels_of).unwrap_or_default());
+    }
+    if inp.req.namespace.is_empty() {
+        return Ok(true);
+    }
+    let empty = BTreeMap::new();
+    selector(sel, inp.namespace_labels.unwrap_or(&empty))
+}
+
+/// `objectSelector`: matches when the new **or** the old object's labels
+/// match (`None` / empty matches everything).
+///
+/// # Errors
+/// An invalid selector.
+pub fn object_selector_matches(
+    sel: Option<&LabelSelector>,
+    inp: &MatchInputs<'_>,
+) -> Result<bool, String> {
+    let Some(sel) = sel.filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    let mut any = false;
+    for obj in [inp.object, inp.old_object].into_iter().flatten() {
+        any = true;
+        if selector(sel, &labels_of(obj))? {
+            return Ok(true);
+        }
+    }
+    if any {
+        Ok(false)
+    } else {
+        selector(sel, &BTreeMap::new())
+    }
+}
+
+fn named_rule_version(
+    r: &NamedRuleWithOperations,
+    policy: MatchPolicy,
+    req: &RequestAttrs,
+) -> Option<String> {
+    let names_ok = r.resource_names.is_empty() || r.resource_names.contains(&req.name);
+    if !names_ok {
+        return None;
+    }
+    rules_match_version(core::slice::from_ref(&r.rule_with_operations), policy, req)
+}
+
+/// Policy / binding `matchResources`. `empty_rules_match_all` is `true` for
+/// a binding (unset `resourceRules` do not constrain) and `false` for a
+/// policy's `matchConstraints` (which must name its resources).
+///
+/// # Errors
+/// An invalid `matchPolicy` or selector.
+pub fn match_resources(
+    mr: &MatchResources,
+    inp: &MatchInputs<'_>,
+    empty_rules_match_all: bool,
+) -> Result<bool, String> {
+    Ok(match_resources_version(mr, inp, empty_rules_match_all)?.is_some())
+}
+
+/// [`match_resources`] returning the version the request matched at (the
+/// request version, or an equivalent served version under `matchPolicy:
+/// Equivalent`); exclusions match at served versions only.
+///
+/// # Errors
+/// An invalid `matchPolicy` or selector.
+pub fn match_resources_version(
+    mr: &MatchResources,
+    inp: &MatchInputs<'_>,
+    empty_rules_match_all: bool,
+) -> Result<Option<String>, String> {
+    let policy = MatchPolicy::parse(mr.match_policy.as_deref())?;
+    if !namespace_selector_matches(mr.namespace_selector.as_deref(), inp)?
+        || !object_selector_matches(mr.object_selector.as_deref(), inp)?
+    {
+        return Ok(None);
+    }
+    let included = if mr.resource_rules.is_empty() {
+        empty_rules_match_all.then(|| inp.req.version.clone())
+    } else {
+        let exact = mr
+            .resource_rules
+            .iter()
+            .find_map(|r| named_rule_version(r, MatchPolicy::Exact, inp.req));
+        exact.or_else(|| {
+            mr.resource_rules
+                .iter()
+                .find_map(|r| named_rule_version(r, policy, inp.req))
+        })
+    };
+    let excluded = mr
+        .exclude_resource_rules
+        .iter()
+        .any(|r| named_rule_version(r, policy, inp.req).is_some());
+    Ok(included.filter(|_| !excluded))
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_api_admissionregistration::Rule;
+    use rk_api_meta::LabelSelectorRequirement;
+    use serde_json::json;
+
+    use super::*;
+
+    fn req(group: &str, version: &str, resource: &str, sub: &str, ns: &str) -> RequestAttrs {
+        RequestAttrs {
+            uid: "u".to_owned(),
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            subresource: sub.to_owned(),
+            kind: "Pod".to_owned(),
+            name: "p".to_owned(),
+            namespace: ns.to_owned(),
+            operation: AdmissionOperation::Create,
+            identity: Identity::new("u"),
+            dry_run: false,
+            kind_gv: None,
+            served_versions: Vec::new(),
+            original: None,
+        }
+    }
+
+    fn rule(ops: &[&str], groups: &[&str], versions: &[&str], res: &[&str]) -> RuleWithOperations {
+        let v = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect();
+        RuleWithOperations {
+            operations: v(ops),
+            rule: Rule {
+                api_groups: v(groups),
+                api_versions: v(versions),
+                resources: v(res),
+                scope: None,
+            },
+        }
+    }
+
+    #[test]
+    fn resource_and_subresource_forms() {
+        let pods = req("", "v1", "pods", "", "default");
+        let status = req("", "v1", "pods", "status", "default");
+        let r = |res: &[&str]| rule(&["*"], &[""], &["v1"], res);
+        assert!(rule_matches(&r(&["pods"]), &pods));
+        assert!(!rule_matches(&r(&["pods"]), &status));
+        assert!(rule_matches(&r(&["pods/*"]), &status));
+        assert!(rule_matches(&r(&["pods/*"]), &pods));
+        assert!(rule_matches(&r(&["*/status"]), &status));
+        assert!(!rule_matches(&r(&["*/status"]), &pods));
+        assert!(rule_matches(&r(&["*"]), &pods));
+        assert!(!rule_matches(&r(&["*"]), &status));
+        assert!(rule_matches(&r(&["*/*"]), &status));
+        let upd = rule(&["UPDATE"], &[""], &["v1"], &["pods"]);
+        assert!(!rule_matches(&upd, &pods));
+    }
+
+    #[test]
+    fn scope_and_equivalent_versions() {
+        let mut r = rule(&["CREATE"], &["apps"], &["v1beta1"], &["deployments"]);
+        let mut d = req("apps", "v1", "deployments", "", "ns");
+        let one = |r: &RuleWithOperations, p, d: &RequestAttrs| {
+            rules_match_version(core::slice::from_ref(r), p, d)
+        };
+        assert_eq!(one(&r, MatchPolicy::Exact, &d), None);
+        // v1beta1 is not served: Equivalent never matches an unserved version.
+        assert_eq!(one(&r, MatchPolicy::Equivalent, &d), None);
+        d.served_versions = vec!["v1".to_owned(), "v1beta1".to_owned()];
+        assert_eq!(
+            one(&r, MatchPolicy::Equivalent, &d).as_deref(),
+            Some("v1beta1")
+        );
+        assert_eq!(one(&r, MatchPolicy::Exact, &d), None);
+        r.rule.scope = Some("Cluster".to_owned());
+        assert_eq!(one(&r, MatchPolicy::Equivalent, &d), None);
+        r.rule.scope = Some("Namespaced".to_owned());
+        assert!(one(&r, MatchPolicy::Equivalent, &d).is_some());
+        // An exact match is preferred.
+        let exact = rule(&["CREATE"], &["apps"], &["v1"], &["deployments"]);
+        assert_eq!(
+            rules_match_version(&[r, exact], MatchPolicy::Equivalent, &d).as_deref(),
+            Some("v1")
+        );
+        let at = d.at_version("v1beta1");
+        assert_eq!(at.version, "v1beta1");
+        assert_eq!(at.request_coords().version, "v1");
+        assert_eq!(
+            at.original.as_deref().map(|c| c.resource.as_str()),
+            Some("deployments")
+        );
+    }
+
+    #[test]
+    fn unserved_exclusions_never_suppress_enforcement() {
+        let r = req("apps", "v1", "deployments", "", "ns");
+        let inp = MatchInputs {
+            req: &r,
+            object: None,
+            old_object: None,
+            namespace_labels: None,
+        };
+        let named = |v: &str| NamedRuleWithOperations {
+            resource_names: Vec::new(),
+            rule_with_operations: rule(&["*"], &["apps"], &[v], &["deployments"]),
+        };
+        let mr = MatchResources {
+            resource_rules: vec![named("v1")],
+            exclude_resource_rules: vec![named("v9")],
+            ..MatchResources::default()
+        };
+        assert_eq!(
+            match_resources_version(&mr, &inp, false)
+                .unwrap()
+                .as_deref(),
+            Some("v1"),
+            "an exclusion naming an unserved version must not suppress enforcement"
+        );
+    }
+
+    #[test]
+    fn selectors() {
+        let r = req("", "v1", "pods", "", "team-a");
+        let obj = json!({"metadata": {"labels": {"app": "web"}}});
+        let old = json!({"metadata": {"labels": {"app": "db"}}});
+        let ns_labels: BTreeMap<String, String> = [("env".to_owned(), "prod".to_owned())]
+            .into_iter()
+            .collect();
+        let inp = MatchInputs {
+            req: &r,
+            object: Some(&obj),
+            old_object: Some(&old),
+            namespace_labels: Some(&ns_labels),
+        };
+        let sel = |k: &str, v: &str| LabelSelector {
+            match_labels: Some([(k.to_owned(), v.to_owned())].into_iter().collect()),
+            ..LabelSelector::default()
+        };
+        assert!(namespace_selector_matches(Some(&sel("env", "prod")), &inp).unwrap());
+        assert!(!namespace_selector_matches(Some(&sel("env", "dev")), &inp).unwrap());
+        assert!(object_selector_matches(Some(&sel("app", "db")), &inp).unwrap());
+        assert!(!object_selector_matches(Some(&sel("app", "x")), &inp).unwrap());
+        let bad = LabelSelector {
+            match_expressions: vec![LabelSelectorRequirement {
+                key: "a".to_owned(),
+                operator: "Bogus".to_owned(),
+                values: Vec::new(),
+            }],
+            ..LabelSelector::default()
+        };
+        assert!(object_selector_matches(Some(&bad), &inp).is_err());
+
+        // A namespaces request matches its own labels; other cluster-scoped
+        // resources always match.
+        let mut nsr = req("", "v1", "namespaces", "", "");
+        nsr.kind = "Namespace".to_owned();
+        let ns_obj = json!({"metadata": {"labels": {"env": "dev"}}});
+        let inp2 = MatchInputs {
+            req: &nsr,
+            object: Some(&ns_obj),
+            old_object: None,
+            namespace_labels: None,
+        };
+        assert!(namespace_selector_matches(Some(&sel("env", "dev")), &inp2).unwrap());
+        let node = req("", "v1", "nodes", "", "");
+        let inp3 = MatchInputs {
+            req: &node,
+            object: None,
+            old_object: None,
+            namespace_labels: None,
+        };
+        assert!(namespace_selector_matches(Some(&sel("env", "dev")), &inp3).unwrap());
+    }
+
+    #[test]
+    fn match_resources_rules_names_and_excludes() {
+        let r = req("apps", "v1", "deployments", "", "ns");
+        let inp = MatchInputs {
+            req: &r,
+            object: None,
+            old_object: None,
+            namespace_labels: None,
+        };
+        let named = |names: &[&str]| NamedRuleWithOperations {
+            resource_names: names.iter().map(|s| (*s).to_owned()).collect(),
+            rule_with_operations: rule(&["*"], &["apps"], &["v1"], &["deployments"]),
+        };
+        let mut mr = MatchResources {
+            resource_rules: vec![named(&[])],
+            ..MatchResources::default()
+        };
+        assert!(match_resources(&mr, &inp, false).unwrap());
+        mr.resource_rules = vec![named(&["other"])];
+        assert!(!match_resources(&mr, &inp, false).unwrap());
+        mr.resource_rules = vec![named(&["p"])];
+        assert!(match_resources(&mr, &inp, false).unwrap());
+        mr.exclude_resource_rules = vec![named(&[])];
+        assert!(!match_resources(&mr, &inp, false).unwrap());
+        let empty = MatchResources::default();
+        assert!(match_resources(&empty, &inp, true).unwrap());
+        assert!(!match_resources(&empty, &inp, false).unwrap());
+    }
+}

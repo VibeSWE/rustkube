@@ -30,6 +30,7 @@ use rk_api_authentication::TokenRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
+use rk_api_node::RuntimeClass;
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
@@ -146,6 +147,7 @@ impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
 impl FakeKind for Lease {}
+impl FakeKind for RuntimeClass {}
 
 type Key = (String, String, String);
 
@@ -1170,7 +1172,10 @@ struct FakeContainer {
 
 #[derive(Debug)]
 struct RtState {
-    sandboxes: BTreeMap<String, (SandboxConfig, bool, u64)>,
+    /// `pod_uid -> (config, ready, created_ns, observed_runtime_handler)`.
+    /// `observed_runtime_handler == None` models a legacy sandbox whose
+    /// handler provenance was never recorded.
+    sandboxes: BTreeMap<String, (SandboxConfig, bool, u64, Option<String>)>,
     containers: BTreeMap<String, FakeContainer>,
     scripts: HashMap<String, ContainerScript>,
     ops: Vec<RuntimeOp>,
@@ -1212,11 +1217,29 @@ struct RtState {
     /// so the next inventory attributes it to the pod again (and reports
     /// zero unreadable markers).
     transient_unreadable_on_remove: HashSet<String>,
+    /// Container IDs whose `logs_drained` stays `Some(false)` after exit until
+    /// [`FakeRuntime::finish_log_drain`] is called (simulates pipe drain lag).
+    hold_log_drain: HashSet<String>,
+    /// Container IDs that simulate a protocol v1 runtime peer (`logs_drained = None`).
+    unknown_log_drain: HashSet<String>,
+    /// Non-default runtime handlers explicitly configured on this fake runtime.
+    supported_handlers: BTreeSet<String>,
+    /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
+    /// another actor) right before that pod's next `create_sandbox` runs.
+    create_races: BTreeMap<String, Option<String>>,
+    /// Remaining injected transient `list_sandboxes` failures.
+    fail_list_sandboxes: u32,
 }
+
+/// Side effect of another actor run when a `create_races` sandbox appears.
+type RaceHook = Box<dyn FnOnce() + Send>;
 
 struct RtInner {
     state: Mutex<RtState>,
     clock: SharedClock,
+    /// Pod UID -> hook run right after that pod's raced sandbox appeared
+    /// (outside the state lock), e.g. the other actor attaching its network.
+    race_hooks: Mutex<HashMap<String, RaceHook>>,
 }
 
 /// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
@@ -1266,6 +1289,8 @@ impl RtInner {
     fn exit(&self, id: &str, code: i32, signal: i32) {
         let now = self.now_ns();
         let mut st = lock(&self.state);
+        let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
         let Some(c) = st.containers.get_mut(id) else {
             return;
         };
@@ -1273,6 +1298,7 @@ impl RtInner {
             return;
         }
         c.info.state = ContainerRunState::Exited;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
         c.info.exit = Some(ContainerExit {
             code,
             signal,
@@ -1319,8 +1345,14 @@ impl FakeRuntime {
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
+                    hold_log_drain: HashSet::new(),
+                    unknown_log_drain: HashSet::new(),
+                    supported_handlers: BTreeSet::new(),
+                    create_races: BTreeMap::new(),
+                    fail_list_sandboxes: 0,
                 }),
                 clock,
+                race_hooks: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -1333,6 +1365,110 @@ impl FakeRuntime {
     /// Fails the next `n` sandbox creations.
     pub fn fail_sandbox_creates(&self, n: u32) {
         lock(&self.inner.state).fail_sandbox = n;
+    }
+
+    /// Fails the next `n` `list_sandboxes` calls (a transient runtime
+    /// observation error).
+    pub fn fail_list_sandboxes(&self, n: u32) {
+        lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// Inserts a Running container out of band (another actor started it in
+    /// an already-existing sandbox): not recorded as a kubelet `create` /
+    /// `start`. Returns its [`crate::runtime::container_id`].
+    #[must_use]
+    pub fn start_container_out_of_band(
+        &self,
+        pod_uid: &str,
+        pod_name: &str,
+        pod_namespace: &str,
+        name: &str,
+        image: &str,
+    ) -> String {
+        let now = self.inner.now_ns();
+        let id = crate::runtime::container_id(pod_uid, name, 0);
+        let cfg = ContainerConfig {
+            pod_uid: pod_uid.to_owned(),
+            pod_name: pod_name.to_owned(),
+            pod_namespace: pod_namespace.to_owned(),
+            name: name.to_owned(),
+            attempt: 0,
+            id: id.clone(),
+            image: FakeImages::image_ref(image),
+            argv: vec!["/bin/entry".to_owned()],
+            working_dir: "/".to_owned(),
+            log_path: format!("/fake/logs/{pod_uid}/{name}-0.log"),
+            ..ContainerConfig::default()
+        };
+        let mut st = lock(&self.inner.state);
+        st.containers.insert(
+            id.clone(),
+            FakeContainer {
+                info: ContainerInfo {
+                    id: id.clone(),
+                    pod_uid: pod_uid.to_owned(),
+                    name: name.to_owned(),
+                    attempt: 0,
+                    state: ContainerRunState::Running,
+                    created_ns: now,
+                    started_ns: now,
+                    exit: None,
+                    logs_drained: Some(false),
+                },
+                cfg,
+                exit_task: None,
+            },
+        );
+        id
+    }
+
+    /// Configures a non-default CRI runtime handler as supported by this fake
+    /// runtime (empty/default handler `""` is always supported).
+    pub fn allow_runtime_handler(&self, handler: impl Into<String>) {
+        lock(&self.inner.state)
+            .supported_handlers
+            .insert(handler.into());
+    }
+
+    /// Stored [`SandboxConfig`] for `pod_uid`, if created.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|(cfg, _, _, _)| cfg.clone())
+    }
+
+    /// Overrides the observed runtime handler provenance reported by
+    /// `list_sandboxes` for `pod_uid` (`None` simulates a legacy sandbox
+    /// created before handler provenance was recorded).
+    pub fn set_sandbox_handler_provenance(&self, pod_uid: &str, handler: Option<String>) {
+        if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
+            sb.3 = handler;
+        }
+    }
+
+    /// Models a race: right before `pod_uid`'s NEXT `create_sandbox` runs, a
+    /// Ready sandbox for that UID appears with observed handler provenance
+    /// `handler` (`None` = legacy, unknown). The idempotent create then
+    /// succeeds WITHOUT replacing it (recorded as `race_sandbox <uid>`).
+    pub fn race_sandbox_on_next_create(&self, pod_uid: &str, handler: Option<String>) {
+        lock(&self.inner.state)
+            .create_races
+            .insert(pod_uid.to_owned(), handler);
+    }
+
+    /// [`Self::race_sandbox_on_next_create`], and the racing actor also runs
+    /// `hook` right after its sandbox appeared (e.g. attaches the pod network
+    /// via [`FakeNetwork::attach_out_of_band`]).
+    pub fn race_sandbox_on_next_create_then(
+        &self,
+        pod_uid: &str,
+        handler: Option<String>,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        lock(&self.inner.race_hooks).insert(pod_uid.to_owned(), Box::new(hook));
+        self.race_sandbox_on_next_create(pod_uid, handler);
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`.
@@ -1552,6 +1688,40 @@ impl FakeRuntime {
         self.inner.exit(id, code, 0);
     }
 
+    /// Causes `id` to report `logs_drained = Some(false)` after exiting until
+    /// [`Self::finish_log_drain`] is called (simulates runtime pipe drain after exit).
+    pub fn hold_log_drain(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        st.unknown_log_drain.remove(id);
+        st.hold_log_drain.insert(id.to_owned());
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.logs_drained = Some(false);
+        }
+    }
+
+    /// Causes `id` to report `logs_drained = None` (simulating a protocol v1 runtime peer
+    /// that does not transmit pipe-drain completion).
+    pub fn set_unknown_log_drain(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        st.hold_log_drain.remove(id);
+        st.unknown_log_drain.insert(id.to_owned());
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.logs_drained = None;
+        }
+    }
+
+    /// Marks `id`'s output pipes fully drained (sets `logs_drained = Some(true)` if exited).
+    pub fn finish_log_drain(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        st.hold_log_drain.remove(id);
+        st.unknown_log_drain.remove(id);
+        if let Some(c) = st.containers.get_mut(id) {
+            if c.info.state == ContainerRunState::Exited {
+                c.info.logs_drained = Some(true);
+            }
+        }
+    }
+
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -1568,15 +1738,39 @@ impl PodRuntime for FakeRuntime {
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
+        if let Some(handler) = st.create_races.remove(&cfg.pod_uid) {
+            RtInner::op(&mut st, format!("race_sandbox {}", cfg.pod_uid));
+            let mut raced = cfg.clone();
+            raced.runtime_handler = handler.clone().unwrap_or_default();
+            st.sandboxes
+                .entry(cfg.pod_uid.clone())
+                .or_insert((raced, true, now, handler));
+            let hook = lock(&self.inner.race_hooks).remove(&cfg.pod_uid);
+            if let Some(hook) = hook {
+                drop(st);
+                hook();
+                st = lock(&self.inner.state);
+            }
+        }
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
+        } else if !cfg.runtime_handler.is_empty()
+            && !st.supported_handlers.contains(&cfg.runtime_handler)
+        {
+            Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "runtime handler {:?} is not supported by this runtime",
+                    cfg.runtime_handler
+                ),
+            ))
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .and_modify(|s| s.1 = true)
-                .or_insert_with(|| (cfg.clone(), true, now));
+                .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
             Ok(())
         };
         drop(st);
@@ -1655,21 +1849,26 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
-        let st = lock(&self.inner.state);
+        let mut st = lock(&self.inner.state);
         let out = if st.wedged {
             None
         } else if st.unhealthy {
             Some(Err(rt_err("runtime is down")))
+        } else if st.fail_list_sandboxes > 0 {
+            st.fail_list_sandboxes -= 1;
+            RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
+            Some(Err(rt_err("injected list_sandboxes failure")))
         } else {
             Some(Ok(st
                 .sandboxes
                 .values()
-                .map(|(cfg, ready_, created)| SandboxInfo {
+                .map(|(cfg, ready_, created, handler)| SandboxInfo {
                     pod_uid: cfg.pod_uid.clone(),
                     name: cfg.name.clone(),
                     namespace: cfg.namespace.clone(),
                     ready: *ready_,
                     created_ns: *created,
+                    runtime_handler: handler.clone(),
                 })
                 .collect()))
         };
@@ -1710,6 +1909,7 @@ impl PodRuntime for FakeRuntime {
                         created_ns: now,
                         started_ns: 0,
                         exit: None,
+                        logs_drained: Some(false),
                     },
                     cfg: cfg.clone(),
                     exit_task: None,
@@ -2272,11 +2472,14 @@ impl VolumeManager for FakeVolumes {
     }
 }
 
-/// Fake [`PodNetwork`] (`10.88.0.N/16`).
+/// Fake [`PodNetwork`] (`10.88.0.N/16`, or host addresses of an IPv4 pod
+/// CIDR set by [`FakeNetwork::with_pod_cidr`]).
 #[derive(Debug, Default)]
 pub struct FakeNetwork {
     attached: Mutex<BTreeMap<String, PodIps>>,
     next: Mutex<u32>,
+    /// `(network, host mask)` of the IPv4 pod CIDR, if any.
+    pod_cidr: Option<(u32, u32)>,
     fail_setups: Mutex<u32>,
     fail_teardowns: Mutex<u32>,
     not_ready: Mutex<bool>,
@@ -2295,6 +2498,33 @@ pub struct FakeNetwork {
 }
 
 impl FakeNetwork {
+    /// Allocates pod IPs from the IPv4 `cidr` (`a.b.c.d/len`, `len <= 30`)
+    /// instead of `10.88.0.0/16`, so fake workers with distinct
+    /// `spec.podCIDR`s never hand out the same Pod IP. An unparseable or
+    /// IPv6 CIDR keeps the default range.
+    #[must_use]
+    pub fn with_pod_cidr(mut self, cidr: &str) -> Self {
+        self.pod_cidr = cidr.split_once('/').and_then(|(ip, len)| {
+            let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+            let len: u32 = len.parse().ok().filter(|l| *l <= 30)?;
+            let host = u32::MAX.checked_shr(len).unwrap_or(0);
+            Some((u32::from(ip) & !host, host))
+        });
+        self
+    }
+
+    fn ip_for(&self, n: u32) -> String {
+        match self.pod_cidr {
+            // Skip the network (.0) and gateway (.1) addresses; wrap within
+            // the usable host range.
+            Some((net, host)) => {
+                let usable = host.saturating_sub(2).max(1);
+                std::net::Ipv4Addr::from(net | (n.saturating_sub(1) % usable + 2)).to_string()
+            }
+            None => format!("10.88.{}.{}", (n / 250) % 250, n % 250 + 2),
+        }
+    }
+
     /// Also records every `ADD` / `DEL` in `rt`'s op log as
     /// `cni_add <uid>` / `cni_del <uid> sandbox=<live|stopped|gone>`
     /// (the runtime sandbox state at the time of the call), for ordering
@@ -2342,6 +2572,24 @@ impl FakeNetwork {
     /// Default-network readiness reported by [`PodNetwork::ready`].
     pub fn set_ready(&self, ready_: bool) {
         *lock(&self.not_ready) = !ready_;
+    }
+
+    /// Attaches `pod_uid` out of band (another actor ran `ADD`): not
+    /// recorded as a kubelet `setup` / `cni_add`.
+    pub fn attach_out_of_band(&self, pod_uid: &str) {
+        let mut n = lock(&self.next);
+        *n += 1;
+        let ips = PodIps {
+            ips: vec![self.ip_for(*n)],
+        };
+        drop(n);
+        lock(&self.attached).insert(pod_uid.to_owned(), ips);
+    }
+
+    /// Current IPs attached to `pod_uid`, if any.
+    #[must_use]
+    pub fn ips(&self, pod_uid: &str) -> Option<Vec<String>> {
+        lock(&self.attached).get(pod_uid).map(|p| p.ips.clone())
     }
 
     /// Forgets `pod_uid`'s attachment out of band (e.g. CNI state wiped).
@@ -2425,7 +2673,7 @@ impl PodNetwork for FakeNetwork {
                 let mut n = lock(&self.next);
                 *n += 1;
                 let ips = PodIps {
-                    ips: vec![format!("10.88.{}.{}", (*n / 250) % 250, *n % 250 + 2)],
+                    ips: vec![self.ip_for(*n)],
                 };
                 a.insert(att.pod_uid.clone(), ips.clone());
                 ips

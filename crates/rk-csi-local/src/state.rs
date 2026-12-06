@@ -1,0 +1,1004 @@
+//! Durable per-volume / per-snapshot records (`<state>/volumes/<id>.json`,
+//! `<state>/snapshots/<id>.json`).
+//!
+//! Every mutating controller operation persists an *intent* record
+//! ([`Phase::Creating`] / [`Phase::Deleting`]) before touching storage and
+//! the final record after, with `write tmp → fsync → rename → fsync dir`
+//! (every step's error is propagated: a record is only reported durable
+//! once the directory entry is). A `Creating` intent only authorizes
+//! cleanup once it carries the identity of the directory / subvolume the
+//! operation itself created ([`VolumeRecord::identity`] /
+//! [`SnapshotRecord::identity`] non-zero): a pre-existing directory at the
+//! destination is never adopted into an intent and never deleted.
+//! [`crate::LocalDriver::open`] replays intents after a crash: half-created
+//! volumes are rolled back (the CO retries `CreateVolume` idempotently),
+//! half-deleted ones are finished, adopted `rancher.io/local-path`
+//! directories and their recorded identities / quotas survive.
+//!
+//! Besides volumes and snapshots the store keeps the node's active
+//! publications (`publications.json`, so `DeleteVolume` keeps refusing a
+//! published volume across driver restarts and teardown only ever touches
+//! what this driver published), `Retain`-deleted adopted directories
+//! (`retained/`, never re-adopted by the start-up scan), quarantined
+//! records (`quarantine/`, records that fail validation are moved aside
+//! and never acted upon) and durable conflict records (`conflicts/`,
+//! [`ConflictRecord`]: written and `fsync`ed *before* conflicting records
+//! are quarantined, consulted by every later recovery and adoption until
+//! an operator removes them).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rk_csi_node::Status;
+use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
+use rk_mount::rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+
+use crate::confine::{InodeId, TargetRootIdentity};
+use crate::error;
+use crate::storage::CloneMethod;
+
+/// Lifecycle phase of a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    /// Intent: storage is being created (rolled back on recovery).
+    Creating,
+    /// Usable.
+    Ready,
+    /// Intent: storage is being deleted (finished on recovery).
+    Deleting,
+}
+
+/// Where a volume's data came from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Origin {
+    /// Created by this driver under its storage root.
+    Provisioned,
+    /// An existing `rancher.io/local-path` directory adopted in place.
+    #[serde(rename_all = "camelCase")]
+    LocalPath {
+        /// The configured local-path base root the directory lives under.
+        root: PathBuf,
+        /// Namespace parsed from the directory name (if any).
+        namespace: String,
+        /// PVC name parsed from the directory name (if any).
+        pvc_name: String,
+    },
+}
+
+impl Origin {
+    /// Whether the data was adopted rather than provisioned.
+    #[must_use]
+    pub fn is_adopted(&self) -> bool {
+        matches!(self, Self::LocalPath { .. })
+    }
+
+    /// `provisioned` / `local-path`.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Provisioned => "provisioned",
+            Self::LocalPath { .. } => "local-path",
+        }
+    }
+}
+
+/// What a volume was pre-populated from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "id")]
+pub enum SourceRef {
+    /// Restored from a snapshot.
+    Snapshot(String),
+    /// Cloned from a volume.
+    Volume(String),
+}
+
+/// A volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeRecord {
+    /// Volume id (`volumeHandle`); equals the CO `name` for provisioned
+    /// volumes and the PV name for adopted ones.
+    pub id: String,
+    /// Absolute data directory.
+    pub path: PathBuf,
+    /// btrfs subvolume (else a plain directory).
+    pub subvolume: bool,
+    /// Provenance.
+    pub origin: Origin,
+    /// Provisioned capacity (`0` = unlimited / unknown).
+    pub capacity_bytes: u64,
+    /// Whether `capacity_bytes` is applied as a kernel qgroup limit.
+    pub quota_enforced: bool,
+    /// Pre-population source.
+    pub source: Option<SourceRef>,
+    /// `(st_dev, st_ino)` of the data directory when created / adopted
+    /// (zero while a `Creating` intent has not created anything yet).
+    pub identity: InodeId,
+    /// `statvfs.f_fsid` of the data directory: with `identity.ino` the
+    /// reboot-stable identity ([`InodeId::matches_persistent`]).
+    #[serde(default)]
+    pub fsid: u64,
+    /// Phase.
+    pub phase: Phase,
+    /// Unix seconds at creation / adoption.
+    pub created_unix: i64,
+    /// Private staging directory of a `Creating` intent (a
+    /// `.rk-new-v-<nonce>` sibling of [`Self::path`]), persisted *before*
+    /// it is created. The storage is created as `<staging>/d`, its exact
+    /// identity persisted, and only then renamed to [`Self::path`]
+    /// (`RENAME_NOREPLACE`): the final name is never occupied by storage
+    /// whose identity is not durable yet. Recovery / rollback remove the
+    /// staged or final entry only if it is that recorded identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
+    /// btrfs subvolume UUID of the data directory (subvolumes only, read
+    /// with `BTRFS_IOC_GET_SUBVOL_INFO` through the pinned fd): with
+    /// [`Self::fsid`] the persistent identity every stage / publish
+    /// re-verifies on the opened fd — a replacement subvolume can reproduce
+    /// `(st_dev, st_ino)` (always inode 256, reused anonymous devices) but
+    /// never the UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subvol_uuid: Option<String>,
+}
+
+impl VolumeRecord {
+    /// Whether this record proves the driver created its directory (a
+    /// `Creating` intent without an identity never authorizes deletion).
+    #[must_use]
+    pub fn owns_storage(&self) -> bool {
+        self.identity != InodeId::default()
+    }
+}
+
+/// Deterministic tombstone name of a record of `kind` (`v` / `s`) with id
+/// `id` (`.`-prefixed: never a valid id, never parsed as a local-path
+/// directory). The same name keys the record's private trash slot, so an
+/// interrupted removal is always found again by the record's replay.
+#[must_use]
+pub fn tombstone_name(kind: char, id: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(".rk-del-{kind}-{h:016x}")
+}
+
+/// Whether `name` is a staging directory name this driver generates for
+/// records of `kind` (`v` volume, `s` snapshot): `.rk-new-<kind>-` followed
+/// by 16 lowercase hex digits.
+#[must_use]
+pub fn valid_staging_name(kind: char, name: &str) -> bool {
+    let mut prefix = String::from(".rk-new-");
+    prefix.push(kind);
+    prefix.push('-');
+    name.strip_prefix(prefix.as_str()).is_some_and(|h| {
+        h.len() == 16
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRecord {
+    /// Snapshot id (the CO `name`).
+    pub id: String,
+    /// Source volume id.
+    pub source_volume_id: String,
+    /// Absolute snapshot directory.
+    pub path: PathBuf,
+    /// btrfs subvolume (read-only) or a plain directory tree. Recorded in
+    /// the `Creating` intent already (the *intended* storage type), so a
+    /// rollback of a half-created read-only subvolume uses `btrfs
+    /// subvolume delete` instead of failing with `EROFS`.
+    pub subvolume: bool,
+    /// How the copy was cut.
+    pub method: CloneMethod,
+    /// Bytes referenced at creation.
+    pub size_bytes: u64,
+    /// Unix seconds at creation.
+    pub created_unix: i64,
+    /// Nanoseconds within `created_unix`.
+    pub created_nanos: i32,
+    /// Phase.
+    pub phase: Phase,
+    /// `(st_dev, st_ino)` of the snapshot directory this driver created
+    /// (zero until created: such an intent never authorizes deletion).
+    #[serde(default)]
+    pub identity: InodeId,
+    /// `statvfs.f_fsid` of the snapshot directory (on btrfs: the
+    /// filesystem UUID folded with the snapshot's subvolume id).
+    #[serde(default)]
+    pub fsid: u64,
+    /// Private staging directory of a `Creating` intent (`.rk-new-s-<nonce>`
+    /// in `snapshots/`), as [`VolumeRecord::staging`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
+    /// btrfs subvolume UUID of a subvolume snapshot (read with
+    /// `BTRFS_IOC_GET_SUBVOL_INFO` through the pinned staging fd and
+    /// persisted together with [`Self::identity`]), as
+    /// [`VolumeRecord::subvol_uuid`]: after a remount btrfs can reuse a
+    /// deleted snapshot's root object id, so a replacement subvolume
+    /// reproduces `(fsid, ino)` exactly — never the UUID. `DeleteSnapshot`,
+    /// crash replay (live entry, tombstone, trash slot) and restores verify
+    /// it on the pinned fd. A subvolume snapshot recorded without one
+    /// (legacy) is refused by all of them and never backfilled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subvol_uuid: Option<String>,
+}
+
+impl SnapshotRecord {
+    /// Whether this record proves the driver created its directory.
+    #[must_use]
+    pub fn owns_storage(&self) -> bool {
+        self.identity != InodeId::default()
+    }
+}
+
+/// Stage (global staging path) or publish (pod target path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PublicationKind {
+    /// `NodeStageVolume`.
+    Stage,
+    /// `NodePublishVolume`.
+    Publish,
+}
+
+/// One node publication made by this driver: the proof of ownership that
+/// `NodeUnstageVolume` / `NodeUnpublishVolume` check before touching a
+/// target, and that `DeleteVolume` consults (across restarts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationRecord {
+    /// Published volume.
+    pub volume_id: String,
+    /// Canonical target / staging path.
+    pub target: PathBuf,
+    /// Stage or publish.
+    pub kind: PublicationKind,
+    /// Kernel read-only bind.
+    pub readonly: bool,
+    /// Symlink (else bind mount); a symlink publication points at
+    /// [`Self::source`].
+    pub symlink: bool,
+    /// Volume directory the publication resolves to.
+    pub source: PathBuf,
+    /// `(st_dev, st_ino)` of the volume directory at publication time
+    /// (refreshed by recovery after a reboot / remount changed `st_dev`).
+    pub identity: InodeId,
+    /// btrfs subvolume UUID of the volume ([`VolumeRecord::subvol_uuid`],
+    /// copied at publication time and by recovery onto every retained
+    /// record): teardown only detaches a mount root that is this very
+    /// subvolume — another subvolume can reproduce `(st_dev, st_ino = 256)`
+    /// after a remount, never the UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subvol_uuid: Option<String>,
+    /// Directory and mount identity of the allowed target root the target
+    /// was resolved beneath, captured at publication time through the
+    /// pinned root fd. Recovery only accepts a target as gone, and
+    /// `NodeUnpublishVolume` / `NodeUnstageVolume` only tear it down, after
+    /// the reopened root is proven to be this one
+    /// ([`TargetRootIdentity::proves`]): a foreign mount covering the root
+    /// itself would otherwise show the target missing or empty while the
+    /// publication is still attached underneath. `None` (a record written
+    /// before this field existed) never proves the root: such a record is
+    /// kept (inconclusive) and its teardown fails `FAILED_PRECONDITION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root_identity: Option<TargetRootIdentity>,
+    /// Directory and mount identity of the target's **parent directory**,
+    /// captured at publication time through the pinned parent fd (same
+    /// type and [`TargetRootIdentity::proves`] / reboot-refresh rules as
+    /// [`Self::target_root_identity`]). If the parent is renamed away and
+    /// a fresh directory is created at its path, the target looks missing
+    /// while the bind mount is still attached inside the renamed
+    /// directory: recovery, `NodePublishVolume` retries and
+    /// `NodeUnpublishVolume` / `NodeUnstageVolume` therefore only trust the
+    /// reopened parent when it proves to be this one. A missing parent, a
+    /// different one, or `None` (a record written before this field
+    /// existed) keeps the record (inconclusive / `FAILED_PRECONDITION`) and
+    /// `DeleteVolume` blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_parent_identity: Option<TargetRootIdentity>,
+    /// Every (normalized) target path the CO was accepted under for this
+    /// publication — the first request and each retry's spelling (e.g. the
+    /// canonical path, or a retry through a symlinked root) — as opposed to
+    /// the canonical [`Self::target`] they resolved to. An alias is never
+    /// overwritten or dropped while the record lives. Beneath an allowed
+    /// target root that is a symlink, retargeting the root makes the same
+    /// request path resolve to a different canonical path: a stage /
+    /// publish / teardown request for **any** of these paths that now
+    /// resolves elsewhere fails `FAILED_PRECONDITION` (record kept) before
+    /// any record keyed by the new canonical path is accepted.
+    ///
+    /// Only a complete set ([`Self::requested_target_paths_complete`])
+    /// lists every request path; a legacy record's (possibly empty,
+    /// possibly backfilled) set does not. Loads the R10 single-path
+    /// `requestedTargetPath` too.
+    #[serde(
+        default,
+        alias = "requestedTargetPath",
+        deserialize_with = "one_or_many_paths",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub requested_target_paths: BTreeSet<PathBuf>,
+    /// `true` only for a record created by this driver, which tracked
+    /// every request alias in [`Self::requested_target_paths`] from birth.
+    /// A legacy record (written before this field existed — no aliases, or
+    /// the R10 single-path `requestedTargetPath`) loads `false`, and stays
+    /// `false` across retries, alias backfills, recovery refreshes and
+    /// restarts (Astra R12 P1): a backfilled alias such as the canonical
+    /// spelling never proves the original request path is among them, so
+    /// its association with request paths keeps being resolved by
+    /// root-relative suffix, failing closed.
+    #[serde(default)]
+    pub requested_target_paths_complete: bool,
+}
+
+/// [`PublicationRecord::requested_target_paths`]: a set, or the single
+/// path (or `null`) an R10 record stored as `requestedTargetPath`.
+fn one_or_many_paths<'de, D>(d: D) -> Result<BTreeSet<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(PathBuf),
+        Many(BTreeSet<PathBuf>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => BTreeSet::new(),
+        Some(OneOrMany::One(p)) => BTreeSet::from([p]),
+        Some(OneOrMany::Many(s)) => s,
+    })
+}
+
+/// An adopted directory released with `AdoptedDeletePolicy::Retain`: the
+/// start-up scan never re-adopts it (explicit adoption clears the marker).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetainedRecord {
+    /// The released volume id.
+    pub id: String,
+    /// The retained directory.
+    pub path: PathBuf,
+    /// Its identity at release.
+    pub identity: InodeId,
+    /// Unix seconds at release.
+    pub released_unix: i64,
+}
+
+/// One identity claimed by a conflicting record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedIdentity {
+    /// `(st_dev, st_ino)` the record carried.
+    pub identity: InodeId,
+    /// Its `statvfs.f_fsid` (`0`: unknown).
+    pub fsid: u64,
+}
+
+/// A durable record of volume records that contradicted each other at
+/// start-up (same / nested directory, same inode): persisted and
+/// `fsync`ed *before* any of them is moved to `quarantine/`, so a crash
+/// mid-quarantine can never leave a lone record (say, a Delete-policy
+/// `Deleting` intent) to be replayed against the shared data. While the
+/// file exists, recovery quarantines every record it covers (never
+/// replaying it) and no adoption — start-up scan, node `volume_context`,
+/// `CreateVolume` parameters or explicit — takes a covered directory.
+/// An operator resolves the conflict and removes the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictRecord {
+    /// Every involved volume id.
+    pub volume_ids: Vec<String>,
+    /// Every involved data directory.
+    pub paths: Vec<PathBuf>,
+    /// Every non-zero identity the involved records carried.
+    pub identities: Vec<ClaimedIdentity>,
+    /// Why, per conflicting record.
+    pub reasons: Vec<String>,
+    /// Unix seconds when recorded.
+    pub created_unix: i64,
+}
+
+impl ConflictRecord {
+    /// Whether a persisted volume record is covered (its id is involved, or
+    /// its directory overlaps an involved one): recovery must quarantine
+    /// it instead of replaying it.
+    #[must_use]
+    pub fn covers_record(&self, rec: &VolumeRecord) -> bool {
+        self.volume_ids.contains(&rec.id)
+            || self
+                .paths
+                .iter()
+                .any(|p| crate::confine::overlaps(p, &rec.path))
+    }
+
+    /// Whether creating volume `id` (provisioned at `path`) would touch
+    /// covered state: an involved id or an overlapping directory.
+    #[must_use]
+    pub fn covers_create(&self, id: &str, path: &Path) -> bool {
+        self.volume_ids.iter().any(|v| v.as_str() == id)
+            || self.paths.iter().any(|p| crate::confine::overlaps(p, path))
+    }
+
+    /// Whether adopting directory `canon` (identity `identity` / `fsid`)
+    /// as volume `id` would take covered data: an involved id, an
+    /// overlapping directory, or the same inode (persistent identity).
+    #[must_use]
+    pub fn covers_adoption(&self, id: &str, canon: &Path, identity: InodeId, fsid: u64) -> bool {
+        self.volume_ids.iter().any(|v| v.as_str() == id)
+            || self
+                .paths
+                .iter()
+                .any(|p| crate::confine::overlaps(p, canon))
+            || self
+                .identities
+                .iter()
+                .any(|c| identity.matches_persistent(fsid, c.identity, c.fsid))
+    }
+}
+
+/// The on-disk record store.
+#[derive(Debug)]
+pub struct StateStore {
+    dir: PathBuf,
+    volumes: PathBuf,
+    snapshots: PathBuf,
+    retained: PathBuf,
+    quarantine: PathBuf,
+    conflicts: PathBuf,
+}
+
+/// Everything loaded from a store.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// Volume records with the file each was read from.
+    pub volumes: Vec<(PathBuf, VolumeRecord)>,
+    /// Snapshot records with the file each was read from.
+    pub snapshots: Vec<(PathBuf, SnapshotRecord)>,
+    /// Unreadable / corrupt record files (left in place for an operator).
+    pub corrupt: Vec<(PathBuf, String)>,
+}
+
+/// `fsync` of a directory (durable renames / creates / unlinks).
+///
+/// # Errors
+/// Open / `fsync` failures (never discarded: a rename is not durable
+/// until its directory is).
+pub fn sync_dir(dir: &Path) -> Result<(), Status> {
+    std::fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| error::io(&format!("fsync {}", dir.display()), &e))
+}
+
+/// Reads `<state_dir>/publications.json` without creating or touching
+/// anything (empty when the file — or the whole state directory — does not
+/// exist yet). Every other failure is returned, never skipped.
+///
+/// The file is opened with `O_NOFOLLOW` (Astra R15 P1): a `publications.json`
+/// symlink — dangling or not — fails with `INTERNAL` instead of being read
+/// as "no publications" (which would let `DeleteVolume` erase a volume that
+/// is still mounted). `ENOENT` means "empty" only when `lstat` agrees that
+/// the name itself is absent.
+///
+/// # Errors
+/// A symlink, an unreadable (`open` / `read` error other than a truly
+/// absent name) or corrupt file.
+pub fn read_publications(state_dir: &Path) -> Result<Vec<PublicationRecord>, Status> {
+    let path = state_dir.join("publications.json");
+    let fd = match rfs::open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT)
+            if std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(Errno::LOOP) => {
+            return Err(error::internal(
+                "read publications",
+                format!("{} is a symlink; refusing to follow it", path.display()),
+            ));
+        }
+        Err(e) => return Err(error::io("read publications", &e.into())),
+    };
+    let mut b = Vec::new();
+    std::fs::File::from(fd)
+        .read_to_end(&mut b)
+        .map_err(|e| error::io("read publications", &e))?;
+    serde_json::from_slice(&b).map_err(|e| error::internal("decode publications", e))
+}
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+impl StateStore {
+    /// Store rooted at `dir` (created if missing).
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn open(dir: &Path) -> Result<Self, Status> {
+        let s = Self {
+            dir: dir.to_path_buf(),
+            volumes: dir.join("volumes"),
+            snapshots: dir.join("snapshots"),
+            retained: dir.join("retained"),
+            quarantine: dir.join("quarantine"),
+            conflicts: dir.join("conflicts"),
+        };
+        for d in [
+            &s.volumes,
+            &s.snapshots,
+            &s.retained,
+            &s.quarantine,
+            &s.conflicts,
+        ] {
+            std::fs::create_dir_all(d).map_err(|e| error::io("create state dir", &e))?;
+        }
+        Ok(s)
+    }
+
+    /// `write tmp → fsync → rename → fsync dir`. The temporary starts with
+    /// `.` (skipped and cleaned by [`Self::load`]).
+    fn write_atomic(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), Status> {
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed) % 1000;
+        let tmp = dir.join(format!(".{name}.tmp{nonce}"));
+        let dst = dir.join(name);
+        let bytes =
+            serde_json::to_vec_pretty(value).map_err(|e| error::internal("encode record", e))?;
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &dst)
+        };
+        if let Err(e) = write() {
+            drop(std::fs::remove_file(&tmp));
+            return Err(error::io(&format!("persist {}", dst.display()), &e));
+        }
+        sync_dir(dir)
+    }
+
+    fn remove(dir: &Path, name: &str) -> Result<(), Status> {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => sync_dir(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(error::io("remove record", &e)),
+        }
+    }
+
+    fn file(id: &str) -> String {
+        format!("{id}.json")
+    }
+
+    /// Persists `rec`.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn put_volume(&self, rec: &VolumeRecord) -> Result<(), Status> {
+        Self::write_atomic(&self.volumes, &Self::file(&rec.id), rec)
+    }
+
+    /// Removes the record of volume `id`.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn remove_volume(&self, id: &str) -> Result<(), Status> {
+        Self::remove(&self.volumes, &Self::file(id))
+    }
+
+    /// Persists `rec`.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn put_snapshot(&self, rec: &SnapshotRecord) -> Result<(), Status> {
+        Self::write_atomic(&self.snapshots, &Self::file(&rec.id), rec)
+    }
+
+    /// Removes the record of snapshot `id`.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn remove_snapshot(&self, id: &str) -> Result<(), Status> {
+        Self::remove(&self.snapshots, &Self::file(id))
+    }
+
+    /// Persists the node's active publications (the whole set, atomically).
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn put_publications(&self, pubs: &[PublicationRecord]) -> Result<(), Status> {
+        Self::write_atomic(&self.dir, "publications.json", &pubs)
+    }
+
+    /// Loads the persisted publications (empty when none were saved).
+    ///
+    /// # Errors
+    /// Unreadable / corrupt file.
+    pub fn load_publications(&self) -> Result<Vec<PublicationRecord>, Status> {
+        read_publications(&self.dir)
+    }
+
+    /// Records a `Retain`-released adopted directory.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn put_retained(&self, rec: &RetainedRecord) -> Result<(), Status> {
+        Self::write_atomic(&self.retained, &Self::file(&rec.id), rec)
+    }
+
+    /// Clears the retained marker of `id`.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn remove_retained(&self, id: &str) -> Result<(), Status> {
+        Self::remove(&self.retained, &Self::file(id))
+    }
+
+    /// Every retained marker.
+    ///
+    /// # Errors
+    /// Unreadable directory.
+    pub fn load_retained(&self) -> Result<Vec<RetainedRecord>, Status> {
+        let mut out = Vec::new();
+        let mut corrupt = Vec::new();
+        Self::load_dir(&self.retained, &mut out, &mut corrupt)?;
+        Ok(out.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// Durably records a conflict (`write tmp → fsync → rename → fsync
+    /// dir`) before any involved record is moved. Returns its file.
+    ///
+    /// # Errors
+    /// I/O failures (the caller must then not quarantine anything).
+    pub fn put_conflict(&self, rec: &ConflictRecord) -> Result<PathBuf, Status> {
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let (secs, nanos) = crate::driver::now();
+        let name = format!("conflict-{secs}-{nanos:09}-{nonce}.json");
+        Self::write_atomic(&self.conflicts, &name, rec)?;
+        Ok(self.conflicts.join(name))
+    }
+
+    /// Every persisted conflict record.
+    ///
+    /// # Errors
+    /// Unreadable directory or entry, or a corrupt / unreadable conflict
+    /// record (fail closed:
+    /// what it covered is unknown, so nothing may be replayed or adopted
+    /// until an operator repairs or removes it).
+    pub fn load_conflicts(&self) -> Result<Vec<ConflictRecord>, Status> {
+        let mut out = Vec::new();
+        let mut corrupt = Vec::new();
+        Self::load_dir(&self.conflicts, &mut out, &mut corrupt)?;
+        if let Some((p, e)) = corrupt.first() {
+            return Err(error::status(
+                rk_csi_node::Code::FailedPrecondition,
+                format!(
+                    "conflict record {} is unreadable ({e}); repair or remove it after \
+                     resolving the conflict it described",
+                    p.display()
+                ),
+            ));
+        }
+        Ok(out.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// Moves a record file that failed validation into `quarantine/`
+    /// (never deleted, never acted upon). Returns the new location.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn quarantine(&self, file: &Path) -> Result<PathBuf, Status> {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let kind = file
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dst = self
+            .quarantine
+            .join(format!("{kind}-{}-{name}", crate::driver::now().0));
+        std::fs::rename(file, &dst).map_err(|e| error::io("quarantine record", &e))?;
+        sync_dir(&self.quarantine)?;
+        if let Some(parent) = file.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(dst)
+    }
+
+    /// Loads every record file of `dir`. Listing is all-or-nothing: an
+    /// error opening the directory *or* reading any entry fails the load
+    /// (never a silently shorter list — a skipped conflict record would let
+    /// recovery replay the deletes it guards against).
+    fn load_dir<T: for<'de> Deserialize<'de>>(
+        dir: &Path,
+        out: &mut Vec<(PathBuf, T)>,
+        corrupt: &mut Vec<(PathBuf, String)>,
+    ) -> Result<(), Status> {
+        let rd = std::fs::read_dir(dir)
+            .map_err(|e| error::io(&format!("read state dir {}", dir.display()), &e))?;
+        let paths = Self::list_entries(dir, rd.map(|e| e.map(|e| e.path())))?;
+        Self::load_paths(paths, out, corrupt);
+        Ok(())
+    }
+
+    /// Every path `entries` yields, sorted; the first iteration error is
+    /// returned.
+    fn list_entries(
+        dir: &Path,
+        entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    ) -> Result<Vec<PathBuf>, Status> {
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path =
+                entry.map_err(|e| error::io(&format!("list state dir {}", dir.display()), &e))?;
+            paths.push(path);
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn load_paths<T: for<'de> Deserialize<'de>>(
+        paths: Vec<PathBuf>,
+        out: &mut Vec<(PathBuf, T)>,
+        corrupt: &mut Vec<(PathBuf, String)>,
+    ) {
+        for p in paths {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with('.') {
+                // Torn temporary from a crash mid-write: the rename never
+                // happened, so the previous record (if any) is authoritative.
+                drop(std::fs::remove_file(&p));
+                continue;
+            }
+            if !name.ends_with(".json") {
+                continue;
+            }
+            match std::fs::read(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()))
+            {
+                Ok(v) => out.push((p, v)),
+                Err(e) => corrupt.push((p, e)),
+            }
+        }
+    }
+
+    /// Loads every record.
+    ///
+    /// # Errors
+    /// Unreadable state directories (individual corrupt files are reported
+    /// in [`Loaded::corrupt`] instead).
+    pub fn load(&self) -> Result<Loaded, Status> {
+        let mut loaded = Loaded::default();
+        Self::load_dir(&self.volumes, &mut loaded.volumes, &mut loaded.corrupt)?;
+        Self::load_dir(&self.snapshots, &mut loaded.snapshots, &mut loaded.corrupt)?;
+        Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(id: &str) -> VolumeRecord {
+        VolumeRecord {
+            id: id.into(),
+            path: PathBuf::from("/x").join(id),
+            subvolume: true,
+            origin: Origin::LocalPath {
+                root: "/opt/local-path-provisioner".into(),
+                namespace: "default".into(),
+                pvc_name: "data".into(),
+            },
+            capacity_bytes: 1 << 30,
+            quota_enforced: true,
+            source: Some(SourceRef::Snapshot("s".into())),
+            identity: InodeId { dev: 1, ino: 2 },
+            fsid: 9,
+            phase: Phase::Ready,
+            created_unix: 7,
+            staging: None,
+            subvol_uuid: None,
+        }
+    }
+
+    #[test]
+    fn publications_retained_and_quarantine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        assert!(store.load_publications().unwrap().is_empty());
+        let p = PublicationRecord {
+            volume_id: "v".into(),
+            target: "/var/lib/kubelet/x".into(),
+            kind: PublicationKind::Publish,
+            readonly: true,
+            symlink: false,
+            source: "/s/volumes/v".into(),
+            identity: InodeId { dev: 1, ino: 2 },
+            subvol_uuid: Some("00000000-0000-0000-0000-000000000101".into()),
+            target_root_identity: Some(TargetRootIdentity {
+                fs_id: 7,
+                ino: 11,
+                subvol_uuid: None,
+                mnt_id: Some(42),
+                boot_id: Some("b".into()),
+            }),
+            target_parent_identity: Some(TargetRootIdentity {
+                fs_id: 7,
+                ino: 12,
+                subvol_uuid: None,
+                mnt_id: Some(42),
+                boot_id: Some("b".into()),
+            }),
+            requested_target_paths: BTreeSet::from(["/k/x".into()]),
+            requested_target_paths_complete: true,
+        };
+        store.put_publications(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(store.load_publications().unwrap(), vec![p.clone()]);
+        // A record written before `targetRootIdentity` existed still loads
+        // (with no root proof).
+        let legacy = br#"[{"volumeId":"v","target":"/var/lib/kubelet/x","kind":"publish","readonly":true,"symlink":false,"source":"/s/volumes/v","identity":{"dev":1,"ino":2}}]"#;
+        std::fs::write(tmp.path().join("publications.json"), legacy).unwrap();
+        let loaded = store.load_publications().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].target_root_identity, None);
+        assert_eq!(loaded[0].target_parent_identity, None);
+        assert_eq!(loaded[0].subvol_uuid, None);
+        assert!(loaded[0].requested_target_paths.is_empty());
+        assert!(!loaded[0].requested_target_paths_complete);
+        // An R10 record with its single request path loads as one alias;
+        // it is written back as the alias set.
+        let r10 = br#"[{"volumeId":"v","target":"/var/lib/kubelet/x","kind":"publish","readonly":true,"symlink":false,"source":"/s/volumes/v","identity":{"dev":1,"ino":2},"requestedTargetPath":"/k/x"}]"#;
+        std::fs::write(tmp.path().join("publications.json"), r10).unwrap();
+        let loaded = store.load_publications().unwrap();
+        assert_eq!(
+            loaded[0].requested_target_paths,
+            BTreeSet::from([PathBuf::from("/k/x")])
+        );
+        assert!(!loaded[0].requested_target_paths_complete, "R10: legacy");
+        store.put_publications(&loaded).unwrap();
+        let raw = std::fs::read_to_string(tmp.path().join("publications.json")).unwrap();
+        assert!(raw.contains("\"requestedTargetPaths\""), "{raw}");
+        assert!(!raw.contains("\"requestedTargetPath\""), "{raw}");
+        assert_eq!(store.load_publications().unwrap(), loaded);
+        store.put_publications(std::slice::from_ref(&p)).unwrap();
+        let r = RetainedRecord {
+            id: "pvc-r".into(),
+            path: "/opt/x".into(),
+            identity: InodeId::default(),
+            released_unix: 1,
+        };
+        store.put_retained(&r).unwrap();
+        assert_eq!(store.load_retained().unwrap(), vec![r]);
+        store.remove_retained("pvc-r").unwrap();
+        assert!(store.load_retained().unwrap().is_empty());
+        store.put_volume(&rec("bad")).unwrap();
+        let q = store
+            .quarantine(&tmp.path().join("volumes/bad.json"))
+            .unwrap();
+        assert!(q.starts_with(tmp.path().join("quarantine")) && q.exists());
+        assert!(store.load().unwrap().volumes.is_empty());
+    }
+
+    #[test]
+    fn conflict_records_roundtrip_cover_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        assert!(store.load_conflicts().unwrap().is_empty());
+        let c = ConflictRecord {
+            volume_ids: vec!["a".into(), "b".into()],
+            paths: vec!["/lp/a_ns_a".into()],
+            identities: vec![ClaimedIdentity {
+                identity: InodeId { dev: 1, ino: 2 },
+                fsid: 9,
+            }],
+            reasons: vec!["same inode".into()],
+            created_unix: 1,
+        };
+        let f = store.put_conflict(&c).unwrap();
+        assert!(f.starts_with(tmp.path().join("conflicts")));
+        assert_eq!(store.load_conflicts().unwrap(), vec![c.clone()]);
+        let mut r = rec("other");
+        r.path = "/lp/a_ns_a/sub".into();
+        assert!(c.covers_record(&r));
+        r.path = "/lp/zzz".into();
+        assert!(!c.covers_record(&r));
+        r.id = "b".into();
+        assert!(c.covers_record(&r));
+        assert!(c.covers_adoption("x", Path::new("/lp/a_ns_a"), InodeId::default(), 0));
+        assert!(c.covers_adoption("x", Path::new("/lp/renamed"), InodeId { dev: 7, ino: 2 }, 9));
+        assert!(!c.covers_adoption("x", Path::new("/lp/renamed"), InodeId { dev: 7, ino: 3 }, 9));
+        std::fs::write(tmp.path().join("conflicts/broken.json"), b"{").unwrap();
+        assert!(store.load_conflicts().is_err());
+    }
+
+    /// Astra R4 P1-5 (a): listing a state directory never drops entries
+    /// it failed to read — the first iteration error fails the load — and
+    /// an unreadable `conflicts/` directory fails `load_conflicts`.
+    #[test]
+    fn state_dir_listing_errors_fail_the_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Path::new("/state/conflicts");
+        let entries = [
+            Ok(dir.join("b.json")),
+            Err(std::io::Error::from_raw_os_error(5)),
+            Ok(dir.join("a.json")),
+        ];
+        let e = StateStore::list_entries(dir, entries).unwrap_err();
+        assert!(e.message().contains("list state dir"), "{e}");
+        assert_eq!(
+            StateStore::list_entries(dir, [Ok(dir.join("b.json")), Ok(dir.join("a.json"))])
+                .unwrap(),
+            vec![dir.join("a.json"), dir.join("b.json")]
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        let conflicts = tmp.path().join("conflicts");
+        std::fs::set_permissions(&conflicts, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&conflicts).is_ok();
+        let res = store.load_conflicts();
+        std::fs::set_permissions(&conflicts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            eprintln!("SKIP: running with CAP_DAC_OVERRIDE, mode 000 does not hide conflicts/");
+        } else {
+            assert!(res.is_err(), "{res:?}");
+        }
+    }
+
+    #[test]
+    fn tombstone_names_are_deterministic_and_never_ids() {
+        assert_eq!(tombstone_name('v', "pvc-a"), tombstone_name('v', "pvc-a"));
+        assert_ne!(tombstone_name('v', "pvc-a"), tombstone_name('s', "pvc-a"));
+        assert!(tombstone_name('v', "x").starts_with(".rk-del-v-"));
+    }
+
+    #[test]
+    fn durability_errors_are_propagated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        // The directory the record must land in is gone: the error surfaces.
+        std::fs::remove_dir_all(tmp.path().join("volumes")).unwrap();
+        assert!(store.put_volume(&rec("x")).is_err());
+        assert!(sync_dir(&tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn roundtrip_and_torn_temporaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        store.put_volume(&rec("pvc-a")).unwrap();
+        store.put_volume(&rec("pvc-b")).unwrap();
+        store.remove_volume("pvc-b").unwrap();
+        store.remove_volume("pvc-missing").unwrap();
+        std::fs::write(tmp.path().join("volumes/.pvc-c.json.tmp"), b"{").unwrap();
+        std::fs::write(tmp.path().join("volumes/pvc-d.json"), b"not json").unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.volumes,
+            vec![(tmp.path().join("volumes/pvc-a.json"), rec("pvc-a"))]
+        );
+        assert_eq!(loaded.corrupt.len(), 1);
+        assert!(!tmp.path().join("volumes/.pvc-c.json.tmp").exists());
+        let json = std::fs::read_to_string(tmp.path().join("volumes/pvc-a.json")).unwrap();
+        assert!(json.contains("\"kind\": \"localPath\""), "{json}");
+    }
+}

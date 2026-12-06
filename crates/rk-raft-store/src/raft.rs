@@ -956,6 +956,9 @@ impl<S: BlockStore> RaftCore<S> {
         slot: usize,
         req: &TxnRequest,
     ) -> Option<ProposalOutcome> {
+        if req.op.is_check() {
+            return Some(Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN)));
+        }
         let prev = t.get(&req.key).cloned();
         let holds = match req.expect {
             ExpectRev::Any => true,
@@ -988,7 +991,7 @@ impl<S: BlockStore> RaftCore<S> {
                 let cur = kv_of(&p);
                 (EntryKind::Put(p), Some(cur))
             }
-            WriteOp::Delete => (
+            WriteOp::Delete | WriteOp::Check => (
                 EntryKind::Delete {
                     key: req.key.clone(),
                     mod_rev: Revision(rev),
@@ -1015,8 +1018,11 @@ impl<S: BlockStore> RaftCore<S> {
         slot: usize,
         req: &BatchTxnRequest,
     ) -> Option<ProposalOutcome> {
-        // Leader pre-evaluates every per-op precondition against the tentative
-        // pre-batch state; the log entry itself stays precondition-free.
+        // Leader pre-evaluates the head fence and every per-op precondition against
+        // the tentative pre-batch state; the log entry itself stays precondition-free.
+        if let Err(e) = req.check_head(Revision(t.rev)) {
+            return Some(Err(e));
+        }
         for op in &req.ops {
             if let Err(e) = op.expect.check(t.get(&op.key).map(|e| e.mod_rev)) {
                 return Some(Err(e));
@@ -1025,6 +1031,7 @@ impl<S: BlockStore> RaftCore<S> {
         let mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => t.get(&op.key).is_some(),
+            WriteOp::Check => false,
         });
         if !mutates {
             let results = req
@@ -1184,7 +1191,7 @@ impl<S: BlockStore> RaftCore<S> {
                 }
             };
             if let Some(s) = slots.get_mut(slot) {
-                s.outcome = Some(outcome);
+                s.outcome = Some(align_check_results(&s.proposal, outcome));
             }
         }
         self.applied_index = last_index;
@@ -1582,6 +1589,8 @@ fn apply_batch(
             return_prev: flags.return_prev,
             return_current: true,
         },
+        // The fence was evaluated at staging; the entry applies at exactly `rev`.
+        expect_head: None,
     };
     let mut resp = match mvcc.batch_txn_sync(req) {
         Ok(r) if r.mutated && r.rev == rev && r.results.len() == ops.len() => r,
@@ -1650,9 +1659,34 @@ pub(crate) fn plan_batch(
                     key: op.key.clone(),
                 });
             }
+            // Compare-only: its precondition was evaluated by the leader
+            // before planning; the durable entry never carries it (the
+            // proposer re-inserts its result,
+            // `BatchTxnResponse::with_check_results`).
+            WriteOp::Check => {}
         }
     }
     Ok((out, changes))
+}
+
+/// The applied outcome of `proposal` with one result per input op: compare-only
+/// [`WriteOp::Check`]s never reach the durable entry ([`plan_batch`]), so their
+/// (`mutated: false`) results are re-inserted at their input positions here — at the
+/// proposer ([`RaftCore::propose`], the threaded writer, the HA replica) — keeping
+/// [`BatchTxnResponse`]'s one-result-per-op contract for every caller.
+pub(crate) fn align_check_results(
+    proposal: &Proposal,
+    outcome: ProposalOutcome,
+) -> ProposalOutcome {
+    match (proposal, outcome) {
+        (Proposal::Batch(req), Ok(ProposalResult::Batch(resp))) => {
+            let checks = req.check_positions();
+            Ok(ProposalResult::Batch(
+                resp.with_check_results(&checks, req.ops.len()),
+            ))
+        }
+        (_, other) => other,
+    }
 }
 
 /// The exact post-image of a put at `rev` over `prev`.
@@ -2648,5 +2682,114 @@ mod tests {
         let e = core.checkpoint_sync(&mut ck).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::CheckpointIo);
         assert!(ck.list().unwrap().is_empty());
+    }
+
+    /// `RaftCore::propose` answers a batch with one result per input op: the
+    /// compare-only `Check` (planned away from the durable entry) keeps its position.
+    #[test]
+    fn propose_answers_check_ops_at_their_input_positions() {
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        let a = put(&mut core, &mut ck, "/c/a", b"a");
+        let req = BatchTxnRequest::new(vec![
+            BatchOp::check("/c/a", ExpectRev::Exact(a)),
+            BatchOp::put("/c/b", "b"),
+        ])
+        .with_return_flags(TxnReturnFlags {
+            return_prev: false,
+            return_current: true,
+        });
+        let mut slots = vec![Slot::new(Proposal::Batch(req))];
+        core.propose(&mut slots, &mut ck);
+        let Some(Ok(ProposalResult::Batch(resp))) = slots[0].outcome.take() else {
+            panic!("{:?}", slots[0].outcome);
+        };
+        assert_eq!(resp.results.len(), 2, "{resp:?}");
+        assert!(!resp.results[0].mutated, "{resp:?}");
+        assert!(resp.results[0].current.is_none(), "{resp:?}");
+        assert!(resp.results[1].mutated, "{resp:?}");
+        let b = resp.results[1].current.as_ref().unwrap();
+        assert_eq!(b.key.as_ref(), b"/c/b");
+        assert_eq!(b.mod_rev, resp.rev);
+        // Trailing and repeated checks too.
+        let req = BatchTxnRequest::new(vec![
+            BatchOp::put("/c/b", "b2"),
+            BatchOp::check("/c/a", ExpectRev::Exact(a)),
+            BatchOp::check("/c/missing", ExpectRev::Absent),
+        ]);
+        let mut slots = vec![Slot::new(Proposal::Batch(req))];
+        core.propose(&mut slots, &mut ck);
+        let Some(Ok(ProposalResult::Batch(resp))) = slots[0].outcome.take() else {
+            panic!("{:?}", slots[0].outcome);
+        };
+        let mutated: Vec<bool> = resp.results.iter().map(|r| r.mutated).collect();
+        assert_eq!(mutated, [true, false, false], "{resp:?}");
+    }
+
+    /// R4 review `P1-8`: a 16,384-op batch (1 put + 16,383 checks, then
+    /// interleaved puts/checks) is re-aligned exactly by `apply_round` in one
+    /// forward pass; the checks never reach the durable entry (the WAL only
+    /// carries the planned mutations).
+    #[test]
+    fn propose_aligns_huge_check_batches_in_linear_time() {
+        const N: usize = 16_384;
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        let a = put(&mut core, &mut ck, "/c/a", b"a");
+        let started = std::time::Instant::now();
+        let mut ops: Vec<BatchOp> = (0..N / 2)
+            .map(|_| BatchOp::check("/c/a", ExpectRev::Exact(a)))
+            .collect();
+        ops.push(BatchOp::put("/c/b", "b"));
+        ops.extend((N / 2 + 1..N).map(|_| BatchOp::check("/c/a", ExpectRev::Exact(a))));
+        let req = BatchTxnRequest::new(ops).with_return_flags(TxnReturnFlags {
+            return_prev: false,
+            return_current: true,
+        });
+        let mut slots = vec![Slot::new(Proposal::Batch(req))];
+        core.propose(&mut slots, &mut ck);
+        let Some(Ok(ProposalResult::Batch(resp))) = slots[0].outcome.take() else {
+            panic!("{:?}", slots[0].outcome);
+        };
+        assert_eq!(resp.results.len(), N);
+        for (i, r) in resp.results.iter().enumerate() {
+            assert_eq!(r.mutated, i == N / 2, "slot {i}");
+            assert_eq!(r.current.is_some(), i == N / 2, "slot {i}");
+        }
+        assert_eq!(
+            resp.results[N / 2].current.as_ref().unwrap().key.as_ref(),
+            b"/c/b"
+        );
+
+        // Interleaved: every 512th op is a put of a distinct key (the durable
+        // entry carries only those 32 puts).
+        let ops: Vec<BatchOp> = (0..N)
+            .map(|i| {
+                if i % 512 == 3 {
+                    BatchOp::put(format!("/c/k{i}"), "v")
+                } else {
+                    BatchOp::check("/c/a", ExpectRev::Exact(a))
+                }
+            })
+            .collect();
+        let mut slots = vec![Slot::new(Proposal::Batch(BatchTxnRequest::new(ops)))];
+        core.propose(&mut slots, &mut ck);
+        let Some(Ok(ProposalResult::Batch(resp))) = slots[0].outcome.take() else {
+            panic!("{:?}", slots[0].outcome);
+        };
+        assert_eq!(resp.results.len(), N);
+        let ok = resp
+            .results
+            .iter()
+            .enumerate()
+            .all(|(i, r)| r.mutated == (i % 512 == 3));
+        assert!(ok);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "aligning {N}-op batches took {took:?}"
+        );
     }
 }

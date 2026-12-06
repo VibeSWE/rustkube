@@ -156,6 +156,10 @@ struct Shared {
     poisoned: AtomicBool,
     slot: MvccSlot,
     leader: AtomicU64,
+    term: AtomicU64,
+    commit: AtomicU64,
+    applied: AtomicU64,
+    compacted_rev: AtomicU64,
     read_consistency: ReadConsistency,
 }
 
@@ -454,7 +458,7 @@ impl HaRaftStore {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
         let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
         let reads = (cfg.queue_capacity, cfg.read_consistency);
-        let (shared, tx, rx, inbound) = Self::channels(reads, replica.mvcc_slot());
+        let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
         let io = start_io_threads(writer, &ckpts, &tx, stack)?;
@@ -484,7 +488,7 @@ impl HaRaftStore {
     /// transport's inbound callback.
     fn channels(
         (queue_capacity, read_consistency): (usize, ReadConsistency),
-        slot: MvccSlot,
+        replica: &Replica,
     ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
         let capacity = queue_capacity.max(1);
         // Clients + inbound are bounded by `capacity` (counted in `Shared::offer`); the
@@ -497,8 +501,12 @@ impl HaRaftStore {
             capacity,
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
-            slot,
-            leader: AtomicU64::new(0),
+            slot: replica.mvcc_slot(),
+            leader: AtomicU64::new(replica.node().leader()),
+            term: AtomicU64::new(replica.node().term()),
+            commit: AtomicU64::new(replica.node().commit()),
+            applied: AtomicU64::new(replica.applied()),
+            compacted_rev: AtomicU64::new(replica.compacted_rev().get()),
             read_consistency,
         });
         let inbound_shared = Arc::clone(&shared);
@@ -519,6 +527,45 @@ impl HaRaftStore {
     #[must_use]
     pub fn leader_hint(&self) -> NodeId {
         self.shared.leader.load(Ordering::Acquire)
+    }
+
+    /// Last observed Raft term.
+    #[must_use]
+    pub fn term_hint(&self) -> u64 {
+        self.shared.term.load(Ordering::Acquire)
+    }
+
+    /// Last observed Raft commit index.
+    #[must_use]
+    pub fn commit_hint(&self) -> u64 {
+        self.shared.commit.load(Ordering::Acquire)
+    }
+
+    /// Last observed Raft applied index.
+    #[must_use]
+    pub fn applied_hint(&self) -> u64 {
+        self.shared.applied.load(Ordering::Acquire)
+    }
+
+    /// A coherent `(commit, applied)` sample with `applied <= commit`.
+    ///
+    /// The event loop publishes `commit` before `applied` (both `Release`); loading
+    /// `applied` first (`Acquire`) makes the later `commit` load observe at least the
+    /// commit index published alongside it, and the replica never applies past its
+    /// commit index. The final clamp keeps the invariant even across a snapshot
+    /// install that resets both.
+    #[must_use]
+    pub fn raft_indices(&self) -> (u64, u64) {
+        let applied = self.shared.applied.load(Ordering::Acquire);
+        let commit = self.shared.commit.load(Ordering::Acquire);
+        (commit.max(applied), applied)
+    }
+
+    /// Replicated compaction floor (`Revision(0)` / [`crate::NEVER_COMPACTED`] until a
+    /// replicated `Compact` entry has been applied).
+    #[must_use]
+    pub fn compacted_rev(&self) -> Revision {
+        Revision(self.shared.compacted_rev.load(Ordering::Acquire))
     }
 
     /// `true` once shut down or poisoned.
@@ -707,6 +754,10 @@ impl KvStore for HaRaftStore {
         KvStore::current_revision(&self.shared.mvcc())
     }
 
+    fn watch_progress_revision(&self) -> Revision {
+        self.shared.mvcc().watch_notified_revision()
+    }
+
     fn compacted_revision(&self) -> Revision {
         KvStore::compacted_revision(&self.shared.mvcc())
     }
@@ -746,6 +797,9 @@ impl KvStore for HaRaftStore {
         &self,
         req: BatchTxnRequest,
     ) -> impl Future<Output = core::result::Result<BatchTxnResponse, StoreError>> + Send {
+        // Compare-only ops are planned away (never in the durable entry);
+        // the replica re-inserts their results in input order
+        // (`Replica::apply_committed`).
         self.submit(Request::Propose(Proposal::Batch(req)), map_batch)
     }
 
@@ -768,6 +822,32 @@ impl KvStore for HaRaftStore {
     fn watch_list(&self, prefix: &[u8]) -> core::result::Result<MvccWatch, StoreError> {
         self.shared.fence()?;
         KvStore::watch_list(&self.shared.mvcc(), prefix)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::subscribe_prefixes(&self.shared.mvcc(), prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::watch_list_prefixes(&self.shared.mvcc(), prefixes)
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::subscribe_prefixes_from_or_future(&self.shared.mvcc(), prefixes, from_rev)
     }
 }
 
@@ -909,6 +989,14 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         self.shared
             .leader
             .store(r.node().leader(), Ordering::Release);
+        self.shared.term.store(r.node().term(), Ordering::Release);
+        self.shared
+            .commit
+            .store(r.node().commit(), Ordering::Release);
+        self.shared.applied.store(r.applied(), Ordering::Release);
+        self.shared
+            .compacted_rev
+            .store(r.compacted_rev().get(), Ordering::Release);
         if r.is_poisoned() {
             self.shared.poisoned.store(true, Ordering::Release);
         }

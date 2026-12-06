@@ -13,21 +13,13 @@
 //! [`UdsChannel`](crate::grpc::UdsChannel) is exercised end to end.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::convert::Infallible;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Either, Full};
-use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::UnixListener;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use crate::csi::{
     GetPluginCapabilitiesResponse, GetPluginInfoResponse, IDENTITY_GET_PLUGIN_CAPABILITIES,
@@ -41,151 +33,14 @@ use crate::csi::{
     NodeUnstageVolumeResponse, PluginCapability, PluginServiceType, ProbeResponse, Topology,
     UsageUnit, VolumeCondition, VolumeUsage,
 };
-use crate::grpc::{decode_unary_frame, encode_frame};
 use crate::proto::Message;
 use crate::registration::{
     CSI_PLUGIN_TYPE, PluginInfo, REGISTRATION_GET_INFO, REGISTRATION_NOTIFY_STATUS,
     RegistrationStatus, RegistrationStatusResponse,
 };
-use crate::status::{Code, Status, encode_grpc_message};
-
-/// A unary gRPC service.
-pub trait GrpcHandler: Send + Sync + 'static {
-    /// Handles `method` with the raw request message.
-    fn call(
-        &self,
-        method: &str,
-        request: Bytes,
-    ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
-}
-
-/// A running UDS gRPC server. Dropping it stops accepting, aborts the server
-/// task and unlinks the socket.
-#[derive(Debug)]
-pub struct GrpcServerHandle {
-    path: PathBuf,
-    task: JoinHandle<()>,
-}
-
-impl GrpcServerHandle {
-    /// Socket path.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for GrpcServerHandle {
-    fn drop(&mut self) {
-        self.task.abort();
-        // Best effort, test-only cleanup.
-        let _removed = std::fs::remove_file(&self.path);
-    }
-}
-
-type RespBody = Either<
-    Full<Bytes>,
-    http_body_util::combinators::WithTrailers<
-        Full<Bytes>,
-        std::future::Ready<Option<Result<HeaderMap, Infallible>>>,
-    >,
->;
-
-fn status_headers(status: &Status, headers: &mut HeaderMap) {
-    headers.insert("grpc-status", HeaderValue::from(status.code().as_i32()));
-    if let Ok(v) = HeaderValue::from_str(&encode_grpc_message(status.message())) {
-        headers.insert("grpc-message", v);
-    }
-}
-
-async fn handle<H: GrpcHandler>(handler: Arc<H>, req: Request<Incoming>) -> Response<RespBody> {
-    let method = req.uri().path().to_owned();
-    let body = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => return trailers_only(&Status::new(Code::Internal, e.to_string())),
-    };
-    let result = match decode_unary_frame(body) {
-        Ok(msg) => handler.call(&method, msg).await,
-        Err(e) => Err(e),
-    };
-    match result {
-        Ok(bytes) => {
-            let frame = match encode_frame(&bytes) {
-                Ok(f) => f,
-                Err(status) => return trailers_only(&status),
-            };
-            let mut trailers = HeaderMap::new();
-            trailers.insert("grpc-status", HeaderValue::from_static("0"));
-            let body = Full::new(frame).with_trailers(std::future::ready(Some(Ok(trailers))));
-            let mut resp = Response::new(Either::Right(body));
-            resp.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/grpc"),
-            );
-            resp
-        }
-        // Errors use the trailers-only form, like grpc-go.
-        Err(status) => trailers_only(&status),
-    }
-}
-
-fn trailers_only(status: &Status) -> Response<RespBody> {
-    let mut resp = Response::new(Either::Left(Full::new(Bytes::new())));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/grpc"),
-    );
-    status_headers(status, resp.headers_mut());
-    resp
-}
-
-/// Binds `path` (replacing a stale socket) and serves `handler`.
-///
-/// # Errors
-/// Bind failures.
-pub fn serve_uds<H: GrpcHandler>(path: &Path, handler: Arc<H>) -> io::Result<GrpcServerHandle> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    let task = tokio::spawn(async move {
-        // Connection tasks live in a JoinSet owned by the accept loop, so
-        // aborting the server (drop of the handle) also kills every live
-        // connection, like a real driver process exiting.
-        let mut conns = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        continue;
-                    };
-                    let handler = Arc::clone(&handler);
-                    conns.spawn(async move {
-                        let svc = hyper::service::service_fn(move |req| {
-                            let handler = Arc::clone(&handler);
-                            async move { Ok::<_, Infallible>(handle(handler, req).await) }
-                        });
-                        let _served = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .await;
-                    });
-                }
-                Some(_finished) = conns.join_next(), if !conns.is_empty() => {}
-            }
-        }
-    });
-    Ok(GrpcServerHandle {
-        path: path.to_owned(),
-        task,
-    })
-}
-
-fn decode<M: Message>(bytes: &[u8]) -> Result<M, Status> {
-    M::decode(bytes).map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))
-}
+use crate::server::decode_request as decode;
+pub use crate::server::{GrpcHandler, GrpcServerHandle, serve_uds};
+use crate::status::{Code, Status};
 
 // ------------------------------------------------------------ registrar
 
