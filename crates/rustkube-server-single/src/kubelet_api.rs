@@ -441,7 +441,7 @@ impl<R: PodRuntime> NodeLogBackend<R> {
         if let Some(req_uid) = &pod_ref.uid {
             if req_uid != &pod_uid {
                 return Err(BackendError::not_found(format!(
-                    "pod {}/{} uid mismatch",
+                    "pod {}/{} uid mismatch (requested {req_uid}, kubelet has {pod_uid})",
                     pod_ref.namespace, pod_ref.name
                 )));
             }
@@ -480,13 +480,15 @@ impl<R: PodRuntime> NodeLogBackend<R> {
                     target.container, pod_ref.namespace, pod_ref.name
                 ))
             })?;
-        let attempt_state = if previous
-            || (container.state == ContainerRunState::Exited && container.logs_drained)
-        {
-            AttemptState::Terminated
-        } else {
-            AttemptState::Running
-        };
+        // Use `previous` ONLY to select the previous attempt, then apply THAT attempt's
+        // actual drain/termination state so `--previous -f` stays open until that previous
+        // attempt's output pipes have finished draining.
+        let attempt_state =
+            if container.state == ContainerRunState::Exited && container.logs_drained {
+                AttemptState::Terminated
+            } else {
+                AttemptState::Running
+            };
         let pod_dir = format!("{}_{}_{pod_uid}", pod_ref.namespace, pod_ref.name);
         Ok(ConfinedLogTarget::cri(
             self.log_root.clone(),
@@ -832,7 +834,7 @@ mod tests {
                     .unwrap();
                     let mut out = Vec::new();
                     while let Some(chunk) = rx.recv().await {
-                        out.extend_from_slice(&chunk);
+                        out.extend_from_slice(&chunk.unwrap());
                     }
                     assert_eq!(out, b"hi\n");
                 }));
@@ -927,6 +929,7 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
         assert_eq!(first.as_ref(), b"before-exit\n");
 
@@ -978,12 +981,170 @@ mod tests {
             .await
             .expect("follower must end once logs_drained becomes true")
         {
-            rest.extend_from_slice(&chunk);
+            rest.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(
             String::from_utf8(rest).unwrap(),
             "trailing-after-exit\n",
             "trailing bytes written between exit and pipe EOF must be delivered"
+        );
+    }
+
+    /// R8 finding 7 (P1): `kubectl logs --previous -f` MUST honor the previous attempt's
+    /// actual `logs_drained` state while a successor container is running, delivering a
+    /// trailing write that arrives AFTER the `--previous -f` stream opens.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn r8_f7_previous_follow_waits_for_logs_drained_while_successor_runs() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().join("logs");
+        let uid = "33333333-3333-3333-3333-333333333333";
+        let cdir = log_root.join(format!("default_prevf_{uid}")).join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log0 = cdir.join("0.log");
+        let log1 = cdir.join("1.log");
+        std::fs::write(&log0, b"2026-01-01T00:00:00Z stdout F prev-before-open\n").unwrap();
+        std::fs::write(&log1, b"2026-01-01T00:00:02Z stdout F successor-line\n").unwrap();
+
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: "prevf".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "prevf".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+        let cid0 = rk_kubelet::runtime::container_id(uid, "app", 0);
+        fake.create_container(&ContainerConfig {
+            pod_uid: uid.to_owned(),
+            pod_name: "prevf".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 0,
+            id: cid0.clone(),
+            log_path: log0.display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid0).await.unwrap();
+        fake.hold_log_drain(&cid0);
+        // Attempt 0 crashes while its output pipes are still draining (`logs_drained = false`).
+        fake.crash(&cid0, 1);
+
+        // Successor attempt 1 is already running.
+        let cid1 = rk_kubelet::runtime::container_id(uid, "app", 1);
+        fake.create_container(&ContainerConfig {
+            pod_uid: uid.to_owned(),
+            pod_name: "prevf".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 1,
+            id: cid1.clone(),
+            log_path: log1.display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid1).await.unwrap();
+
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: format!("{CONTAINER_ID_PREFIX}{cid1}"),
+                restart_count: 1,
+                state: v1::ContainerState {
+                    running: Some(Box::default()),
+                    ..v1::ContainerState::default()
+                },
+                last_state: v1::ContainerState {
+                    terminated: Some(Box::new(v1::ContainerStateTerminated {
+                        container_id: format!("{CONTAINER_ID_PREFIX}{cid0}"),
+                        exit_code: 1,
+                        ..v1::ContainerStateTerminated::default()
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let pods = test_pod_lookup("default", "prevf", uid, status);
+        let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
+            runtime: Arc::clone(&fake),
+            pods,
+            log_root,
+        });
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "prevf".to_owned(),
+                uid: Some(uid.to_owned()),
+            },
+            container: "app".to_owned(),
+        };
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut rx = rk_kubelet_streaming::logs::stream_logs(
+            backend,
+            target,
+            rk_kubelet_streaming::logs::LogOptions {
+                previous: true,
+                follow: true,
+                ..rk_kubelet_streaming::logs::LogOptions::default()
+            },
+            Duration::from_millis(20),
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"prev-before-open\n");
+
+        // Wait past `CONTAINER_STATE_CHECK_PERIOD` while attempt 0 is still draining:
+        // `--previous -f` MUST stay open (Empty, never Disconnected)!
+        tokio::time::sleep(
+            rk_kubelet_streaming::logs::CONTAINER_STATE_CHECK_PERIOD + Duration::from_millis(250),
+        )
+        .await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "--previous -f must stay open while previous attempt's pipes are still draining"
+        );
+
+        // Trailing write arrives on attempt 0 AFTER `--previous -f` opened, then drain finishes!
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log0)
+            .unwrap()
+            .write_all(b"2026-01-01T00:00:01Z stdout F prev-trailing-after-open\n")
+            .unwrap();
+        fake.finish_log_drain(&cid0);
+
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("--previous -f must finish once previous attempt's logs_drained becomes true")
+        {
+            rest.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            "prev-trailing-after-open\n",
+            "--previous -f must deliver trailing writes before EOF"
         );
     }
 

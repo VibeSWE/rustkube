@@ -35,6 +35,8 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
+import hashlib
 import json
 import os
 import re
@@ -124,35 +126,95 @@ def runs_of(lines: list[str]) -> list[tuple[str, int, int]]:
     return out
 
 
-def decode_proc_mount_path(raw: str) -> str:
-    """Decode Linux `/proc/mounts` octal escapes (`\\040` space, `\\011` tab, `\\012` LF, `\\134` backslash)."""
+def decode_proc_mount_path_bytes(raw: bytes) -> bytes:
+    """Decode Linux `/proc/mounts` octal escapes (`\\040` space, `\\011` tab, `\\012` LF, `\\134` backslash) on raw bytes."""
     out = bytearray()
-    b = os.fsencode(raw)
     i = 0
-    n = len(b)
+    n = len(raw)
     while i < n:
-        if b[i] == 0x5C and i + 3 < n and all(0x30 <= b[j] <= 0x37 for j in range(i + 1, i + 4)):
-            out.append(int(b[i + 1 : i + 4], 8))
+        if raw[i] == 0x5C and i + 3 < n and all(0x30 <= raw[j] <= 0x37 for j in range(i + 1, i + 4)):
+            out.append(int(raw[i + 1 : i + 4], 8))
             i += 4
         else:
-            out.append(b[i])
+            out.append(raw[i])
             i += 1
-    return os.fsdecode(bytes(out))
+    return bytes(out)
 
 
-def mounts_under_tree(tree: Path, proc_mounts_text: str) -> list[str]:
-    """Return all mount points equal to or beneath `tree`, decoded and sorted deepest-first."""
-    target = os.path.normpath(str(tree))
-    prefix = target.rstrip("/") + "/"
-    found: set[str] = set()
-    for ln in proc_mounts_text.splitlines():
-        parts = ln.split(" ")
+def decode_proc_mount_path(raw: bytes | str) -> str:
+    """Decode Linux `/proc/mounts` octal escapes, preserving arbitrary non-UTF-8 bytes via surrogateescape."""
+    raw_b = bytes(raw) if isinstance(raw, (bytes, bytearray)) else os.fsencode(raw)
+    return os.fsdecode(decode_proc_mount_path_bytes(raw_b))
+
+
+def mounts_under_tree(tree: Path, proc_mounts_data: bytes | str) -> list[str]:
+    """Return all mount points equal to or beneath `tree`, decoded and sorted deepest-first.
+
+    Splits `/proc/mounts` records strictly on ASCII LF (`b"\\n"`) and fields strictly on ASCII
+    space (`b" "`), decoding octal pathname escapes only AFTER field extraction so legal path
+    bytes like vertical tab (`\\x0b`) or UTF-8 U+2028 never split a record prematurely.
+    """
+    raw = bytes(proc_mounts_data) if isinstance(proc_mounts_data, (bytes, bytearray)) else os.fsencode(proc_mounts_data)
+    target = os.path.normpath(os.fsencode(tree))
+    prefix = target.rstrip(b"/") + b"/"
+    found: set[bytes] = set()
+    for ln in raw.split(b"\n"):
+        if not ln:
+            continue
+        parts = ln.split(b" ")
         if len(parts) < 2:
             continue
-        mp = os.path.normpath(decode_proc_mount_path(parts[1]))
+        mp = os.path.normpath(decode_proc_mount_path_bytes(parts[1]))
         if mp == target or mp.startswith(prefix):
             found.add(mp)
-    return sorted(found, key=lambda p: (p.count("/"), len(p)), reverse=True)
+    return [os.fsdecode(p) for p in sorted(found, key=lambda p: (p.count(b"/"), len(p)), reverse=True)]
+
+
+def _default_read_mounts() -> bytes:
+    return Path("/proc/mounts").read_bytes()
+
+
+def _default_unmount(mp: str) -> tuple[bool, str]:
+    r = subprocess.run(["umount", "--", mp], capture_output=True, text=True, check=False)
+    if r.returncode == 0:
+        return True, ""
+    r2 = subprocess.run(["umount", "-l", "--", mp], capture_output=True, text=True, check=False)
+    if r2.returncode == 0:
+        return True, ""
+    return False, (r2.stderr or r.stderr or f"rc={r2.returncode}").strip()
+
+
+def unmount_tree(
+    tree: Path,
+    *,
+    read_mounts=None,
+    unmount_fn=None,
+) -> list[str]:
+    """Unmount every mount beneath `tree` deepest-first and recheck `/proc/mounts` without
+    deleting `tree`. Returns non-empty errors if `/proc/mounts` cannot be read, any unmount
+    fails, or any mount still survives beneath `tree`."""
+    if read_mounts is None:
+        read_mounts = _default_read_mounts
+    if unmount_fn is None:
+        unmount_fn = _default_unmount
+
+    errors: list[str] = []
+    try:
+        initial_mounts = mounts_under_tree(tree, read_mounts())
+    except OSError as exc:
+        return [f"failed to read /proc/mounts before unmounting {tree}: {exc}"]
+    for mp in initial_mounts:
+        ok, err = unmount_fn(mp)
+        if not ok:
+            errors.append(f"failed to unmount {mp!r} under {tree}: {err}")
+    try:
+        remaining = mounts_under_tree(tree, read_mounts())
+    except OSError as exc:
+        errors.append(f"failed to recheck /proc/mounts for {tree}: {exc}")
+        return errors
+    if remaining:
+        errors.append(f"surviving mount(s) under {tree}, preserving directory: {remaining!r}")
+    return errors
 
 
 def safe_remove_tree(
@@ -165,28 +227,10 @@ def safe_remove_tree(
     """Unmount every mount beneath `tree` deepest-first, recheck `/proc/mounts`, and delete
     `tree` ONLY when zero mounts remain and no unmount failed. If any mount survives, `tree`
     is preserved and non-empty errors are returned so the gate fails."""
-    if read_mounts is None:
-        read_mounts = lambda: Path("/proc/mounts").read_text(encoding="utf-8", errors="surrogateescape")
-    if unmount_fn is None:
-        def unmount_fn(mp: str) -> tuple[bool, str]:
-            r = subprocess.run(["umount", "--", mp], capture_output=True, text=True, check=False)
-            if r.returncode == 0:
-                return True, ""
-            r2 = subprocess.run(["umount", "-l", "--", mp], capture_output=True, text=True, check=False)
-            if r2.returncode == 0:
-                return True, ""
-            return False, (r2.stderr or r.stderr or f"rc={r2.returncode}").strip()
     if rmtree_fn is None:
         rmtree_fn = shutil.rmtree
 
-    errors: list[str] = []
-    for mp in mounts_under_tree(tree, read_mounts()):
-        ok, err = unmount_fn(mp)
-        if not ok:
-            errors.append(f"failed to unmount {mp!r} under {tree}: {err}")
-    remaining = mounts_under_tree(tree, read_mounts())
-    if remaining:
-        errors.append(f"surviving mount(s) under {tree}, preserving directory: {remaining!r}")
+    errors = unmount_tree(tree, read_mounts=read_mounts, unmount_fn=unmount_fn)
     if errors:
         return errors
     if tree.exists():
@@ -195,6 +239,250 @@ def safe_remove_tree(
         except OSError as exc:
             errors.append(f"failed to remove {tree}: {exc}")
     return errors
+
+
+def _inspect_cgroup_tree(cg_parent: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    """Walk `cg_parent` and read every `cgroup.procs`, surfacing BOTH surviving PIDs and any
+    cgroup traversal/read errors explicitly (never silently ignoring `os.walk` / `read_text` errors)."""
+    live_procs: list[tuple[str, str]] = []
+    inspect_errors: list[str] = []
+
+    def _on_walk_err(exc: OSError) -> None:
+        inspect_errors.append(f"cgroup walk failed under {cg_parent}: {exc}")
+
+    try:
+        cg_parent.stat()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return live_procs, inspect_errors
+        inspect_errors.append(f"cgroup stat failed for {cg_parent}: {exc}")
+        return live_procs, inspect_errors
+
+    walked_any = False
+    for root, _, files in os.walk(cg_parent, onerror=_on_walk_err):
+        walked_any = True
+        procs_path = Path(root) / "cgroup.procs"
+        if "cgroup.procs" not in files and not procs_path.exists():
+            continue
+        try:
+            pids = procs_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            # A child cgroup removed concurrently while draining is harmless; any other
+            # error (or an error on the root cgroup itself) means teardown is unverified.
+            if exc.errno == errno.ENOENT and Path(root) != cg_parent and not Path(root).exists():
+                continue
+            inspect_errors.append(f"failed to read {procs_path}: {exc}")
+            continue
+        if pids:
+            live_procs.append((root, pids))
+    if not walked_any and not inspect_errors:
+        inspect_errors.append(f"cgroup walk yielded no directories for {cg_parent}")
+    return live_procs, inspect_errors
+
+
+def cleanup_node_local(
+    *,
+    server_clean_exit: bool,
+    cg_parent: Path,
+    rt_run_dir: Path,
+    workdir: Path,
+    keep_workdir: bool = False,
+    read_mounts=None,
+    unmount_fn=None,
+    rmtree_fn=None,
+    timeout_s: float = 10.0,
+    sleep_fn=time.sleep,
+) -> list[str]:
+    """Verify server & cgroup teardown before touching any mount or directory.
+
+    If server stop failed, any cgroup process survived, or cgroup inspection itself errored,
+    skip recursive deletion and preserve both `rt_run_dir` and `workdir` (still reporting all
+    errors). With `keep_workdir=True` after confirmed teardown, unmount and verify `workdir`
+    has zero remaining mounts before preserving its files.
+    """
+    errors: list[str] = []
+    teardown_confirmed = True
+
+    if not server_clean_exit:
+        teardown_confirmed = False
+        errors.append("rustkube server did not stop cleanly on SIGTERM")
+
+    cg_exists = False
+    try:
+        cg_exists = cg_parent.exists()
+    except OSError as exc:
+        teardown_confirmed = False
+        errors.append(f"failed to inspect cgroup {cg_parent}: {exc}")
+
+    if cg_exists:
+        cg_kill = cg_parent / "cgroup.kill"
+        try:
+            if cg_kill.exists():
+                cg_kill.write_text("1", encoding="utf-8")
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                errors.append(f"failed to write {cg_kill}: {exc}")
+
+        deadline = time.monotonic() + timeout_s
+        live_procs: list[tuple[str, str]] = []
+        inspect_errors: list[str] = []
+        while True:
+            live_procs, inspect_errors = _inspect_cgroup_tree(cg_parent)
+            if not live_procs and not inspect_errors:
+                break
+            if time.monotonic() >= deadline:
+                break
+            sleep_fn(0.1)
+
+        if inspect_errors:
+            teardown_confirmed = False
+            errors.extend(inspect_errors)
+        for root, pids in live_procs:
+            teardown_confirmed = False
+            errors.append(f"cgroup {root} still has live processes after teardown: {pids!r}")
+
+        if teardown_confirmed:
+            for root, dirs, _ in os.walk(cg_parent, topdown=False):
+                for d in dirs:
+                    with contextlib.suppress(OSError):
+                        (Path(root) / d).rmdir()
+            with contextlib.suppress(OSError):
+                cg_parent.rmdir()
+
+    if not teardown_confirmed:
+        errors.append(
+            f"teardown not confirmed; skipping recursive deletion and preserving {rt_run_dir} and {workdir}"
+        )
+        return errors
+
+    errors.extend(
+        safe_remove_tree(
+            rt_run_dir,
+            read_mounts=read_mounts,
+            unmount_fn=unmount_fn,
+            rmtree_fn=rmtree_fn,
+        )
+    )
+    if keep_workdir:
+        # Still unmount and verify zero mounts remain under workdir before preserving its files.
+        errors.extend(
+            unmount_tree(
+                workdir,
+                read_mounts=read_mounts,
+                unmount_fn=unmount_fn,
+            )
+        )
+    else:
+        errors.extend(
+            safe_remove_tree(
+                workdir,
+                read_mounts=read_mounts,
+                unmount_fn=unmount_fn,
+                rmtree_fn=rmtree_fn,
+            )
+        )
+    return errors
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_accept_key(ws_key: str) -> str:
+    """RFC 6455 section 1.3 `Sec-WebSocket-Accept` digest for `ws_key`."""
+    digest = hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def validate_ws_handshake(head: str, ws_key: str, *, expected_protocol: str = "binary.k8s.io") -> None:
+    """Verify HTTP 101 Switching Protocols headers including RFC 6455 `Sec-WebSocket-Accept`."""
+    lines = head.split("\r\n")
+    expect(bool(lines) and lines[0].startswith("HTTP/1.1 101 "), f"WebSocket pods/log did not upgrade: {head!r}")
+    headers: dict[str, list[str]] = {}
+    for ln in lines[1:]:
+        if not ln:
+            continue
+        expect(":" in ln, f"malformed HTTP response header line: {ln!r}")
+        k, v = ln.split(":", 1)
+        headers.setdefault(k.strip().lower(), []).append(v.strip())
+    upgrade_vals = [v.lower() for v in headers.get("upgrade", [])]
+    expect("websocket" in upgrade_vals, f"missing/invalid Upgrade header: {head!r}")
+    conn_tokens = {tok.strip().lower() for v in headers.get("connection", []) for tok in v.split(",")}
+    expect("upgrade" in conn_tokens, f"missing/invalid Connection header: {head!r}")
+    proto_vals = headers.get("sec-websocket-protocol", [])
+    expect(proto_vals == [expected_protocol], f"expected Sec-WebSocket-Protocol {expected_protocol!r}, got {proto_vals!r}")
+    want_accept = ws_accept_key(ws_key)
+    got_accept = headers.get("sec-websocket-accept", [])
+    expect(got_accept == [want_accept], f"Sec-WebSocket-Accept mismatch: got {got_accept!r}, want [{want_accept!r}]")
+
+
+def decode_ws_binary_frames(ws: bytearray, payload: bytearray, in_binary: bool) -> tuple[bool, bool]:
+    """Consume complete RFC 6455 server->client frames from `ws` for `binary.k8s.io`.
+
+    Requires binary data frames (`0x2`) and permits continuation frames (`0x0`) ONLY inside
+    an active fragmented binary message. Explicitly rejects text frames (`0x1`), stray
+    continuations, masked server frames, non-zero RSV bits, and unknown opcodes.
+    Returns `(in_binary, closed)`.
+    """
+    closed = False
+    while len(ws) >= 2:
+        b0, b1 = ws[0], ws[1]
+        fin = (b0 & 0x80) != 0
+        rsv = b0 & 0x70
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        expect(rsv == 0, f"WebSocket frame has non-zero RSV bits: 0x{rsv:02x}")
+        expect(not masked, "server-to-client WebSocket frame MUST NOT be masked")
+        lb = b1 & 0x7F
+        if lb < 126:
+            hlen, plen = 2, lb
+        elif lb == 126:
+            if len(ws) < 4:
+                break
+            hlen, plen = 4, struct.unpack("!H", ws[2:4])[0]
+        else:
+            if len(ws) < 10:
+                break
+            hlen, plen = 10, struct.unpack("!Q", ws[2:10])[0]
+        if len(ws) < hlen + plen:
+            break
+        frame = bytes(ws[hlen : hlen + plen])
+        del ws[: hlen + plen]
+        if opcode == 0x2:
+            expect(not in_binary, "unexpected new binary frame while fragmented binary message is active")
+            payload.extend(frame)
+            in_binary = not fin
+        elif opcode == 0x0:
+            expect(in_binary, "unexpected WebSocket continuation frame outside an active binary message")
+            payload.extend(frame)
+            in_binary = not fin
+        elif opcode == 0x1:
+            raise AssertionError("binary.k8s.io WebSocket stream sent forbidden text opcode (0x1) frame")
+        elif opcode == 0x8:
+            expect(fin, "fragmented WebSocket close control frame")
+            expect(not in_binary, "WebSocket closed mid-fragmented binary message")
+            closed = True
+            break
+        elif opcode in (0x9, 0xA):
+            expect(fin, f"fragmented WebSocket control frame opcode=0x{opcode:x}")
+        else:
+            raise AssertionError(f"unexpected WebSocket opcode 0x{opcode:x} on binary.k8s.io stream")
+    return in_binary, closed
+
+
+def container_terminated_in_status(cs: dict, cid: str) -> bool:
+    """True iff Pod containerStatus independently proves exact `cid` has terminated (with a
+    recorded `finishedAt` timestamp) and is NOT still reported as `running`."""
+    if not cid:
+        return False
+    if "running" in cs.get("state", {}) and cs.get("containerID") == cid:
+        return False
+    for block in (
+        cs.get("state", {}).get("terminated"),
+        cs.get("lastState", {}).get("terminated"),
+    ):
+        if isinstance(block, dict) and block.get("containerID") == cid and bool(block.get("finishedAt")):
+            return True
+    return False
 
 
 def verify_node_logs(
@@ -305,6 +593,214 @@ def _self_test_mount_cleanup() -> None:
         expect(errs3 and "surviving mount" in errs3[0], f"recheck did not catch surviving mount: {errs3}")
         expect(not rm_called, f"rmtree was called when recheck saw surviving mount: {rm_called}")
 
+        # Case 4 (R8 P0): vertical tab (\x0b) and Unicode line separator (\u2028) in mount paths
+        # and source fields MUST NOT split `/proc/mounts` records (str.splitlines() bug).
+        vt_dir = work / "vt\x0bpath"
+        u2028_dir = work / "uni\u2028path"
+        nl_dir = work / "lf\npath"
+        escaped_b = os.fsencode(escaped)
+        raw_mounts_bytes = (
+            b"src\x0bdev " + escaped_b + b"/vt\x0bpath tmpfs rw 0 0\n"
+            + b"src\xe2\x80\xa8dev " + escaped_b + b"/uni\xe2\x80\xa8path overlay rw 0 0\n"
+            + b"tmpfs " + escaped_b + b"/lf\\012path tmpfs rw 0 0\n"
+        )
+        got_special = mounts_under_tree(work, raw_mounts_bytes)
+        expect(
+            set(got_special) == {str(vt_dir), str(u2028_dir), str(nl_dir)},
+            f"VT / U+2028 / octal-LF mounts lost or misparsed: {got_special!r}",
+        )
+        unmounted.clear()
+        rm_called.clear()
+        state_b = {"mounts": raw_mounts_bytes}
+
+        def ok_unmount_b(mp: str) -> tuple[bool, str]:
+            unmounted.append(mp)
+            state_b["mounts"] = b""
+            return True, ""
+
+        errs_b = safe_remove_tree(
+            work,
+            read_mounts=lambda: state_b["mounts"],
+            unmount_fn=ok_unmount_b,
+            rmtree_fn=lambda p: rm_called.append(p),
+        )
+        expect(not errs_b, f"special-char mount cleanup failed: {errs_b}")
+        expect(set(unmounted) == {str(vt_dir), str(u2028_dir), str(nl_dir)}, f"special unmounts: {unmounted!r}")
+        expect(rm_called == [work], f"rmtree not called after special-char unmounts: {rm_called}")
+
+    # Case 5 (R8 P1): failed teardown (server stop failure, surviving cgroup proc, OR cgroup
+    # inspection error) MUST skip recursive deletion and preserve BOTH rt_run_dir and workdir.
+    with tempfile.TemporaryDirectory(prefix="rk-teardown-test-") as td:
+        base = Path(td)
+        rt_dir = base / "rt"
+        wk_dir = base / "work"
+        cg_dir = base / "cg"
+        rt_dir.mkdir()
+        wk_dir.mkdir()
+        cg_dir.mkdir()
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+
+        rm_called: list[Path] = []
+        errs_srv = cleanup_node_local(
+            server_clean_exit=False,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_srv and any("SIGTERM" in e for e in errs_srv), f"server stop failure not reported: {errs_srv}")
+        expect(not rm_called, f"rmtree ran after failed server stop: {rm_called}")
+        expect(rt_dir.exists() and wk_dir.exists(), "trees not preserved after failed server stop")
+
+        # Surviving cgroup process -> skip recursive deletion, preserve both trees.
+        cg_dir.mkdir(exist_ok=True)
+        (cg_dir / "cgroup.procs").write_text("12345\n", encoding="utf-8")
+        rm_called.clear()
+        errs_cg = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_cg and any("live processes" in e for e in errs_cg), f"surviving cgroup proc not reported: {errs_cg}")
+        expect(not rm_called, f"rmtree ran with surviving cgroup process: {rm_called}")
+
+        # Cgroup inspection error (replacing `cgroup.procs` with a directory raises EISDIR even as root!).
+        (cg_dir / "cgroup.procs").unlink()
+        (cg_dir / "cgroup.procs").mkdir()
+        rm_called.clear()
+        errs_insp = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_insp and any("failed to read" in e for e in errs_insp), f"cgroup inspection error not surfaced: {errs_insp}")
+        expect(not rm_called, f"rmtree ran despite cgroup inspection error: {rm_called}")
+        (cg_dir / "cgroup.procs").rmdir()
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+
+        # Case 6 (R8 P1): `--keep-workdir` MUST still unmount and verify zero remaining mounts under workdir
+        # while preserving workdir files (never calling rmtree on workdir) and removing rt_run_dir.
+        wk_mounts = b"tmpfs " + os.fsencode(wk_dir / "sub") + b" tmpfs rw 0 0\n"
+        state_kw = {"mounts": wk_mounts}
+        unmounted_kw: list[str] = []
+        rm_called.clear()
+
+        def ok_unmount_kw(mp: str) -> tuple[bool, str]:
+            unmounted_kw.append(mp)
+            state_kw["mounts"] = b""
+            return True, ""
+
+        errs_kw = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            keep_workdir=True,
+            read_mounts=lambda: state_kw["mounts"],
+            unmount_fn=ok_unmount_kw,
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(not errs_kw, f"--keep-workdir clean unmount failed: {errs_kw}")
+        expect(unmounted_kw == [str(wk_dir / "sub")], f"--keep-workdir did not unmount workdir: {unmounted_kw}")
+        expect(rm_called == [rt_dir], f"--keep-workdir rmtree targets wrong (must not delete workdir): {rm_called}")
+        expect(wk_dir.exists(), "--keep-workdir did not preserve workdir")
+
+        # `--keep-workdir` with a surviving mount under workdir MUST fail cleanup!
+        errs_kw_fail = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            keep_workdir=True,
+            read_mounts=lambda: wk_mounts,
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(
+            errs_kw_fail and any("surviving mount" in e for e in errs_kw_fail),
+            f"--keep-workdir did not fail on surviving workdir mount: {errs_kw_fail}",
+        )
+
+
+def _self_test_websocket_validation() -> None:
+    """R8 P2: WebSocket handshake must validate RFC 6455 `Sec-WebSocket-Accept`, require
+    binary opcode (`0x2`), allow continuation (`0x0`) ONLY inside an active binary message,
+    and reject text frames (`0x1`)."""
+    ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    good_accept = ws_accept_key(ws_key)
+    expect(good_accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", f"unexpected RFC 6455 accept key: {good_accept!r}")
+
+    good_head = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {good_accept}\r\n"
+        "Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n"
+    )
+    validate_ws_handshake(good_head, ws_key)
+
+    for label, bad_head in {
+        "wrong Sec-WebSocket-Accept": good_head.replace(good_accept, "AAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        "missing Sec-WebSocket-Accept": good_head.replace(f"Sec-WebSocket-Accept: {good_accept}\r\n", ""),
+        "wrong protocol": good_head.replace("binary.k8s.io", "base64.binary.k8s.io"),
+    }.items():
+        try:
+            validate_ws_handshake(bad_head, ws_key)
+        except AssertionError:
+            continue
+        raise AssertionError(f"validate_ws_handshake accepted {label}")
+
+    def _frame(fin: bool, opcode: int, data: bytes) -> bytes:
+        b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+        expect(len(data) < 126, "test helper supports <126 bytes")
+        return bytes([b0, len(data)]) + data
+
+    # Valid single binary frame + fragmented binary (`0x2 fin=0` -> `0x0 fin=0` -> `0x0 fin=1`) + close.
+    ws_buf = bytearray(
+        _frame(True, 0x2, b"hello ")
+        + _frame(False, 0x2, b"wo")
+        + _frame(False, 0x0, b"rl")
+        + _frame(True, 0x0, b"d\n")
+        + _frame(True, 0x8, b"")
+    )
+    out = bytearray()
+    in_bin, closed = decode_ws_binary_frames(ws_buf, out, False)
+    expect(not in_bin and closed and out == b"hello world\n", f"binary decode mismatch: {in_bin} {closed} {out!r}")
+
+    # Forbidden frame sequences MUST be rejected!
+    for label, raw in {
+        "text frame (0x1)": _frame(True, 0x1, b"text-not-allowed\n"),
+        "stray continuation (0x0) outside binary": _frame(True, 0x0, b"orphan"),
+        "continuation (0x0) after completed binary": _frame(True, 0x2, b"ok") + _frame(True, 0x0, b"bad"),
+        "nested binary (0x2) during fragmented binary": _frame(False, 0x2, b"a") + _frame(True, 0x2, b"b"),
+        "text frame (0x1) mid-fragmented binary": _frame(False, 0x2, b"a") + _frame(True, 0x1, b"b"),
+    }.items():
+        try:
+            decode_ws_binary_frames(bytearray(raw), bytearray(), False)
+        except AssertionError:
+            continue
+        raise AssertionError(f"decode_ws_binary_frames accepted forbidden {label}")
+
 
 def _self_test_node_logs_validation() -> None:
     """R7 finding 10: every false-pass mutation (single-line restarted follow, truncated stern,
@@ -361,9 +857,10 @@ def _self_test_node_logs_validation() -> None:
                 return None if self._alive else 0
 
         class _FakeBg:
-            def __init__(self, out: str, *, alive_before_exit: bool = True) -> None:
+            def __init__(self, out: str, *, alive_before_exit: bool = True, on_wait_exit=None) -> None:
                 self._out = out
                 self.proc = _FakeProc(alive_before_exit)
+                self._on_wait_exit = on_wait_exit
 
             def __enter__(self):
                 return self
@@ -375,6 +872,8 @@ def _self_test_node_logs_validation() -> None:
                 expect(pred(self._out), f"fake bg wait_for failed: {desc}")
 
             def wait_exit(self, timeout: float = 5.0) -> int:
+                if self._on_wait_exit is not None:
+                    self._on_wait_exit()
                 self.proc._alive = False
                 return 0
 
@@ -404,6 +903,10 @@ def _self_test_node_logs_validation() -> None:
             prev1: list[str],
             alive0: bool = True,
             alive1: bool = True,
+            container0_stays_alive_at_eof: bool = False,
+            container1_stays_alive_at_eof: bool = False,
+            write_exiting0: bool = True,
+            write_exiting1: bool = True,
         ) -> None:
             global REAL_LINES
             old_real = REAL_LINES
@@ -434,17 +937,44 @@ def _self_test_node_logs_validation() -> None:
 
                 def fake_wait_running(name: str, restarts: int = 0) -> dict:
                     phase["attempt"] = restarts
-                    return {"name": CONTAINER, "restartCount": restarts, "containerID": f"rustkube://cid-{restarts}", "state": {"running": {}}}
+                    return {
+                        "name": CONTAINER,
+                        "restartCount": restarts,
+                        "containerID": f"rustkube://cid-{restarts}",
+                        "state": {"running": {}},
+                    }
 
                 def fake_app_status(name: str) -> dict:
                     a = phase["attempt"]
                     if (ctrl / "exit-1").exists():
+                        if write_exiting1:
+                            (ctrl / "exiting-1").write_text("exiting\n", encoding="utf-8")
+                        if container1_stays_alive_at_eof:
+                            return {
+                                "name": CONTAINER,
+                                "restartCount": 1,
+                                "containerID": "rustkube://cid-1",
+                                "state": {"running": {}},
+                                "lastState": {
+                                    "terminated": {
+                                        "containerID": "rustkube://cid-0",
+                                        "exitCode": 3,
+                                        "finishedAt": "2026-01-01T00:00:01Z",
+                                    }
+                                },
+                            }
                         return {
                             "name": CONTAINER,
                             "restartCount": 2,
                             "containerID": "rustkube://cid-2",
                             "state": {"running": {}},
-                            "lastState": {"terminated": {"containerID": "rustkube://cid-1"}},
+                            "lastState": {
+                                "terminated": {
+                                    "containerID": "rustkube://cid-1",
+                                    "exitCode": 3,
+                                    "finishedAt": "2026-01-01T00:00:02Z",
+                                }
+                            },
                         }
                     if a == 1:
                         return {
@@ -452,16 +982,55 @@ def _self_test_node_logs_validation() -> None:
                             "restartCount": 1,
                             "containerID": "rustkube://cid-1",
                             "state": {"running": {}},
-                            "lastState": {"terminated": {"containerID": "rustkube://cid-0"}},
+                            "lastState": {
+                                "terminated": {
+                                    "containerID": "rustkube://cid-0",
+                                    "exitCode": 3,
+                                    "finishedAt": "2026-01-01T00:00:01Z",
+                                }
+                            },
                         }
-                    return {"name": CONTAINER, "restartCount": 0, "containerID": "rustkube://cid-0", "state": {"running": {}}}
+                    if (ctrl / "exit-0").exists():
+                        if write_exiting0:
+                            (ctrl / "exiting-0").write_text("exiting\n", encoding="utf-8")
+                        if container0_stays_alive_at_eof:
+                            return {
+                                "name": CONTAINER,
+                                "restartCount": 0,
+                                "containerID": "rustkube://cid-0",
+                                "state": {"running": {}},
+                            }
+                        return {
+                            "name": CONTAINER,
+                            "restartCount": 0,
+                            "containerID": "rustkube://cid-0",
+                            "state": {
+                                "terminated": {
+                                    "containerID": "rustkube://cid-0",
+                                    "exitCode": 3,
+                                    "finishedAt": "2026-01-01T00:00:01Z",
+                                }
+                            },
+                        }
+                    return {
+                        "name": CONTAINER,
+                        "restartCount": 0,
+                        "containerID": "rustkube://cid-0",
+                        "state": {"running": {}},
+                    }
 
                 def fake_bg(label: str, *a, **k):
                     if label == "stern":
                         return _FakeBg("\n".join(f"chatty-0 {CONTAINER} {ln}" for ln in stern_lines) + "\n")
                     if label == "logs-f":
-                        return _FakeBg("\n".join(f0) + "\n", alive_before_exit=alive0)
-                    return _FakeBg("\n".join(f1) + "\n", alive_before_exit=alive1)
+                        def _on_exit0():
+                            if (ctrl / "exit-0").exists() and write_exiting0:
+                                (ctrl / "exiting-0").write_text("exiting\n", encoding="utf-8")
+                        return _FakeBg("\n".join(f0) + "\n", alive_before_exit=alive0, on_wait_exit=_on_exit0)
+                    def _on_exit1():
+                        if (ctrl / "exit-1").exists() and write_exiting1:
+                            (ctrl / "exiting-1").write_text("exiting\n", encoding="utf-8")
+                    return _FakeBg("\n".join(f1) + "\n", alive_before_exit=alive1, on_wait_exit=_on_exit1)
 
                 def fake_logs(*a, **k):
                     prev_calls["n"] += 1
@@ -486,6 +1055,18 @@ def _self_test_node_logs_validation() -> None:
             },
             "premature EOF attempt 0": {"alive0": False},
             "premature EOF attempt 1": {"alive1": False},
+            "client EOF right after /ctrl/exit-0 while container 0 remains alive": {
+                "container0_stays_alive_at_eof": True,
+            },
+            "client EOF right after /ctrl/exit-0 before exiting-0 marker": {
+                "write_exiting0": False,
+            },
+            "client EOF right after /ctrl/exit-1 while container 1 remains alive": {
+                "container1_stays_alive_at_eof": True,
+            },
+            "client EOF right after /ctrl/exit-1 before exiting-1 marker": {
+                "write_exiting1": False,
+            },
             "wrong --previous run ID": {"prev1": [seq_line("other", 3)]},
         }.items():
             try:
@@ -497,6 +1078,10 @@ def _self_test_node_logs_validation() -> None:
                     prev1=overrides.get("prev1", r1[2:]),
                     alive0=overrides.get("alive0", True),
                     alive1=overrides.get("alive1", True),
+                    container0_stays_alive_at_eof=overrides.get("container0_stays_alive_at_eof", False),
+                    container1_stays_alive_at_eof=overrides.get("container1_stays_alive_at_eof", False),
+                    write_exiting0=overrides.get("write_exiting0", True),
+                    write_exiting1=overrides.get("write_exiting1", True),
                 )
             except AssertionError:
                 continue
@@ -536,6 +1121,7 @@ def self_test() -> int:
     # stern's per-stream comparison (shared with the harness gate) rejects reordered lines.
     kp._self_test_stern_order()
     _self_test_mount_cleanup()
+    _self_test_websocket_validation()
     _self_test_node_logs_validation()
     print("test-kubectl-krew-plugins/release: self-test OK", flush=True)
     return 0
@@ -728,6 +1314,7 @@ class Stage(kp.Gate):
             with socket.create_connection(("127.0.0.1", self.server.api_port), timeout=10) as raw_sock:
                 with ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls:
                     tls.settimeout(10.0)
+                    ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
                     path = f"/api/v1/namespaces/{NS}/pods/{pod_name}/log?container={CONTAINER}&tailLines=5"
                     req = (
                         f"GET {path} HTTP/1.1\r\n"
@@ -735,7 +1322,7 @@ class Stage(kp.Gate):
                         "Connection: Upgrade\r\n"
                         "Upgrade: websocket\r\n"
                         "Sec-WebSocket-Version: 13\r\n"
-                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\n"
                         "Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n"
                     )
                     tls.sendall(req.encode("ascii"))
@@ -746,35 +1333,17 @@ class Stage(kp.Gate):
                         buf.extend(chunk)
                     hdr_end = buf.index(b"\r\n\r\n") + 4
                     head = bytes(buf[:hdr_end]).decode("latin-1")
-                    expect(head.startswith("HTTP/1.1 101 "), f"WebSocket pods/log did not upgrade: {head!r}")
-                    expect("sec-websocket-protocol: binary.k8s.io" in head.lower(), f"missing protocol header: {head!r}")
+                    validate_ws_handshake(head, ws_key, expected_protocol="binary.k8s.io")
                     ws = bytearray(buf[hdr_end:])
                     payload = bytearray()
+                    in_binary = False
                     deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
-                        while len(ws) >= 2:
-                            opcode = ws[0] & 0x0F
-                            lb = ws[1] & 0x7F
-                            if lb < 126:
-                                hlen, plen = 2, lb
-                            elif lb == 126:
-                                if len(ws) < 4:
-                                    break
-                                hlen, plen = 4, struct.unpack("!H", ws[2:4])[0]
-                            else:
-                                if len(ws) < 10:
-                                    break
-                                hlen, plen = 10, struct.unpack("!Q", ws[2:10])[0]
-                            if len(ws) < hlen + plen:
-                                break
-                            frame = bytes(ws[hlen : hlen + plen])
-                            del ws[: hlen + plen]
-                            if opcode in (0x0, 0x1, 0x2):
-                                payload.extend(frame)
-                            elif opcode == 0x8:
-                                break
+                        in_binary, closed = decode_ws_binary_frames(ws, payload, in_binary)
                         if expected_line.encode("utf-8") in payload:
                             return
+                        if closed:
+                            break
                         try:
                             chunk = tls.recv(4096)
                         except socket.timeout:
@@ -943,14 +1512,26 @@ class NodeStage(Stage):
     def ctrl_dir(self, pod: dict) -> Path:
         return self.server.data_dir / "kubelet" / "pods" / pod["metadata"]["uid"] / "volumes" / "ctrl"
 
+    def observe_container_exited_at_eof(
+        self, pod_name: str, container_id: str, attempt: int, ctrl: Path
+    ) -> bool:
+        """Independently observe at the exact moment `kubectl logs -f` hits EOF whether the
+        exact `container_id` has genuinely exited (passed its `/ctrl/exiting-<attempt>` gate
+        AND recorded as terminated with `finishedAt` in Pod status, NOT still running)."""
+        if not (ctrl / f"exiting-{attempt}").is_file():
+            return False
+        cs = self.app_status(pod_name)
+        return container_terminated_in_status(cs, container_id)
+
     def test_logs(self) -> str:
         self.ensure_ns(NS)
         # Synchronized workload via an emptyDir mounted at `/ctrl`:
         # 1. Atomically claims attempt index `n` (`r0`, `r1`, ...) via `mkdir /ctrl/attempt-$n`.
         # 2. Prints `seq=0000000` so both `kubectl logs -f` and `stern` prove attachment on line 0.
         # 3. Waits for `/ctrl/go-$n` before emitting `seq=1..REAL_LINES-1` (~21 MiB, >=2 rotations).
-        # 4. Signals `/ctrl/wrote-$n` and waits for `/ctrl/exit-$n` so the gate proves `kubectl logs -f`
-        #    does NOT EOF prematurely after the last line before the container exits.
+        # 4. Signals `/ctrl/wrote-$n` and waits for `/ctrl/exit-$n`, then signals `/ctrl/exiting-$n`
+        #    immediately before `exit 3`, so the gate independently proves the exact container ID
+        #    genuinely exited before/at `kubectl logs -f` EOF.
         script = (
             "n=0; while ! /bin/busybox mkdir \"/ctrl/attempt-$n\" 2>/dev/null; do n=$((n + 1)); done; "
             "run=\"r$n\"; "
@@ -962,6 +1543,7 @@ class NodeStage(Stage):
             "i=$((i + 1)); /bin/busybox sleep 0.1; done; "
             ": > \"/ctrl/wrote-$n\"; "
             "while [ ! -f \"/ctrl/exit-$n\" ]; do /bin/busybox sleep 0.05; done; "
+            ": > \"/ctrl/exiting-$n\"; "
             "exit 3"
         )
         dep = self.deployment(NS, "chatty", 1)
@@ -983,6 +1565,8 @@ class NodeStage(Stage):
         ctrl = self.ctrl_dir(pod)
         self.wait_running(name)
         self.wait_for("attempt 0 ready marker", lambda: (ctrl / "attempt-0").is_dir(), timeout=60)
+        attempt0_cid = self.app_status(name).get("containerID", "")
+        expect(bool(attempt0_cid), "attempt 0 missing containerID in status")
 
         exited_before_eof_0 = False
         exited_before_eof_1 = False
@@ -1002,11 +1586,19 @@ class NodeStage(Stage):
             # Container is still alive waiting on `/ctrl/exit-0`: follower MUST stay open!
             time.sleep(0.5)
             expect(follow.proc.poll() is None, "attempt 0: kubectl logs -f hit EOF before container exited")
-            expect("running" in self.app_status(name).get("state", {}), "attempt 0 exited before /ctrl/exit-0")
+            cs0_pre = self.app_status(name)
+            expect(
+                "running" in cs0_pre.get("state", {}) and cs0_pre.get("containerID") == attempt0_cid,
+                f"attempt 0 ({attempt0_cid}) exited before /ctrl/exit-0: {cs0_pre!r}",
+            )
             (ctrl / "exit-0").write_text("exit\n", encoding="utf-8")
             rc = follow.wait_exit(120)
             expect(rc == 0, f"kubectl logs -f did not end cleanly on restart: rc={rc} stderr={follow.stderr()[-800:]!r}")
-            exited_before_eof_0 = True
+            exited_before_eof_0 = self.observe_container_exited_at_eof(name, attempt0_cid, 0, ctrl)
+            expect(
+                exited_before_eof_0,
+                f"attempt 0 ({attempt0_cid}): kubectl logs -f hit EOF while container was still alive",
+            )
             follow0_lines = lines_of(follow.stdout())
             rotated0 = self.rotated(pod, 0)
             expect(rotated0, "attempt 0 was never rotated by the runtime")
@@ -1035,11 +1627,19 @@ class NodeStage(Stage):
                 )
                 time.sleep(0.5)
                 expect(follow2.proc is not None and follow2.proc.poll() is None, "attempt 1: kubectl logs -f hit EOF before container exited")
-                expect("running" in self.app_status(name).get("state", {}), "attempt 1 exited before /ctrl/exit-1")
+                cs1_pre = self.app_status(name)
+                expect(
+                    "running" in cs1_pre.get("state", {}) and cs1_pre.get("containerID") == attempt1_cid,
+                    f"attempt 1 ({attempt1_cid}) exited before /ctrl/exit-1: {cs1_pre!r}",
+                )
                 (ctrl / "exit-1").write_text("exit\n", encoding="utf-8")
                 rc2 = follow2.wait_exit(120)
                 expect(rc2 == 0, f"second kubectl logs -f rc={rc2} stderr={follow2.stderr()[-800:]!r}")
-                exited_before_eof_1 = True
+                exited_before_eof_1 = self.observe_container_exited_at_eof(name, attempt1_cid, 1, ctrl)
+                expect(
+                    exited_before_eof_1,
+                    f"attempt 1 ({attempt1_cid}): kubectl logs -f hit EOF while container was still alive",
+                )
                 follow1_lines = lines_of(follow2.stdout())
                 rotated1 = self.rotated(pod, 1)
                 expect(rotated1, "attempt 1 was never rotated by the runtime")
@@ -1193,41 +1793,17 @@ def run_node_local(args: argparse.Namespace) -> int:
             registry.shutdown()
             registry.server_close()
         # Verify server & cgroup teardown before touching any mount or directory.
-        if server_ref is not None and not server_ref.clean_exit:
-            cleanup_errors.append("rustkube server did not stop cleanly on SIGTERM")
-        if cg_parent.exists():
-            cg_kill = cg_parent / "cgroup.kill"
-            if cg_kill.exists():
-                with contextlib.suppress(OSError):
-                    cg_kill.write_text("1", encoding="utf-8")
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                procs_left = False
-                for root, _, files in os.walk(cg_parent):
-                    if "cgroup.procs" in files:
-                        with contextlib.suppress(OSError):
-                            if (Path(root) / "cgroup.procs").read_text(encoding="utf-8").strip():
-                                procs_left = True
-                if not procs_left:
-                    break
-                time.sleep(0.1)
-            for root, _, files in os.walk(cg_parent):
-                if "cgroup.procs" in files:
-                    with contextlib.suppress(OSError):
-                        pids = (Path(root) / "cgroup.procs").read_text(encoding="utf-8").strip()
-                        if pids:
-                            cleanup_errors.append(f"cgroup {root} still has live processes after teardown: {pids!r}")
-            for root, dirs, _ in os.walk(cg_parent, topdown=False):
-                for d in dirs:
-                    with contextlib.suppress(OSError):
-                        (Path(root) / d).rmdir()
-            with contextlib.suppress(OSError):
-                cg_parent.rmdir()
-        # Check mounts (decoded, deepest-first, rechecked) for BOTH rt_run_dir and workdir.
-        # If any mount remains, preserve the directory and fail the gate!
-        cleanup_errors.extend(safe_remove_tree(rt_run_dir))
-        if not args.keep_workdir:
-            cleanup_errors.extend(safe_remove_tree(workdir))
+        # If teardown is not confirmed (or cgroup inspection errors), skip recursive deletion
+        # and preserve both trees; with `--keep-workdir`, still unmount & verify workdir.
+        cleanup_errors.extend(
+            cleanup_node_local(
+                server_clean_exit=server_ref is None or server_ref.clean_exit,
+                cg_parent=cg_parent,
+                rt_run_dir=rt_run_dir,
+                workdir=workdir,
+                keep_workdir=args.keep_workdir,
+            )
+        )
     expect(stage is not None, "stage did not start")
     if cleanup_errors:
         for err in cleanup_errors:

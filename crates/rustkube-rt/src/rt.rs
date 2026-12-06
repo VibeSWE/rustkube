@@ -1208,9 +1208,14 @@ impl Rt {
             match transport::recv_frame(&c.fd, &mut self.buf) {
                 Ok(Some((n, fds))) => {
                     drop(fds); // requests never carry fds
-                    let frame = self.buf.get(..n).map(crate::api::decode_frame);
+                    let frame = self.buf.get(..n).map(crate::api::decode_frame_version);
                     match frame {
-                        Some(Ok(Frame::Request { req_id, req })) => self.handle(i, req_id, req),
+                        Some(Ok((ver, Frame::Request { req_id, req }))) => {
+                            if let Some(c) = self.conns.get_mut(i) {
+                                c.proto = ver;
+                            }
+                            self.handle(i, req_id, req);
+                        }
                         _ => {
                             emit!("RK rt api_protocol_error conn={i}");
                             return self.drop_conn(i);

@@ -22,11 +22,12 @@ use std::os::fd::BorrowedFd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriterProbe {
     /// Proven via `F_SETLEASE(F_RDLCK)`: no process holds a write fd to this inode.
-    Done,
+    Inactive,
     /// Proven via `F_SETLEASE(F_RDLCK)` -> `EAGAIN`: at least one writer still holds a
     /// write fd to this inode.
     Active,
-    /// Kernel leases unavailable for this fd/filesystem (e.g. `EACCES`/`EPERM`/`EINVAL`).
+    /// Kernel leases unavailable for this fd/filesystem (e.g. `F_SETSIG` failure or
+    /// `EACCES`/`EPERM`/`EINVAL`).
     Unknown,
 }
 
@@ -53,7 +54,12 @@ pub(crate) fn probe_no_active_writer(fd: BorrowedFd<'_>) -> WriterProbe {
     let raw = fd.as_raw_fd();
     // SAFETY: `raw` is a valid borrowed open file descriptor for the duration of this
     // call; `F_SETSIG` takes a single `c_int` signal number (`SIGURG`, default ignore).
-    let _ = unsafe { fcntl(raw, F_SETSIG, SIGURG) };
+    // Check its return value BEFORE requesting a lease so we never leave the lease
+    // notification signal at default `SIGIO` (whose default disposition terminates the process).
+    let sig_rc = unsafe { fcntl(raw, F_SETSIG, SIGURG) };
+    if sig_rc != 0 {
+        return WriterProbe::Unknown;
+    }
 
     // SAFETY: `raw` is a valid borrowed open file descriptor; `F_SETLEASE` takes a single
     // `c_int` lease type (`F_RDLCK`). No pointers are passed.
@@ -61,7 +67,7 @@ pub(crate) fn probe_no_active_writer(fd: BorrowedFd<'_>) -> WriterProbe {
     if rc == 0 {
         // SAFETY: release the read lease we just acquired on the same valid descriptor.
         let _ = unsafe { fcntl(raw, F_SETLEASE, F_UNLCK) };
-        return WriterProbe::Done;
+        return WriterProbe::Inactive;
     }
     match io::Error::last_os_error().raw_os_error() {
         Some(EAGAIN) => WriterProbe::Active,
@@ -98,6 +104,9 @@ mod tests {
         assert_eq!(probe_no_active_writer(reader.as_fd()), WriterProbe::Active);
 
         drop(writer);
-        assert_eq!(probe_no_active_writer(reader.as_fd()), WriterProbe::Done);
+        assert_eq!(
+            probe_no_active_writer(reader.as_fd()),
+            WriterProbe::Inactive
+        );
     }
 }

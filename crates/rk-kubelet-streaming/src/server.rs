@@ -584,7 +584,34 @@ async fn handle_request(
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
-        Route::ContainerLogs(target) => handle_container_logs(target, &query, state, permit).await,
+        Route::ContainerLogs(mut target) => {
+            if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
+                let Ok(uid) = val.to_str() else {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                };
+                let uid = uid.trim();
+                if !route::is_uid(uid) {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                }
+                if let Some(ref existing) = target.pod.uid {
+                    if existing != uid {
+                        return body::text(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting pod UID in x-rustkube-pod-uid header\n",
+                        );
+                    }
+                } else {
+                    target.pod.uid = Some(uid.to_owned());
+                }
+            }
+            handle_container_logs(target, &query, state, permit).await
+        }
         Route::Exec(target) => {
             handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
         }

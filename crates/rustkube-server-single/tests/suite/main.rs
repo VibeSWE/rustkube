@@ -7993,9 +7993,14 @@ async fn krew_r7_f5_recreated_pod_never_serves_predecessor_logs() {
     let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
     assert_eq!((code, body.as_str()), (200, "old-pod-secret-log\n"));
 
-    // Hold the old sandbox in the runtime so it survives across delete + recreate,
-    // keeping the new Pod gated with no sandbox yet.
+    // Hold the kubelet informer's Pod lookup frozen at `old_uid` (deliberately one revision
+    // behind!) AND hold the old sandbox in the runtime so cached UID, PodStatus, and retained
+    // sandbox ALL agree on the predecessor across delete + recreate!
     let fake = handle.fake_kubelet().unwrap();
+    assert!(
+        fake.pods.freeze_pod("default", "recreated"),
+        "expected kubelet informer to have cached old pod before recreate"
+    );
     fake.runtime.fail_sandbox_removals(100);
     remote
         .delete_typed::<PodObj>(
@@ -8055,9 +8060,16 @@ async fn krew_r7_f5_recreated_pod_never_serves_predecessor_logs() {
         .0;
     let new_uid = new_pod.metadata.uid.clone();
     assert_ne!(new_uid, old_uid);
-    // Give the kubelet informer a moment to observe the new Pod UID.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // Old sandbox is STILL present; new sandbox does NOT exist yet.
+    // No convergence sleep: verify the kubelet informer is STILL pinned to `old_uid` AND
+    // the old sandbox is still alive while the API server has `new_uid`!
+    let (cached_pod, _) = fake
+        .pods
+        .pod_and_status("default", "recreated")
+        .expect("frozen kubelet pod lookup must still see predecessor");
+    assert_eq!(
+        cached_pod.metadata.uid, old_uid,
+        "kubelet informer must deliberately lag one revision behind at old_uid"
+    );
     assert!(
         fake.runtime.sandbox_uids().contains(&old_uid),
         "old sandbox should still be present"
@@ -8067,14 +8079,16 @@ async fn krew_r7_f5_recreated_pod_never_serves_predecessor_logs() {
         "new sandbox should not exist yet"
     );
 
-    // Requesting logs for the recreated Pod MUST NOT return the predecessor's logs!
+    // Requesting logs for the recreated Pod MUST NOT return the predecessor's logs:
+    // API server forwards `X-RustKube-Pod-UID: <new_uid>` and kubelet rejects the mismatch!
     let (code, body) = raw_https_get(addr, base, &ca, Some(admin)).await;
     assert!(
         code != 200 && !body.contains("old-pod-secret-log"),
         "recreated pod received predecessor's logs! status={code} body={body:?}"
     );
 
-    // Clear injected failure so shutdown cleans up cleanly.
+    // Clear frozen view & injected failure so shutdown cleans up cleanly.
+    fake.pods.clear_frozen();
     fake.runtime.fail_sandbox_removals(0);
     handle.shutdown().await.unwrap();
 }
@@ -8422,13 +8436,14 @@ async fn krew_r7_f9_websocket_pods_log_delivers_frames_through_shipped_https_lis
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
     let req = format!(
         "GET /api/v1/namespaces/default/pods/wslog/log HTTP/1.1\r\n\
          Host: 127.0.0.1:{}\r\n\
          Connection: Upgrade\r\n\
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
          Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n",
         addr.port()
     );
@@ -8455,19 +8470,70 @@ async fn krew_r7_f9_websocket_pods_log_delivers_frames_through_shipped_https_lis
         head.starts_with("HTTP/1.1 101 "),
         "expected 101 Switching Protocols, got: {head:?}"
     );
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("sec-websocket-protocol: binary.k8s.io"),
-        "missing binary.k8s.io protocol header: {head:?}"
+    // Compute RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key || GUID)).
+    let digest = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    );
+    let expected_accept = {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = digest.as_ref();
+        let mut out = String::with_capacity(28);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TBL[(b0 >> 2) as usize] as char);
+            out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    assert_eq!(expected_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    let mut got_proto = None;
+    let mut got_accept = None;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "sec-websocket-protocol" => got_proto = Some(v.trim().to_owned()),
+                "sec-websocket-accept" => got_accept = Some(v.trim().to_owned()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        got_proto.as_deref(),
+        Some("binary.k8s.io"),
+        "missing/wrong binary.k8s.io protocol header: {head:?}"
+    );
+    assert_eq!(
+        got_accept.as_deref(),
+        Some(expected_accept.as_str()),
+        "Sec-WebSocket-Accept mismatch: {head:?}"
     );
 
     let mut ws_bytes = raw[header_end..].to_vec();
     let payload = tokio::time::timeout(Duration::from_secs(5), async {
         let mut collected = Vec::new();
+        let mut in_binary = false;
         loop {
-            // Parse minimal unmasked server->client RFC 6455 frames.
+            // Parse strict unmasked server->client RFC 6455 binary frames (`binary.k8s.io`).
             while ws_bytes.len() >= 2 {
+                let fin = (ws_bytes[0] & 0x80) != 0;
+                let rsv = ws_bytes[0] & 0x70;
                 let opcode = ws_bytes[0] & 0x0f;
+                let masked = (ws_bytes[1] & 0x80) != 0;
+                assert_eq!(rsv, 0, "unexpected non-zero RSV bits in WebSocket frame");
+                assert!(!masked, "server->client WebSocket frame must not be masked");
                 let len_byte = ws_bytes[1] & 0x7f;
                 let (hdr_len, pay_len) = if len_byte < 126 {
                     (2usize, usize::from(len_byte))
@@ -8500,15 +8566,40 @@ async fn krew_r7_f9_websocket_pods_log_delivers_frames_through_shipped_https_lis
                 }
                 let frame_payload = ws_bytes[hdr_len..hdr_len + pay_len].to_vec();
                 ws_bytes.drain(..hdr_len + pay_len);
-                if opcode == 0x2 || opcode == 0x1 || opcode == 0x0 {
-                    collected.extend_from_slice(&frame_payload);
-                } else if opcode == 0x8 {
-                    return collected;
+                match opcode {
+                    0x2 => {
+                        assert!(
+                            !in_binary,
+                            "unexpected new binary frame while fragmented binary message is active"
+                        );
+                        collected.extend_from_slice(&frame_payload);
+                        in_binary = !fin;
+                    }
+                    0x0 => {
+                        assert!(
+                            in_binary,
+                            "unexpected WebSocket continuation frame outside an active binary message"
+                        );
+                        collected.extend_from_slice(&frame_payload);
+                        in_binary = !fin;
+                    }
+                    0x1 => {
+                        panic!("binary.k8s.io WebSocket stream sent forbidden text frame (opcode 0x1)");
+                    }
+                    0x8 => {
+                        assert!(fin && !in_binary, "invalid close frame state");
+                        return collected;
+                    }
+                    0x9 | 0xa => {
+                        assert!(fin, "control frame must not be fragmented");
+                    }
+                    other => panic!("unexpected WebSocket opcode 0x{other:x}"),
                 }
             }
-            if collected
-                .windows(b"ws-frame-hello\n".len())
-                .any(|w| w == b"ws-frame-hello\n")
+            if !in_binary
+                && collected
+                    .windows(b"ws-frame-hello\n".len())
+                    .any(|w| w == b"ws-frame-hello\n")
             {
                 return collected;
             }

@@ -669,12 +669,15 @@ enum PodLookupSource {
     Static(Arc<Mutex<StaticPodMap>>),
 }
 
+type FrozenPodMap = HashMap<(String, String), (Arc<PodObj>, v1::PodStatus)>;
+
 /// Read-only view of the kubelet's current Pod objects and cached `PodStatus`es
 /// (matching upstream `kl.GetPodByName` + `kl.statusManager.GetPodStatus`).
 #[derive(Clone, Debug)]
 pub struct KubeletPodLookup {
     source: PodLookupSource,
     observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+    frozen: Arc<Mutex<FrozenPodMap>>,
 }
 
 impl KubeletPodLookup {
@@ -687,6 +690,7 @@ impl KubeletPodLookup {
         Self {
             source: PodLookupSource::Informer(lister),
             observed,
+            frozen: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -703,7 +707,31 @@ impl KubeletPodLookup {
         Self {
             source: PodLookupSource::Static(Arc::new(Mutex::new(by_name))),
             observed: Arc::new(Mutex::new(observed)),
+            frozen: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Pins the currently observed `(Pod, PodStatus)` for `(namespace, name)` so later
+    /// [`Self::pod_and_status`] lookups continue seeing that stale revision even after
+    /// the informer advances (deterministic stale-informer test seam).
+    #[must_use]
+    pub fn freeze_pod(&self, namespace: &str, name: &str) -> bool {
+        let Some(current) = self.pod_and_status(namespace, name) else {
+            return false;
+        };
+        self.frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((namespace.to_owned(), name.to_owned()), current);
+        true
+    }
+
+    /// Releases all pinned stale pod views installed by [`Self::freeze_pod`].
+    pub fn clear_frozen(&self) {
+        self.frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns the kubelet's current Pod for `(namespace, name)` and its latest cached
@@ -715,6 +743,15 @@ impl KubeletPodLookup {
         namespace: &str,
         name: &str,
     ) -> Option<(Arc<PodObj>, v1::PodStatus)> {
+        if let Some(pinned) = self
+            .frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned()
+        {
+            return Some(pinned);
+        }
         let pod = match &self.source {
             PodLookupSource::Informer(lister) => lister.get(namespace, name)?,
             PodLookupSource::Static(map) => map

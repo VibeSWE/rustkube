@@ -97,6 +97,8 @@ pub struct FakeKubeletHandles {
     pub volumes: Arc<FakeVolumes>,
     /// Fake pod network.
     pub network: Arc<FakeNetwork>,
+    /// Shared kubelet Pod/status lookup (also held by `NodeLogBackend`).
+    pub pods: rk_kubelet::KubeletPodLookup,
 }
 
 enum KubeletInstance {
@@ -1542,7 +1544,7 @@ fn build_kubelet(
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
             let pods = kubelet.pod_lookup();
-            let api = api.start(config, Arc::clone(&runtime), pods, log_root)?;
+            let api = api.start(config, Arc::clone(&runtime), pods.clone(), log_root)?;
             Ok((
                 KubeletInstance::Fake(
                     kubelet,
@@ -1551,6 +1553,7 @@ fn build_kubelet(
                         images,
                         volumes,
                         network,
+                        pods,
                     },
                 ),
                 api,

@@ -97,6 +97,10 @@ pub struct Client {
     buf: Vec<u8>,
     scratch: Vec<u8>,
     events: VecDeque<Event>,
+    /// Negotiated wire protocol version ([`api::API_VERSION_V1`] or [`api::API_VERSION_V2`]).
+    proto: u8,
+    /// Whether [`Self::version`] has been exchanged with the peer on this connection.
+    negotiated: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
 }
@@ -130,10 +134,18 @@ impl Client {
             buf: Vec::new(),
             scratch: Vec::new(),
             events: VecDeque::new(),
+            proto: api::API_VERSION_V1,
+            negotiated: false,
             resync: None,
         };
         c.set_timeout(Some(Duration::from_secs(10)))?;
         Ok(c)
+    }
+
+    /// Negotiated wire protocol version on this connection.
+    #[must_use]
+    pub const fn proto_version(&self) -> u8 {
+        self.proto
     }
 
     /// Receive timeout (`None` = block forever).
@@ -146,9 +158,16 @@ impl Client {
     }
 
     fn send(&mut self, req: Request) -> io::Result<u32> {
+        // Always send `Request::Version` at protocol v1 so both v1 and v2 servers accept
+        // the capability probe without dropping the connection.
+        let version = if matches!(req, Request::Version) {
+            api::API_VERSION_V1
+        } else {
+            self.proto
+        };
         let req_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        if !api::encode_frame(&mut self.scratch, &Frame::Request { req_id, req }) {
+        if !api::encode_frame_version(&mut self.scratch, version, &Frame::Request { req_id, req }) {
             // Never send a clamped (silently altered) or oversized request.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -159,11 +178,18 @@ impl Client {
         Ok(req_id)
     }
 
+    fn ensure_negotiated(&mut self) -> io::Result<()> {
+        if !self.negotiated {
+            let _ = self.version()?;
+        }
+        Ok(())
+    }
+
     fn recv(&mut self) -> io::Result<(Frame, Vec<OwnedFd>)> {
         let (n, fds) = transport::recv_frame(&self.fd, &mut self.buf)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "rt closed the connection")
         })?;
-        let frame = api::decode_frame(self.buf.get(..n).unwrap_or_default())
+        let (_, frame) = api::decode_frame_version(self.buf.get(..n).unwrap_or_default())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok((frame, fds))
     }
@@ -213,7 +239,7 @@ impl Client {
         }
     }
 
-    /// `Version`.
+    /// `Version` (also negotiates the highest mutually supported wire protocol version).
     ///
     /// # Errors
     /// See [`Self::call`].
@@ -225,13 +251,17 @@ impl Client {
                 generation,
                 pid,
                 exit_info,
-            } => Ok(VersionInfo {
-                api,
-                anchor_proto,
-                generation,
-                pid,
-                exit_info,
-            }),
+            } => {
+                self.proto = api.clamp(api::API_VERSION_V1, api::API_VERSION);
+                self.negotiated = true;
+                Ok(VersionInfo {
+                    api,
+                    anchor_proto,
+                    generation,
+                    pid,
+                    exit_info,
+                })
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -300,6 +330,7 @@ impl Client {
     /// # Errors
     /// See [`Self::call`].
     pub fn container_status(&mut self, id: ContainerId) -> io::Result<ContainerStatus> {
+        self.ensure_negotiated()?;
         match self.call(Request::ContainerStatus(id))? {
             Response::Status(s) => Ok(*s),
             other => Err(unexpected(&other)),
@@ -311,6 +342,7 @@ impl Client {
     /// # Errors
     /// See [`Self::call`].
     pub fn list_containers(&mut self, pod: Option<PodUid>) -> io::Result<Vec<ContainerStatus>> {
+        self.ensure_negotiated()?;
         let id = self.send(Request::ListContainers(pod))?;
         let mut all = Vec::new();
         loop {
@@ -351,6 +383,7 @@ impl Client {
     /// # Errors
     /// See [`Self::call`].
     pub fn snapshot(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
+        self.ensure_negotiated()?;
         let id = self.send(Request::Snapshot)?;
         let (mut sb, mut cs) = (Vec::new(), Vec::new());
         loop {
@@ -508,5 +541,229 @@ impl Client {
     /// See [`Self::call`].
     pub fn reexec(&mut self) -> io::Result<()> {
         self.call_ok(Request::Reexec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        API_VERSION_V1, API_VERSION_V2, ContainerState, ExitInfo, ExitReason, ExitVia, SandboxState,
+    };
+    use crate::server::Conn;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    fn sample_exited_draining() -> ContainerStatus {
+        ContainerStatus {
+            id: ContainerId::new("c-1").unwrap(),
+            pod_uid: PodUid::new("p-1").unwrap(),
+            name: "app".into(),
+            state: ContainerState::Exited,
+            pid: 99,
+            created_ns: 10,
+            started_ns: 20,
+            exit: Some(ExitInfo {
+                code: 0,
+                signal: 0,
+                reason: ExitReason::Completed,
+                via: ExitVia::AnchorWaitid,
+                oom_kills: 0,
+                finished_ns: 30,
+            }),
+            log_path: "/var/log/pods/p-1/0.log".into(),
+            log_incomplete: false,
+            logs_drained: false,
+        }
+    }
+
+    fn client_from_fd(fd: OwnedFd) -> Client {
+        Client {
+            fd,
+            next_id: 1,
+            buf: Vec::new(),
+            scratch: Vec::new(),
+            events: VecDeque::new(),
+            proto: API_VERSION_V1,
+            negotiated: false,
+            resync: None,
+        }
+    }
+
+    fn spawn_mock_peer(
+        peer_fd: OwnedFd,
+        advertised_version: u8,
+        st: ContainerStatus,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut out = Vec::new();
+            let sb = SandboxStatus {
+                spec: SandboxSpec {
+                    pod_uid: PodUid::new("p-1").unwrap(),
+                    name: "web".into(),
+                    namespace: "default".into(),
+                    hostname: "web".into(),
+                    share_pid: false,
+                },
+                state: SandboxState::Ready,
+                created_ns: 5,
+            };
+            while let Ok(Some((n, _))) = transport::recv_frame(&peer_fd, &mut buf) {
+                let (ver, frame) = api::decode_frame_version(&buf[..n]).unwrap();
+                assert!(
+                    ver <= advertised_version,
+                    "client sent v{ver} frame to v{advertised_version} server"
+                );
+                let Frame::Request { req_id, req } = frame else {
+                    panic!("expected request");
+                };
+                match req {
+                    Request::Version => {
+                        assert_eq!(ver, API_VERSION_V1, "Version probe must always use v1");
+                        let resp = Response::Version {
+                            api: advertised_version,
+                            anchor_proto: 1,
+                            generation: 1,
+                            pid: 1,
+                            exit_info: "test".into(),
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::ContainerStatus(_) => {
+                        let resp = Response::Status(Box::new(st.clone()));
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::ListContainers(_) => {
+                        let resp = Response::Containers {
+                            list: vec![st.clone()],
+                            more: false,
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::Snapshot => {
+                        let c1 = Response::SnapshotChunk {
+                            sandboxes: vec![sb.clone()],
+                            containers: vec![st.clone()],
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: c1 }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                        let end = Response::SnapshotEnd { head_seq: 42 };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: end }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn mixed_version_v2_client_against_v1_and_v2_servers() {
+        let st = sample_exited_draining();
+
+        // 1. v2 client <-> v1 server: negotiates down to v1, decodes Status/List/Snapshot cleanly.
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let srv = spawn_mock_peer(b, API_VERSION_V1, st.clone());
+        let mut client = client_from_fd(a);
+        let got_st = client.container_status(st.id).unwrap();
+        assert_eq!(client.proto_version(), API_VERSION_V1);
+        assert!(
+            got_st.logs_drained,
+            "v1 fallback treats exited container as drained"
+        );
+        let got_list = client.list_containers(None).unwrap();
+        assert_eq!(got_list.len(), 1);
+        assert!(got_list[0].logs_drained);
+        let (sbs, ctrs, seq) = client.snapshot().unwrap();
+        assert_eq!((sbs.len(), ctrs.len(), seq), (1, 1, 42));
+        assert!(ctrs[0].logs_drained);
+        drop(client);
+        srv.join().unwrap();
+
+        // 2. v2 client <-> v2 server: upgrades to v2, preserves `logs_drained = false` on Exited!
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let srv = spawn_mock_peer(b, API_VERSION_V2, st.clone());
+        let mut client = client_from_fd(a);
+        let got_st = client.container_status(st.id).unwrap();
+        assert_eq!(client.proto_version(), API_VERSION_V2);
+        assert!(
+            !got_st.logs_drained,
+            "v2 must preserve logs_drained=false on Exited container"
+        );
+        let got_list = client.list_containers(None).unwrap();
+        assert!(!got_list[0].logs_drained);
+        let (_, ctrs, _) = client.snapshot().unwrap();
+        assert!(!ctrs[0].logs_drained);
+        drop(client);
+        srv.join().unwrap();
+
+        // 3. v1 client <-> v2 server Conn: Conn defaults/sticks to v1 and emits exact v1 Status bytes.
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let mut conn = Conn::new(b, (0, 0));
+        conn.proto = API_VERSION_V1;
+        let mut scratch = Vec::new();
+        conn.send(
+            &Frame::Response {
+                req_id: 9,
+                resp: Response::Status(Box::new(st.clone())),
+            },
+            Vec::new(),
+            &mut scratch,
+        );
+        let mut rbuf = Vec::new();
+        let (n, _) = transport::recv_frame(&a, &mut rbuf).unwrap().unwrap();
+        assert_eq!(rbuf[3], API_VERSION_V1);
+        let (ver, frame) = api::decode_frame_version(&rbuf[..n]).unwrap();
+        assert_eq!(ver, API_VERSION_V1);
+        let Frame::Response {
+            resp: Response::Status(dec),
+            ..
+        } = frame
+        else {
+            panic!("expected Status");
+        };
+        assert_eq!(dec.id, st.id);
+        assert!(dec.logs_drained);
     }
 }

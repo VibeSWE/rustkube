@@ -950,10 +950,14 @@ struct Generation {
     verify: Option<PrefixVerify>,
     /// Final drain only: exclusive end offset recorded by the snapshot.
     end: Option<u64>,
+    /// Rotated filename (`<attempt>.log.<stamp>`) observed for this generation inside the
+    /// container log directory, if known (used to suppress replaying this exact rotated
+    /// file while it remains on disk without caching a stale `(dev, ino)` across pruning).
+    rotated_name: Option<String>,
 }
 
 impl Generation {
-    fn fresh(file: File, id: (u64, u64)) -> Self {
+    fn fresh(file: File, id: (u64, u64), rotated_name: Option<String>) -> Self {
         Self {
             file,
             id,
@@ -965,6 +969,7 @@ impl Generation {
             unverified: false,
             verify: None,
             end: None,
+            rotated_name,
         }
     }
 
@@ -1045,17 +1050,20 @@ enum Anchor {
 /// the `(dev, ino)` it had when listed.
 type ListedGeneration = (String, (u64, u64));
 
-/// A successor generation opened and identity-checked: the descriptor and its `(dev, ino)`.
-type OpenedGeneration = (File, (u64, u64));
+/// A successor generation opened and identity-checked: the descriptor, its `(dev, ino)`,
+/// and its rotated filename when opened from a stamped rotated entry (`None` for `<attempt>.log`).
+type OpenedGeneration = (File, (u64, u64), Option<String>);
 
 /// One look at the container log directory from a pinned generation's point of view.
-/// Two looks describe the same state only if they agree on **both** fields.
+/// Two looks describe the same state only if they agree on **every** field.
 #[derive(Debug, PartialEq, Eq)]
 struct Successors {
     /// The generations after the anchor, in rotation order.
     listed: Vec<ListedGeneration>,
     /// Whether the anchor had no name left, sampled after this look read the directory.
     anchor_unlinked: bool,
+    /// Rotated filename under which the anchor itself was seen in this listing, if any.
+    anchor_rotated_name: Option<String>,
 }
 
 impl Successors {
@@ -1086,31 +1094,46 @@ impl From<io::Error> for OpenFailure {
     }
 }
 
-/// Bounded set of generation identities (`(dev, ino)`) already known to this follower
-/// (rotated files that already existed when `0.log` was opened, plus every generation
-/// entered since). Used to suppress known duplicates (e.g. an interrupted-compression
-/// leftover) without relying on `ctime` comparisons against `.gz` files across backward
-/// clock steps.
+/// Bounded map of rotated generation identities (`rotated_filename -> (dev, ino)`)
+/// already known to this follower (rotated files that already existed before `<attempt>.log`
+/// was opened, plus rotated generations already read and left) **only while that exact
+/// filename still exists in the directory with that exact `(dev, ino)`**.
+///
+/// Entries whose filename vanishes from a directory scan (pruned/compressed) or whose
+/// inode changes are evicted immediately, so OS inode reuse on a newer rotated generation
+/// can never cause a live rotated file to be skipped.
 #[derive(Debug, Default)]
 struct SeenGenerations {
-    set: std::collections::BTreeSet<(u64, u64)>,
-    order: VecDeque<(u64, u64)>,
+    entries: std::collections::BTreeMap<String, (u64, u64)>,
+    order: VecDeque<String>,
 }
 
 impl SeenGenerations {
-    fn insert(&mut self, id: (u64, u64)) {
-        if self.set.insert(id) {
-            self.order.push_back(id);
-            while self.order.len() > MAX_ROTATED_GENERATIONS {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.set.remove(&evicted);
-                }
+    fn insert(&mut self, name: String, id: (u64, u64)) {
+        if let Some(slot) = self.entries.get_mut(&name) {
+            *slot = id;
+            return;
+        }
+        self.entries.insert(name.clone(), id);
+        self.order.push_back(name);
+        while self.order.len() > MAX_ROTATED_GENERATIONS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
             }
         }
     }
 
-    fn contains(&self, id: (u64, u64)) -> bool {
-        self.set.contains(&id)
+    fn contains(&self, name: &str, id: (u64, u64)) -> bool {
+        self.entries.get(name).copied() == Some(id)
+    }
+
+    fn retain_present(&mut self, present: &[ListedGeneration]) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|name, id| present.iter().any(|(n, cur_id)| n == name && cur_id == id));
+        self.order.retain(|name| self.entries.contains_key(name));
     }
 }
 
@@ -1160,12 +1183,12 @@ impl core::fmt::Debug for TestHook {
 /// `<attempt>.log`. The follower owns a cursor into exactly one generation (`cur`) and
 /// only ever moves forward through this attempt's generations.
 ///
-/// | State   | Entered                                                        | Leaves to |
-/// |---------|----------------------------------------------------------------|-----------|
-/// | `Plain` | opened without `follow`, with `previous`, or already terminated | `Done` at EOF |
-/// | `Live`  | opened with `follow` on a running attempt                       | `Final`, `Done` (`limitBytes`) |
-/// | `Final` | [`Self::stop_following`]: the followed attempt ended            | `Done` |
-/// | `Done`  | everything owed was published                                   | - |
+/// | State   | Entered                                                                 | Leaves to |
+/// |---------|-------------------------------------------------------------------------|-----------|
+/// | `Plain` | opened without `follow`, or target attempt already terminated/drained   | `Done` at EOF |
+/// | `Live`  | opened with `follow` on an active or still-draining attempt (incl. `--previous -f`) | `Final`, `Done` (`limitBytes`) |
+/// | `Final` | [`Self::stop_following`]: the followed attempt exited and drained       | `Done` |
+/// | `Done`  | everything owed was published                                           | - |
 ///
 /// Every [`Self::poll_batch`] call takes steps until its one raw-read budget
 /// ([`BATCH_BYTES`]) is spent or a step decides the poll. A step reads its inputs in this
@@ -1190,16 +1213,18 @@ impl core::fmt::Debug for TestHook {
 ///    probed again before publishing (an append moves the view on every write, so
 ///    insisting on `v1 == v0` would starve a busy container).
 /// 4. **End of `cur`** (`pos == min(len, end)`):
-///    * `Live`: stat the attempt's own path. Same inode: wait. Otherwise find the next
-///      generation (below), open it, and compare the *opened* descriptor's `(dev, ino)`
-///      with what was listed and with the pinned descriptors; pin it, drain `cur` to EOF,
-///      then stat the path once more: if it is `cur` again the rotation was rolled back
-///      (kubelet renames the file back when `ReopenContainerLog` fails), so the pinned
-///      successor is dropped and the cursor kept; otherwise flush the buffered physical
-///      line, switch, and end the poll: the successor is first read by the next poll,
-///      after another look at the generation just left (see "Leaving a generation").
-///      That generation stays pinned as `prev`, so a rollback *after* the switch
-///      resumes it at its cursor instead of replaying it from offset 0.
+///    * `Live`: stat the attempt's own path. Same inode: wait (forgetting any pinned
+///      `next` from a rolled-back rotation). Otherwise find the immediate successor, open
+///      it, and pin it as `next`. Before switching off `cur`, verify writer completion on
+///      `cur` via Linux `fcntl(F_SETSIG=SIGURG)` + `fcntl(F_SETLEASE, F_RDLCK)`: only when
+///      the kernel confirms [`crate::sys::WriterProbe::Inactive`] (zero open write fds on
+///      `cur`) and a final re-stat shows no trailing bytes does the follower flush the
+///      buffered physical line and switch to `next`. If the probe reports `Active` or
+///      `Unknown` (leases unsupported), `next` stays pinned and the follower stays on `cur`
+///      so late appends drain in strict order until either the writer closes (`Inactive`)
+///      or the runtime confirms attempt exit & pipe drain ([`Self::stop_following`]).
+///      The departed `cur` stays pinned as `prev` solely so a rotation rollback back onto
+///      that inode resumes at its saved cursor instead of replaying from offset 0.
 ///    * `Final`: switch to the next generation of the snapshot, or finish.
 ///
 /// *Rewind* (same inode truncated or rewritten): the buffered physical line is flushed,
@@ -1234,85 +1259,72 @@ impl core::fmt::Debug for TestHook {
 /// listed and a second listing, taken after the files were opened, agrees with the
 /// first in both the successors and that link state; otherwise it is retried.
 ///
-/// A stamped file whose `.gz` also exists is skipped only when the `.gz` is newer than
-/// it (`ctime`): that is the leftover of an interrupted compression (upstream
-/// `isInUse`). A stamped file at least as new as the `.gz` of the same name is a fresh
-/// generation that shares a second-resolution stamp with an older, compressed one.
-/// A generation that was removed, or exists only as `.gz`, is skipped without error:
-/// what is still readable is delivered in order (upstream's follower reopens only the
-/// basename and never reads a rotated file).
+/// Duplicate suppression uses exact verifiable generation identity rather than `.gz`
+/// `ctime` heuristics or unbounded `(dev, ino)` caches:
+/// * `seen_rotated` records `(rotated_filename, (dev, ino))` for rotated files that
+///   already existed before `<attempt>.log` was opened and for rotated generations this
+///   follower has already left, **evicting** any entry whose filename disappears or
+///   changes inode in a subsequent directory scan. Thus an interrupted-compression
+///   leftover still sitting untouched under its original name+inode is skipped, while
+///   a fresh same-stamp generation (even across a backward clock step) or a newer
+///   rotated file reusing a pruned inode is always delivered.
+/// * Currently pinned open descriptors (`cur`, `prev`, `next`) cannot have their inodes
+///   reused by the OS while held open, so they are also never mistaken for successors.
 ///
 /// Limits. The order of two generations is known only from their stamps: a writer that
 /// reuses a stamp or steps it back (upstream kubelet when the wall clock repeats a
 /// second or steps back; `rustkube-rt` never does) can leave a newer generation named
 /// before an older retained one, and a follower holding the older one then moves
 /// straight to `<attempt>.log`. One listing keeps the newest
-/// [`MAX_ROTATED_GENERATIONS`] entries with this log's rotated-name pattern, however
-/// many unrelated entries (other attempts' logs and their generations) surround
-/// them, and walks at most [`MAX_LOG_DIR_SCAN`] entries of any name; in a directory
-/// larger than that it works with the generations found up to there.
+/// [`MAX_ROTATED_GENERATIONS`] entries with this log's rotated-name pattern and walks at
+/// most [`MAX_LOG_DIR_SCAN`] entries of any name; if a directory exceeds
+/// [`MAX_LOG_DIR_SCAN`] (`scan_truncated = true`), initial open, live polling, and final
+/// drain all fail explicitly with an I/O error rather than silently skipping generations
+/// or returning a clean EOF.
 ///
 /// # Leaving a generation
-/// Seeing the successor does not prove that the writer is done with the generation
-/// being left. containerd's `ReopenContainerLog` opens the new file, swaps its loggers
-/// and only then closes the old ones; the old logger still writes the lines it had
-/// already taken from the container, and closes the file, after the call returned. So
-/// `A` can receive complete lines after `B` exists and even after `B` has content.
-/// CRI-O's conmon and `rustkube-rt` are single-threaded and close `A` before `B` is
-/// created. Nothing a reader can observe proves "no writer holds `A` any more", so the
-/// follower does not try to decide that at the switch. Instead:
+/// Seeing a successor does not prove that the writer is done with `cur` (containerd's
+/// `ReopenContainerLog` opens the new file, swaps loggers, and only then closes the old
+/// writer after flushing in-flight lines). Therefore `live_eof` NEVER switches off `cur`
+/// while any writer may still hold `cur`:
 ///
-/// * The generation just left stays pinned as `prev`, and **every later poll first
-///   publishes whatever was appended to it** (whole lines, charged to the same
-///   [`BATCH_BYTES`] budget; `cur` is not read while `prev` has unread bytes).
-/// * The poll that switches does not read the successor, so whatever the old writer
-///   flushes within one poll interval of the switch is still published before the
-///   successor's first line. A line flushed later than that is published when it is
-///   seen: late, never lost.
-/// * `prev` is watched until one of these ends the watch: it has no name left
-///   (retention only touches generations older than the latest rotated one, a whole
-///   rotation after its writer was told to reopen); the cursor leaves its successor
-///   too (a second rotation completed); or the attempt ended and what the final
-///   snapshot recorded of it was delivered. An unterminated last line is published
-///   when the watch ends. A `prev` that shrank (rewritten in place after it was
-///   rotated, which no runtime does) is dropped, not replayed.
-///
-/// Checked against the runtimes: containerd's old logger finishes with the lines of
-/// one in-flight read and is not blocked on the container, kubelet asks for the next
-/// reopen no sooner than its log monitor period (10 s) later, and neither kubelet nor
-/// `rustkube-rt` removes or compresses the latest rotated generation; for conmon and
-/// `rustkube-rt` the watch never finds anything.
-///
-/// A rotation rollback resumes this same `prev`: what was published from it in the
-/// meantime advanced its cursor, so nothing is replayed.
+/// * On Linux, `probe_no_active_writer` first checks `fcntl(F_SETSIG, SIGURG)` and then
+///   probes `fcntl(F_SETLEASE, F_RDLCK)` (immediately releasing `F_UNLCK` on success).
+///   Only [`crate::sys::WriterProbe::Inactive`] (zero open write fds) permits switching
+///   to `next` while the attempt is still live, after a final re-stat of `cur`.
+/// * On `Active` or `Unknown` (filesystem/permissions without lease support), `next`
+///   stays pinned and the follower remains on `cur` draining late appends in strict order
+///   until either the probe observes `Inactive` or the runtime confirms the attempt exited
+///   and drained ([`Self::stop_following`]).
+/// * After switching, the departed generation is kept as `prev` solely so a rotation
+///   rollback onto that inode resumes at its saved cursor rather than replaying from
+///   offset 0; no lines are ever published out of order from `prev`.
 ///
 /// # Final drain
-/// The first poll after [`Self::stop_following`] takes one snapshot: the generation
-/// just left (`prev`, if it is still watched), `cur`, then every later generation
-/// (each pinned by an open descriptor, at most [`MAX_FINAL_GENERATIONS`]), each with
-/// its length at that moment as `end`. Only those bytes are owed, `prev`'s first; the
-/// path is never looked at again. A generation rewritten in place
-/// after the snapshot is rewound and re-read at its new length, at most
-/// [`FINAL_DRAIN_MAX_REWINDS`] times. A file that keeps changing while it is drained
-/// (the container was reported gone but still writes) is given
-/// [`FINAL_DRAIN_MAX_UNSTABLE_POLLS`] polls to hold still; after that the drain stops
-/// insisting on a stable view and reads on with the `Live` checks.
+/// The first poll after [`Self::stop_following`] takes one snapshot: `cur`, any already
+/// pinned `next`, and every later generation discovered from that anchor (each pinned by
+/// an open descriptor, at most [`MAX_FINAL_GENERATIONS`]), each with its length at that
+/// moment as `end`. Directory scan truncation or listing I/O errors during the snapshot
+/// propagate out of [`Self::poll_batch`] and surface as an explicit error on the HTTP
+/// stream body rather than silently terminating with a clean EOF (missing directory
+/// `NotFound` drains what is already pinned). A generation rewritten in place after the
+/// snapshot is rewound and re-read at its new length, at most
+/// [`FINAL_DRAIN_MAX_REWINDS`] times. A file that keeps changing while it is drained is
+/// given [`FINAL_DRAIN_MAX_UNSTABLE_POLLS`] polls to hold still; after that the drain
+/// stops insisting on a stable view and reads on with the `Live` checks.
 ///
 /// # Invariants
 /// 1. Every complete line of the followed attempt that is on disk in a plain generation
-///    when the attempt ends is delivered exactly once, provided the files hold still
-///    for one validation (see above for what happens when they do not). Lines of one
-///    generation are delivered in file order and generations in rotation order; the
-///    one exception is a line its writer appended to a generation more than one poll
-///    after the cursor left it, which is delivered when it is seen.
+///    when the attempt exits and drains is delivered exactly once in strict file and
+///    rotation order (no out-of-order late-writer interleaving), provided the files hold
+///    still for one validation and the directory scan does not truncate.
 /// 2. No line of another attempt is delivered: only `<attempt>.log` and its stamped
 ///    generations inside the followed pod's container directory are ever opened, and
 ///    a stream is only ever opened on the attempt its backend names (a file of that
 ///    attempt that is absent is waited for, never substituted; see
 ///    [`prepare_log_stream`]).
-/// 3. Raw reads per poll (stream reads of every generation including the one just
-///    left, digest re-reads and fingerprint probes together) never exceed
-///    [`BATCH_BYTES`].
+/// 3. Raw reads per poll (stream reads, digest re-reads, and fingerprint probes together)
+///    never exceed [`BATCH_BYTES`].
 /// 4. After the attempt ends the stream finishes in a bounded number of polls: at most
 ///    `(bytes owed + digest re-reads) / BATCH_BYTES` plus one per generation, rewind and
 ///    unstable poll, all of which are capped.
@@ -1331,8 +1343,9 @@ pub struct LogFollower {
     /// `Live`: the successor of `cur`, opened and identity-checked, waiting for `cur`'s
     /// writer to close and `cur` to reach its final EOF.
     next: Option<Box<Generation>>,
-    /// Known generation identities (pre-existing older rotated files + entered generations).
-    seen_ids: Box<SeenGenerations>,
+    /// Known rotated generation identities (`rotated_name -> (dev, ino)`), evicted when
+    /// pruned or replaced so inode reuse never suppresses a newer rotated generation.
+    seen_rotated: Box<SeenGenerations>,
     /// `Final`: the generations after `cur` recorded by the snapshot, in rotation order.
     final_chain: Option<VecDeque<Generation>>,
     raw_buf: Vec<u8>,
@@ -1363,6 +1376,10 @@ pub struct LogFollower {
     total_bytes_read: u64,
     #[cfg(test)]
     test_hook: TestHook,
+    #[cfg(test)]
+    max_log_dir_scan: usize,
+    #[cfg(test)]
+    probe_override: Option<crate::sys::WriterProbe>,
 }
 
 const _: () = assert!(core::mem::size_of::<LogFollower>() <= 1024);
@@ -1430,31 +1447,51 @@ impl LogFollower {
 
     fn open_attempt_file(
         target: ConfinedLogTarget,
+        opts: LogOptions,
+        now: Timestamp,
+        max_tail_bytes: usize,
+    ) -> Result<(Self, Vec<Bytes>), OpenFailure> {
+        Self::open_attempt_file_with_scan_limit(target, opts, now, max_tail_bytes, MAX_LOG_DIR_SCAN)
+    }
+
+    fn open_attempt_file_with_scan_limit(
+        target: ConfinedLogTarget,
         mut opts: LogOptions,
         now: Timestamp,
         max_tail_bytes: usize,
+        max_scan: usize,
     ) -> Result<(Self, Vec<Bytes>), OpenFailure> {
         target
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned()))?;
-        if opts.previous || target.is_terminated() {
+        // Use `previous` ONLY to select the previous attempt; follow vs plain depends on
+        // THAT attempt's actual drain/termination state so `--previous -f` stays open while
+        // a previous attempt's output pipes are still draining.
+        if target.is_terminated() {
             opts.follow = false;
         }
         let root_fd = open_root_dir_fd(&target.root)?;
         let dir = ConfinedLogDir::open(root_fd.as_fd(), &target.dirs)?;
         // Snapshot rotated generations already on disk BEFORE opening `<attempt>.log`:
         // everything already rotated before open is strictly older than the generation
-        // we are about to open, so recording their `(dev, ino)` suppresses pre-existing
-        // leftovers (e.g. interrupted compressions) by generation identity without ever
-        // discarding a fresh plain successor across a backward clock step.
-        let mut pre_existing = Vec::new();
-        if let Ok(listing) =
-            dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, MAX_LOG_DIR_SCAN)
-        {
-            for (_, name) in &listing.rotated {
-                if let Ok(id) = dir.stat_id(name) {
-                    pre_existing.push(id);
-                }
+        // we are about to open, so recording `(name, (dev, ino))` suppresses pre-existing
+        // leftovers while still allowing fresh same-stamp files or inode reuse.
+        // Propagate directory listing errors and `scan_truncated` explicitly!
+        let listing =
+            dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, max_scan)?;
+        if listing.scan_truncated {
+            return Err(io::Error::other("log directory scan truncated at entry limit").into());
+        }
+        let mut pre_existing = Vec::with_capacity(listing.rotated.len());
+        for (_, name) in &listing.rotated {
+            match dir.stat_id(name) {
+                Ok(id) => pre_existing.push((name.clone(), id)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         let file = match dir.open_file(&target.file_name) {
@@ -1468,8 +1505,12 @@ impl LogFollower {
         drop(dir);
         let cutoff = opts.cutoff(now);
         let mut follower = Self::from_parts(root_fd, target, file, opts, max_tail_bytes, cutoff)?;
-        for id in pre_existing {
-            follower.seen_ids.insert(id);
+        #[cfg(test)]
+        {
+            follower.max_log_dir_scan = max_scan;
+        }
+        for (name, id) in pre_existing {
+            follower.seen_rotated.insert(name, id);
         }
 
         let mut initial = Vec::new();
@@ -1503,10 +1544,9 @@ impl LogFollower {
     ) -> io::Result<Self> {
         let meta = file.metadata()?;
         let cur_id = (meta.dev(), meta.ino());
-        let mut cur = Generation::fresh(file, cur_id);
+        let mut cur = Generation::fresh(file, cur_id, None);
         cur.prefix_view = Some(FileView::of(&meta));
-        let mut seen_ids = Box::new(SeenGenerations::default());
-        seen_ids.insert(cur_id);
+        let seen_rotated = Box::new(SeenGenerations::default());
         let remaining_bytes = opts.limit_bytes;
         Ok(Self {
             root_fd,
@@ -1515,7 +1555,7 @@ impl LogFollower {
             cur,
             prev: None,
             next: None,
-            seen_ids,
+            seen_rotated,
             final_chain: None,
             raw_buf: Vec::new(),
             raw_overflow: None,
@@ -1536,7 +1576,39 @@ impl LogFollower {
             total_bytes_read: 0,
             #[cfg(test)]
             test_hook: TestHook::default(),
+            #[cfg(test)]
+            max_log_dir_scan: MAX_LOG_DIR_SCAN,
+            #[cfg(test)]
+            probe_override: None,
         })
+    }
+
+    const fn max_dir_scan(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_log_dir_scan
+        }
+        #[cfg(not(test))]
+        {
+            MAX_LOG_DIR_SCAN
+        }
+    }
+
+    fn probe_cur_writer(&self) -> crate::sys::WriterProbe {
+        #[cfg(test)]
+        if let Some(override_probe) = self.probe_override {
+            return override_probe;
+        }
+        crate::sys::probe_no_active_writer(self.cur.file.as_fd())
+    }
+
+    fn is_pinned_other(&self, id: (u64, u64), anchor_id: (u64, u64)) -> bool {
+        if id == anchor_id {
+            return false;
+        }
+        self.cur.id == id
+            || self.prev.as_ref().is_some_and(|g| g.id == id)
+            || self.next.as_ref().is_some_and(|g| g.id == id)
     }
 
     /// Whether `current` (a fresh non-`previous` resolution of the same container) proves
@@ -1889,7 +1961,7 @@ impl LogFollower {
             return self.poll_plain(chunks);
         }
         if self.finishing && self.final_chain.is_none() {
-            self.snapshot_final_generations();
+            self.snapshot_final_generations()?;
         }
         let mut wait = false;
         for _ in 0..MAX_POLL_STEPS {
@@ -2139,8 +2211,10 @@ impl LogFollower {
         }
         self.raw_overflow = None;
         self.pending_cr = false;
-        self.seen_ids.insert(generation.id);
         let mut left = core::mem::replace(&mut self.cur, generation);
+        if let Some(ref rot_name) = left.rotated_name {
+            self.seen_rotated.insert(rot_name.clone(), left.id);
+        }
         left.verify = None;
         // Keep `left` only so a rotation rollback back onto it resumes at its cursor
         // instead of replaying from offset 0.
@@ -2188,13 +2262,13 @@ impl LogFollower {
             self.next = Some(next);
             return Ok(Step::Again);
         }
-        // Establish writer completion for `cur` BEFORE publishing `next`: if any writer
-        // still holds an open write descriptor to `cur`, stay on `cur` (keeping `next`
-        // pinned) so late appends and CRI partial continuations drain from `cur` in
-        // strict order before `next` is ever read, even across further rotations.
-        if crate::sys::probe_no_active_writer(self.cur.file.as_fd())
-            == crate::sys::WriterProbe::Active
-        {
+        // Establish writer completion for `cur` BEFORE publishing `next`: switch off a
+        // rotated file while live ONLY when the kernel lease probe proves `Inactive`
+        // (zero open write fds). On `Active` OR `Unknown` (leases unsupported), keep
+        // `next` pinned and stay on `cur` so late appends and CRI partials drain from
+        // `cur` in strict order until either the writer closes or the runtime confirms
+        // attempt completion/drain via `stop_following()`.
+        if self.probe_cur_writer() != crate::sys::WriterProbe::Inactive {
             self.next = Some(next);
             return Ok(Step::Wait);
         }
@@ -2217,14 +2291,19 @@ impl LogFollower {
         else {
             return Ok(false);
         };
-        let (file, id) = first;
+        let (file, id, rotated_name) = first;
         self.next = match self.prev.take() {
             // The rotation that led here was rolled back: resume the previous generation
             // at its own cursor instead of replaying it from offset 0.
-            Some(prev) if prev.id == id => Some(prev),
+            Some(mut prev) if prev.id == id => {
+                if rotated_name.is_some() {
+                    prev.rotated_name = rotated_name;
+                }
+                Some(prev)
+            }
             prev => {
                 self.prev = prev;
-                Some(Box::new(Generation::fresh(file, id)))
+                Some(Box::new(Generation::fresh(file, id, rotated_name)))
             }
         };
         Ok(true)
@@ -2239,12 +2318,19 @@ impl LogFollower {
     }
 
     /// One look at the directory: the generations after the anchor, in rotation order,
-    /// and whether the anchor still had a name; see "Generations and rotation order" on
-    /// [`LogFollower`].
-    fn list_successors(&self, dir: &ConfinedLogDir, anchor: Anchor) -> io::Result<Successors> {
+    /// whether the anchor still had a name, and all currently present rotated entries (for
+    /// evicting pruned entries from `seen_rotated`).
+    fn list_successors(
+        &self,
+        dir: &ConfinedLogDir,
+        anchor: Anchor,
+    ) -> io::Result<(Successors, Vec<ListedGeneration>)> {
         let pinned = self.anchor_generation(anchor);
-        let listing =
-            dir.rotated_generations(&self.file_name, MAX_ROTATED_GENERATIONS, MAX_LOG_DIR_SCAN)?;
+        let listing = dir.rotated_generations(
+            &self.file_name,
+            MAX_ROTATED_GENERATIONS,
+            self.max_dir_scan(),
+        )?;
         if listing.scan_truncated {
             return Err(io::Error::other(
                 "log directory scan truncated at entry limit",
@@ -2256,14 +2342,24 @@ impl LogFollower {
         // generation between it and `<attempt>.log` would be skipped.
         let anchor_unlinked = pinned.file.metadata()?.nlink() == 0;
         let anchor_id = pinned.id;
+        let mut present_rotated: Vec<ListedGeneration> = Vec::with_capacity(listing.rotated.len());
         let mut listed: Vec<ListedGeneration> = Vec::with_capacity(listing.rotated.len() + 1);
+        let mut anchor_rotated_name: Option<String> = None;
         for (_stamp, name) in &listing.rotated {
             match dir.stat_id(name) {
                 Ok(id) => {
-                    // Use generation identity (never `ctime` vs `.gz`) to suppress known
-                    // duplicates / pre-existing older leftovers while preserving every
-                    // distinct plain successor even across backward clock steps.
-                    if id != anchor_id && self.seen_ids.contains(id) {
+                    present_rotated.push((name.clone(), id));
+                    if id == anchor_id {
+                        anchor_rotated_name = Some(name.clone());
+                        listed.push((name.clone(), id));
+                        continue;
+                    }
+                    // Suppress duplicates ONLY while identity is verifiable:
+                    // 1) exact `(rotated_filename, (dev, ino))` still present from an earlier
+                    //    pre-existing or departed generation, OR
+                    // 2) an inode currently held open by another pinned descriptor (`cur`/`prev`/`next`),
+                    //    which the OS cannot reuse while we hold the fd.
+                    if self.seen_rotated.contains(name, id) || self.is_pinned_other(id, anchor_id) {
                         continue;
                     }
                     listed.push((name.clone(), id));
@@ -2284,10 +2380,14 @@ impl LogFollower {
             Err(e) => return Err(e),
         };
         if base == Some(anchor_id) {
-            return Ok(Successors {
-                listed: Vec::new(),
-                anchor_unlinked,
-            });
+            return Ok((
+                Successors {
+                    listed: Vec::new(),
+                    anchor_unlinked,
+                    anchor_rotated_name,
+                },
+                present_rotated,
+            ));
         }
         let mut after = match listed.iter().position(|(_, id)| *id == anchor_id) {
             Some(i) => listed.split_off(i + 1),
@@ -2299,10 +2399,14 @@ impl LogFollower {
         if let Some(id) = base {
             after.push((self.file_name.clone(), id));
         }
-        Ok(Successors {
-            listed: after,
-            anchor_unlinked,
-        })
+        Ok((
+            Successors {
+                listed: after,
+                anchor_unlinked,
+                anchor_rotated_name,
+            },
+            present_rotated,
+        ))
     }
 
     /// List the successors of the anchor generation, open each, and accept the result
@@ -2325,7 +2429,8 @@ impl LogFollower {
             };
             #[cfg(test)]
             self.hook(TestPoint::BeforeListing);
-            let first = self.list_successors(&dir, anchor)?.bounded(first_only);
+            let (first_raw, _) = self.list_successors(&dir, anchor)?;
+            let first = first_raw.bounded(first_only);
             #[cfg(test)]
             self.hook(TestPoint::BeforeOpenNext);
             let mut opened = Vec::with_capacity(first.listed.len());
@@ -2336,7 +2441,8 @@ impl LogFollower {
                         if (meta.dev(), meta.ino()) != *id {
                             break;
                         }
-                        opened.push((file, *id));
+                        let rotated_name = (name != &self.file_name).then(|| name.clone());
+                        opened.push((file, *id, rotated_name));
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     Err(e) => return Err(e),
@@ -2344,19 +2450,31 @@ impl LogFollower {
             }
             #[cfg(test)]
             self.hook(TestPoint::AfterOpenNext);
-            if opened.len() == first.listed.len()
-                && self.list_successors(&dir, anchor)?.bounded(first_only) == first
-            {
-                return Ok(Some(opened));
+            if opened.len() == first.listed.len() {
+                let (second_raw, present_rotated) = self.list_successors(&dir, anchor)?;
+                if second_raw.bounded(first_only) == first {
+                    self.seen_rotated.retain_present(&present_rotated);
+                    if let Some(rot_name) = first.anchor_rotated_name {
+                        match (anchor, self.next.as_deref_mut()) {
+                            (Anchor::Next, Some(next)) => next.rotated_name = Some(rot_name),
+                            _ => self.cur.rotated_name = Some(rot_name),
+                        }
+                    }
+                    return Ok(Some(opened));
+                }
             }
         }
         Ok(None)
     }
 
     /// Enter the `Final` state: record, once, the generations the ended attempt left on
-    /// disk and how long each is. Never fails: when the directory cannot be listed
-    /// safely (removed, replaced by a symlink) the drain ends on what is already pinned.
-    fn snapshot_final_generations(&mut self) {
+    /// disk and how long each is.
+    ///
+    /// Propagates directory listing errors (including `scan_truncated` and directory read
+    /// I/O failures) so truncated scans never masquerade as a clean EOF. When the log
+    /// directory was removed or replaced by an unsafe symlink/non-directory during teardown
+    /// (`NotFound` / `InvalidInput`), refuses the unsafe path and drains what is already pinned.
+    fn snapshot_final_generations(&mut self) -> io::Result<()> {
         if self.next.is_some()
             && stat_confined_log_id(self.root_fd.as_fd(), &self.rel_dirs, &self.file_name)
                 .is_ok_and(|id| id == self.cur.id)
@@ -2369,25 +2487,37 @@ impl LogFollower {
         } else {
             Anchor::Cur
         };
-        let successors = self
-            .resolve_successors(anchor, false)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let successors = match self.resolve_successors(anchor, false) {
+            Ok(s) => s.unwrap_or_default(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         let mut chain: VecDeque<Generation> = VecDeque::with_capacity(successors.len() + 1);
         if let Some(next) = self.next.take() {
             chain.push_back(*next);
         }
-        for (file, id) in successors {
+        for (file, id, rotated_name) in successors {
             if id == self.cur.id || chain.iter().any(|g| g.id == id) {
                 continue;
             }
             match self.prev.take() {
                 // Rolled back onto the generation read before `cur`: resume its cursor.
-                Some(prev) if prev.id == id => chain.push_back(*prev),
+                Some(mut prev) if prev.id == id => {
+                    if rotated_name.is_some() {
+                        prev.rotated_name = rotated_name;
+                    }
+                    chain.push_back(*prev);
+                }
                 prev => {
                     self.prev = prev;
-                    chain.push_back(Generation::fresh(file, id));
+                    chain.push_back(Generation::fresh(file, id, rotated_name));
                 }
             }
         }
@@ -2405,6 +2535,7 @@ impl LogFollower {
             );
         }
         self.final_chain = Some(chain);
+        Ok(())
     }
 
     fn consume_bytes(&mut self, slice: &[u8], out: &mut Vec<LogicalLine>) {
@@ -2756,13 +2887,12 @@ pub(crate) async fn prepare_log_stream(
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<
     (
-        mpsc::Receiver<Bytes>,
+        mpsc::Receiver<io::Result<Bytes>>,
         Pin<Box<dyn Future<Output = ()> + Send>>,
     ),
     BackendError,
 > {
     let now = Timestamp::now();
-    let previous = opts.previous;
     let (follower, initial_chunks) =
         open_bound_to_attempt(&backend, &target, &opts, now, max_tail_bytes).await?;
 
@@ -2776,7 +2906,7 @@ pub(crate) async fn prepare_log_stream(
         if follower.done {
             return;
         }
-        let mut liveness = FollowLiveness::new(previous);
+        let mut liveness = FollowLiveness::new();
         loop {
             if tx.is_closed() || *shutdown.borrow() {
                 break;
@@ -2786,10 +2916,25 @@ pub(crate) async fn prepare_log_stream(
                 (follower, batch)
             })
             .await;
-            let Ok((next_follower, Ok(batch))) = joined else {
-                break;
+            let batch = match joined {
+                Ok((next_follower, Ok(batch))) => {
+                    follower = next_follower;
+                    batch
+                }
+                Ok((_, Err(err))) => {
+                    drop(tx.send(Err(err)).await);
+                    break;
+                }
+                Err(err) => {
+                    drop(
+                        tx.send(Err(io::Error::other(format!(
+                            "log poll task failed: {err}"
+                        ))))
+                        .await,
+                    );
+                    break;
+                }
             };
-            follower = next_follower;
             if !send_chunks(&tx, batch.chunks).await || batch.done {
                 break;
             }
@@ -2798,11 +2943,9 @@ pub(crate) async fn prepare_log_stream(
                     .container_exited(&backend, &target, &follower)
                     .await
                 {
-                    // The followed instance ended (same attempt terminated, superseded by
-                    // a newer attempt / recreated pod, or gone). Whatever the reason, run
-                    // the same final drain: a snapshot of this attempt's own generations
-                    // (the open one, then every later one still on disk), validated
-                    // before anything is published.
+                    // The followed instance ended (same attempt terminated & drained,
+                    // superseded by a newer attempt / recreated pod, or gone). Run the
+                    // final drain snapshot.
                     follower.stop_following();
                     continue;
                 }
@@ -2817,24 +2960,22 @@ pub(crate) async fn prepare_log_stream(
     Ok((rx, driver))
 }
 
-/// Tracks whether a caught-up `follow=true` stream still follows the container's live
-/// instance (see [`CONTAINER_STATE_CHECK_PERIOD`]).
+/// Tracks whether a caught-up `follow=true` stream still follows an active/draining
+/// container attempt (see [`CONTAINER_STATE_CHECK_PERIOD`]).
 struct FollowLiveness {
-    previous: bool,
     last_check: tokio::time::Instant,
     misses: u8,
 }
 
 impl FollowLiveness {
-    fn new(previous: bool) -> Self {
+    fn new() -> Self {
         Self {
-            previous,
             last_check: tokio::time::Instant::now(),
             misses: 0,
         }
     }
 
-    /// Whether the followed instance has ended: `previous=true`, the exact same attempt
+    /// Whether the followed attempt has ended and drained: the exact bound attempt
     /// reporting `Terminated`, a newer attempt / different pod directory, or repeated
     /// `Gone`. Rate-limited to one backend probe per [`CONTAINER_STATE_CHECK_PERIOD`].
     async fn container_exited(
@@ -2843,9 +2984,6 @@ impl FollowLiveness {
         target: &ContainerRef,
         follower: &LogFollower,
     ) -> bool {
-        if self.previous {
-            return true;
-        }
         if self.last_check.elapsed() < CONTAINER_STATE_CHECK_PERIOD {
             return false;
         }
@@ -2892,7 +3030,7 @@ pub async fn stream_logs(
     poll_interval: Duration,
     shutdown: watch::Receiver<bool>,
     permit: Option<OwnedSemaphorePermit>,
-) -> Result<mpsc::Receiver<Bytes>, BackendError> {
+) -> Result<mpsc::Receiver<io::Result<Bytes>>, BackendError> {
     let (rx, driver) = prepare_log_stream(
         backend,
         target,
@@ -2907,9 +3045,9 @@ pub async fn stream_logs(
     Ok(rx)
 }
 
-async fn send_chunks(tx: &mpsc::Sender<Bytes>, chunks: Vec<Bytes>) -> bool {
+async fn send_chunks(tx: &mpsc::Sender<io::Result<Bytes>>, chunks: Vec<Bytes>) -> bool {
     for chunk in chunks {
-        if tx.send(chunk).await.is_err() {
+        if tx.send(Ok(chunk)).await.is_err() {
             return false;
         }
     }
@@ -3009,7 +3147,8 @@ mod tests {
             "app".into(),
             "0.log".into(),
         )
-        .unwrap();
+        .unwrap()
+        .with_attempt_state(crate::backend::AttemptState::Terminated);
         let opts = LogOptions {
             previous: true,
             follow: true,
@@ -5609,5 +5748,278 @@ mod tests {
         let full = dir.rotated_generations("0.log", 16, 100).unwrap();
         assert!(!full.scan_truncated, "full scan must not mark truncated");
         assert_eq!(full.rotated.len(), 6);
+    }
+
+    /// R8 finding 5 (P1): when `F_SETLEASE` is unavailable (`WriterProbe::Unknown`) and the
+    /// runtime has not confirmed completion/drain, the follower MUST NOT silently switch off
+    /// the rotated file and drop late lines from a delayed writer. Once the runtime confirms
+    /// completion/drain (`stop_following`), every line from both `cur` and `next` (plus any
+    /// later rotations) is delivered in exact order.
+    #[test]
+    fn unavailable_writer_probe_unknown_never_drops_delayed_writer_lines() {
+        let (_dir, root, cdir) = final_drain_fixture("default_unknown_probe_4141", &line("a-0"));
+        let log_path = cdir.join("0.log");
+        let mut old_writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let (mut follower, _) = follow_attempt0(&root, "default_unknown_probe_4141");
+        follower.probe_override = Some(crate::sys::WriterProbe::Unknown);
+        assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+
+        // Rotate `0.log` -> `0.log.<t1>`, create new `0.log` with `b-0` while `old_writer`
+        // still holds `a` open!
+        std::fs::rename(&log_path, rt_stamped(&cdir, 1)).unwrap();
+        std::fs::write(&log_path, line("b-0")).unwrap();
+
+        // Poll while probe returns `Unknown`: follower MUST NOT switch to `b-0` yet!
+        let b1 = follower.poll_batch().unwrap();
+        assert!(
+            b1.chunks.is_empty() && b1.wait_for_more && !b1.done,
+            "Unknown probe must stay on cur (not switch to b-0 while old writer may still be active): {b1:?}"
+        );
+
+        // Delayed writer flushes late lines into the rotated file `a` AFTER `b-0` already exists!
+        old_writer.write_all(&line("a-late-1")).unwrap();
+        old_writer.flush().unwrap();
+        let b2 = follower.poll_batch().unwrap();
+        assert_eq!(
+            b2.chunks.concat(),
+            b"a-late-1\n",
+            "late line appended under Unknown probe must be delivered in order"
+        );
+
+        // Even another rotation happens before the container exits; delayed writer flushes one more line.
+        std::fs::rename(&log_path, rt_stamped(&cdir, 2)).unwrap();
+        std::fs::write(&log_path, line("c-0")).unwrap();
+        old_writer.write_all(&line("a-late-2")).unwrap();
+        old_writer.flush().unwrap();
+        drop(old_writer);
+
+        // Runtime now confirms attempt exit & pipe drain (`stop_following`).
+        follower.stop_following();
+        let (rest, _) = drain_to_done(&mut follower);
+        assert_eq!(
+            rest, "a-late-2\nb-0\nc-0\n",
+            "final drain after Unknown probe must deliver every late line and every successor in exact order"
+        );
+    }
+
+    /// R8 finding 6 (P1): forcing inode reuse on an intermediate rotated generation after
+    /// an earlier rotated file was pruned and closed MUST NOT cause `list_successors` to
+    /// skip the intermediate generation (tested both with anchor present and anchor unlinked).
+    #[test]
+    fn inode_reuse_on_intermediate_rotated_generation_never_skips_lines() {
+        for unlink_anchor in [false, true] {
+            let pod_dir = if unlink_anchor {
+                "default_inoreuse_unlinked_4242"
+            } else {
+                "default_inoreuse_present_4242"
+            };
+            let (_dir, root, cdir) = final_drain_fixture(pod_dir, &line("gen-0"));
+            let log_path = cdir.join("0.log");
+            let saved_inode = cdir.join(".saved-inode-outside-pattern");
+            // Keep a hardlink to gen-0's inode so we can deterministically force inode reuse
+            // after gen-0's rotated file is pruned and closed by the follower.
+            std::fs::hard_link(&log_path, &saved_inode).unwrap();
+            let gen0_meta = std::fs::metadata(&log_path).unwrap();
+            let reused_id = (gen0_meta.dev(), gen0_meta.ino());
+
+            let (mut follower, _) = follow_attempt0(&root, pod_dir);
+            assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"gen-0\n");
+
+            // Rotation 1: gen-0 -> t1, gen-1 -> 0.log. Follower moves to gen-1 (prev = gen-0).
+            let t1 = rt_stamped(&cdir, 1);
+            std::fs::rename(&log_path, &t1).unwrap();
+            std::fs::write(&log_path, line("gen-1")).unwrap();
+            assert_eq!(drain_live(&mut follower), "gen-1\n");
+
+            // Rotation 2: gen-1 -> t2, gen-2 -> 0.log. Follower moves to gen-2 (prev = gen-1;
+            // gen-0's fd is now CLOSED!).
+            let t2 = rt_stamped(&cdir, 2);
+            std::fs::rename(&log_path, &t2).unwrap();
+            std::fs::write(&log_path, line("gen-2")).unwrap();
+            assert_eq!(drain_live(&mut follower), "gen-2\n");
+
+            // Prune t1 (gen-0) and rotate gen-2 -> t3.
+            std::fs::remove_file(&t1).unwrap();
+            let t3 = rt_stamped(&cdir, 3);
+            std::fs::rename(&log_path, &t3).unwrap();
+            if unlink_anchor {
+                std::fs::remove_file(&t3).unwrap();
+            }
+
+            // Force an intermediate rotated generation `t4` to reuse the EXACT `(dev, ino)`
+            // of pruned `t1` (gen-0), and create gen-4 at `0.log`!
+            std::fs::write(&saved_inode, line("gen-3-reused-inode")).unwrap();
+            let t4 = rt_stamped(&cdir, 4);
+            std::fs::rename(&saved_inode, &t4).unwrap();
+            let t4_meta = std::fs::metadata(&t4).unwrap();
+            assert_eq!(
+                (t4_meta.dev(), t4_meta.ino()),
+                reused_id,
+                "fixture must deterministically reuse gen-0's (dev, ino)"
+            );
+            std::fs::write(&log_path, line("gen-4")).unwrap();
+
+            // Follower MUST deliver BOTH `gen-3-reused-inode` AND `gen-4`, never skipping
+            // `t4` (and never replaying `t2` even when `t3` was unlinked!).
+            let delivered = drain_live(&mut follower);
+            assert_eq!(
+                delivered, "gen-3-reused-inode\ngen-4\n",
+                "unlink_anchor={unlink_anchor}: reused-inode intermediate generation must not be skipped"
+            );
+        }
+    }
+
+    /// R8 finding 7 (P1): `previous=true` selects the previous attempt, and `follow=true`
+    /// honors THAT attempt's actual drain/termination state — staying open for trailing
+    /// writes until `AttemptState::Terminated` is reported!
+    #[test]
+    fn previous_follow_stays_open_for_trailing_writes_while_attempt_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdir = dir.path().join("ns_prevdrain_abc-1").join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log0 = cdir.join("0.log");
+        std::fs::write(&log0, line("prev-before-open")).unwrap();
+
+        // Previous attempt 0 is still draining (`AttemptState::Running`).
+        let target = ConfinedLogTarget::cri(
+            dir.path().to_path_buf(),
+            "ns_prevdrain_abc-1".into(),
+            "app".into(),
+            "0.log".into(),
+        )
+        .unwrap()
+        .with_attempt_state(crate::backend::AttemptState::Running);
+        let opts = LogOptions {
+            previous: true,
+            follow: true,
+            ..LogOptions::default()
+        };
+        let (mut follower, initial) =
+            LogFollower::open_confined(target, opts, Timestamp::now()).unwrap();
+        assert!(initial.is_empty());
+
+        let b1 = follower.poll_batch().unwrap();
+        assert_eq!(b1.chunks.concat(), b"prev-before-open\n");
+        assert!(
+            !b1.done && b1.wait_for_more,
+            "--previous -f on a still-draining attempt must stay open, not hit early EOF"
+        );
+
+        // Trailing write arrives AFTER `--previous -f` stream opened!
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log0)
+            .unwrap();
+        f.write_all(&line("prev-trailing-after-open")).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let b2 = follower.poll_batch().unwrap();
+        assert_eq!(b2.chunks.concat(), b"prev-trailing-after-open\n");
+        assert!(!b2.done && b2.wait_for_more);
+
+        // Once the previous attempt finishes draining, stop_following ends cleanly.
+        follower.stop_following();
+        let (rest, _) = drain_to_done(&mut follower);
+        assert_eq!(rest, "");
+    }
+
+    /// R8 finding 9 (P2): `scan_truncated` propagates as an explicit error across initial
+    /// open, live polling, final drain, and the async `prepare_log_stream` / `ResBody`
+    /// stream (never silently returning clean EOF).
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncated_directory_scan_propagates_error_across_open_live_final_and_stream_body() {
+        let (_dir, root, cdir) = final_drain_fixture("default_trunc_err_4343", &line("a-0"));
+        for i in 1..=5u32 {
+            std::fs::write(rt_stamped(&cdir, i), line(&format!("old-{i}"))).unwrap();
+        }
+        let target = ConfinedLogTarget::cri(
+            root.clone(),
+            "default_trunc_err_4343".into(),
+            "app".into(),
+            "0.log".into(),
+        )
+        .unwrap();
+
+        // 1. Initial open fails when directory scan truncates.
+        let open_err = LogFollower::open_attempt_file_with_scan_limit(
+            target.clone(),
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+            DEFAULT_MAX_TAIL_BYTES,
+            2,
+        )
+        .unwrap_err();
+        match open_err {
+            OpenFailure::Io(e) => assert!(
+                e.to_string().contains("truncated"),
+                "unexpected initial open error: {e}"
+            ),
+            other => panic!("expected OpenFailure::Io(truncated), got {other:?}"),
+        }
+
+        // 2. Live polling fails when a rotation triggers a truncated scan.
+        let (mut live_f, _) = LogFollower::open_confined(
+            target.clone(),
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert_eq!(live_f.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+        std::fs::rename(cdir.join("0.log"), rt_stamped(&cdir, 6)).unwrap();
+        std::fs::write(cdir.join("0.log"), line("b-0")).unwrap();
+        live_f.max_log_dir_scan = 2;
+        let live_err = live_f
+            .poll_batch()
+            .expect_err("live poll must fail on truncated scan");
+        assert!(live_err.to_string().contains("truncated"), "{live_err}");
+
+        // 3. Final drain fails when `snapshot_final_generations` encounters a truncated scan.
+        let (mut final_f, _) = LogFollower::open_confined(
+            target,
+            LogOptions {
+                follow: true,
+                ..LogOptions::default()
+            },
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert_eq!(final_f.poll_batch().unwrap().chunks.concat(), b"b-0\n");
+        final_f.max_log_dir_scan = 2;
+        final_f.stop_following();
+        let final_err = final_f
+            .poll_batch()
+            .expect_err("final drain must fail on truncated scan");
+        assert!(final_err.to_string().contains("truncated"), "{final_err}");
+
+        // 4. `ResBody::Stream` surfaces an `Err` frame when the stream channel delivers an error
+        //    rather than silently terminating with `None` (clean EOF).
+        use http_body_util::BodyExt;
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Ok(Bytes::from_static(b"line-1\n"))).await.unwrap();
+        tx.send(Err(io::Error::other(
+            "log directory scan truncated at entry limit",
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+        let mut body = crate::body::ResBody::stream(rx);
+        let first = body.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), Bytes::from_static(b"line-1\n"));
+        let second = body
+            .frame()
+            .await
+            .expect("error frame must arrive before EOF")
+            .expect_err("truncated scan must surface as body error, not clean EOF");
+        assert!(second.to_string().contains("truncated"), "{second}");
     }
 }

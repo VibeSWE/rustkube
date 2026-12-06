@@ -259,6 +259,11 @@ fn canonical_connect(o: &mut ConnectOptions) -> ApiResult<()> {
     Ok(())
 }
 
+/// Internal header carrying the API-resolved Pod UID on upstream kubelet `/containerLogs`
+/// requests so a kubelet whose informer still caches a deleted predecessor Pod rejects the
+/// mismatch instead of serving the predecessor's logs.
+pub const POD_UID_HEADER: &str = "x-rustkube-pod-uid";
+
 /// A resolved request target.
 #[derive(Debug)]
 struct Located {
@@ -269,6 +274,8 @@ struct Located {
     prefix: String,
     /// Kubelet targets: the node terminates WebSockets itself.
     kubelet_websockets: bool,
+    /// API-resolved Pod UID for `/containerLogs` requests (forwarded as [`POD_UID_HEADER`]).
+    pod_uid: Option<String>,
 }
 
 /// The connect-subresource handler shared by every server connection.
@@ -509,6 +516,7 @@ impl NodeProxy {
             &loc.up,
             &loc.path_and_query,
             upgrade.as_ref(),
+            loc.pod_uid.as_deref(),
             req,
         )?;
         let (mut resp, guard) = Box::pin(self.dialer.send(&loc.up, upstream_req)).await?;
@@ -729,8 +737,15 @@ impl NodeProxy {
         stop: watch::Receiver<Option<Instant>>,
     ) -> ApiResult<Response<ResBody>> {
         let client_upgrade = hyper::upgrade::on(&mut req);
-        let upstream_req =
-            build_request(route, &Method::GET, &loc.up, &loc.path_and_query, None, req)?;
+        let upstream_req = build_request(
+            route,
+            &Method::GET,
+            &loc.up,
+            &loc.path_and_query,
+            None,
+            loc.pod_uid.as_deref(),
+            req,
+        )?;
         let (resp, guard) = Box::pin(self.dialer.send(&loc.up, upstream_req)).await?;
         if !resp.status().is_success() {
             return Box::pin(log_response(resp, guard, route)).await;
@@ -762,22 +777,25 @@ impl NodeProxy {
                 format!("{path}?{q}")
             }
         };
-        let kubelet = |k: KubeletEndpoint, path_and_query: String| Located {
-            up: Upstream {
-                via: Via::Kubelet,
-                host: k.host,
-                port: k.port,
-                proxyable_only: false,
-            },
-            path_and_query,
-            prefix: String::new(),
-            kubelet_websockets: k.websockets,
-        };
+        let kubelet =
+            |k: KubeletEndpoint, path_and_query: String, pod_uid: Option<String>| Located {
+                up: Upstream {
+                    via: Via::Kubelet,
+                    host: k.host,
+                    port: k.port,
+                    proxyable_only: false,
+                },
+                path_and_query,
+                prefix: String::new(),
+                kubelet_websockets: k.websockets,
+                pod_uid,
+            };
         let backend = |up: Upstream, path_and_query: String, prefix: String| Located {
             up,
             path_and_query,
             prefix,
             kubelet_websockets: false,
+            pod_uid: None,
         };
         let located = match (route.kind, opts) {
             (ProxyKind::PodLog, Decoded::Log(o)) => {
@@ -788,7 +806,8 @@ impl NodeProxy {
                 }
                 let k = self.kubelet_of(p, &pod.spec.node_name).await?;
                 let path = format!("/containerLogs/{ns}/{}/{c}", snp.name);
-                kubelet(k, with_query(path, &o.kubelet_query()))
+                let pod_uid = (!pod.metadata.uid.is_empty()).then(|| pod.metadata.uid.clone());
+                kubelet(k, with_query(path, &o.kubelet_query()), pod_uid)
             }
             (ProxyKind::PodExec | ProxyKind::PodAttach, Decoded::Stream(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
@@ -801,14 +820,14 @@ impl NodeProxy {
                     "attach"
                 };
                 let path = format!("/{verb}/{ns}/{}/{c}", snp.name);
-                kubelet(k, with_query(path, &o.kubelet_query()))
+                kubelet(k, with_query(path, &o.kubelet_query()), None)
             }
             (ProxyKind::PodPortForward, Decoded::PortForward(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 let node = target::node_of(&pod)?;
                 let k = self.kubelet_of(p, node).await?;
                 let path = format!("/portForward/{ns}/{}", snp.name);
-                kubelet(k, with_query(path, &o.kubelet_query()))
+                kubelet(k, with_query(path, &o.kubelet_query()), None)
             }
             (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
@@ -1023,6 +1042,7 @@ fn build_request(
     up: &Upstream,
     path_and_query: &str,
     upgrade: Option<&Upgrade>,
+    pod_uid: Option<&str>,
     req: Request<Incoming>,
 ) -> ApiResult<Request<ReqBody>> {
     let (parts, body) = req.into_parts();
@@ -1053,6 +1073,11 @@ fn build_request(
     };
     h.remove(header::HOST);
     set(&mut h, "host", &up.authority())?;
+    if route.kind == ProxyKind::PodLog {
+        if let Some(uid) = pod_uid.filter(|u| !u.is_empty()) {
+            set(&mut h, POD_UID_HEADER, uid)?;
+        }
+    }
     match upgrade {
         Some(Upgrade::WebSocket { protocols, .. }) => {
             set(&mut h, "connection", "Upgrade")?;

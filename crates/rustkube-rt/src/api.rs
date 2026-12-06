@@ -20,8 +20,13 @@ use crate::ids::{ContainerId, PodUid};
 
 /// Frame magic.
 pub const FRAME_MAGIC: [u8; 3] = *b"RKR";
-/// API version byte.
-pub const API_VERSION: u8 = 1;
+/// Wire protocol version 1 (original status layout, without `logs_drained`).
+pub const API_VERSION_V1: u8 = 1;
+/// Wire protocol version 2 (appends `logs_drained` to `ContainerStatus` in
+/// `Status`, `Containers`, and `SnapshotChunk` responses).
+pub const API_VERSION_V2: u8 = 2;
+/// Highest API version supported by this build.
+pub const API_VERSION: u8 = API_VERSION_V2;
 /// Max frame size (header + body).
 pub const MAX_FRAME: usize = 128 * 1024;
 /// Header size.
@@ -543,24 +548,34 @@ impl fmt::Display for ErrorCode {
 // Encoding
 // ---------------------------------------------------------------------------
 
-/// Encodes a frame into `out` (cleared first). Returns `true` iff the encoding is
-/// exact (no string/list was clamped) **and** fits [`MAX_FRAME`], i.e. the peer decodes
-/// precisely `frame`.
+/// Encodes a frame into `out` (cleared first) at the highest protocol version
+/// ([`API_VERSION`]). Returns `true` iff the encoding is exact (no string/list was
+/// clamped) **and** fits [`MAX_FRAME`], i.e. the peer decodes precisely `frame`.
 pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> bool {
+    encode_frame_version(out, API_VERSION, frame)
+}
+
+/// Encodes a frame into `out` (cleared first) using wire protocol `version`
+/// ([`API_VERSION_V1`] or [`API_VERSION_V2`]). Returns `false` if `version` is
+/// unsupported, any field was clamped, or the encoded frame exceeds [`MAX_FRAME`].
+pub fn encode_frame_version(out: &mut Vec<u8>, version: u8, frame: &Frame) -> bool {
     out.clear();
+    if version != API_VERSION_V1 && version != API_VERSION_V2 {
+        return false;
+    }
     let (kind, req_id) = match frame {
         Frame::Request { req_id, .. } => (FrameKind::Request, *req_id),
         Frame::Response { req_id, .. } => (FrameKind::Response, *req_id),
         Frame::Event(_) => (FrameKind::Event, 0),
     };
     out.extend_from_slice(&FRAME_MAGIC);
-    out.push(API_VERSION);
+    out.push(version);
     out.push(kind as u8);
     out.extend_from_slice(&req_id.to_le_bytes());
     let mut w = Writer::new(out);
     match frame {
         Frame::Request { req, .. } => enc_request(&mut w, req),
-        Frame::Response { resp, .. } => enc_response(&mut w, resp),
+        Frame::Response { resp, .. } => enc_response(&mut w, resp, version),
         Frame::Event(ev) => enc_event(&mut w, ev),
     }
     let exact = !w.overflowed();
@@ -703,7 +718,7 @@ pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
     w.u64(e.finished_ns);
 }
 
-/// Encodes a container status.
+/// Encodes a container status in the exact protocol v1 layout (no `logs_drained`).
 pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
     enc_id(w, &s.id);
     enc_pod(w, &s.pod_uid);
@@ -715,7 +730,20 @@ pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
     w.opt(s.exit.as_ref(), enc_exit);
     w.str(&s.log_path);
     w.bool(s.log_incomplete);
+}
+
+/// Encodes a container status in the protocol v2 layout (appends `logs_drained`).
+pub fn enc_status_v2(w: &mut Writer<'_>, s: &ContainerStatus) {
+    enc_status(w, s);
     w.bool(s.logs_drained);
+}
+
+fn enc_status_version(w: &mut Writer<'_>, s: &ContainerStatus, version: u8) {
+    if version >= API_VERSION_V2 {
+        enc_status_v2(w, s);
+    } else {
+        enc_status(w, s);
+    }
 }
 
 fn enc_sandbox_status(w: &mut Writer<'_>, s: &SandboxStatus) {
@@ -827,7 +855,7 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
     }
 }
 
-fn enc_response(w: &mut Writer<'_>, r: &Response) {
+fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
     match r {
         Response::Ok => w.u8(1),
         Response::Error { code, message } => {
@@ -861,13 +889,13 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             w.u8(5);
             let n = w.len(list.len());
             for s in list.iter().take(n) {
-                enc_status(w, s);
+                enc_status_version(w, s, version);
             }
             w.bool(*more);
         }
         Response::Status(s) => {
             w.u8(6);
-            enc_status(w, s);
+            enc_status_version(w, s, version);
         }
         Response::Exec { pid, tty } => {
             w.u8(7);
@@ -898,7 +926,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             }
             let n = w.len(containers.len());
             for s in containers.iter().take(n) {
-                enc_status(w, s);
+                enc_status_version(w, s, version);
             }
         }
         Response::SnapshotEnd { head_seq } => {
@@ -912,11 +940,19 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
 // Decoding
 // ---------------------------------------------------------------------------
 
-/// Decodes one frame.
+/// Decodes one frame (accepting both [`API_VERSION_V1`] and [`API_VERSION_V2`]).
 ///
 /// # Errors
 /// Bad magic/version/kind, truncated or malformed body, trailing bytes, oversize.
 pub fn decode_frame(buf: &[u8]) -> Result<Frame, DecodeError> {
+    decode_frame_version(buf).map(|(_, f)| f)
+}
+
+/// Decodes one frame and returns `(wire_version, frame)`.
+///
+/// # Errors
+/// Bad magic/version/kind, truncated or malformed body, trailing bytes, oversize.
+pub fn decode_frame_version(buf: &[u8]) -> Result<(u8, Frame), DecodeError> {
     if buf.len() > MAX_FRAME {
         return Err(DecodeError("frame too large"));
     }
@@ -929,7 +965,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<Frame, DecodeError> {
     if [m0, m1, m2] != FRAME_MAGIC {
         return Err(DecodeError("magic"));
     }
-    if ver != API_VERSION {
+    if ver != API_VERSION_V1 && ver != API_VERSION_V2 {
         return Err(DecodeError("api version"));
     }
     let req_id = u32::from_le_bytes([r0, r1, r2, r3]);
@@ -941,13 +977,13 @@ pub fn decode_frame(buf: &[u8]) -> Result<Frame, DecodeError> {
         },
         2 => Frame::Response {
             req_id,
-            resp: dec_response(&mut r)?,
+            resp: dec_response(&mut r, ver)?,
         },
         3 if req_id == 0 => Frame::Event(dec_event(&mut r)?),
         _ => return Err(DecodeError("frame kind")),
     };
     r.finish()?;
-    Ok(frame)
+    Ok((ver, frame))
 }
 
 fn dec_id(r: &mut Reader<'_>) -> Result<ContainerId, DecodeError> {
@@ -1159,7 +1195,8 @@ pub fn dec_exit(r: &mut Reader<'_>) -> Result<ExitInfo, DecodeError> {
     })
 }
 
-/// Decodes a container status.
+/// Decodes a container status in the exact protocol v1 layout (defaults `logs_drained`
+/// to `state == ContainerState::Exited`).
 ///
 /// # Errors
 /// Malformed input.
@@ -1184,8 +1221,18 @@ pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
         exit: r.opt(dec_exit)?,
         log_path: r.string()?,
         log_incomplete: r.bool()?,
-        logs_drained: r.bool()?,
+        logs_drained: state == ContainerState::Exited,
     })
+}
+
+/// Decodes a container status in the protocol v2 layout (includes `logs_drained`).
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_status_v2(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
+    let mut st = dec_status(r)?;
+    st.logs_drained = r.bool()?;
+    Ok(st)
 }
 
 fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
@@ -1273,7 +1320,12 @@ fn dec_list<T>(
     Ok(v)
 }
 
-fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
+fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError> {
+    let dec_st = if version >= API_VERSION_V2 {
+        dec_status_v2
+    } else {
+        dec_status
+    };
     Ok(match r.u8()? {
         1 => Response::Ok,
         2 => Response::Error {
@@ -1292,10 +1344,10 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             more: r.bool()?,
         },
         5 => Response::Containers {
-            list: dec_list(r, dec_status)?,
+            list: dec_list(r, dec_st)?,
             more: r.bool()?,
         },
-        6 => Response::Status(Box::new(dec_status(r)?)),
+        6 => Response::Status(Box::new(dec_st(r)?)),
         7 => Response::Exec {
             pid: r.i32()?,
             tty: r.bool()?,
@@ -1310,7 +1362,7 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
         },
         10 => Response::SnapshotChunk {
             sandboxes: dec_list(r, dec_sandbox_status)?,
-            containers: dec_list(r, dec_status)?,
+            containers: dec_list(r, dec_st)?,
         },
         11 => Response::SnapshotEnd { head_seq: r.u64()? },
         _ => return Err(DecodeError("response op")),
@@ -1429,7 +1481,7 @@ pub(crate) mod strategies {
             id(),
             pod(),
             proptest::option::of(exit()),
-            any::<(i32, u64, u64, bool)>(),
+            any::<(i32, u64, u64, bool, bool)>(),
         )
             .prop_map(|(id, pod_uid, exit, t)| ContainerStatus {
                 id,
@@ -1446,7 +1498,7 @@ pub(crate) mod strategies {
                 exit,
                 log_path: "/l".into(),
                 log_incomplete: t.3,
-                logs_drained: exit.is_some(),
+                logs_drained: t.4,
             })
     }
 
@@ -1804,6 +1856,210 @@ mod tests {
         assert!(decode_frame(&b).is_err());
     }
 
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wire_v1_and_v2_status_list_snapshot_fixtures() {
+        let exited_draining = ContainerStatus {
+            id: ContainerId::new("ctr-1").unwrap(),
+            pod_uid: PodUid::new("pod-1").unwrap(),
+            name: "app".into(),
+            state: ContainerState::Exited,
+            pid: 4242,
+            created_ns: 100,
+            started_ns: 200,
+            exit: Some(ExitInfo {
+                code: 3,
+                signal: 0,
+                reason: ExitReason::Error,
+                via: ExitVia::AnchorWaitid,
+                oom_kills: 0,
+                finished_ns: 300,
+            }),
+            log_path: "/var/log/pods/pod-1/0.log".into(),
+            log_incomplete: false,
+            logs_drained: false,
+        };
+        let running = ContainerStatus {
+            id: ContainerId::new("ctr-2").unwrap(),
+            pod_uid: PodUid::new("pod-1").unwrap(),
+            name: "sidecar".into(),
+            state: ContainerState::Running,
+            pid: 4343,
+            created_ns: 101,
+            started_ns: 201,
+            exit: None,
+            log_path: "/var/log/pods/pod-1/1.log".into(),
+            log_incomplete: true,
+            logs_drained: false,
+        };
+        let sandbox = SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new("pod-1").unwrap(),
+                name: "web".into(),
+                namespace: "default".into(),
+                hostname: "web".into(),
+                share_pid: false,
+            },
+            state: SandboxState::Ready,
+            created_ns: 99,
+        };
+
+        // Helper: build exact pre-R7 v1 status bytes (no trailing `logs_drained` byte).
+        let build_v1_status_bytes = |s: &ContainerStatus| -> Vec<u8> {
+            let mut b = Vec::new();
+            let mut w = Writer::new(&mut b);
+            w.str(s.id.as_str());
+            w.str(s.pod_uid.as_str());
+            w.str(&s.name);
+            w.u8(s.state as u8);
+            w.i32(s.pid);
+            w.u64(s.created_ns);
+            w.u64(s.started_ns);
+            w.opt(s.exit.as_ref(), enc_exit);
+            w.str(&s.log_path);
+            w.bool(s.log_incomplete);
+            b
+        };
+
+        // 1. Standalone Response::Status (v1 <-> v1, v2 <-> v2, and byte-exact v1 wire check).
+        let status_frame = Frame::Response {
+            req_id: 11,
+            resp: Response::Status(Box::new(exited_draining.clone())),
+        };
+        let mut v1_buf = Vec::new();
+        assert!(encode_frame_version(
+            &mut v1_buf,
+            API_VERSION_V1,
+            &status_frame
+        ));
+        let mut expected_v1 = Vec::new();
+        expected_v1.extend_from_slice(&FRAME_MAGIC);
+        expected_v1.push(API_VERSION_V1);
+        expected_v1.push(FrameKind::Response as u8);
+        expected_v1.extend_from_slice(&11u32.to_le_bytes());
+        expected_v1.push(6); // Response::Status op
+        expected_v1.extend_from_slice(&build_v1_status_bytes(&exited_draining));
+        assert_eq!(
+            v1_buf, expected_v1,
+            "v1 Status frame must match pre-R7 bytes exactly"
+        );
+
+        // v1 decode defaults `logs_drained` to `state == Exited` (true for exited_draining).
+        let (ver, dec_v1) = decode_frame_version(&v1_buf).unwrap();
+        assert_eq!(ver, API_VERSION_V1);
+        let mut want_v1 = exited_draining.clone();
+        want_v1.logs_drained = true;
+        assert_eq!(
+            dec_v1,
+            Frame::Response {
+                req_id: 11,
+                resp: Response::Status(Box::new(want_v1.clone())),
+            }
+        );
+
+        // v2 frame adds exactly 1 byte (`logs_drained`) and preserves `logs_drained = false`.
+        let mut v2_buf = Vec::new();
+        assert!(encode_frame_version(
+            &mut v2_buf,
+            API_VERSION_V2,
+            &status_frame
+        ));
+        assert_eq!(v2_buf.len(), v1_buf.len() + 1);
+        assert_eq!(v2_buf[3], API_VERSION_V2);
+        let (ver2, dec_v2) = decode_frame_version(&v2_buf).unwrap();
+        assert_eq!(ver2, API_VERSION_V2);
+        assert_eq!(dec_v2, status_frame);
+
+        // Reject v1 header carrying v2 extra byte (trailing bytes) and v2 header missing byte (truncated).
+        let mut bad_v1_with_v2_body = v2_buf.clone();
+        bad_v1_with_v2_body[3] = API_VERSION_V1;
+        assert_eq!(
+            decode_frame_version(&bad_v1_with_v2_body),
+            Err(DecodeError("trailing bytes"))
+        );
+        let mut bad_v2_with_v1_body = v1_buf.clone();
+        bad_v2_with_v1_body[3] = API_VERSION_V2;
+        assert!(decode_frame_version(&bad_v2_with_v1_body).is_err());
+
+        // 2. Response::Containers list (multiple statuses).
+        let list_frame = Frame::Response {
+            req_id: 12,
+            resp: Response::Containers {
+                list: vec![exited_draining.clone(), running.clone()],
+                more: true,
+            },
+        };
+        let mut list_v1 = Vec::new();
+        let mut list_v2 = Vec::new();
+        assert!(encode_frame_version(
+            &mut list_v1,
+            API_VERSION_V1,
+            &list_frame
+        ));
+        assert!(encode_frame_version(
+            &mut list_v2,
+            API_VERSION_V2,
+            &list_frame
+        ));
+        assert_eq!(list_v2.len(), list_v1.len() + 2);
+        assert_eq!(
+            decode_frame_version(&list_v1).unwrap(),
+            (
+                API_VERSION_V1,
+                Frame::Response {
+                    req_id: 12,
+                    resp: Response::Containers {
+                        list: vec![want_v1.clone(), running.clone()],
+                        more: true,
+                    },
+                }
+            )
+        );
+        assert_eq!(
+            decode_frame_version(&list_v2).unwrap(),
+            (API_VERSION_V2, list_frame)
+        );
+
+        // 3. Response::SnapshotChunk (sandboxes + containers).
+        let snap_frame = Frame::Response {
+            req_id: 13,
+            resp: Response::SnapshotChunk {
+                sandboxes: vec![sandbox.clone()],
+                containers: vec![exited_draining, running.clone()],
+            },
+        };
+        let mut snap_v1 = Vec::new();
+        let mut snap_v2 = Vec::new();
+        assert!(encode_frame_version(
+            &mut snap_v1,
+            API_VERSION_V1,
+            &snap_frame
+        ));
+        assert!(encode_frame_version(
+            &mut snap_v2,
+            API_VERSION_V2,
+            &snap_frame
+        ));
+        assert_eq!(snap_v2.len(), snap_v1.len() + 2);
+        assert_eq!(
+            decode_frame_version(&snap_v1).unwrap(),
+            (
+                API_VERSION_V1,
+                Frame::Response {
+                    req_id: 13,
+                    resp: Response::SnapshotChunk {
+                        sandboxes: vec![sandbox],
+                        containers: vec![want_v1, running],
+                    },
+                }
+            )
+        );
+        assert_eq!(
+            decode_frame_version(&snap_v2).unwrap(),
+            (API_VERSION_V2, snap_frame)
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -1826,18 +2082,23 @@ mod tests {
         }
 
         /// Arbitrary bytes behind a valid header never panic; accepted frames re-encode
-        /// canonically.
+        /// canonically at their wire version.
         #[test]
-        fn decode_arbitrary_never_panics(kind in 1u8..=3, body in proptest::collection::vec(any::<u8>(), 0..256)) {
+        fn decode_arbitrary_never_panics(
+            ver in API_VERSION_V1..=API_VERSION_V2,
+            kind in 1u8..=3,
+            body in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
             let mut buf = Vec::with_capacity(HEADER_LEN + body.len());
             buf.extend_from_slice(&FRAME_MAGIC);
-            buf.push(API_VERSION);
+            buf.push(ver);
             buf.push(kind);
             buf.extend_from_slice(&0u32.to_le_bytes());
             buf.extend_from_slice(&body);
-            if let Ok(f) = decode_frame(&buf) {
+            if let Ok((dec_ver, f)) = decode_frame_version(&buf) {
+                prop_assert_eq!(dec_ver, ver);
                 let mut again = Vec::new();
-                encode_frame(&mut again, &f);
+                encode_frame_version(&mut again, ver, &f);
                 prop_assert_eq!(again, buf);
             }
         }
