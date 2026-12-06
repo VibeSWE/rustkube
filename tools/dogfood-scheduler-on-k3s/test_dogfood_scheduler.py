@@ -11,17 +11,24 @@ read-only SHADOW of `default-scheduler`. Exit criteria checked here:
   2. Shadow decisions are feasible in 100% of cases: the binary's own oracle
      reports `infeasible == 0` / `feasiblePpm == 1000000`, AND this harness
      re-checks every shadow pick with a third, independent Python oracle
-     against the DECISION-TIME occupancy the decision event carries
-     (`nodeState`; the node's static identity is cross-checked with the live
-     Node), AND each fixture pod lies in its hand-computed feasible node set
+     strictly against the DECISION-TIME node the decision event carries
+     (`nodeState`: labels, taints, cordon, allocatable, occupancy; the picked
+     node must still exist by name). Later live changes to that node
+     (labels, taints, cordon, allocatable) are reported separately as
+     informational, never as a failure of a pick that was feasible when made;
+     AND each fixture pod lies in its hand-computed feasible node set
      (tainted, cordoned, full, affinity-filtered and resource-filtered nodes
      included).
   3. Zero writes for default-scheduler pods, proven by REQUEST-LEVEL
      evidence: the API server audit log, keyed by the ServiceAccount
      username (sandbox: the release server's own log; external: only with
-     `--audit-log`). No `pods/binding`, `pods/status` or Event for any of
-     them, every secondary write inside the fixture namespace, and zero
-     writes of any kind by the `--shadow-only` identity. Without an audit log
+     `--audit-log`). Each identity must first be OBSERVED: at least one
+     in-window, successful resource read (`get` / `list` / `watch`, never an
+     access review) whose authenticated `user.username` is exactly that
+     ServiceAccount (an `impersonatedUser` or a substring never counts). Then:
+     no `pods/binding`, `pods/status` or Event for any default pod, every
+     secondary write inside the fixture namespace, and zero writes of any
+     kind by, or impersonating, the `--shadow-only` identity. Without an audit log
      the criterion is reported UNVERIFIED (`zeroWrites: "unverified"`,
      `countsForGate: false`); Events / conditions are only supplementary.
   4. RSS and wakeups recorded: the final report carries `process.rssKiB`,
@@ -33,7 +40,10 @@ Isolation: each run creates a fresh, uniquely named, run-labelled namespace
 `rk-sched-dogfood-<run_id>` (create-only, UID recorded), run-named read-only
 cluster RBAC, and a namespace-scoped write Role; the secondary runs as
 `--scheduler-name rk-dogfood-<run_id>`. Cleanup deletes only objects whose
-live copy carries this run's label and UID; nothing pre-existing is touched.
+create returned a UID and whose live copy carries this run's label and that
+UID, with a raw API DELETE whose `DeleteOptions.preconditions` carry that UID
+and the checked `resourceVersion` (a replacement made between the check and
+the DELETE gets a 409 Conflict and survives); nothing pre-existing is touched.
 
 Modes
 -----
@@ -77,6 +87,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 GATE = "dogfood-scheduler-on-k3s"
@@ -468,39 +479,56 @@ def admits_at_decision(pod: dict, name: str, st: dict) -> str | None:
     return _admits(pod, node_from_state(name, st), dict(st["requestedMilli"]), st["pods"], ports)
 
 
-def static_identity_diff(st: dict, live: dict) -> str | None:
-    """`None` when the decision-time node identity (labels, taints,
-    cordon, allocatable) equals the live Node's; else what differs."""
+def post_decision_changes(st: dict, live: dict) -> list[str]:
+    """INFORMATIONAL: how the live Node differs from the decision-time
+    `nodeState` (labels, taints, cordon, allocatable). Empty when unchanged.
+    A live node keeps changing after a decision (heartbeats, label / taint /
+    cordon updates); such drift never invalidates a pick that was feasible
+    at decision time, so it is reported beside the verdict, never as one."""
 
     def taints(ts) -> list[tuple[str, str, str]]:
         return sorted((t.get("key") or "", t.get("value") or "", t.get("effect") or "") for t in ts or [])
 
+    def keyed(what: str, then: dict, now: dict) -> str | None:
+        keys = sorted(k for k in set(then) | set(now) if then.get(k) != now.get(k))
+        if not keys:
+            return None
+        return f"{what} " + ", ".join(f"{k}: {then.get(k)!r} -> {now.get(k)!r}" for k in keys)
+
     live_alloc = {k: milli(v) for k, v in ((live.get("status") or {}).get("allocatable") or {}).items()}
-    pairs = (
-        ("labels", dict(st.get("labels") or {}), dict(live["metadata"].get("labels") or {})),
-        ("taints", taints(st.get("taints")), taints((live.get("spec") or {}).get("taints"))),
-        ("unschedulable", st.get("unschedulable") is True, bool((live.get("spec") or {}).get("unschedulable"))),
-        ("allocatable", dict(st.get("allocatableMilli") or {}), live_alloc),
-    )
-    for what, then, now in pairs:
-        if then != now:
-            return f"{what}: decision-time {then!r} != live {now!r}"
-    return None
+    out = [
+        keyed("labels", dict(st.get("labels") or {}), dict((live.get("metadata") or {}).get("labels") or {})),
+        keyed("allocatableMilli", dict(st.get("allocatableMilli") or {}), live_alloc),
+    ]
+    then_t, now_t = taints(st.get("taints")), taints((live.get("spec") or {}).get("taints"))
+    if then_t != now_t:
+        out.append(f"taints {then_t!r} -> {now_t!r}")
+    then_u, now_u = st.get("unschedulable") is True, bool((live.get("spec") or {}).get("unschedulable"))
+    if then_u != now_u:
+        out.append(f"unschedulable {then_u} -> {now_u}")
+    return [o for o in out if o]
 
 
-def verify_shadow_decisions(decisions: dict, pods: dict, nodes: list[dict], all_pods: list[dict], default_items: dict, *, sandbox: bool) -> str:
+def verify_shadow_decisions(
+    decisions: dict, pods: dict, nodes: list[dict], all_pods: list[dict], default_items: dict, *, sandbox: bool, drift: dict | None = None
+) -> str:
     """Third, independent re-check of every shadow decision (`decisions`:
-    pod name -> `shadow` event). A pick is re-checked against the
-    DECISION-TIME occupancy the event carries (`nodeState`), after
-    cross-checking that node's static identity with the live Node: a later
-    pod filling the picked node must not turn a correct historical pick into
-    a false failure. Unschedulable verdicts, the default-scheduler's actual
-    bindings and (sandbox) the hand-computed fixture sets are checked on the
-    final snapshot."""
+    pod name -> `shadow` event). A pick is re-checked STRICTLY against the
+    decision-time node the event carries (`nodeState`: labels, taints,
+    cordon, allocatable and occupancy), after the static identity
+    cross-check that the picked node exists (by name) in the live snapshot:
+    neither a later pod filling the picked node nor a later label / taint /
+    cordon / allocatable update turns a pick that was feasible when made into
+    a false failure. Such post-decision node changes are recorded in `drift`
+    (pod name -> description) and in the returned detail as INFORMATIONAL
+    only. Unschedulable verdicts, the default-scheduler's actual bindings and
+    (sandbox) the hand-computed fixture sets are checked on the final
+    snapshot."""
     expect(set(decisions) == set(pods), f"decisions for {sorted(decisions)} != {sorted(pods)}")
     for name, d in decisions.items():
         expect(d.get("verdict") in ("feasible", "unschedulable"), f"{name}: verdict {d.get('verdict')} {d.get('message')}")
     node_by_name = {n["metadata"]["name"]: n for n in nodes}
+    notes: dict[str, str] = {} if drift is None else drift
     checked = 0
     for name, (_manifest, want) in pods.items():
         d = decisions[name]
@@ -513,20 +541,24 @@ def verify_shadow_decisions(decisions: dict, pods: dict, nodes: list[dict], all_
             expect(py_set == want, f"{name}: Python oracle {sorted(py_set)} != fixture {sorted(want)}")
         if d["verdict"] == "feasible":
             node = d.get("node")
-            expect(node in node_by_name, f"{name}: unknown node {node}")
+            expect(isinstance(node, str) and node in node_by_name, f"{name}: unknown node {node}")
             st = d.get("nodeState")
             expect(isinstance(st, dict), f"{name}: feasible pick without decision-time nodeState")
-            diff = static_identity_diff(st, node_by_name[node])
-            expect(diff is None, f"{name}: node {node} changed since the decision ({diff}); pick cannot be re-checked")
             why = admits_at_decision(pending, node, st)
             expect(why is None, f"{name}: shadow picked {node}, infeasible at decision time: {why}")
+            changes = post_decision_changes(st, node_by_name[node])
+            if changes:
+                notes[name] = f"{node}: " + "; ".join(changes)
             checked += 1
         else:
             expect(not py_set, f"{name}: shadow unschedulable but feasible on {sorted(py_set)}: {d.get('message')}")
         actual = pod_obj["spec"].get("nodeName")
         if actual:
             expect(actual in py_set, f"{name}: default-scheduler bound to {actual}, oracle set {sorted(py_set)}")
-    return f"{checked} picks re-checked at decision time, {len(decisions) - checked} unschedulable confirmed"
+    out = f"{checked} picks re-checked at decision time, {len(decisions) - checked} unschedulable confirmed"
+    if notes:
+        out += "; post-decision live node changes (informational, not failures): " + " | ".join(f"{p}@{d}" for p, d in sorted(notes.items()))
+    return out
 
 
 def feasible_set(pod: dict, nodes: list[dict], pods: list[dict]) -> set[str]:
@@ -751,6 +783,7 @@ def normalize_audit(r: dict) -> dict:
         return r
     out = {
         "user": r.get("user") or {},
+        "impersonatedUser": r.get("impersonatedUser") or {},
         "verb": r.get("verb"),
         "resource": ref.get("resource"),
         "subresource": ref.get("subresource") or "",
@@ -764,11 +797,9 @@ def normalize_audit(r: dict) -> dict:
     return out
 
 
-def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dict]:
-    """Write requests by `username` in a JSON-lines audit log, at or after
-    `since_ms` (the gate's own `kubectl auth can-i --as` probes, which run
-    before the schedulers start, are SelfSubjectAccessReview creates
-    attributed to the same identities)."""
+def parse_audit(lines: list[str]) -> list[dict]:
+    """Every JSON-object line of an audit log, `normalize_audit`ed (other
+    lines are ignored)."""
     out = []
     for line in lines:
         line = line.strip()
@@ -778,14 +809,70 @@ def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dic
             r = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(r, dict):
-            continue
-        r = normalize_audit(r)
-        if ((r.get("user") or {}).get("username")) != username or r.get("verb") not in WRITE_VERBS:
+        if isinstance(r, dict):
+            out.append(normalize_audit(r))
+    return out
+
+
+def _audit_name(r: dict, field: str) -> str | None:
+    """`r[field].username` when it is a string (exact field, never a
+    substring of the raw line)."""
+    who = r.get(field)
+    name = who.get("username") if isinstance(who, dict) else None
+    return name if isinstance(name, str) else None
+
+
+# Access / token reviews say nothing about what a scheduler did: an admin's
+# `kubectl auth can-i --as <sa>` is one of these.
+REVIEW_RESOURCES = {
+    "selfsubjectaccessreviews",
+    "subjectaccessreviews",
+    "localsubjectaccessreviews",
+    "selfsubjectrulesreviews",
+    "selfsubjectreviews",
+    "tokenreviews",
+}
+READ_VERBS = {"get", "list", "watch"}
+
+
+def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dict]:
+    """Write requests in a JSON-lines audit log made BY `username` (the
+    authenticated `user.username`) or ON ITS BEHALF (`impersonatedUser
+    .username`), at or after `since_ms` (the gate's own `kubectl auth can-i
+    --as` probes, which run before the schedulers start, are
+    SelfSubjectAccessReview creates naming the same identities)."""
+    out = []
+    for r in parse_audit(lines):
+        if username not in (_audit_name(r, "user"), _audit_name(r, "impersonatedUser")) or r.get("verb") not in WRITE_VERBS:
             continue
         ts = r.get("timestampUnixMs")
         if since_ms and isinstance(ts, int) and ts < since_ms:
             continue  # fail closed: a record without a timestamp is kept
+        out.append(r)
+    return out
+
+
+def audit_reads(lines: list[str], username: str, since_ms: int = 0) -> list[dict]:
+    """Positive evidence that `username` itself talked to the API server in
+    the audit window: successful (2xx) resource reads (`get` / `list` /
+    `watch`, never an access / token review) whose AUTHENTICATED
+    `user.username` is exactly `username`. An `impersonatedUser` naming it
+    (an admin's `can-i --as`), a substring match, a non-resource request or a
+    denied request never counts. With `since_ms`, a record must carry a
+    timestamp at or after it (fail closed: an undated read is not evidence)."""
+    out = []
+    for r in parse_audit(lines):
+        if _audit_name(r, "user") != username or r.get("verb") not in READ_VERBS:
+            continue
+        res = r.get("resource")
+        if not isinstance(res, str) or not res or res in REVIEW_RESOURCES or r.get("resourceRequest") is False:
+            continue
+        code = r.get("statusCode")
+        if not _is_int(code) or not 200 <= code < 300:
+            continue
+        ts = r.get("timestampUnixMs")
+        if since_ms and not (_is_int(ts) and ts >= since_ms):
+            continue
         out.append(r)
     return out
 
@@ -1083,23 +1170,58 @@ def run_objects(ns: str, run_id: str) -> list[dict]:
 
 
 def owned_by_run(live: object, run_id: str, uid: str | None) -> bool:
-    """`True` only when `live` carries this run's label and (when the create
-    returned one) the exact UID this run created."""
-    if not isinstance(live, dict):
+    """`True` only when this run's create RECORDED a UID and `live` carries
+    both this run's label and exactly that UID. A label alone (e.g. after a
+    failed or unconfirmed create that recorded no UID) never authorizes a
+    delete."""
+    if not isinstance(live, dict) or not isinstance(uid, str) or not uid:
         return False
     md = live.get("metadata") or {}
     if (md.get("labels") or {}).get(RUN_LABEL) != run_id:
         return False
-    return uid is None or md.get("uid") == uid
+    return md.get("uid") == uid
+
+
+# kind -> (API prefix, plural, namespaced): the REST path of each run object.
+_API_PATH = {
+    "Namespace": ("/api/v1", "namespaces", False),
+    "ServiceAccount": ("/api/v1", "serviceaccounts", True),
+    "Role": ("/apis/rbac.authorization.k8s.io/v1", "roles", True),
+    "RoleBinding": ("/apis/rbac.authorization.k8s.io/v1", "rolebindings", True),
+    "ClusterRole": ("/apis/rbac.authorization.k8s.io/v1", "clusterroles", False),
+    "ClusterRoleBinding": ("/apis/rbac.authorization.k8s.io/v1", "clusterrolebindings", False),
+}
+DELETE_ATTEMPTS = 3
+
+
+def object_path(kind: str, name: str, namespace: str | None) -> str:
+    """The REST path of one run object (for a raw, preconditioned DELETE)."""
+    prefix, plural, namespaced = _API_PATH[kind]
+    q = lambda s: urllib.parse.quote(s, safe=":")  # noqa: E731
+    expect(bool(name) and (bool(namespace) == namespaced), f"{kind}/{name}: namespace {namespace!r}")
+    return f"{prefix}/namespaces/{q(namespace or '')}/{plural}/{q(name)}" if namespaced else f"{prefix}/{plural}/{q(name)}"
+
+
+def delete_options(uid: str, resource_version: str) -> dict:
+    """`DeleteOptions` whose preconditions make the API server refuse (409
+    Conflict) the DELETE unless the object still has exactly this UID AND
+    this resourceVersion (`metav1.Preconditions`, enforced atomically by the
+    storage layer, Namespaces included). `kubectl delete` has no flag for
+    them, hence `kubectl delete --raw <path> -f -` with this body."""
+    expect(bool(uid) and bool(resource_version), "delete preconditions need a uid and a resourceVersion")
+    return {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid, "resourceVersion": resource_version}}
 
 
 class OwnedObjects:
     """Ledger of the objects this run created. `create` is create-only (an
     existing object fails it; nothing is ever applied over a pre-existing
     one); the intent is recorded BEFORE the request and the UID after it.
-    `cleanup` deletes, in reverse order, only objects whose live copy is
-    `owned_by_run`; everything else (pre-existing, replaced, unknown) is
-    left untouched."""
+    `cleanup` deletes, in reverse order, only objects whose create recorded
+    a UID and whose live copy is `owned_by_run`, with a raw DELETE carrying
+    that UID and the checked `resourceVersion` as preconditions, so an object
+    deleted and recreated (or modified) between the check and the DELETE is
+    refused by the API server (409) and left alone. Everything else
+    (pre-existing, replaced, no recorded UID, unknown) is left untouched."""
 
     def __init__(self, kube: Kube, run_id: str) -> None:
         self.kube, self.run_id = kube, run_id
@@ -1119,19 +1241,41 @@ class OwnedObjects:
         res = _RESOURCE[e["kind"]]
         ns_args = ["-n", e["namespace"]] if e["namespace"] else []
         what = f"{e['kind']}/{e['name']}"
-        got = self.kube.run("get", res, e["name"], *ns_args, "-o", "json", "--ignore-not-found", check=False)
-        if got.returncode != 0:
-            return False, f"{what}: lookup failed ({got.stderr.strip()[:200]}), NOT deleted"
-        if not got.stdout.strip():
-            return True, f"{what}: gone"
-        try:
-            live = json.loads(got.stdout)
-        except ValueError:
-            return False, f"{what}: unreadable, NOT deleted"
-        if not owned_by_run(live, self.run_id, e["uid"]):
-            return True, f"{what}: not created by this run, kept"
-        rm = self.kube.run("delete", res, e["name"], *ns_args, "--wait=false", "--ignore-not-found", check=False)
-        return rm.returncode == 0, f"{what}: {'deleted' if rm.returncode == 0 else 'delete failed: ' + rm.stderr.strip()[:200]}"
+        uid = e.get("uid")
+        path = object_path(e["kind"], e["name"], e["namespace"])
+        for _attempt in range(DELETE_ATTEMPTS):
+            got = self.kube.run("get", res, e["name"], *ns_args, "-o", "json", "--ignore-not-found", check=False)
+            if got.returncode != 0:
+                return False, f"{what}: lookup failed ({got.stderr.strip()[:200]}), NOT deleted"
+            if not got.stdout.strip():
+                return True, f"{what}: gone"
+            try:
+                live = json.loads(got.stdout)
+            except ValueError:
+                return False, f"{what}: unreadable, NOT deleted"
+            md = (live.get("metadata") or {}) if isinstance(live, dict) else {}
+            if not uid:
+                # The create failed (or its response was lost): no UID was
+                # recorded, so nothing can prove this object is ours.
+                if (md.get("labels") or {}).get(RUN_LABEL) == self.run_id:
+                    return False, f"{what}: carries the run label but its create recorded no UID: NOT deleted (possible leak, inspect manually)"
+                return True, f"{what}: create recorded no UID, not this run's object: kept"
+            if not owned_by_run(live, self.run_id, uid):
+                return True, f"{what}: not created by this run (label / UID differ), kept"
+            rv = md.get("resourceVersion")
+            if not isinstance(rv, str) or not rv:
+                return False, f"{what}: live copy has no resourceVersion, NOT deleted"
+            rm = self.kube.run("delete", "--raw", path, "-f", "-", stdin=json.dumps(delete_options(uid, rv)), check=False)
+            if rm.returncode == 0:
+                return True, f"{what}: deleted (preconditions uid={uid} resourceVersion={rv})"
+            err = rm.stderr.strip()
+            if "(NotFound)" in err:
+                return True, f"{what}: gone"
+            if "(Conflict)" not in err:
+                return False, f"{what}: delete failed: {err[:200]}"
+            # 409: replaced or modified since the check. Re-check ownership
+            # (a replacement now fails it and is kept) and retry once more.
+        return False, f"{what}: preconditions conflicted {DELETE_ATTEMPTS} times, NOT deleted"
 
     def cleanup(self) -> tuple[bool, str]:
         """(all clean, detail); never raises for one object, so a failure
@@ -1288,7 +1432,7 @@ class Gate:
 
     def cleanup(self) -> None:
         ok, detail = self.owned.cleanup()
-        self.results.append(("cleanup: only objects this run created (UID + run label)", ok, detail))
+        self.results.append(("cleanup: only objects this run created (recorded UID + run label, uid+resourceVersion DELETE preconditions)", ok, detail))
         log(f"{'PASS' if ok else 'FAIL'} cleanup: {detail}")
 
     # -- setup -------------------------------------------------------------
@@ -1521,17 +1665,23 @@ class Gate:
         expect(self.audit_path is not None, "no audit log")
         lines = Path(self.audit_path).read_text(encoding="utf-8", errors="replace").splitlines()
         user = self.user(sa)
-        reads = sum(1 for l in lines if f'"username":"{user}"' in l.replace(" ", ""))
-        expect(reads > 0, f"no audit records for {user} (audit not attributing the scheduler?)")
+        # The identity must be OBSERVED before "zero writes" means anything:
+        # an empty or mis-attributed log would otherwise "verify" it.
+        reads = len(audit_reads(lines, user, self.audit_since_ms))
+        expect(
+            reads > 0,
+            f"no in-window successful read authenticated as {user} (exact user.username; impersonatedUser, "
+            "access reviews and substring matches never count): the scheduler was not observed",
+        )
         writes = audit_writes(lines, user, self.audit_since_ms)
         if not allow:
-            expect(not writes, f"{user} wrote: {writes[:5]}")
-            return f"{reads} requests, 0 writes"
+            expect(not writes, f"{user} wrote (or was impersonated writing): {writes[:5]}")
+            return f"{reads} in-window reads as {user}, 0 writes"
         bad = forbidden_writes(writes, own, default, self.ns)
         expect(not bad, "; ".join(bad[:10]))
         binds = {w.get("name") for w in writes if w.get("subresource") == "binding"}
         expect(binds >= own - {"r-unschedulable"}, f"bindings {sorted(binds)} missing own pods {sorted(own)}")
-        return f"{len(writes)} writes, all for own pods in {self.ns} ({len(binds)} bindings)"
+        return f"{reads} in-window reads as {user}; {len(writes)} writes, all for own pods in {self.ns} ({len(binds)} bindings)"
 
     def _check_idle(self, r0, r1) -> str:
         idle = idle_wakeups(r0, r1)
@@ -1916,7 +2066,7 @@ def _self_test_decision_time() -> None:
     for bad, why in (
         (_decision("A", _state(a, [later])), "full at decision time"),
         (_decision("A", None), "no nodeState"),
-        (_decision("A", dict(_state(a, []), allocatableMilli={"cpu": 64000, "memory": 1, "pods": 110000})), "identity changed"),
+        (_decision("A", dict(_state(a, []), allocatableMilli={"cpu": 64000, "memory": 1, "pods": 110000})), "no memory at decision time"),
         (_decision("A", dict(_state(a, []), pods="0")), "malformed pods"),
         (_decision("Z", _state(a, [])), "unknown node"),
         (_decision(None, None, verdict="infeasible"), "infeasible verdict"),
@@ -1933,7 +2083,41 @@ def _self_test_decision_time() -> None:
     expect(admits_at_decision(hp, "A", _state(a, [holder])) == "NodePorts", "decision-time host ports")
     tainted = _node("T", taints=[{"key": "k", "value": "v", "effect": "NoSchedule"}])
     expect(str(admits_at_decision(p, "T", _state(tainted, []))).startswith("TaintToleration"), "decision-time taints")
-    expect(static_identity_diff(_state(tainted, []), tainted) is None, "identity of an unchanged node")
+    expect(post_decision_changes(_state(tainted, []), tainted) == [], "changes reported for an unchanged node")
+
+    # Astra R2 (exact case): a feasible pick, then an UNRELATED label is
+    # added to the live node. The gate passes and reports the change
+    # separately (informational), instead of failing the pick.
+    relabelled = json.loads(json.dumps(a))
+    relabelled["metadata"]["labels"]["example.com/unrelated"] = "x"
+    drift: dict = {}
+    ok = verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, [relabelled, b], all_pods, {"p": p_bound}, sandbox=False, drift=drift)
+    expect("1 picks re-checked at decision time" in ok and "informational" in ok and "example.com/unrelated" in ok, ok)
+    expect(set(drift) == {"p"} and "labels" in drift["p"] and "example.com/unrelated" in drift["p"], f"drift {drift}")
+    # The same for routine taint / cordon / allocatable updates after the decision.
+    for what, mutate in (
+        ("taint added", lambda n: n["spec"]["taints"].append({"key": "k", "value": "v", "effect": "NoSchedule"})),
+        ("cordoned", lambda n: n["spec"].update(unschedulable=True)),
+        ("allocatable shrank", lambda n: n["status"].update(allocatable={"cpu": "1m", "memory": "1", "pods": "0"})),
+    ):
+        live_a = json.loads(json.dumps(a))
+        mutate(live_a)
+        drift = {}
+        ok = verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, [live_a, b], all_pods, {"p": p_bound}, sandbox=False, drift=drift)
+        expect("informational" in ok and set(drift) == {"p"}, f"{what}: {ok} {drift}")
+    # No drift -> nothing reported.
+    drift = {}
+    ok = verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, nodes, all_pods, {"p": p_bound}, sandbox=False, drift=drift)
+    expect(drift == {} and "informational" not in ok, f"drift reported for an unchanged node: {ok}")
+    # Feasibility is judged STRICTLY on the decision-time state: a pick onto
+    # a node tainted AT DECISION TIME fails even if the live taint is gone.
+    t_live = _node("T")
+    try:
+        verify_shadow_decisions({"p": _decision("T", _state(tainted, []))}, pods, [t_live, b], all_pods, {"p": p_bound}, sandbox=False)
+    except AssertionError as e:
+        expect("infeasible at decision time" in str(e), str(e))
+    else:
+        expect(False, "pick onto a node tainted at decision time accepted because the live node changed")
 
 
 def _self_test_can_i() -> None:
@@ -2070,6 +2254,73 @@ def _self_test_zero_writes() -> None:
         expect(norm["resource"] == "pods" and norm["subresource"] == "binding" and norm["statusCode"] == 201, f"normalize {norm}")
 
 
+def _self_test_audit_observed() -> None:
+    """Astra R2 (Rule 5): "zero shadow writes" is certified only after an
+    in-window read AUTHENTICATED as the shadow ServiceAccount (exact
+    `user.username`); an admin's `can-i --as` record naming it in
+    `impersonatedUser` (Astra's exact offline case) never counts."""
+    since = 1_000_000
+    with Workdir(prefix="rk-dogfood-selftest-obs-") as wd:
+        g0 = Gate(None, Path("/nonexistent"), wd.path, run_id="obs", sandbox=False, cp=None, audit_path=None)
+        sec, sh, admin = g0.user(SA_SECONDARY), g0.user(SA_SHADOW), "kubernetes-admin"
+
+        def k8s(user, verb, res, sub="", name="", ns=g0.ns, code=200, ts=since + 5, imp=None):
+            r = {
+                "kind": "Event",
+                "apiVersion": "audit.k8s.io/v1",
+                "verb": verb,
+                "user": {"username": user, "groups": ["system:authenticated"]},
+                "objectRef": {"resource": res, "subresource": sub, "namespace": ns, "name": name},
+                "responseStatus": {"code": code},
+                "requestReceivedTimestamp": f"1970-01-01T00:16:{ts // 1000 - 960:02d}.{ts % 1000:03d}Z",
+            }
+            if imp:
+                r["impersonatedUser"] = {"username": imp, "groups": ["system:serviceaccounts"]}
+            return json.dumps(r)
+
+        def flat(user, verb, res, code=200, ts=since + 5, imp=None):
+            r = {"timestampUnixMs": ts, "user": {"username": user}, "verb": verb, "resourceRequest": True, "resource": res,
+                 "subresource": "", "namespace": "", "name": "", "statusCode": code}
+            if imp:
+                r["impersonatedUser"] = {"username": imp}
+            return json.dumps(r)
+
+        expect(_rfc3339_ms(json.loads(k8s(sec, "list", "pods"))["requestReceivedTimestamp"]) == since + 5, "fixture timestamp")
+        # Astra's case: preflight can-i by the admin impersonating the shadow
+        # SA (before the window), plus the secondary's expected traffic.
+        preflight = k8s(admin, "create", "selfsubjectaccessreviews", ns="", code=201, ts=since - 500, imp=sh)
+        secondary = [k8s(sec, "watch", "pods", ns=""), k8s(sec, "create", "pods", "binding", "web-1", code=201)]
+        sh_read = k8s(sh, "list", "nodes", ns="")
+        cases = (
+            ("astra: impersonated can-i only", [preflight] + secondary, "failed"),
+            ("astra: same, in the window", [k8s(admin, "create", "selfsubjectaccessreviews", ns="", code=201, imp=sh)] + secondary, "failed"),
+            ("astra: flat format can-i", [flat(admin, "create", "selfsubjectaccessreviews", 201, since - 500, imp=sh)] + secondary, "failed"),
+            ("admin reads impersonating the shadow", [k8s(admin, "list", "pods", ns="", imp=sh)] + secondary, "failed"),
+            ("shadow's own access review only", [k8s(sh, "create", "selfsubjectaccessreviews", ns="", code=201, ts=since - 1)] + secondary, "failed"),
+            ("shadow read before the window", [k8s(sh, "list", "nodes", ns="", ts=since - 1)] + secondary, "failed"),
+            ("shadow read denied", [k8s(sh, "list", "secrets", ns="", code=403)] + secondary, "failed"),
+            ("undated shadow read", [flat(sh, "list", "nodes").replace(f'"timestampUnixMs": {since + 5}, ', "")] + secondary, "failed"),
+            ("username prefix is not the SA", [k8s(sh + "-impostor", "list", "nodes", ns="")] + secondary, "failed"),
+            ("impersonated shadow write in window", [preflight, sh_read, k8s(admin, "create", "pods", "binding", "web-1", code=201, imp=sh)] + secondary, "failed"),
+            ("observed shadow, zero writes", [preflight, sh_read] + secondary, "verified"),
+            ("observed shadow (flat format)", [preflight, flat(sh, "watch", "pods")] + secondary, "verified"),
+        )
+        for i, (what, lines, verdict) in enumerate(cases):
+            path = wd.path / f"audit-obs-{i}.jsonl"
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            g = Gate(None, Path("/nonexistent"), wd.path, run_id="obs", sandbox=False, cp=None, audit_path=path)
+            g.audit_since_ms = since
+            g.check_zero_writes({"web-1", "r-unschedulable"}, {"d-any"})
+            _, summ = summarize(g.results + [("other", True, "")], None, g.unverified)
+            expect(summ["zeroWrites"] == verdict, f"{what}: zeroWrites {summ['zeroWrites']} != {verdict}: {summ['details']}")
+            expect(summ["countsForGate"] is (verdict == "verified"), f"{what}: countsForGate {summ['countsForGate']}")
+            if verdict == "failed" and what.startswith("astra"):
+                expect(AUDIT_SHADOW in summ["failed"] and "not observed" in summ["details"][AUDIT_SHADOW], f"{what}: {summ}")
+        # The raw substring the R1 check counted IS present in Astra's record.
+        expect(f'"username":"{sh}"' in preflight.replace(" ", ""), "fixture: substring present")
+        expect(audit_reads([preflight], sh) == [] and len(audit_writes([preflight], sh)) == 1, "impersonated record classification")
+
+
 def _self_test_run_objects() -> None:
     """Astra R1: the gate never touches `rustkube-system` or any shared
     object; its write Role is namespace-scoped; its scheduler name is unique."""
@@ -2097,15 +2348,36 @@ def _self_test_run_objects() -> None:
     writes = [r for o in objs if o["kind"] == "Role" for r in o["rules"]]
     expect(writes == BIND_RULES, "write rules only in the namespaced Role")
     live = {"metadata": {"uid": "u1", "labels": {RUN_LABEL: run}}}
-    expect(owned_by_run(live, run, "u1") and owned_by_run(live, run, None), "own object")
+    expect(owned_by_run(live, run, "u1"), "own object")
+    # Astra R2: without a recorded create UID the run label alone never
+    # authorizes a delete.
+    expect(not owned_by_run(live, run, None) and not owned_by_run(live, run, ""), "label alone (no recorded UID) treated as ours")
+    expect(object_path("Namespace", ns, None) == f"/api/v1/namespaces/{ns}", object_path("Namespace", ns, None))
+    expect(
+        object_path("ClusterRole", f"rk-sched-dogfood-{run}:read", None) == f"/apis/rbac.authorization.k8s.io/v1/clusterroles/rk-sched-dogfood-{run}:read",
+        "clusterrole path",
+    )
+    expect(object_path("RoleBinding", "b", ns) == f"/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings/b", "rolebinding path")
+    expect(object_path("ServiceAccount", SA_SHADOW, ns) == f"/api/v1/namespaces/{ns}/serviceaccounts/{SA_SHADOW}", "serviceaccount path")
+    expect(set(_API_PATH) == set(_RESOURCE), "every run kind has a REST path")
+    expect(
+        delete_options("u1", "42") == {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": "u1", "resourceVersion": "42"}},
+        "delete preconditions body",
+    )
+    for uid, rv in (("", "1"), ("u", ""), (None, "1")):
+        try:
+            delete_options(uid, rv)  # type: ignore[arg-type]
+        except AssertionError:
+            continue
+        expect(False, f"delete_options accepted uid={uid!r} rv={rv!r}")
     expect(not owned_by_run(live, run, "u2"), "replaced object (other UID) treated as ours")
     expect(not owned_by_run({"metadata": {"uid": "u1"}}, run, "u1"), "unlabelled object treated as ours")
     expect(not owned_by_run(live, "other", "u1"), "another run's object treated as ours")
 
 
 FAKE_KUBECTL = r"""
-import json, sys, os
-STATE, LOG, RES = {state!r}, {log!r}, {res!r}
+import json, sys, os, urllib.parse
+STATE, LOG, RES, PLURALS = {state!r}, {log!r}, {res!r}, {plurals!r}
 args = sys.argv[1:]
 flags = {{}}
 rest = []
@@ -2120,11 +2392,30 @@ while i < len(args):
 with open(LOG, "a") as f:
     f.write(json.dumps({{"argv": args, "flags": flags, "KUBECONFIG": os.environ.get("KUBECONFIG"), "KUBERC": os.environ.get("KUBERC")}}) + "\n")
 st = json.load(open(STATE))
+for f in ("ops", "deleted", "conflicts"):
+    st.setdefault(f, [])
+for f in ("races", "commit_then_fail"):
+    st.setdefault(f, {{}})
 kinds = {{v: k for k, v in RES.items()}}
 def save():
     json.dump(st, open(STATE, "w"))
 def key(kind, ns, name):
     return f"{{kind}}/{{ns or ''}}/{{name}}"
+def bump(md):
+    st["n"] += 1; md["resourceVersion"] = str(st["n"])
+def race(k):
+    # A concurrent actor changes the object right AFTER the gate's GET.
+    act = st["races"].pop(k, None)
+    o = st["objects"].get(k)
+    if act is None or o is None:
+        return
+    md = o["metadata"]
+    if act == "replace":  # deleted + recreated: same name AND run label, new UID
+        st["n"] += 1; md["uid"] = "replacement-%d" % st["n"]
+    elif act == "relabel":  # modified: run label removed
+        md["labels"] = {{}}
+    bump(md)  # "touch" (and every change above): a new resourceVersion
+    st["ops"].append({{"op": "race", "key": k, "act": act, "uid": md.get("uid"), "rv": md["resourceVersion"]}})
 ns = None
 if "-n" in rest:
     j = rest.index("-n"); ns = rest[j + 1]; del rest[j:j + 2]
@@ -2140,17 +2431,57 @@ if rest[:1] == ["create"]:
     obj = json.load(sys.stdin); md = obj["metadata"]
     k = key(obj["kind"], md.get("namespace"), md["name"])
     if k in st["objects"]:
-        print("Error: AlreadyExists", file=sys.stderr); sys.exit(1)
-    st["n"] += 1; md["uid"] = "uid-%d" % st["n"]; st["objects"][k] = obj; save()
-    print(json.dumps(obj)); sys.exit(0)
+        print("Error from server (AlreadyExists): exists", file=sys.stderr); sys.exit(1)
+    st["n"] += 1; md["uid"] = "uid-%d" % st["n"]; bump(md); st["objects"][k] = obj
+    if st["commit_then_fail"].pop(k, None):  # committed, but the response is lost
+        save(); print("Unable to connect to the server: EOF", file=sys.stderr); sys.exit(1)
+    save(); print(json.dumps(obj)); sys.exit(0)
 if rest[:1] == ["get"]:
-    o = st["objects"].get(key(kinds[rest[1]], ns, rest[2]))
-    print(json.dumps(o) if o else ""); sys.exit(0)
-if rest[:1] == ["delete"]:
     k = key(kinds[rest[1]], ns, rest[2])
-    st["objects"].pop(k, None); st["deleted"].append(k); save(); sys.exit(0)
+    o = st["objects"].get(k)
+    st["ops"].append({{"op": "get", "key": k, "uid": o and o["metadata"].get("uid"), "rv": o and o["metadata"].get("resourceVersion")}})
+    print(json.dumps(o) if o else "")
+    race(k); save(); sys.exit(0)
+if rest[:2] == ["delete", "--raw"] and rest[3:] == ["-f", "-"] and ns is None:
+    segs = [urllib.parse.unquote(s) for s in rest[2].strip("/").split("/")]
+    tail = segs[2:] if segs[0] == "api" else segs[3:]
+    if len(tail) == 2:
+        dns, plural, name = None, tail[0], tail[1]
+    else:
+        dns, plural, name = tail[1], tail[2], tail[3]
+    k = key(PLURALS[plural], dns, name)
+    body = json.load(sys.stdin)
+    pre = body.get("preconditions") or {{}}
+    op = {{"op": "delete", "key": k, "path": rest[2], "body": body}}
+    st["ops"].append(op)
+    o = st["objects"].get(k)
+    if body.get("kind") != "DeleteOptions" or not pre.get("uid") or not pre.get("resourceVersion"):
+        op["result"] = "refused"; save()
+        print("fake: DELETE without uid + resourceVersion preconditions", file=sys.stderr); sys.exit(3)
+    if o is None:
+        op["result"] = 404; save()
+        print("Error from server (NotFound): not found", file=sys.stderr); sys.exit(1)
+    md = o["metadata"]
+    if pre["uid"] != md.get("uid") or pre["resourceVersion"] != md.get("resourceVersion"):
+        op["result"] = 409; st["conflicts"].append(k); save()
+        print("Error from server (Conflict): Operation cannot be fulfilled: Precondition failed", file=sys.stderr); sys.exit(1)
+    op["result"] = 200; st["objects"].pop(k); st["deleted"].append(k); save()
+    print(json.dumps({{"kind": "Status", "status": "Success"}})); sys.exit(0)
+if rest[:1] == ["delete"]:
+    print("fake: name-only DELETE refused (no preconditions)", file=sys.stderr); sys.exit(3)
 print("unsupported " + " ".join(args), file=sys.stderr); sys.exit(3)
 """
+
+
+def _fake_kubectl(wd: Path, objects: dict, **extra) -> tuple[Path, Path, Path]:
+    """(fake kubectl, its state file, its call log) in `wd`."""
+    state, calls = wd / "state.json", wd / "calls.jsonl"
+    state.write_text(json.dumps({"current": "test-vm", "objects": objects, "deleted": [], "n": 100, **extra}), encoding="utf-8")
+    fake = wd / "kubectl"
+    plurals = {plural: kind for kind, (_, plural, _) in _API_PATH.items()}
+    fake.write_text(f"#!{sys.executable}\n" + FAKE_KUBECTL.format(state=str(state), log=str(calls), res=_RESOURCE, plurals=plurals), encoding="utf-8")
+    fake.chmod(0o700)
+    return fake, state, calls
 
 
 def _self_test_pinned_owned_cleanup() -> None:
@@ -2160,17 +2491,13 @@ def _self_test_pinned_owned_cleanup() -> None:
     this run created (never `rustkube-system`, never a pre-existing object
     whose create failed)."""
     with Workdir(prefix="rk-dogfood-selftest-kc-") as wd:
-        state, calls = wd.path / "state.json", wd.path / "calls.jsonl"
         run = new_run_id()
         ns, _ = run_names(run)
         cr = f"rk-sched-dogfood-{run}:read"
         pre_ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "rustkube-system", "uid": "pre-1"}}
         pre_cr = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": cr, "uid": "pre-2"}}
         objects = {"Namespace//rustkube-system": pre_ns, f"ClusterRole//{cr}": pre_cr}
-        state.write_text(json.dumps({"current": "test-vm", "objects": objects, "deleted": [], "n": 0}), encoding="utf-8")
-        fake = wd.path / "kubectl"
-        fake.write_text(f"#!{sys.executable}\n" + FAKE_KUBECTL.format(state=str(state), log=str(calls), res=_RESOURCE), encoding="utf-8")
-        fake.chmod(0o700)
+        fake, state, calls = _fake_kubectl(wd.path, objects)
         user_kc = wd.path / "user.kubeconfig"
         user_kc.write_text("unused by the fake\n", encoding="utf-8")
         try:
@@ -2219,6 +2546,86 @@ def _self_test_pinned_owned_cleanup() -> None:
             c = json.loads(line)
             expect(c["flags"].get("--kubeconfig") == str(pinned) and c["flags"].get("--context") == "test-vm", f"unpinned call {c}")
             expect(c["KUBECONFIG"] is None and c["KUBERC"] == "off", f"ambient kubeconfig env leaked: {c}")
+
+
+def _self_test_cleanup_preconditions() -> None:
+    """Astra R2 (Rule 1): (a) a create that recorded no UID is never
+    deleted, even when the live object carries the run label; (b) every
+    DELETE carries the recorded UID and the resourceVersion just checked as
+    API preconditions, so an object replaced (new UID, same name + label) or
+    modified between the check and the DELETE gets 409 and survives."""
+    # (a) The create is committed server-side but its response is lost.
+    with Workdir(prefix="rk-dogfood-selftest-pre-a-") as wd:
+        run = new_run_id()
+        ns, _ = run_names(run)
+        sa_key = f"ServiceAccount/{ns}/{SA_SECONDARY}"
+        fake, state, _ = _fake_kubectl(wd.path, {}, commit_then_fail={sa_key: True})
+        kc = wd.path / "kc"
+        kc.write_text("unused by the fake\n", encoding="utf-8")
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        try:
+            for obj in run_objects(ns, run):
+                owned.create(obj)
+        except AssertionError:
+            pass
+        else:
+            expect(False, "lost create response not surfaced")
+        expect([e["uid"] is None for e in owned.entries] == [False, True], f"ledger {owned.entries}")
+        ok, detail = owned.cleanup()
+        st = json.loads(state.read_text(encoding="utf-8"))
+        live = st["objects"].get(sa_key) or {}
+        expect((live.get("metadata") or {}).get("labels", {}).get(RUN_LABEL) == run, "fixture: live object carries the run label")
+        expect(sa_key in st["objects"], "object without a recorded create UID deleted (label alone authorized it)")
+        expect(not any(o["op"] == "delete" and o["key"] == sa_key for o in st["ops"]), "DELETE sent for an object without a recorded UID")
+        expect(not ok and "recorded no UID" in detail, f"possible leak not reported: {detail}")
+        expect(st["deleted"] == [f"Namespace//{ns}"], f"deleted {st['deleted']}")
+
+    # (b) Races between the ownership check and the DELETE.
+    with Workdir(prefix="rk-dogfood-selftest-pre-b-") as wd:
+        run = new_run_id()
+        ns, _ = run_names(run)
+        cr = f"rk-sched-dogfood-{run}:read"
+        k_ns, k_cr = f"Namespace//{ns}", f"ClusterRole//{cr}"
+        k_sec, k_sh = f"ServiceAccount/{ns}/{SA_SECONDARY}", f"ServiceAccount/{ns}/{SA_SHADOW}"
+        fake, state, _ = _fake_kubectl(wd.path, {})
+        kc = wd.path / "kc"
+        kc.write_text("unused by the fake\n", encoding="utf-8")
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        for obj in run_objects(ns, run):
+            owned.create(obj)
+        uids = {f"{e['kind']}/{e['namespace'] or ''}/{e['name']}": e["uid"] for e in owned.entries}
+        expect(all(uids.values()) and len(uids) == 7, f"ledger {owned.entries}")
+        st = json.loads(state.read_text(encoding="utf-8"))
+        # Namespace + ClusterRole: deleted and recreated with the SAME name
+        # and run label (only the UID differs); one SA loses the run label;
+        # the other is merely updated (a new resourceVersion, still ours).
+        st["races"] = {k_ns: "replace", k_cr: "replace", k_sec: "relabel", k_sh: "touch"}
+        state.write_text(json.dumps(st), encoding="utf-8")
+        ok, detail = owned.cleanup()
+        st = json.loads(state.read_text(encoding="utf-8"))
+        expect(ok, detail)
+        for k in (k_ns, k_cr):
+            got = (st["objects"].get(k) or {}).get("metadata") or {}
+            expect(got.get("uid", "").startswith("replacement-") and got.get("labels", {}).get(RUN_LABEL) == run, f"replacement {k} not preserved: {got}")
+        expect(k_sec in st["objects"], "modified (relabelled) object deleted")
+        expect(sorted(st["conflicts"]) == sorted([k_ns, k_cr, k_sec, k_sh]), f"409s {st['conflicts']}")
+        expect(sorted(st["deleted"]) == sorted(set(uids) - {k_ns, k_cr, k_sec}), f"deleted {st['deleted']}")
+        # Every DELETE carried the recorded UID + the resourceVersion of the
+        # GET right before it, as DeleteOptions preconditions.
+        last_get: dict[str, dict] = {}
+        n_deletes = 0
+        for op in st["ops"]:
+            if op["op"] == "get":
+                last_get[op["key"]] = op
+            elif op["op"] == "delete":
+                n_deletes += 1
+                k, body = op["key"], op["body"]
+                want = {"uid": uids[k], "resourceVersion": last_get[k]["rv"]}
+                expect(body.get("apiVersion") == "v1" and body.get("kind") == "DeleteOptions", f"{k}: body {body}")
+                expect(body.get("preconditions") == want, f"{k}: preconditions {body.get('preconditions')} != {want}")
+                expect(op["result"] in (200, 409), f"{k}: {op}")
+        expect(n_deletes == 8, f"{n_deletes} DELETEs (7 objects + 1 retry of the touched SA)")
+        expect("not created by this run" in detail and "deleted (preconditions" in detail, detail)
 
 
 def _self_test_group_lifecycle() -> None:
@@ -2444,8 +2851,10 @@ def self_test() -> int:
     _self_test_can_i()
     _self_test_idle()
     _self_test_zero_writes()
+    _self_test_audit_observed()
     _self_test_run_objects()
     _self_test_pinned_owned_cleanup()
+    _self_test_cleanup_preconditions()
     _self_test_group_lifecycle()
     _self_test_as_pending()
     _self_test_kubeconfig_yaml()
