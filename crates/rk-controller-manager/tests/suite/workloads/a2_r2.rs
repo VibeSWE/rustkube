@@ -1854,3 +1854,175 @@ async fn r7_p1_terminating_node_still_evicts_pods_for_user_no_execute_taint() {
     .await;
     stop(h).await;
 }
+
+/// W2-6 R8 P1 #1 (rule 3): When a terminating Node `b` (held by a finalizer)
+/// is NotReady and tainted with `node.kubernetes.io/not-ready:NoExecute` and
+/// the last healthy Node `a` goes down, full disruption MUST remove the
+/// managed `NoExecute` taint from `b` too (`node_lifecycle_controller.go:1092`),
+/// so `b`'s pod survives past toleration expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p1_full_disruption_cleans_managed_taints_on_terminating_node() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r8full").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+
+    seed_node_with_ready(&server, "a", &[(ZONE, "z1")], "True", t0);
+    let mut b_init = node("b", &[(ZONE, "z1")]);
+    b_init.metadata.finalizers = vec!["example.com/hold-b".to_owned()];
+    let mut b_created = server.create_now(b_init);
+    b_created.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "False".to_owned(),
+        last_heartbeat_time: t0,
+        last_transition_time: t0,
+        ..NodeCondition::default()
+    }];
+    server.update_status_now(b_created);
+    server.create_now(pod_on_node("r8full", "pod-b", "b", Some(30)));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(20),
+        eviction_rate: 10.0,
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    eventually(&server, "r8full", "b receives not-ready:NoExecute", || {
+        server
+            .get::<Node>("", "b")
+            .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+    })
+    .await;
+
+    // Delete `b` so it is terminating (still held in the lister by its finalizer).
+    server.delete_now::<Node>("", "b");
+    assert!(
+        server
+            .get::<Node>("", "b")
+            .is_some_and(|n| n.metadata.deletion_timestamp.is_some())
+    );
+
+    // Advance past grace_period (21s < 30s toleration) so last healthy node `a`
+    // transitions to Unknown -> full disruption must remove `not-ready:NoExecute`
+    // from terminating node `b` as well.
+    clock.advance(Duration::from_secs(21));
+    eventually(
+        &server,
+        "r8full",
+        "full disruption removes not-ready:NoExecute from terminating node b",
+        || {
+            server.get::<Node>("", "a").is_some_and(|n| {
+                n.status
+                    .conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+            }) && server
+                .get::<Node>("", "b")
+                .is_some_and(|n| !has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+        },
+    )
+    .await;
+
+    // Advance well past 30s toleration expiry: `pod-b` MUST survive.
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        server
+            .get::<Pod>("r8full", "pod-b")
+            .is_some_and(|p| p.metadata.deletion_timestamp.is_none()),
+        "pod-b on terminating node b must survive past toleration expiry under full disruption"
+    );
+    stop(h).await;
+}
+
+/// W2-6 R8 P1 #2 (rule 3): When the sole Ready Node `a` is held in the lister
+/// by a finalizer and still heartbeating after `DELETE nodes/a`, `a` MUST
+/// still count as Ready for zone disruption (`node_lifecycle_controller.go:745,835`):
+/// there is NO full disruption and NotReady Node `b` keeps its
+/// `node.kubernetes.io/not-ready:NoExecute` taint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p1_terminating_ready_node_still_counts_for_disruption() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r8count").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+
+    let mut a_init = node("a", &[(ZONE, "z1")]);
+    a_init.metadata.finalizers = vec!["example.com/hold-a".to_owned()];
+    let mut a_created = server.create_now(a_init);
+    a_created.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: t0,
+        last_transition_time: t0,
+        ..NodeCondition::default()
+    }];
+    server.update_status_now(a_created);
+    server.create_now(Lease {
+        metadata: ObjectMeta {
+            name: "a".to_owned(),
+            namespace: NODE_LEASE_NAMESPACE.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LeaseSpec {
+            holder_identity: Some("a".to_owned()),
+            renew_time: Some(MicroTime::from_unix(t0.unix_seconds(), 0)),
+            ..LeaseSpec::default()
+        },
+        ..Lease::default()
+    });
+    seed_node_with_ready(&server, "b", &[(ZONE, "z1")], "False", t0);
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(600),
+        eviction_rate: 10.0,
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    eventually(&server, "r8count", "b receives not-ready:NoExecute", || {
+        server
+            .get::<Node>("", "b")
+            .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+    })
+    .await;
+
+    // DELETE nodes/a while finalizer holds it and kubelet keeps renewing its Lease.
+    server.delete_now::<Node>("", "a");
+    assert!(
+        server
+            .get::<Node>("", "a")
+            .is_some_and(|n| n.metadata.deletion_timestamp.is_some())
+    );
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(5));
+        let now_t = wall(&clock);
+        update_retry::<Lease, _>(&server, NODE_LEASE_NAMESPACE, "a", |l| {
+            l.spec.renew_time = Some(MicroTime::from_unix(now_t.unix_seconds(), 0));
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    assert!(
+        server
+            .get::<Node>("", "b")
+            .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE)),
+        "terminating Ready node a must still count as Ready; b must keep not-ready:NoExecute"
+    );
+    stop(h).await;
+}
