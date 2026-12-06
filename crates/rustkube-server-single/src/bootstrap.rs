@@ -28,7 +28,8 @@ use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, DeleteResult, EncodedBody,
     GetOptions, GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX,
-    NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
+    NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient,
+    USER_AGENT_KUBE_APISERVER, UpdateOptions,
 };
 use rk_informer::ShutdownSignal;
 use rk_raft_store::RaftStore;
@@ -1379,7 +1380,7 @@ pub(crate) async fn bootstrap_cluster_with_outcome<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(bootstrap_identity());
+    let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
     let endpoint_ip = config.kubernetes_endpoint_ip();
     let slice_pending = Arc::new(AtomicBool::new(false));
@@ -1564,7 +1565,8 @@ pub async fn refresh_rbac_snapshot<C: RkClient>(
     client: &C,
     snapshot_store: &SnapshotStore,
 ) -> Result<RbacObjectCache, ServerError> {
-    let ctx = RequestContext::new(rbac_syncer_identity());
+    let ctx =
+        RequestContext::new(rbac_syncer_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     refresh_rbac_snapshot_with_ctx(client, &ctx, snapshot_store).await
 }
 

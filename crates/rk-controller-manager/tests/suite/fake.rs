@@ -92,6 +92,25 @@ macro_rules! obj_impl {
             obj_impl!(@status $t, $($mode)?);
         }
     };
+    (@status $t:ty, deployment) => {
+        fn take_status(&mut self, from: &dyn Obj) {
+            if let Some(o) = from.as_any().downcast_ref::<Self>() {
+                self.0.status = o.0.status.clone();
+            }
+        }
+        fn spec_eq(&self, other: &dyn Obj) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| {
+                o.0.spec == self.0.spec
+                    && o.0.metadata.annotations.as_ref().filter(|a| !a.is_empty())
+                        == self
+                            .0
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .filter(|a| !a.is_empty())
+            })
+        }
+    };
     (@status $t:ty, status) => {
         fn take_status(&mut self, from: &dyn Obj) {
             if let Some(o) = from.as_any().downcast_ref::<Self>() {
@@ -118,7 +137,7 @@ macro_rules! obj_impl {
 
 obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
-obj_impl!(Deployment, status);
+obj_impl!(Deployment, deployment);
 obj_impl!(Service, status);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
@@ -2114,6 +2133,19 @@ impl FakeServer {
             Some(Subresource::Status) => {
                 let mut m = old.clone_box();
                 m.take_status(incoming.as_ref());
+                // Match upstream `deploymentStatusStrategy.PrepareForUpdate`
+                // (`pkg/registry/apps/deployment/strategy.go:171-177`):
+                // `/status` persists `metadata.annotations` without bumping
+                // `metadata.generation`.
+                if let (Some(dst), Some(src)) = (
+                    m.as_any_mut().downcast_mut::<Kube<Deployment>>(),
+                    incoming.as_any().downcast_ref::<Kube<Deployment>>(),
+                ) {
+                    dst.0
+                        .metadata
+                        .annotations
+                        .clone_from(&src.0.metadata.annotations);
+                }
                 m
             }
             Some(Subresource::Custom(s)) if s == "approval" => {
