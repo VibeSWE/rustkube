@@ -1152,9 +1152,7 @@ where
         let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
         let mut zones: HashSet<String> = HashSet::new();
         for n in all_nodes {
-            if n.metadata.deletion_timestamp.is_none() {
-                zones.insert(zone_key(n));
-            }
+            zones.insert(zone_key(n));
         }
         for n in evaluated {
             let key = zone_key(n);
@@ -1588,12 +1586,13 @@ where
         out
     }
 
-    /// Runs Phase 3 across all `observed` and `terminating` nodes without
-    /// aborting on per-node errors (`tainteviction/taint_eviction.go:463,533`).
+    /// Runs Phase 3 across all listed `observed` nodes (including terminating
+    /// nodes still held in the lister by a finalizer) without aborting on
+    /// per-node errors (`node_lifecycle_controller.go:1092`,
+    /// `tainteviction/taint_eviction.go:463,533`).
     async fn run_phase3(
         &self,
         observed: Vec<Arc<NodeObj>>,
-        terminating: Vec<Arc<NodeObj>>,
         short_circuited: &HashSet<String>,
         all_full: bool,
     ) -> Phase3Outcome {
@@ -1612,19 +1611,6 @@ where
                 total.err.get_or_insert(e);
             }
         }
-        // Upstream `tainteviction/taint_eviction.go:533`: terminating Nodes
-        // still present in the lister (held by a finalizer) continue to have
-        // their `NoExecute` taints enforced for pod eviction.
-        for node in terminating {
-            let pods = self.pods_on(&node.metadata.name);
-            let (ew, err) = self.evict(&node, &pods).await;
-            if let Some(d) = ew {
-                total.evict_wake = Some(total.evict_wake.map_or(d, |w| w.min(d)));
-            }
-            if let Some(e) = err {
-                total.err.get_or_insert(e);
-            }
-        }
         total
     }
 
@@ -1635,9 +1621,6 @@ where
         let Some(node) = self.nodes.get_cluster(name) else {
             return Ok(ReconcileAction::Done);
         };
-        if node.metadata.deletion_timestamp.is_some() {
-            return Ok(ReconcileAction::Done);
-        }
         if let Some(taints) = self.plan_no_schedule_only(&node) {
             let mut updated = (*node).clone();
             updated.spec.taints = taints;
@@ -1657,8 +1640,10 @@ where
 
     /// Cluster-wide monitor pass (`node_lifecycle_controller.go:690-793`):
     ///
-    /// 1. Run `health_pass` across ALL non-deleting nodes first, honouring the
-    ///    controller-wide Lease-cache consistency gate (`:850,972`).
+    /// 1. Run `health_pass` across ALL listed nodes first (upstream does not
+    ///    special-case `deletionTimestamp`; only `EXCLUDE_DISRUPTION_LABEL`
+    ///    excludes a listed node from disruption checks, `:745,835,1092`),
+    ///    honouring the controller-wide Lease-cache consistency gate (`:850,972`).
     /// 2. Compute cluster/zone disruption states and swap zone rate limiters
     ///    from the collected post-health-pass conditions (`:790,1050-1138`).
     /// 3. Apply `MarkPodsNotReady`, taints, and taint-based pod evictions only
@@ -1682,22 +1667,14 @@ where
             return Ok(ReconcileAction::Done);
         }
 
-        // Phase 1: collect ALL node health results before any disruption or
-        // tainting decision (`node_lifecycle_controller.go:788`). Terminating
-        // nodes (still present in the lister because of a finalizer) skip
-        // health/disruption tracking but are kept for Phase 3 taint eviction
-        // (`tainteviction/taint_eviction.go:533`).
+        // Phase 1: collect ALL listed node health results before any
+        // disruption or tainting decision (`node_lifecycle_controller.go:788`).
         let mut observed: Vec<Arc<NodeObj>> = Vec::with_capacity(nodes.len());
-        let mut terminating: Vec<Arc<NodeObj>> = Vec::new();
         let mut short_circuited: HashSet<String> = HashSet::new();
         let mut grace_wake: Option<Duration> = None;
         let mut gate_tripped = !self.lease_gate_ready();
 
         for node in nodes {
-            if node.metadata.deletion_timestamp.is_some() {
-                terminating.push(node);
-                continue;
-            }
             if gate_tripped {
                 short_circuited.insert(node.metadata.name.clone());
                 observed.push(node);
@@ -1744,9 +1721,7 @@ where
         // Phase 3: mark pods NotReady, apply taints, and run taint eviction
         // separately after Phase 2. Never abort the sorted pass on one node's
         // write error (`tainteviction/taint_eviction.go:463`).
-        let p3 = self
-            .run_phase3(observed, terminating, &short_circuited, all_full)
-            .await;
+        let p3 = self.run_phase3(observed, &short_circuited, all_full).await;
 
         let monitor =
             (p3.unhealthy || gate_tripped || !short_circuited.is_empty() || p3.err.is_some())
