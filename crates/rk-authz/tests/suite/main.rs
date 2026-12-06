@@ -212,5 +212,11 @@ pub(crate) fn realistic_cache() -> RbacObjectCache {
     }
     c.upsert_cluster_role_binding(crb("sre", "monitoring-all", vec![group("sre")]));
     c.upsert_cluster_role_binding(crb("ops-root", "cluster-admin", vec![user("ops-root")]));
+    // Simulate the converged clusterrole-aggregation controller writing `.rules`
+    // onto aggregated ClusterRoles (compile() evaluates stored rules only, matching
+    // upstream DefaultRuleResolver, pkg/registry/rbac/validation/rule.go:254).
+    for cr in c.aggregated_cluster_roles() {
+        c.upsert_cluster_role(cr);
+    }
     c
 }

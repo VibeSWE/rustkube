@@ -63,8 +63,8 @@ use crate::bootstrap::{
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
-    node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
-    run_device_taint_eviction_controller, run_node_controller_with_join,
+    node_has_not_ready_taint, node_is_ready, run_clusterrole_aggregation_controller,
+    run_default_sa_controller, run_device_taint_eviction_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::csi::LocalCsi;
@@ -1360,6 +1360,10 @@ where
         &loopback,
         &bg_shutdown.signal(),
     ));
+    bg_tasks.push(spawn_clusterrole_aggregation_controller(
+        &loopback,
+        &bg_shutdown.signal(),
+    ));
     if !disable_agent || agent_join {
         bg_tasks.push(spawn_node_controller(
             &config,
@@ -2509,6 +2513,22 @@ where
     ))
 }
 
+/// Spawns the long-running clusterrole-aggregation controller (upstream
+/// `clusterrole-aggregation`, on by default in `kube-controller-manager`).
+pub(crate) fn spawn_clusterrole_aggregation_controller<S>(
+    loopback: &AuditingLoopback<S>,
+    bg_signal: &ShutdownSignal,
+) -> JoinHandle<()>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    tokio::spawn(run_clusterrole_aggregation_controller(
+        loopback.clone(),
+        bg_signal.clone(),
+    ))
+}
+
 /// Concurrent EndpointSlice syncs of agent-join mode.
 pub(crate) const ENDPOINTSLICE_WORKERS: usize = 2;
 
@@ -2800,6 +2820,9 @@ where
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
     tasks.push(spawn_resourceclaim_controller(&loopback, &bg_signal));
     tasks.push(spawn_device_taint_eviction_controller(
+        &loopback, &bg_signal,
+    ));
+    tasks.push(spawn_clusterrole_aggregation_controller(
         &loopback, &bg_signal,
     ));
     if (!config.disable_agent || config.agent_join.is_some())

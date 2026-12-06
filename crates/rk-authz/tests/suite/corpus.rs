@@ -399,6 +399,46 @@ fn aggregated_cluster_roles_materialise_like_the_controller() {
     assert_eq!(mon.len(), 2);
 }
 
+/// P0-4: the authorizer evaluates STORED rules for aggregated ClusterRoles
+/// (upstream `pkg/registry/rbac/validation/rule.go:254`), never recomputing
+/// aggregation recursively. Two mutually-selecting aggregated ClusterRoles
+/// that retained `get configmaps` from a deleted leaf still authorize `get
+/// configmaps` (matching upstream's aggregation controller fixed point).
+#[test]
+fn compile_snapshot_uses_stored_rules_for_cyclic_aggregated_roles() {
+    let get_cm = crate::rule(&["get"], &[""], &["configmaps"]);
+    let mut agg_a = crate::aggregated_role("agg-a", &[("cycle-b", "true")]);
+    agg_a.metadata.labels = Some(std::collections::BTreeMap::from([(
+        "cycle-a".to_owned(),
+        "true".to_owned(),
+    )]));
+    agg_a.rules = Some(vec![get_cm.clone()]);
+
+    let mut agg_b = crate::aggregated_role("agg-b", &[("cycle-a", "true")]);
+    agg_b.metadata.labels = Some(std::collections::BTreeMap::from([(
+        "cycle-b".to_owned(),
+        "true".to_owned(),
+    )]));
+    agg_b.rules = Some(vec![get_cm]);
+
+    let binding = crate::crb(
+        "bind-agg-a",
+        "agg-a",
+        vec![rk_authz::bootstrap::user("alice")],
+    );
+    let snap = rk_authz::compile_snapshot(&[agg_a, agg_b], &[binding], &[], &[]);
+    assert!(
+        allowed(
+            &snap,
+            ("alice", &[AUTH]),
+            "get",
+            "default",
+            ResourceAttrs::new("", "configmaps").name("cfg"),
+        ),
+        "authorizer must read stored rules of aggregated ClusterRole (upstream rule.go:254)"
+    );
+}
+
 #[test]
 fn snapshot_store_swaps_atomically() {
     let mut cache = realistic_cache();
