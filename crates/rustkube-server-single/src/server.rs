@@ -416,13 +416,17 @@ impl SingleNodeServer {
         };
         // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
         // resources they declare, the two storage-less legacy core resources
-        // (`bindings` and the deprecated `componentstatuses`), and the
-        // aggregation layer (`apiregistration.k8s.io/v1`: APIService storage +
-        // discovery, the remote-APIService proxy with front-proxy client
-        // certificate + `X-Remote-*` headers, and the
+        // (`bindings` and the deprecated `componentstatuses`), the aggregation
+        // layer (`apiregistration.k8s.io/v1`: APIService storage + discovery,
+        // the remote-APIService proxy with front-proxy client certificate +
+        // `X-Remote-*` headers, and the
         // `kube-system/extension-apiserver-authentication` ConfigMap over the
-        // persistent front-proxy PKI) are served by the EXTERNAL pipeline only
-        // (bootstrap never touches them).
+        // persistent front-proxy PKI), and built-in `metrics.k8s.io/v1beta1`
+        // (`node_metrics`) are served by the EXTERNAL pipeline only (bootstrap
+        // never touches them).
+        let metrics_api = config
+            .enable_metrics_api
+            .then(crate::node_metrics::metrics_api);
         let service_alloc = config.service_alloc_config();
         let controllers_enabled = config.enable_controllers;
         let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
@@ -430,20 +434,36 @@ impl SingleNodeServer {
         let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
             let this = this.clone();
             let health = Arc::clone(&component_health);
-            new_pipeline(&store, service_alloc, audited_authz)
+            let mut external = new_pipeline(&store, service_alloc, audited_authz)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
                 .with_legacy_core_apis(Arc::new(move || {
                     let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
                     health.snapshot(store_fenced)
-                }))
-                .with_aggregation(
-                    pki.aggregation_config()
-                        .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
-                        .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls),
-                )
+                }));
+            // Install the aggregation layer BEFORE the built-in metrics API so
+            // `v1beta1.metrics.k8s.io` registers as a local `onstart` APIService
+            // that a user APIService (metrics-server) can take over — and hand
+            // back by deleting it.
+            if config.enable_aggregation {
+                let mut agg_cfg = pki
+                    .aggregation_config()
+                    .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
+                    .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
+                if let Some(resolver) = &config.aggregation_resolver {
+                    agg_cfg.resolver = Arc::clone(resolver);
+                }
+                external = external.with_aggregation(agg_cfg);
+            }
+            if let Some(api) = &metrics_api {
+                external = external.with_metrics_api(Arc::clone(api));
+            }
+            external
         });
+        if let Some(api) = &metrics_api {
+            api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
+        }
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
@@ -804,10 +824,12 @@ impl SingleNodeServer {
         // local APIServices registered, remote ones health-checked over verified
         // mTLS (`Available`), routes and merged discovery published, and the
         // extension authentication ConfigMap kept current.
-        bg_tasks.push(spawn_aggregation_controller(
-            Arc::clone(&pipeline),
-            bg_shutdown.signal(),
-        ));
+        if config.enable_aggregation {
+            bg_tasks.push(spawn_aggregation_controller(
+                Arc::clone(&pipeline),
+                bg_shutdown.signal(),
+            ));
+        }
         // The reserved control-plane node name is part of the controller's
         // config from its very first reconcile, so a bootstrap CSR for it is
         // Denied even if it was created before the local Node registers.
@@ -1865,6 +1887,24 @@ fn new_pipeline(
         })
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
+}
+
+/// The local node's `metrics.k8s.io` source: cgroup v2 usage under
+/// `rustkube-rt`'s cgroup parent ([`crate::node_metrics::usage_mode`]: the
+/// managed runtime's owned subtree with `--spawn-runtime`, an external
+/// runtime's `--rt-cgroup-parent`, else `rustkube-rt`'s default parent), or
+/// synthetic request-sized usage with `--fake-runtime`.
+fn local_node_metrics_source(
+    config: &ServerConfig,
+    pipeline: &Arc<ApiPipeline<RaftStore>>,
+) -> Arc<dyn rk_metrics_api::MetricsSource> {
+    use crate::node_metrics::{CGROUP_V2_ROOT, LocalNodeSource, pipeline_pod_lister, usage_mode};
+    Arc::new(LocalNodeSource::new(
+        config.node_name.clone(),
+        PathBuf::from(CGROUP_V2_ROOT),
+        usage_mode(config),
+        pipeline_pod_lister(Arc::downgrade(pipeline), config.node_name.clone()),
+    ))
 }
 
 /// Private internal `Loopback` handed solely to

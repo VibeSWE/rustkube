@@ -1,0 +1,857 @@
+//! Built-in `metrics.k8s.io/v1beta1` for the shipped single-node server
+//! (build-graph nodes `rk-metrics-api` / `test-kubectl-top`).
+//!
+//! [`metrics_api`] builds the [`MetricsApi`] engine the server installs with
+//! [`rk_apiserver::ApiPipeline::with_metrics_api`]: `nodes` / `pods` then show
+//! in `/apis`, `/apis/metrics.k8s.io/v1beta1` and aggregated discovery, and
+//! `GET .../nodes[/{name}]`, `.../pods`, `.../namespaces/{ns}/pods[/{name}]`
+//! (with `labelSelector` / `fieldSelector`) run the regular HTTPS path:
+//! authentication, RBAC on `metrics.k8s.io` `nodes` / `pods`, APF, audit.
+//!
+//! The engine has one source, the local node ([`LocalNodeSource`]). Each
+//! scrape lists this node's pods straight from the pipeline (a read, never a
+//! write) and renders a kubelet `/metrics/resource` exposition from it:
+//!
+//! * **Node**: cgroup v2 root `cpu.stat` `usage_usec` and the root
+//!   working set (`rk-kubelet-streaming`'s [`CgroupV2StatsSource`], the same
+//!   reader the kubelet's `/metrics/resource` uses); if the root `cpu.stat`
+//!   is unreadable (no cgroup v2), `/proc/stat` CPU time.
+//! * **Pods, real runtime** ([`UsageMode::Cgroup`]): every running
+//!   container's leaf `<rt cgroup parent>/pod-<uid>/ctr-<runtime id>`
+//!   resolved exactly like `rustkube-rt` lays it out
+//!   ([`rustkube_rt::ids::resolve_existing_leaf`], pre-R2 leaves included),
+//!   the pod total from `pod-<uid>` itself. The runtime id is the status
+//!   `containerID` without its `rustkube://` scheme. The parent is the
+//!   managed runtime's owned subtree (`--spawn-runtime`), an external
+//!   runtime's `--rt-cgroup-parent`, else `rustkube-rt`'s default
+//!   ([`usage_mode`]). Init containers that are running (native sidecars,
+//!   an init container a pod still waits on) and ephemeral containers are
+//!   metered like regular ones.
+//! * **Pods, `--fake-runtime`** ([`UsageMode::Fake`]): there are no
+//!   containers, so each running container reports a constant synthetic
+//!   usage equal to its requests (`cpu` request as the CPU rate, `memory`
+//!   request as the working set; [`FAKE_DEFAULT_CPU_MILLI`] /
+//!   [`FAKE_DEFAULT_MEMORY_BYTES`] without one). Samples carry exact
+//!   millisecond timestamps, so the engine's rate is exactly the request.
+//!
+//! Nothing is persisted: metrics live only in the engine's in-memory store.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rk_api_core::{Container, ContainerStatus, Pod};
+use rk_apiserver::{ApiPipeline, ListParams};
+use rk_kubelet_streaming::stats::{
+    CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry, ResourceSnapshot,
+    ResourceStatsSource, encode,
+};
+use rk_metrics_api::{
+    BoxFuture, MetricsApi, MetricsConfig, MetricsSource, ResourceSample, ScrapePermit, TextSource,
+};
+use rk_raft_store::RaftStore;
+use rustkube_rt::ids::{ContainerId, PodUid, pod_cgroup, resolve_existing_leaf};
+
+use crate::config::{DEFAULT_RT_CGROUP_PARENT, RuntimeMode, ServerConfig};
+
+/// The cgroup v2 mount every Linux host exposes.
+pub const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+
+/// `--fake-runtime` CPU rate (millicores) of a container without a `cpu`
+/// request.
+pub const FAKE_DEFAULT_CPU_MILLI: u64 = 1;
+
+/// `--fake-runtime` working set of a container without a `memory` request.
+pub const FAKE_DEFAULT_MEMORY_BYTES: u64 = 1 << 20;
+
+/// Kernel `USER_HZ` (`/proc/stat` tick unit; 100 on every Linux ABI).
+const USER_HZ: u64 = 100;
+
+/// How container usage is obtained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsageMode {
+    /// Real containers under `rustkube-rt`'s cgroup parent (absolute path of
+    /// the directory holding the `pod-<uid>` cgroups).
+    Cgroup {
+        /// `rustkube-rt`'s `--cgroup-parent`.
+        pod_parent: PathBuf,
+    },
+    /// `--fake-runtime`: synthetic usage from container requests.
+    Fake,
+}
+
+/// Where the local node's container usage comes from:
+/// * `--fake-runtime`: [`UsageMode::Fake`];
+/// * `--spawn-runtime`: the managed runtime's owned subtree
+///   ([`ServerConfig::rt_pod_cgroup_parent`], set once it exists);
+/// * an external `--runtime-socket` runtime: its `--cgroup-parent` as given
+///   by `--rt-cgroup-parent` ([`ServerConfig::external_rt_cgroup_parent`]),
+///   else `rustkube-rt`'s default [`DEFAULT_RT_CGROUP_PARENT`].
+#[must_use]
+pub fn usage_mode(config: &ServerConfig) -> UsageMode {
+    match &config.runtime {
+        RuntimeMode::Fake => UsageMode::Fake,
+        RuntimeMode::Rt { .. } => UsageMode::Cgroup {
+            pod_parent: config
+                .rt_pod_cgroup_parent
+                .clone()
+                .or_else(|| config.external_rt_cgroup_parent.clone())
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_RT_CGROUP_PARENT)),
+        },
+        #[cfg(feature = "cri")]
+        RuntimeMode::Cri { .. } => UsageMode::Cgroup {
+            pod_parent: PathBuf::from(DEFAULT_RT_CGROUP_PARENT),
+        },
+    }
+}
+
+/// One running container of a local pod.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalContainer {
+    /// Container name.
+    pub name: String,
+    /// Runtime container id (status `containerID` without its scheme).
+    pub runtime_id: String,
+    /// `state.running.startedAt` (Unix seconds).
+    pub started_unix_s: i64,
+    /// `resources.requests.cpu` in millicores (`0` = unset).
+    pub request_cpu_milli: u64,
+    /// `resources.requests.memory` in bytes (`0` = unset).
+    pub request_memory_bytes: u64,
+}
+
+/// One pod bound to the local node with at least one running container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPod {
+    /// Namespace.
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// `metadata.uid` (the runtime's `pod-<uid>` cgroup).
+    pub uid: String,
+    /// Running containers: regular (`status.containerStatuses`), init
+    /// (`status.initContainerStatuses`: native sidecars and init containers
+    /// still running) and ephemeral (`status.ephemeralContainerStatuses`),
+    /// exactly the containers with a live cgroup the kubelet's
+    /// `/metrics/resource` reports; the pod total sums all of them.
+    pub containers: Vec<LocalContainer>,
+}
+
+fn request_of(
+    c: Option<&Container>,
+    key: &str,
+    f: fn(&rk_api_meta::Quantity) -> Option<i64>,
+) -> u64 {
+    c.and_then(|c| c.resources.requests.as_ref())
+        .and_then(|r| r.get(key))
+        .and_then(f)
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn running_container(spec: Option<&Container>, cs: &ContainerStatus) -> Option<LocalContainer> {
+    let running = cs.state.running.as_ref()?;
+    let runtime_id = cs
+        .container_id
+        .split_once("://")
+        .map_or(cs.container_id.as_str(), |(_, id)| id);
+    if runtime_id.is_empty() {
+        return None;
+    }
+    Some(LocalContainer {
+        name: cs.name.clone(),
+        runtime_id: runtime_id.to_owned(),
+        started_unix_s: running.started_at.unix_seconds(),
+        request_cpu_milli: request_of(spec, "cpu", rk_api_meta::Quantity::as_milli_i64),
+        request_memory_bytes: request_of(spec, "memory", rk_api_meta::Quantity::as_bytes_i64),
+    })
+}
+
+/// Every running container of `p`: regular containers, then init
+/// containers (native sidecars — `restartPolicy: Always` init containers —
+/// and an init container that is still running), then ephemeral
+/// containers. Requests come from the matching spec entry (ephemeral
+/// containers have none).
+fn running_containers(p: &Pod) -> Vec<LocalContainer> {
+    fn spec_of<'a>(specs: &'a [Container], name: &str) -> Option<&'a Container> {
+        specs.iter().find(|c| c.name == name)
+    }
+    let regular = p.spec.containers.as_deref().unwrap_or_default();
+    let init = p.spec.init_containers.as_slice();
+    let s = &p.status;
+    s.container_statuses
+        .iter()
+        .map(|cs| (spec_of(regular, &cs.name), cs))
+        .chain(
+            s.init_container_statuses
+                .iter()
+                .map(|cs| (spec_of(init, &cs.name), cs)),
+        )
+        .chain(s.ephemeral_container_statuses.iter().map(|cs| (None, cs)))
+        .filter_map(|(spec, cs)| running_container(spec, cs))
+        .collect()
+}
+
+/// The pods of `node` with running containers (terminated / deleted pods
+/// and pods of other nodes excluded), in input order.
+#[must_use]
+pub fn local_pods(pods: &[Pod], node: &str) -> Vec<LocalPod> {
+    pods.iter()
+        .filter(|p| p.spec.node_name == node)
+        .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
+        .filter_map(|p| {
+            let containers = running_containers(p);
+            (!containers.is_empty()).then(|| LocalPod {
+                namespace: p.metadata.namespace.clone(),
+                name: p.metadata.name.clone(),
+                uid: p.metadata.uid.clone(),
+                containers,
+            })
+        })
+        .collect()
+}
+
+/// Cumulative node CPU (core-seconds) from `/proc/stat`'s aggregate `cpu`
+/// line (`user nice system idle iowait irq softirq steal`, busy = all but
+/// `idle` / `iowait`).
+#[must_use]
+pub fn proc_stat_cpu_seconds(proc_stat: &str) -> Option<f64> {
+    let line = proc_stat.lines().find(|l| l.starts_with("cpu "))?;
+    let f: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [user, nice, system, _idle, _iowait, irq, softirq, steal] = f.as_slice() else {
+        return None;
+    };
+    let ticks = [user, nice, system, irq, softirq, steal]
+        .into_iter()
+        .fold(0u64, |a, b| a.saturating_add(*b));
+    #[allow(clippy::cast_precision_loss)]
+    let secs = ticks as f64 / USER_HZ as f64;
+    Some(secs)
+}
+
+/// Fills a missing node CPU reading from `/proc/stat`.
+fn node_cpu_fallback(snap: &mut ResourceSnapshot) {
+    if snap.node_cpu_usage_seconds.is_none() {
+        snap.node_cpu_usage_seconds = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .as_deref()
+            .and_then(proc_stat_cpu_seconds);
+    }
+}
+
+/// `path` relative to `root` when it lies under it, else `path` itself
+/// (`CgroupV2StatsSource` joins it onto its root; an absolute path stays
+/// absolute).
+fn rel_to(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root)
+        .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
+}
+
+/// The cgroup v2 inventory of `pods` under `pod_parent` (pods or containers
+/// whose ids are not valid `rustkube-rt` ids are skipped).
+#[must_use]
+pub fn cgroup_inventory(root: &Path, pod_parent: &Path, pods: &[LocalPod]) -> Vec<PodCgroupEntry> {
+    pods.iter()
+        .filter_map(|p| {
+            let uid = PodUid::new(&p.uid)?;
+            let pod_dir = pod_cgroup(pod_parent, &uid).ok()?;
+            let containers: Vec<ContainerCgroupEntry> = p
+                .containers
+                .iter()
+                .filter_map(|c| {
+                    let id = ContainerId::new(&c.runtime_id)?;
+                    let leaf = resolve_existing_leaf(pod_parent, &uid, &id).ok()?;
+                    #[allow(clippy::cast_precision_loss)]
+                    let started = c.started_unix_s as f64;
+                    Some(ContainerCgroupEntry {
+                        name: c.name.clone(),
+                        cgroup_rel_path: rel_to(root, &leaf),
+                        start_time_seconds: Some(started),
+                    })
+                })
+                .collect();
+            (!containers.is_empty()).then(|| PodCgroupEntry {
+                namespace: p.namespace.clone(),
+                name: p.name.clone(),
+                cgroup_rel_path: Some(rel_to(root, &pod_dir)),
+                containers,
+            })
+        })
+        .collect()
+}
+
+/// `ns` nanoseconds as exact decimal seconds.
+fn exact_seconds(ns: u128) -> String {
+    format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
+}
+
+/// Appends the `--fake-runtime` container series at `now_ms`: a CPU
+/// counter growing at the request rate since `startedAt` and the memory
+/// request as working set, every sample stamped `now_ms`.
+pub fn render_fake_containers(pods: &[LocalPod], now_ms: u64, out: &mut String) {
+    use core::fmt::Write as _;
+    for p in pods {
+        for c in &p.containers {
+            let cpu_m = if c.request_cpu_milli == 0 {
+                FAKE_DEFAULT_CPU_MILLI
+            } else {
+                c.request_cpu_milli
+            };
+            let mem = if c.request_memory_bytes == 0 {
+                FAKE_DEFAULT_MEMORY_BYTES
+            } else {
+                c.request_memory_bytes
+            };
+            let start_ms = u64::try_from(c.started_unix_s)
+                .unwrap_or(0)
+                .saturating_mul(1_000);
+            // `m` millicores for `Δms` milliseconds = `m × 1000 × Δms` ns.
+            let cpu_ns = u128::from(cpu_m) * 1_000 * u128::from(now_ms.saturating_sub(start_ms));
+            let labels = format!(
+                "container=\"{}\",namespace=\"{}\",pod=\"{}\"",
+                c.name, p.namespace, p.name
+            );
+            let _w = writeln!(
+                out,
+                "container_cpu_usage_seconds_total{{{labels}}} {} {now_ms}",
+                exact_seconds(cpu_ns)
+            );
+            let _w = writeln!(
+                out,
+                "container_memory_working_set_bytes{{{labels}}} {mem} {now_ms}"
+            );
+            let _w = writeln!(
+                out,
+                "container_start_time_seconds{{{labels}}} {} {now_ms}",
+                c.started_unix_s
+            );
+        }
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Renders the local node's `/metrics/resource` exposition for `pods`.
+#[must_use]
+pub fn render_exposition(root: &Path, mode: &UsageMode, pods: &[LocalPod]) -> String {
+    let mut out = String::new();
+    match mode {
+        UsageMode::Cgroup { pod_parent } => {
+            let src =
+                CgroupV2StatsSource::new(root).with_pods(cgroup_inventory(root, pod_parent, pods));
+            let mut snap = src.snapshot();
+            node_cpu_fallback(&mut snap);
+            encode(&snap, &mut out);
+        }
+        UsageMode::Fake => {
+            let mut snap = CgroupV2StatsSource::new(root).snapshot();
+            node_cpu_fallback(&mut snap);
+            encode(&snap, &mut out);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            render_fake_containers(pods, unix_ms(), &mut out);
+        }
+    }
+    out
+}
+
+/// Lists every pod bound to the local node.
+pub type PodLister = Arc<dyn Fn() -> BoxFuture<'static, Option<Vec<Pod>>> + Send + Sync>;
+
+/// A [`PodLister`] reading the pipeline's storage directly (a `spec.nodeName`
+/// field-selected list; `None` once the server is gone or on a store error).
+#[must_use]
+pub fn pipeline_pod_lister(pipeline: Weak<ApiPipeline<RaftStore>>, node: String) -> PodLister {
+    Arc::new(move || {
+        let pipeline = pipeline.clone();
+        let params = ListParams {
+            field_selector: format!("spec.nodeName={node}"),
+            ..ListParams::default()
+        };
+        Box::pin(async move {
+            let p = pipeline.upgrade()?;
+            p.list::<Pod>("", &params)
+                .await
+                .ok()
+                .map(|(_, items)| items)
+        })
+    })
+}
+
+/// The local node's [`MetricsSource`]: refreshes the pod inventory, then
+/// scrapes through an in-process [`TextSource`] (blocking cgroup reads; the
+/// scrape slot is held until they end).
+pub struct LocalNodeSource {
+    node: String,
+    lister: PodLister,
+    inventory: Arc<RwLock<Vec<LocalPod>>>,
+    inner: Arc<dyn MetricsSource>,
+}
+
+impl core::fmt::Debug for LocalNodeSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LocalNodeSource")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalNodeSource {
+    /// A source for `node` reading cgroups under `root` (normally
+    /// [`CGROUP_V2_ROOT`]).
+    #[must_use]
+    pub fn new(node: impl Into<String>, root: PathBuf, mode: UsageMode, lister: PodLister) -> Self {
+        let node = node.into();
+        let inventory: Arc<RwLock<Vec<LocalPod>>> = Arc::default();
+        let inv = Arc::clone(&inventory);
+        let inner = TextSource::new(node.clone(), move || {
+            let pods = inv.read().unwrap_or_else(PoisonError::into_inner).clone();
+            render_exposition(&root, &mode, &pods)
+        });
+        Self {
+            node,
+            lister,
+            inventory,
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Lists the node's pods; a failed list keeps the previous inventory.
+    async fn refresh_inventory(&self) {
+        if let Some(pods) = (self.lister)().await {
+            let local = local_pods(&pods, &self.node);
+            *self
+                .inventory
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = local;
+        }
+    }
+}
+
+impl MetricsSource for LocalNodeSource {
+    fn node_name(&self) -> &str {
+        &self.node
+    }
+
+    fn scrape(&self) -> BoxFuture<'_, rk_metrics_api::Result<ResourceSample>> {
+        Box::pin(async move {
+            self.refresh_inventory().await;
+            self.inner.scrape().await
+        })
+    }
+
+    fn scrape_with_permit(
+        &self,
+        permit: ScrapePermit,
+    ) -> BoxFuture<'_, rk_metrics_api::Result<ResourceSample>> {
+        Box::pin(async move {
+            self.refresh_inventory().await;
+            self.inner.scrape_with_permit(permit).await
+        })
+    }
+}
+
+/// A source-less engine with metrics-server's default sampling policy; the
+/// server attaches [`LocalNodeSource`] once the pipeline exists.
+#[must_use]
+pub fn metrics_api() -> Arc<MetricsApi> {
+    Arc::new(MetricsApi::new(MetricsConfig::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::{ContainerState, ContainerStateRunning, ResourceRequirements};
+    use rk_api_meta::Quantity;
+    use rk_metrics_api::{ParseLimits, parse_resource_metrics};
+    use std::collections::BTreeMap;
+
+    const NS: u64 = 1_000_000_000;
+
+    fn container(name: &str, cpu: Option<&str>, mem: Option<&str>) -> Container {
+        let mut req = BTreeMap::new();
+        if let Some(c) = cpu {
+            req.insert("cpu".to_owned(), Quantity::parse(c).unwrap());
+        }
+        if let Some(m) = mem {
+            req.insert("memory".to_owned(), Quantity::parse(m).unwrap());
+        }
+        Container {
+            name: name.to_owned(),
+            resources: ResourceRequirements {
+                requests: (!req.is_empty()).then_some(req),
+                ..ResourceRequirements::default()
+            },
+            ..Container::default()
+        }
+    }
+
+    fn status(name: &str, id: &str, started: i64, running: bool) -> ContainerStatus {
+        ContainerStatus {
+            name: name.to_owned(),
+            container_id: id.to_owned(),
+            state: ContainerState {
+                running: running.then(|| {
+                    Box::new(ContainerStateRunning {
+                        started_at: rk_api_meta::Time::from_unix_seconds(started),
+                    })
+                }),
+                ..ContainerState::default()
+            },
+            ..ContainerStatus::default()
+        }
+    }
+
+    fn pod(ns: &str, name: &str, uid: &str, node: &str, phase: &str) -> Pod {
+        let mut p = Pod::default();
+        p.metadata.namespace = ns.to_owned();
+        p.metadata.name = name.to_owned();
+        p.metadata.uid = uid.to_owned();
+        p.spec.node_name = node.to_owned();
+        p.status.phase = phase.to_owned();
+        p
+    }
+
+    #[test]
+    fn local_pods_keep_running_containers_of_this_node_only() {
+        let mut a = pod("ns", "a", "uid-a", "n1", "Running");
+        a.spec.containers = Some(vec![
+            container("app", Some("250m"), Some("64Mi")),
+            container("side", None, None),
+        ]);
+        a.status.container_statuses = vec![
+            status("app", "rustkube://k1-0", 100, true),
+            status("side", "rustkube://k2-0", 100, false),
+        ];
+        let mut other_node = pod("ns", "b", "uid-b", "n2", "Running");
+        other_node.status.container_statuses = vec![status("app", "rustkube://k3-0", 1, true)];
+        let mut done = pod("ns", "c", "uid-c", "n1", "Succeeded");
+        done.status.container_statuses = vec![status("app", "rustkube://k4-0", 1, true)];
+        let mut no_id = pod("ns", "d", "uid-d", "n1", "Pending");
+        no_id.status.container_statuses = vec![status("app", "", 1, true)];
+
+        let got = local_pods(&[a, other_node, done, no_id], "n1");
+        assert_eq!(
+            got,
+            vec![LocalPod {
+                namespace: "ns".into(),
+                name: "a".into(),
+                uid: "uid-a".into(),
+                containers: vec![LocalContainer {
+                    name: "app".into(),
+                    runtime_id: "k1-0".into(),
+                    started_unix_s: 100,
+                    request_cpu_milli: 250,
+                    request_memory_bytes: 64 << 20,
+                }],
+            }]
+        );
+    }
+
+    /// Astra R1 P1 #3: running init containers (native sidecars and an init
+    /// container a pod is still waiting on) and running ephemeral containers
+    /// are metered like regular ones; terminated init containers are not.
+    #[test]
+    fn local_pods_include_running_init_sidecar_and_ephemeral_containers() {
+        let mut web = pod("ns", "web", "uid-w", "n1", "Running");
+        web.spec.containers = Some(vec![container("app", Some("250m"), Some("64Mi"))]);
+        let mut sidecar = container("log-shipper", Some("50m"), Some("16Mi"));
+        sidecar.restart_policy = Some("Always".to_owned());
+        web.spec.init_containers = vec![container("migrate", Some("1"), Some("1Gi")), sidecar];
+        web.status.init_container_statuses = vec![
+            status("migrate", "rustkube://k0-0", 90, false),
+            status("log-shipper", "rustkube://k1-0", 95, true),
+        ];
+        web.status.container_statuses = vec![status("app", "rustkube://k2-0", 100, true)];
+        web.status.ephemeral_container_statuses =
+            vec![status("debugger", "rustkube://k3-0", 110, true)];
+
+        let mut init_only = pod("ns", "seed", "uid-s", "n1", "Pending");
+        init_only.spec.containers = Some(vec![container("app", Some("100m"), None)]);
+        init_only.spec.init_containers = vec![container("wait", Some("20m"), Some("8Mi"))];
+        init_only.status.init_container_statuses =
+            vec![status("wait", "rustkube://k4-0", 120, true)];
+        init_only.status.container_statuses = vec![status("app", "", 0, false)];
+
+        let got = local_pods(&[web, init_only], "n1");
+        let c = |name: &str, id: &str, started: i64, cpu: u64, mem: u64| LocalContainer {
+            name: name.into(),
+            runtime_id: id.into(),
+            started_unix_s: started,
+            request_cpu_milli: cpu,
+            request_memory_bytes: mem,
+        };
+        assert_eq!(
+            got,
+            vec![
+                LocalPod {
+                    namespace: "ns".into(),
+                    name: "web".into(),
+                    uid: "uid-w".into(),
+                    containers: vec![
+                        c("app", "k2-0", 100, 250, 64 << 20),
+                        c("log-shipper", "k1-0", 95, 50, 16 << 20),
+                        c("debugger", "k3-0", 110, 0, 0),
+                    ],
+                },
+                LocalPod {
+                    namespace: "ns".into(),
+                    name: "seed".into(),
+                    uid: "uid-s".into(),
+                    containers: vec![c("wait", "k4-0", 120, 20, 8 << 20)],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn proc_stat_busy_ticks() {
+        let s = "cpu  100 20 30 5000 40 5 6 7 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\n";
+        // 100 + 20 + 30 + 5 + 6 + 7 = 168 ticks.
+        assert_eq!(proc_stat_cpu_seconds(s), Some(1.68));
+        assert_eq!(proc_stat_cpu_seconds("cpu0 1 2\n"), None);
+        assert_eq!(proc_stat_cpu_seconds("cpu  1 2 x 4 5 6 7 8\n"), None);
+    }
+
+    fn local(ns: &str, name: &str, uid: &str, ctrs: &[(&str, &str, u64, u64)]) -> LocalPod {
+        LocalPod {
+            namespace: ns.into(),
+            name: name.into(),
+            uid: uid.into(),
+            containers: ctrs
+                .iter()
+                .map(|(n, id, cpu, mem)| LocalContainer {
+                    name: (*n).into(),
+                    runtime_id: (*id).into(),
+                    started_unix_s: 1_000,
+                    request_cpu_milli: *cpu,
+                    request_memory_bytes: *mem,
+                })
+                .collect(),
+        }
+    }
+
+    /// Two fake renders 1.5 s apart parse to exactly the request rate.
+    #[test]
+    fn fake_containers_rate_is_exactly_the_request() {
+        let pods = [
+            local(
+                "ns",
+                "web",
+                "u1",
+                &[("app", "k1-0", 250, 64 << 20), ("side", "k2-0", 0, 0)],
+            ),
+            local(
+                "kube-system",
+                "dns",
+                "u2",
+                &[("coredns", "k3-0", 100, 70 << 20)],
+            ),
+        ];
+        let limits = ParseLimits::default();
+        let (t0, t1) = (1_000_000u64, 1_001_500u64);
+        let mut a = String::new();
+        render_fake_containers(&pods, t0, &mut a);
+        let mut b = String::new();
+        render_fake_containers(&pods, t1, &mut b);
+        let sa = parse_resource_metrics(a.as_bytes(), &limits).unwrap();
+        let sb = parse_resource_metrics(b.as_bytes(), &limits).unwrap();
+        assert_eq!(sa.containers.len(), 3);
+        for (key, cb) in &sb.containers {
+            let ca = sa.containers.get(key).unwrap();
+            let d_cpu = cb.usage.cpu_ns.unwrap() - ca.usage.cpu_ns.unwrap();
+            let d_t = cb.usage.cpu_ts_ns.unwrap() - ca.usage.cpu_ts_ns.unwrap();
+            let nanocores = u128::from(d_cpu) * u128::from(NS) / u128::from(d_t);
+            let (want_m, want_mem) = match key.container.as_str() {
+                "app" => (250u128, 64u64 << 20),
+                "side" => (
+                    u128::from(FAKE_DEFAULT_CPU_MILLI),
+                    FAKE_DEFAULT_MEMORY_BYTES,
+                ),
+                _ => (100, 70 << 20),
+            };
+            assert_eq!(nanocores, want_m * 1_000_000, "{key:?}");
+            assert_eq!(cb.usage.memory_bytes, Some(want_mem), "{key:?}");
+        }
+    }
+
+    /// The real-runtime inventory uses `rustkube-rt`'s exact layout:
+    /// `<parent>/pod-<uid>/ctr-<id>`, a pre-R2 `<parent>/pod-<uid>/<id>`
+    /// leaf when only that exists, and paths relative to the cgroup root.
+    #[test]
+    fn cgroup_inventory_matches_rustkube_rt_layout() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let parent = root.join("rustkube/rk-managed-1-ab");
+        std::fs::create_dir_all(parent.join("pod-u1/ctr-k1-0")).unwrap();
+        std::fs::create_dir_all(parent.join("pod-u1/k2-0")).unwrap();
+        let pods = [
+            local(
+                "ns",
+                "web",
+                "u1",
+                &[("app", "k1-0", 0, 0), ("legacy", "k2-0", 0, 0)],
+            ),
+            local("ns", "bad", "../x", &[("app", "k3-0", 0, 0)]),
+        ];
+        let inv = cgroup_inventory(&root, &parent, &pods);
+        assert_eq!(inv.len(), 1);
+        let p = inv.first().unwrap();
+        assert_eq!(
+            p.cgroup_rel_path.as_deref(),
+            Some(Path::new("rustkube/rk-managed-1-ab/pod-u1"))
+        );
+        let leaves: Vec<_> = p
+            .containers
+            .iter()
+            .map(|c| c.cgroup_rel_path.clone())
+            .collect();
+        assert_eq!(
+            leaves,
+            vec![
+                PathBuf::from("rustkube/rk-managed-1-ab/pod-u1/ctr-k1-0"),
+                PathBuf::from("rustkube/rk-managed-1-ab/pod-u1/k2-0"),
+            ]
+        );
+    }
+
+    /// Astra R1 P1 #4: an external runtime's `--rt-cgroup-parent` is where
+    /// container counters are read (never the default parent); the managed
+    /// subtree wins with `--spawn-runtime`; the fake runtime stays fake.
+    #[test]
+    fn usage_mode_follows_the_runtime_cgroup_parent() {
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        let parent = |cfg: &ServerConfig| match usage_mode(cfg) {
+            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Fake => None,
+        };
+        assert_eq!(parent(&cfg), Some(PathBuf::from(DEFAULT_RT_CGROUP_PARENT)));
+        cfg.external_rt_cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/ext/rt"));
+        assert_eq!(parent(&cfg), Some(PathBuf::from("/sys/fs/cgroup/ext/rt")));
+        cfg.rt_pod_cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/rustkube/rk-managed-1-a"));
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from("/sys/fs/cgroup/rustkube/rk-managed-1-a"))
+        );
+        cfg.runtime = RuntimeMode::Fake;
+        assert_eq!(usage_mode(&cfg), UsageMode::Fake);
+    }
+
+    /// A pod under an external runtime's custom parent is read from there,
+    /// sidecar included; the same pod is invisible under the default parent.
+    #[test]
+    fn custom_external_parent_resolves_container_counters() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let custom = root.join("custom/rt");
+        for (dir, usec, mem) in [
+            (root.clone(), 5_000_000u64, 4u64 << 30),
+            (custom.join("pod-u9"), 3_000_000, 90 << 20),
+            (custom.join("pod-u9/ctr-k1-0"), 2_000_000, 70 << 20),
+            (custom.join("pod-u9/ctr-k2-0"), 1_000_000, 20 << 20),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpu.stat"), format!("usage_usec {usec}\n")).unwrap();
+            std::fs::write(dir.join("memory.current"), format!("{mem}\n")).unwrap();
+            std::fs::write(dir.join("memory.stat"), "anon 1\nfile 0\ninactive_file 0\n").unwrap();
+        }
+        let pods = [local(
+            "ns",
+            "ext",
+            "u9",
+            &[("app", "k1-0", 0, 0), ("log-shipper", "k2-0", 0, 0)],
+        )];
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        cfg.external_rt_cgroup_parent = Some(custom.clone());
+        let text = render_exposition(&root, &usage_mode(&cfg), &pods);
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        let got: BTreeMap<_, _> = s
+            .containers
+            .iter()
+            .map(|(k, c)| (k.container.clone(), (c.usage.cpu_ns, c.usage.memory_bytes)))
+            .collect();
+        assert_eq!(
+            got,
+            BTreeMap::from([
+                ("app".to_owned(), (Some(2 * NS), Some(70 << 20))),
+                ("log-shipper".to_owned(), (Some(NS), Some(20 << 20))),
+            ]),
+            "{text}"
+        );
+        // The default parent does not hold this runtime's pods: no counters
+        // are read there (the inventoried leaves do not exist).
+        let text = render_exposition(
+            &root,
+            &UsageMode::Cgroup {
+                pod_parent: root.join("rustkube"),
+            },
+            &pods,
+        );
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(s.scrape_error, "{text}");
+        assert!(
+            s.containers
+                .values()
+                .all(|c| c.usage.cpu_ns.is_none() && c.usage.memory_bytes.is_none()),
+            "{text}"
+        );
+    }
+
+    /// End to end over a fixture cgroup tree: node, pod and container
+    /// series read by the kubelet's reader and parsed by the engine.
+    #[test]
+    fn cgroup_exposition_reads_node_pod_and_containers() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let parent = root.join("rk");
+        let write = |dir: &Path, usec: u64, cur: u64, inactive: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("cpu.stat"), format!("usage_usec {usec}\n")).unwrap();
+            std::fs::write(dir.join("memory.current"), format!("{cur}\n")).unwrap();
+            std::fs::write(
+                dir.join("memory.stat"),
+                format!("anon 1\nfile 2\ninactive_file {inactive}\n"),
+            )
+            .unwrap();
+        };
+        write(&root, 9_000_000, 8 << 30, 1 << 30);
+        write(&parent.join("pod-u1"), 3_000_000, 100 << 20, 10 << 20);
+        write(&parent.join("pod-u1/ctr-k1-0"), 2_000_000, 60 << 20, 0);
+        write(&parent.join("pod-u1/ctr-k2-0"), 1_000_000, 30 << 20, 0);
+        let pods = [local(
+            "ns",
+            "web",
+            "u1",
+            &[("app", "k1-0", 0, 0), ("side", "k2-0", 0, 0)],
+        )];
+        let text = render_exposition(
+            &root,
+            &UsageMode::Cgroup {
+                pod_parent: parent.clone(),
+            },
+            &pods,
+        );
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(!s.scrape_error, "{text}");
+        assert_eq!(s.node.cpu_ns, Some(9 * NS));
+        assert_eq!(s.node.memory_bytes, Some(7 << 30));
+        assert_eq!(s.containers.len(), 2);
+        let mem: Vec<_> = s
+            .containers
+            .values()
+            .map(|c| c.usage.memory_bytes)
+            .collect();
+        assert_eq!(mem, vec![Some(60 << 20), Some(30 << 20)]);
+    }
+}

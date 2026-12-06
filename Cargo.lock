@@ -2560,6 +2560,7 @@ dependencies = [
  "rk-kubelet",
  "rk-kubelet-streaming",
  "rk-metrics",
+ "rk-metrics-api",
  "rk-proxy",
  "rk-raft-store",
  "rk-scheduler",

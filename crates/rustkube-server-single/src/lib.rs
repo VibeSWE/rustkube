@@ -50,6 +50,7 @@ mod https;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;
+pub mod node_metrics;
 mod node_proxy;
 pub mod node_role;
 mod node_stream;
