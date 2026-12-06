@@ -2187,7 +2187,7 @@
   title: '`rustkube server --disable-agent` 3-voter HA control plane'
   phase: 2
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rustkube-server-single
   - rk-raft-store-ha
