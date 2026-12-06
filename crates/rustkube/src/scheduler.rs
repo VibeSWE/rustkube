@@ -22,6 +22,14 @@
 //!   shadowed scheduler actually made. `--shadow-only` disables the
 //!   secondary profile entirely: the process is then strictly read-only
 //!   (`get` / `list` / `watch` only).
+//! * **Volumes** (`--volume-binding on|decline`, default `on`): `on` runs
+//!   the real `VolumeBinding` / `NodeVolumeLimits` plugins (watching PVCs,
+//!   PVs, StorageClasses, CSINodes, CSIDrivers, CSIStorageCapacities and
+//!   VolumeAttachments), so neither a binding nor a shadow pick can violate
+//!   a PV's node affinity (e.g. a local PV pinned to one node). `decline`
+//!   is for API servers that do not serve `storage.k8s.io`: every pod that
+//!   references a claim is refused (own pods: `Unschedulable`, never bound;
+//!   shadowed pods: verdict `declined`). Claims are never ignored.
 //!
 //! # Output
 //!
@@ -56,7 +64,7 @@ use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_informer::ShutdownController;
 use rk_scheduler::{
     DEFAULT_SCHEDULER_NAME, RunStats, Scheduler, SchedulerEvent, SchedulerOptions,
-    ShadowComparison, ShadowDecision, ShadowOptions,
+    ShadowComparison, ShadowDecision, ShadowNodeState, ShadowOptions,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -83,6 +91,9 @@ options:
   --duration-secs <N>             stop cleanly after N seconds (default: until signal)
   --no-default-spread             skip system-default topology spread (and its
                                   services/replicasets/... watches)
+  --volume-binding <on|decline>   on (default): VolumeBinding plugin over PVCs, PVs
+                                  and storage.k8s.io; decline: refuse every pod with
+                                  volume claims (servers without storage.k8s.io)
   --no-fail-on-infeasible         exit 0 even if a shadow pick was infeasible
   --quiet                         do not log per-pod decisions on stderr
   -h, --help                      show this help
@@ -134,6 +145,8 @@ pub struct SchedulerCliConfig {
     pub duration: Option<Duration>,
     /// `false` with `--no-default-spread`.
     pub default_spread: bool,
+    /// `--volume-binding on` (default `true`); `false` = `decline`.
+    pub volume_binding: bool,
     /// `false` with `--no-fail-on-infeasible`.
     pub fail_on_infeasible: bool,
     /// `--quiet`.
@@ -157,6 +170,10 @@ impl SchedulerCliConfig {
         SchedulerOptions {
             scheduler_name: self.scheduler_name.clone(),
             default_spread: self.default_spread,
+            volume_binding: self
+                .volume_binding
+                .then(rk_scheduler::VolumeBindingOptions::default),
+            decline_volume_claims: !self.volume_binding,
             shadow: (!self.shadow_names.is_empty()).then(|| ShadowOptions {
                 scheduler_names: self.shadow_names.clone(),
                 shadow_only: self.shadow_only,
@@ -213,6 +230,7 @@ pub fn parse_args(args: &[String]) -> Result<SchedulerCommand, String> {
     let mut report_interval = DEFAULT_REPORT_INTERVAL;
     let mut duration = None;
     let mut default_spread = true;
+    let mut volume_binding = true;
     let mut fail_on_infeasible = true;
     let mut quiet = false;
     let mut i = 0;
@@ -270,6 +288,13 @@ pub fn parse_args(args: &[String]) -> Result<SchedulerCommand, String> {
             "--report" if !value.is_empty() => report = Some(PathBuf::from(value)),
             "--report-interval-secs" => report_interval = parse_secs(flag, &value, 1)?,
             "--duration-secs" => duration = Some(parse_secs(flag, &value, 1)?),
+            "--volume-binding" => {
+                volume_binding = match value.as_str() {
+                    "on" => true,
+                    "decline" => false,
+                    _ => return Err("--volume-binding must be `on` or `decline`".to_owned()),
+                };
+            }
             "--kubeconfig" | "--context" | "--report" => {
                 return Err(format!("{flag} must not be empty"));
             }
@@ -330,6 +355,7 @@ pub fn parse_args(args: &[String]) -> Result<SchedulerCommand, String> {
         report_interval,
         duration,
         default_spread,
+        volume_binding,
         fail_on_infeasible,
         quiet,
     })))
@@ -489,9 +515,54 @@ fn opt_str(v: Option<&str>) -> String {
     v.map_or_else(|| "null".to_owned(), json::string)
 }
 
+fn milli_map_json(m: &std::collections::BTreeMap<String, i128>) -> String {
+    m.iter()
+        .fold(json::Obj::new(), |o, (k, v)| o.raw(k, &v.to_string()))
+        .finish()
+}
+
+/// The decision-time state of the picked node (`nodeState`): what the
+/// gate's external oracle re-checks the pick against (never a later
+/// cluster snapshot). Quantities are milli-units.
+#[must_use]
+pub fn node_state_json(n: &ShadowNodeState) -> String {
+    let labels = n
+        .labels
+        .iter()
+        .fold(json::Obj::new(), |o, (k, v)| o.str(k, v))
+        .finish();
+    let taints = json::array(n.taints.iter().map(|(k, v, e)| {
+        json::Obj::new()
+            .str("key", k)
+            .str("value", v)
+            .str("effect", e)
+            .finish()
+    }));
+    let ports = json::array(n.host_ports.iter().map(|(proto, ip, port)| {
+        json::Obj::new()
+            .str("protocol", proto)
+            .str("hostIP", ip)
+            .raw("hostPort", &port.to_string())
+            .finish()
+    }));
+    json::Obj::new()
+        .raw("labels", &labels)
+        .raw("taints", &taints)
+        .bool("unschedulable", n.unschedulable)
+        .raw("allocatableMilli", &milli_map_json(&n.allocatable))
+        .raw("requestedMilli", &milli_map_json(&n.requested))
+        .num("pods", n.pods)
+        .raw("hostPorts", &ports)
+        .finish()
+}
+
 /// One shadow decision as a JSON object.
 #[must_use]
 pub fn decision_json(d: &ShadowDecision) -> String {
+    let node_state = d
+        .node_state
+        .as_deref()
+        .map_or_else(|| "null".to_owned(), node_state_json);
     json::Obj::new()
         .str("pod", &d.pod)
         .str("uid", &d.uid)
@@ -501,6 +572,7 @@ pub fn decision_json(d: &ShadowDecision) -> String {
         .str("message", d.verdict.message())
         .num("evaluatedNodes", u64::from(d.evaluated_nodes))
         .num("feasibleNodes", u64::from(d.feasible_nodes))
+        .raw("nodeState", &node_state)
         .finish()
 }
 
@@ -554,6 +626,7 @@ pub fn render_report(
         .num("infeasible", sh.infeasible)
         .num("unschedulable", sh.unschedulable)
         .num("errors", sh.errors)
+        .num("declined", sh.declined)
         .num("agreed", sh.agreed)
         .num("disagreed", sh.disagreed)
         .num("missed", sh.missed)
@@ -1000,6 +1073,13 @@ mod tests {
         assert_eq!(c.duration, Some(Duration::from_secs(5)));
         assert!(!c.default_spread && !c.fail_on_infeasible && c.quiet);
         assert_eq!(cfg(&["--in-cluster"]).mode(), "secondary");
+        // Volumes: the real VolumeBinding plugin by default; `decline`
+        // refuses claim pods. Claims are never silently ignored.
+        let on = cfg(&["--in-cluster"]).scheduler_options();
+        assert!(on.volume_binding.is_some() && !on.decline_volume_claims);
+        let decline = cfg(&["--in-cluster", "--volume-binding=decline"]).scheduler_options();
+        assert!(decline.volume_binding.is_none() && decline.decline_volume_claims);
+        assert!(decline.validate().is_ok());
         let bad_cases: &[&[&str]] = &[
             &[],
             &["--kubeconfig", "kc", "--in-cluster"],
@@ -1019,6 +1099,8 @@ mod tests {
             &["--kubeconfig", "kc", "--duration-secs", "x"],
             &["--kubeconfig", "kc", "--shadow-only=yes"],
             &["--kubeconfig", "kc", "--bogus"],
+            &["--kubeconfig", "kc", "--volume-binding", "off"],
+            &["--kubeconfig", "kc", "--volume-binding"],
         ];
         for bad in bad_cases {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?} accepted");
@@ -1063,6 +1145,7 @@ mod tests {
             evaluated_nodes: 3,
             feasible_nodes: 2,
             verdict,
+            node_state: None,
         }
     }
 
@@ -1152,6 +1235,34 @@ mod tests {
             r#"{"event":"shadow-compare","pod":"ns/a","shadowNode":null,"actualNode":"n2","agree":false}"#
         );
         assert!(event_line(&SchedulerEvent::ReportObsolete { pod: "x".into() }).is_none());
+    }
+
+    /// A pick carries the decision-time node state the gate re-checks.
+    #[test]
+    fn decision_json_carries_decision_time_node_state() {
+        let mut d = decision("ns/a", ShadowVerdict::Feasible);
+        let l = decision_json(&d);
+        assert!(l.ends_with(r#""feasibleNodes":2,"nodeState":null}"#), "{l}");
+        d.node_state = Some(Box::new(ShadowNodeState {
+            labels: [("zone".to_owned(), "a".to_owned())].into_iter().collect(),
+            taints: vec![("k".into(), "v".into(), "NoSchedule".into())],
+            unschedulable: false,
+            allocatable: [("cpu".to_owned(), 4000_i128), ("pods".to_owned(), 110_000)]
+                .into_iter()
+                .collect(),
+            requested: [("cpu".to_owned(), 3900_i128)].into_iter().collect(),
+            pods: 1,
+            host_ports: vec![("TCP".into(), "0.0.0.0".into(), 8080)],
+        }));
+        let l = decision_json(&d);
+        assert!(
+            l.ends_with(
+                r#""nodeState":{"labels":{"zone":"a"},"taints":[{"key":"k","value":"v","effect":"NoSchedule"}],"unschedulable":false,"allocatableMilli":{"cpu":4000,"pods":110000},"requestedMilli":{"cpu":3900},"pods":1,"hostPorts":[{"protocol":"TCP","hostIP":"0.0.0.0","hostPort":8080}]}}"#
+            ),
+            "{l}"
+        );
+        let declined = decision("ns/b", ShadowVerdict::Declined("claims".into()));
+        assert!(decision_json(&declined).contains(r#""verdict":"declined","message":"claims""#));
     }
 
     #[test]

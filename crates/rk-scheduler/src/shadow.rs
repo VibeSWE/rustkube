@@ -22,8 +22,17 @@
 //!   `hugepages-*` resources, the pod count, sidecar-aware init containers,
 //!   pod-level requests and `overhead`). A pick the oracle rejects is
 //!   counted [`ShadowStats::infeasible`]; the dogfood gate requires zero.
-//!   Inter-pod (anti-)affinity, topology spread and volume plugins are
+//!   With `VolumeBinding` enabled the oracle also re-checks that every claim
+//!   already bound to a PV admits the picked node (PV node affinity, e.g. a
+//!   local PV); with it disabled and
+//!   [`crate::SchedulerOptions::decline_volume_claims`], pods with claims are
+//!   [`ShadowVerdict::Declined`] instead of evaluated. Inter-pod
+//!   (anti-)affinity, topology spread and unbound-claim matching are
 //!   enforced by the kernel only; the oracle never claims to re-check them.
+//! * **Decision-time evidence.** A pick carries a [`ShadowNodeState`]: the
+//!   picked node's labels, taints, allocatable and the occupancy (requests,
+//!   pod count, host ports) the oracle evaluated, so an external re-check is
+//!   made against the decision instant, never a later cluster snapshot.
 //! * **Ground truth.** When the shadowed scheduler later binds the pod, the
 //!   decision is compared with its choice ([`ShadowStats::agreed`] /
 //!   [`ShadowStats::disagreed`] / [`ShadowStats::missed`]).
@@ -90,6 +99,11 @@ pub enum ShadowVerdict {
     Unschedulable(String),
     /// The pod could not be compiled / the cycle errored.
     Error(String),
+    /// The pod was not evaluated: it references volume claims and
+    /// `VolumeBinding` is disabled
+    /// ([`crate::SchedulerOptions::decline_volume_claims`]). Neither a
+    /// feasibility nor an unschedulability claim.
+    Declined(String),
 }
 
 impl ShadowVerdict {
@@ -102,6 +116,7 @@ impl ShadowVerdict {
             Self::Infeasible(_) => "infeasible",
             Self::Unschedulable(_) => "unschedulable",
             Self::Error(_) => "error",
+            Self::Declined(_) => "declined",
         }
     }
 
@@ -110,7 +125,60 @@ impl ShadowVerdict {
     pub fn message(&self) -> &str {
         match self {
             Self::Feasible => "",
-            Self::Infeasible(m) | Self::Unschedulable(m) | Self::Error(m) => m,
+            Self::Infeasible(m) | Self::Unschedulable(m) | Self::Error(m) | Self::Declined(m) => m,
+        }
+    }
+}
+
+/// The picked node as the oracle saw it at the decision instant (resident
+/// pods exclude the evaluated pod itself).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShadowNodeState {
+    /// Node labels.
+    pub labels: BTreeMap<String, String>,
+    /// `(key, value, effect)` of every taint.
+    pub taints: Vec<(String, String, String)>,
+    /// `spec.unschedulable`.
+    pub unschedulable: bool,
+    /// `status.allocatable` in milli-units.
+    pub allocatable: BTreeMap<String, i128>,
+    /// Sum of the resident pods' effective requests ([`pod_requests`]), in
+    /// milli-units.
+    pub requested: BTreeMap<String, i128>,
+    /// Resident (assigned, non-terminal) pods.
+    pub pods: u64,
+    /// `(protocol, hostIP, hostPort)` used by the resident pods.
+    pub host_ports: Vec<(String, String, i32)>,
+}
+
+impl ShadowNodeState {
+    /// Captures `node` with `node_pods` resident.
+    #[must_use]
+    pub fn capture(node: &Node, node_pods: &[&Pod]) -> Self {
+        let mut allocatable = BTreeMap::new();
+        add_into(&mut allocatable, node.status.allocatable.as_ref());
+        let mut requested: BTreeMap<String, i128> = BTreeMap::new();
+        let mut host_ports_used = Vec::new();
+        for p in node_pods {
+            for (k, v) in pod_requests(p) {
+                let e = requested.entry(k).or_insert(0);
+                *e = e.saturating_add(v);
+            }
+            host_ports_used.extend(host_ports(p));
+        }
+        Self {
+            labels: node.metadata.labels.clone().unwrap_or_default(),
+            taints: node
+                .spec
+                .taints
+                .iter()
+                .map(|t| (t.key.clone(), t.value.clone(), t.effect.clone()))
+                .collect(),
+            unschedulable: node.spec.unschedulable,
+            allocatable,
+            requested,
+            pods: u64::try_from(node_pods.len()).unwrap_or(u64::MAX),
+            host_ports: host_ports_used,
         }
     }
 }
@@ -132,6 +200,9 @@ pub struct ShadowDecision {
     pub feasible_nodes: u32,
     /// Verdict.
     pub verdict: ShadowVerdict,
+    /// The picked node at the decision instant (`None` without a pick or
+    /// when the node is unknown).
+    pub node_state: Option<Box<ShadowNodeState>>,
 }
 
 /// The shadowed scheduler bound a pod that was shadow-evaluated.
@@ -158,13 +229,15 @@ pub struct ShadowStats {
     pub unschedulable: u64,
     /// Evaluation errors.
     pub errors: u64,
+    /// Pods not evaluated ([`ShadowVerdict::Declined`]).
+    pub declined: u64,
     /// The shadowed scheduler bound the pod to the shadow-picked node.
     pub agreed: u64,
     /// The shadowed scheduler bound the pod to another node (both feasible
     /// is fine: scores and tie-breaks may differ).
     pub disagreed: u64,
     /// The shadowed scheduler bound a pod the shadow found unschedulable
-    /// (or errored on).
+    /// (or errored on / declined).
     pub missed: u64,
 }
 
@@ -295,14 +368,18 @@ impl ShadowState {
                 .is_none_or(|r| r.uid != pod.metadata.uid)
     }
 
-    /// Records the kernel's verdict for `pod`, running the oracle on a pick.
+    /// Records the kernel's verdict for `pod`, running the oracle on a pick
+    /// (`volume_conflict`: the core's bound-PV node-affinity re-check of the
+    /// pick, see [`crate::SchedulerOptions::volume_binding`]).
     pub(crate) fn record(
         &mut self,
         key: &Arc<str>,
         pod: &Pod,
         pick: Result<(String, u32, u32), ShadowVerdict>,
+        volume_conflict: Option<String>,
     ) {
         self.stats.evaluated += 1;
+        let mut node_state = None;
         let (node, evaluated_nodes, feasible_nodes, verdict) = match pick {
             Ok((node, evaluated, feasible)) => {
                 let verdict = match self.nodes.get(&node) {
@@ -320,9 +397,12 @@ impl ShadowState {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        match node_admits(pod, &n.0, &pods) {
-                            Ok(()) => ShadowVerdict::Feasible,
-                            Err(reason) => ShadowVerdict::Infeasible(reason),
+                        node_state = Some(Box::new(ShadowNodeState::capture(&n.0, &pods)));
+                        match (node_admits(pod, &n.0, &pods), volume_conflict) {
+                            (Err(reason), _) | (Ok(()), Some(reason)) => {
+                                ShadowVerdict::Infeasible(reason)
+                            }
+                            (Ok(()), None) => ShadowVerdict::Feasible,
                         }
                     }
                 };
@@ -335,6 +415,7 @@ impl ShadowState {
             ShadowVerdict::Infeasible(_) => self.stats.infeasible += 1,
             ShadowVerdict::Unschedulable(_) => self.stats.unschedulable += 1,
             ShadowVerdict::Error(_) => self.stats.errors += 1,
+            ShadowVerdict::Declined(_) => self.stats.declined += 1,
         }
         self.records.insert(
             Arc::clone(key),
@@ -356,6 +437,7 @@ impl ShadowState {
             evaluated_nodes,
             feasible_nodes,
             verdict,
+            node_state,
         });
     }
 
@@ -490,14 +572,23 @@ fn requirement_matches(r: &NodeSelectorRequirement, value: Option<&str>) -> bool
     }
 }
 
-/// `(protocol, hostIP, hostPort)` of every `hostPort > 0` (containers and
-/// init containers).
-fn host_ports(pod: &Pod) -> Vec<(String, String, i32)> {
+/// `(protocol, hostIP, hostPort)` of every `hostPort > 0` of the
+/// containers and the RESTARTABLE (`restartPolicy: Always`, sidecar) init
+/// containers — upstream `GetHostPorts` / `NodePorts`: a regular init
+/// container has exited before the app containers start, so its ports are
+/// never held.
+#[must_use]
+pub fn host_ports(pod: &Pod) -> Vec<(String, String, i32)> {
     pod.spec
         .containers
         .iter()
         .flatten()
-        .chain(pod.spec.init_containers.iter())
+        .chain(
+            pod.spec
+                .init_containers
+                .iter()
+                .filter(|c| c.restart_policy.as_deref() == Some("Always")),
+        )
         .flat_map(|c| c.ports.iter())
         .filter(|p| p.host_port > 0)
         .map(|p| {

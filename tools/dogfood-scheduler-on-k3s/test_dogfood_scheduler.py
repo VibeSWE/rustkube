@@ -11,17 +11,29 @@ read-only SHADOW of `default-scheduler`. Exit criteria checked here:
   2. Shadow decisions are feasible in 100% of cases: the binary's own oracle
      reports `infeasible == 0` / `feasiblePpm == 1000000`, AND this harness
      re-checks every shadow pick with a third, independent Python oracle
-     against the live Node / Pod objects, AND each fixture pod's pick lies in
-     its hand-computed feasible node set (tainted, cordoned, full,
-     affinity-filtered and resource-filtered nodes included).
-  3. Zero writes for default-scheduler pods: no `pods/binding`, `pods/status`
-     or Event by the scheduler identities for any of them (sandbox: the API
-     server audit log, keyed by the ServiceAccount username; both modes: the
-     Events and pod conditions). The `--shadow-only` identity makes zero
-     writes of any kind.
+     against the DECISION-TIME occupancy the decision event carries
+     (`nodeState`; the node's static identity is cross-checked with the live
+     Node), AND each fixture pod lies in its hand-computed feasible node set
+     (tainted, cordoned, full, affinity-filtered and resource-filtered nodes
+     included).
+  3. Zero writes for default-scheduler pods, proven by REQUEST-LEVEL
+     evidence: the API server audit log, keyed by the ServiceAccount
+     username (sandbox: the release server's own log; external: only with
+     `--audit-log`). No `pods/binding`, `pods/status` or Event for any of
+     them, every secondary write inside the fixture namespace, and zero
+     writes of any kind by the `--shadow-only` identity. Without an audit log
+     the criterion is reported UNVERIFIED (`zeroWrites: "unverified"`,
+     `countsForGate: false`); Events / conditions are only supplementary.
   4. RSS and wakeups recorded: the final report carries `process.rssKiB`,
      `peakRssKiB`, context switches and the event-loop `stats.wakeups`; an
-     idle window's wakeup delta is recorded too.
+     idle window's wakeup delta between two FRESH periodic reports
+     (`uptimeMs` advancing) is recorded too.
+
+Isolation: each run creates a fresh, uniquely named, run-labelled namespace
+`rk-sched-dogfood-<run_id>` (create-only, UID recorded), run-named read-only
+cluster RBAC, and a namespace-scoped write Role; the secondary runs as
+`--scheduler-name rk-dogfood-<run_id>`. Cleanup deletes only objects whose
+live copy carries this run's label and UID; nothing pre-existing is touched.
 
 Modes
 -----
@@ -32,12 +44,13 @@ Modes
   --bin-dir DIR                sandbox: the release `rustkube-server-single`
                                (`--fake-runtime --enable-agent-join`) plus
                                fixture Nodes, all in a private tempdir.
-  --bin-dir DIR --kubeconfig KC --confirm-context CTX
+  --bin-dir DIR --kubeconfig KC --confirm-context CTX [--audit-log FILE]
                                an EXISTING test cluster (e.g. a test-VM K3s).
-                               Never creates Nodes; everything lives in a fresh
-                               namespace that is deleted afterwards. Refuses to
-                               run unless CTX is the kubeconfig's current
-                               context. Never point this at a production /
+                               Never creates Nodes. Refuses to run unless CTX is
+                               the kubeconfig's current context, then snapshots
+                               ONLY that context into a 0600 file in the private
+                               workdir and pins every kubectl call (setup through
+                               cleanup) to it. Never point this at a production /
                                homelab cluster without an explicit go-ahead.
 
 Every check uses `expect()` (never `assert`), so the gate behaves identically
@@ -70,7 +83,6 @@ GATE = "dogfood-scheduler-on-k3s"
 TOOL_DIR = Path(__file__).resolve().parent
 RBAC_READ = TOOL_DIR / "rbac-shadow-readonly.yaml"
 RBAC_SECONDARY = TOOL_DIR / "rbac-secondary.yaml"
-SYSTEM_NS = "rustkube-system"
 SA_SECONDARY = "rustkube-scheduler"
 SA_SHADOW = "rustkube-scheduler-shadow"
 PROFILE = "rustkube"
@@ -352,9 +364,14 @@ def pod_requests(pod: dict) -> dict[str, int]:
 
 
 def _host_ports(pod: dict) -> list[tuple[str, str, int]]:
+    """Host ports held by `pod`: its containers and its RESTARTABLE
+    (`restartPolicy: Always`, sidecar) init containers only, like upstream
+    `GetHostPorts`; a regular init container has exited before the app
+    containers start and holds no port."""
     spec = pod.get("spec", {})
     out = []
-    for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+    inits = [c for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always"]
+    for c in (spec.get("containers") or []) + inits:
         for p in c.get("ports") or []:
             if int(p.get("hostPort") or 0) > 0:
                 out.append((p.get("protocol") or "TCP", p.get("hostIP") or "0.0.0.0", int(p["hostPort"])))
@@ -365,6 +382,17 @@ def node_admits(pod: dict, node: dict, node_pods: list[dict]) -> str | None:
     """`None` when kube-scheduler's node-local Filter plugins admit `node`,
     else the first failing plugin. `node_pods`: assigned, non-terminal pods
     on `node` (excluding `pod`)."""
+    used: dict[str, int] = {}
+    for p in node_pods:
+        for k, v in pod_requests(p).items():
+            used[k] = used.get(k, 0) + v
+    ports = [hp for p in node_pods for hp in _host_ports(p)]
+    return _admits(pod, node, used, len(node_pods), ports)
+
+
+def _admits(pod: dict, node: dict, used: dict[str, int], n_pods: int, used_ports: list[tuple[str, str, int]]) -> str | None:
+    """`node_admits` over an occupancy: `used` milli-unit requests, `n_pods`
+    resident pods and the host ports they hold."""
     spec, name = pod.get("spec", {}), node["metadata"]["name"]
     tols = spec.get("tolerations") or []
     if spec.get("nodeName") and spec["nodeName"] != name:
@@ -394,18 +422,13 @@ def node_admits(pod: dict, node: dict, node_pods: list[dict]) -> str | None:
         if not any(term_ok(t) for t in req.get("nodeSelectorTerms") or []):
             return "NodeAffinity(required)"
     want_ports = _host_ports(pod)
-    for other in node_pods:
-        for up, uip, uport in _host_ports(other):
-            for wp, wip, wport in want_ports:
-                if uport == wport and up == wp and ("0.0.0.0" in (uip, wip) or uip == wip):
-                    return "NodePorts"
+    for up, uip, uport in used_ports:
+        for wp, wip, wport in want_ports:
+            if uport == wport and up == wp and ("0.0.0.0" in (uip, wip) or uip == wip):
+                return "NodePorts"
     alloc = {k: milli(v) for k, v in ((node.get("status") or {}).get("allocatable") or {}).items()}
-    if len(node_pods) + 1 > alloc.get("pods", 0) // 1000:
+    if n_pods + 1 > alloc.get("pods", 0) // 1000:
         return "NodeResourcesFit(pods)"
-    used: dict[str, int] = {}
-    for p in node_pods:
-        for k, v in pod_requests(p).items():
-            used[k] = used.get(k, 0) + v
     for k, v in pod_requests(pod).items():
         checked = k in ("cpu", "memory", "ephemeral-storage") or k.startswith("hugepages-") or "/" in k
         if v > 0 and checked and v > alloc.get(k, 0) - used.get(k, 0):
@@ -417,6 +440,93 @@ def as_pending(pod: dict) -> dict:
     """`pod` as the scheduler saw it before binding (no `spec.nodeName`)."""
     spec = {k: v for k, v in (pod.get("spec") or {}).items() if k != "nodeName"}
     return {**pod, "spec": spec}
+
+
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def node_from_state(name: str, st: dict) -> dict:
+    """The Node a shadow decision's `nodeState` describes (decision time)."""
+    return {
+        "metadata": {"name": name, "labels": dict(st.get("labels") or {})},
+        "spec": {"taints": [dict(t) for t in st.get("taints") or []], "unschedulable": st.get("unschedulable") is True},
+        "status": {"allocatable": {k: f"{int(v)}m" for k, v in (st.get("allocatableMilli") or {}).items()}},
+    }
+
+
+def admits_at_decision(pod: dict, name: str, st: dict) -> str | None:
+    """`node_admits` against the decision-time occupancy in `nodeState`
+    (requests, pod count, host ports of the pods resident when the shadow
+    decided), never a later cluster snapshot."""
+    expect(isinstance(st, dict), f"no decision-time nodeState for {name}")
+    for k in ("allocatableMilli", "requestedMilli"):
+        expect(isinstance(st.get(k), dict) and all(_is_int(v) for v in st[k].values()), f"nodeState.{k} malformed: {st.get(k)!r}")
+    expect(_is_int(st.get("pods")) and st["pods"] >= 0, f"nodeState.pods malformed: {st.get('pods')!r}")
+    expect(isinstance(st.get("hostPorts"), list), "nodeState.hostPorts malformed")
+    ports = [(p.get("protocol") or "TCP", p.get("hostIP") or "0.0.0.0", int(p["hostPort"])) for p in st["hostPorts"]]
+    return _admits(pod, node_from_state(name, st), dict(st["requestedMilli"]), st["pods"], ports)
+
+
+def static_identity_diff(st: dict, live: dict) -> str | None:
+    """`None` when the decision-time node identity (labels, taints,
+    cordon, allocatable) equals the live Node's; else what differs."""
+
+    def taints(ts) -> list[tuple[str, str, str]]:
+        return sorted((t.get("key") or "", t.get("value") or "", t.get("effect") or "") for t in ts or [])
+
+    live_alloc = {k: milli(v) for k, v in ((live.get("status") or {}).get("allocatable") or {}).items()}
+    pairs = (
+        ("labels", dict(st.get("labels") or {}), dict(live["metadata"].get("labels") or {})),
+        ("taints", taints(st.get("taints")), taints((live.get("spec") or {}).get("taints"))),
+        ("unschedulable", st.get("unschedulable") is True, bool((live.get("spec") or {}).get("unschedulable"))),
+        ("allocatable", dict(st.get("allocatableMilli") or {}), live_alloc),
+    )
+    for what, then, now in pairs:
+        if then != now:
+            return f"{what}: decision-time {then!r} != live {now!r}"
+    return None
+
+
+def verify_shadow_decisions(decisions: dict, pods: dict, nodes: list[dict], all_pods: list[dict], default_items: dict, *, sandbox: bool) -> str:
+    """Third, independent re-check of every shadow decision (`decisions`:
+    pod name -> `shadow` event). A pick is re-checked against the
+    DECISION-TIME occupancy the event carries (`nodeState`), after
+    cross-checking that node's static identity with the live Node: a later
+    pod filling the picked node must not turn a correct historical pick into
+    a false failure. Unschedulable verdicts, the default-scheduler's actual
+    bindings and (sandbox) the hand-computed fixture sets are checked on the
+    final snapshot."""
+    expect(set(decisions) == set(pods), f"decisions for {sorted(decisions)} != {sorted(pods)}")
+    for name, d in decisions.items():
+        expect(d.get("verdict") in ("feasible", "unschedulable"), f"{name}: verdict {d.get('verdict')} {d.get('message')}")
+    node_by_name = {n["metadata"]["name"]: n for n in nodes}
+    checked = 0
+    for name, (_manifest, want) in pods.items():
+        d = decisions[name]
+        pod_obj = default_items[name]
+        # The shadow decided while the pod was pending: its `nodeName` is
+        # cleared and the pod itself is excluded from the per-node usage.
+        pending = as_pending(pod_obj)
+        py_set = feasible_set(pending, nodes, all_pods)
+        if want is not None and sandbox:
+            expect(py_set == want, f"{name}: Python oracle {sorted(py_set)} != fixture {sorted(want)}")
+        if d["verdict"] == "feasible":
+            node = d.get("node")
+            expect(node in node_by_name, f"{name}: unknown node {node}")
+            st = d.get("nodeState")
+            expect(isinstance(st, dict), f"{name}: feasible pick without decision-time nodeState")
+            diff = static_identity_diff(st, node_by_name[node])
+            expect(diff is None, f"{name}: node {node} changed since the decision ({diff}); pick cannot be re-checked")
+            why = admits_at_decision(pending, node, st)
+            expect(why is None, f"{name}: shadow picked {node}, infeasible at decision time: {why}")
+            checked += 1
+        else:
+            expect(not py_set, f"{name}: shadow unschedulable but feasible on {sorted(py_set)}: {d.get('message')}")
+        actual = pod_obj["spec"].get("nodeName")
+        if actual:
+            expect(actual in py_set, f"{name}: default-scheduler bound to {actual}, oracle set {sorted(py_set)}")
+    return f"{checked} picks re-checked at decision time, {len(decisions) - checked} unschedulable confirmed"
 
 
 def feasible_set(pod: dict, nodes: list[dict], pods: list[dict]) -> set[str]:
@@ -497,7 +607,7 @@ def sandbox_default_pods(ns: str, cp: str) -> dict[str, tuple[dict, set[str]]]:
     }
 
 
-def rustkube_deployment(ns: str, cp: str, replicas: int = 2) -> dict:
+def rustkube_deployment(ns: str, cp: str, replicas: int = 2, sched: str = PROFILE) -> dict:
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -508,7 +618,7 @@ def rustkube_deployment(ns: str, cp: str, replicas: int = 2) -> dict:
             "template": {
                 "metadata": {"labels": {"app": "rk-dogfood-web", "dogfood": "rustkube"}},
                 "spec": {
-                    "schedulerName": PROFILE,
+                    "schedulerName": sched,
                     "terminationGracePeriodSeconds": 0,
                     "affinity": {
                         "nodeAffinity": {
@@ -524,9 +634,9 @@ def rustkube_deployment(ns: str, cp: str, replicas: int = 2) -> dict:
     }
 
 
-def rustkube_unschedulable_pod(ns: str) -> dict:
+def rustkube_unschedulable_pod(ns: str, sched: str = PROFILE) -> dict:
     p = default_pod("r-unschedulable", ns, node_selector={ZONE: "nowhere"})
-    p["spec"]["schedulerName"] = PROFILE
+    p["spec"]["schedulerName"] = sched
     p["metadata"]["labels"] = {"dogfood": "rustkube"}
     return p
 
@@ -591,6 +701,69 @@ def verify_final_report(report: dict, rc: int | None, *, mode: str, min_evaluate
     return errs
 
 
+def can_i_matches(returncode: int, stdout: str, want: bool) -> bool:
+    """`True` only for an EXPLICIT authorizer answer equal to `want`:
+    `yes` with exit 0 for an allow, `no` (optionally `no - <reason>`, how
+    kubectl prints a denial reason) with exit 1 for a denial. An error exit,
+    empty output or anything else never counts as a denial."""
+    out = (stdout or "").strip()
+    if want:
+        return returncode == 0 and out == "yes"
+    return returncode == 1 and (out == "no" or out.startswith("no - "))
+
+
+def idle_wakeups(r0: object, r1: object) -> int:
+    """Event-loop wakeups between two periodic (`phase: running`) reports.
+    Both must exist, parse, carry integer `uptimeMs` / `stats.wakeups`, and
+    `uptimeMs` must advance (a stale report reused for both samples, or a
+    scheduler that stopped writing, fails instead of yielding delta 0)."""
+    for tag, r in (("sample 1", r0), ("sample 2", r1)):
+        expect(isinstance(r, dict), f"idle {tag}: periodic report missing or unreadable")
+        expect(r.get("phase") == "running", f"idle {tag}: phase {r.get('phase')!r} != 'running'")
+        expect(_is_int(r.get("uptimeMs")), f"idle {tag}: uptimeMs {r.get('uptimeMs')!r}")
+        expect(_is_int((r.get("stats") or {}).get("wakeups")), f"idle {tag}: stats.wakeups {(r.get('stats') or {}).get('wakeups')!r}")
+    expect(r1["uptimeMs"] > r0["uptimeMs"], f"idle samples stale: uptimeMs {r0['uptimeMs']} -> {r1['uptimeMs']} did not advance")
+    delta = r1["stats"]["wakeups"] - r0["stats"]["wakeups"]
+    expect(delta >= 0, f"wakeups went backwards: {delta}")
+    return delta
+
+
+def _rfc3339_ms(ts: object) -> int | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    from datetime import datetime
+
+    try:
+        head, _, frac = ts.rstrip("Z").partition(".")
+        base = datetime.fromisoformat(head + "+00:00")
+    except ValueError:
+        return None
+    ms = int((frac + "000")[:3]) if frac.isdigit() else 0
+    return int(base.timestamp()) * 1000 + ms
+
+
+def normalize_audit(r: dict) -> dict:
+    """A flat audit record (`rustkube-server-single`'s format) from either
+    that format or an upstream `audit.k8s.io/v1` Event (`objectRef`,
+    `responseStatus`, `requestReceivedTimestamp`)."""
+    ref = r.get("objectRef")
+    if not isinstance(ref, dict):
+        return r
+    out = {
+        "user": r.get("user") or {},
+        "verb": r.get("verb"),
+        "resource": ref.get("resource"),
+        "subresource": ref.get("subresource") or "",
+        "namespace": ref.get("namespace") or "",
+        "name": ref.get("name") or "",
+        "statusCode": (r.get("responseStatus") or {}).get("code") or 0,
+    }
+    ts = _rfc3339_ms(r.get("requestReceivedTimestamp"))
+    if ts is not None:
+        out["timestampUnixMs"] = ts
+    return out
+
+
 def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dict]:
     """Write requests by `username` in a JSON-lines audit log, at or after
     `since_ms` (the gate's own `kubectl auth can-i --as` probes, which run
@@ -605,7 +778,10 @@ def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dic
             r = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(r, dict) or ((r.get("user") or {}).get("username")) != username or r.get("verb") not in WRITE_VERBS:
+        if not isinstance(r, dict):
+            continue
+        r = normalize_audit(r)
+        if ((r.get("user") or {}).get("username")) != username or r.get("verb") not in WRITE_VERBS:
             continue
         ts = r.get("timestampUnixMs")
         if since_ms and isinstance(ts, int) and ts < since_ms:
@@ -614,16 +790,19 @@ def audit_writes(lines: list[str], username: str, since_ms: int = 0) -> list[dic
     return out
 
 
-def forbidden_writes(writes: list[dict], own_pods: set[str], default_pods: set[str]) -> list[str]:
+def forbidden_writes(writes: list[dict], own_pods: set[str], default_pods: set[str], ns: str | None = None) -> list[str]:
     """Writes outside the allowed set: `pods/binding` + `pods/status` of OWN
-    pods and Event creates/patches. Any write naming a default pod, any other
-    resource, or any failed (non-2xx) write attempt is reported."""
+    pods and Event creates/patches, all in the fixture namespace `ns` (when
+    given). Any write naming a default pod, outside `ns`, any other resource,
+    or any failed (non-2xx) write attempt is reported."""
     bad = []
     for w in writes:
         res, sub, name, code = w.get("resource"), w.get("subresource") or "", w.get("name") or "", int(w.get("statusCode") or 0)
         desc = f"{w.get('verb')} {res}/{sub} {w.get('namespace')}/{name} -> {code}"
         if name in default_pods or any(name.startswith(p + ".") for p in default_pods):
             bad.append("touches default pod: " + desc)
+        elif ns is not None and (w.get("namespace") or "") != ns:
+            bad.append("write outside the fixture namespace: " + desc)
         elif res == "pods" and sub in ("binding", "status") and name in own_pods and w.get("verb") in ("create", "patch"):
             pass
         elif res == "events" and w.get("verb") in ("create", "patch", "update") and (not name or any(name.startswith(p + ".") for p in own_pods)):
@@ -635,8 +814,11 @@ def forbidden_writes(writes: list[dict], own_pods: set[str], default_pods: set[s
     return bad
 
 
-def summarize(results: list[tuple[str, bool, str]], interrupted: int | None = None) -> tuple[int, dict]:
-    """(exit code, summary) — `ok` is true exactly when the exit code is 0."""
+def summarize(results: list[tuple[str, bool, str]], interrupted: int | None = None, unverified: list[tuple[str, str]] | tuple = ()) -> tuple[int, dict]:
+    """(exit code, summary) — `ok` is true exactly when the exit code is 0.
+    `unverified`: exit criteria this run could not prove (e.g. zero writes
+    without a request-level audit log); they never count as passed, and
+    `countsForGate` is false while any exists."""
     failed = [n for n, ok, _ in results if not ok]
     if interrupted is not None:
         code = interrupted
@@ -652,6 +834,17 @@ def summarize(results: list[tuple[str, bool, str]], interrupted: int | None = No
         "failed": failed,
         "details": {n: d for n, _, d in results},
     }
+    audit = [ok for n, ok, _ in results if n.startswith("audit:")]
+    if any(n.startswith("audit:") for n, _ in unverified):
+        zero_writes = "unverified"
+    elif audit:
+        zero_writes = "verified" if all(audit) else "failed"
+    else:
+        zero_writes = "not-run"
+    summary["unverified"] = [n for n, _ in unverified]
+    summary["details"].update({n: f"UNVERIFIED: {d}" for n, d in unverified})
+    summary["zeroWrites"] = zero_writes
+    summary["countsForGate"] = code == 0 and not unverified and zero_writes == "verified"
     return code, summary
 
 
@@ -660,19 +853,35 @@ def summarize(results: list[tuple[str, bool, str]], interrupted: int | None = No
 # ===========================================================================
 
 
+def kubectl_env() -> dict[str, str]:
+    """The environment of every kubectl call: no ambient `KUBECONFIG`
+    (the kubeconfig is always the explicit `--kubeconfig`), and kuberc
+    preferences (aliases / default flags) disabled."""
+    env = {k: v for k, v in os.environ.items() if k not in ("KUBECONFIG", "KUBERC", "KUBECTL_KUBERC")}
+    env["KUBERC"] = "off"
+    return env
+
+
 class Kube:
+    """kubectl pinned to ONE kubeconfig file and (when set) ONE context:
+    both are passed explicitly on every call, the ambient environment cannot
+    redirect it."""
+
     def __init__(self, kubectl: str, kubeconfig: Path, context: str | None = None) -> None:
         self.kubectl, self.kubeconfig, self.context = kubectl, kubeconfig, context
 
-    def run(self, *args: str, stdin: str | None = None, timeout: float = 60, check: bool = True, as_user: str | None = None) -> subprocess.CompletedProcess:
+    def argv(self, *args: str, as_user: str | None = None) -> list[str]:
         argv = [self.kubectl, "--kubeconfig", str(self.kubeconfig)]
         if self.context:
             argv += ["--context", self.context]
         if as_user:
             argv += ["--as", as_user]
-        argv += list(args)
+        return argv + list(args)
+
+    def run(self, *args: str, stdin: str | None = None, timeout: float = 60, check: bool = True, as_user: str | None = None) -> subprocess.CompletedProcess:
+        argv = self.argv(*args, as_user=as_user)
         with GUARD.deferred():
-            res = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, start_new_session=True)
+            res = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, start_new_session=True, env=kubectl_env())
         if check:
             expect(res.returncode == 0, f"kubectl {' '.join(args)} -> rc={res.returncode}: {res.stderr.strip()[:2000]}")
         return res
@@ -756,6 +965,216 @@ def view_kubeconfig(kube: Kube) -> dict:
     return json.loads(kube.run("config", "view", "--raw", "--flatten", "-o", "json").stdout)
 
 
+def pinned_view_problem(view: object, context: str) -> str | None:
+    """`None` when `view` (a `config view --minify --flatten` result) holds
+    exactly the confirmed `context`, its one cluster and at most one user."""
+    if not isinstance(view, dict):
+        return "not a kubeconfig object"
+    ctxs, clusters, users = view.get("contexts") or [], view.get("clusters") or [], view.get("users") or []
+    if [c.get("name") for c in ctxs] != [context]:
+        return f"contexts {[c.get('name') for c in ctxs]} != [{context!r}]"
+    if view.get("current-context") != context:
+        return f"current-context {view.get('current-context')!r} != {context!r}"
+    if len(clusters) != 1 or clusters[0].get("name") != ((ctxs[0].get("context") or {}).get("cluster")):
+        return "not exactly the context's one cluster"
+    if len(users) > 1:
+        return "more than one user"
+    return None
+
+
+def pin_context(kubectl: str, user_kubeconfig: Path, confirmed: str, wd: Path) -> Kube:
+    """Refuses unless `confirmed` is `user_kubeconfig`'s current-context,
+    then snapshots ONLY that context (`config view --raw --minify --flatten
+    --context`) into a fresh `0600` file inside the private workdir — before
+    any API call. Every later kubectl call (setup, checks, cleanup) uses
+    that snapshot plus `--context confirmed`, so a `kubectl config
+    use-context` (or an edited kubeconfig) during the run can never redirect
+    a write to another cluster."""
+    current = Kube(kubectl, user_kubeconfig).run("config", "current-context").stdout.strip()
+    expect(current == confirmed, f"--confirm-context {confirmed!r} != current-context {current!r}: refusing")
+    raw = Kube(kubectl, user_kubeconfig, confirmed).run("config", "view", "--raw", "--minify", "--flatten", "-o", "json").stdout
+    view = json.loads(raw)
+    problem = pinned_view_problem(view, confirmed)
+    expect(problem is None, f"pinned kubeconfig for {confirmed!r}: {problem}")
+    path = wd / "admin-pinned.kubeconfig"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(view))
+    expect(stat.S_IMODE(os.lstat(path).st_mode) == 0o600, f"{path} not 0600")
+    return Kube(kubectl, path, confirmed)
+
+
+# ===========================================================================
+# Per-run objects (create-only, owned by UID + run label)
+# ===========================================================================
+
+RUN_LABEL = "rustkube.io/dogfood-sched-run"
+_RESOURCE = {
+    "Namespace": "namespace",
+    "ServiceAccount": "serviceaccount",
+    "Role": "role.rbac.authorization.k8s.io",
+    "RoleBinding": "rolebinding.rbac.authorization.k8s.io",
+    "ClusterRole": "clusterrole.rbac.authorization.k8s.io",
+    "ClusterRoleBinding": "clusterrolebinding.rbac.authorization.k8s.io",
+}
+_READ = ["get", "list", "watch"]
+READ_RULES = [
+    {"apiGroups": [""], "resources": ["pods", "nodes", "namespaces", "services", "replicationcontrollers"], "verbs": _READ},
+    {"apiGroups": ["apps"], "resources": ["replicasets", "statefulsets"], "verbs": _READ},
+    {"apiGroups": [""], "resources": ["persistentvolumeclaims", "persistentvolumes"], "verbs": _READ},
+    {
+        "apiGroups": ["storage.k8s.io"],
+        "resources": ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments"],
+        "verbs": _READ,
+    },
+]
+BIND_RULES = [
+    {"apiGroups": [""], "resources": ["pods/binding"], "verbs": ["create"]},
+    {"apiGroups": [""], "resources": ["pods/status"], "verbs": ["patch"]},
+    {"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["create", "patch", "update"]},
+]
+
+
+def new_run_id() -> str:
+    import secrets
+
+    return secrets.token_hex(5)
+
+
+def run_names(run_id: str) -> tuple[str, str]:
+    """(fixture namespace, unique `--scheduler-name`) of one run."""
+    return f"rk-sched-dogfood-{run_id}", f"rk-dogfood-{run_id}"
+
+
+def run_objects(ns: str, run_id: str) -> list[dict]:
+    """Every object one run creates, in creation order (namespace first).
+    Reads are cluster-wide (a scheduler must see every Node and Pod); the
+    ONLY writes (`pods/binding`, `pods/status`, Events) are granted by a
+    namespace-scoped Role inside the run's own fixture namespace, so the
+    secondary can never write for any other namespace's pods."""
+    meta = lambda name, namespaced=True: {  # noqa: E731
+        "name": name,
+        **({"namespace": ns} if namespaced else {}),
+        "labels": {RUN_LABEL: run_id},
+    }
+    cr = f"rk-sched-dogfood-{run_id}:read"
+    sa_subject = lambda sa: {"kind": "ServiceAccount", "name": sa, "namespace": ns}  # noqa: E731
+    return [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": meta(ns, False)},
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta(SA_SECONDARY)},
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta(SA_SHADOW)},
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": meta(cr, False), "rules": READ_RULES},
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": meta(cr, False),
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": cr},
+            "subjects": [sa_subject(SA_SECONDARY), sa_subject(SA_SHADOW)],
+        },
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta("rk-sched-dogfood-bind"), "rules": BIND_RULES},
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": meta("rk-sched-dogfood-bind"),
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "rk-sched-dogfood-bind"},
+            "subjects": [sa_subject(SA_SECONDARY)],
+        },
+    ]
+
+
+def owned_by_run(live: object, run_id: str, uid: str | None) -> bool:
+    """`True` only when `live` carries this run's label and (when the create
+    returned one) the exact UID this run created."""
+    if not isinstance(live, dict):
+        return False
+    md = live.get("metadata") or {}
+    if (md.get("labels") or {}).get(RUN_LABEL) != run_id:
+        return False
+    return uid is None or md.get("uid") == uid
+
+
+class OwnedObjects:
+    """Ledger of the objects this run created. `create` is create-only (an
+    existing object fails it; nothing is ever applied over a pre-existing
+    one); the intent is recorded BEFORE the request and the UID after it.
+    `cleanup` deletes, in reverse order, only objects whose live copy is
+    `owned_by_run`; everything else (pre-existing, replaced, unknown) is
+    left untouched."""
+
+    def __init__(self, kube: Kube, run_id: str) -> None:
+        self.kube, self.run_id = kube, run_id
+        self.entries: list[dict] = []
+
+    def create(self, obj: dict) -> dict:
+        md = obj["metadata"]
+        expect((md.get("labels") or {}).get(RUN_LABEL) == self.run_id, f"{obj['kind']}/{md['name']} lacks the run label")
+        entry = {"kind": obj["kind"], "name": md["name"], "namespace": md.get("namespace"), "uid": None}
+        with GUARD.deferred():
+            self.entries.append(entry)
+            res = self.kube.run("create", "-f", "-", "-o", "json", stdin=json.dumps(obj))
+            entry["uid"] = (json.loads(res.stdout).get("metadata") or {}).get("uid") or None
+        return entry
+
+    def _delete_one(self, e: dict) -> tuple[bool, str]:
+        res = _RESOURCE[e["kind"]]
+        ns_args = ["-n", e["namespace"]] if e["namespace"] else []
+        what = f"{e['kind']}/{e['name']}"
+        got = self.kube.run("get", res, e["name"], *ns_args, "-o", "json", "--ignore-not-found", check=False)
+        if got.returncode != 0:
+            return False, f"{what}: lookup failed ({got.stderr.strip()[:200]}), NOT deleted"
+        if not got.stdout.strip():
+            return True, f"{what}: gone"
+        try:
+            live = json.loads(got.stdout)
+        except ValueError:
+            return False, f"{what}: unreadable, NOT deleted"
+        if not owned_by_run(live, self.run_id, e["uid"]):
+            return True, f"{what}: not created by this run, kept"
+        rm = self.kube.run("delete", res, e["name"], *ns_args, "--wait=false", "--ignore-not-found", check=False)
+        return rm.returncode == 0, f"{what}: {'deleted' if rm.returncode == 0 else 'delete failed: ' + rm.stderr.strip()[:200]}"
+
+    def cleanup(self) -> tuple[bool, str]:
+        """(all clean, detail); never raises for one object, so a failure
+        never skips another. Signals stay deferred across the whole pass."""
+        ok, notes = True, []
+        with GUARD.deferred():
+            for e in reversed(self.entries):
+                try:
+                    one_ok, note = self._delete_one(e)
+                except Exception as ex:  # noqa: BLE001 - keep cleaning the rest
+                    one_ok, note = False, f"{e['kind']}/{e['name']}: {type(ex).__name__}: {ex}"
+                ok = ok and one_ok
+                notes.append(note)
+        return ok, "; ".join(notes) or "nothing created"
+
+
+def spawn_registered(procs: list, factory) -> None:
+    """Starts one process via `factory()` and registers it in `procs` with
+    SIGINT / SIGTERM deferred across BOTH steps: a signal can never land
+    between the spawn and the registration (leaking an untracked child). A
+    deferred signal is raised right after registration, so the caller's
+    `finally: stop_all(procs)` tears it down."""
+    with GUARD.deferred():
+        procs.append(factory())
+
+
+def stop_all(procs: list, stop=None) -> list[tuple[str, object]]:
+    """Stops and reaps EVERY started process (reverse start order) with the
+    signals deferred across the whole group; each stop is isolated, so an
+    error or a signal while stopping one never skips another. Returns
+    `("ok", result)` / `("error", message)` per process, in `procs` order; a
+    deferred signal is raised only after the last one is reaped."""
+    stop = stop or (lambda p: p.stop())
+    out: list[tuple[str, object]] = [("error", "not stopped")] * len(procs)
+    with GUARD.deferred():
+        for i in reversed(range(len(procs))):
+            try:
+                out[i] = ("ok", stop(procs[i]))
+            except Exception as e:  # noqa: BLE001 - keep stopping the rest
+                out[i] = ("error", f"{type(e).__name__}: {e}")
+    return out
+
+
 class SchedulerProc:
     """`rustkube scheduler …` as its own process group, stdout/stderr in files."""
 
@@ -765,7 +1184,12 @@ class SchedulerProc:
         self.argv = [str(rustkube), "scheduler", "--kubeconfig", str(kubeconfig), "--report", str(self.report), "--report-interval-secs", "1", *extra]
         self._out = open(self.stdout_path, "wb")
         self._err = open(self.stderr_path, "wb")
-        self.group = ProcGroup(self.argv, stdout=self._out, stderr=self._err)
+        try:
+            self.group = ProcGroup(self.argv, stdout=self._out, stderr=self._err)
+        except BaseException:
+            self._out.close()
+            self._err.close()
+            raise
 
     def events(self) -> list[dict]:
         return parse_event_lines(self.stderr_path.read_text(encoding="utf-8", errors="replace"))
@@ -802,12 +1226,43 @@ class SchedulerProc:
 # ===========================================================================
 
 
+AUDIT_SECONDARY = "audit: secondary identity writes only own pods in its namespace"
+AUDIT_SHADOW = "audit: shadow-only identity writes nothing"
+
+
 class Gate:
-    def __init__(self, kube: Kube, rustkube: Path, wd: Path, ns: str, *, sandbox: bool, cp: str | None) -> None:
-        self.kube, self.rustkube, self.wd, self.ns = kube, rustkube, wd, ns
+    """One gate run. Everything it creates lives in a fresh, uniquely named,
+    run-labelled namespace (`rk-sched-dogfood-<run_id>`) plus run-named
+    cluster-scoped read RBAC (see `run_objects`); the secondary runs as
+    `--scheduler-name rk-dogfood-<run_id>`, so it can never match another
+    namespace's `schedulerName: rustkube` pod, and its writes are granted
+    only inside that namespace."""
+
+    def __init__(
+        self,
+        kube: Kube,
+        rustkube: Path,
+        wd: Path,
+        *,
+        run_id: str,
+        sandbox: bool,
+        cp: str | None,
+        audit_path: Path | None,
+        sched_extra: tuple[str, ...] = (),
+    ) -> None:
+        self.kube, self.rustkube, self.wd = kube, rustkube, wd
+        self.run_id = run_id
+        self.ns, self.sched_name = run_names(run_id)
         self.sandbox, self.cp = sandbox, cp
+        self.audit_path = audit_path
+        self.sched_extra = list(sched_extra)
         self.results: list[tuple[str, bool, str]] = []
+        self.unverified: list[tuple[str, str]] = []
+        self.owned = OwnedObjects(kube, run_id)
         self.audit_since_ms = 0
+
+    def user(self, sa: str) -> str:
+        return f"system:serviceaccount:{self.ns}:{sa}"
 
     def check(self, name: str, fn) -> None:
         t0 = time.monotonic()
@@ -821,45 +1276,72 @@ class Gate:
             self.results.append((name, False, f"{type(e).__name__}: {e}"))
             log(f"FAIL {name}: {type(e).__name__}: {e}")
 
+    def run_flow(self) -> None:
+        kcs: list[Path] = []
+        self.check(
+            "per-run namespace + least-privilege RBAC created, SA tokens minted",
+            lambda: kcs.extend(self.setup_rbac()) or f"namespace {self.ns}, scheduler {self.sched_name}, 2 kubeconfigs",
+        )
+        self.check("least-privilege RBAC (kubectl auth can-i, explicit yes/no)", self.check_least_privilege)
+        if len(kcs) == 2:
+            self.check("secondary + shadow-only schedulers end to end", lambda: self.run_main(kcs[0], kcs[1]) or "completed")
+
+    def cleanup(self) -> None:
+        ok, detail = self.owned.cleanup()
+        self.results.append(("cleanup: only objects this run created (UID + run label)", ok, detail))
+        log(f"{'PASS' if ok else 'FAIL'} cleanup: {detail}")
+
     # -- setup -------------------------------------------------------------
 
     def setup_rbac(self) -> tuple[Path, Path]:
-        self.kube.apply(RBAC_READ.read_text(encoding="utf-8"))
-        self.kube.apply(RBAC_SECONDARY.read_text(encoding="utf-8"))
+        for obj in run_objects(self.ns, self.run_id):
+            self.owned.create(obj)
         admin = view_kubeconfig(self.kube)
         out = []
         for sa in (SA_SECONDARY, SA_SHADOW):
             token = wait_for(
                 f"token for {sa}",
-                lambda sa=sa: self.kube.run("create", "token", sa, "-n", SYSTEM_NS, "--duration=2h", check=False).stdout.strip(),
+                lambda sa=sa: self.kube.run("create", "token", sa, "-n", self.ns, "--duration=2h", check=False).stdout.strip(),
                 timeout=30,
             )
             out.append(sa_kubeconfig(admin, token, self.wd / f"{sa}.kubeconfig", self.kube.context))
         return out[0], out[1]
 
-    def check_least_privilege(self) -> str:
-        sec = f"system:serviceaccount:{SYSTEM_NS}:{SA_SECONDARY}"
-        sh = f"system:serviceaccount:{SYSTEM_NS}:{SA_SHADOW}"
-        cases = [
-            (sec, ("create", "pods", "--subresource=binding"), True),
-            (sec, ("patch", "pods", "--subresource=status"), True),
-            (sec, ("create", "events"), True),
-            (sec, ("watch", "pods"), True),
-            (sec, ("update", "pods"), False),
-            (sec, ("delete", "pods"), False),
+    def least_privilege_cases(self) -> list[tuple[str, tuple[str, ...], bool]]:
+        sec, sh, ns = self.user(SA_SECONDARY), self.user(SA_SHADOW), self.ns
+        return [
+            (sec, ("create", "pods", "--subresource=binding", "-n", ns), True),
+            (sec, ("patch", "pods", "--subresource=status", "-n", ns), True),
+            (sec, ("create", "events", "-n", ns), True),
+            (sec, ("watch", "pods", "-A"), True),
+            (sec, ("list", "persistentvolumeclaims", "-A"), True),
+            # Writes are confined to the fixture namespace.
+            (sec, ("create", "pods", "--subresource=binding", "-A"), False),
+            (sec, ("create", "pods", "--subresource=binding", "-n", "default"), False),
+            (sec, ("patch", "pods", "--subresource=status", "-n", "kube-system"), False),
+            (sec, ("create", "events", "-n", "default"), False),
+            (sec, ("update", "pods", "-n", ns), False),
+            (sec, ("delete", "pods", "-n", ns), False),
             (sec, ("patch", "nodes"), False),
-            (sec, ("get", "secrets"), False),
+            (sec, ("update", "persistentvolumes"), False),
+            (sec, ("get", "secrets", "-A"), False),
             (sh, ("list", "nodes"), True),
-            (sh, ("create", "pods", "--subresource=binding"), False),
-            (sh, ("patch", "pods", "--subresource=status"), False),
-            (sh, ("create", "events"), False),
-            (sh, ("get", "secrets"), False),
+            (sh, ("create", "pods", "--subresource=binding", "-n", ns), False),
+            (sh, ("patch", "pods", "--subresource=status", "-n", ns), False),
+            (sh, ("create", "events", "-n", ns), False),
+            (sh, ("get", "secrets", "-A"), False),
         ]
+
+    def check_least_privilege(self) -> str:
+        cases = self.least_privilege_cases()
         for user, verb_res, want in cases:
-            res = self.kube.run("auth", "can-i", *verb_res, "-A", check=False, as_user=user)
-            got = res.stdout.strip() == "yes"
-            expect(got == want, f"can-i {' '.join(verb_res)} as {user}: {res.stdout.strip()!r} (want {'yes' if want else 'no'})")
-        return f"{len(cases)} can-i checks"
+            res = self.kube.run("auth", "can-i", *verb_res, check=False, as_user=user)
+            expect(
+                can_i_matches(res.returncode, res.stdout, want),
+                f"can-i {' '.join(verb_res)} as {user}: rc={res.returncode} out={res.stdout.strip()!r} "
+                f"err={res.stderr.strip()[:200]!r} (want explicit {'yes' if want else 'no'})",
+            )
+        return f"{len(cases)} explicit can-i answers"
 
     def create_fixture_nodes(self) -> str:
         for n in fixture_nodes():
@@ -879,25 +1361,37 @@ class Gate:
     def run_main(self, kc_secondary: Path, kc_shadow: Path) -> None:
         sandbox = self.sandbox
         cp = self.cp
-        self.kube.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": self.ns}})
         # Audit window: everything the scheduler identities do from here on.
         self.audit_since_ms = int(time.time() * 1000)
-        shadow_only = SchedulerProc(self.rustkube, self.wd, "shadow-only", kc_shadow, ["--shadow-only", "--shadow-default-scheduler"])
-        main = SchedulerProc(self.rustkube, self.wd, "secondary", kc_secondary, ["--scheduler-name", PROFILE, "--shadow-default-scheduler"])
-        procs = [main, shadow_only]
+        procs: list[SchedulerProc] = []
         finals: dict[str, tuple[int | None, dict]] = {}
         try:
+            # Each launch is registered under deferred signals INSIDE this
+            # try: a failed second launch or a signal mid-startup still stops
+            # the first one in `finally`.
+            spawn_registered(
+                procs,
+                lambda: SchedulerProc(self.rustkube, self.wd, "shadow-only", kc_shadow, ["--shadow-only", "--shadow-default-scheduler", *self.sched_extra]),
+            )
+            spawn_registered(
+                procs,
+                lambda: SchedulerProc(
+                    self.rustkube, self.wd, "secondary", kc_secondary, ["--scheduler-name", self.sched_name, "--shadow-default-scheduler", *self.sched_extra]
+                ),
+            )
+            shadow_only, main = procs
             for p in procs:
                 p.wait_synced()
             log("both schedulers synced")
-            if sandbox:
-                pods = sandbox_default_pods(self.ns, cp)
-            else:
-                pods = external_default_pods(self.ns)
+            pods = sandbox_default_pods(self.ns, cp) if sandbox else external_default_pods(self.ns)
             for _, (manifest, _) in pods.items():
                 self.kube.create(manifest)
-            self.kube.create(rustkube_deployment(self.ns, cp or "", replicas=2) if sandbox else external_deployment(self.ns))
-            self.kube.create(rustkube_unschedulable_pod(self.ns))
+            if sandbox:
+                self.kube.create(rustkube_deployment(self.ns, cp or "", replicas=2, sched=self.sched_name))
+            else:
+                self.kube.create(external_deployment(self.ns, self.sched_name))
+            self.kube.create(rustkube_unschedulable_pod(self.ns, self.sched_name))
+
             # Default pods settle (bound by default-scheduler, or reported
             # unschedulable by it).
             def default_settled():
@@ -938,36 +1432,53 @@ class Gate:
                     lambda p=p: {e["pod"].split("/", 1)[1] for e in p.events() if e.get("event") == "shadow" and e.get("pod", "").startswith(self.ns + "/")} >= set(pods),
                     timeout=60,
                 )
-            # Idle window: wakeups must not grow like a polling loop.
+            # Idle window: wakeups must not grow like a polling loop. Both
+            # samples must be fresh periodic reports (checked below).
             time.sleep(1.5)
-            r0 = main.running_report() or {}
+            idle_r0 = main.running_report()
             time.sleep(IDLE_WINDOW_S)
-            r1 = main.running_report() or {}
-            idle = ((r1.get("stats") or {}).get("wakeups", 0)) - ((r0.get("stats") or {}).get("wakeups", 0))
+            idle_r1 = main.running_report()
             snapshot_nodes = self.kube.items("nodes")
             snapshot_pods = self.kube.items("pods", "-A")
             events = self.kube.items("events", "-n", self.ns)
         finally:
-            for p in procs:
-                finals[p.report.name] = p.stop()
+            stopped = stop_all(procs)
+            for p, (status, val) in zip(procs, stopped):
+                finals[p.report.name] = val if status == "ok" else (None, {"stopError": val})
         own_names = {p["metadata"]["name"] for p in own_items} | {"r-unschedulable"}
         self.check("rustkube Deployment bound by rk-scheduler and Running", lambda: self._check_own(own_items, events, cp))
-        self.check("shadow decisions 100% feasible (binary oracle + Python oracle + fixture sets)", lambda: self._check_shadow(main, pods, snapshot_nodes, snapshot_pods, default_items))
+        self.check(
+            "shadow decisions 100% feasible (binary oracle + decision-time Python oracle + fixture sets)",
+            lambda: self._check_shadow(main, pods, snapshot_nodes, snapshot_pods, default_items),
+        )
         self.check("shadow-only process decisions match and are feasible", lambda: self._check_shadow(shadow_only, pods, snapshot_nodes, snapshot_pods, default_items))
-        self.check("zero writes for default-scheduler pods (events + conditions)", lambda: self._check_no_default_writes(events, default_items))
-        if sandbox:
-            self.check("audit: secondary identity writes only own pods", lambda: self._check_audit(SA_SECONDARY, own_names, set(pods), allow=True))
-            self.check("audit: shadow-only identity writes nothing", lambda: self._check_audit(SA_SHADOW, own_names, set(pods), allow=False))
+        self.check("no rustkube Events / conditions on default-scheduler pods (supplementary, not write proof)", lambda: self._check_no_default_writes(events, default_items))
+        self.check_zero_writes(own_names, set(pods))
+        self.check("secondary idle wakeups over two fresh periodic reports", lambda: self._check_idle(idle_r0, idle_r1))
         rc, final = finals[main.report.name]
         self.check(
             "secondary+shadow final report (RSS, wakeups, feasibility, exit code)",
-            lambda: self._check_final(main, rc, final, "secondary+shadow", len(pods), 2, idle),
+            lambda: self._check_final(main, rc, final, "secondary+shadow", len(pods), 2),
         )
         rc2, final2 = finals[shadow_only.report.name]
         self.check(
             "shadow-only final report (RSS, wakeups, zero binds, exit code)",
-            lambda: self._check_final(shadow_only, rc2, final2, "shadow-only", len(pods), 0, None),
+            lambda: self._check_final(shadow_only, rc2, final2, "shadow-only", len(pods), 0),
         )
+
+    def check_zero_writes(self, own_names: set[str], default_names: set[str]) -> None:
+        """Exit criterion 3 needs REQUEST-LEVEL evidence: a denied Binding or
+        status patch leaves no Event, and a Binding carries no scheduler
+        identity in `spec.nodeName`. Without an API audit log the criterion
+        is reported UNVERIFIED (never passed; `countsForGate: false`)."""
+        if self.audit_path is None:
+            for name in (AUDIT_SECONDARY, AUDIT_SHADOW):
+                why = "no request-level API audit log (--audit-log); Events / conditions are not write proof"
+                self.unverified.append((name, why))
+                log(f"UNVERIFIED {name}: {why}")
+            return
+        self.check(AUDIT_SECONDARY, lambda: self._check_audit(SA_SECONDARY, own_names, default_names, allow=True))
+        self.check(AUDIT_SHADOW, lambda: self._check_audit(SA_SHADOW, own_names, default_names, allow=False))
 
     # -- checks ------------------------------------------------------------
 
@@ -975,14 +1486,14 @@ class Gate:
         for p in own_items:
             if cp:
                 expect(p["spec"]["nodeName"] == cp, f"{p['metadata']['name']} on {p['spec']['nodeName']}")
-            expect(p["spec"].get("schedulerName") == PROFILE, "schedulerName")
+            expect(p["spec"].get("schedulerName") == self.sched_name, "schedulerName")
         sched = [
             e
             for e in events
             if e.get("reason") == "Scheduled" and (e.get("involvedObject") or {}).get("name") in {p["metadata"]["name"] for p in own_items}
         ]
         comps = {(e.get("source") or {}).get("component") or e.get("reportingComponent") for e in sched}
-        expect(len(sched) >= len(own_items) and comps == {PROFILE}, f"Scheduled events by {comps}: {len(sched)}")
+        expect(len(sched) >= len(own_items) and comps == {self.sched_name}, f"Scheduled events by {comps}: {len(sched)}")
         return f"{len(own_items)} pods Running on {sorted({p['spec']['nodeName'] for p in own_items})}"
 
     def _check_shadow(self, proc: SchedulerProc, pods, nodes, all_pods, default_items) -> str:
@@ -990,32 +1501,7 @@ class Gate:
         for e in proc.events():
             if e.get("event") == "shadow" and e.get("pod", "").startswith(self.ns + "/"):
                 decisions[e["pod"].split("/", 1)[1]] = e
-        expect(set(decisions) == set(pods), f"decisions for {sorted(decisions)} != {sorted(pods)}")
-        for name, d in decisions.items():
-            expect(d["verdict"] in ("feasible", "unschedulable"), f"{name}: verdict {d['verdict']} {d.get('message')}")
-        node_by_name = {n["metadata"]["name"]: n for n in nodes}
-        checked = 0
-        for name, (manifest, want) in pods.items():
-            d = decisions[name]
-            pod_obj = default_items[name]
-            # Independent Python oracle over the live objects. The shadow
-            # decision was made while the pod was still pending, so it is
-            # re-evaluated with the default-scheduler's `nodeName` cleared
-            # (otherwise the NodeName filter pins it to the bound node); the
-            # pod itself is excluded from the per-node usage.
-            py_set = feasible_set(as_pending(pod_obj), nodes, all_pods)
-            if want is not None and self.sandbox:
-                expect(py_set == want, f"{name}: Python oracle {sorted(py_set)} != fixture {sorted(want)}")
-            if d["verdict"] == "feasible":
-                expect(d["node"] in node_by_name, f"{name}: unknown node {d['node']}")
-                expect(d["node"] in py_set, f"{name}: shadow picked {d['node']} not in feasible {sorted(py_set)}")
-                checked += 1
-            else:
-                expect(not py_set, f"{name}: shadow unschedulable but feasible on {sorted(py_set)}: {d.get('message')}")
-            actual = pod_obj["spec"].get("nodeName")
-            if actual:
-                expect(actual in py_set, f"{name}: default-scheduler bound to {actual}, oracle set {sorted(py_set)}")
-        return f"{checked} picks re-checked, {len(decisions) - checked} unschedulable confirmed"
+        return verify_shadow_decisions(decisions, pods, nodes, all_pods, default_items, sandbox=self.sandbox)
 
     def _check_no_default_writes(self, events, default_items) -> str:
         names = set(default_items)
@@ -1023,45 +1509,48 @@ class Gate:
             e
             for e in events
             if (e.get("involvedObject") or {}).get("name") in names
-            and PROFILE in ((e.get("source") or {}).get("component", ""), e.get("reportingComponent", ""))
+            and self.sched_name in ((e.get("source") or {}).get("component", ""), e.get("reportingComponent", ""))
         ]
         expect(not mine, f"rustkube Events for default pods: {[(e['involvedObject']['name'], e['reason']) for e in mine]}")
         for name, p in default_items.items():
             for c in (p.get("status") or {}).get("conditions") or []:
-                expect(PROFILE not in (c.get("message") or ""), f"{name}: condition mentions rustkube: {c}")
-        return f"{len(names)} default pods untouched"
+                expect(self.sched_name not in (c.get("message") or ""), f"{name}: condition mentions {self.sched_name}: {c}")
+        return f"{len(names)} default pods without rustkube Events / conditions"
 
     def _check_audit(self, sa: str, own: set[str], default: set[str], *, allow: bool) -> str:
-        path = self.wd / "audit.jsonl"
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        user = f"system:serviceaccount:{SYSTEM_NS}:{sa}"
+        expect(self.audit_path is not None, "no audit log")
+        lines = Path(self.audit_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        user = self.user(sa)
         reads = sum(1 for l in lines if f'"username":"{user}"' in l.replace(" ", ""))
         expect(reads > 0, f"no audit records for {user} (audit not attributing the scheduler?)")
         writes = audit_writes(lines, user, self.audit_since_ms)
         if not allow:
             expect(not writes, f"{user} wrote: {writes[:5]}")
             return f"{reads} requests, 0 writes"
-        bad = forbidden_writes(writes, own, default)
+        bad = forbidden_writes(writes, own, default, self.ns)
         expect(not bad, "; ".join(bad[:10]))
         binds = {w.get("name") for w in writes if w.get("subresource") == "binding"}
         expect(binds >= own - {"r-unschedulable"}, f"bindings {sorted(binds)} missing own pods {sorted(own)}")
-        return f"{len(writes)} writes, all for own pods ({len(binds)} bindings)"
+        return f"{len(writes)} writes, all for own pods in {self.ns} ({len(binds)} bindings)"
 
-    def _check_final(self, proc: SchedulerProc, rc, final, mode, n_default, min_bound, idle) -> str:
+    def _check_idle(self, r0, r1) -> str:
+        idle = idle_wakeups(r0, r1)
+        expect(idle <= IDLE_WAKEUP_BUDGET, f"idle wakeups {idle} over {IDLE_WINDOW_S}s > {IDLE_WAKEUP_BUDGET}")
+        return f"idle_wakeups={idle} over uptimeMs {r0['uptimeMs']}->{r1['uptimeMs']}"
+
+    def _check_final(self, proc: SchedulerProc, rc, final, mode, n_default, min_bound) -> str:
         expect(final, f"no final report on stdout: {proc.tail()}")
+        expect("stopError" not in final, f"stopping the scheduler failed: {final.get('stopError')}")
         on_disk = json.loads(proc.report.read_text(encoding="utf-8"))
         expect(on_disk == final, "report file and stdout differ")
         errs = verify_final_report(final, rc, mode=mode, min_evaluated=n_default, min_bound=min_bound)
         expect(not errs, "; ".join(errs))
-        if idle is not None:
-            expect(0 <= idle <= IDLE_WAKEUP_BUDGET, f"idle wakeups {idle} over {IDLE_WINDOW_S}s > {IDLE_WAKEUP_BUDGET}")
         p, s = final["process"], final["stats"]
         sh = final["shadow"]
         return (
             f"rss={p['rssKiB']}KiB peak={p['peakRssKiB']}KiB threads={p['threads']} "
             f"ctxsw={p['voluntaryCtxtSwitches']}+{p['nonvoluntaryCtxtSwitches']} wakeups={s['wakeups']}"
-            + (f" idle_wakeups/{IDLE_WINDOW_S:.0f}s={idle}" if idle is not None else "")
-            + f" shadow={sh['evaluated']} feasible={sh['feasible']} unsched={sh['unschedulable']} "
+            f" shadow={sh['evaluated']} feasible={sh['feasible']} unsched={sh['unschedulable']} "
             f"agreed={sh['agreed']} disagreed={sh['disagreed']} ppm={sh['feasiblePpm']} bound={s['bound']}"
         )
 
@@ -1076,8 +1565,8 @@ def external_default_pods(ns: str) -> dict[str, tuple[dict, set[str] | None]]:
     }
 
 
-def external_deployment(ns: str) -> dict:
-    d = rustkube_deployment(ns, "", replicas=2)
+def external_deployment(ns: str, sched: str) -> dict:
+    d = rustkube_deployment(ns, "", replicas=2, sched=sched)
     del d["spec"]["template"]["spec"]["affinity"]
     return d
 
@@ -1122,13 +1611,17 @@ def run_sandbox(args) -> int:
     kubectl = args.kubectl or shutil.which("kubectl")
     expect(kubectl, "kubectl not found (use --kubectl)")
     results: list[tuple[str, bool, str]] = []
+    unverified: list[tuple[str, str]] = []
     interrupted = None
     with GUARD, Workdir(keep=args.keep_workdir) as wd:
         log(f"workdir {wd.path}")
         server_log = open(wd.path / "server.log", "wb")
-        port = free_port()
-        server = ProcGroup(server_argv(bin_dir, wd.path, port), stdout=server_log, stderr=subprocess.STDOUT)
+        servers: list[ProcGroup] = []
+        gate = None
         try:
+            port = free_port()
+            spawn_registered(servers, lambda: ProcGroup(server_argv(bin_dir, wd.path, port), stdout=server_log, stderr=subprocess.STDOUT))
+            server = servers[0]
             kube = Kube(kubectl, wd.path / "data" / "admin.kubeconfig")
 
             def ready():
@@ -1149,21 +1642,34 @@ def run_sandbox(args) -> int:
 
             wait_for(f"node {CP_NODE} Ready", cp_ready, timeout=STARTUP_TIMEOUT_S)
             log("release server ready")
-            gate = Gate(kube, rustkube, wd.path, "rk-dogfood", sandbox=True, cp=CP_NODE)
+            # The single-node server does not serve storage.k8s.io: claims
+            # are declined (never placed by kernel-only plugins).
+            gate = Gate(
+                kube,
+                rustkube,
+                wd.path,
+                run_id=new_run_id(),
+                sandbox=True,
+                cp=CP_NODE,
+                audit_path=wd.path / "audit.jsonl",
+                sched_extra=("--volume-binding", "decline"),
+            )
             results = gate.results
+            unverified = gate.unverified
             gate.check("fixture nodes created", gate.create_fixture_nodes)
-            kcs = []
-            gate.check("least-privilege RBAC applied, SA tokens minted", lambda: kcs.extend(gate.setup_rbac()) or "2 kubeconfigs")
-            gate.check("least-privilege RBAC (kubectl auth can-i)", gate.check_least_privilege)
-            if len(kcs) == 2:
-                gate.check("secondary + shadow-only schedulers end to end", lambda: gate.run_main(kcs[0], kcs[1]) or "completed")
+            gate.run_flow()
+            gate.cleanup()
         except Interrupted as e:
             interrupted = e.code
         except Exception as e:  # noqa: BLE001
             results.append(("sandbox setup", False, f"{type(e).__name__}: {e}"))
             log(f"FAIL sandbox setup: {e}")
         finally:
-            src = server.stop(signal.SIGTERM, grace=45)
+            try:
+                stopped = stop_all(servers, lambda g: g.stop(signal.SIGTERM, grace=45))
+            except Interrupted as e:
+                interrupted = interrupted or e.code
+                stopped = [("error", "interrupted")] * len(servers)
             server_log.close()
             if any(not ok for _, ok, _ in results) or interrupted:
                 keep = Path(tempfile.mkdtemp(prefix="rk-dogfood-sched-kept-"))
@@ -1171,8 +1677,9 @@ def run_sandbox(args) -> int:
                     if f.is_file() and f.suffix in (".log", ".stderr", ".stdout", ".json", ".jsonl"):
                         shutil.copy(f, keep / f.name)
                 log(f"logs kept at {keep}")
+            src = stopped[0][1] if stopped and stopped[0][0] == "ok" else None
             results.append(("release server clean shutdown", src == 0 or interrupted is not None, f"rc={src}"))
-    return finish(results, interrupted, args)
+    return finish(results, interrupted, args, unverified)
 
 
 def run_external(args) -> int:
@@ -1181,41 +1688,49 @@ def run_external(args) -> int:
     expect(rustkube.is_file(), f"missing {rustkube}")
     kubectl = args.kubectl or shutil.which("kubectl")
     expect(kubectl, "kubectl not found (use --kubectl)")
-    kc = Path(args.kubeconfig).resolve()
-    kube = Kube(kubectl, kc)
-    current = kube.run("config", "current-context").stdout.strip()
-    expect(args.confirm_context == current, f"--confirm-context {args.confirm_context!r} != current-context {current!r}: refusing")
-    log(f"EXTERNAL cluster context {current!r}: writes confined to a fresh namespace + rustkube-system RBAC")
+    user_kc = Path(args.kubeconfig).resolve()
+    audit = Path(args.audit_log).resolve() if args.audit_log else None
     results: list[tuple[str, bool, str]] = []
+    unverified: list[tuple[str, str]] = []
     interrupted = None
-    ns = f"rk-dogfood-{os.getpid()}"
     with GUARD, Workdir(keep=args.keep_workdir) as wd:
-        gate = Gate(kube, rustkube, wd.path, ns, sandbox=False, cp=None)
+        gate = None
         try:
-            kcs = []
-            gate.check("least-privilege RBAC applied, SA tokens minted", lambda: kcs.extend(gate.setup_rbac()) or "2 kubeconfigs")
-            gate.check("least-privilege RBAC (kubectl auth can-i)", gate.check_least_privilege)
-            if len(kcs) == 2:
-                gate.check("secondary + shadow-only schedulers end to end", lambda: gate.run_main(kcs[0], kcs[1]) or "completed")
+            # Before ANY API call: the confirmed context, snapshotted.
+            kube = pin_context(kubectl, user_kc, args.confirm_context, wd.path)
+            gate = Gate(kube, rustkube, wd.path, run_id=new_run_id(), sandbox=False, cp=None, audit_path=audit)
+            results = gate.results
+            unverified = gate.unverified
+            log(
+                f"EXTERNAL cluster context {args.confirm_context!r} (pinned snapshot {kube.kubeconfig}): "
+                f"run {gate.run_id}, namespace {gate.ns}, scheduler {gate.sched_name}"
+                + ("" if audit else "; NO --audit-log: zero-writes will be UNVERIFIED")
+            )
+            gate.run_flow()
         except Interrupted as e:
             interrupted = e.code
+        except Exception as e:  # noqa: BLE001
+            results.append(("external setup", False, f"{type(e).__name__}: {e}"))
+            log(f"FAIL external setup: {e}")
         finally:
-            with GUARD.deferred():
-                kube.run("delete", "namespace", ns, "--wait=false", "--ignore-not-found", check=False)
-                if not args.keep_rbac:
-                    for f in (RBAC_SECONDARY, RBAC_READ):
-                        kube.run("delete", "-f", str(f), "--ignore-not-found", "--wait=false", check=False)
-        results = gate.results
-    return finish(results, interrupted, args)
+            if gate is not None and not args.keep_rbac:
+                try:
+                    gate.cleanup()
+                except Interrupted as e:
+                    interrupted = interrupted or e.code
+            elif gate is not None:
+                log(f"--keep-rbac: keeping run {gate.run_id} objects: {gate.owned.entries}")
+    return finish(results, interrupted, args, unverified)
 
 
-def finish(results, interrupted, args) -> int:
-    code, summary = summarize(results, interrupted)
+def finish(results, interrupted, args, unverified=()) -> int:
+    code, summary = summarize(results, interrupted, list(unverified))
     line = json.dumps(summary, sort_keys=True)
     if getattr(args, "summary", None):
         Path(args.summary).write_text(line + "\n", encoding="utf-8")
     print(line, flush=True)
-    log(f"{'PASS' if code == 0 else 'FAIL'}: {summary['passed']} passed, {len(summary['failed'])} failed (exit {code})")
+    note = "" if summary["countsForGate"] else f" — does NOT count for the gate (zeroWrites={summary['zeroWrites']}, unverified={summary['unverified']})"
+    log(f"{'PASS' if code == 0 else 'FAIL'}: {summary['passed']} passed, {len(summary['failed'])} failed (exit {code}){note}")
     return code
 
 
@@ -1255,6 +1770,15 @@ def _self_test_oracle() -> None:
     other = json.loads(json.dumps(hp))
     other["metadata"]["name"] = "hp2"
     expect(node_admits(hp, small, [other]) == "NodePorts", "host port conflict")
+    # Astra R1: a resident pod's completed REGULAR init container holds no
+    # host port (upstream GetHostPorts); a sidecar init container does.
+    init_hp = default_pod("init-hp", "ns")
+    init_hp["spec"]["nodeName"] = cp
+    init_hp["spec"]["initContainers"] = [{"name": "init", "ports": [{"containerPort": 8080, "hostPort": 8080}]}]
+    expect(node_admits(hp, small, [init_hp]) is None, "regular init container host port counted")
+    expect(feasible_set(hp, [small], [init_hp]) == {cp}, "regular init container host port counted (feasible_set)")
+    init_hp["spec"]["initContainers"][0]["restartPolicy"] = "Always"
+    expect(node_admits(hp, small, [init_hp]) == "NodePorts", "sidecar host port ignored")
     expect(tolerates({"operator": "Exists"}, {"key": "k", "effect": "NoSchedule"}), "empty-key Exists")
     expect(not tolerates({"key": "", "value": "v"}, {"key": "k", "value": "v"}), "empty-key Equal")
     side = default_pod("s", "ns", cpu="500m")
@@ -1349,6 +1873,447 @@ def _self_test_audit() -> None:
         expect(got, f"forbidden write accepted: {bad}")
 
 
+def _decision(node: str | None, st: dict | None, verdict: str = "feasible") -> dict:
+    return {"event": "shadow", "pod": "ns/p", "node": node, "verdict": verdict, "nodeState": st}
+
+
+def _state(node: dict, resident: list[dict]) -> dict:
+    """What the binary emits as `nodeState` for `node` with `resident` pods."""
+    used: dict[str, int] = {}
+    for p in resident:
+        for k, v in pod_requests(p).items():
+            used[k] = used.get(k, 0) + v
+    return {
+        "labels": dict(node["metadata"].get("labels") or {}),
+        "taints": [{"key": t.get("key", ""), "value": t.get("value", ""), "effect": t.get("effect", "")} for t in node["spec"].get("taints") or []],
+        "unschedulable": bool(node["spec"].get("unschedulable")),
+        "allocatableMilli": {k: milli(v) for k, v in node["status"]["allocatable"].items()},
+        "requestedMilli": used,
+        "pods": len(resident),
+        "hostPorts": [{"protocol": pr, "hostIP": ip, "hostPort": hp} for p in resident for pr, ip, hp in _host_ports(p)],
+    }
+
+
+def _self_test_decision_time() -> None:
+    """Astra R1 (exact case): two eligible one-slot nodes; the shadow picks
+    A, the default scheduler binds B, a later pod takes A's last slot. The
+    pick was feasible when made and must still pass."""
+    one_slot = {"cpu": "4", "memory": "8Gi", "pods": "1"}
+    a, b = _node("A", alloc=one_slot), _node("B", alloc=one_slot)
+    p = default_pod("p", "ns")
+    p["metadata"]["uid"] = "u-p"
+    p_bound = json.loads(json.dumps(p))
+    p_bound["spec"]["nodeName"] = "B"
+    later = default_pod("later", "ns")
+    later["spec"]["nodeName"] = "A"
+    nodes, all_pods = [a, b], [p_bound, later]
+    pods = {"p": (p, None)}
+    # The trap: re-checking against the final snapshot rejects A.
+    expect(feasible_set(as_pending(p_bound), nodes, all_pods) == {"B"}, "fixture setup")
+    ok = verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, nodes, all_pods, {"p": p_bound}, sandbox=False)
+    expect("1 picks re-checked at decision time" in ok, ok)
+    # A pick that was infeasible AT DECISION TIME still fails.
+    for bad, why in (
+        (_decision("A", _state(a, [later])), "full at decision time"),
+        (_decision("A", None), "no nodeState"),
+        (_decision("A", dict(_state(a, []), allocatableMilli={"cpu": 64000, "memory": 1, "pods": 110000})), "identity changed"),
+        (_decision("A", dict(_state(a, []), pods="0")), "malformed pods"),
+        (_decision("Z", _state(a, [])), "unknown node"),
+        (_decision(None, None, verdict="infeasible"), "infeasible verdict"),
+    ):
+        try:
+            verify_shadow_decisions({"p": bad}, pods, nodes, all_pods, {"p": p_bound}, sandbox=False)
+        except AssertionError:
+            continue
+        expect(False, f"decision-time re-check accepted: {why}")
+    # Host ports and taints are part of the decision-time state too.
+    hp = default_pod("hp", "ns")
+    hp["spec"]["containers"][0]["ports"] = [{"containerPort": 80, "hostPort": 8080}]
+    holder = json.loads(json.dumps(hp))
+    expect(admits_at_decision(hp, "A", _state(a, [holder])) == "NodePorts", "decision-time host ports")
+    tainted = _node("T", taints=[{"key": "k", "value": "v", "effect": "NoSchedule"}])
+    expect(str(admits_at_decision(p, "T", _state(tainted, []))).startswith("TaintToleration"), "decision-time taints")
+    expect(static_identity_diff(_state(tainted, []), tainted) is None, "identity of an unchanged node")
+
+
+def _self_test_can_i() -> None:
+    """Astra R1: only an explicit `yes` / `no` answer counts."""
+    for rc, out, want, ok in (
+        (0, "yes\n", True, True),
+        (1, "no\n", False, True),
+        (1, "no - RBAC: access denied\n", False, True),
+        (1, "", False, False),  # error exit, empty stdout
+        (2, "", False, False),
+        (0, "no", False, False),
+        (1, "yes", True, False),
+        (0, "", True, False),
+        (1, "nope", False, False),
+        (1, "error: You must be logged in", False, False),
+    ):
+        expect(can_i_matches(rc, out, want) is ok, f"can_i_matches({rc}, {out!r}, {want}) != {ok}")
+
+    class FakeKube:
+        context = None
+
+        def __init__(self, answer) -> None:
+            self.answer = answer
+
+        def run(self, *args, check=True, as_user=None, **_kw):
+            rc, out = self.answer(args, as_user)
+            return subprocess.CompletedProcess(list(args), rc, out, "" if out else "error: Unauthorized")
+
+    with Workdir(prefix="rk-dogfood-selftest-cani-") as wd:
+        gate = Gate(FakeKube(lambda *_: (0, "")), Path("/nonexistent"), wd.path, run_id="t", sandbox=False, cp=None, audit_path=None)
+        want = {(u, args): w for u, args, w in gate.least_privilege_cases()}
+
+        def honest(args, user):
+            allowed = want[(user, tuple(args[2:]))]
+            return (0, "yes\n") if allowed else (1, "no\n")
+
+        gate.kube = FakeKube(honest)
+        expect("explicit can-i answers" in gate.check_least_privilege(), "honest answers rejected")
+        for name, broken in (
+            ("empty stdout + error exit for every denial", lambda args, user: honest(args, user) if want[(user, tuple(args[2:]))] else (1, "")),
+            ("transport error exit for every denial", lambda args, user: honest(args, user) if want[(user, tuple(args[2:]))] else (2, "")),
+            ("empty stdout for every allow", lambda args, user: (0, "") if want[(user, tuple(args[2:]))] else honest(args, user)),
+        ):
+            gate.kube = FakeKube(broken)
+            try:
+                gate.check_least_privilege()
+            except AssertionError:
+                continue
+            expect(False, f"least-privilege check passed with {name}")
+
+
+def _self_test_idle() -> None:
+    """Astra R1: two FRESH periodic reports or the idle check fails."""
+
+    def rep(uptime, wakeups, phase="running"):
+        return {"phase": phase, "uptimeMs": uptime, "stats": {"wakeups": wakeups}}
+
+    expect(idle_wakeups(rep(1000, 10), rep(6000, 14)) == 4, "idle delta")
+    for what, r0, r1 in (
+        ("both missing", None, None),
+        ("first missing", None, rep(6000, 14)),
+        ("second missing", rep(1000, 10), None),
+        ("stale (same report twice)", rep(1000, 10), rep(1000, 10)),
+        ("uptime went backwards", rep(6000, 10), rep(1000, 12)),
+        ("final, not periodic", rep(1000, 10), rep(6000, 14, phase="final")),
+        ("wakeups not an int", rep(1000, "10"), rep(6000, 14)),
+        ("uptime a bool", rep(True, 10), rep(6000, 14)),
+        ("no stats", {"phase": "running", "uptimeMs": 1}, rep(6000, 14)),
+    ):
+        try:
+            idle_wakeups(r0, r1)
+        except AssertionError:
+            continue
+        expect(False, f"idle check accepted: {what}")
+    # Missing / unreadable report files read as None (-> the check fails).
+    with Workdir(prefix="rk-dogfood-selftest-idle-") as wd:
+        proc = object.__new__(SchedulerProc)
+        proc.report = wd.path / "missing.json"
+        expect(proc.running_report() is None, "missing report")
+        proc.report.write_text("{not json", encoding="utf-8")
+        expect(proc.running_report() is None, "unreadable report")
+
+
+def _self_test_zero_writes() -> None:
+    """Astra R1: without request-level audit evidence the zero-writes
+    criterion is UNVERIFIED, never passed."""
+    with Workdir(prefix="rk-dogfood-selftest-zw-") as wd:
+
+        def gate_with(audit: Path | None) -> Gate:
+            return Gate(None, Path("/nonexistent"), wd.path, run_id="zw", sandbox=False, cp=None, audit_path=audit)
+
+        g = gate_with(None)
+        g.check_zero_writes({"web-1", "r-unschedulable"}, {"d-any"})
+        expect(not any(n.startswith("audit:") for n, _, _ in g.results), f"audit check claimed without audit: {g.results}")
+        code, summ = summarize(g.results + [("other", True, "")], None, g.unverified)
+        expect(summ["zeroWrites"] == "unverified" and summ["countsForGate"] is False, f"unverified run counted: {summ}")
+        expect(set(summ["unverified"]) == {AUDIT_SECONDARY, AUDIT_SHADOW}, summ)
+        expect(code == 0 and summ["ok"] is True, "summary/exit agreement")
+
+        sec, sh = g.user(SA_SECONDARY), g.user(SA_SHADOW)
+
+        def rec(user, verb, res, sub, name, ns=g.ns, code=201):
+            return json.dumps({"user": {"username": user}, "verb": verb, "resource": res, "subresource": sub, "namespace": ns, "name": name, "statusCode": code})
+
+        def k8s(user, verb, res, sub, name, ns=g.ns, code=201):
+            return json.dumps(
+                {
+                    "kind": "Event",
+                    "apiVersion": "audit.k8s.io/v1",
+                    "verb": verb,
+                    "user": {"username": user},
+                    "objectRef": {"resource": res, "subresource": sub, "namespace": ns, "name": name},
+                    "responseStatus": {"code": code},
+                    "requestReceivedTimestamp": "2026-12-06T10:00:00.123456Z",
+                }
+            )
+
+        clean = [rec(sec, "watch", "pods", "", ""), rec(sh, "watch", "pods", "", ""), rec(sec, "create", "pods", "binding", "web-1")]
+        for verdict, extra in (
+            ("verified", []),
+            ("failed", [rec(sec, "create", "pods", "binding", "d-any")]),
+            ("failed", [rec(sh, "create", "pods", "binding", "web-1", code=403)]),  # denied write attempt
+            ("failed", [rec(sec, "create", "pods", "binding", "web-1", ns="default")]),  # outside the fixture namespace
+            ("failed", [k8s(sec, "patch", "pods", "status", "d-any", code=200)]),  # upstream audit format
+        ):
+            path = wd.path / f"audit-{len(extra)}-{abs(hash(tuple(extra))) % 10_000}.jsonl"
+            path.write_text("\n".join(clean + extra) + "\n", encoding="utf-8")
+            g = gate_with(path)
+            g.check_zero_writes({"web-1", "r-unschedulable"}, {"d-any"})
+            _, summ = summarize(g.results, None, g.unverified)
+            expect(summ["zeroWrites"] == verdict, f"{extra}: zeroWrites {summ['zeroWrites']} != {verdict}")
+        expect(_rfc3339_ms("1970-01-01T00:00:01.5Z") == 1500, "audit timestamp")
+        norm = normalize_audit(json.loads(k8s(sec, "create", "pods", "binding", "web-1")))
+        expect(norm["resource"] == "pods" and norm["subresource"] == "binding" and norm["statusCode"] == 201, f"normalize {norm}")
+
+
+def _self_test_run_objects() -> None:
+    """Astra R1: the gate never touches `rustkube-system` or any shared
+    object; its write Role is namespace-scoped; its scheduler name is unique."""
+    run = new_run_id()
+    ns, sched = run_names(run)
+    expect(run in ns and run in sched and sched not in (PROFILE, "default-scheduler"), (ns, sched))
+    expect(re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", sched) is not None and len(ns) <= 63, (ns, sched))
+    objs = run_objects(ns, run)
+    expect(objs[0]["kind"] == "Namespace" and objs[0]["metadata"]["name"] == ns, "namespace first")
+    for o in objs:
+        md = o["metadata"]
+        expect(md["labels"] == {RUN_LABEL: run}, f"{o['kind']}/{md['name']} not run-labelled")
+        expect(o["kind"] in _RESOURCE, o["kind"])
+        expect("rustkube-system" not in json.dumps(o), f"{o['kind']} references rustkube-system")
+        if o["kind"] in ("ServiceAccount", "Role", "RoleBinding"):
+            expect(md.get("namespace") == ns, f"{o['kind']} outside {ns}")
+        else:
+            expect(run in md["name"], f"cluster-scoped {o['kind']} {md['name']} not run-named")
+        if o["kind"] == "ClusterRole":
+            for r in o["rules"]:
+                expect(set(r["verbs"]) <= {"get", "list", "watch"}, f"cluster-wide write verb: {r}")
+                expect("secrets" not in r["resources"], "secrets readable")
+        if o["kind"] == "ClusterRoleBinding":
+            expect(o["roleRef"]["name"] == md["name"] and o["roleRef"]["kind"] == "ClusterRole", "CRB binds only the read role")
+    writes = [r for o in objs if o["kind"] == "Role" for r in o["rules"]]
+    expect(writes == BIND_RULES, "write rules only in the namespaced Role")
+    live = {"metadata": {"uid": "u1", "labels": {RUN_LABEL: run}}}
+    expect(owned_by_run(live, run, "u1") and owned_by_run(live, run, None), "own object")
+    expect(not owned_by_run(live, run, "u2"), "replaced object (other UID) treated as ours")
+    expect(not owned_by_run({"metadata": {"uid": "u1"}}, run, "u1"), "unlabelled object treated as ours")
+    expect(not owned_by_run(live, "other", "u1"), "another run's object treated as ours")
+
+
+FAKE_KUBECTL = r"""
+import json, sys, os
+STATE, LOG, RES = {state!r}, {log!r}, {res!r}
+args = sys.argv[1:]
+flags = {{}}
+rest = []
+i = 0
+while i < len(args):
+    if args[i] in ("--kubeconfig", "--context", "--as"):
+        flags[args[i]] = args[i + 1]
+        i += 2
+        continue
+    rest.append(args[i])
+    i += 1
+with open(LOG, "a") as f:
+    f.write(json.dumps({{"argv": args, "flags": flags, "KUBECONFIG": os.environ.get("KUBECONFIG"), "KUBERC": os.environ.get("KUBERC")}}) + "\n")
+st = json.load(open(STATE))
+kinds = {{v: k for k, v in RES.items()}}
+def save():
+    json.dump(st, open(STATE, "w"))
+def key(kind, ns, name):
+    return f"{{kind}}/{{ns or ''}}/{{name}}"
+ns = None
+if "-n" in rest:
+    j = rest.index("-n"); ns = rest[j + 1]; del rest[j:j + 2]
+if rest[:2] == ["config", "current-context"]:
+    print(st["current"]); sys.exit(0)
+if rest[:2] == ["config", "view"]:
+    ctx = flags.get("--context") or st["current"]
+    print(json.dumps({{"apiVersion": "v1", "kind": "Config", "current-context": ctx,
+        "contexts": [{{"name": ctx, "context": {{"cluster": "c-" + ctx, "user": "u"}}}}],
+        "clusters": [{{"name": "c-" + ctx, "cluster": {{"server": "https://" + ctx}}}}],
+        "users": [{{"name": "u", "user": {{"token": "t"}}}}]}})); sys.exit(0)
+if rest[:1] == ["create"]:
+    obj = json.load(sys.stdin); md = obj["metadata"]
+    k = key(obj["kind"], md.get("namespace"), md["name"])
+    if k in st["objects"]:
+        print("Error: AlreadyExists", file=sys.stderr); sys.exit(1)
+    st["n"] += 1; md["uid"] = "uid-%d" % st["n"]; st["objects"][k] = obj; save()
+    print(json.dumps(obj)); sys.exit(0)
+if rest[:1] == ["get"]:
+    o = st["objects"].get(key(kinds[rest[1]], ns, rest[2]))
+    print(json.dumps(o) if o else ""); sys.exit(0)
+if rest[:1] == ["delete"]:
+    k = key(kinds[rest[1]], ns, rest[2])
+    st["objects"].pop(k, None); st["deleted"].append(k); save(); sys.exit(0)
+print("unsupported " + " ".join(args), file=sys.stderr); sys.exit(3)
+"""
+
+
+def _self_test_pinned_owned_cleanup() -> None:
+    """Astra R1: (a) every kubectl call — setup through cleanup — carries
+    the pinned 0600 single-context snapshot + `--context`, never the ambient
+    `KUBECONFIG`, even after a `use-context`; (b) cleanup deletes only what
+    this run created (never `rustkube-system`, never a pre-existing object
+    whose create failed)."""
+    with Workdir(prefix="rk-dogfood-selftest-kc-") as wd:
+        state, calls = wd.path / "state.json", wd.path / "calls.jsonl"
+        run = new_run_id()
+        ns, _ = run_names(run)
+        cr = f"rk-sched-dogfood-{run}:read"
+        pre_ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "rustkube-system", "uid": "pre-1"}}
+        pre_cr = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": cr, "uid": "pre-2"}}
+        objects = {"Namespace//rustkube-system": pre_ns, f"ClusterRole//{cr}": pre_cr}
+        state.write_text(json.dumps({"current": "test-vm", "objects": objects, "deleted": [], "n": 0}), encoding="utf-8")
+        fake = wd.path / "kubectl"
+        fake.write_text(f"#!{sys.executable}\n" + FAKE_KUBECTL.format(state=str(state), log=str(calls), res=_RESOURCE), encoding="utf-8")
+        fake.chmod(0o700)
+        user_kc = wd.path / "user.kubeconfig"
+        user_kc.write_text("unused by the fake\n", encoding="utf-8")
+        try:
+            pin_context(str(fake), user_kc, "prod", wd.path)
+        except AssertionError:
+            pass
+        else:
+            expect(False, "unconfirmed context accepted")
+        expect(not (wd.path / "admin-pinned.kubeconfig").exists(), "snapshot written for an unconfirmed context")
+        old_env = os.environ.get("KUBECONFIG")
+        os.environ["KUBECONFIG"] = "/ambient/prod.kubeconfig"
+        try:
+            kube = pin_context(str(fake), user_kc, "test-vm", wd.path)
+            pinned = wd.path / "admin-pinned.kubeconfig"
+            expect(kube.kubeconfig == pinned and stat.S_IMODE(os.lstat(pinned).st_mode) == 0o600, "pinned snapshot")
+            expect(pinned_view_problem(json.loads(pinned.read_text(encoding="utf-8")), "test-vm") is None, "snapshot content")
+            # An ordinary `kubectl config use-context prod` mid-run.
+            st = json.loads(state.read_text(encoding="utf-8"))
+            st["current"] = "prod"
+            state.write_text(json.dumps(st), encoding="utf-8")
+            n_before = len(calls.read_text(encoding="utf-8").splitlines())
+            owned = OwnedObjects(kube, run)
+            created = 0
+            try:
+                for obj in run_objects(ns, run):
+                    owned.create(obj)
+                    created += 1
+            except AssertionError:
+                pass  # the pre-existing ClusterRole: create-only refuses it
+            expect(created == 3, f"created {created} objects before the collision")
+            ok, detail = owned.cleanup()
+            expect(ok, detail)
+        finally:
+            if old_env is None:
+                os.environ.pop("KUBECONFIG", None)
+            else:
+                os.environ["KUBECONFIG"] = old_env
+        st = json.loads(state.read_text(encoding="utf-8"))
+        expect("Namespace//rustkube-system" in st["objects"], "pre-existing rustkube-system touched")
+        expect(st["objects"].get(f"ClusterRole//{cr}", {}).get("metadata", {}).get("uid") == "pre-2", "pre-existing ClusterRole deleted")
+        expect(
+            sorted(st["deleted"]) == sorted([f"Namespace//{ns}", f"ServiceAccount/{ns}/{SA_SECONDARY}", f"ServiceAccount/{ns}/{SA_SHADOW}"]),
+            f"deleted {st['deleted']}",
+        )
+        for line in calls.read_text(encoding="utf-8").splitlines()[n_before:]:
+            c = json.loads(line)
+            expect(c["flags"].get("--kubeconfig") == str(pinned) and c["flags"].get("--context") == "test-vm", f"unpinned call {c}")
+            expect(c["KUBECONFIG"] is None and c["KUBERC"] == "off", f"ambient kubeconfig env leaked: {c}")
+
+
+def _self_test_group_lifecycle() -> None:
+    """Astra R1: every started process is stopped and reaped when a later
+    launch fails, when SIGTERM lands mid-startup, and when SIGTERM lands (or
+    a stop fails) mid-teardown."""
+
+    def sleeper():
+        return ProcGroup(["sh", "-c", "sleep 300 & sleep 300 & wait"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def quick_stop(p):
+        return p.stop(signal.SIGTERM, grace=5)
+
+    def all_reaped(groups):
+        return all(g.proc.poll() is not None and not group_alive(g.pgid) for g in groups)
+
+    # (a) the second launch raises.
+    with GUARD:
+        procs: list = []
+        try:
+            try:
+                spawn_registered(procs, sleeper)
+                spawn_registered(procs, lambda: ProcGroup(["/nonexistent/rk-dogfood-no-such-binary"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            finally:
+                stop_all(procs, quick_stop)
+        except OSError:
+            pass
+        else:
+            expect(False, "failed launch swallowed")
+        expect(len(procs) == 1 and all_reaped(procs), "first process survived a failed second launch")
+    # (b) SIGTERM lands while the second process is being started.
+    with GUARD:
+        procs = []
+        got = None
+
+        def spawn_then_sigterm():
+            g = sleeper()
+            os.kill(os.getpid(), signal.SIGTERM)
+            return g
+
+        try:
+            try:
+                spawn_registered(procs, sleeper)
+                spawn_registered(procs, spawn_then_sigterm)
+                time.sleep(1)  # a deferred signal must have surfaced by now
+            finally:
+                stop_all(procs, quick_stop)
+        except Interrupted as e:
+            got = e.code
+        expect(got == 143, f"mid-startup SIGTERM not surfaced: {got}")
+        expect(len(procs) == 2 and all_reaped(procs), "a process survived SIGTERM mid-startup")
+
+    # (c) SIGTERM mid-teardown AND a stop that raises: the rest still stop.
+    class Flaky:
+        def __init__(self, g) -> None:
+            self.g = g
+
+        def stop(self, *a, **kw):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.g.stop(signal.SIGTERM, grace=5)
+            raise RuntimeError("stop failed after signalling")
+
+    with GUARD:
+        procs = []
+        got = None
+        spawn_registered(procs, sleeper)
+        spawn_registered(procs, sleeper)
+        spawn_registered(procs, lambda: Flaky(sleeper()))
+        res = None
+        try:
+            res = stop_all(procs, lambda p: p.stop() if isinstance(p, Flaky) else quick_stop(p))
+        except Interrupted as e:
+            got = e.code
+        expect(got == 143, f"mid-teardown SIGTERM not surfaced after teardown: {got}")
+        groups = [p.g if isinstance(p, Flaky) else p for p in procs]
+        expect(all_reaped(groups), "a process survived SIGTERM / a failed stop mid-teardown")
+        expect(res is None, "teardown result leaked past the deferred signal")
+    # (d) Isolation without signals: a failing stop is reported for that
+    # process only; every other process is still stopped and reaped.
+    with GUARD:
+        procs = []
+        for _ in range(3):
+            spawn_registered(procs, sleeper)
+
+        def fail_middle(p):
+            if p is procs[1]:
+                quick_stop(p)
+                raise RuntimeError("boom")
+            return quick_stop(p)
+
+        res = stop_all(procs, fail_middle)
+        expect([r[0] for r in res] == ["ok", "error", "ok"] and "boom" in str(res[1][1]), f"per-process results {res}")
+        expect(all_reaped(procs), "teardown isolation")
+
+
 def _self_test_as_pending() -> None:
     nodes = [_node("n1"), _node("n2")]
     bound = {"metadata": {"name": "p", "namespace": "ns"}, "spec": {"nodeName": "n2", "containers": []}}
@@ -1367,6 +2332,9 @@ def _self_test_summary() -> None:
     ):
         code, s = summarize(results, interrupted)
         expect(code == want and s["exitCode"] == code and s["ok"] is (code == 0), f"summary {results} {interrupted}: {code} {s}")
+        expect(s["countsForGate"] is False, "a run without audit checks counted for the gate")
+    _, s = summarize([("a", True, ""), (AUDIT_SECONDARY, True, ""), (AUDIT_SHADOW, True, "")], None)
+    expect(s["zeroWrites"] == "verified" and s["countsForGate"] is True, s)
 
 
 def _self_test_kubeconfig_yaml() -> None:
@@ -1472,6 +2440,13 @@ def self_test() -> int:
     _self_test_reports()
     _self_test_audit()
     _self_test_summary()
+    _self_test_decision_time()
+    _self_test_can_i()
+    _self_test_idle()
+    _self_test_zero_writes()
+    _self_test_run_objects()
+    _self_test_pinned_owned_cleanup()
+    _self_test_group_lifecycle()
     _self_test_as_pending()
     _self_test_kubeconfig_yaml()
     _self_test_workdir()
@@ -1496,7 +2471,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--bin-dir", help="dir with release rustkube (+ rustkube-server-single)")
     ap.add_argument("--kubeconfig", help="EXISTING test cluster (requires --confirm-context)")
     ap.add_argument("--confirm-context", help="must equal the kubeconfig's current-context")
-    ap.add_argument("--keep-rbac", action="store_true", help="external mode: keep the RBAC objects")
+    ap.add_argument("--keep-rbac", action="store_true", help="external mode: keep this run's namespace + RBAC objects")
+    ap.add_argument(
+        "--audit-log",
+        help="external mode: the test cluster's API audit log (JSON lines, read locally); "
+        "without it the zero-writes criterion is UNVERIFIED and the run does not count for the gate",
+    )
     ap.add_argument("--kubectl", help="kubectl binary (default: PATH)")
     ap.add_argument("--keep-workdir", action="store_true")
     ap.add_argument("--summary", help="also write the summary JSON line here")
@@ -1512,6 +2492,9 @@ def main(argv: list[str] | None = None) -> int:
         return self_test()
     if not args.bin_dir:
         print(f"{GATE}: --bin-dir is required (or --self-test)", file=sys.stderr)
+        return 2
+    if args.audit_log and not args.kubeconfig:
+        print(f"{GATE}: --audit-log is for external mode (--kubeconfig); the sandbox uses its own server's audit log", file=sys.stderr)
         return 2
     if args.kubeconfig:
         if not args.confirm_context:

@@ -3705,6 +3705,140 @@ mod volume_binding {
         );
     }
 
+    /// A secondary (`rustkube`) core with a read-only shadow of
+    /// `default-scheduler`: the real `VolumeBinding` plugin (`decline` =
+    /// false) or `decline_volume_claims` without it.
+    fn shadow_vcore(decline: bool) -> Core {
+        let opts = SchedulerOptions {
+            scheduler_name: "rustkube".to_owned(),
+            volume_binding: (!decline).then(VolumeBindingOptions::default),
+            decline_volume_claims: decline,
+            shadow: Some(rk_scheduler::ShadowOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        SchedulerCore::new(&opts, FakeClock::new())
+    }
+
+    /// A `local` PV pinned (`kubernetes.io/hostname In [node]`) to `node`,
+    /// pre-bound to a fresh claim `claim`.
+    fn local_pv_claim(
+        vol: &str,
+        node: &str,
+        claim: &str,
+    ) -> (PersistentVolume, PersistentVolumeClaim) {
+        let mut v = pv(vol, "10Gi", "local", "unused");
+        v.spec.persistent_volume_source.csi = None;
+        v.spec.persistent_volume_source.local =
+            Some(Box::new(rk_api_core::core_v1::LocalVolumeSource {
+                path: format!("/mnt/disks/{vol}"),
+                fs_type: None,
+            }));
+        v.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: "kubernetes.io/hostname".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![node.to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        let c = bound(pvc(claim, "5Gi", "local"), &mut v);
+        (v, c)
+    }
+
+    /// Astra R1 (dogfood-scheduler-on-k3s): a pod whose claim is bound to a
+    /// local PV pinned to node A. Node B is far larger and empty (it wins
+    /// every score), yet neither the secondary profile nor the shadow ever
+    /// picks it, and the shadow oracle's bound-PV re-check agrees.
+    #[test]
+    fn local_pv_pinned_to_node_a_is_never_placed_on_node_b() {
+        let mut c = shadow_vcore(false);
+        add_node(&mut c, node("node-a", "2", "4Gi"));
+        add_node(&mut c, node("node-b", "64", "256Gi"));
+        add_class(
+            &mut c,
+            class(
+                "local",
+                "WaitForFirstConsumer",
+                "kubernetes.io/no-provisioner",
+            ),
+        );
+        for (vol, claim) in [("pv-own", "own-c"), ("pv-dflt", "dflt-c")] {
+            let (v, cl) = local_pv_claim(vol, "node-a", claim);
+            add_pv(&mut c, v);
+            add_pvc(&mut c, cl);
+        }
+        // Shadow (default-scheduler pod): picks node-a, oracle-confirmed.
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "d", "100m", "64Mi"), &["dflt-c"]),
+        );
+        let d = c.take_shadow_decisions();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].node.as_deref(), Some("node-a"), "{d:?}");
+        assert_eq!(d[0].verdict, rk_scheduler::ShadowVerdict::Feasible);
+        // Secondary (`rustkube` pod): bound to node-a only.
+        let mut own = with_claims(pod("ns", "r", "100m", "64Mi"), &["own-c"]);
+        own.spec.scheduler_name = "rustkube".to_owned();
+        add_pod(&mut c, own);
+        let req = match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        assert_eq!(req.node, "node-a");
+        // With node-a full, both report unschedulable rather than node-b.
+        let (v, cl) = local_pv_claim("pv-late", "node-a", "late-c");
+        add_pv(&mut c, v);
+        add_pvc(&mut c, cl);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "d-late", "1950m", "64Mi"), &["late-c"]),
+        );
+        let d = c.take_shadow_decisions();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].node, None, "{d:?}");
+        assert_eq!(d[0].verdict.label(), "unschedulable", "{d:?}");
+        let s = c.shadow_stats();
+        assert_eq!((s.feasible, s.infeasible, s.unschedulable), (1, 0, 1));
+    }
+
+    /// `decline_volume_claims` (no `VolumeBinding`): claim pods are never
+    /// placed by kernel-only plugins — own pods are `Unschedulable`, shadowed
+    /// pods `Declined`; claim-less pods are unaffected.
+    #[test]
+    fn decline_mode_never_places_claim_pods() {
+        let mut c = shadow_vcore(true);
+        add_node(&mut c, node("node-a", "2", "4Gi"));
+        add_node(&mut c, node("node-b", "64", "256Gi"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "d", "100m", "64Mi"), &["dflt-c"]),
+        );
+        add_pod(&mut c, pod("ns", "d-plain", "100m", "64Mi"));
+        let d: BTreeMap<_, _> = c
+            .take_shadow_decisions()
+            .into_iter()
+            .map(|d| (d.pod.clone(), d))
+            .collect();
+        assert_eq!(d["ns/d"].node, None);
+        assert_eq!(d["ns/d"].verdict.label(), "declined");
+        assert!(d["ns/d"].verdict.message().contains("VolumeBinding"));
+        assert_eq!(
+            d["ns/d-plain"].verdict,
+            rk_scheduler::ShadowVerdict::Feasible
+        );
+        let mut own = with_claims(pod("ns", "r", "100m", "64Mi"), &["own-c"]);
+        own.spec.scheduler_name = "rustkube".to_owned();
+        add_pod(&mut c, own);
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("VolumeBinding plugin is disabled"), "{msg}");
+        let s = c.shadow_stats();
+        assert_eq!((s.declined, s.feasible, s.infeasible), (1, 1, 0));
+    }
+
     #[test]
     fn wffc_filter_reserve_assumes_and_two_pods_never_share_a_volume() {
         let mut c = vcore();
@@ -4882,6 +5016,67 @@ mod dogfood_shadow {
         // cpu: max(500m + 100m, 100m + 2) + 10m overhead; memory: max(150Mi, 60Mi).
         assert_eq!(r.get("cpu"), Some(&2_110));
         assert_eq!(r.get("memory"), Some(&(150 * 1024 * 1024 * 1000)));
+    }
+
+    /// Astra R1: upstream `NodePorts` (`GetHostPorts`) counts containers and
+    /// RESTARTABLE init containers only — a resident pod's regular init
+    /// container has exited and holds no host port.
+    #[test]
+    fn oracle_ignores_host_ports_of_regular_init_containers() {
+        let n = node("n", "4", "8Gi");
+        let mut init = container("init", "1m", "1Mi");
+        init.ports.push(ContainerPort {
+            container_port: 8080,
+            host_port: 8080,
+            protocol: "TCP".to_owned(),
+            ..ContainerPort::default()
+        });
+        let mut resident = on_node(pod("ns", "resident", "1m", "1Mi"), "n");
+        resident.spec.init_containers = vec![init.clone()];
+        let want = with_host_port(pod("ns", "new", "1m", "1Mi"), 8080);
+        assert!(rk_scheduler::host_ports(&resident).is_empty());
+        assert_eq!(node_admits(&want, &n, &[&resident]), Ok(()));
+        // A sidecar (`restartPolicy: Always`) keeps running: it conflicts.
+        init.restart_policy = Some("Always".to_owned());
+        resident.spec.init_containers = vec![init];
+        assert_eq!(rk_scheduler::host_ports(&resident).len(), 1);
+        let err = node_admits(&want, &n, &[&resident]).unwrap_err();
+        assert!(err.starts_with("NodePorts"), "{err}");
+    }
+
+    /// Every pick carries the picked node's decision-time state (the
+    /// occupancy the oracle evaluated), so the gate never re-checks it
+    /// against a later snapshot.
+    #[test]
+    fn shadow_pick_carries_decision_time_node_state() {
+        let mut c = shadow_core(true);
+        add_node(&mut c, label_node(node("only", "4", "8Gi"), "zone", "a"));
+        add_pod(
+            &mut c,
+            on_node(
+                with_host_port(pod("ns", "resident", "1500m", "64Mi"), 9090),
+                "only",
+            ),
+        );
+        add_pod(&mut c, pod("ns", "d", "100m", "64Mi"));
+        let d = c.take_shadow_decisions();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].verdict, ShadowVerdict::Feasible);
+        let st = d[0].node_state.as_deref().expect("node state on a pick");
+        assert_eq!(st.pods, 1);
+        assert_eq!(st.requested.get("cpu"), Some(&1_500));
+        assert_eq!(st.allocatable.get("cpu"), Some(&4_000));
+        assert_eq!(st.allocatable.get("pods"), Some(&110_000));
+        assert_eq!(
+            st.host_ports,
+            [("TCP".to_owned(), "0.0.0.0".to_owned(), 9090)]
+        );
+        assert_eq!(st.labels.get("zone").map(String::as_str), Some("a"));
+        assert!(!st.unschedulable && st.taints.is_empty());
+        // No pick, no state.
+        add_pod(&mut c, select(pod("ns", "none", "1m", "1Mi"), "zone", "z"));
+        let d = c.take_shadow_decisions();
+        assert!(d[0].node_state.is_none(), "{d:?}");
     }
 
     #[test]

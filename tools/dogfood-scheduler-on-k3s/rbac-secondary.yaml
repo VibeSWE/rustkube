@@ -9,6 +9,16 @@
 # `schedulerName: rustkube` pods; that confinement is enforced by rk-scheduler
 # (shadowed pods never reach a write path) and verified by the gate through the
 # API server audit log.
+#
+# VolumeBinding PreBind (PV `claimRef` / PVC `selected-node` updates for
+# unbound WaitForFirstConsumer claims) is deliberately NOT granted: such a
+# pod's PreBind fails closed (Unreserve + retry, never bound). Claims already
+# bound to a PV need no write.
+#
+# Reference install manifests. The dogfood gate does NOT apply these files:
+# it grants the write rules below only through a namespace-scoped Role in its
+# own per-run fixture namespace, and runs under a unique per-run
+# `--scheduler-name`, so it can never write for any other namespace's pods.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

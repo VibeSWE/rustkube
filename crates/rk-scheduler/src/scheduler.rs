@@ -134,8 +134,18 @@ pub struct SchedulerOptions {
     /// and `storage.k8s.io/v1` `storageclasses` / `csinodes` / `csidrivers` /
     /// `csistoragecapacities` (the scheduler watches all six). `None` (the
     /// default until the single-node server serves `storage.k8s.io`) keeps
-    /// pods with claims schedulable on the kernel plugins alone.
+    /// pods with claims schedulable on the kernel plugins alone, unless
+    /// [`Self::decline_volume_claims`] refuses them.
     pub volume_binding: Option<VolumeBindingOptions>,
+    /// With [`Self::volume_binding`] `None`: reject (`VolumeBinding`
+    /// PreFilter, never placed) every pod that references a
+    /// PersistentVolumeClaim or a generic ephemeral volume, instead of
+    /// scheduling it on the kernel plugins alone — whose pick could violate
+    /// a bound PV's node affinity (e.g. a local PV pinned to another node).
+    /// Shadow decisions for such pods are [`ShadowVerdict::Declined`].
+    /// Ignored while `volume_binding` is `Some`. `false` (the default) keeps
+    /// the historical behavior of `rustkube-server-single`.
+    pub decline_volume_claims: bool,
     /// Read-only shadow mode ([`crate::shadow`]): pending pods of the listed
     /// profiles (default `default-scheduler`) are evaluated against the
     /// snapshot and checked by the independent feasibility oracle, never
@@ -158,6 +168,7 @@ impl Default for SchedulerOptions {
             default_spread: true,
             allowed_node: None,
             volume_binding: None,
+            decline_volume_claims: false,
             shadow: None,
         }
     }
@@ -209,6 +220,54 @@ impl SchedulerOptions {
         }
         Ok(())
     }
+}
+
+/// `true` when `pod` references a PersistentVolumeClaim or a generic
+/// ephemeral volume (upstream `VolumeBinding` PreFilter scope).
+fn has_volume_claims(pod: &Pod) -> bool {
+    pod.spec.volumes.iter().any(|v| {
+        v.volume_source.persistent_volume_claim.is_some() || v.volume_source.ephemeral.is_some()
+    })
+}
+
+/// The `FitError` of a pod declined by
+/// [`SchedulerOptions::decline_volume_claims`].
+#[cold]
+#[inline(never)]
+fn declined_message(nodes: usize) -> String {
+    format!(
+        "0/{nodes} nodes are available: pod has PersistentVolumeClaim volumes but the \
+         VolumeBinding plugin is disabled (storage.k8s.io not served); refusing to place it."
+    )
+}
+
+/// The first claim of `pod` bound to a PV (`spec.volumeName`) whose node
+/// affinity does not admit `node` (`None`: every bound claim admits it;
+/// unbound / unknown claims are the kernel's `VolumeBinding` Filter's).
+fn bound_volume_conflict(v: &VolumeState, pod: &Pod, node: &str) -> Option<String> {
+    let labels = v.node_labels(node);
+    for c in rk_volume_binding::pod_claim_names(pod) {
+        let Some(pvc) = v.binder().pvc(&pod.metadata.namespace, &c.claim) else {
+            continue;
+        };
+        let pv_name = pvc.spec.volume_name.as_str();
+        if pv_name.is_empty() {
+            continue;
+        }
+        let Some(pv) = v.binder().pv(pv_name) else {
+            return Some(format!(
+                "VolumeBinding: claim {}/{} is bound to unknown PV {pv_name:?}",
+                pod.metadata.namespace, c.claim
+            ));
+        };
+        if !rk_volume_binding::pv_node_affinity_matches(pv, &labels, node) {
+            return Some(format!(
+                "VolumeBinding: PV {pv_name:?} (claim {}/{}) node affinity conflict with node {node:?}",
+                pod.metadata.namespace, c.claim
+            ));
+        }
+    }
+    None
 }
 
 /// An invalid [`SchedulerOptions`] value (see [`SchedulerOptions::validate`]).
@@ -408,6 +467,9 @@ pub struct SchedulerCore<K: Clock> {
     confirmed_binds: Vec<(u64, Arc<str>)>,
     /// `VolumeBinding` / `NodeVolumeLimits` state (`None` when disabled).
     volumes: Option<VolumeState>,
+    /// [`SchedulerOptions::decline_volume_claims`] (only with `volumes`
+    /// `None`).
+    decline_claims: bool,
     /// `false` in [`ShadowOptions::shadow_only`] mode: no pod is ours.
     owns_pods: bool,
     /// Read-only shadow evaluation state (`None` when disabled).
@@ -440,6 +502,7 @@ impl<K: Clock> SchedulerCore<K> {
             last_invalid: None,
             confirmed_binds: Vec::new(),
             volumes: options.volume_binding.map(VolumeState::new),
+            decline_claims: options.decline_volume_claims && options.volume_binding.is_none(),
             owns_pods: !options.shadow.as_ref().is_some_and(|s| s.shadow_only),
             shadow: options
                 .shadow
@@ -845,6 +908,9 @@ impl<K: Clock> SchedulerCore<K> {
         let input = self.pod_input(&obj.0);
         let pick = match self.snapshot.compile_pod(&input) {
             Err(e) => Err(ShadowVerdict::Error(e.to_string())),
+            Ok(_) if self.decline_claims && has_volume_claims(&obj.0) => Err(
+                ShadowVerdict::Declined(declined_message(self.snapshot.num_nodes())),
+            ),
             Ok(info) => match self.run_kernel(obj, &info) {
                 Err(message) => Err(ShadowVerdict::Unschedulable(message)),
                 Ok((ScheduleOutcome::Scheduled(res), _)) => {
@@ -866,8 +932,15 @@ impl<K: Clock> SchedulerCore<K> {
                 }
             },
         };
+        // Independent `VolumeBinding` re-check of the pick: every claim
+        // already bound to a PV must admit the picked node (PV node affinity,
+        // e.g. a local PV pinned to one node).
+        let volume_conflict = match (&pick, self.volumes.as_ref()) {
+            (Ok((node, _, _)), Some(v)) => bound_volume_conflict(v, &obj.0, node),
+            _ => None,
+        };
         if let Some(sh) = self.shadow.as_mut() {
-            sh.record(&key, &obj.0, pick);
+            sh.record(&key, &obj.0, pick, volume_conflict);
         }
     }
 
@@ -1212,6 +1285,9 @@ impl<K: Clock> SchedulerCore<K> {
         obj: &Arc<PodObject>,
         info: &Arc<PodInfo>,
     ) -> Result<(ScheduleOutcome, Option<PodVolumes>), String> {
+        if self.decline_claims && has_volume_claims(&obj.0) {
+            return Err(declined_message(self.snapshot.num_nodes()));
+        }
         let claims = match self.volumes.as_ref() {
             // With no nodes the kernel reports `no nodes available` first.
             Some(v) if self.snapshot.num_nodes() > 0 => match v.binder().pod_claims(&obj.0) {

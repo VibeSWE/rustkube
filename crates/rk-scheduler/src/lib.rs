@@ -62,8 +62,8 @@ pub use scheduler::{
     SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
 };
 pub use shadow::{
-    ShadowComparison, ShadowDecision, ShadowOptions, ShadowStats, ShadowVerdict, node_admits,
-    pod_requests, tolerates,
+    ShadowComparison, ShadowDecision, ShadowNodeState, ShadowOptions, ShadowStats, ShadowVerdict,
+    host_ports, node_admits, pod_requests, tolerates,
 };
 pub use translate::{DEFAULT_SCHEDULER_NAME, node_to_input, pod_key, pod_to_input, quantity_milli};
 pub use volume::{

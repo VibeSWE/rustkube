@@ -14,10 +14,12 @@
 #       with fixture Nodes in a private tempdir. Without --bin-dir (or
 #       RK_RELEASE_BIN_DIR) the release binaries are built first.
 #
-#   tools/dogfood-scheduler-on-k3s/run.sh --bin-dir <dir> --kubeconfig <kc> --confirm-context <ctx>
-#       An EXISTING test cluster (e.g. a test-VM K3s). Creates only a fresh
-#       namespace plus the rustkube-system RBAC objects (removed afterwards unless
-#       --keep-rbac). Only with an explicit go-ahead for that cluster.
+#   tools/dogfood-scheduler-on-k3s/run.sh --bin-dir <dir> --kubeconfig <kc> --confirm-context <ctx> [--audit-log <file>]
+#       An EXISTING test cluster (e.g. a test-VM K3s), pinned to <ctx>. Creates
+#       only a fresh run-labelled namespace (rk-sched-dogfood-<id>) plus run-named
+#       RBAC, and deletes only those (by UID + run label) unless --keep-rbac.
+#       Without --audit-log the zero-writes criterion is UNVERIFIED (the run does
+#       not count for the gate). Only with an explicit go-ahead for that cluster.
 #
 # Exit status: 0 pass, 1 fail, 2 usage, 130/143 interrupted (children and the
 # private workdir are torn down first).

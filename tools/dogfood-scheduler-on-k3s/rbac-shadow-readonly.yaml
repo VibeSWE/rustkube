@@ -4,7 +4,13 @@
 # Bindings, no patches, no Events, no Secrets.
 #
 # With `--no-default-spread` the services / replicationcontrollers /
-# replicasets / statefulsets rules may be dropped.
+# replicasets / statefulsets rules may be dropped. The PVC / PV /
+# storage.k8s.io rules feed the VolumeBinding plugin (`--volume-binding on`,
+# the default); with `--volume-binding decline` they may be dropped.
+#
+# Reference install manifests. The dogfood gate does NOT apply these files:
+# it creates per-run, uniquely named, run-labelled copies (fixture namespace,
+# namespace-scoped write Role) and deletes only the objects it created.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -26,6 +32,12 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apps"]
     resources: ["replicasets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "persistentvolumes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
