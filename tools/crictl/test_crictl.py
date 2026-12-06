@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """RustKube Phase-3 build-graph release-gate harness `test-crictl`.
 
-Verifies unmodified upstream `crictl` (`version`, `pods`, `ps`, `logs`, `exec`)
-against a RustKube node running the opt-in delegated `cri:<socket>` backend
+Verifies unmodified upstream `crictl` (`version`, `pods`, `ps`, `logs`, `exec`,
+`images`, `inspect`, `stats`) against a RustKube node running the opt-in delegated `cri:<socket>` backend
 (`crates/rustkube-cri-client`), proves the native `rustkube-rt` runtime exposes
 NO CRI server facade by design, and verifies the documented `rustkube ctl`
 native-runtime inspection equivalent (`pods`, `ps`, `logs`, `exec`).
@@ -16,8 +16,24 @@ Design invariants:
     wrong pod/sandbox UID or label attribution, stale pre-existing containers,
     missing RustKube labels, wrapper-masked non-zero exit codes, symlinked
     sockets or report outputs, and leaked test resources/process groups.
-  - Pinned SHA-256 staging into a private `0700` `(st_dev, st_ino)`-pinned
-    run directory (`O_CREAT|O_EXCL|O_NOFOLLOW`) to eliminate TOCTOU races;
+  - Upstream `cri-tools v1.34.0` `crictl exec` remote non-zero exits are
+    accepted only as a clean CLI failure carrying the remote stdout/stderr
+    payloads plus a diagnostic naming the exact remote exit status.
+  - Strict mode never SKIPs: every probe in `REQUIRED_GATE_CHECKS` (including
+    native `rustkube ctl` logs/exec against a named native target) must PASS,
+    otherwise the verdict is FAIL with a non-zero exit.
+  - SIGINT/SIGTERM during teardown is recorded (never raised out of
+    `finally`); the final `INTERRUPTED` report atomically replaces any prior
+    report and the process exits `130`/`143`.
+  - API test pods carry a unique per-run label recorded BEFORE the create POST;
+    teardown reconciles ambiguous creates by that label and accepts only
+    `404 NotFound` or a different non-empty UID as proof of deletion.
+  - Kubeconfig resolution honors `current-context` (no index-0 guessing).
+  - Process groups that survive SIGKILL stay owned, fail the run, and keep the
+    workdir from being deleted.
+  - Pinned SHA-256 staging into a private `0700` run directory held open by an
+    `O_DIRECTORY|O_NOFOLLOW` descriptor under a verified trusted parent through
+    staged execution and FD-anchored (`unlinkat`) removal;
     `--allow-system-crictl` is rejected in strict release-gate mode.
   - 100% hermetic `--self-test` mode using fake `crictl` and `rustkube`
     executables in a `TMPDIR` sandbox plus a comprehensive mutation-killing
@@ -50,7 +66,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 SCHEMA_VERSION = 1
 GATE_ID = "test-crictl"
@@ -373,6 +389,10 @@ class SignalGuard:
     def cancelled(self) -> bool:
         return self._cancelled_sig is not None
 
+    @property
+    def cancelled_signal(self) -> int | None:
+        return self._cancelled_sig
+
     def install(self) -> None:
         if self._installed:
             return
@@ -397,29 +417,41 @@ class SignalGuard:
             return
         raise Interrupted(f"received signal {signum}")
 
-    def defer(self) -> "_SignalDeferCtx":
-        return _SignalDeferCtx(self)
+    def defer(self, *, reraise: bool = True) -> "_SignalDeferCtx":
+        """Defer SIGINT/SIGTERM for the block. With `reraise=False` (teardown /
+        report publication inside `finally`) a deferred signal is only RECORDED
+        (`cancelled_signal`) and never raised out of the block."""
+        return _SignalDeferCtx(self, reraise=reraise)
 
     def _enter_defer(self) -> None:
         self._deferred += 1
 
-    def _exit_defer(self) -> None:
+    def _exit_defer(self, *, reraise: bool = True) -> None:
         self._deferred = max(0, self._deferred - 1)
         if self._deferred == 0 and self._pending_sig is not None:
             sig = self._pending_sig
             self._pending_sig = None
-            raise Interrupted(f"received deferred signal {sig}")
+            if reraise:
+                raise Interrupted(f"received deferred signal {sig}")
 
 
 class _SignalDeferCtx:
-    def __init__(self, guard: SignalGuard) -> None:
+    def __init__(self, guard: SignalGuard, *, reraise: bool = True) -> None:
         self._guard = guard
+        self._reraise = reraise
 
     def __enter__(self) -> None:
         self._guard._enter_defer()
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
-        self._guard._exit_defer()
+        self._guard._exit_defer(reraise=self._reraise)
+
+
+def exit_code_for_signal(signum: int | None) -> int:
+    """Conventional shell exit status for a cancelling signal (`130` / `143`)."""
+    if signum is None:
+        return 1
+    return 128 + int(signum)
 
 
 @dataclasses.dataclass
@@ -433,12 +465,34 @@ class CmdResult:
 
 
 class ProcessRegistry:
-    """Tracks owned child process groups and terminates them deterministically."""
+    """Tracks owned child process groups and terminates them deterministically.
 
-    def __init__(self, guard: SignalGuard) -> None:
+    Ownership of a process group is only released once the group is VERIFIED
+    gone; a group that survives SIGKILL stays registered (`leaked_pgids`) so the
+    caller's teardown keeps reporting it and refuses to delete the workdir."""
+
+    def __init__(
+        self,
+        guard: SignalGuard,
+        *,
+        liveness: Any = None,
+        kill_wait_s: float = 2.0,
+    ) -> None:
         self._guard = guard
         self._procs: dict[int, subprocess.Popen[Any]] = {}
         self.stopped_pgids: list[int] = []
+        self.leaked_pgids: list[int] = []
+        self._liveness = liveness if liveness is not None else _pgid_has_live_procs
+        self._kill_wait_s = kill_wait_s
+        # Optional pre-exec hook (e.g. `PinnedWorkDir.verify_pinned`) run before
+        # every spawn so staged binaries only execute from the pinned workdir.
+        self.pre_spawn_check: Any = None
+
+    def owned_pgids(self) -> list[int]:
+        return sorted(self._procs)
+
+    def has_owned_live(self) -> bool:
+        return any(self._liveness(pgid) for pgid in list(self._procs))
 
     def spawn(
         self,
@@ -451,6 +505,8 @@ class ProcessRegistry:
         text: bool = True,
     ) -> subprocess.Popen[Any]:
         with self._guard.defer():
+            if self.pre_spawn_check is not None:
+                self.pre_spawn_check()
             proc = subprocess.Popen(
                 argv,
                 env=env,
@@ -474,7 +530,7 @@ class ProcessRegistry:
     ) -> bool:
         """Stop an entire process group (SIGTERM -> wait -> SIGKILL) and verify gone.
         Returns True if the PGID stopped cleanly (or without forced kill when
-        `require_graceful=True`)."""
+        `require_graceful=True`). A PGID that is still alive is NOT unregistered."""
         escalated = False
         try:
             os.killpg(pgid, signal.SIGTERM)
@@ -490,11 +546,11 @@ class ProcessRegistry:
                     proc.wait(timeout=0.05)
                 except subprocess.TimeoutExpired:
                     pass
-            if not _pgid_has_live_procs(pgid):
+            if not self._liveness(pgid):
                 break
             time.sleep(0.05)
 
-        if _pgid_has_live_procs(pgid):
+        if self._liveness(pgid):
             escalated = True
             try:
                 os.killpg(pgid, signal.SIGKILL)
@@ -502,14 +558,14 @@ class ProcessRegistry:
                 pass
             except PermissionError:
                 pass
-            kill_deadline = time.monotonic() + 2.0
+            kill_deadline = time.monotonic() + self._kill_wait_s
             while time.monotonic() < kill_deadline:
                 if proc is not None and proc.poll() is None:
                     try:
                         proc.wait(timeout=0.05)
                     except subprocess.TimeoutExpired:
                         pass
-                if not _pgid_has_live_procs(pgid):
+                if not self._liveness(pgid):
                     break
                 time.sleep(0.05)
 
@@ -519,12 +575,17 @@ class ProcessRegistry:
             except subprocess.TimeoutExpired:
                 pass
 
-        gone = not _pgid_has_live_procs(pgid)
+        gone = not self._liveness(pgid)
+        if not gone:
+            # Retain ownership: never drop a live group from the registry.
+            if pgid not in self.leaked_pgids:
+                self.leaked_pgids.append(pgid)
+            return False
         self._procs.pop(pgid, None)
+        if pgid in self.leaked_pgids:
+            self.leaked_pgids.remove(pgid)
         if pgid not in self.stopped_pgids:
             self.stopped_pgids.append(pgid)
-        if not gone:
-            return False
         if require_graceful and escalated:
             return False
         return True
@@ -547,34 +608,50 @@ class ProcessRegistry:
         cwd: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> CmdResult:
-        """Run a command in its own process group with bounded timeout and PGID cleanup."""
+        """Run a command in its own process group with bounded timeout and PGID cleanup.
+
+        Raises `GateError` when the command's process group cannot be verified
+        gone (ownership is retained for the caller's teardown)."""
         t0 = time.monotonic()
         proc = self.spawn(argv, env=env, cwd=cwd)
         timed_out = False
         stdout = ""
         stderr = ""
+        teardown_failed = False
+        rc = -1
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            self.terminate_pgid(proc.pid, proc, grace_s=1.0)
             try:
-                out_rem, err_rem = proc.communicate(timeout=1.0)
-                stdout = out_rem or ""
-                stderr = err_rem or ""
-            except Exception:
-                pass
-            rc = 124
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if not self.terminate_pgid(proc.pid, proc, grace_s=1.0):
+                    teardown_failed = True
+                try:
+                    out_rem, err_rem = proc.communicate(timeout=1.0)
+                    stdout = out_rem or ""
+                    stderr = err_rem or ""
+                except Exception:
+                    pass
+                rc = 124
         except BaseException:
             self.terminate_pgid(proc.pid, proc, grace_s=1.0)
             raise
         finally:
             # Ensure no stray background grandchild in the same session survives.
-            if _pgid_has_live_procs(proc.pid):
-                self.terminate_pgid(proc.pid, proc, grace_s=1.0)
-            else:
-                self._procs.pop(proc.pid, None)
+            if proc.pid in self._procs:
+                if self._liveness(proc.pid):
+                    if not self.terminate_pgid(proc.pid, proc, grace_s=1.0):
+                        teardown_failed = True
+                else:
+                    self._procs.pop(proc.pid, None)
+                    if proc.pid not in self.stopped_pgids:
+                        self.stopped_pgids.append(proc.pid)
+        if teardown_failed:
+            raise GateError(
+                f"process group {proc.pid} of {argv[0]!r} still alive after SIGKILL "
+                "(ownership retained; teardown failure)"
+            )
         return CmdResult(
             argv=list(argv),
             returncode=rc,
@@ -639,56 +716,198 @@ def path_has_submount(target: Path, mounts: set[bytes]) -> bool:
     return False
 
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _st_id(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def verify_trusted_parent_dir(st: os.stat_result, label: str) -> None:
+    """A workdir parent is trusted iff it is a real directory owned by root or the
+    effective user and is not group/world-writable unless sticky (`/tmp`, `/var/tmp`)."""
+    expect(stat.S_ISDIR(st.st_mode), f"{label} is not a directory")
+    euid = os.geteuid()
+    expect(
+        st.st_uid in (0, euid),
+        f"{label} is owned by uid {st.st_uid} (expected root or euid {euid})",
+    )
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        expect(
+            bool(st.st_mode & stat.S_ISVTX),
+            f"{label} is group/world-writable without the sticky bit",
+        )
+
+
+def _listdir_at(dir_fd: int) -> list[str]:
+    """List a pinned directory through a FRESH `openat(dir_fd, ".")` description:
+    a long-lived descriptor's directory stream may be positioned at EOF or carry
+    a stale snapshot (e.g. btrfs readdir end-index captured at first read)."""
+    lfd = os.open(".", _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+    try:
+        expect_eq(
+            _st_id(os.fstat(lfd)),
+            _st_id(os.fstat(dir_fd)),
+            "directory listing descriptor identity mismatch",
+        )
+        return os.listdir(lfd)
+    finally:
+        os.close(lfd)
+
+
+def _rmtree_at(dir_fd: int, dir_dev: int, label: str) -> None:
+    """FD-anchored recursive deletion: every entry is removed with `unlinkat`
+    relative to the pinned `dir_fd`; subdirectories are opened `O_NOFOLLOW`,
+    identity-checked against their parent entry, recursed, re-verified, and only
+    then `rmdir`-ed. Never follows symlinks, never crosses a mount (`st_dev`)."""
+    for name in _listdir_at(dir_fd):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(name, dir_fd=dir_fd)
+            continue
+        expect(
+            st.st_dev == dir_dev,
+            f"refusing to remove {label}/{name}: mount point (st_dev differs)",
+        )
+        child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        try:
+            expect_eq(
+                _st_id(os.fstat(child_fd)),
+                _st_id(st),
+                f"{label}/{name}: directory entry swapped during removal",
+            )
+            _rmtree_at(child_fd, dir_dev, f"{label}/{name}")
+            st_again = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            expect_eq(
+                _st_id(st_again),
+                _st_id(st),
+                f"{label}/{name}: directory entry swapped before rmdir",
+            )
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=dir_fd)
+
+
 class PinnedWorkDir:
-    """Private `0700` work directory pinned by `(st_dev, st_ino)` for safe removal."""
+    """Private `0700` work directory pinned by an OPEN `O_DIRECTORY|O_NOFOLLOW`
+    descriptor (created via `mkdirat` under a verified trusted parent descriptor).
+
+    Both descriptors stay open from creation, through staged binary execution
+    (`verify_pinned` runs before every spawn), until FD-anchored removal."""
 
     def __init__(self, base_dir: str | None = None, prefix: str = "rkc-") -> None:
         raw_base = base_dir or os.environ.get("TMPDIR") or "/var/tmp"
         real_base = os.path.realpath(raw_base)
-        base_st = os.lstat(real_base)
-        expect(stat.S_ISDIR(base_st.st_mode), f"work base {real_base!r} is not a directory")
         self.base_path = Path(real_base)
-        self.base_id = (base_st.st_dev, base_st.st_ino)
-
-        created: Path | None = None
-        for _ in range(32):
-            candidate = self.base_path / f"{prefix}{secrets.token_hex(4)}"
-            try:
-                os.mkdir(candidate, 0o700)
-                created = candidate
-                break
-            except FileExistsError:
-                continue
-        expect(created is not None, f"failed to create unique workdir under {real_base!r}")
-        if created is None:
-            raise GateError("unreachable: workdir creation failed")
-        self.path = created
-        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            st = os.fstat(fd)
-        finally:
-            os.close(fd)
-        self.dir_id = (st.st_dev, st.st_ino)
+        self.base_fd = os.open(real_base, _DIR_OPEN_FLAGS)
+        self.fd = -1
+        self._sub_fds: dict[str, int] = {}
         self._removed = False
+        try:
+            base_st = os.fstat(self.base_fd)
+            verify_trusted_parent_dir(base_st, f"work base {real_base!r}")
+            expect_eq(
+                _st_id(os.lstat(real_base)),
+                _st_id(base_st),
+                f"work base {real_base!r} identity changed while opening",
+            )
+            self.base_id = _st_id(base_st)
+
+            name: str | None = None
+            for _ in range(32):
+                candidate = f"{prefix}{secrets.token_hex(4)}"
+                try:
+                    os.mkdir(candidate, 0o700, dir_fd=self.base_fd)
+                    name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if name is None:
+                raise GateError(f"failed to create unique workdir under {real_base!r}")
+            self.name = name
+            self.path = self.base_path / name
+            self.fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=self.base_fd)
+            st = os.fstat(self.fd)
+            expect_eq(st.st_uid, os.geteuid(), f"workdir {self.path} owner")
+            expect_eq(stat.S_IMODE(st.st_mode), 0o700, f"workdir {self.path} mode")
+            self.dir_id = _st_id(st)
+        except BaseException:
+            self._close_fds()
+            raise
+
+    def _close_fds(self) -> None:
+        for sub_fd in self._sub_fds.values():
+            try:
+                os.close(sub_fd)
+            except OSError:
+                pass
+        self._sub_fds.clear()
+        for attr in ("fd", "base_fd"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, -1)
+
+    def release(self) -> None:
+        """Close the pinned descriptors WITHOUT deleting (workdir preserved)."""
+        self._close_fds()
+
+    def make_subdir(self, name: str) -> Path:
+        """Create a private `0700` subdirectory via `mkdirat` on the pinned FD and
+        keep it pinned by an open descriptor for later identity verification."""
+        expect("/" not in name and name not in ("", ".", ".."), f"invalid subdir name {name!r}")
+        os.mkdir(name, 0o700, dir_fd=self.fd)
+        self._sub_fds[name] = os.open(name, _DIR_OPEN_FLAGS, dir_fd=self.fd)
+        return self.path / name
+
+    def subdir_fd(self, name: str) -> int:
+        expect(name in self._sub_fds, f"subdir {name!r} is not pinned")
+        return self._sub_fds[name]
 
     def verify_pinned(self) -> None:
-        base_st = os.lstat(self.base_path)
+        """Verify base, workdir, and pinned subdirs still resolve (by path AND by
+        parent-FD entry) to the identities captured at creation."""
+        expect(self.fd >= 0 and self.base_fd >= 0, f"workdir {self.path} descriptor is closed")
         expect_eq(
-            (base_st.st_dev, base_st.st_ino),
+            _st_id(os.fstat(self.base_fd)),
+            self.base_id,
+            f"work base {self.base_path} pinned descriptor identity changed",
+        )
+        expect_eq(
+            _st_id(os.lstat(self.base_path)),
             self.base_id,
             f"work base {self.base_path} identity changed",
+        )
+        entry_st = os.stat(self.name, dir_fd=self.base_fd, follow_symlinks=False)
+        expect(
+            not stat.S_ISLNK(entry_st.st_mode),
+            f"workdir {self.path} replaced by symlink",
+        )
+        expect_eq(
+            _st_id(entry_st),
+            self.dir_id,
+            f"workdir {self.path} (st_dev, st_ino) changed since creation",
         )
         st = os.lstat(self.path)
         expect(not stat.S_ISLNK(st.st_mode), f"workdir {self.path} replaced by symlink")
         expect_eq(
-            (st.st_dev, st.st_ino),
+            _st_id(st),
             self.dir_id,
             f"workdir {self.path} (st_dev, st_ino) changed since creation",
         )
+        for sub, sub_fd in self._sub_fds.items():
+            sub_entry = os.stat(sub, dir_fd=self.fd, follow_symlinks=False)
+            expect_eq(
+                _st_id(sub_entry),
+                _st_id(os.fstat(sub_fd)),
+                f"workdir subdir {self.path / sub} identity changed",
+            )
 
     def cleanup(self, *, mountinfo_path: str = "/proc/self/mountinfo") -> None:
-        if self._removed or not self.path.exists():
-            self._removed = True
+        if self._removed:
             return
         self.verify_pinned()
         if Path(mountinfo_path).exists():
@@ -697,8 +916,17 @@ class PinnedWorkDir:
                 not path_has_submount(self.path, mounts),
                 f"refusing to remove workdir {self.path}: active mount point beneath path",
             )
-        shutil.rmtree(self.path)
+        _rmtree_at(self.fd, self.dir_id[0], str(self.path))
+        # Verify the parent entry still names the pinned directory before rmdir.
+        entry_st = os.stat(self.name, dir_fd=self.base_fd, follow_symlinks=False)
+        expect_eq(
+            _st_id(entry_st),
+            self.dir_id,
+            f"workdir {self.path} entry swapped before final rmdir",
+        )
+        os.rmdir(self.name, dir_fd=self.base_fd)
         self._removed = True
+        self._close_fds()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -718,9 +946,12 @@ def stage_verified_binary(
     expected_sha256: str | None,
     pinned_table: dict[str, str],
     allow_unpinned: bool,
+    dst_dir_fd: int | None = None,
 ) -> StagedBinary:
     """Copy a binary into `dst_dir` (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0700) while
-    computing SHA-256 in one pass to eliminate verify-vs-exec TOCTOU races."""
+    computing SHA-256 in one pass to eliminate verify-vs-exec TOCTOU races.
+    With `dst_dir_fd` the copy is created/unlinked relative to that pinned
+    directory descriptor (`openat`/`unlinkat`) instead of by path."""
     expect(bool(src_path), "binary path is empty")
     if expected_sha256 is not None:
         norm_expected = expected_sha256.strip().lower()
@@ -731,11 +962,24 @@ def stage_verified_binary(
     else:
         norm_expected = None
 
+    expect(
+        "/" not in dst_name and dst_name not in ("", ".", ".."),
+        f"invalid staged binary name {dst_name!r}",
+    )
     real_src = os.path.realpath(src_path)
     src_fd = os.open(real_src, os.O_RDONLY)
     dst_path = dst_dir / dst_name
     dst_fd: int | None = None
     hasher = hashlib.sha256()
+
+    def _unlink_dst() -> None:
+        try:
+            if dst_dir_fd is not None:
+                os.unlink(dst_name, dir_fd=dst_dir_fd)
+            else:
+                dst_path.unlink()
+        except FileNotFoundError:
+            pass
     try:
         st = os.fstat(src_fd)
         expect(
@@ -746,11 +990,11 @@ def stage_verified_binary(
             bool(st.st_mode & 0o111),
             f"binary {src_path!r} is not executable",
         )
-        dst_fd = os.open(
-            dst_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o700,
-        )
+        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        if dst_dir_fd is not None:
+            dst_fd = os.open(dst_name, dst_flags, 0o700, dir_fd=dst_dir_fd)
+        else:
+            dst_fd = os.open(dst_path, dst_flags, 0o700)
         while True:
             chunk = os.read(src_fd, 65536)
             if not chunk:
@@ -769,7 +1013,7 @@ def stage_verified_binary(
                 pass
             dst_fd = None
         try:
-            dst_path.unlink(missing_ok=True)
+            _unlink_dst()
         except OSError:
             pass
         raise
@@ -783,7 +1027,7 @@ def stage_verified_binary(
     pin_source = "unpinned"
     if norm_expected is not None:
         if digest != norm_expected:
-            dst_path.unlink(missing_ok=True)
+            _unlink_dst()
             raise GateError(
                 f"SHA-256 mismatch for {src_path!r}: expected {norm_expected}, got {digest}"
             )
@@ -793,7 +1037,7 @@ def stage_verified_binary(
         verified = True
         pin_source = f"manifest:{pinned_table[digest]}"
     elif not allow_unpinned:
-        dst_path.unlink(missing_ok=True)
+        _unlink_dst()
         raise GateError(
             f"unpinned crictl binary {src_path!r} (sha256={digest}): provide --crictl-sha256 "
             "or a pinned release binary (or --allow-system-crictl with --non-strict)"
@@ -1317,6 +1561,13 @@ def validate_logs_output(
     }
 
 
+def _exec_exit_status_re(code: int) -> re.Pattern[str]:
+    """Matches the remote exit status in an upstream `crictl exec` diagnostic, e.g.
+    `level=fatal msg="execing command in container: command terminated with exit code 42"`
+    (non-TTY logrus) or `FATA[0000] ... command terminated with exit code 42` (TTY)."""
+    return re.compile(rf"\bexit (?:code|status)[ :=]*{int(code)}\b")
+
+
 def validate_exec_results(
     *,
     ok_res: CmdResult,
@@ -1328,8 +1579,22 @@ def validate_exec_results(
     fail_err_marker: str,
     expected_fail_code: int = DEFAULT_EXEC_FAIL_CODE,
     label: str = "crictl exec",
+    allow_upstream_wrapped_exit: bool = False,
 ) -> dict[str, Any]:
-    """Strictly verify exit-code propagation (0 and exact non-zero) and stdout/stderr separation."""
+    """Strictly verify exit-code propagation (0 and non-zero) and stdout/stderr separation.
+
+    Non-zero exit contract:
+      * `exact` (always accepted; REQUIRED for native `rustkube ctl exec`): the
+        remote status is propagated verbatim (`rc == expected_fail_code`) and
+        stderr carries exactly the remote stderr payload.
+      * `upstream-wrapped` (only with `allow_upstream_wrapped_exit=True`, i.e. real
+        upstream `cri-tools v1.34.0` `crictl exec`, which returns the remote
+        `command terminated with exit code N` as a CLI error and `logrus.Fatal`s):
+        a clean non-zero exit (`0 < rc < 124`), stdout exactly the remote stdout
+        payload, the remote stderr payload line present on stderr, AND a
+        diagnostic line naming the exact remote exit status.
+    Exit 0, missing stdout/stderr payloads, stream bleed, and a bare collapsed
+    exit code without a remote-status diagnostic are always rejected."""
     expect_eq(
         ok_res.returncode,
         0,
@@ -1356,32 +1621,51 @@ def validate_exec_results(
         f"{label} (exit 0): stderr payload mismatch",
     )
 
-    expect_eq(
-        fail_res.returncode,
-        expected_fail_code,
-        f"{label} (exit {expected_fail_code}): non-zero exit code not propagated accurately "
-        f"(got {fail_res.returncode}; wrapper masking or exit-code collapse rejected)",
+    fail_ctx = f"{label} (remote exit {expected_fail_code})"
+    expect(
+        fail_res.returncode != 0,
+        f"{fail_ctx}: non-zero exit code not propagated accurately "
+        f"(got rc=0; wrapper masking rejected; stderr={fail_res.stderr!r})",
     )
-    fail_stdout_lines = fail_res.stdout.splitlines()
-    fail_stderr_lines = fail_res.stderr.splitlines()
     expect(
         fail_err_marker not in fail_res.stdout,
-        f"{label} (exit {expected_fail_code}): stderr bled into stdout: {fail_res.stdout!r}",
+        f"{fail_ctx}: stderr bled into stdout: {fail_res.stdout!r}",
     )
     expect(
         fail_out_marker not in fail_res.stderr,
-        f"{label} (exit {expected_fail_code}): stdout bled into stderr: {fail_res.stderr!r}",
+        f"{fail_ctx}: stdout bled into stderr: {fail_res.stderr!r}",
     )
     expect_eq(
-        fail_stdout_lines,
+        fail_res.stdout.splitlines(),
         [fail_out_marker],
-        f"{label} (exit {expected_fail_code}): stdout payload mismatch",
+        f"{fail_ctx}: stdout payload mismatch",
     )
-    expect_eq(
-        fail_stderr_lines,
-        [fail_err_marker],
-        f"{label} (exit {expected_fail_code}): stderr payload mismatch",
+    fail_stderr_lines = fail_res.stderr.splitlines()
+    expect(
+        fail_err_marker in fail_stderr_lines,
+        f"{fail_ctx}: remote stderr payload {fail_err_marker!r} missing from stderr "
+        f"(got {fail_res.stderr!r})",
     )
+
+    if fail_res.returncode == expected_fail_code and fail_stderr_lines == [fail_err_marker]:
+        nonzero_mode = "exact"
+    else:
+        status_re = _exec_exit_status_re(expected_fail_code)
+        diagnostics = [ln for ln in fail_stderr_lines if ln != fail_err_marker]
+        has_status_diag = any(status_re.search(ln) for ln in diagnostics)
+        expect(
+            allow_upstream_wrapped_exit and has_status_diag,
+            f"{fail_ctx}: non-zero exit code not propagated accurately "
+            f"(got rc={fail_res.returncode}, stderr={fail_res.stderr!r}; exit-code collapse "
+            "without a remote exit-status diagnostic rejected)",
+        )
+        expect_clean_failure(
+            fail_res.returncode,
+            f"{fail_ctx} (upstream-wrapped)",
+            fail_res.stdout,
+            fail_res.stderr,
+        )
+        nonzero_mode = "upstream-wrapped"
 
     expect_clean_failure(
         bogus_res.returncode,
@@ -1392,9 +1676,183 @@ def validate_exec_results(
     return {
         "zero_exit_ok": True,
         "nonzero_exit_code": fail_res.returncode,
+        "nonzero_exit_mode": nonzero_mode,
+        "remote_exit_status": expected_fail_code,
         "stdout_stderr_separated": True,
         "bogus_container_rejected": True,
     }
+
+
+def parse_strict_json_single_object(raw: str, context: str) -> dict[str, Any]:
+    """Like `parse_strict_json_object`, but also accepts a JSON array holding exactly
+    ONE object (newer `crictl inspect` releases may emit a list per requested ID)."""
+    stripped = raw.strip()
+    expect(bool(stripped), f"{context}: empty JSON output")
+    if not stripped.startswith("["):
+        return parse_strict_json_object(raw, context)
+    decoder = json.JSONDecoder()
+    try:
+        obj, end_idx = decoder.raw_decode(stripped)
+    except json.JSONDecodeError as exc:
+        raise GateError(f"{context}: invalid/truncated JSON: {exc}") from exc
+    trailing = stripped[end_idx:].strip()
+    expect(not trailing, f"{context}: unexpected trailing data after JSON value: {trailing[:80]!r}")
+    expect(
+        isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict),
+        f"{context}: expected exactly one JSON object, got {obj!r:.120}",
+    )
+    return obj[0]
+
+
+def _uint_field(value: Any, context: str) -> int:
+    """Decode a protojson (u)int64 that may be serialized as a decimal string."""
+    if isinstance(value, bool):
+        raise GateError(f"{context}: must not be bool")
+    if isinstance(value, int):
+        out = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        out = int(value.strip())
+    else:
+        raise GateError(f"{context}: invalid unsigned integer {value!r}")
+    expect(out >= 0, f"{context}: must be >= 0 (got {out})")
+    return out
+
+
+def _normalize_image_ref(ref: str) -> set[str]:
+    """Equivalent spellings of an image reference (`busybox:1.36` ->
+    `docker.io/library/busybox:1.36`) for repoTags matching."""
+    out = {ref}
+    first = ref.split("/", 1)[0]
+    has_registry = "/" in ref and ("." in first or ":" in first or first == "localhost")
+    if not has_registry:
+        if "/" in ref:
+            out.add(f"docker.io/{ref}")
+        else:
+            out.add(f"docker.io/library/{ref}")
+    return out
+
+
+def validate_crictl_images_json(raw: str, container: dict[str, Any]) -> dict[str, Any]:
+    """Validate `crictl images -o json`: non-empty well-formed image list that
+    contains the image backing the verified target container."""
+    doc = parse_strict_json_object(raw, "crictl images -o json")
+    expect("images" in doc, "crictl images -o json: missing top-level 'images' key")
+    images = doc["images"]
+    expect(
+        isinstance(images, list) and len(images) > 0,
+        f"crictl images -o json: 'images' must be a non-empty list (got {images!r:.120})",
+    )
+    for idx, img in enumerate(images):
+        expect(isinstance(img, dict), f"crictl images -o json: images[{idx}] must be an object")
+        expect(
+            isinstance(img.get("id"), str) and bool(img["id"].strip()),
+            f"crictl images -o json: images[{idx}] missing non-empty string 'id'",
+        )
+        for key in ("repoTags", "repoDigests"):
+            val = img.get(key)
+            expect(
+                val is None or (isinstance(val, list) and all(isinstance(v, str) for v in val)),
+                f"crictl images -o json: images[{idx}].{key} must be a list of strings",
+            )
+        if "size" in img:
+            _uint_field(img["size"], f"crictl images -o json: images[{idx}].size")
+
+    image_ref = container.get("imageRef")
+    spec = container.get("image")
+    image_name = spec.get("image") if isinstance(spec, dict) else None
+    wanted_ids = {v for v in (image_ref,) if isinstance(v, str) and v}
+    wanted_tags: set[str] = set()
+    if isinstance(image_name, str) and image_name:
+        wanted_ids.add(image_name)
+        wanted_tags |= _normalize_image_ref(image_name)
+    expect(
+        bool(wanted_ids),
+        "crictl images: target container exposes neither 'imageRef' nor 'image.image'",
+    )
+    hits = []
+    for img in images:
+        tags = set(img.get("repoTags") or [])
+        digests = set(img.get("repoDigests") or [])
+        if img["id"] in wanted_ids or (digests & wanted_ids) or (tags & wanted_tags):
+            hits.append(img)
+    expect(
+        len(hits) >= 1,
+        f"crictl images -o json: image of target container (imageRef={image_ref!r}, "
+        f"image={image_name!r}) not listed",
+    )
+    return {"image_count": len(images), "target_image_id": hits[0]["id"]}
+
+
+def validate_crictl_inspect_json(
+    raw: str, target: ExpectedPod, container_id: str, sandbox_id: str
+) -> dict[str, Any]:
+    """Validate `crictl inspect -o json <id>` status for the attributed container."""
+    doc = parse_strict_json_single_object(raw, "crictl inspect -o json")
+    status = doc.get("status")
+    expect(isinstance(status, dict), "crictl inspect -o json: missing 'status' object")
+    if not isinstance(status, dict):
+        raise GateError("unreachable")
+    expect_eq(status.get("id"), container_id, "crictl inspect: status.id mismatch")
+    meta = status.get("metadata")
+    expect(isinstance(meta, dict), "crictl inspect: missing status.metadata object")
+    if isinstance(meta, dict):
+        expect_eq(meta.get("name"), target.container_name, "crictl inspect: status.metadata.name mismatch")
+    expect_eq(status.get("state"), target.expected_state, "crictl inspect: unexpected status.state")
+    labels = status.get("labels")
+    expect(isinstance(labels, dict), "crictl inspect: missing status.labels object")
+    if isinstance(labels, dict):
+        expect_eq(labels.get(LABEL_POD_UID), target.uid, f"crictl inspect: label {LABEL_POD_UID!r} mismatch")
+        expect_eq(labels.get(LABEL_MANAGED), "true", f"crictl inspect: label {LABEL_MANAGED!r} mismatch")
+    _parse_int_timestamp(status.get("createdAt"), "crictl inspect status")
+    info = doc.get("info")
+    if isinstance(info, dict) and "sandboxID" in info:
+        expect_eq(info.get("sandboxID"), sandbox_id, "crictl inspect: info.sandboxID mismatch")
+    return {"container_id": container_id, "state": status.get("state")}
+
+
+def validate_crictl_stats_json(raw: str, target: ExpectedPod, container_id: str) -> dict[str, Any]:
+    """Validate `crictl stats -o json --id <id>`: exactly one stats entry for the
+    attributed container with live CPU and memory samples."""
+    doc = parse_strict_json_object(raw, "crictl stats -o json")
+    expect("stats" in doc, "crictl stats -o json: missing top-level 'stats' key")
+    entries = doc["stats"]
+    expect(
+        isinstance(entries, list) and len(entries) > 0,
+        f"crictl stats -o json: 'stats' must be a non-empty list (got {entries!r:.120})",
+    )
+    hits = []
+    for idx, ent in enumerate(entries):
+        expect(isinstance(ent, dict), f"crictl stats -o json: stats[{idx}] must be an object")
+        attrs = ent.get("attributes")
+        expect(isinstance(attrs, dict), f"crictl stats -o json: stats[{idx}] missing 'attributes'")
+        if isinstance(attrs, dict) and attrs.get("id") == container_id:
+            hits.append(ent)
+    expect(
+        len(hits) == 1,
+        f"crictl stats -o json: expected exactly 1 stats entry for container {container_id}, found {len(hits)}",
+    )
+    ent = hits[0]
+    attrs = ent["attributes"]
+    meta = attrs.get("metadata")
+    expect(
+        isinstance(meta, dict) and meta.get("name") == target.container_name,
+        f"crictl stats: attributes.metadata.name mismatch (got {meta!r})",
+    )
+    cpu = ent.get("cpu")
+    expect(isinstance(cpu, dict), "crictl stats: missing 'cpu' sample")
+    mem = ent.get("memory")
+    expect(isinstance(mem, dict), "crictl stats: missing 'memory' sample")
+    if not isinstance(cpu, dict) or not isinstance(mem, dict):
+        raise GateError("unreachable")
+    expect(_uint_field(cpu.get("timestamp"), "crictl stats cpu.timestamp") > 0, "crictl stats: cpu.timestamp must be > 0")
+    usage = cpu.get("usageCoreNanoSeconds")
+    expect(isinstance(usage, dict), "crictl stats: missing cpu.usageCoreNanoSeconds")
+    cpu_ns = _uint_field((usage or {}).get("value", 0), "crictl stats cpu.usageCoreNanoSeconds.value")
+    expect(_uint_field(mem.get("timestamp"), "crictl stats memory.timestamp") > 0, "crictl stats: memory.timestamp must be > 0")
+    ws = mem.get("workingSetBytes")
+    expect(isinstance(ws, dict), "crictl stats: missing memory.workingSetBytes")
+    ws_bytes = _uint_field((ws or {}).get("value", 0), "crictl stats memory.workingSetBytes.value")
+    return {"container_id": container_id, "cpu_usage_core_ns": cpu_ns, "memory_working_set_bytes": ws_bytes}
 
 
 def validate_native_no_cri_facade(
@@ -1600,6 +2058,13 @@ def validate_rustkube_ctl_native(
     # 5. Live native-runtime inspection execution (pods/ps/logs/exec) when socket is provided.
     live_native: dict[str, Any] = {"executed": False}
     if native_socket_path is not None:
+        # Never silently skip native logs/exec: a live socket without an attributed
+        # native target is a hard error (run_live records the omission explicitly).
+        expect(
+            native_target is not None,
+            "rustkube ctl native logs/exec verification requires a native target pod "
+            "(--native-pod-name/--native-pod-uid); refusing to skip silently",
+        )
         verify_unix_socket_fs(
             native_socket_path, require_stream=False, label="native runtime socket"
         )
@@ -1774,11 +2239,17 @@ def validate_rustkube_ctl_native(
                 label="rustkube ctl exec",
             )
 
+        expect(
+            bool(matched_native_cid),
+            "rustkube ctl native verification did not attribute a native container",
+        )
         live_native = {
             "executed": True,
             "sandbox_count": len(items),
             "container_count": len(containers),
             "matched_container_id": matched_native_cid,
+            "logs_verified": True,
+            "exec_verified": True,
         }
 
     return {
@@ -1801,6 +2272,14 @@ class CleanupLedger:
     container_ids: list[str] = dataclasses.field(default_factory=list)
     sandbox_ids: list[str] = dataclasses.field(default_factory=list)
     pods: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)  # (ns, name, uid)
+    # (ns, name, run-label value) recorded BEFORE the create POST is sent so an
+    # ambiguous/interrupted create is reconciled by its unique per-run label.
+    pending_pods: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
+
+    def record_pending_pod(self, namespace: str, name: str, run_label: str) -> None:
+        entry = (namespace, name, run_label)
+        if entry not in self.pending_pods:
+            self.pending_pods.append(entry)
 
     def record_container(self, cid: str) -> None:
         if cid and cid not in self.container_ids:
@@ -1923,63 +2402,266 @@ def cleanup_cri_ledger(
     }
 
 
+class _YamlLine:
+    __slots__ = ("indent", "text", "lineno")
+
+    def __init__(self, indent: int, text: str, lineno: int) -> None:
+        self.indent = indent
+        self.text = text
+        self.lineno = lineno
+
+
+def _yaml_strip_comment(text: str) -> str:
+    """Strip a trailing ` #` comment outside quotes."""
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        elif quote == "'" and ch == "'":
+            if i + 1 < len(text) and text[i + 1] == "'":
+                i += 1
+            else:
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                quote = None
+        i += 1
+    return text.rstrip()
+
+
+def _yaml_scalar(raw: str, ctx: str) -> Any:
+    v = raw.strip()
+    if v in ("", "~", "null", "Null", "NULL"):
+        return None
+    if v == "{}":
+        return {}
+    if v == "[]":
+        return []
+    if v.startswith('"'):
+        expect(v.endswith('"') and len(v) >= 2, f"{ctx}: unterminated double-quoted scalar")
+        try:
+            out = json.loads(v)
+        except json.JSONDecodeError as exc:
+            raise GateError(f"{ctx}: unsupported double-quoted scalar: {exc}") from exc
+        expect(isinstance(out, str), f"{ctx}: invalid double-quoted scalar")
+        return out
+    if v.startswith("'"):
+        expect(v.endswith("'") and len(v) >= 2, f"{ctx}: unterminated single-quoted scalar")
+        return v[1:-1].replace("''", "'")
+    expect(
+        v[0] not in "|>&*!{[%@`",
+        f"{ctx}: unsupported YAML construct {v[:16]!r} (block scalars, anchors, tags, flow collections)",
+    )
+    return v
+
+
+def _yaml_split_key(text: str, ctx: str) -> tuple[str, str] | None:
+    """Split `key: value` / `key:`; returns None when `text` is not a mapping entry."""
+    if text.startswith(("'", '"')):
+        q = text[0]
+        end = text.find(q, 1)
+        expect(end > 0, f"{ctx}: unterminated quoted key")
+        key = text[1:end]
+        rest = text[end + 1 :]
+        expect(rest.startswith(":"), f"{ctx}: quoted key not followed by ':'")
+        return key, rest[1:]
+    if text.endswith(":"):
+        return text[:-1].strip(), ""
+    idx = text.find(": ")
+    if idx < 0:
+        return None
+    return text[:idx].strip(), text[idx + 2 :]
+
+
+def _yaml_parse_block(lines: list[_YamlLine], pos: int, indent: int, ctx: str) -> tuple[Any, int]:
+    first = lines[pos]
+    if first.text == "-" or first.text.startswith("- "):
+        seq: list[Any] = []
+        while pos < len(lines) and lines[pos].indent == indent and (
+            lines[pos].text == "-" or lines[pos].text.startswith("- ")
+        ):
+            ln = lines[pos]
+            body = ln.text[1:].lstrip(" ")
+            if not body:
+                pos += 1
+                expect(
+                    pos < len(lines) and lines[pos].indent > indent,
+                    f"{ctx}:{ln.lineno}: empty sequence item",
+                )
+                item, pos = _yaml_parse_block(lines, pos, lines[pos].indent, ctx)
+                seq.append(item)
+                continue
+            child_indent = indent + (len(ln.text) - len(body))
+            if _yaml_split_key(body, f"{ctx}:{ln.lineno}") is not None:
+                lines[pos] = _YamlLine(child_indent, body, ln.lineno)
+                item, pos = _yaml_parse_block(lines, pos, child_indent, ctx)
+            else:
+                item = _yaml_scalar(body, f"{ctx}:{ln.lineno}")
+                pos += 1
+            seq.append(item)
+        return seq, pos
+
+    mapping: dict[str, Any] = {}
+    while pos < len(lines) and lines[pos].indent == indent:
+        ln = lines[pos]
+        lctx = f"{ctx}:{ln.lineno}"
+        expect(
+            not (ln.text == "-" or ln.text.startswith("- ")),
+            f"{lctx}: sequence item where mapping entry expected",
+        )
+        kv = _yaml_split_key(ln.text, lctx)
+        expect(kv is not None, f"{lctx}: expected 'key: value', got {ln.text!r}")
+        if kv is None:
+            raise GateError("unreachable")
+        key, val = kv
+        expect(bool(key), f"{lctx}: empty mapping key")
+        expect(key not in mapping, f"{lctx}: duplicate mapping key {key!r}")
+        pos += 1
+        if val.strip():
+            mapping[key] = _yaml_scalar(val, lctx)
+            continue
+        if pos < len(lines) and (
+            lines[pos].indent > indent
+            or (
+                lines[pos].indent == indent
+                and (lines[pos].text == "-" or lines[pos].text.startswith("- "))
+            )
+        ):
+            mapping[key], pos = _yaml_parse_block(lines, pos, lines[pos].indent, ctx)
+        else:
+            mapping[key] = None
+    expect(
+        pos >= len(lines) or lines[pos].indent < indent,
+        f"{ctx}:{lines[pos].lineno if pos < len(lines) else '?'}: inconsistent indentation",
+    )
+    return mapping, pos
+
+
+def parse_yaml_subset(text: str, ctx: str = "yaml") -> Any:
+    """Fail-closed, pure-stdlib parser for the block-YAML subset used by
+    kubeconfig files (nested mappings, `- ` sequences, plain/quoted scalars).
+    Anything else (anchors, tags, block scalars, flow collections, tabs,
+    multiple documents, duplicate keys) is rejected rather than misread."""
+    lines: list[_YamlLine] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        body = raw.rstrip()
+        if not body.strip() or body.lstrip().startswith("#"):
+            continue
+        if lineno == 1 and body.strip() == "---":
+            continue
+        stripped = body.lstrip(" ")
+        expect(not stripped.startswith("\t"), f"{ctx}:{lineno}: tab indentation is not supported")
+        expect(body.strip() not in ("---", "..."), f"{ctx}:{lineno}: multi-document YAML rejected")
+        text_part = _yaml_strip_comment(stripped)
+        if not text_part:
+            continue
+        lines.append(_YamlLine(len(body) - len(stripped), text_part, lineno))
+    expect(bool(lines), f"{ctx}: empty document")
+    doc, pos = _yaml_parse_block(lines, 0, lines[0].indent, ctx)
+    expect(pos == len(lines), f"{ctx}:{lines[pos].lineno if pos < len(lines) else '?'}: trailing content")
+    return doc
+
+
+_KUBECONFIG_CLUSTER_KEYS = ("server", "certificate-authority", "certificate-authority-data")
+_KUBECONFIG_USER_KEYS = (
+    "client-certificate",
+    "client-certificate-data",
+    "client-key",
+    "client-key-data",
+    "token",
+)
+_KUBECONFIG_FILE_KEYS = ("certificate-authority", "client-certificate", "client-key")
+
+
+def _kubeconfig_named(doc: dict[str, Any], section: str, inner: str, name: str, path: Path) -> dict[str, Any]:
+    entries = doc.get(section)
+    expect(
+        isinstance(entries, list),
+        f"kubeconfig {path}: {section!r} must be a list",
+    )
+    hits = []
+    for idx, ent in enumerate(entries or []):
+        expect(isinstance(ent, dict), f"kubeconfig {path}: {section}[{idx}] must be a mapping")
+        expect(
+            isinstance(ent.get("name"), str) and bool(ent["name"]),
+            f"kubeconfig {path}: {section}[{idx}] missing 'name'",
+        )
+        if ent["name"] == name:
+            hits.append(ent)
+    expect(len(hits) != 0, f"kubeconfig {path}: {section[:-1]} {name!r} not found (unresolved)")
+    expect(len(hits) == 1, f"kubeconfig {path}: {section[:-1]} {name!r} is ambiguous ({len(hits)} entries)")
+    body = hits[0].get(inner)
+    expect(isinstance(body, dict), f"kubeconfig {path}: {section[:-1]} {name!r} missing {inner!r} mapping")
+    return body
+
+
+def resolve_kubeconfig(doc: Any, path: Path) -> dict[str, str]:
+    """Resolve `current-context` -> its context's `cluster` and `user` entries.
+    Missing/empty/ambiguous/unresolved references are rejected (never index 0)."""
+    expect(isinstance(doc, dict), f"kubeconfig {path}: top level must be a mapping")
+    cc = doc.get("current-context")
+    expect(
+        isinstance(cc, str) and bool(cc.strip()),
+        f"kubeconfig {path}: missing/empty 'current-context' (refusing to guess a cluster)",
+    )
+    ctx = _kubeconfig_named(doc, "contexts", "context", cc, path)
+    cluster_name = ctx.get("cluster")
+    user_name = ctx.get("user")
+    expect(
+        isinstance(cluster_name, str) and bool(cluster_name),
+        f"kubeconfig {path}: context {cc!r} missing 'cluster'",
+    )
+    expect(
+        isinstance(user_name, str) and bool(user_name),
+        f"kubeconfig {path}: context {cc!r} missing 'user'",
+    )
+    cluster = _kubeconfig_named(doc, "clusters", "cluster", str(cluster_name), path)
+    user = _kubeconfig_named(doc, "users", "user", str(user_name), path)
+    out: dict[str, str] = {
+        "context": cc,
+        "cluster-name": str(cluster_name),
+        "user-name": str(user_name),
+    }
+    for src, keys in ((cluster, _KUBECONFIG_CLUSTER_KEYS), (user, _KUBECONFIG_USER_KEYS)):
+        for k in keys:
+            v = src.get(k)
+            if v is None:
+                continue
+            expect(isinstance(v, str) and bool(v), f"kubeconfig {path}: {k!r} must be a non-empty string")
+            if k in _KUBECONFIG_FILE_KEYS and not os.path.isabs(str(v)):
+                v = str(path.parent / str(v))
+            out[k] = str(v)
+    expect(
+        "server" in out,
+        f"kubeconfig {path}: cluster {cluster_name!r} missing 'server' URL",
+    )
+    return out
+
+
 def _parse_simple_kubeconfig(path: Path) -> dict[str, str]:
-    """Minimal pure-stdlib kubeconfig parser for single-cluster admin.kubeconfig."""
+    """Pure-stdlib kubeconfig loader (JSON or block-YAML subset) honoring `current-context`."""
     text = path.read_text(encoding="utf-8")
     stripped = text.lstrip()
     if stripped.startswith("{"):
-        doc = json.loads(stripped)
-        cluster = doc["clusters"][0]["cluster"]
-        user = doc["users"][0]["user"]
-        out: dict[str, str] = {"server": str(cluster["server"])}
-        for k in (
-            "certificate-authority",
-            "certificate-authority-data",
-        ):
-            if k in cluster:
-                out[k] = str(cluster[k])
-        for k in (
-            "client-certificate",
-            "client-certificate-data",
-            "client-key",
-            "client-key-data",
-            "token",
-        ):
-            if k in user:
-                out[k] = str(user[k])
-        return out
-
-    # Simple key: value line scan for standard RustKube/k8s single-cluster YAML kubeconfig.
-    wanted = {
-        "server",
-        "certificate-authority",
-        "certificate-authority-data",
-        "client-certificate",
-        "client-certificate-data",
-        "client-key",
-        "client-key-data",
-        "token",
-    }
-    found: dict[str, str] = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or ":" not in s:
-            continue
-        k, v = s.split(":", 1)
-        k = k.strip()
-        if k in wanted and k not in found:
-            val = v.strip().strip('"').strip("'")
-            if val:
-                found[k] = val
-    expect("server" in found, f"kubeconfig {path} missing 'server' URL")
-    return found
+        doc: Any = parse_strict_json_object(stripped, f"kubeconfig {path}")
+    else:
+        doc = parse_yaml_subset(text, f"kubeconfig {path}")
+    return resolve_kubeconfig(doc, path)
 
 
 class MinimalKubeClient:
     """Minimal stdlib HTTPS Kubernetes client for live-mode test pod create/get/delete."""
 
-    def __init__(self, kubeconfig_path: Path, workdir: Path) -> None:
+    def __init__(self, kubeconfig_path: Path, workdir: PinnedWorkDir) -> None:
         cfg = _parse_simple_kubeconfig(kubeconfig_path)
+        self.context = cfg.get("context")
         parsed = urlsplit(cfg["server"])
         expect(
             parsed.scheme == "https" and bool(parsed.hostname),
@@ -2002,19 +2684,26 @@ class MinimalKubeClient:
             ctx.load_verify_locations(cafile=cfg["certificate-authority"])
 
         if "client-certificate-data" in cfg and "client-key-data" in cfg:
-            cert_file = workdir / f"kc-cert-{secrets.token_hex(4)}.pem"
-            key_file = workdir / f"kc-key-{secrets.token_hex(4)}.pem"
-            fd_c = os.open(cert_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd_c, base64.b64decode(cfg["client-certificate-data"]))
-            finally:
-                os.close(fd_c)
-            fd_k = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd_k, base64.b64decode(cfg["client-key-data"]))
-            finally:
-                os.close(fd_k)
-            ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            cert_name = f"kc-cert-{secrets.token_hex(4)}.pem"
+            key_name = f"kc-key-{secrets.token_hex(4)}.pem"
+            excl = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for fname, b64 in (
+                (cert_name, cfg["client-certificate-data"]),
+                (key_name, cfg["client-key-data"]),
+            ):
+                fd_w = os.open(fname, excl, 0o600, dir_fd=workdir.fd)
+                try:
+                    data = base64.b64decode(b64)
+                    view = memoryview(data)
+                    written = 0
+                    while written < len(data):
+                        written += os.write(fd_w, view[written:])
+                finally:
+                    os.close(fd_w)
+            workdir.verify_pinned()
+            ctx.load_cert_chain(
+                certfile=str(workdir.path / cert_name), keyfile=str(workdir.path / key_name)
+            )
         elif "client-certificate" in cfg and "client-key" in cfg:
             ctx.load_cert_chain(
                 certfile=cfg["client-certificate"], keyfile=cfg["client-key"]
@@ -2043,6 +2732,171 @@ class MinimalKubeClient:
             return resp.status, parsed
         finally:
             conn.close()
+
+
+GATE_LABEL = "rustkube.io/gate"
+GATE_RUN_LABEL = "rustkube.io/gate-run"
+
+
+def create_gate_test_pod(
+    client: Any,
+    ledger: CleanupLedger,
+    guard: SignalGuard,
+    *,
+    namespace: str,
+    name: str,
+    run_label: str,
+    pod_spec: dict[str, Any],
+    timeout_s: float,
+    poll_s: float = 0.5,
+) -> dict[str, Any]:
+    """Create the gate test pod and wait for `Running`.
+
+    The unique per-run label is recorded in the ledger BEFORE the POST is sent,
+    and the POST + UID extraction + ledger registration run with signals
+    deferred, so neither SIGTERM nor a failed/garbled response can orphan a pod:
+    teardown reconciles any pending entry by its run label."""
+    labels = pod_spec.get("metadata", {}).get("labels", {})
+    expect_eq(labels.get(GATE_RUN_LABEL), run_label, "test pod spec run label")
+    ledger.record_pending_pod(namespace, name, run_label)
+    with guard.defer():
+        code, created = client.request(
+            "POST", f"/api/v1/namespaces/{namespace}/pods", pod_spec, timeout_s=timeout_s
+        )
+        expect(
+            code in (200, 201),
+            f"failed to create test pod {namespace}/{name}: HTTP {code} {created}",
+        )
+        meta = created.get("metadata") if isinstance(created, dict) else None
+        uid = meta.get("uid") if isinstance(meta, dict) else None
+        expect(
+            isinstance(uid, str) and bool(uid),
+            f"created pod {namespace}/{name} missing metadata.uid",
+        )
+        ledger.record_pod(namespace, name, str(uid))
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        gcode, pod_obj = client.request(
+            "GET", f"/api/v1/namespaces/{namespace}/pods/{name}", timeout_s=timeout_s
+        )
+        if gcode == 200:
+            expect_eq(
+                pod_obj.get("metadata", {}).get("uid"),
+                uid,
+                f"test pod {namespace}/{name} UID changed while waiting",
+            )
+            phase = pod_obj.get("status", {}).get("phase")
+            if phase == "Running":
+                return {"namespace": namespace, "name": name, "uid": uid, "run_label": run_label}
+            if phase in ("Failed", "Succeeded"):
+                raise GateError(f"test pod {namespace}/{name} entered terminal phase {phase}")
+        time.sleep(poll_s)
+    raise GateError(f"timed out waiting for test pod {namespace}/{name} Running")
+
+
+def is_pod_deletion_proven(code: int, doc: Any, uid: str) -> bool:
+    """Proof that pod `uid` is gone: HTTP 404 NotFound, or HTTP 200 for a
+    DIFFERENT pod (valid non-empty `metadata.uid` != `uid`). Anything else
+    (403/500/other Status, missing or identical UID) is NOT proof."""
+    if code == 404:
+        if isinstance(doc, dict) and doc.get("kind") == "Status":
+            return doc.get("reason") in (None, "NotFound") and doc.get("code") in (None, 404)
+        return True
+    if code == 200 and isinstance(doc, dict) and doc.get("kind", "Pod") == "Pod":
+        meta = doc.get("metadata")
+        other = meta.get("uid") if isinstance(meta, dict) else None
+        return isinstance(other, str) and bool(other.strip()) and other != uid
+    return False
+
+
+def teardown_gate_test_pods(
+    client: Any,
+    ledger: CleanupLedger,
+    *,
+    timeout_s: float,
+    verify_timeout_s: float = 15.0,
+    poll_s: float = 0.3,
+) -> tuple[list[str], list[str]]:
+    """Reconcile pending (possibly ambiguous) creates by run label, then delete
+    every owned pod with a UID precondition and require proof of deletion.
+    Returns `(removed_pods, errors)`."""
+    removed: list[str] = []
+    errors: list[str] = []
+
+    for p_ns, p_name, run_label in list(ledger.pending_pods):
+        selector = f"{GATE_RUN_LABEL}={run_label}"
+        try:
+            lcode, ldoc = client.request(
+                "GET",
+                f"/api/v1/namespaces/{p_ns}/pods?labelSelector={quote(selector, safe='')}",
+                timeout_s=timeout_s,
+            )
+        except BaseException as exc:
+            errors.append(f"reconcile list for run label {run_label} in {p_ns} failed: {exc}")
+            continue
+        if lcode != 200 or not isinstance(ldoc, dict):
+            errors.append(f"reconcile list for run label {run_label} in {p_ns} returned HTTP {lcode}")
+            continue
+        items = ldoc.get("items")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            errors.append(f"reconcile list for run label {run_label}: 'items' is not a list")
+            continue
+        for item in items:
+            meta = item.get("metadata") if isinstance(item, dict) else None
+            if not isinstance(meta, dict):
+                continue
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            # Defense in depth: never adopt a pod lacking BOTH ownership labels.
+            if labels.get(GATE_RUN_LABEL) != run_label or labels.get(GATE_LABEL) != GATE_ID:
+                continue
+            uid = meta.get("uid")
+            name = meta.get("name")
+            if isinstance(uid, str) and uid and isinstance(name, str) and name:
+                ledger.record_pod(p_ns, name, uid)
+            else:
+                errors.append(f"reconciled pod for run label {run_label} lacks name/uid: {meta!r:.160}")
+
+    for p_ns, p_name, p_uid in list(ledger.pods):
+        try:
+            dcode, _ = client.request(
+                "DELETE",
+                f"/api/v1/namespaces/{p_ns}/pods/{p_name}",
+                {"gracePeriodSeconds": 0, "preconditions": {"uid": p_uid}},
+                timeout_s=timeout_s,
+            )
+        except BaseException as exc:
+            errors.append(f"DELETE pod {p_ns}/{p_name} (uid={p_uid}) failed: {exc}")
+            dcode = -1
+        if dcode not in (-1, 200, 202, 404, 409):
+            errors.append(f"DELETE pod {p_ns}/{p_name} (uid={p_uid}) returned HTTP {dcode}")
+        last = "no response"
+        gone = False
+        dl = time.monotonic() + verify_timeout_s
+        while True:
+            try:
+                gc, gdoc = client.request(
+                    "GET", f"/api/v1/namespaces/{p_ns}/pods/{p_name}", timeout_s=timeout_s
+                )
+                last = f"HTTP {gc}"
+                if is_pod_deletion_proven(gc, gdoc, p_uid):
+                    gone = True
+                    break
+            except BaseException as exc:
+                last = f"error: {exc}"
+            if time.monotonic() >= dl:
+                break
+            time.sleep(poll_s)
+        if gone:
+            removed.append(f"{p_ns}/{p_name}:{p_uid}")
+        else:
+            errors.append(
+                f"pod {p_ns}/{p_name} (uid={p_uid}) deletion not proven after DELETE "
+                f"(last GET {last}; require 404 NotFound or a different non-empty uid)"
+            )
+    return removed, errors
 
 
 # ---------------------------------------------------------------------------
@@ -2085,6 +2939,30 @@ class LiveConfig:
     timeout_s: float
     env_override: dict[str, str] | None = None
     is_self_test: bool = False
+    # Teardown tuning / hermetic test hooks (live CLI keeps the defaults).
+    teardown_grace_s: float = 3.0
+    kill_wait_s: float = 2.0
+    pgid_liveness_probe: Any = None
+
+
+# Every probe that must PASS for `counts_for_gate=true`. In strict mode a
+# missing/skipped entry is a FAIL (non-zero exit), never a silent SKIP.
+REQUIRED_GATE_CHECKS: tuple[str, ...] = (
+    "policy_and_delegated_endpoint",
+    "crictl_binary_pin_and_stage",
+    "native_no_cri_facade",
+    "crictl_version",
+    "crictl_pods",
+    "crictl_ps",
+    "crictl_logs",
+    "crictl_exec",
+    "crictl_images",
+    "crictl_inspect",
+    "crictl_stats",
+    "rustkube_ctl_native_inspection",
+    "rustkube_ctl_native_logs_exec",
+    "deterministic_cleanup",
+)
 
 
 def _probe_binary_metadata(
@@ -2144,13 +3022,39 @@ def _baseline_cri_ids(
     return sb_ids, c_ids
 
 
+def _incomplete_report(cfg: LiveConfig, started_at: str) -> dict[str, Any]:
+    """Placeholder published before any probe runs, so a stale prior `PASS`
+    report can never survive a crashed/killed run."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "gate": GATE_ID,
+        "mode": "self-test-live" if cfg.is_self_test else "live",
+        "strict_release_gate": cfg.strict_release_gate,
+        "verdict": "INCOMPLETE",
+        "counts_for_gate": False,
+        "gate_ineligible_reasons": ["run-incomplete"],
+        "fatal_error": None,
+        "started_at": started_at,
+        "finished_at": None,
+        "checks": [],
+    }
+
+
 def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
-    """Execute the `test-crictl` release gate and return `(exit_code, report)`."""
+    """Execute the `test-crictl` release gate and return `(exit_code, report)`.
+
+    Exit codes: `0` PASS, `1` FAIL, `128+signum` (`130` SIGINT / `143` SIGTERM)
+    INTERRUPTED. Teardown and report publication run with signals deferred
+    WITHOUT re-raising, so a signal during cleanup is recorded, the final
+    `INTERRUPTED` report atomically replaces any earlier report, and the
+    function still returns normally."""
     started_at = utc_now_iso()
     t_start = time.monotonic()
     guard = SignalGuard()
     guard.install()
-    registry = ProcessRegistry(guard)
+    registry = ProcessRegistry(
+        guard, liveness=cfg.pgid_liveness_probe, kill_wait_s=cfg.kill_wait_s
+    )
     ledger = CleanupLedger()
 
     checks: list[dict[str, Any]] = []
@@ -2172,14 +3076,17 @@ def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
         "removed_sandboxes": [],
         "removed_pods": [],
         "stopped_pgids": [],
+        "leaked_pgids": [],
+        "preserved_workdir": None,
         "errors": [],
     }
 
     workdir: PinnedWorkDir | None = None
     staged_crictl: StagedBinary | None = None
     kube_client: MinimalKubeClient | None = None
-    cancelled = False
     fatal_error: str | None = None
+    body_exc: BaseException | None = None
+    shielded = False
 
     def record_check(name: str, fn: Any) -> Any:
         c_t0 = time.monotonic()
@@ -2215,517 +3122,477 @@ def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
             )
             raise
 
-    try:
-        workdir = PinnedWorkDir(base_dir=cfg.work_dir, prefix="rkc-")
-        cri_stage_dir = workdir.path / "cri-bin"
-        ctl_stage_dir = workdir.path / "ctl-bin"
-        os.mkdir(cri_stage_dir, 0o700)
-        os.mkdir(ctl_stage_dir, 0o700)
-
-        # 1. Strict release-gate policy + delegated CRI endpoint refusal check.
-        def check_policy_and_endpoint() -> dict[str, Any]:
-            if cfg.allow_system_crictl:
-                if cfg.strict_release_gate:
-                    raise GateError(
-                        "--allow-system-crictl is rejected in strict release-gate mode; "
-                        "provide --crictl-bin with pinned --crictl-sha256"
-                    )
-                gate_ineligible_reasons.append("allow-system-crictl-unpinned")
-
-            expect(
-                bool(cfg.runtime_endpoint),
-                "refusing to run against native-only runtime: delegated "
-                "--runtime-endpoint unix:///... (`cri:<socket>`) is required "
-                "(the native rustkube-rt runtime has no CRI server facade by design)",
-            )
-            socket_path = parse_runtime_endpoint_url(cfg.runtime_endpoint or "")
-
-            expected_remote_handler: str | None = None
-            if cfg.cri_handler_spec:
-                hs = parse_handler_spec(cfg.cri_handler_spec)
-                expect_eq(
-                    hs.endpoint.socket_path,
-                    socket_path,
-                    f"--cri-handler-spec socket {hs.endpoint.socket_path!r} disagrees with "
-                    f"--runtime-endpoint {cfg.runtime_endpoint!r}",
-                )
-                if hs.endpoint.remote_handler:
-                    expected_remote_handler = hs.endpoint.remote_handler
-
-            if cfg.native_runtime_socket:
-                native_canon = os.path.realpath(cfg.native_runtime_socket)
-                expect(
-                    socket_path != native_canon and socket_path != cfg.native_runtime_socket,
-                    f"refusing delegated check: --runtime-endpoint {cfg.runtime_endpoint!r} "
-                    f"points to native runtime socket {cfg.native_runtime_socket!r}",
-                )
-
-            sock_kind = verify_unix_socket_fs(
-                socket_path, require_stream=True, label="delegated CRI socket"
-            )
-            return {
-                "socket_path": socket_path,
-                "socket_type": sock_kind,
-                "expected_remote_handler": expected_remote_handler,
-            }
-
-        ep_info = record_check("policy_and_delegated_endpoint", check_policy_and_endpoint)
-
-        # 2. Stage & SHA-256-verify `crictl` binary (zero TOCTOU).
-        def check_stage_crictl() -> dict[str, Any]:
-            nonlocal staged_crictl
-            src = cfg.crictl_bin
-            if not src:
-                if cfg.allow_system_crictl and not cfg.strict_release_gate:
-                    src = shutil.which("crictl")
-                    expect(
-                        bool(src),
-                        "--allow-system-crictl requested but `crictl` not found in PATH",
-                    )
-                else:
-                    raise GateError(
-                        "missing --crictl-bin (and --allow-system-crictl is disallowed in strict mode)"
-                    )
-            staged = stage_verified_binary(
-                src or "",
-                cri_stage_dir,
-                "crictl",
-                expected_sha256=cfg.crictl_sha256,
-                pinned_table=PINNED_CRICTL_SHA256,
-                allow_unpinned=cfg.allow_system_crictl and not cfg.strict_release_gate,
-            )
-            staged_crictl = staged
-            crictl_meta["source_path"] = staged.source_path
-            crictl_meta["staged_path"] = staged.staged_path
-            crictl_meta["sha256"] = staged.sha256
-            crictl_meta["sha256_verified"] = staged.sha256_verified
-            crictl_meta["pin_source"] = staged.pin_source
-            if not staged.sha256_verified:
-                gate_ineligible_reasons.append("crictl-sha256-unverified")
-            return {
-                "sha256": staged.sha256,
-                "sha256_verified": staged.sha256_verified,
-                "pin_source": staged.pin_source,
-            }
-
-        record_check("crictl_binary_pin_and_stage", check_stage_crictl)
-        if staged_crictl is None:
-            raise GateError("unreachable: crictl binary not staged")
-        crictl_exec = staged_crictl.staged_path
-        runtime_ep = cfg.runtime_endpoint or ""
-
-        # Optional binary metadata verification for `--server-single-bin` / `--kubelet-bin`.
-        if cfg.server_single_bin:
-            binaries_meta["server_single"] = record_check(
-                "server_single_bin_probe",
-                lambda: _probe_binary_metadata(
-                    cfg.server_single_bin or "",
-                    "--server-single-bin",
-                    registry,
-                    cfg.timeout_s,
-                ),
-            )
-        if cfg.kubelet_bin:
-            binaries_meta["kubelet"] = record_check(
-                "kubelet_bin_probe",
-                lambda: _probe_binary_metadata(
-                    cfg.kubelet_bin or "",
-                    "--kubelet-bin",
-                    registry,
-                    cfg.timeout_s,
-                ),
-            )
-
-        # 3. Explicit negative check: native `rustkube-rt` exposes NO CRI server facade.
-        if cfg.native_runtime_socket:
-            record_check(
-                "native_no_cri_facade",
-                lambda: validate_native_no_cri_facade(
-                    crictl_exec,
-                    cfg.native_runtime_socket or "",
-                    registry,
-                    env=cfg.env_override,
-                    timeout_s=cfg.timeout_s,
-                ),
-            )
-        else:
-            gate_ineligible_reasons.append("native-no-cri-facade-not-exercised")
+    def skip_required(name: str, reason_code: str, detail: str) -> None:
+        """A required probe could not run: FAIL in strict mode, SKIP otherwise."""
+        gate_ineligible_reasons.append(reason_code)
+        if cfg.strict_release_gate:
             checks.append(
                 {
-                    "name": "native_no_cri_facade",
-                    "status": "SKIP",
-                    "detail": "--native-runtime-socket not provided",
+                    "name": name,
+                    "status": "FAIL",
+                    "detail": f"required probe skipped in strict release-gate mode: {detail}",
                     "duration_s": 0.0,
                 }
             )
+        else:
+            checks.append({"name": name, "status": "SKIP", "detail": detail, "duration_s": 0.0})
 
-        # 4. `crictl version` check (strict CRI v1).
-        def check_version() -> dict[str, str]:
-            res = registry.run(
-                [crictl_exec, "--runtime-endpoint", runtime_ep, "version"],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                res.returncode,
-                0,
-                f"crictl version failed (rc={res.returncode}, stderr={res.stderr!r})",
-            )
-            parsed = parse_crictl_version(res.stdout)
-            crictl_meta["version"] = parsed
-            return parsed
+    try:
+        try:
+            if cfg.report_json:
+                # Invalidate any earlier report (e.g. a stale PASS) up front.
+                write_report_atomic(Path(cfg.report_json), _incomplete_report(cfg, started_at))
 
-        record_check("crictl_version", check_version)
+            workdir = PinnedWorkDir(base_dir=cfg.work_dir, prefix="rkc-")
+            registry.pre_spawn_check = workdir.verify_pinned
+            cri_stage_dir = workdir.make_subdir("cri-bin")
+            ctl_stage_dir = workdir.make_subdir("ctl-bin")
 
-        # 5. Prepare target pod identity (either via live Kubernetes API create or explicit UID).
-        baseline_sbs = set(cfg.baseline_sandbox_ids)
-        baseline_cs = set(cfg.baseline_container_ids)
-        pod_name = cfg.pod_name
-        pod_ns = cfg.pod_namespace
-        pod_uid = cfg.pod_uid
+            # 1. Strict release-gate policy + delegated CRI endpoint refusal check.
+            def check_policy_and_endpoint() -> dict[str, Any]:
+                if cfg.allow_system_crictl:
+                    if cfg.strict_release_gate:
+                        raise GateError(
+                            "--allow-system-crictl is rejected in strict release-gate mode; "
+                            "provide --crictl-bin with pinned --crictl-sha256"
+                        )
+                    gate_ineligible_reasons.append("allow-system-crictl-unpinned")
 
-        if cfg.kubeconfig:
-            kube_client = MinimalKubeClient(Path(cfg.kubeconfig), workdir.path)
-            b_sb, b_c = _baseline_cri_ids(
-                crictl_exec,
-                runtime_ep,
-                registry,
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            baseline_sbs.update(b_sb)
-            baseline_cs.update(b_c)
-
-            run_suffix = secrets.token_hex(4)
-            pod_name = pod_name or f"rk-crictl-gate-{run_suffix}"
-            log_script = "; ".join(
-                f"printf '%s\\n' '{ln}'{(' >&2' if 'stderr' in ln else '')}"
-                for ln in cfg.expected_log_lines
-            )
-            pod_spec: dict[str, Any] = {
-                "apiVersion": "v1",
-                "kind": "Pod",
-                "metadata": {
-                    "name": pod_name,
-                    "namespace": pod_ns,
-                    "labels": {"rustkube.io/gate": GATE_ID, "rustkube.io/gate-run": run_suffix},
-                },
-                "spec": {
-                    "restartPolicy": "Never",
-                    "containers": [
-                        {
-                            "name": cfg.container_name,
-                            "image": cfg.test_image,
-                            "command": ["sh", "-c", f"{log_script}; exec sleep 300"],
-                        }
-                    ],
-                },
-            }
-            if cfg.runtime_class:
-                pod_spec["spec"]["runtimeClassName"] = cfg.runtime_class
-
-            def create_api_pod() -> dict[str, Any]:
-                nonlocal pod_uid
-                if kube_client is None:
-                    raise GateError("kube client missing")
-                code, created = kube_client.request(
-                    "POST", f"/api/v1/namespaces/{pod_ns}/pods", pod_spec, timeout_s=cfg.timeout_s
-                )
                 expect(
-                    code in (200, 201),
-                    f"failed to create test pod {pod_ns}/{pod_name}: HTTP {code} {created}",
+                    bool(cfg.runtime_endpoint),
+                    "refusing to run against native-only runtime: delegated "
+                    "--runtime-endpoint unix:///... (`cri:<socket>`) is required "
+                    "(the native rustkube-rt runtime has no CRI server facade by design)",
                 )
-                uid = str(created.get("metadata", {}).get("uid", ""))
-                expect(bool(uid), f"created pod {pod_ns}/{pod_name} missing metadata.uid")
-                pod_uid = uid
-                ledger.record_pod(pod_ns, pod_name or "", uid)
+                socket_path = parse_runtime_endpoint_url(cfg.runtime_endpoint or "")
 
-                # Wait for pod phase Running.
-                deadline = time.monotonic() + cfg.timeout_s
-                while time.monotonic() < deadline:
-                    gcode, pod_obj = kube_client.request(
-                        "GET",
-                        f"/api/v1/namespaces/{pod_ns}/pods/{pod_name}",
+                expected_remote_handler: str | None = None
+                if cfg.cri_handler_spec:
+                    hs = parse_handler_spec(cfg.cri_handler_spec)
+                    expect_eq(
+                        hs.endpoint.socket_path,
+                        socket_path,
+                        f"--cri-handler-spec socket {hs.endpoint.socket_path!r} disagrees with "
+                        f"--runtime-endpoint {cfg.runtime_endpoint!r}",
+                    )
+                    if hs.endpoint.remote_handler:
+                        expected_remote_handler = hs.endpoint.remote_handler
+
+                if cfg.native_runtime_socket:
+                    native_canon = os.path.realpath(cfg.native_runtime_socket)
+                    expect(
+                        socket_path != native_canon and socket_path != cfg.native_runtime_socket,
+                        f"refusing delegated check: --runtime-endpoint {cfg.runtime_endpoint!r} "
+                        f"points to native runtime socket {cfg.native_runtime_socket!r}",
+                    )
+
+                sock_kind = verify_unix_socket_fs(
+                    socket_path, require_stream=True, label="delegated CRI socket"
+                )
+                return {
+                    "socket_path": socket_path,
+                    "socket_type": sock_kind,
+                    "expected_remote_handler": expected_remote_handler,
+                }
+
+            ep_info = record_check("policy_and_delegated_endpoint", check_policy_and_endpoint)
+
+            # 2. Stage & SHA-256-verify `crictl` binary (zero TOCTOU, FD-anchored).
+            def check_stage_crictl() -> dict[str, Any]:
+                nonlocal staged_crictl
+                src = cfg.crictl_bin
+                if not src:
+                    if cfg.allow_system_crictl and not cfg.strict_release_gate:
+                        src = shutil.which("crictl")
+                        expect(
+                            bool(src),
+                            "--allow-system-crictl requested but `crictl` not found in PATH",
+                        )
+                    else:
+                        raise GateError(
+                            "missing --crictl-bin (and --allow-system-crictl is disallowed in strict mode)"
+                        )
+                staged = stage_verified_binary(
+                    src or "",
+                    cri_stage_dir,
+                    "crictl",
+                    expected_sha256=cfg.crictl_sha256,
+                    pinned_table=PINNED_CRICTL_SHA256,
+                    allow_unpinned=cfg.allow_system_crictl and not cfg.strict_release_gate,
+                    dst_dir_fd=workdir.subdir_fd("cri-bin") if workdir is not None else None,
+                )
+                staged_crictl = staged
+                crictl_meta["source_path"] = staged.source_path
+                crictl_meta["staged_path"] = staged.staged_path
+                crictl_meta["sha256"] = staged.sha256
+                crictl_meta["sha256_verified"] = staged.sha256_verified
+                crictl_meta["pin_source"] = staged.pin_source
+                if not staged.sha256_verified:
+                    gate_ineligible_reasons.append("crictl-sha256-unverified")
+                return {
+                    "sha256": staged.sha256,
+                    "sha256_verified": staged.sha256_verified,
+                    "pin_source": staged.pin_source,
+                }
+
+            record_check("crictl_binary_pin_and_stage", check_stage_crictl)
+            if staged_crictl is None:
+                raise GateError("unreachable: crictl binary not staged")
+            crictl_exec = staged_crictl.staged_path
+            runtime_ep = cfg.runtime_endpoint or ""
+            env = cfg.env_override
+
+            def crictl(*args: str) -> CmdResult:
+                return registry.run(
+                    [crictl_exec, "--runtime-endpoint", runtime_ep, *args],
+                    env=env,
+                    timeout_s=cfg.timeout_s,
+                )
+
+            # Optional binary metadata verification for `--server-single-bin` / `--kubelet-bin`.
+            if cfg.server_single_bin:
+                binaries_meta["server_single"] = record_check(
+                    "server_single_bin_probe",
+                    lambda: _probe_binary_metadata(
+                        cfg.server_single_bin or "",
+                        "--server-single-bin",
+                        registry,
+                        cfg.timeout_s,
+                    ),
+                )
+            if cfg.kubelet_bin:
+                binaries_meta["kubelet"] = record_check(
+                    "kubelet_bin_probe",
+                    lambda: _probe_binary_metadata(
+                        cfg.kubelet_bin or "",
+                        "--kubelet-bin",
+                        registry,
+                        cfg.timeout_s,
+                    ),
+                )
+
+            # 3. Explicit negative check: native `rustkube-rt` exposes NO CRI server facade.
+            if cfg.native_runtime_socket:
+                record_check(
+                    "native_no_cri_facade",
+                    lambda: validate_native_no_cri_facade(
+                        crictl_exec,
+                        cfg.native_runtime_socket or "",
+                        registry,
+                        env=env,
+                        timeout_s=cfg.timeout_s,
+                    ),
+                )
+            else:
+                skip_required(
+                    "native_no_cri_facade",
+                    "native-no-cri-facade-not-exercised",
+                    "--native-runtime-socket not provided",
+                )
+
+            # 4. `crictl version` check (strict CRI v1).
+            def check_version() -> dict[str, str]:
+                res = crictl("version")
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl version failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                parsed = parse_crictl_version(res.stdout)
+                crictl_meta["version"] = parsed
+                return parsed
+
+            record_check("crictl_version", check_version)
+
+            # 5. Prepare target pod identity (either via live Kubernetes API create or explicit UID).
+            baseline_sbs = set(cfg.baseline_sandbox_ids)
+            baseline_cs = set(cfg.baseline_container_ids)
+            pod_name = cfg.pod_name
+            pod_ns = cfg.pod_namespace
+            pod_uid = cfg.pod_uid
+
+            if cfg.kubeconfig:
+                kube_client = MinimalKubeClient(Path(cfg.kubeconfig), workdir)
+                b_sb, b_c = _baseline_cri_ids(
+                    crictl_exec,
+                    runtime_ep,
+                    registry,
+                    env=env,
+                    timeout_s=cfg.timeout_s,
+                )
+                baseline_sbs.update(b_sb)
+                baseline_cs.update(b_c)
+
+                run_label = secrets.token_hex(8)
+                pod_name = pod_name or f"rk-crictl-gate-{run_label}"
+                log_script = "; ".join(
+                    f"printf '%s\\n' '{ln}'{(' >&2' if 'stderr' in ln else '')}"
+                    for ln in cfg.expected_log_lines
+                )
+                pod_spec: dict[str, Any] = {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": pod_name,
+                        "namespace": pod_ns,
+                        "labels": {GATE_LABEL: GATE_ID, GATE_RUN_LABEL: run_label},
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [
+                            {
+                                "name": cfg.container_name,
+                                "image": cfg.test_image,
+                                "command": ["sh", "-c", f"{log_script}; exec sleep 300"],
+                            }
+                        ],
+                    },
+                }
+                if cfg.runtime_class:
+                    pod_spec["spec"]["runtimeClassName"] = cfg.runtime_class
+
+                def create_api_pod() -> dict[str, Any]:
+                    nonlocal pod_uid
+                    if kube_client is None:
+                        raise GateError("kube client missing")
+                    res = create_gate_test_pod(
+                        kube_client,
+                        ledger,
+                        guard,
+                        namespace=pod_ns,
+                        name=pod_name or "",
+                        run_label=run_label,
+                        pod_spec=pod_spec,
                         timeout_s=cfg.timeout_s,
                     )
-                    if gcode == 200:
-                        phase = pod_obj.get("status", {}).get("phase")
-                        if phase == "Running":
-                            return {"namespace": pod_ns, "name": pod_name, "uid": uid}
-                        if phase in ("Failed", "Succeeded"):
-                            raise GateError(
-                                f"test pod {pod_ns}/{pod_name} entered terminal phase {phase}"
-                            )
-                    time.sleep(0.5)
-                raise GateError(f"timed out waiting for test pod {pod_ns}/{pod_name} Running")
+                    pod_uid = str(res["uid"])
+                    return res
 
-            record_check("create_delegated_test_pod", create_api_pod)
+                record_check("create_delegated_test_pod", create_api_pod)
 
-        expect(
-            bool(pod_name) and bool(pod_uid),
-            "target pod identity (--pod-name and --pod-uid, or --kubeconfig) is required; "
-            "refusing to guess or match arbitrary pre-existing pods",
-        )
-        target = ExpectedPod(
-            name=pod_name or "",
-            namespace=pod_ns,
-            uid=pod_uid or "",
-            container_name=cfg.container_name,
-            kubelet_container_id=cfg.kubelet_container_id,
-            expected_runtime_handler=ep_info.get("expected_remote_handler"),
-        )
+            expect(
+                bool(pod_name) and bool(pod_uid),
+                "target pod identity (--pod-name and --pod-uid, or --kubeconfig) is required; "
+                "refusing to guess or match arbitrary pre-existing pods",
+            )
+            target = ExpectedPod(
+                name=pod_name or "",
+                namespace=pod_ns,
+                uid=pod_uid or "",
+                container_name=cfg.container_name,
+                kubelet_container_id=cfg.kubelet_container_id,
+                expected_runtime_handler=ep_info.get("expected_remote_handler"),
+            )
 
-        # 6. `crictl pods -o json` check.
-        def check_pods() -> dict[str, Any]:
-            res = registry.run(
-                [crictl_exec, "--runtime-endpoint", runtime_ep, "pods", "-o", "json"],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                res.returncode,
-                0,
-                f"crictl pods -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
-            )
-            sb = validate_crictl_pods_json(
-                res.stdout, target, baseline_sandbox_ids=baseline_sbs
-            )
-            if cfg.cleanup_target_cri:
-                ledger.record_sandbox(str(sb["id"]))
-            return {
-                "sandbox_id": sb["id"],
-                "state": sb["state"],
-                "pod_uid": target.uid,
-            }
+            # 6. `crictl pods -o json` check.
+            def check_pods() -> dict[str, Any]:
+                res = crictl("pods", "-o", "json")
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl pods -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                sb = validate_crictl_pods_json(
+                    res.stdout, target, baseline_sandbox_ids=baseline_sbs
+                )
+                if cfg.cleanup_target_cri:
+                    ledger.record_sandbox(str(sb["id"]))
+                return {
+                    "sandbox_id": sb["id"],
+                    "state": sb["state"],
+                    "pod_uid": target.uid,
+                }
 
-        sb_info = record_check("crictl_pods", check_pods)
-        sandbox_id = str(sb_info["sandbox_id"])
+            sb_info = record_check("crictl_pods", check_pods)
+            sandbox_id = str(sb_info["sandbox_id"])
 
-        # 7. `crictl ps -a -o json` + pod-scoped `crictl ps --pod <id> -a -o json`.
-        def check_ps() -> dict[str, Any]:
-            res = registry.run(
-                [crictl_exec, "--runtime-endpoint", runtime_ep, "ps", "-a", "-o", "json"],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                res.returncode,
-                0,
-                f"crictl ps -a -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
-            )
-            c = validate_crictl_ps_json(
-                res.stdout,
-                target,
-                sandbox_id,
-                baseline_container_ids=baseline_cs,
-                pod_scoped=False,
-            )
-            cid = str(c["id"])
-            if cfg.cleanup_target_cri:
-                ledger.record_container(cid)
+            # 7. `crictl ps -a -o json` + pod-scoped `crictl ps --pod <id> -a -o json`.
+            target_container: dict[str, Any] = {}
 
-            # Cross-check pod-filtered listing does not leak foreign sandbox containers.
-            scoped_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "ps",
-                    "--pod",
+            def check_ps() -> dict[str, Any]:
+                res = crictl("ps", "-a", "-o", "json")
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl ps -a -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                c = validate_crictl_ps_json(
+                    res.stdout,
+                    target,
                     sandbox_id,
-                    "-a",
-                    "-o",
-                    "json",
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                scoped_res.returncode,
-                0,
-                f"crictl ps --pod {sandbox_id} -a -o json failed (rc={scoped_res.returncode})",
-            )
-            c_scoped = validate_crictl_ps_json(
-                scoped_res.stdout,
-                target,
-                sandbox_id,
-                baseline_container_ids=baseline_cs,
-                pod_scoped=True,
-            )
-            expect_eq(
-                c_scoped["id"],
-                cid,
-                "crictl ps --pod returned a different container ID than ps -a",
-            )
-            return {
-                "container_id": cid,
-                "sandbox_id": sandbox_id,
-                "state": c["state"],
-                "kubelet_container_id": c["labels"][LABEL_CONTAINER_ID],
-            }
+                    baseline_container_ids=baseline_cs,
+                    pod_scoped=False,
+                )
+                cid = str(c["id"])
+                if cfg.cleanup_target_cri:
+                    ledger.record_container(cid)
+                target_container.update(c)
 
-        c_info = record_check("crictl_ps", check_ps)
-        container_id = str(c_info["container_id"])
+                # Cross-check pod-filtered listing does not leak foreign sandbox containers.
+                scoped_res = crictl("ps", "--pod", sandbox_id, "-a", "-o", "json")
+                expect_eq(
+                    scoped_res.returncode,
+                    0,
+                    f"crictl ps --pod {sandbox_id} -a -o json failed (rc={scoped_res.returncode})",
+                )
+                c_scoped = validate_crictl_ps_json(
+                    scoped_res.stdout,
+                    target,
+                    sandbox_id,
+                    baseline_container_ids=baseline_cs,
+                    pod_scoped=True,
+                )
+                expect_eq(
+                    c_scoped["id"],
+                    cid,
+                    "crictl ps --pod returned a different container ID than ps -a",
+                )
+                return {
+                    "container_id": cid,
+                    "sandbox_id": sandbox_id,
+                    "state": c["state"],
+                    "kubelet_container_id": c["labels"][LABEL_CONTAINER_ID],
+                }
 
-        # 8. `crictl logs` (full, --tail, -t, --tail -t, plus negative nonexistent container).
-        def check_logs() -> dict[str, Any]:
-            full_res = registry.run(
-                [crictl_exec, "--runtime-endpoint", runtime_ep, "logs", container_id],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                full_res.returncode,
-                0,
-                f"crictl logs failed (rc={full_res.returncode}, stderr={full_res.stderr!r})",
-            )
-            tail_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "logs",
-                    "--tail",
-                    str(cfg.tail_n),
-                    container_id,
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                tail_res.returncode,
-                0,
-                f"crictl logs --tail failed (rc={tail_res.returncode}, stderr={tail_res.stderr!r})",
-            )
-            ts_res = registry.run(
-                [crictl_exec, "--runtime-endpoint", runtime_ep, "logs", "-t", container_id],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                ts_res.returncode,
-                0,
-                f"crictl logs -t failed (rc={ts_res.returncode}, stderr={ts_res.stderr!r})",
-            )
-            tail_ts_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "logs",
-                    "--tail",
-                    str(cfg.tail_n),
-                    "-t",
-                    container_id,
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_eq(
-                tail_ts_res.returncode,
-                0,
-                f"crictl logs --tail -t failed (rc={tail_ts_res.returncode})",
-            )
-            bogus_logs = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "logs",
-                    "nonexistent-container-id-0000",
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            expect_clean_failure(
-                bogus_logs.returncode,
-                "crictl logs (nonexistent container)",
-                bogus_logs.stdout,
-                bogus_logs.stderr,
-            )
-            return validate_logs_output(
-                full_stdout=full_res.stdout,
-                full_stderr=full_res.stderr,
-                tail_stdout=tail_res.stdout,
-                tail_stderr=tail_res.stderr,
-                ts_stdout=ts_res.stdout,
-                ts_stderr=ts_res.stderr,
-                tail_ts_stdout=tail_ts_res.stdout,
-                tail_ts_stderr=tail_ts_res.stderr,
-                expected_lines=cfg.expected_log_lines,
-                tail_n=cfg.tail_n,
-                label="crictl logs",
-            )
+            c_info = record_check("crictl_ps", check_ps)
+            container_id = str(c_info["container_id"])
 
-        record_check("crictl_logs", check_logs)
+            # 8. `crictl logs` (full, --tail, -t, --tail -t, plus negative nonexistent container).
+            def check_logs() -> dict[str, Any]:
+                full_res = crictl("logs", container_id)
+                expect_eq(
+                    full_res.returncode,
+                    0,
+                    f"crictl logs failed (rc={full_res.returncode}, stderr={full_res.stderr!r})",
+                )
+                tail_res = crictl("logs", "--tail", str(cfg.tail_n), container_id)
+                expect_eq(
+                    tail_res.returncode,
+                    0,
+                    f"crictl logs --tail failed (rc={tail_res.returncode}, stderr={tail_res.stderr!r})",
+                )
+                ts_res = crictl("logs", "-t", container_id)
+                expect_eq(
+                    ts_res.returncode,
+                    0,
+                    f"crictl logs -t failed (rc={ts_res.returncode}, stderr={ts_res.stderr!r})",
+                )
+                tail_ts_res = crictl("logs", "--tail", str(cfg.tail_n), "-t", container_id)
+                expect_eq(
+                    tail_ts_res.returncode,
+                    0,
+                    f"crictl logs --tail -t failed (rc={tail_ts_res.returncode})",
+                )
+                bogus_logs = crictl("logs", "nonexistent-container-id-0000")
+                expect_clean_failure(
+                    bogus_logs.returncode,
+                    "crictl logs (nonexistent container)",
+                    bogus_logs.stdout,
+                    bogus_logs.stderr,
+                )
+                return validate_logs_output(
+                    full_stdout=full_res.stdout,
+                    full_stderr=full_res.stderr,
+                    tail_stdout=tail_res.stdout,
+                    tail_stderr=tail_res.stderr,
+                    ts_stdout=ts_res.stdout,
+                    ts_stderr=ts_res.stderr,
+                    tail_ts_stdout=tail_ts_res.stdout,
+                    tail_ts_stderr=tail_ts_res.stderr,
+                    expected_lines=cfg.expected_log_lines,
+                    tail_n=cfg.tail_n,
+                    label="crictl logs",
+                )
 
-        # 9. `crictl exec` (exit 0 + exact non-zero exit propagation + stdout/stderr separation).
-        def check_exec() -> dict[str, Any]:
-            ok_cmd = (
-                f"printf '%s\\n' '{DEFAULT_EXEC_OUT_MARKER}'; "
-                f"printf '%s\\n' '{DEFAULT_EXEC_ERR_MARKER}' >&2"
-            )
-            fail_cmd = (
-                f"printf '%s\\n' '{DEFAULT_EXEC_FAIL_OUT}'; "
-                f"printf '%s\\n' '{DEFAULT_EXEC_FAIL_ERR}' >&2; "
-                f"exit {DEFAULT_EXEC_FAIL_CODE}"
-            )
-            ok_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "exec",
-                    container_id,
-                    "sh",
-                    "-c",
-                    ok_cmd,
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            fail_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "exec",
-                    container_id,
-                    "sh",
-                    "-c",
-                    fail_cmd,
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            bogus_res = registry.run(
-                [
-                    crictl_exec,
-                    "--runtime-endpoint",
-                    runtime_ep,
-                    "exec",
-                    "nonexistent-container-id-0000",
-                    "true",
-                ],
-                env=cfg.env_override,
-                timeout_s=cfg.timeout_s,
-            )
-            return validate_exec_results(
-                ok_res=ok_res,
-                fail_res=fail_res,
-                bogus_res=bogus_res,
-                out_marker=DEFAULT_EXEC_OUT_MARKER,
-                err_marker=DEFAULT_EXEC_ERR_MARKER,
-                fail_out_marker=DEFAULT_EXEC_FAIL_OUT,
-                fail_err_marker=DEFAULT_EXEC_FAIL_ERR,
-                expected_fail_code=DEFAULT_EXEC_FAIL_CODE,
-                label="crictl exec",
-            )
+            record_check("crictl_logs", check_logs)
 
-        record_check("crictl_exec", check_exec)
+            # 9. `crictl exec` (exit 0 + remote non-zero status + stdout/stderr separation).
+            def check_exec() -> dict[str, Any]:
+                ok_cmd = (
+                    f"printf '%s\\n' '{DEFAULT_EXEC_OUT_MARKER}'; "
+                    f"printf '%s\\n' '{DEFAULT_EXEC_ERR_MARKER}' >&2"
+                )
+                fail_cmd = (
+                    f"printf '%s\\n' '{DEFAULT_EXEC_FAIL_OUT}'; "
+                    f"printf '%s\\n' '{DEFAULT_EXEC_FAIL_ERR}' >&2; "
+                    f"exit {DEFAULT_EXEC_FAIL_CODE}"
+                )
+                ok_res = crictl("exec", container_id, "sh", "-c", ok_cmd)
+                fail_res = crictl("exec", container_id, "sh", "-c", fail_cmd)
+                bogus_res = crictl("exec", "nonexistent-container-id-0000", "true")
+                return validate_exec_results(
+                    ok_res=ok_res,
+                    fail_res=fail_res,
+                    bogus_res=bogus_res,
+                    out_marker=DEFAULT_EXEC_OUT_MARKER,
+                    err_marker=DEFAULT_EXEC_ERR_MARKER,
+                    fail_out_marker=DEFAULT_EXEC_FAIL_OUT,
+                    fail_err_marker=DEFAULT_EXEC_FAIL_ERR,
+                    expected_fail_code=DEFAULT_EXEC_FAIL_CODE,
+                    label="crictl exec",
+                    allow_upstream_wrapped_exit=True,
+                )
 
-        # 10. Native-runtime `rustkube ctl` inspection equivalent & CLI doc verification.
-        if cfg.rustkube_ctl_bin:
+            record_check("crictl_exec", check_exec)
+
+            # 10. `crictl images` (image service on the same delegated endpoint).
+            def check_images() -> dict[str, Any]:
+                res = registry.run(
+                    [
+                        crictl_exec,
+                        "--runtime-endpoint",
+                        runtime_ep,
+                        "--image-endpoint",
+                        runtime_ep,
+                        "images",
+                        "-o",
+                        "json",
+                    ],
+                    env=env,
+                    timeout_s=cfg.timeout_s,
+                )
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl images -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                return validate_crictl_images_json(res.stdout, target_container)
+
+            record_check("crictl_images", check_images)
+
+            # 11. `crictl inspect` (status of the attributed container + bogus-ID rejection).
+            def check_inspect() -> dict[str, Any]:
+                res = crictl("inspect", "-o", "json", container_id)
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl inspect -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                out = validate_crictl_inspect_json(res.stdout, target, container_id, sandbox_id)
+                bogus = crictl("inspect", "-o", "json", "nonexistent-container-id-0000")
+                expect_clean_failure(
+                    bogus.returncode,
+                    "crictl inspect (nonexistent container)",
+                    bogus.stdout,
+                    bogus.stderr,
+                )
+                return out
+
+            record_check("crictl_inspect", check_inspect)
+
+            # 12. `crictl stats` (live CPU/memory sample for the attributed container).
+            def check_stats() -> dict[str, Any]:
+                res = crictl("stats", "-o", "json", "--id", container_id)
+                expect_eq(
+                    res.returncode,
+                    0,
+                    f"crictl stats -o json failed (rc={res.returncode}, stderr={res.stderr!r})",
+                )
+                return validate_crictl_stats_json(res.stdout, target, container_id)
+
+            record_check("crictl_stats", check_stats)
+
+            # 13. Native-runtime `rustkube ctl` inspection equivalent & CLI doc verification.
             native_target: ExpectedPod | None = None
             if cfg.native_pod_name and cfg.native_pod_uid:
                 native_target = ExpectedPod(
@@ -2734,99 +3601,111 @@ def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
                     uid=cfg.native_pod_uid,
                     container_name=cfg.native_container_name,
                 )
+            native_live_ready = bool(cfg.native_runtime_socket) and native_target is not None
+            if cfg.rustkube_ctl_bin:
 
-            def check_native_ctl() -> dict[str, Any]:
-                staged_ctl = stage_verified_binary(
-                    cfg.rustkube_ctl_bin or "",
-                    ctl_stage_dir,
-                    Path(cfg.rustkube_ctl_bin or "rustkube").name,
-                    expected_sha256=None,
-                    pinned_table={},
-                    allow_unpinned=True,
+                def check_native_ctl() -> dict[str, Any]:
+                    ctl_name = Path(cfg.rustkube_ctl_bin or "rustkube").name
+                    staged_ctl = stage_verified_binary(
+                        cfg.rustkube_ctl_bin or "",
+                        ctl_stage_dir,
+                        ctl_name,
+                        expected_sha256=None,
+                        pinned_table={},
+                        allow_unpinned=True,
+                        dst_dir_fd=workdir.subdir_fd("ctl-bin") if workdir is not None else None,
+                    )
+                    return validate_rustkube_ctl_native(
+                        staged_ctl.staged_path,
+                        registry,
+                        native_socket_path=cfg.native_runtime_socket if native_live_ready else None,
+                        native_target=native_target if native_live_ready else None,
+                        expected_log_lines=cfg.expected_log_lines,
+                        tail_n=cfg.tail_n,
+                        doc_source_paths=cfg.doc_source_paths or None,
+                        env=env,
+                        timeout_s=cfg.timeout_s,
+                    )
+
+                native_res = record_check("rustkube_ctl_native_inspection", check_native_ctl)
+                if native_live_ready:
+                    live = native_res.get("live_native", {}) if isinstance(native_res, dict) else {}
+
+                    def check_native_logs_exec() -> dict[str, Any]:
+                        expect(
+                            live.get("executed") is True
+                            and live.get("logs_verified") is True
+                            and live.get("exec_verified") is True
+                            and bool(live.get("matched_container_id")),
+                            f"native rustkube ctl logs/exec not verified: {live!r}",
+                        )
+                        return {
+                            "matched_container_id": live["matched_container_id"],
+                            "logs_verified": True,
+                            "exec_verified": True,
+                        }
+
+                    record_check("rustkube_ctl_native_logs_exec", check_native_logs_exec)
+                else:
+                    missing = []
+                    if not cfg.native_runtime_socket:
+                        missing.append("--native-runtime-socket")
+                    if native_target is None:
+                        missing.append("--native-pod-name/--native-pod-uid")
+                    skip_required(
+                        "rustkube_ctl_native_logs_exec",
+                        "native-ctl-logs-exec-not-exercised",
+                        f"native rustkube ctl logs/exec not verified: missing {', '.join(missing)}",
+                    )
+            else:
+                skip_required(
+                    "rustkube_ctl_native_inspection",
+                    "rustkube-ctl-native-inspection-not-exercised",
+                    "--rustkube-ctl-bin not provided",
                 )
-                return validate_rustkube_ctl_native(
-                    staged_ctl.staged_path,
-                    registry,
-                    native_socket_path=cfg.native_runtime_socket,
-                    native_target=native_target,
-                    expected_log_lines=cfg.expected_log_lines,
-                    tail_n=cfg.tail_n,
-                    doc_source_paths=cfg.doc_source_paths or None,
-                    env=cfg.env_override,
+                skip_required(
+                    "rustkube_ctl_native_logs_exec",
+                    "native-ctl-logs-exec-not-exercised",
+                    "--rustkube-ctl-bin not provided",
+                )
+        except BaseException as exc:
+            body_exc = exc
+
+        # Shield teardown + report publication. Inline counter bump (no call, so
+        # no eval-breaker point): a signal from here on is only RECORDED.
+        guard._deferred += 1
+        shielded = True
+
+        if body_exc is not None:
+            fatal_error = str(body_exc) or type(body_exc).__name__
+
+        cleanup_report["attempted"] = True
+
+        # Clean up Kubernetes API test pods (reconciling ambiguous creates by run label).
+        if kube_client is not None and (ledger.pods or ledger.pending_pods):
+            try:
+                removed_pods, pod_errs = teardown_gate_test_pods(
+                    kube_client,
+                    ledger,
                     timeout_s=cfg.timeout_s,
+                    verify_timeout_s=min(cfg.timeout_s, 15.0),
                 )
-
-            record_check("rustkube_ctl_native_inspection", check_native_ctl)
-        else:
-            gate_ineligible_reasons.append("rustkube-ctl-native-inspection-not-exercised")
-            checks.append(
-                {
-                    "name": "rustkube_ctl_native_inspection",
-                    "status": "SKIP",
-                    "detail": "--rustkube-ctl-bin not provided",
-                    "duration_s": 0.0,
-                }
+                cleanup_report["removed_pods"] = removed_pods
+                cleanup_report["errors"].extend(pod_errs)
+            except BaseException as exc:
+                cleanup_report["errors"].append(f"pod teardown error: {exc}")
+        elif ledger.pods or ledger.pending_pods:
+            cleanup_report["errors"].append(
+                f"owned API pods {ledger.pods + ledger.pending_pods} cannot be deleted (no API client)"
             )
 
-    except Interrupted as exc:
-        cancelled = True
-        fatal_error = str(exc)
-        gate_ineligible_reasons.append("cancelled-by-signal")
-    except BaseException as exc:
-        fatal_error = str(exc)
-    finally:
-        # Shielded deterministic teardown (signals deferred).
-        with guard.defer():
-            cleanup_report["attempted"] = True
-
-            # Clean up any Kubernetes API test pods we created.
-            if kube_client is not None and ledger.pods:
-                for p_ns, p_name, p_uid in list(ledger.pods):
-                    try:
-                        dcode, _ = kube_client.request(
-                            "DELETE",
-                            f"/api/v1/namespaces/{p_ns}/pods/{p_name}",
-                            {
-                                "gracePeriodSeconds": 0,
-                                "preconditions": {"uid": p_uid},
-                            },
-                            timeout_s=cfg.timeout_s,
-                        )
-                        if dcode not in (200, 202, 404):
-                            cleanup_report["errors"].append(
-                                f"DELETE pod {p_ns}/{p_name} (uid={p_uid}) returned HTTP {dcode}"
-                            )
-                        else:
-                            # Confirm pod UID is gone.
-                            dl = time.monotonic() + min(cfg.timeout_s, 15.0)
-                            gone = False
-                            while time.monotonic() < dl:
-                                gc, gdoc = kube_client.request(
-                                    "GET",
-                                    f"/api/v1/namespaces/{p_ns}/pods/{p_name}",
-                                    timeout_s=cfg.timeout_s,
-                                )
-                                if gc == 404 or gdoc.get("metadata", {}).get("uid") != p_uid:
-                                    gone = True
-                                    break
-                                time.sleep(0.3)
-                            if gone:
-                                cleanup_report["removed_pods"].append(f"{p_ns}/{p_name}:{p_uid}")
-                            else:
-                                cleanup_report["errors"].append(
-                                    f"pod {p_ns}/{p_name} (uid={p_uid}) still present after DELETE"
-                                )
-                    except BaseException as exc:
-                        cleanup_report["errors"].append(
-                            f"pod cleanup error for {p_ns}/{p_name}: {exc}"
-                        )
-
-            # Clean up any harness-owned CRI containers & sandboxes via staged crictl.
-            if (
-                staged_crictl is not None
-                and cfg.runtime_endpoint
-                and (ledger.container_ids or ledger.sandbox_ids)
-            ):
+        # Clean up any harness-owned CRI containers & sandboxes via staged crictl.
+        if (
+            staged_crictl is not None
+            and cfg.runtime_endpoint
+            and (ledger.container_ids or ledger.sandbox_ids)
+        ):
+            try:
                 cri_clean = cleanup_cri_ledger(
                     staged_crictl.staged_path,
                     cfg.runtime_endpoint,
@@ -2838,95 +3717,154 @@ def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
                 cleanup_report["removed_containers"] = cri_clean["removed_containers"]
                 cleanup_report["removed_sandboxes"] = cri_clean["removed_sandboxes"]
                 cleanup_report["errors"].extend(cri_clean["errors"])
+            except BaseException as exc:
+                cleanup_report["errors"].append(f"CRI ledger cleanup error: {exc}")
 
-            # Terminate any remaining owned subprocess groups.
-            pg_errs = registry.terminate_all(grace_s=3.0)
-            cleanup_report["stopped_pgids"] = list(registry.stopped_pgids)
-            cleanup_report["errors"].extend(pg_errs)
+        # Terminate any remaining owned subprocess groups (ownership retained on failure).
+        pg_errs: list[str] = []
+        try:
+            pg_errs = registry.terminate_all(grace_s=cfg.teardown_grace_s)
+        except BaseException as exc:
+            pg_errs = [f"process-group teardown error: {exc}"]
+        cleanup_report["stopped_pgids"] = list(registry.stopped_pgids)
+        cleanup_report["leaked_pgids"] = registry.owned_pgids()
+        cleanup_report["errors"].extend(pg_errs)
 
-            # Only remove workdir if all child PGIDs stopped cleanly.
-            if workdir is not None:
-                if pg_errs:
-                    cleanup_report["errors"].append(
-                        f"preserving workdir {workdir.path} because child PGID teardown failed"
-                    )
-                else:
-                    try:
-                        workdir.cleanup()
-                    except BaseException as exc:
-                        cleanup_report["errors"].append(f"workdir cleanup failed: {exc}")
+        # Never delete the workdir while any owned process group remains.
+        if workdir is not None:
+            owned_left = registry.owned_pgids()
+            if pg_errs or owned_left:
+                workdir.release()
+                cleanup_report["preserved_workdir"] = str(workdir.path)
+                cleanup_report["errors"].append(
+                    f"preserving workdir {workdir.path} because owned process groups "
+                    f"{owned_left} are still alive (teardown failed)"
+                )
+            else:
+                try:
+                    workdir.cleanup()
+                except BaseException as exc:
+                    workdir.release()
+                    cleanup_report["preserved_workdir"] = str(workdir.path)
+                    cleanup_report["errors"].append(f"workdir cleanup failed: {exc}")
 
-            cleanup_report["ok"] = len(cleanup_report["errors"]) == 0
+        cleanup_report["ok"] = len(cleanup_report["errors"]) == 0
+        if cleanup_report["ok"]:
+            checks.append(
+                {
+                    "name": "deterministic_cleanup",
+                    "status": "PASS",
+                    "detail": "all harness-owned resources and PGIDs cleaned",
+                    "duration_s": 0.0,
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "deterministic_cleanup",
+                    "status": "FAIL",
+                    "detail": "; ".join(cleanup_report["errors"]),
+                    "duration_s": 0.0,
+                }
+            )
+
+        def build_report(sig: int | None) -> tuple[int, dict[str, Any]]:
+            reasons = list(gate_ineligible_reasons)
+            passed_count = sum(1 for c in checks if c["status"] == "PASS")
+            failed_count = sum(1 for c in checks if c["status"] == "FAIL")
+            skipped_count = sum(1 for c in checks if c["status"] == "SKIP")
+            passed_names = {c["name"] for c in checks if c["status"] == "PASS"}
+            missing_required = [n for n in REQUIRED_GATE_CHECKS if n not in passed_names]
+            cancelled = sig is not None or isinstance(body_exc, Interrupted)
+            fatal = fatal_error
+            if not cfg.strict_release_gate:
+                reasons.append("non-strict-mode")
+            if skipped_count > 0:
+                reasons.append("required-checks-skipped")
+            if missing_required:
+                reasons.append("required-checks-not-passed")
+
+            if cancelled:
+                reasons.append("cancelled-by-signal")
+                verdict = "INTERRUPTED"
+                if fatal is None:
+                    fatal = f"cancelled by signal {sig}"
+                rc = exit_code_for_signal(sig if sig is not None else signal.SIGTERM)
+            elif failed_count == 0 and fatal is None and not (
+                cfg.strict_release_gate and (skipped_count > 0 or missing_required)
+            ):
+                verdict = "PASS"
+                rc = 0
+            else:
+                verdict = "FAIL"
+                rc = 1
+                if fatal is None and cfg.strict_release_gate and missing_required:
+                    fatal = f"strict mode: required probes not passed: {missing_required}"
+
+            counts_for_gate = (
+                verdict == "PASS"
+                and cfg.strict_release_gate
+                and len(reasons) == 0
+                and skipped_count == 0
+                and not missing_required
+                and crictl_meta["sha256_verified"] is True
+                and not cfg.allow_system_crictl
+            )
+            report: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "gate": GATE_ID,
+                "mode": "self-test-live" if cfg.is_self_test else "live",
+                "strict_release_gate": cfg.strict_release_gate,
+                "verdict": verdict,
+                "exit_code": rc,
+                "counts_for_gate": counts_for_gate,
+                "gate_ineligible_reasons": sorted(set(reasons)),
+                "required_checks_not_passed": missing_required,
+                "cancelled_signal": sig,
+                "fatal_error": fatal,
+                "started_at": started_at,
+                "finished_at": utc_now_iso(),
+                "duration_s": round(time.monotonic() - t_start, 4),
+                "crictl": crictl_meta,
+                "binaries": binaries_meta,
+                "checks": list(checks),
+                "cleanup": cleanup_report,
+                "summary": {
+                    "total": len(checks),
+                    "passed": passed_count,
+                    "failed": failed_count,
+                    "skipped": skipped_count,
+                },
+            }
+            return rc, report
+
+        # Publish atomically; if a signal lands while publishing (or while the
+        # handlers are being restored) rebuild so the final report says INTERRUPTED.
+        rc = 1
+        report: dict[str, Any] = {}
+        for _attempt in range(4):
+            sig_snapshot = guard.cancelled_signal
+            rc, report = build_report(sig_snapshot)
+            if cfg.report_json:
+                try:
+                    write_report_atomic(Path(cfg.report_json), report)
+                except BaseException as exc:
+                    report["report_write_error"] = str(exc)
+                    if rc == 0:
+                        rc = 1
+                        report["verdict"] = "FAIL"
+                        report["counts_for_gate"] = False
+                        report["exit_code"] = rc
+            if guard.cancelled_signal != sig_snapshot:
+                continue
+            guard.uninstall()
+            if guard.cancelled_signal == sig_snapshot:
+                break
+        return rc, report
+    finally:
+        if shielded:
+            guard._exit_defer(reraise=False)
         guard.uninstall()
-
-    passed_count = sum(1 for c in checks if c["status"] == "PASS")
-    failed_count = sum(1 for c in checks if c["status"] == "FAIL")
-    skipped_count = sum(1 for c in checks if c["status"] == "SKIP")
-
-    if not cleanup_report["ok"]:
-        checks.append(
-            {
-                "name": "deterministic_cleanup",
-                "status": "FAIL",
-                "detail": "; ".join(cleanup_report["errors"]),
-                "duration_s": 0.0,
-            }
-        )
-        failed_count += 1
-    else:
-        checks.append(
-            {
-                "name": "deterministic_cleanup",
-                "status": "PASS",
-                "detail": "all harness-owned resources and PGIDs cleaned",
-                "duration_s": 0.0,
-            }
-        )
-        passed_count += 1
-
-    if not cfg.strict_release_gate:
-        gate_ineligible_reasons.append("non-strict-mode")
-    if skipped_count > 0:
-        gate_ineligible_reasons.append("required-checks-skipped")
-
-    verdict = "PASS" if (failed_count == 0 and fatal_error is None and not cancelled) else "FAIL"
-    counts_for_gate = (
-        verdict == "PASS"
-        and cfg.strict_release_gate
-        and len(gate_ineligible_reasons) == 0
-        and skipped_count == 0
-        and crictl_meta["sha256_verified"] is True
-        and not cfg.allow_system_crictl
-    )
-
-    report: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "gate": GATE_ID,
-        "mode": "self-test-live" if cfg.is_self_test else "live",
-        "strict_release_gate": cfg.strict_release_gate,
-        "verdict": verdict,
-        "counts_for_gate": counts_for_gate,
-        "gate_ineligible_reasons": sorted(set(gate_ineligible_reasons)),
-        "fatal_error": fatal_error,
-        "started_at": started_at,
-        "finished_at": utc_now_iso(),
-        "duration_s": round(time.monotonic() - t_start, 4),
-        "crictl": crictl_meta,
-        "binaries": binaries_meta,
-        "checks": checks,
-        "cleanup": cleanup_report,
-        "summary": {
-            "total": len(checks),
-            "passed": passed_count,
-            "failed": failed_count,
-            "skipped": skipped_count,
-        },
-    }
-
-    if cfg.report_json:
-        write_report_atomic(Path(cfg.report_json), report)
-
-    return (0 if verdict == "PASS" else 1), report
 
 
 # ---------------------------------------------------------------------------
@@ -2934,9 +3872,15 @@ def run_live(cfg: LiveConfig) -> tuple[int, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 FAKE_CRICTL_SCRIPT = r'''#!/usr/bin/env python3
-"""Hermetic fake `crictl` binary for `tools/crictl/test_crictl.py --self-test`."""
+"""Hermetic fake `crictl` binary for `tools/crictl/test_crictl.py --self-test`.
+
+Emulates upstream `kubernetes-sigs/cri-tools v1.34.0` output contracts,
+including streaming `exec` of a non-zero remote command: remote stdout/stderr
+are relayed verbatim, then the CLI error is `logrus.Fatal`-ed (non-TTY text
+formatter) and crictl exits 1."""
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -2959,6 +3903,7 @@ def main():
     endpoint = ""
     i = 0
     rest = []
+    image_endpoint = None
     while i < len(args):
         if args[i] == "--runtime-endpoint" and i + 1 < len(args):
             endpoint = args[i + 1]
@@ -2967,6 +3912,10 @@ def main():
         if args[i].startswith("--runtime-endpoint="):
             endpoint = args[i].split("=", 1)[1]
             i += 1
+            continue
+        if args[i] == "--image-endpoint" and i + 1 < len(args):
+            image_endpoint = args[i + 1]
+            i += 2
             continue
         rest.append(args[i])
         i += 1
@@ -2995,13 +3944,15 @@ def main():
         )
         return 1
 
-    if endpoint != DELEGATED_EP:
+    if endpoint != DELEGATED_EP or image_endpoint not in (None, DELEGATED_EP):
         sys.stderr.write(f"unknown runtime endpoint: {endpoint}\n")
         return 1
 
     st = load_state()
 
     if cmd == "version":
+        if MUTATION == "sigint_parent_on_version":
+            os.kill(os.getppid(), signal.SIGINT)
         if MUTATION == "version_empty":
             return 0
         if MUTATION == "version_nonzero":
@@ -3130,29 +4081,116 @@ def main():
             return 1
         cmd_str = " ".join(sub[1:])
         is_fail = "exit 42" in cmd_str
+        diag = ""
         if is_fail:
             out_s = "RK_CRICTL_EXEC_FAIL_STDOUT\n"
             err_s = "RK_CRICTL_EXEC_FAIL_STDERR\n"
-            rc = 42
+            # Upstream cri-tools v1.34.0: `execing command in container: command
+            # terminated with exit code 42` returned as CLI error -> logrus.Fatal -> rc 1.
+            rc = 1
+            diag = (
+                'time="2026-12-06T00:00:05Z" level=fatal msg="execing command in container: '
+                'command terminated with exit code 42"\n'
+            )
             if MUTATION == "exec_mask_nonzero_zero":
-                rc = 0
+                rc, diag = 0, ""
             elif MUTATION == "exec_collapse_nonzero_one":
-                rc = 1
+                rc, diag = 1, ""
+            elif MUTATION == "exec_diag_wrong_status":
+                diag = diag.replace("exit code 42", "exit code 1")
+            elif MUTATION == "exec_fail_missing_stderr_payload":
+                err_s = ""
+            elif MUTATION == "exec_fail_missing_stdout_payload":
+                out_s = ""
+            elif MUTATION == "exec_legacy_exact_42":
+                rc, diag = 42, ""
         else:
             out_s = "RK_CRICTL_EXEC_STDOUT_OK\n"
             err_s = "RK_CRICTL_EXEC_STDERR_OK\n"
             rc = 0
         if MUTATION == "exec_merge_stderr_stdout":
             sys.stdout.write(out_s + err_s)
+            sys.stderr.write(diag)
             return rc
         sys.stdout.write(out_s)
-        sys.stderr.write(err_s)
+        sys.stderr.write(err_s + diag)
         return rc
+
+    if cmd == "images":
+        if MUTATION == "images_empty":
+            sys.stdout.write(json.dumps({"images": []}) + "\n")
+            return 0
+        if MUTATION == "images_nonzero":
+            sys.stderr.write("FATA[0000] listing images: image service unavailable\n")
+            return 1
+        imgs = json.loads(json.dumps(st["images"]))
+        if MUTATION == "images_missing_target":
+            imgs = [im for im in imgs if im["id"] != "sha256:testapp"]
+        sys.stdout.write(json.dumps({"images": imgs}) + "\n")
+        return 0
+
+    if cmd == "inspect":
+        cid = sub[-1] if sub else ""
+        match = [c for c in st["containers"] if c["id"] == cid]
+        if not match:
+            if MUTATION == "inspect_bogus_succeeds":
+                sys.stdout.write(json.dumps({"status": {}}) + "\n")
+                return 0
+            sys.stderr.write(f'time="2026-12-06T00:00:05Z" level=fatal msg="no such container {cid}"\n')
+            return 1
+        c = json.loads(json.dumps(match[0]))
+        status = {
+            "id": c["id"],
+            "metadata": c["metadata"],
+            "state": c["state"],
+            "createdAt": c["createdAt"],
+            "startedAt": c["createdAt"],
+            "image": c["image"],
+            "imageRef": c["imageRef"],
+            "labels": c["labels"],
+            "annotations": c["annotations"],
+        }
+        if MUTATION == "inspect_wrong_state":
+            status["state"] = "CONTAINER_EXITED"
+        if MUTATION == "inspect_wrong_id":
+            status["id"] = "ctr-someone-else"
+        sys.stdout.write(json.dumps({"status": status, "info": {"sandboxID": c["podSandboxId"], "pid": 4242}}) + "\n")
+        return 0
+
+    if cmd == "stats":
+        want = None
+        j = 0
+        while j < len(sub):
+            if sub[j] == "--id" and j + 1 < len(sub):
+                want = sub[j + 1]
+                j += 2
+                continue
+            j += 1
+        if MUTATION == "stats_empty":
+            sys.stdout.write(json.dumps({"stats": []}) + "\n")
+            return 0
+        out = []
+        for c in st["containers"]:
+            if want is not None and c["id"] != want:
+                continue
+            ent = {
+                "attributes": {"id": c["id"], "metadata": c["metadata"], "labels": c["labels"], "annotations": {}},
+                "cpu": {"timestamp": "1764980010000000000", "usageCoreNanoSeconds": {"value": "12345678"}},
+                "memory": {"timestamp": "1764980010000000000", "workingSetBytes": {"value": "1048576"}},
+                "writableLayer": {"timestamp": "1764980010000000000", "usedBytes": {"value": "4096"}},
+            }
+            if MUTATION == "stats_missing_memory":
+                ent.pop("memory")
+            out.append(ent)
+        sys.stdout.write(json.dumps({"stats": out}) + "\n")
+        return 0
 
     if cmd in ("stop", "rm"):
         cid = sub[0] if sub else ""
         if cmd == "rm" and MUTATION == "cleanup_leak_container":
             return 0
+        if cmd == "rm" and MUTATION == "sigterm_parent_on_cleanup_rm":
+            os.kill(os.getppid(), signal.SIGTERM)
         if cmd == "rm":
             st["containers"] = [c for c in st["containers"] if c["id"] != cid]
             save_state(st)
@@ -3496,6 +4534,20 @@ def _build_fixture_states() -> tuple[dict[str, Any], dict[str, Any]]:
         "logs": {
             "ctr-rk-test-001": log_entries,
         },
+        "images": [
+            {
+                "id": "sha256:foreign",
+                "repoTags": ["registry.k8s.io/coredns/coredns:v1.12.0"],
+                "repoDigests": [],
+                "size": "21000000",
+            },
+            {
+                "id": "sha256:testapp",
+                "repoTags": ["docker.io/library/busybox:1.36"],
+                "repoDigests": ["docker.io/library/busybox@sha256:" + "ab" * 32],
+                "size": "4261550",
+            },
+        ],
     }
     native_state = {
         "sandboxes": [
@@ -3534,8 +4586,466 @@ def _self_audit_no_bare_asserts() -> None:
     )
 
 
+def _cmd(rc: int, out: str = "", err: str = "") -> CmdResult:
+    return CmdResult(argv=["x"], returncode=rc, stdout=out, stderr=err, timed_out=False, duration_s=0.0)
+
+
+def _expect_gate_error(fn: Any, substr: str, ctx: str) -> None:
+    try:
+        fn()
+    except GateError as exc:
+        expect(substr in str(exc), f"{ctx}: expected error containing {substr!r}, got {exc}")
+        return
+    raise GateError(f"{ctx}: expected GateError containing {substr!r}, but call succeeded")
+
+
+class _FakeKubeApi:
+    """In-process fake Kubernetes pod API for create/reconcile/delete tests."""
+
+    def __init__(self) -> None:
+        self.pods: dict[tuple[str, str], dict[str, Any]] = {}
+        self.fail_post_after_create = False
+        self.signal_on_post: int | None = None
+        self.get_override: Any = None
+        self.calls: list[tuple[str, str]] = []
+        self._n = 0
+
+    def add(self, ns: str, name: str, labels: dict[str, str]) -> str:
+        self._n += 1
+        uid = f"uid-{self._n:04d}"
+        self.pods[(ns, name)] = {
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": ns, "uid": uid, "labels": dict(labels)},
+            "status": {"phase": "Running"},
+        }
+        return uid
+
+    def request(
+        self, method: str, api_path: str, body: dict[str, Any] | None = None, timeout_s: float = 15.0
+    ) -> tuple[int, dict[str, Any]]:
+        self.calls.append((method, api_path))
+        parts = api_path.split("?", 1)
+        segs = parts[0].strip("/").split("/")
+        ns = segs[3]
+        if method == "POST":
+            meta = (body or {}).get("metadata", {})
+            self.add(ns, meta["name"], meta.get("labels", {}))
+            if self.signal_on_post is not None:
+                os.kill(os.getpid(), self.signal_on_post)
+            if self.fail_post_after_create:
+                raise OSError("connection reset by peer after request was sent")
+            return 201, json.loads(json.dumps(self.pods[(ns, meta["name"])]))
+        if method == "GET" and len(parts) == 2:
+            sel = parts[1].split("=", 1)[1].replace("%2F", "/").replace("%3D", "=")
+        if method == "GET" and len(segs) == 5:
+            if len(parts) == 2:
+                key, val = sel.split("=", 1)
+                items = [
+                    p
+                    for (pns, _), p in self.pods.items()
+                    if pns == ns and p["metadata"]["labels"].get(key) == val
+                ]
+                return 200, {"kind": "PodList", "items": json.loads(json.dumps(items))}
+        if method == "GET" and len(segs) == 6:
+            if self.get_override is not None:
+                return self.get_override
+            pod = self.pods.get((ns, segs[5]))
+            if pod is None:
+                return 404, {"kind": "Status", "code": 404, "reason": "NotFound"}
+            return 200, json.loads(json.dumps(pod))
+        if method == "DELETE":
+            pod = self.pods.get((ns, segs[5]))
+            if pod is None:
+                return 404, {"kind": "Status", "code": 404, "reason": "NotFound"}
+            want = (body or {}).get("preconditions", {}).get("uid")
+            if want and pod["metadata"]["uid"] != want:
+                return 409, {"kind": "Status", "code": 409, "reason": "Conflict"}
+            del self.pods[(ns, segs[5])]
+            return 200, {"kind": "Status", "status": "Success"}
+        return 400, {"kind": "Status", "code": 400}
+
+
+_KUBECONFIG_MULTI_YAML = """\
+apiVersion: v1
+kind: Config
+# kubectl-style multi-cluster kubeconfig; first entries are decoys.
+clusters:
+- cluster:
+    certificate-authority-data: AAAA
+    server: https://10.0.0.1:6443
+  name: decoy
+- cluster:
+    certificate-authority: ca/ca.crt  # relative to the kubeconfig directory
+    server: "https://127.0.0.1:6443"
+  name: rustkube
+contexts:
+- context:
+    cluster: decoy
+    user: decoy-admin
+  name: decoy@decoy
+- context:
+    cluster: rustkube
+    namespace: default
+    user: rk-admin
+  name: rk-admin@rustkube
+current-context: rk-admin@rustkube
+preferences: {}
+users:
+- name: decoy-admin
+  user:
+    token: decoy-token
+- name: rk-admin
+  user:
+    client-certificate-data: Q0VSVA==
+    client-key-data: 'S0VZ'
+"""
+
+
+def _register_r2_unit_tests(run_unit: Any, make_hermetic_cfg: Any, sandbox: PinnedWorkDir, fake_rk_path: Path) -> None:
+    """Unit tests for the Astra R1 P1 blockers (registered into `run_self_test`)."""
+
+    # R1-1: upstream cri-tools v1.34.0 streaming exec non-zero exit contract.
+    def test_exec_upstream_contract() -> None:
+        ok = _cmd(0, f"{DEFAULT_EXEC_OUT_MARKER}\n", f"{DEFAULT_EXEC_ERR_MARKER}\n")
+        bogus = _cmd(1, "", "FATA[0000] not found\n")
+        diag = (
+            'time="2026-12-06T00:00:05Z" level=fatal msg="execing command in container: '
+            'command terminated with exit code 42"'
+        )
+
+        def run(fail: CmdResult, allow: bool) -> dict[str, Any]:
+            return validate_exec_results(
+                ok_res=ok,
+                fail_res=fail,
+                bogus_res=bogus,
+                out_marker=DEFAULT_EXEC_OUT_MARKER,
+                err_marker=DEFAULT_EXEC_ERR_MARKER,
+                fail_out_marker=DEFAULT_EXEC_FAIL_OUT,
+                fail_err_marker=DEFAULT_EXEC_FAIL_ERR,
+                allow_upstream_wrapped_exit=allow,
+            )
+
+        out42 = f"{DEFAULT_EXEC_FAIL_OUT}\n"
+        wrapped = _cmd(1, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n{diag}\n")
+        expect_eq(run(wrapped, True)["nonzero_exit_mode"], "upstream-wrapped", "v1.34.0 non-TTY wrapped exit")
+        tty = _cmd(1, out42, f"{DEFAULT_EXEC_FAIL_ERR}\nFATA[0000] execing command in container: command terminated with exit code 42\n")
+        expect_eq(run(tty, True)["nonzero_exit_mode"], "upstream-wrapped", "TTY logrus wrapped exit")
+        exact = _cmd(42, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n")
+        expect_eq(run(exact, False)["nonzero_exit_mode"], "exact", "exact propagation")
+        expect_eq(run(exact, True)["nonzero_exit_mode"], "exact", "exact propagation (crictl)")
+        _expect_gate_error(lambda: run(wrapped, False), "not propagated accurately", "native requires exact")
+        _expect_gate_error(lambda: run(_cmd(0, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n"), True), "rc=0", "exit 0 masked")
+        _expect_gate_error(lambda: run(_cmd(1, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n"), True), "not propagated accurately", "collapse w/o diag")
+        _expect_gate_error(
+            lambda: run(_cmd(1, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n{diag.replace('code 42', 'code 4')}\n"), True),
+            "not propagated accurately",
+            "wrong remote status",
+        )
+        _expect_gate_error(lambda: run(_cmd(1, out42, f"{diag}\n"), True), "remote stderr payload", "missing stderr payload")
+        _expect_gate_error(lambda: run(_cmd(1, "", f"{DEFAULT_EXEC_FAIL_ERR}\n{diag}\n"), True), "stdout payload mismatch", "missing stdout")
+        _expect_gate_error(lambda: run(_cmd(124, out42, f"{DEFAULT_EXEC_FAIL_ERR}\n{diag}\n"), True), "clean non-zero exit", "timeout rc")
+
+        # Legacy exact-42 crictl output also passes end-to-end.
+        cfg, _ = make_hermetic_cfg("exec-legacy-exact", cri_mutation="exec_legacy_exact_42")
+        rc, rep = run_live(cfg)
+        expect_eq((rc, rep["verdict"], rep["counts_for_gate"]), (0, "PASS", True), f"legacy exact exec run: {rep.get('fatal_error')}")
+
+    run_unit("r2_exec_upstream_v1_34_nonzero_contract", test_exec_upstream_contract)
+
+    # R1-2/3/4: required probes present; native target omission never PASSes silently.
+    def test_required_probes_and_native_target() -> None:
+        cfg, _ = make_hermetic_cfg("happy-probes")
+        rc, rep = run_live(cfg)
+        expect_eq(rc, 0, f"happy run: {rep.get('fatal_error')}")
+        by_name = {c["name"]: c for c in rep["checks"]}
+        for name in REQUIRED_GATE_CHECKS:
+            expect_eq(by_name.get(name, {}).get("status"), "PASS", f"required check {name}")
+        expect_eq(rep["required_checks_not_passed"], [], "no missing required checks")
+        live = by_name["rustkube_ctl_native_logs_exec"]["detail"]
+        expect(bool(live.get("matched_container_id")), "native logs/exec matched container id")
+
+        for tag, kwargs in (
+            ("strict-no-target", {"native_target": False}),
+            ("strict-no-sock", {"native_socket": None}),
+            ("strict-no-ctl", {"ctl_bin": False}),
+        ):
+            cfg_s, _ = make_hermetic_cfg(tag, **kwargs)
+            rc_s, rep_s = run_live(cfg_s)
+            expect(rc_s != 0, f"{tag}: strict skip must exit non-zero")
+            expect_eq((rep_s["verdict"], rep_s["counts_for_gate"]), ("FAIL", False), f"{tag} verdict")
+            expect_eq(rep_s["summary"]["skipped"], 0, f"{tag}: strict mode never reports SKIP")
+
+        cfg_ns, _ = make_hermetic_cfg("nonstrict-no-target", strict=False, native_target=False)
+        rc_ns, rep_ns = run_live(cfg_ns)
+        expect_eq(rc_ns, 0, f"non-strict no-target executes: {rep_ns.get('fatal_error')}")
+        expect_eq(rep_ns["counts_for_gate"], False, "non-strict no-target counts_for_gate")
+        skipped = {c["name"]: c["status"] for c in rep_ns["checks"]}
+        expect_eq(skipped.get("rustkube_ctl_native_logs_exec"), "SKIP", "explicit native logs/exec SKIP")
+        expect(
+            "native-ctl-logs-exec-not-exercised" in rep_ns["gate_ineligible_reasons"],
+            "native logs/exec omission recorded as gate-ineligible",
+        )
+
+        g = SignalGuard()
+        reg = ProcessRegistry(g)
+        _expect_gate_error(
+            lambda: validate_rustkube_ctl_native(
+                str(fake_rk_path),
+                reg,
+                native_socket_path=str(sandbox.path / "rt.sock"),
+                native_target=None,
+                expected_log_lines=list(DEFAULT_EXPECTED_LOG_LINES),
+                tail_n=2,
+                env={**os.environ, "FAKE_NATIVE_STATE": "/nonexistent", "FAKE_NATIVE_SOCK": str(sandbox.path / "rt.sock")},
+            ),
+            "refusing to skip silently",
+            "socket without native target",
+        )
+        expect_eq(reg.terminate_all(grace_s=1.0), [], "registry clean after ctl probe")
+
+    run_unit("r2_required_probes_and_native_target_strictness", test_required_probes_and_native_target)
+
+    # R1-5: signals during cleanup / body publish INTERRUPTED atomically and exit 143/130.
+    def test_signal_reports() -> None:
+        g = SignalGuard()
+        g.install()
+        try:
+            with g.defer(reraise=False):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.01)
+            expect_eq(g.cancelled_signal, signal.SIGTERM, "deferred SIGTERM recorded without raising")
+        finally:
+            g.uninstall()
+        g2 = SignalGuard()
+        g2.install()
+        raised = False
+        try:
+            with g2.defer():
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.01)
+        except Interrupted:
+            raised = True
+        finally:
+            g2.uninstall()
+        expect(raised, "default defer() re-raises the deferred signal")
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+        rep_file = sandbox.path / "sigterm-cleanup-report.json"
+        write_report_atomic(rep_file, {"verdict": "PASS", "counts_for_gate": True})
+        cfg, cri_st_file = make_hermetic_cfg("sigterm-cleanup", cri_mutation="sigterm_parent_on_cleanup_rm", rep_path=rep_file)
+        rc, rep = run_live(cfg)
+        expect_eq(rc, 143, f"SIGTERM during cleanup exit code ({rep.get('fatal_error')})")
+        expect_eq((rep["verdict"], rep["counts_for_gate"]), ("INTERRUPTED", False), "SIGTERM cleanup verdict")
+        on_disk = json.loads(rep_file.read_text(encoding="utf-8"))
+        expect_eq(on_disk["verdict"], "INTERRUPTED", "prior PASS report overwritten by INTERRUPTED")
+        expect_eq(on_disk["exit_code"], 143, "report exit_code")
+        expect_eq(rep["cleanup"]["ok"], True, f"cleanup completed despite SIGTERM: {rep['cleanup']['errors']}")
+        post = json.loads(cri_st_file.read_text(encoding="utf-8"))
+        expect("ctr-rk-test-001" not in [c["id"] for c in post["containers"]], "cleanup continued after SIGTERM")
+        expect(signal.getsignal(signal.SIGTERM) == prev_term, "SIGTERM handler restored")
+
+        cfg2, _ = make_hermetic_cfg("sigint-body", cri_mutation="sigint_parent_on_version")
+        rc2, rep2 = run_live(cfg2)
+        expect_eq(rc2, 130, f"SIGINT during probes exit code ({rep2.get('fatal_error')})")
+        expect_eq((rep2["verdict"], rep2["counts_for_gate"]), ("INTERRUPTED", False), "SIGINT verdict")
+        expect_eq(rep2["cleanup"]["ok"], True, f"SIGINT cleanup ok: {rep2['cleanup']['errors']}")
+
+        bad_rep = sandbox.path / "report-is-dir"
+        os.mkdir(bad_rep, 0o700)
+        cfg3, _ = make_hermetic_cfg("bad-report", rep_path=bad_rep)
+        rc3, rep3 = run_live(cfg3)
+        expect(rc3 != 0 and rep3["verdict"] != "PASS", "unwritable report path must not yield PASS/rc=0")
+
+    run_unit("r2_signal_during_cleanup_publishes_interrupted", test_signal_reports)
+
+    # R1-6/7: ambiguous POST reconciled by run label; strict proof of deletion.
+    def test_pod_lifecycle() -> None:
+        ns = "rk-cri-test"
+        spec = {"metadata": {"name": "p1", "namespace": ns, "labels": {GATE_LABEL: GATE_ID, GATE_RUN_LABEL: "run-a"}}}
+        api = _FakeKubeApi()
+        api.fail_post_after_create = True
+        api.add(ns, "foreign", {GATE_RUN_LABEL: "run-a"})  # lacks gate label: never adopted
+        ledger = CleanupLedger()
+        g = SignalGuard()
+        raised = False
+        try:
+            create_gate_test_pod(api, ledger, g, namespace=ns, name="p1", run_label="run-a", pod_spec=spec, timeout_s=1.0, poll_s=0.01)
+        except OSError:
+            raised = True
+        expect(raised, "ambiguous POST surfaces the transport error")
+        expect_eq(ledger.pods, [], "no UID known after ambiguous POST")
+        expect_eq(ledger.pending_pods, [(ns, "p1", "run-a")], "pending run-label recorded before POST")
+        removed, errs = teardown_gate_test_pods(api, ledger, timeout_s=1.0, verify_timeout_s=0.2, poll_s=0.01)
+        expect_eq(errs, [], "reconcile teardown errors")
+        expect_eq(len(removed), 1, "orphaned pod reconciled and deleted")
+        expect(("rk-cri-test", "p1") not in api.pods, "orphan deleted")
+        expect(("rk-cri-test", "foreign") in api.pods, "foreign pod without gate label preserved")
+
+        api2 = _FakeKubeApi()
+        api2.signal_on_post = signal.SIGTERM
+        ledger2 = CleanupLedger()
+        g2 = SignalGuard()
+        g2.install()
+        interrupted = False
+        try:
+            spec2 = {"metadata": {"name": "p2", "namespace": ns, "labels": {GATE_LABEL: GATE_ID, GATE_RUN_LABEL: "run-b"}}}
+            create_gate_test_pod(api2, ledger2, g2, namespace=ns, name="p2", run_label="run-b", pod_spec=spec2, timeout_s=1.0, poll_s=0.01)
+        except Interrupted:
+            interrupted = True
+        finally:
+            g2.uninstall()
+        expect(interrupted, "SIGTERM during POST delivered after ledger registration")
+        expect_eq(len(ledger2.pods), 1, "pod UID registered despite SIGTERM during create")
+        removed2, errs2 = teardown_gate_test_pods(api2, ledger2, timeout_s=1.0, verify_timeout_s=0.2, poll_s=0.01)
+        expect_eq((len(removed2), errs2), (1, []), "SIGTERM-created pod deleted")
+
+        for code, doc, ok in (
+            (404, {"kind": "Status", "code": 404, "reason": "NotFound"}, True),
+            (404, {}, True),
+            (200, {"kind": "Pod", "metadata": {"uid": "other-uid"}}, True),
+            (403, {"kind": "Status", "code": 403, "reason": "Forbidden"}, False),
+            (500, {"kind": "Status", "code": 500, "reason": "InternalError"}, False),
+            (200, {"kind": "Pod", "metadata": {}}, False),
+            (200, {"kind": "Pod", "metadata": {"uid": ""}}, False),
+            (200, {"kind": "Pod", "metadata": {"uid": "same-uid"}}, False),
+            (200, {"kind": "Status", "code": 200}, False),
+            (404, {"kind": "Status", "code": 404, "reason": "Forbidden"}, False),
+        ):
+            expect_eq(is_pod_deletion_proven(code, doc, "same-uid"), ok, f"deletion proof for HTTP {code} {doc}")
+
+        for override in (
+            (403, {"kind": "Status", "code": 403, "reason": "Forbidden"}),
+            (500, {"kind": "Status", "code": 500}),
+            (200, {"kind": "Pod", "metadata": {"name": "p3"}}),
+        ):
+            api3 = _FakeKubeApi()
+            uid3 = api3.add(ns, "p3", {})
+            api3.get_override = override
+            led3 = CleanupLedger()
+            led3.record_pod(ns, "p3", uid3)
+            removed3, errs3 = teardown_gate_test_pods(api3, led3, timeout_s=1.0, verify_timeout_s=0.1, poll_s=0.02)
+            expect(removed3 == [] and any("deletion not proven" in e for e in errs3), f"HTTP {override[0]} is not proof: {errs3}")
+
+    run_unit("r2_pod_create_reconcile_and_deletion_proof", test_pod_lifecycle)
+
+    # R1-8: pinned workdir FD kept open; FD-anchored deletion; swap detection.
+    def test_pinned_workdir_fd() -> None:
+        wd = PinnedWorkDir(base_dir=str(sandbox.path), prefix="r2wd-")
+        expect(wd.fd >= 0 and wd.base_fd >= 0, "workdir descriptors stay open")
+        expect_eq((os.fstat(wd.fd).st_dev, os.fstat(wd.fd).st_ino), wd.dir_id, "pinned fd identity")
+        sub = wd.make_subdir("bin")
+        nested = sub / "deep" / "deeper"
+        os.makedirs(nested)
+        (nested / "f").write_text("x", encoding="utf-8")
+        outside = sandbox.path / "r2-outside"
+        os.mkdir(outside, 0o700)
+        (outside / "keep").write_text("keep", encoding="utf-8")
+        os.symlink(outside, sub / "link-out")
+        g = SignalGuard()
+        reg = ProcessRegistry(g)
+        reg.pre_spawn_check = wd.verify_pinned
+        res = reg.run([sys.executable, "-c", "print('ok')"], timeout_s=10.0)
+        expect_eq(res.stdout.strip(), "ok", "spawn under pinned workdir")
+        wd.cleanup()
+        expect(not wd.path.exists(), "workdir removed")
+        expect((outside / "keep").exists(), "symlink target outside workdir untouched")
+        expect(wd.fd == -1 and wd.base_fd == -1, "descriptors closed only after removal")
+
+        wd2 = PinnedWorkDir(base_dir=str(sandbox.path), prefix="r2swap-")
+        moved = sandbox.path / f"{wd2.name}-moved"
+        os.rename(wd2.path, moved)
+        os.mkdir(wd2.path, 0o700)
+        reg2 = ProcessRegistry(g)
+        reg2.pre_spawn_check = wd2.verify_pinned
+        _expect_gate_error(lambda: reg2.run([sys.executable, "-c", "pass"]), "changed since creation", "spawn after swap")
+        _expect_gate_error(lambda: wd2.cleanup(), "changed since creation", "cleanup after swap")
+        expect(wd2.path.is_dir() and moved.is_dir(), "nothing deleted after identity swap")
+        os.rmdir(wd2.path)
+        os.rename(moved, wd2.path)
+        wd2.cleanup()
+
+        untrusted = sandbox.path / "r2-untrusted"
+        os.mkdir(untrusted)
+        os.chmod(untrusted, 0o777)
+        _expect_gate_error(lambda: PinnedWorkDir(base_dir=str(untrusted)), "without the sticky bit", "untrusted parent")
+        os.chmod(untrusted, 0o1777)
+        PinnedWorkDir(base_dir=str(untrusted)).cleanup()
+
+    run_unit("r2_pinned_workdir_fd_anchored_removal", test_pinned_workdir_fd)
+
+    # R1-9: kubeconfig `current-context` resolution.
+    def test_kubeconfig_current_context() -> None:
+        kdir = sandbox.path / "r2-kube"
+        os.mkdir(kdir, 0o700)
+        kc = kdir / "multi.yaml"
+        kc.write_text(_KUBECONFIG_MULTI_YAML, encoding="utf-8")
+        cfg = _parse_simple_kubeconfig(kc)
+        expect_eq(cfg["server"], "https://127.0.0.1:6443", "current-context cluster server")
+        expect_eq(cfg["certificate-authority"], str(kdir / "ca/ca.crt"), "relative CA path resolved")
+        expect_eq(cfg["client-certificate-data"], "Q0VSVA==", "current-context user cert")
+        expect_eq(cfg["client-key-data"], "S0VZ", "single-quoted scalar")
+        expect("token" not in cfg, "decoy user token must not leak in")
+        expect_eq((cfg["context"], cfg["cluster-name"], cfg["user-name"]), ("rk-admin@rustkube", "rustkube", "rk-admin"), "resolved names")
+
+        doc = parse_yaml_subset(_KUBECONFIG_MULTI_YAML)
+        kj = kdir / "multi.json"
+        kj.write_text(json.dumps(doc), encoding="utf-8")
+        expect_eq(_parse_simple_kubeconfig(kj)["server"], "https://127.0.0.1:6443", "JSON current-context")
+
+        def variant(tag: str, text: str, substr: str) -> None:
+            path = kdir / f"{tag}.yaml"
+            path.write_text(text, encoding="utf-8")
+            _expect_gate_error(lambda: _parse_simple_kubeconfig(path), substr, f"kubeconfig {tag}")
+
+        base = _KUBECONFIG_MULTI_YAML
+        variant("no-cc", base.replace("current-context: rk-admin@rustkube\n", ""), "current-context")
+        variant("empty-cc", base.replace("current-context: rk-admin@rustkube", 'current-context: ""'), "current-context")
+        variant("unresolved-cc", base.replace("current-context: rk-admin@rustkube", "current-context: nope"), "not found")
+        variant("dup-ctx", base.replace("name: decoy@decoy", "name: rk-admin@rustkube"), "ambiguous")
+        variant("dup-cluster", base.replace("  name: decoy\n", "  name: rustkube\n"), "ambiguous")
+        variant("missing-user", base.replace("- name: rk-admin\n", "- name: someone-else\n"), "not found")
+        variant("ctx-no-user", base.replace("    namespace: default\n    user: rk-admin\n", "    namespace: default\n"), "missing 'user'")
+        variant("anchor", base.replace("server: https://10.0.0.1:6443", "server: &a https://10.0.0.1:6443"), "unsupported YAML")
+        variant("block-scalar", base.replace("token: decoy-token", "token: |"), "unsupported YAML")
+        variant("dup-key", base.replace("kind: Config\n", "kind: Config\nkind: Config\n"), "duplicate mapping key")
+
+    run_unit("r2_kubeconfig_current_context_resolution", test_kubeconfig_current_context)
+
+    # R1-10: unkillable process group keeps ownership and fails `run`.
+    def test_unkillable_pgid_ownership() -> None:
+        g = SignalGuard()
+        stuck = {"on": True}
+
+        def liveness(pgid: int) -> bool:
+            return True if stuck["on"] else _pgid_has_live_procs(pgid)
+
+        reg = ProcessRegistry(g, liveness=liveness, kill_wait_s=0.2)
+        _expect_gate_error(
+            lambda: reg.run([sys.executable, "-c", "pass"], timeout_s=5.0),
+            "still alive after SIGKILL",
+            "unkillable PGID",
+        )
+        owned = reg.owned_pgids()
+        expect_eq(len(owned), 1, "unkillable PGID ownership retained")
+        expect_eq(reg.leaked_pgids, owned, "leaked PGID recorded")
+        errs = reg.terminate_all(grace_s=0.1)
+        expect(len(errs) == 1 and "still has live processes" in errs[0], f"teardown reports leak: {errs}")
+        stuck["on"] = False
+        expect_eq(reg.terminate_all(grace_s=0.5), [], "ownership released once verified gone")
+        expect_eq(reg.owned_pgids(), [], "registry empty")
+
+        cfg, _ = make_hermetic_cfg("unkillable", liveness=lambda _pgid: True)
+        rc, rep = run_live(cfg)
+        expect(rc != 0 and rep["verdict"] == "FAIL", "unkillable PGID fails the run")
+        expect(bool(rep["cleanup"]["leaked_pgids"]), "leaked PGIDs reported")
+        preserved = rep["cleanup"]["preserved_workdir"]
+        expect(bool(preserved) and Path(preserved).is_dir(), "workdir preserved while owned processes remain")
+
+    run_unit("r2_unkillable_process_group_ownership", test_unkillable_pgid_ownership)
+
+
 def run_self_test(report_json: str | None = None) -> int:
-    """Run 100% hermetic unit tests, happy-path E2E run, and 35 mutation-killing tests."""
+    """Run 100% hermetic unit tests, happy-path E2E run, and the mutation-killing suite."""
     started_at = utc_now_iso()
     t0 = time.monotonic()
     unit_results: list[dict[str, Any]] = []
@@ -3802,6 +5312,9 @@ def run_self_test(report_json: str | None = None) -> int:
             baseline_cs: set[str] | None = None,
             cleanup_target_cri: bool = True,
             rep_path: Path | None = None,
+            native_target: bool = True,
+            ctl_bin: bool = True,
+            liveness: Any = None,
         ) -> tuple[LiveConfig, Path]:
             cri_st, nat_st = _build_fixture_states()
             cri_st_file = sandbox.path / f"cri-state-{tag}.json"
@@ -3834,7 +5347,7 @@ def run_self_test(report_json: str | None = None) -> int:
                 crictl_sha256=crictl_sha256,
                 allow_system_crictl=allow_system_crictl,
                 strict_release_gate=strict,
-                rustkube_ctl_bin=str(fake_rk_path),
+                rustkube_ctl_bin=str(fake_rk_path) if ctl_bin else None,
                 server_single_bin=None,
                 kubelet_bin=None,
                 pod_name="cri-gate-pod",
@@ -3842,9 +5355,9 @@ def run_self_test(report_json: str | None = None) -> int:
                 pod_uid="11111111-2222-3333-4444-555555555555",
                 container_name="app",
                 kubelet_container_id="rk-cid-app-001",
-                native_pod_name="native-gate-pod",
+                native_pod_name="native-gate-pod" if native_target else None,
                 native_pod_namespace="rk-native-test",
-                native_pod_uid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                native_pod_uid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" if native_target else None,
                 native_container_name="worker",
                 expected_log_lines=list(DEFAULT_EXPECTED_LOG_LINES),
                 tail_n=2,
@@ -3860,6 +5373,9 @@ def run_self_test(report_json: str | None = None) -> int:
                 timeout_s=15.0,
                 env_override=env,
                 is_self_test=True,
+                teardown_grace_s=0.3 if liveness is not None else 3.0,
+                kill_wait_s=0.2 if liveness is not None else 2.0,
+                pgid_liveness_probe=liveness,
             )
             return cfg, cri_st_file
 
@@ -3955,7 +5471,10 @@ def run_self_test(report_json: str | None = None) -> int:
 
         run_unit("nullable_json_list_helper", test_nullable_json_list_helper)
 
-        # ---- Mutation-Killing Suite (37 targeted mutations) ----
+        # ---- R2 unit tests (Astra R1 blockers) ----
+        _register_r2_unit_tests(run_unit, make_hermetic_cfg, sandbox, fake_rk_path)
+
+        # ---- Mutation-Killing Suite (targeted mutations) ----
         mutations: list[tuple[str, dict[str, Any], str]] = [
             ("M01_version_empty", {"cri_mutation": "version_empty"}, "empty output"),
             ("M02_version_v1alpha2", {"cri_mutation": "version_v1alpha2"}, "not CRI v1"),
@@ -3994,6 +5513,21 @@ def run_self_test(report_json: str | None = None) -> int:
             ("M33_doc_comments_missing_native", {"doc_path": doc_bad_path}, "do not document native command"),
             ("M34_cleanup_leak_container", {"cri_mutation": "cleanup_leak_container"}, "cleanup leak"),
             ("M35_handler_spec_socket_mismatch", {"cri_handler_spec": "k3s=cri:/run/other/containerd.sock#runc"}, "disagrees with --runtime-endpoint"),
+            ("M36_exec_diag_wrong_status", {"cri_mutation": "exec_diag_wrong_status"}, "not propagated accurately"),
+            ("M37_exec_fail_missing_stderr_payload", {"cri_mutation": "exec_fail_missing_stderr_payload"}, "remote stderr payload"),
+            ("M38_exec_fail_missing_stdout_payload", {"cri_mutation": "exec_fail_missing_stdout_payload"}, "stdout payload mismatch"),
+            ("M39_images_empty", {"cri_mutation": "images_empty"}, "'images' must be a non-empty list"),
+            ("M40_images_missing_target", {"cri_mutation": "images_missing_target"}, "image of target container"),
+            ("M41_images_nonzero", {"cri_mutation": "images_nonzero"}, "crictl images -o json failed"),
+            ("M42_inspect_wrong_state", {"cri_mutation": "inspect_wrong_state"}, "unexpected status.state"),
+            ("M43_inspect_wrong_id", {"cri_mutation": "inspect_wrong_id"}, "status.id mismatch"),
+            ("M44_inspect_bogus_succeeds", {"cri_mutation": "inspect_bogus_succeeds"}, "crictl inspect (nonexistent container)"),
+            ("M45_stats_empty", {"cri_mutation": "stats_empty"}, "'stats' must be a non-empty list"),
+            ("M46_stats_missing_memory", {"cri_mutation": "stats_missing_memory"}, "missing 'memory' sample"),
+            ("M47_strict_no_native_socket", {"native_socket": None}, "required probe skipped in strict"),
+            ("M48_strict_no_native_target", {"native_target": False}, "required probe skipped in strict"),
+            ("M49_strict_no_ctl_bin", {"ctl_bin": False}, "required probe skipped in strict"),
+            ("M50_unkillable_process_group", {"liveness": lambda _pgid: True}, "still has live processes"),
         ]
 
         for m_name, m_kwargs, expected_substr in mutations:
@@ -4146,9 +5680,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pod-uid", help="Target RustKube pod UID.")
     p.add_argument("--container-name", default="app", help="Target container name (default: app).")
     p.add_argument("--kubelet-container-id", help="Optional expected `io.rustkube.container-id` value.")
-    p.add_argument("--native-pod-name", help="Optional native-runtime pod name for `rustkube ctl` live check.")
+    p.add_argument(
+        "--native-pod-name",
+        help="Native-runtime pod name for the `rustkube ctl` logs/exec check (required in strict mode).",
+    )
     p.add_argument("--native-pod-namespace", default="default", help="Native pod namespace.")
-    p.add_argument("--native-pod-uid", help="Optional native-runtime pod UID for `rustkube ctl` live check.")
+    p.add_argument(
+        "--native-pod-uid",
+        help="Native-runtime pod UID for the `rustkube ctl` logs/exec check (required in strict mode).",
+    )
     p.add_argument("--native-container-name", default="app", help="Native container name.")
     p.add_argument(
         "--expected-log-line",
