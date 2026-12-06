@@ -41,6 +41,7 @@ use super::{
     template,
 };
 
+mod cd4;
 mod r2;
 mod r3;
 mod r4;

@@ -1,0 +1,295 @@
+//! Byte-exact upstream `pod-template-hash` (`controller.ComputeHash`).
+//!
+//! Upstream (`pkg/controller/controller_utils.go:1395-1407` at v1.37.3):
+//!
+//! ```go
+//! hasher := fnv.New32a()
+//! hashutil.DeepHashObject(hasher, *template) // fmt.Fprintf(h, "%v", dump.ForHash(t))
+//! if collisionCount != nil {
+//!     b := make([]byte, 8)
+//!     binary.LittleEndian.PutUint32(b, uint32(*collisionCount))
+//!     hasher.Write(b)
+//! }
+//! return rand.SafeEncodeString(fmt.Sprint(hasher.Sum32()))
+//! ```
+//!
+//! `dump.ForHash` (`k8s.io/utils/dump/dump.go`) is go-spew's `%#v` with
+//! `{Indent: " ", SortKeys, DisableMethods, SpewKeys,
+//! DisablePointerAddresses, DisableCapacities}`. [`render`] reproduces that
+//! output (`go-spew/spew/format.go`) for the `v1.PodTemplateSpec` type tree:
+//!
+//! * struct fields print `Name:(gotype)value`, separated by one space;
+//!   slice elements and map keys/values print without their type;
+//! * nil pointers / slices / maps print `<nil>`; a non-nil pointer prints
+//!   `(*T)` then the pointee; strings print raw (unquoted);
+//! * map keys are sorted by their string form.
+//!
+//! The Go field order, Go field names and Go type strings come from the
+//! checked-in apigen IR (`apigen/ir/v1.37.3`), compiled into
+//! [`spew_table`] (regenerated and drift-checked by
+//! `template_hash::tests::spew_table_is_generated_from_apigen_ir`).
+//!
+//! The rendered value is the one upstream's kube-controller-manager really
+//! hashes: its informers decode **protobuf**, so empty lists and maps arrive
+//! as `nil`, every non-pointer `resource.Quantity` is `ParseQuantity` of its
+//! `String()` (an absent one becomes `"0"`), and timestamps are rebuilt by
+//! `time.Unix(..).Local()`. The input is the template's wire JSON, which
+//! carries exactly the information the protobuf form does.
+//!
+//! Known inexact corners (both need state that is not in the object):
+//!
+//! * a non-null `metav1.Time` inside the template (`metadata.creationTimestamp`
+//!   / `deletionTimestamp` / `managedFields[].time`): upstream's `loc` field
+//!   points at the KCM process's `time.Local`, whose spew rendering depends
+//!   on the host time zone database and on whether the process has already
+//!   initialised it. `wall`/`ext` are exact; `loc` is rendered as an
+//!   uninitialised `Local`.
+//! * `managedFields[].fieldsV1`: upstream hashes the raw bytes as originally
+//!   sent; this renders their compact, key-sorted re-encoding.
+
+mod quantity;
+#[rustfmt::skip]
+mod spew_table;
+#[cfg(test)]
+mod tests;
+
+use rk_api_core::PodTemplateSpec;
+use rk_api_meta::Time;
+use serde_json::{Map, Value};
+
+use crate::util::{fnv32a, safe_encode_string};
+
+/// Go container shape of a field (IR `type.shape`).
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Plain value.
+    Value,
+    /// `*T`.
+    Ptr,
+    /// `[]T`.
+    List,
+    /// `map[string]T`.
+    Map,
+}
+
+/// Element kind of a field (IR `type.kind`).
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Any string kind (`string`, `types.UID`, `v1.Protocol`, ...).
+    Str,
+    /// `bool`.
+    Bool,
+    /// Any signed integer.
+    Int,
+    /// `resource.Quantity`.
+    Quantity,
+    /// `intstr.IntOrString`.
+    IntOrString,
+    /// `metav1.Time`.
+    Time,
+    /// `metav1.FieldsV1`.
+    FieldsV1,
+    /// A struct.
+    Msg(&'static Msg),
+}
+
+/// One Go struct field.
+struct Field {
+    /// Go field name.
+    go: &'static str,
+    /// JSON name (`""` for inline fields).
+    json: &'static str,
+    /// `reflect.Type.String()` of the field.
+    go_type: &'static str,
+    shape: Shape,
+    kind: Kind,
+    /// Embedded `json:",inline"` struct.
+    inline: bool,
+}
+
+/// One Go struct type.
+struct Msg {
+    /// Fields in Go declaration order.
+    fields: &'static [Field],
+}
+
+const NIL: &str = "<nil>";
+
+/// Upstream `controller.ComputeHash(template, collisionCount)`.
+#[must_use]
+pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
+    let mut dump = String::with_capacity(8 * 1024);
+    render(template, &mut dump);
+    // `binary.LittleEndian.PutUint32(make([]byte, 8), uint32(cc))`.
+    let cc = collision_count.map(|c| {
+        let [b0, b1, b2, b3] = c.to_le_bytes();
+        [b0, b1, b2, b3, 0, 0, 0, 0]
+    });
+    let h = match &cc {
+        Some(bytes) => fnv32a(&[dump.as_bytes(), bytes]),
+        None => fnv32a(&[dump.as_bytes()]),
+    };
+    safe_encode_string(&h.to_string())
+}
+
+/// Appends upstream `dump.ForHash(*template)` for `template` to `out`.
+pub fn render(template: &PodTemplateSpec, out: &mut String) {
+    let mut wire = Vec::new();
+    let value: Option<Value> = rk_wire::encode_json(template, &mut wire)
+        .ok()
+        .and_then(|()| serde_json::from_slice(&wire).ok());
+    render_json(value.as_ref(), out);
+}
+
+/// [`render`] over the template's wire JSON.
+fn render_json(template: Option<&Value>, out: &mut String) {
+    out.push_str("(v1.PodTemplateSpec)");
+    write_struct(
+        out,
+        &spew_table::CORE_V1_POD_TEMPLATE_SPEC,
+        template.and_then(Value::as_object),
+    );
+}
+
+fn write_struct(out: &mut String, msg: &Msg, obj: Option<&Map<String, Value>>) {
+    out.push('{');
+    for (i, f) in msg.fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(f.go);
+        out.push(':');
+        out.push('(');
+        out.push_str(f.go_type);
+        out.push(')');
+        if f.inline {
+            // Embedded struct: its JSON members live in the parent object.
+            if let Kind::Msg(m) = f.kind {
+                write_struct(out, m, obj);
+            }
+            continue;
+        }
+        let v = obj.and_then(|o| o.get(f.json)).filter(|v| !v.is_null());
+        write_field(out, f, v);
+    }
+    out.push('}');
+}
+
+/// The field's value after its `(type)` prefix.
+fn write_field(out: &mut String, f: &Field, v: Option<&Value>) {
+    match f.shape {
+        Shape::Value => write_bare(out, f.kind, v),
+        Shape::Ptr => match v {
+            None => out.push_str(NIL),
+            Some(v) => write_bare(out, f.kind, Some(v)),
+        },
+        // Protobuf decoding never yields an empty non-nil list or map.
+        Shape::List => match v.and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            None => out.push_str(NIL),
+            Some(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    write_bare(out, f.kind, Some(item).filter(|v| !v.is_null()));
+                }
+                out.push(']');
+            }
+        },
+        Shape::Map => match v.and_then(Value::as_object).filter(|m| !m.is_empty()) {
+            None => out.push_str(NIL),
+            Some(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                out.push_str("map[");
+                for (i, (k, val)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(k);
+                    out.push(':');
+                    write_bare(out, f.kind, Some(val).filter(|v| !v.is_null()));
+                }
+                out.push(']');
+            }
+        },
+    }
+}
+
+/// A value without its type prefix (`None` = Go zero value).
+fn write_bare(out: &mut String, kind: Kind, v: Option<&Value>) {
+    match kind {
+        Kind::Str => out.push_str(v.and_then(Value::as_str).unwrap_or_default()),
+        Kind::Bool => out.push_str(if v.and_then(Value::as_bool).unwrap_or(false) {
+            "true"
+        } else {
+            "false"
+        }),
+        Kind::Int => out.push_str(&v.and_then(Value::as_i64).unwrap_or(0).to_string()),
+        Kind::Msg(m) => write_struct(out, m, v.and_then(Value::as_object)),
+        // A non-pointer quantity always crosses protobuf as `String()`, which
+        // is "0" for the zero value.
+        Kind::Quantity => match v {
+            Some(Value::String(s)) => quantity::write(out, s),
+            Some(Value::Number(n)) => quantity::write(out, &n.to_string()),
+            _ => quantity::write(out, "0"),
+        },
+        Kind::IntOrString => {
+            let (ty, int_val, str_val) = match v {
+                Some(Value::String(s)) => (1, 0, s.as_str()),
+                Some(n) => (0, n.as_i64().unwrap_or(0), ""),
+                None => (0, 0, ""),
+            };
+            out.push_str("{Type:(intstr.Type)");
+            out.push_str(if ty == 1 { "1" } else { "0" });
+            out.push_str(" IntVal:(int32)");
+            out.push_str(&int_val.to_string());
+            out.push_str(" StrVal:(string)");
+            out.push_str(str_val);
+            out.push('}');
+        }
+        Kind::Time => write_time(out, v.and_then(Value::as_str)),
+        Kind::FieldsV1 => {
+            out.push_str("{Raw:([]uint8)");
+            match v.and_then(|v| serde_json::to_vec(v).ok()) {
+                None => out.push_str(NIL),
+                Some(raw) => {
+                    out.push('[');
+                    for (i, b) in raw.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&b.to_string());
+                    }
+                    out.push(']');
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// `metav1.Time` as decoded from protobuf (`time_proto.go` `Unmarshal`):
+/// the zero time for an absent value, else
+/// `time.Unix(sec, nsec).Local()` = `{wall: nsec, ext: sec + 62135596800,
+/// loc: &localLoc}` (see the module docs for `loc`).
+fn write_time(out: &mut String, rfc3339: Option<&str>) {
+    let t = rfc3339
+        .and_then(|s| Time::parse(s).ok())
+        .filter(|t| !t.is_zero());
+    out.push_str("{Time:(time.Time){wall:(uint64)");
+    match t {
+        None => out.push_str("0 ext:(int64)0 loc:(*time.Location)<nil>}}"),
+        Some(t) => {
+            out.push_str(&t.nanos().to_string());
+            out.push_str(" ext:(int64)");
+            out.push_str(&t.unix_seconds().saturating_add(62_135_596_800).to_string());
+            out.push_str(
+                " loc:(*time.Location){name:(string) zone:([]time.zone)<nil> \
+                 tx:([]time.zoneTrans)<nil> extend:(string) cacheStart:(int64)0 \
+                 cacheEnd:(int64)0 cacheZone:(*time.zone)<nil>}}}",
+            );
+        }
+    }
+}
