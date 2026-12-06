@@ -984,6 +984,13 @@ pub async fn delete_key(cfg: &StoreDeleteKeyConfig) -> Result<DeleteKeyOutcome, 
         let store_dir = cfg_cloned.data_dir.join("store");
         let wal_dir = store_dir.join("wal");
         let ckpt_dir = store_dir.join("checkpoints");
+        if !store_dir.exists() && cfg_cloned.data_dir.join("ha").is_dir() {
+            return Err(err_config(format!(
+                "`store delete-key` only supports single-node stores ({}), not HA voter stores ({})",
+                store_dir.display(),
+                cfg_cloned.data_dir.join("ha").display(),
+            )));
+        }
         require_existing_dir(&store_dir, "store directory")?;
         require_existing_dir(&wal_dir, "WAL directory")?;
         require_existing_dir(&ckpt_dir, "checkpoint directory")?;
