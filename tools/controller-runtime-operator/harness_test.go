@@ -183,12 +183,16 @@ func keepArtifacts(t *testing.T, paths ...string) {
 }
 
 // managedProcess tracks a spawned child process group tied to the test binary
-// lifetime (via Linux Pdeathsig on a locked OS thread + a SIGINT/SIGTERM
-// handler that tears down active child process groups before exit).
+// lifetime (via Linux Pdeathsig=SIGKILL on a locked OS thread + a
+// SIGINT/SIGTERM handler that tears down active child process groups before
+// exit).
 type managedProcess struct {
 	pid      int
 	done     chan struct{}
 	waitErr  error
+	sigMu    sync.Mutex
+	reaping  bool
+	handle   *processHandle
 	termOnce sync.Once
 	killOnce sync.Once
 }
@@ -266,10 +270,31 @@ func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
 		}
 		pid := cmd.Process.Pid
 		p.pid = pid
+		if h, err := openProcessHandle(pid); err == nil {
+			p.handle = h
+		}
 		registerActiveProcess(p)
 		started <- nil
 
+		// On Linux, wait on the pidfd before cmd.Wait() reaps the child so
+		// signaling is disarmed while the PID/PGID is still guaranteed unreaped
+		// and cannot be reused by an unrelated process.
+		if p.handle != nil && p.handle.supportsExitPoll() {
+			p.handle.waitUntilExited()
+			p.sigMu.Lock()
+			p.reaping = true
+			p.handle.disarm()
+			p.sigMu.Unlock()
+		}
+
 		err := cmd.Wait()
+		p.sigMu.Lock()
+		p.reaping = true
+		if p.handle != nil {
+			p.handle.close()
+		}
+		p.sigMu.Unlock()
+
 		unregisterActiveProcess(pid)
 		p.waitErr = err
 		close(p.done)
@@ -290,19 +315,40 @@ func (p *managedProcess) exited() bool {
 	}
 }
 
+func (p *managedProcess) signal(sig syscall.Signal) error {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	if p.reaping || p.exited() {
+		return syscall.ESRCH
+	}
+	if p.handle != nil {
+		return p.handle.signal(sig)
+	}
+	return syscall.Kill(p.pid, sig)
+}
+
+func (p *managedProcess) signalGroup(sig syscall.Signal) {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	if p.reaping || p.exited() {
+		return
+	}
+	_ = syscall.Kill(-p.pid, sig)
+}
+
 func (p *managedProcess) terminate(grace time.Duration) (error, bool) {
 	if p.exited() {
 		return p.waitErr, false
 	}
 	p.termOnce.Do(func() {
-		_ = syscall.Kill(-p.pid, syscall.SIGTERM)
+		p.signalGroup(syscall.SIGTERM)
 	})
 	select {
 	case <-p.done:
 		return p.waitErr, false
 	case <-time.After(grace):
 		p.killOnce.Do(func() {
-			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+			p.signalGroup(syscall.SIGKILL)
 		})
 		<-p.done
 		return p.waitErr, true
