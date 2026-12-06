@@ -18,7 +18,7 @@ use std::time::Duration;
 use rk_api_core::Binding;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
-use rk_api_meta::{DeleteOptions, ListMeta, Status, StatusDetails, TypeMeta};
+use rk_api_meta::{DeleteOptions, ListMeta, Preconditions, Status, StatusDetails, TypeMeta};
 use rk_api_policy::Eviction;
 use rk_client_api::Identity;
 use rk_store_api::{KvStore, Revision, WatchCursor};
@@ -589,18 +589,17 @@ pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
 }
 
 /// Whether `info` / `req` asks for a dry run: `?dryRun=All`, **or** — for
-/// DELETE / deletecollection — `dryRun` in the body `DeleteOptions` (JSON
-/// or Protobuf, exactly what [`delete_options`] will honour). Decides
-/// whether a request may run the writing CRD controllers; a body that does
-/// not decode counts as a dry run (read-only: the request fails anyway).
+/// DELETE / deletecollection with a non-empty body — `dryRun` in the body
+/// `DeleteOptions` only (upstream ignores all `DeleteOptions` query params
+/// when a body is present:
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-126,272-301`).
+/// Decides whether a request may run the writing CRD controllers; a body that
+/// does not decode counts as a dry run (read-only: the request fails anyway).
 pub(crate) fn request_dry_run(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> bool {
-    if info.query.dry_run() {
-        return true;
+    if matches!(info.verb, Verb::Delete | Verb::DeleteCollection) && !req.body.is_empty() {
+        return body_dry_run(req, &info.query);
     }
-    if req.body.is_empty() || !matches!(info.verb, Verb::Delete | Verb::DeleteCollection) {
-        return false;
-    }
-    body_dry_run(req, &info.query)
+    info.query.dry_run()
 }
 
 #[cold]
@@ -612,31 +611,46 @@ fn body_dry_run(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> bool {
     }
 }
 
-/// Merges query parameters into body `DeleteOptions` and validates them.
+/// Decodes and validates `DeleteOptions` matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-126,272-301`
+/// and `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346`:
+/// when a request body is present, it is decoded exclusively and all
+/// `DeleteOptions` query parameters are ignored; only when the body is empty
+/// are query parameters (`gracePeriodSeconds`, `propagationPolicy`,
+/// `orphanDependents`, `dryRun`, `uid`, `resourceVersion`) converted into
+/// `DeleteOptions`.
 pub(crate) fn delete_options(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<DeleteOptions> {
-    let mut o = if req.body.is_empty() {
-        DeleteOptions::default()
+    let o = if req.body.is_empty() {
+        let mut o = DeleteOptions::default();
+        if let Some(g) = q.grace_period_seconds() {
+            o.grace_period_seconds = Some(g);
+        }
+        match q.propagation_policy {
+            PropagationPolicy::Orphan => o.propagation_policy = Some("Orphan".to_owned()),
+            PropagationPolicy::Background => o.propagation_policy = Some("Background".to_owned()),
+            PropagationPolicy::Foreground => o.propagation_policy = Some("Foreground".to_owned()),
+            PropagationPolicy::Unset => {}
+        }
+        if let Some(od) = q.orphan_dependents() {
+            o.orphan_dependents = Some(od);
+        }
+        if q.dry_run() {
+            o.dry_run = vec!["All".to_owned()];
+        }
+        if !q.uid.is_empty() || !q.resource_version.is_empty() {
+            o.preconditions = Some(Box::new(Preconditions {
+                uid: (!q.uid.is_empty()).then(|| q.uid.to_owned()),
+                resource_version: (!q.resource_version.is_empty())
+                    .then(|| q.resource_version.to_owned()),
+            }));
+        }
+        o
     } else {
         decode_body::<DeleteOptions>(req, q)?.0
     };
-    if let Some(g) = q.grace_period_seconds() {
-        o.grace_period_seconds = Some(g);
-    }
-    match q.propagation_policy {
-        PropagationPolicy::Orphan => o.propagation_policy = Some("Orphan".to_owned()),
-        PropagationPolicy::Background => o.propagation_policy = Some("Background".to_owned()),
-        PropagationPolicy::Foreground => o.propagation_policy = Some("Foreground".to_owned()),
-        PropagationPolicy::Unset => {}
-    }
-    if let Some(od) = q.orphan_dependents() {
-        o.orphan_dependents = Some(od);
-    }
-    if q.dry_run() && o.dry_run.is_empty() {
-        o.dry_run = vec!["All".to_owned()];
-    }
     let mut errs = ErrorList::new();
     if o.orphan_dependents.is_some() && o.propagation_policy.is_some() {
         errs.push(FieldError::invalid(
@@ -670,9 +684,9 @@ pub(crate) fn delete_options(
 }
 
 /// Returns whether a request asked for server dry-run (`dryRun=All` in the
-/// query string, or `DeleteOptions.dryRun` containing `"All"` in a `DELETE`
-/// body). Used only when [`crate::server::ApiServer::with_request_observer`]
-/// is installed.
+/// query string, or — when a `DELETE` body is present — `DeleteOptions.dryRun`
+/// containing `"All"` in that body alone). Used only when
+/// [`crate::server::ApiServer::with_request_observer`] is installed.
 pub(crate) fn observed_dry_run(
     method: Method,
     target: &str,
@@ -680,7 +694,8 @@ pub(crate) fn observed_dry_run(
     body: &[u8],
 ) -> bool {
     let mut scratch = UrlScratch::new();
-    let Ok(info) = rk_wire::parse_request(method, target, &mut scratch) else {
+    let Ok(info) = rk_wire::parse_request_with_body(method, target, !body.is_empty(), &mut scratch)
+    else {
         return false;
     };
     if method == Method::Delete && !body.is_empty() {
@@ -688,7 +703,7 @@ pub(crate) fn observed_dry_run(
             return false;
         };
         let mut warnings = Vec::new();
-        let Ok(mut opts) = rk_wire::decode::<DeleteOptions>(
+        let Ok(opts) = rk_wire::decode::<DeleteOptions>(
             body,
             format,
             &DecodeOptions::default(),
@@ -696,9 +711,6 @@ pub(crate) fn observed_dry_run(
         ) else {
             return false;
         };
-        if info.query.dry_run() && opts.dry_run.is_empty() {
-            opts.dry_run.push("All".to_owned());
-        }
         return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
     }
     info.query.dry_run()
@@ -881,7 +893,8 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
-    let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+    let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection)
+        || (info.verb == Verb::Patch && info.name.is_empty());
     let scope_ok = if def.namespaced {
         collection || !info.namespace.is_empty()
     } else {
@@ -1301,7 +1314,12 @@ where
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
+        let res = match rk_wire::parse_request_with_body(
+            req.method,
+            req.target,
+            !req.body.is_empty(),
+            &mut scratch,
+        ) {
             Ok(info) => {
                 if let Some(st) = &self.crds {
                     // Two atomic loads on the hot path; the (boxed) reload
@@ -1525,16 +1543,23 @@ where
         let watch_info = named_watch_info(info, req.target, &mut qbuf)?.map(Box::new);
         let info = watch_info.as_deref().unwrap_or(info);
         let verb = info.verb;
+        // Route-level 405s matching upstream `endpoints/installer.go` +
+        // `server/handler.go:176-184` (`serviceErrorHandler`):
+        // - POST on a named main resource (`installer.go:539`)
+        // - PATCH on a collection URL (`installer.go:539,583`: itemPath only)
+        // - DELETECOLLECTION on a namespaced resource without a namespace, or
+        //   on a resource with no `CollectionDeleter` (`namespaces`,
+        //   `pkg/registry/core/namespace/storage/storage.go:44-308`)
         let method_not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => def.namespaced && info.namespace.is_empty(),
+            Verb::Patch => info.name.is_empty(),
+            Verb::DeleteCollection => {
+                !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
+            }
             _ => false,
         };
         if method_not_allowed {
-            return Err(ApiError::method_not_supported(
-                crate::error::gr(def.group, def.resource),
-                verb.as_str(),
-            ));
+            return Err(ApiError::method_not_allowed());
         }
         check(
             &*self.authz,
@@ -1654,7 +1679,7 @@ where
             (Verb::DeleteCollection, "") => {
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
             }
-            (verb, _) => Err(ApiError::method_not_supported(qr::<K>(), verb.as_str())),
+            (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
