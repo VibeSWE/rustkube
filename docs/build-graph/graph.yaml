@@ -2256,8 +2256,7 @@
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
   phase: 2
   track: 09
-  status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): a matching PV and PVC both stay Pending; the binder is not started. Closing this node is also gated on upstream audit S1 (P0: kubernetes.io/pvc-protection and pv-protection finalizers)."
+  status: done
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core

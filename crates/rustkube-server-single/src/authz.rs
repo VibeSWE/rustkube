@@ -204,13 +204,22 @@ pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
 /// `system:rk-controller-manager` were granted once. Present ⇒ never granted
 /// again, so an admin who later deletes or narrows them keeps that decision.
 pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// Migration marker: on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
 /// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
 /// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
 /// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Migration marker (current): on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// an **exact** v4 controller-manager `ClusterRole`
+/// ([`controller_manager_cluster_role_v4`]) was upgraded in place to the
+/// role that also covers the storage controllers (PV binder, PVC / PV
+/// protection, attach-detach: `storage.k8s.io` reads, `volumeattachments`
+/// create / delete, PV / PVC / Node status writes), which the server runs
+/// since `storage.k8s.io/v1` is served. Administrator deletions and
+/// customisations are preserved, as before.
+pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager-storage";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -509,20 +518,44 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
 /// default-ServiceAccount controller is the single owner of `default`
 /// ServiceAccounts (it applies `--no-automount-default-sa-token`
 /// consistently; two racing creators would not).
-pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+///
+/// The Track 09 storage controllers run too (`storage.k8s.io/v1` is
+/// served): the PV / PVC binder (`persistentvolume-binder-controller`,
+/// `Immediate` binding and the `WaitForFirstConsumer` hand-off from the
+/// scheduler's `VolumeBinding` plugin), the `kubernetes.io/pvc-protection`
+/// and `kubernetes.io/pv-protection` finalizer controllers, and the CSI
+/// attach-detach controller (`VolumeAttachment` lifecycle).
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
     rk_controller_manager::ControllerName::ReplicaSet,
     rk_controller_manager::ControllerName::Deployment,
     rk_controller_manager::ControllerName::EndpointSlice,
     rk_controller_manager::ControllerName::Namespace,
     rk_controller_manager::ControllerName::RootCaPublisher,
     rk_controller_manager::ControllerName::GarbageCollector,
+    rk_controller_manager::ControllerName::PersistentVolumeBinder,
+    rk_controller_manager::ControllerName::PvcProtection,
+    rk_controller_manager::ControllerName::PvProtection,
+    rk_controller_manager::ControllerName::AttachDetach,
 ];
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
 /// (the only `create` grants): ReplicaSet → pods, Deployment → replicasets,
 /// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
-/// configmaps, every controller → events.
+/// configmaps, AttachDetach → volumeattachments, every controller → events.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
+    ("", "configmaps"),
+    ("", "events"),
+    ("", "pods"),
+    ("apps", "replicasets"),
+    ("discovery.k8s.io", "endpointslices"),
+    ("events.k8s.io", "events"),
+    ("storage.k8s.io", "volumeattachments"),
+];
+
+/// [`CONTROLLER_MANAGER_CREATES`] of the v4 role (before the storage
+/// controllers ran in the server): frozen, see
+/// [`controller_manager_cluster_role_v4`].
+const CONTROLLER_MANAGER_CREATES_V4: &[(&str, &str)] = &[
     ("", "configmaps"),
     ("", "events"),
     ("", "pods"),
@@ -531,13 +564,40 @@ pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
     ("events.k8s.io", "events"),
 ];
 
-/// Status / finalize subresources [`CORE_CONTROLLERS`] write.
+/// Status / finalize subresources [`CORE_CONTROLLERS`] write: the storage
+/// controllers write PV / PVC phases and `Node.status.volumesAttached`.
 pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
+    ("", "namespaces/finalize"),
+    ("", "namespaces/status"),
+    ("", "nodes/status"),
+    ("", "persistentvolumeclaims/status"),
+    ("", "persistentvolumes/status"),
+    ("apps", "deployments/status"),
+    ("apps", "replicasets/status"),
+];
+
+/// [`CONTROLLER_MANAGER_SUBRESOURCES`] of the v4 role: frozen, see
+/// [`controller_manager_cluster_role_v4`].
+const CONTROLLER_MANAGER_SUBRESOURCES_V4: &[(&str, &str)] = &[
     ("", "namespaces/finalize"),
     ("", "namespaces/status"),
     ("apps", "deployments/status"),
     ("apps", "replicasets/status"),
 ];
+
+/// `storage.k8s.io` resources the storage controllers watch (not in the
+/// garbage collector's registry): StorageClasses (PV binder), CSIDrivers,
+/// CSINodes and VolumeAttachments (attach-detach).
+pub const CONTROLLER_MANAGER_STORAGE_READS: &[&str] = &[
+    "csidrivers",
+    "csinodes",
+    "storageclasses",
+    "volumeattachments",
+];
+
+/// `storage.k8s.io` resources the attach-detach controller deletes
+/// (UID-preconditioned detach).
+pub const CONTROLLER_MANAGER_STORAGE_DELETES: &[&str] = &["volumeattachments"];
 
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
@@ -559,8 +619,42 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   (namespace cleanup); cluster-scoped RBAC stays read-only.
 /// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
+/// * **Storage** (PV binder, PVC / PV protection, attach-detach): PVs and
+///   PVCs are registry kinds (covered above); `storage.k8s.io`
+///   [`CONTROLLER_MANAGER_STORAGE_READS`] are read-only except
+///   `volumeattachments` create ([`CONTROLLER_MANAGER_CREATES`]) and delete
+///   ([`CONTROLLER_MANAGER_STORAGE_DELETES`]); PV / PVC / Node status are in
+///   [`CONTROLLER_MANAGER_SUBRESOURCES`].
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
+    derive_controller_manager_cluster_role(
+        CONTROLLER_MANAGER_CREATES,
+        CONTROLLER_MANAGER_SUBRESOURCES,
+        true,
+    )
+}
+
+/// The **exact** `ClusterRole/system:rk-controller-manager` every server
+/// from the least-privilege rewrite up to the one that started the storage
+/// controllers created (migration marker
+/// [`MIGRATION_V4_CONTROLLER_MANAGER`]): the current role without the
+/// storage grants. Kept only so the one-time v5 migration can recognise an
+/// untouched v4 role (rules equal **exactly**) and replace it in place; any
+/// other rule set is an administrator's decision and is preserved.
+#[must_use]
+pub fn controller_manager_cluster_role_v4() -> ClusterRole {
+    derive_controller_manager_cluster_role(
+        CONTROLLER_MANAGER_CREATES_V4,
+        CONTROLLER_MANAGER_SUBRESOURCES_V4,
+        false,
+    )
+}
+
+fn derive_controller_manager_cluster_role(
+    creates_list: &[(&str, &str)],
+    subresources: &[(&str, &str)],
+    storage: bool,
+) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
@@ -620,15 +714,28 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
         rbac_ns,
     ));
     rules.push(rule(&["get", "list", "watch"], RBAC, rbac_cluster));
+    if storage {
+        const STORAGE: &str = "storage.k8s.io";
+        rules.push(rule(
+            &["get", "list", "watch"],
+            STORAGE,
+            CONTROLLER_MANAGER_STORAGE_READS.to_vec(),
+        ));
+        rules.push(rule(
+            &["delete"],
+            STORAGE,
+            CONTROLLER_MANAGER_STORAGE_DELETES.to_vec(),
+        ));
+    }
     let mut creates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_CREATES {
+    for &(g, r) in creates_list {
         creates.entry(g).or_default().push(r);
     }
     for (g, rs) in creates {
         rules.push(rule(&["create"], g, rs));
     }
     let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+    for &(g, r) in subresources {
         subs.entry(g).or_default().push(r);
     }
     for (g, rs) in subs {
@@ -1866,6 +1973,105 @@ mod tests {
             !CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccount),
             "the server's own default-SA controller is the single owner"
         );
+    }
+
+    /// rk-controllers-storage: the storage controllers the server runs get
+    /// exactly what they write — `storage.k8s.io` reads, `volumeattachments`
+    /// create / delete (never update: the external attacher owns the
+    /// status), PV / PVC / Node status — and nothing on CSIDrivers, CSINodes
+    /// or StorageClasses beyond reads. The frozen v4 role is the current
+    /// one without those grants (what the v5 migration recognises).
+    #[test]
+    fn controller_manager_role_covers_storage_controllers() {
+        use rk_controller_manager::ControllerName;
+        let role = controller_manager_cluster_role();
+        for c in [
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+            ControllerName::AttachDetach,
+        ] {
+            assert!(CORE_CONTROLLERS.contains(&c), "{c} not started");
+        }
+        for r in CONTROLLER_MANAGER_STORAGE_READS {
+            for verb in ["get", "list", "watch"] {
+                assert!(role_allows(&role, "storage.k8s.io", r, verb), "{verb} {r}");
+            }
+        }
+        for verb in ["create", "delete"] {
+            assert!(role_allows(
+                &role,
+                "storage.k8s.io",
+                "volumeattachments",
+                verb
+            ));
+        }
+        for r in [
+            "csidrivers",
+            "csinodes",
+            "storageclasses",
+            "volumeattachments",
+        ] {
+            for verb in ["update", "patch", "deletecollection"] {
+                assert!(
+                    !role_allows(&role, "storage.k8s.io", r, verb),
+                    "unexpected {verb} {r}"
+                );
+            }
+        }
+        for r in ["csidrivers", "csinodes", "storageclasses"] {
+            for verb in ["create", "delete"] {
+                assert!(
+                    !role_allows(&role, "storage.k8s.io", r, verb),
+                    "unexpected {verb} {r}"
+                );
+            }
+        }
+    }
+
+    /// The storage controllers' core-group writes: PV / PVC updates
+    /// (finalizers, binding) and PV / PVC / Node status, never PV / PVC
+    /// create.
+    #[test]
+    fn controller_manager_role_covers_storage_core_writes() {
+        let role = controller_manager_cluster_role();
+        for r in ["persistentvolumes", "persistentvolumeclaims"] {
+            for verb in ["get", "list", "watch", "update"] {
+                assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+            }
+            assert!(!role_allows(&role, "", r, "create"), "create {r}");
+        }
+        for r in [
+            "persistentvolumes/status",
+            "persistentvolumeclaims/status",
+            "nodes/status",
+        ] {
+            assert!(role_allows(&role, "", r, "update"), "update {r}");
+            assert!(role_allows(&role, "", r, "patch"), "patch {r}");
+        }
+    }
+
+    /// The frozen v4 role is the current one without the storage grants
+    /// (what the v5 migration recognises and upgrades in place).
+    #[test]
+    fn controller_manager_role_v4_is_frozen_without_storage() {
+        let role = controller_manager_cluster_role();
+        let v4 = controller_manager_cluster_role_v4();
+        assert_ne!(v4.rules, role.rules);
+        assert!(!role_allows(
+            &v4,
+            "storage.k8s.io",
+            "volumeattachments",
+            "create"
+        ));
+        assert!(!role_allows(
+            &v4,
+            "storage.k8s.io",
+            "storageclasses",
+            "list"
+        ));
+        assert!(!role_allows(&v4, "", "persistentvolumes/status", "update"));
+        assert!(role_allows(&v4, "apps", "replicasets/status", "update"));
     }
 
     #[test]

@@ -217,6 +217,7 @@ DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
         "policy/v1",
         "rbac.authorization.k8s.io/v1",
         "scheduling.k8s.io/v1",
+        "storage.k8s.io/v1",
         "v1",
     }
 )

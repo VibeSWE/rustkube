@@ -181,6 +181,9 @@ test_obj!(
     true
 );
 
+// Uses `test_obj!` (above) and the helpers below.
+mod controllers_storage;
+
 fn node_is_ready(n: &Node) -> bool {
     n.status
         .conditions
@@ -3746,8 +3749,12 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             .unwrap();
     }
 
-    // 3. Create a Pod referencing `referenced-pvc` and wait for scheduling to `pvc-node`.
+    // 3. Create a Pod referencing `referenced-pvc`, bound to `pvc-node`
+    //    directly: the claim is never bound to a volume, so the scheduler's
+    //    `VolumeBinding` plugin (rk-controllers-storage) rightly refuses to
+    //    schedule it ("unbound immediate PersistentVolumeClaims").
     let mut pod = sample_pod("default", "pvc-consumer");
+    pod.0.spec.node_name = "pvc-node".to_owned();
     pod.0.spec.volumes = vec![Volume {
         name: "data".to_owned(),
         volume_source: VolumeSource {
@@ -7045,7 +7052,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7055,7 +7062,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7117,7 +7124,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -7185,7 +7192,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7195,6 +7202,104 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
         let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
         assert_eq!(get_role(remote).await.0.rules, want, "{what} after restart");
         h.shutdown().await.unwrap();
+    }
+}
+
+/// rk-controllers-storage: a store written by a server from before the
+/// storage controllers ran in the shipped server carries the
+/// `v4-controller-manager` marker and the **exact** v4
+/// `system:rk-controller-manager` role (no `storage.k8s.io` grants). The
+/// upgrade boot replaces its rules in place and records the v5 marker; a
+/// role an administrator customised is preserved untouched (the marker is
+/// still written), and later restarts never touch either again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controllers_storage_v4_controller_manager_role_gains_storage_custom_role_preserved() {
+    use rk_api_rbac::PolicyRule;
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_cluster_role_v4,
+    };
+    let grants_attach = |rules: &Option<Vec<PolicyRule>>| {
+        rules.iter().flatten().any(|r| {
+            r.api_groups.iter().any(|g| g == "storage.k8s.io")
+                && r.resources.iter().any(|x| x == "volumeattachments")
+                && r.verbs.iter().flatten().any(|v| v == "create")
+        })
+    };
+    let v4 = controller_manager_cluster_role_v4();
+    let current = controller_manager_cluster_role();
+    assert!(!grants_attach(&v4.rules), "the frozen v4 role");
+    assert!(grants_attach(&current.rules), "the current role");
+
+    let mut custom_rules = v4.rules.clone().unwrap();
+    custom_rules.push(PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["example.com".to_owned()],
+        resources: vec!["widgets".to_owned()],
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    });
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let get_role = |remote: RemoteClient| async move {
+        remote
+            .get_typed::<CrObj>(
+                &RequestContext::new(Identity::apiserver()),
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+    };
+    for (rules, want, what) in [
+        (v4.rules.clone(), current.rules.clone(), "exact v4 role"),
+        (
+            Some(custom_rules.clone()),
+            Some(custom_rules.clone()),
+            "customised role",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        // Make the store look like a v4 cluster.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = get_role(remote.clone()).await;
+        role.0.rules = rules;
+        remote
+            .update_typed(&admin_ctx, &role, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        for boot in ["upgrade boot", "restart after the v5 marker"] {
+            let h = SingleNodeServer::start(durable()).await.unwrap();
+            let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+            assert_eq!(get_role(remote).await.0.rules, want, "{what}: {boot}");
+            let (m, _) = h
+                .store()
+                .get(KEY_RBAC_MIGRATION_MARKER, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                m.map(|e| e.value.to_vec()),
+                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
+                "{what}: {boot}"
+            );
+            h.shutdown().await.unwrap();
+        }
     }
 }
 
@@ -7209,7 +7314,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V4_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7331,7 +7436,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V4_CONTROLLER_MANAGER.to_vec()),
+                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();
