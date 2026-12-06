@@ -299,6 +299,23 @@ pub trait ApiKind:
     fn decode_from_storage(raw: &[u8], opts: &rk_wire::DecodeOptions) -> Result<Self, WireError> {
         rk_wire::decode_protobuf(raw, opts)
     }
+
+    /// Whether this kind accepts JSON payloads carrying an alternate cohabiting
+    /// `apiVersion` (e.g. `events.k8s.io/v1` <-> `v1` for `Event`).
+    const SUPPORTS_ALTERNATE_JSON: bool = false;
+
+    /// Decodes a JSON document carrying an alternate cohabiting `apiVersion`
+    /// into `Self` (returning `None` when `(api_version, kind)` is not a
+    /// supported conversion for `Self`).
+    fn decode_alternate_json(
+        _api_version: &str,
+        _kind: &str,
+        _raw: &[u8],
+        _opts: &rk_wire::DecodeOptions,
+        _warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        None
+    }
 }
 
 /// `ValidateObjectMeta` with the DNS-subdomain name rule.
@@ -1008,6 +1025,25 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
             Err(primary_err) => rk_wire::decode_protobuf::<EventV1>(raw, opts)
                 .map(|v1| event_v1_to_core(&v1))
                 .map_err(|_fallback_err| primary_err),
+        }
+    }
+
+    const SUPPORTS_ALTERNATE_JSON: bool = true;
+
+    fn decode_alternate_json(
+        api_version: &str,
+        kind: &str,
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+        warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        if api_version == "events.k8s.io/v1" && (kind.is_empty() || kind == "Event") {
+            Some(
+                rk_wire::decode_json::<EventV1>(raw, opts, warnings)
+                    .map(|v1| event_v1_to_core(&v1)),
+            )
+        } else {
+            None
         }
     }
 });
@@ -1843,6 +1879,22 @@ api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
     fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
         let core = event_v1_to_core(self);
         rk_wire::encode_protobuf(&core, out)
+    }
+
+    const SUPPORTS_ALTERNATE_JSON: bool = true;
+
+    fn decode_alternate_json(
+        api_version: &str,
+        kind: &str,
+        raw: &[u8],
+        opts: &rk_wire::DecodeOptions,
+        warnings: &mut Vec<String>,
+    ) -> Option<Result<Self, WireError>> {
+        if api_version == "v1" && (kind.is_empty() || kind == "Event") {
+            Some(rk_wire::decode_json::<Event>(raw, opts, warnings).map(core_to_event_v1))
+        } else {
+            None
+        }
     }
 
     fn decode_from_storage(

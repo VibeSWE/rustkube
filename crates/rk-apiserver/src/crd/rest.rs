@@ -1810,12 +1810,18 @@ where
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
-            let (obj, w2) = decode_body(&r.ver, &patched, fv)
-                .map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
+            let (mut obj, w2) = decode_body(&r.ver, &patched, fv).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
+            })?;
             warnings.extend(w2);
-            check_gvk(&obj, &r.crd, &r.ver).map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
-            let mut meta = meta_of(&obj, fv, &mut warnings)
-                .map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
+            if c.info.subresource == "status" {
+                stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
+            } else {
+                check_cr_patch_gvk(&obj, &r.crd, &r.ver, c.req.body)?;
+            }
+            let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
+            })?;
             let read_rv = rv_string(entry.mod_rev);
             if pinned && meta.resource_version != read_rv {
                 return Err(ApiError::conflict_modified(r.gr(), c.name()));
@@ -1963,6 +1969,7 @@ where
                 &mut warnings,
                 |s: &mut Scale| &mut s.type_meta,
                 ("autoscaling/v1", "Scale"),
+                crate::rest::MissingApiVersionPolicy::StampCanonical,
             )?;
             if !pinned {
                 scale.metadata.resource_version.clear();
@@ -2354,15 +2361,73 @@ fn foreign_prefix(prefix: &str, crd: &str) -> ApiError {
     ))
 }
 
-/// Maps post-patch custom-resource decode / GVK errors (`400 BadRequest`
-/// from `decode_body`, `check_gvk`, `meta_of`) to `422 Invalid` citing only
-/// the submitted patch bytes (never the merged stored CR), matching upstream
-/// `jsonPatcher.applyPatchToCurrentObject` and `ValidateTypeMeta`.
+/// Stamps the endpoint's canonical `apiVersion` / `kind` onto a patched CR
+/// object (used for `/status` PATCH, where upstream preserves the stored
+/// object's TypeMeta and updates only status).
+fn stamp_cr_gvk(obj: &mut Value, crd: &CompiledCrd, ver: &CompiledVersion) {
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "apiVersion".to_owned(),
+            Value::from(crd.api_version(&ver.name)),
+        );
+        map.insert("kind".to_owned(), Value::from(crd.names.kind.clone()));
+    }
+}
+
+/// Validates `apiVersion` / `kind` of a patched main custom resource without
+/// ever echoing merged-document field values into the `422` response.
+fn check_cr_patch_gvk(
+    obj: &Value,
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    submitted_patch: &[u8],
+) -> ApiResult<()> {
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    let av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+    if kind.is_empty() {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            "Object 'Kind' is missing in patched object",
+        ));
+    }
+    if av.is_empty() {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            "Object 'apiVersion' is missing in patched object",
+        ));
+    }
+    let want_av = crd.api_version(&ver.name);
+    if av != want_av {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!("patched object apiVersion does not match expected \"{want_av}\""),
+        ));
+    }
+    if kind != crd.names.kind {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!(
+                "patched object kind does not match expected \"{}\"",
+                crd.names.kind
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps post-patch custom-resource decode errors (`400 BadRequest` from
+/// `decode_body` or `meta_of`) to `422 Invalid` citing only the submitted
+/// patch bytes and a static error class (never forwarding merged-document
+/// values or keys from `err.message()`).
 #[cold]
 #[inline(never)]
-fn map_cr_patch_decode_err(submitted_patch: &[u8], err: ApiError) -> ApiError {
+fn map_cr_patch_decode_err(
+    submitted_patch: &[u8],
+    detail: &'static str,
+    err: ApiError,
+) -> ApiError {
     if err.code() == 400 {
-        crate::rest::patch_decode_invalid(submitted_patch, err.message())
+        crate::rest::patch_decode_invalid(submitted_patch, detail)
     } else {
         err
     }

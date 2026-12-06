@@ -967,7 +967,36 @@ fn crd_scale_patch_honors_field_validation_strict_and_warn() {
 }
 
 #[test]
-fn crd_main_and_status_patch_array_root_and_bad_kind_return_422_without_leak() {
+fn crd_scale_patch_missing_api_version_succeeds_and_stamps_canonical() {
+    let api = api();
+    create_crd(&api);
+    assert_eq!(post(&api, WIDGETS, &widget("w-scale-av", 2)).0, 201);
+    let scale = format!("{WIDGETS}/w-scale-av/scale");
+    let jp = "application/json-patch+json";
+
+    let (code, out) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &scale,
+        br#"[{"op":"replace","path":"","value":{"kind":"Scale","metadata":{"name":"w-scale-av"},"spec":{"replicas":4}}}]"#,
+        jp,
+        JSON,
+    ));
+    assert_eq!(
+        code, 200,
+        "CR /scale JSON patch root replace omitting apiVersion expected 200 OK: {out}"
+    );
+    assert_eq!(out["apiVersion"], "autoscaling/v1", "{out}");
+    assert_eq!(out["kind"], "Scale", "{out}");
+    assert_eq!(out["spec"]["replicas"], 4, "{out}");
+
+    let (code, cur_scale) = get_json(&api, &scale, JSON);
+    assert_eq!(code, 200);
+    assert_eq!(cur_scale["spec"]["replicas"], 4, "{cur_scale}");
+}
+
+#[test]
+fn crd_main_and_status_patch_type_meta_and_array_root_semantics() {
     let api = api();
     create_crd(&api);
     let mut w_obj = widget("w-patch", 2);
@@ -978,61 +1007,169 @@ fn crd_main_and_status_patch_array_root_and_bad_kind_return_422_without_leak() {
     let jp = "application/json-patch+json";
     let mp = "application/merge-patch+json";
 
-    for (endpoint_label, target) in [("main", w.as_str()), ("status", w_status.as_str())] {
-        let bad_cases: &[(&str, &str, &[u8])] = &[
-            (
-                "array-root",
-                jp,
-                br#"[{"op":"replace","path":"","value":[]}]"#,
-            ),
-            (
-                "jp-bad-kind-root",
-                jp,
-                br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{"name":"w-patch"}}}]"#,
-            ),
-            (
-                "jp-bad-kind-field",
-                jp,
-                br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"}]"#,
-            ),
-            (
-                "mp-bad-kind",
-                mp,
-                br#"{"kind":"NoSuchKind"}"#,
-            ),
-        ];
-        for (label, ct, body) in bad_cases {
-            let (code, err) = json_of(call_raw(&api, Method::Patch, target, body, ct, JSON));
-            assert_eq!(
-                code, 422,
-                "CR {endpoint_label} {label} expected 422 Invalid, got {code}: {err}"
-            );
-            assert_eq!(
-                err["reason"], "Invalid",
-                "CR {endpoint_label} {label}: {err}"
-            );
-            let raw_err = err.to_string();
-            assert!(
-                !raw_err.contains("sentinel-cr-secret-color"),
-                "CR {endpoint_label} {label} leaked unrelated stored CR field: {raw_err}"
-            );
-        }
+    // Main CR rejects array root AND mismatched non-empty kind with 422 Invalid.
+    let main_bad_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "array-root",
+            jp,
+            br#"[{"op":"replace","path":"","value":[]}]"#,
+        ),
+        (
+            "jp-bad-kind-root",
+            jp,
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{"name":"w-patch"}}}]"#,
+        ),
+        (
+            "jp-bad-kind-field",
+            jp,
+            br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"}]"#,
+        ),
+        (
+            "mp-bad-kind",
+            mp,
+            br#"{"kind":"NoSuchKind"}"#,
+        ),
+    ];
+    for (label, ct, body) in main_bad_cases {
+        let (code, err) = json_of(call_raw(&api, Method::Patch, &w, body, ct, JSON));
+        assert_eq!(
+            code, 422,
+            "CR main {label} expected 422 Invalid, got {code}: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "CR main {label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains("sentinel-cr-secret-color"),
+            "CR main {label} leaked unrelated stored CR field: {raw_err}"
+        );
     }
 
-    // Stored CR was untouched by all rejected patches.
-    let (code, cur) = get_json(&api, &w, JSON);
-    assert_eq!(code, 200);
-    assert_eq!(cur["spec"]["color"], "sentinel-cr-secret-color", "{cur}");
+    // CR /status rejects array root with 422 Invalid (no leak).
+    let (code, err) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &w_status,
+        br#"[{"op":"replace","path":"","value":[]}]"#,
+        jp,
+        JSON,
+    ));
+    assert_eq!(code, 422, "CR /status array-root expected 422: {err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    assert!(
+        !err.to_string().contains("sentinel-cr-secret-color"),
+        "CR /status array-root leaked stored CR field: {err}"
+    );
 
-    // Valid `/status` JSON patch still succeeds.
+    // CR /status accepts mismatched non-empty kind (200 OK), preserving stored TypeMeta and spec.
+    let status_bad_kind_cases: &[(&str, &str, &[u8], &str)] = &[
+        (
+            "jp-bad-kind-root",
+            jp,
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{"name":"w-patch"},"status":{"phase":"FromBadKindRoot"}}}]"#,
+            "FromBadKindRoot",
+        ),
+        (
+            "jp-bad-kind-field",
+            jp,
+            br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"},{"op":"replace","path":"/status/phase","value":"FromBadKindField"}]"#,
+            "FromBadKindField",
+        ),
+        (
+            "mp-bad-kind",
+            mp,
+            br#"{"kind":"NoSuchKind","status":{"phase":"FromBadKindMerge"}}"#,
+            "FromBadKindMerge",
+        ),
+    ];
+    for (label, ct, body, want_phase) in status_bad_kind_cases {
+        let (code, out) = json_of(call_raw(&api, Method::Patch, &w_status, body, ct, JSON));
+        assert_eq!(
+            code, 200,
+            "CR /status {label} expected 200 OK, got {code}: {out}"
+        );
+        assert_eq!(out["apiVersion"], "example.com/v1", "{label}: {out}");
+        assert_eq!(out["kind"], "Widget", "{label}: {out}");
+        assert_eq!(out["status"]["phase"], *want_phase, "{label}: {out}");
+        assert_eq!(
+            out["spec"]["color"], "sentinel-cr-secret-color",
+            "{label} must preserve spec: {out}"
+        );
+    }
+
+    // CR /status accepts alternate served version (v1beta1 on v1 endpoint) and updates status.replicas: 7.
     let (code, out) = json_of(call_raw(
         &api,
         Method::Patch,
         &w_status,
-        br#"[{"op":"add","path":"/status","value":{"phase":"Ready"}}]"#,
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{"name":"w-patch"},"status":{"replicas":7,"phase":"Ready"}}}]"#,
         jp,
         JSON,
     ));
-    assert_eq!(code, 200, "{out}");
+    assert_eq!(
+        code, 200,
+        "CR /status alternate served version expected 200 OK: {out}"
+    );
+    assert_eq!(out["apiVersion"], "example.com/v1", "{out}");
+    assert_eq!(out["kind"], "Widget", "{out}");
+    assert_eq!(out["status"]["replicas"], 7, "{out}");
     assert_eq!(out["status"]["phase"], "Ready", "{out}");
+
+    // Stored CR spec was untouched by all /status patches and main rejections.
+    let (code, cur) = get_json(&api, &w, JSON);
+    assert_eq!(code, 200);
+    assert_eq!(cur["spec"]["color"], "sentinel-cr-secret-color", "{cur}");
+    assert_eq!(cur["status"]["replicas"], 7, "{cur}");
+}
+
+#[test]
+fn crd_patch_copy_from_stored_field_never_leaks_in_422_status() {
+    let api = api();
+    create_crd(&api);
+    let sentinel = "sentinel-cr-copy-r4-secret";
+    let mut w_obj = widget("w-copy", 2);
+    w_obj["spec"]["color"] = json!(sentinel);
+    assert_eq!(post(&api, WIDGETS, &w_obj).0, 201);
+    let w = format!("{WIDGETS}/w-copy");
+    let jp = "application/json-patch+json";
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "copy-into-kind",
+            &w,
+            br#"[{"op":"copy","from":"/spec/color","path":"/kind"}]"#,
+        ),
+        (
+            "copy-into-apiVersion",
+            &w,
+            br#"[{"op":"copy","from":"/spec/color","path":"/apiVersion"}]"#,
+        ),
+        (
+            "copy-into-bad-metadata-labels",
+            &w,
+            br#"[{"op":"copy","from":"/spec/color","path":"/metadata/labels"}]"#,
+        ),
+        (
+            "copy-into-bad-metadata-timestamp",
+            &w,
+            br#"[{"op":"copy","from":"/spec/color","path":"/metadata/creationTimestamp"}]"#,
+        ),
+        (
+            "copy-into-bad-spec-replicas-type",
+            &w,
+            br#"[{"op":"copy","from":"/spec/color","path":"/spec/replicas"}]"#,
+        ),
+    ];
+    for (label, target, body) in cases {
+        let (code, err) = json_of(call_raw(&api, Method::Patch, target, body, jp, JSON));
+        assert_eq!(
+            code, 422,
+            "CR {label} expected 422 Invalid, got {code}: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "CR {label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains(sentinel),
+            "CR {label} leaked stored CR sentinel in 422 Status: {raw_err}"
+        );
+    }
 }
