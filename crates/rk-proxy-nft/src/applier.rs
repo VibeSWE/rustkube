@@ -23,12 +23,14 @@ use rk_proxy_model::{
 };
 
 use crate::backend::{
-    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, RouteSocketOpener,
+    TableInventory,
 };
 use crate::conntrack::{
     ConntrackCleaner, LocalRouteTable, UdpAllowedSourceRanges, UdpConntrackEviction,
     UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins, UdpExposurePolicy,
-    UdpSourceClassifier, discover_local_node_port_addrs, discover_local_route_table,
+    UdpSourceClassifier, discover_local_node_port_addrs, discover_local_node_port_addrs_via,
+    discover_local_route_table, discover_local_route_table_via,
 };
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
@@ -968,9 +970,23 @@ type NodePortAddrDiscoverer =
     Box<dyn FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send>;
 type LocalRouteDiscoverer = Box<dyn FnMut() -> Result<LocalRouteTable, NftError> + Send>;
 
+/// R6 P1-2: the default `RTM_GETADDR` discoverer — on sockets from the
+/// backend's `opener` (its pinned namespace; a namespace mismatch fails the
+/// discovery before any request) when it has one, else the calling thread's.
+fn default_node_port_addr_discoverer(opener: Option<RouteSocketOpener>) -> NodePortAddrDiscoverer {
+    match opener {
+        None => Box::new(discover_local_node_port_addrs),
+        Some(open) => Box::new(move |tailscale: &TailscaleConfig| {
+            discover_local_node_port_addrs_via(tailscale, open.as_ref())
+        }),
+    }
+}
+
 enum LocalRouteSource {
-    /// Live `NETLINK_ROUTE` `RTM_GETROUTE` (`RT_TABLE_LOCAL`) dump.
-    KernelDefault,
+    /// Live `NETLINK_ROUTE` `RTM_GETROUTE` (`RT_TABLE_LOCAL`) dump, on a socket
+    /// from the backend's [`NftBackend::route_socket_opener`] when it has one
+    /// (R6 P1-2: the backend's pinned namespace), else the calling thread's.
+    KernelDefault(Option<RouteSocketOpener>),
     /// Isolated empty route table when a test replaces `node_port_addr_discoverer` without
     /// configuring a custom route discoverer.
     Empty,
@@ -1337,6 +1353,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         validate_nft_name("table", &table)?;
         validate_ifname(&tailscale.interface)?;
         let conntrack_cleaner = backend.default_conntrack_cleaner()?;
+        // R6 P1-2: default route/address discovery follows the backend's
+        // (pinned) network namespace, never the calling thread's.
+        let route_opener = backend.route_socket_opener();
         Ok(Self {
             backend,
             table,
@@ -1344,8 +1363,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             cluster_cidrs: Vec::new(),
             node_port_addresses: Vec::new(),
             conntrack_cleaner,
-            node_port_addr_discoverer: Box::new(discover_local_node_port_addrs),
-            local_route_source: LocalRouteSource::KernelDefault,
+            node_port_addr_discoverer: default_node_port_addr_discoverer(route_opener.clone()),
+            local_route_source: LocalRouteSource::KernelDefault(route_opener),
             pending_udp_evictions: BTreeMap::new(),
             pending_nodeport_udp_evictions: BTreeMap::new(),
             exposed_udp_routes: BTreeMap::new(),
@@ -1452,7 +1471,7 @@ impl<B> ProxyNftApplier<B> {
         discoverer: impl FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send + 'static,
     ) {
         self.node_port_addr_discoverer = Box::new(discoverer);
-        if matches!(self.local_route_source, LocalRouteSource::KernelDefault) {
+        if matches!(self.local_route_source, LocalRouteSource::KernelDefault(_)) {
             self.local_route_source = LocalRouteSource::Empty;
         }
     }
@@ -2886,7 +2905,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     ) -> Option<&'a LocalRouteTable> {
         if cache.is_none() {
             let res = match source {
-                LocalRouteSource::KernelDefault => discover_local_route_table(),
+                LocalRouteSource::KernelDefault(None) => discover_local_route_table(),
+                LocalRouteSource::KernelDefault(Some(open)) => {
+                    discover_local_route_table_via(open.as_ref())
+                }
                 LocalRouteSource::Empty => Ok(LocalRouteTable::default()),
                 LocalRouteSource::Custom(discoverer) => discoverer(),
             };

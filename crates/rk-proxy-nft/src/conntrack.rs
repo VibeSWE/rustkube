@@ -1206,26 +1206,56 @@ const AF_INET6_U8: u8 = 10;
 ///
 /// Used to scope NodePort UDP conntrack eviction strictly to concrete local host IPs
 /// when `node_port_addresses` is empty (never wildcarding `orig_dst_ip`).
+///
+/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
+/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
+/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
 pub fn discover_local_node_port_addrs(
     tailscale: &TailscaleConfig,
 ) -> Result<Vec<IpAddr>, NftError> {
+    discover_local_node_port_addrs_via(tailscale, new_route_socket)
+}
+
+/// R6 P1-2: like [`discover_local_node_port_addrs`], but the raw `NETLINK_ROUTE`
+/// socket comes from `create` (e.g. a `socket()` call bracketed by the
+/// backend's pinned network-namespace checks). Any `create` error (such as a
+/// namespace mismatch) is returned before a request is sent.
+pub(crate) fn discover_local_node_port_addrs_via(
+    tailscale: &TailscaleConfig,
+    create: impl FnOnce() -> Result<OwnedFd, NftError>,
+) -> Result<Vec<IpAddr>, NftError> {
+    let sock = bind_route_socket(create, "set RTM_GETADDR SO_RCVTIMEO")?;
+    discover_local_node_port_addrs_on_fd(&sock, tailscale)
+}
+
+/// R6 P1-2: creates one raw (unbound) `NETLINK_ROUTE` socket in the CALLING
+/// THREAD's network namespace.
+pub(crate) fn new_route_socket() -> Result<OwnedFd, NftError> {
     // `NETLINK_ROUTE` is protocol 0 (`None` in `rustix::net::socket_with`).
-    let sock = rustix::net::socket_with(
+    rustix::net::socket_with(
         AddressFamily::NETLINK,
         SocketType::RAW,
         SocketFlags::CLOEXEC,
         None,
     )
-    .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open NETLINK_ROUTE"))?;
+    .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open NETLINK_ROUTE"))
+}
+
+/// Creates (via `create`), times out and binds one `NETLINK_ROUTE` socket.
+fn bind_route_socket(
+    create: impl FnOnce() -> Result<OwnedFd, NftError>,
+    timeout_ctx: &str,
+) -> Result<OwnedFd, NftError> {
+    let sock = create()?;
 
     sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT))
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "set RTM_GETADDR SO_RCVTIMEO"))?;
+        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, timeout_ctx))?;
 
     let addr = SocketAddrNetlink::new(0, 0);
     rustix::net::bind(&sock, &addr)
         .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind NETLINK_ROUTE"))?;
 
-    discover_local_node_port_addrs_on_fd(&sock, tailscale)
+    Ok(sock)
 }
 
 /// Runs the `RTM_GETADDR` request/reply exchange on an already-connected/bound socket `sock`.
@@ -1398,23 +1428,22 @@ fn parse_ifaddrmsg_ip(payload: &[u8]) -> Option<IpAddr> {
 /// Propagates socket errors, `SO_RCVTIMEO` receive timeouts, `NLM_F_DUMP_INTR`, non-zero
 /// `NLMSG_ERROR` replies, malformed netlink frames, and premature EOF before `NLMSG_DONE`
 /// as `Err` (NEVER silently returning partial or empty routes!).
+///
+/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
+/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
+/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
 pub fn discover_local_route_table() -> Result<LocalRouteTable, NftError> {
-    let sock = rustix::net::socket_with(
-        AddressFamily::NETLINK,
-        SocketType::RAW,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open NETLINK_ROUTE"))?;
+    discover_local_route_table_via(new_route_socket)
+}
 
-    sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
-        |e| NftError::from_os_errno(e, NftErrorKind::Io, "set RTM_GETROUTE SO_RCVTIMEO"),
-    )?;
-
-    let addr = SocketAddrNetlink::new(0, 0);
-    rustix::net::bind(&sock, &addr)
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind NETLINK_ROUTE"))?;
-
+/// R6 P1-2: like [`discover_local_route_table`], but the raw `NETLINK_ROUTE`
+/// socket comes from `create` (e.g. a `socket()` call bracketed by the
+/// backend's pinned network-namespace checks). Any `create` error (such as a
+/// namespace mismatch) is returned before a request is sent.
+pub(crate) fn discover_local_route_table_via(
+    create: impl FnOnce() -> Result<OwnedFd, NftError>,
+) -> Result<LocalRouteTable, NftError> {
+    let sock = bind_route_socket(create, "set RTM_GETROUTE SO_RCVTIMEO")?;
     discover_local_route_table_on_fd(&sock)
 }
 
