@@ -36,6 +36,7 @@ pub mod generated;
 mod go_isprint;
 pub mod meta;
 pub mod selector;
+pub mod semantic;
 pub mod status;
 pub mod validation;
 pub mod wellknown;

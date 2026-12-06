@@ -714,23 +714,29 @@ fn taint_nodes_by_condition_adds_not_ready_taint_idempotently() {
     assert_eq!(obj, snap);
 }
 
-/// `StorageObjectInUseProtection`: protection finalizers on PVC / PV Create
-/// only (idempotent), opt-in (never part of `AdmissionConfig::all`).
+/// `StorageObjectInUseProtection`: protection finalizers on PVC / PV / VAC
+/// Create only (idempotent), enabled by default in `AdmissionConfig::all`.
 #[test]
 fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
     use rk_admission::plugins::storage_object_in_use_protection::{
-        PLUGIN_NAME, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, finalizer_for,
+        PLUGIN_NAME, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, VAC_PROTECTION_FINALIZER,
+        finalizer_for,
     };
     assert_eq!(
         BuiltinPlugin::StorageObjectInUseProtection.as_str(),
         PLUGIN_NAME
     );
-    assert!(!AdmissionConfig::all().is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
     assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::NodeRestriction));
-    let cfg = AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, true);
-    assert!(cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    let cfg =
+        AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, false);
+    assert!(!cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
     assert!(cfg.is_enabled(BuiltinPlugin::DefaultTolerationSeconds));
     assert_eq!(finalizer_for("storage.k8s.io", "persistentvolumes"), None);
+    assert_eq!(
+        finalizer_for("storage.k8s.io", "volumeattributesclasses"),
+        Some(VAC_PROTECTION_FINALIZER)
+    );
 
     let chain = AdmissionChain::with_config(AdmissionConfig::only(
         BuiltinPlugin::StorageObjectInUseProtection,
@@ -824,7 +830,26 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
         vec![PV_PROTECTION_FINALIZER.to_owned()]
     );
 
-    // Other kinds are untouched; the plugin is off by default.
+    // VolumeAttributesClass gets `kubernetes.io/vac-protection`.
+    let vac_attrs = AdmissionAttributes::new(
+        GroupVersionResource::new("storage.k8s.io", "v1", "volumeattributesclasses"),
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    )
+    .with_name("gold");
+    let mut vac = AdmissionObject::other(ObjectMeta {
+        name: "gold".to_owned(),
+        ..ObjectMeta::default()
+    });
+    chain
+        .admit(&vac_attrs, &mut vac, None, &state)
+        .expect("admit vac");
+    assert_eq!(
+        vac.metadata().finalizers,
+        vec![VAC_PROTECTION_FINALIZER.to_owned()]
+    );
+
+    // Other kinds are untouched; disabling the plugin skips finalizer injection.
     let mut node = AdmissionObject::node(make_node("n", &[]));
     chain
         .admit(
@@ -839,9 +864,11 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
         name: "vol".to_owned(),
         ..ObjectMeta::default()
     });
-    AdmissionChain::new()
-        .admit_mutate(&pv_attrs, &mut off, None, &state)
-        .expect("default chain");
+    AdmissionChain::with_config(
+        AdmissionConfig::all().with_plugin(BuiltinPlugin::StorageObjectInUseProtection, false),
+    )
+    .admit_mutate(&pv_attrs, &mut off, None, &state)
+    .expect("disabled chain");
     assert!(off.metadata().finalizers.is_empty());
 }
 

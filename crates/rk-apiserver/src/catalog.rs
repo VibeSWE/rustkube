@@ -925,6 +925,44 @@ impl ApiCatalog {
         }
     }
 
+    /// Serves (`true`) or withdraws (`false`) the storage-less legacy core
+    /// `v1` resources `bindings` (create only) and `componentstatuses`
+    /// (`get` / `list`, short name `cs`) in legacy and aggregated discovery
+    /// and OpenAPI, with upstream's discovery shape; `false` when nothing
+    /// changed.
+    pub fn set_legacy_core_apis(&self, served: bool) -> bool {
+        self.update(|st| {
+            let Some(v) = st
+                .groups
+                .iter_mut()
+                .find(|g| g.name.is_empty())
+                .and_then(|g| g.versions.iter_mut().find(|v| v.version == "v1"))
+            else {
+                return false;
+            };
+            let before = v.resources.len();
+            v.resources
+                .retain(|r| !matches!(r.resource.as_str(), "bindings" | "componentstatuses"));
+            let had = before - v.resources.len();
+            if served {
+                v.resources
+                    .push(review_resource("bindings", "binding", "Binding", true));
+                let mut cs = review_resource(
+                    "componentstatuses",
+                    "componentstatus",
+                    "ComponentStatus",
+                    false,
+                );
+                cs.list_kind = "ComponentStatusList".to_owned();
+                cs.verbs = vec!["get".to_owned(), "list".to_owned()];
+                cs.short_names = vec!["cs".to_owned()];
+                v.resources.push(cs);
+                v.resources.sort_by(|a, b| a.resource.cmp(&b.resource));
+            }
+            had != if served { 2 } else { 0 }
+        })
+    }
+
     /// Serves (`true`) or withdraws (`false`) the core `v1`
     /// `serviceaccounts/token` (`authentication.k8s.io/v1.TokenRequest`)
     /// subresource in legacy and aggregated discovery and OpenAPI.
@@ -1029,12 +1067,15 @@ mod tests {
                 "apps",
                 "events.k8s.io",
                 "autoscaling",
+                "batch",
                 "certificates.k8s.io",
                 "networking.k8s.io",
                 "policy",
                 "rbac.authorization.k8s.io",
+                "storage.k8s.io",
                 "scheduling.k8s.io",
                 "coordination.k8s.io",
+                "node.k8s.io",
                 "discovery.k8s.io"
             ]
         );

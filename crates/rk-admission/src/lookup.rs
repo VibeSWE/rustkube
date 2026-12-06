@@ -7,7 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
+use rk_api_core::{
+    LimitRange, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, ServiceAccount,
+    Toleration,
+};
+use rk_api_meta::Quantity;
 
 /// Built-in `system-cluster-critical` `PriorityClass` name.
 pub const SYSTEM_CLUSTER_CRITICAL_CLASS: &str = "system-cluster-critical";
@@ -191,6 +195,130 @@ impl PriorityClassInfo {
     }
 }
 
+/// Minimal read-only projection of a `node.k8s.io/v1` `RuntimeClass` needed by
+/// the `RuntimeClass` admission plugin.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuntimeClassInfo {
+    /// `RuntimeClass.metadata.name`.
+    pub name: String,
+    /// `RuntimeClass.handler`.
+    pub handler: String,
+    /// `true` when `RuntimeClass.overhead` is present (`Some`).
+    pub has_overhead: bool,
+    /// `RuntimeClass.overhead.podFixed`.
+    pub overhead_pod_fixed: Option<BTreeMap<String, Quantity>>,
+    /// `true` when `RuntimeClass.scheduling` is present (`Some`).
+    pub has_scheduling: bool,
+    /// `RuntimeClass.scheduling.nodeSelector`.
+    pub node_selector: Option<BTreeMap<String, String>>,
+    /// `RuntimeClass.scheduling.tolerations`.
+    pub tolerations: Vec<Toleration>,
+}
+
+impl RuntimeClassInfo {
+    /// Constructs a [`RuntimeClassInfo`] with no overhead or scheduling rules.
+    #[must_use]
+    pub fn new(name: impl Into<String>, handler: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            handler: handler.into(),
+            has_overhead: false,
+            overhead_pod_fixed: None,
+            has_scheduling: false,
+            node_selector: None,
+            tolerations: Vec::new(),
+        }
+    }
+
+    /// Sets `overhead.podFixed`.
+    #[must_use]
+    pub fn with_overhead(mut self, pod_fixed: Option<BTreeMap<String, Quantity>>) -> Self {
+        self.has_overhead = true;
+        self.overhead_pod_fixed = pod_fixed;
+        self
+    }
+
+    /// Sets `scheduling.nodeSelector` and `scheduling.tolerations`.
+    #[must_use]
+    pub fn with_scheduling(
+        mut self,
+        node_selector: Option<BTreeMap<String, String>>,
+        tolerations: Vec<Toleration>,
+    ) -> Self {
+        self.has_scheduling = true;
+        self.node_selector = node_selector;
+        self.tolerations = tolerations;
+        self
+    }
+}
+
+/// Minimal read-only projection of a `storage.k8s.io/v1` `StorageClass` needed
+/// by the `DefaultStorageClass` and `PersistentVolumeClaimResize` plugins.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StorageClassInfo {
+    /// `StorageClass.metadata.name`.
+    pub name: String,
+    /// `true` when annotated with `storageclass.kubernetes.io/is-default-class: "true"`
+    /// (or the beta equivalent).
+    pub is_default: bool,
+    /// `creationTimestamp` in Unix nanoseconds (used to break ties between
+    /// multiple default StorageClasses: newest first, then name ascending).
+    pub creation_timestamp_nanos: i128,
+    /// `StorageClass.allowVolumeExpansion == Some(true)`.
+    pub allow_volume_expansion: bool,
+}
+
+impl StorageClassInfo {
+    /// Constructs a [`StorageClassInfo`] with defaults (`is_default: false`,
+    /// `allow_volume_expansion: false`).
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            is_default: false,
+            creation_timestamp_nanos: 0,
+            allow_volume_expansion: false,
+        }
+    }
+
+    /// Marks this class as a default StorageClass.
+    #[must_use]
+    pub const fn with_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default;
+        self
+    }
+
+    /// Sets `creation_timestamp_nanos` for default-class tie-breaking.
+    #[must_use]
+    pub const fn with_creation_timestamp_nanos(mut self, nanos: i128) -> Self {
+        self.creation_timestamp_nanos = nanos;
+        self
+    }
+
+    /// Sets `allowVolumeExpansion`.
+    #[must_use]
+    pub const fn with_allow_volume_expansion(mut self, allow: bool) -> Self {
+        self.allow_volume_expansion = allow;
+        self
+    }
+}
+
+/// Selects the default StorageClass matching upstream `util.GetDefaultClass`:
+/// newest `creationTimestamp` first, then `name` ascending.
+#[must_use]
+pub fn select_default_storage_class<'a>(
+    classes: impl IntoIterator<Item = &'a StorageClassInfo>,
+) -> Option<&'a StorageClassInfo> {
+    classes
+        .into_iter()
+        .filter(|sc| sc.is_default)
+        .min_by(|a, b| {
+            b.creation_timestamp_nanos
+                .cmp(&a.creation_timestamp_nanos)
+                .then_with(|| a.name.cmp(&b.name))
+        })
+}
+
 /// Pluggable read-only cluster state lookup consumed by built-in admission plugins.
 ///
 /// Implemented by in-memory watch-cache snapshots in Tier 2 (`rk-apiserver`)
@@ -225,6 +353,32 @@ pub trait ClusterStateLookup: Send + Sync {
         None
     }
 
+    /// Looks up a `node.k8s.io/v1` `RuntimeClass` by `name` (`None` if absent).
+    fn get_runtime_class(&self, _name: &str) -> Option<RuntimeClassInfo> {
+        None
+    }
+
+    /// Looks up a `storage.k8s.io/v1` `StorageClass` by `name` (`None` if absent).
+    fn get_storage_class(&self, _name: &str) -> Option<StorageClassInfo> {
+        None
+    }
+
+    /// Returns the cluster's default `StorageClass`, if any (newest
+    /// `creationTimestamp` first, then `name` ascending).
+    fn default_storage_class(&self) -> Option<StorageClassInfo> {
+        None
+    }
+
+    /// Looks up a [`PersistentVolumeClaim`] in `(namespace, name)`.
+    fn get_pvc(&self, _namespace: &str, _name: &str) -> Option<PersistentVolumeClaim> {
+        None
+    }
+
+    /// Looks up a [`PersistentVolume`] by `name`.
+    fn get_pv(&self, _name: &str) -> Option<PersistentVolume> {
+        None
+    }
+
     /// Returns `true` if the `CSIDriver` named `driver_name` declares a
     /// `spec.tokenRequests` entry for `audience`.
     fn csi_driver_has_token_audience(&self, _driver_name: &str, _audience: &str) -> bool {
@@ -254,6 +408,10 @@ pub struct FakeClusterState {
     limit_ranges: BTreeMap<String, Vec<LimitRange>>,
     pods: BTreeMap<(String, String), Pod>,
     nodes: BTreeMap<String, Node>,
+    runtime_classes: BTreeMap<String, RuntimeClassInfo>,
+    storage_classes: BTreeMap<String, StorageClassInfo>,
+    pvcs: BTreeMap<(String, String), PersistentVolumeClaim>,
+    pvs: BTreeMap<String, PersistentVolume>,
     csi_driver_token_audiences: BTreeMap<String, BTreeSet<String>>,
     authorized_node_token_audiences: BTreeSet<(String, String, String, String)>,
 }
@@ -371,6 +529,43 @@ impl FakeClusterState {
         self.nodes.remove(name)
     }
 
+    /// Inserts or updates a [`RuntimeClassInfo`].
+    pub fn add_runtime_class(&mut self, rc: RuntimeClassInfo) -> &mut Self {
+        self.runtime_classes.insert(rc.name.clone(), rc);
+        self
+    }
+
+    /// Removes a [`RuntimeClassInfo`] by name.
+    pub fn remove_runtime_class(&mut self, name: &str) -> Option<RuntimeClassInfo> {
+        self.runtime_classes.remove(name)
+    }
+
+    /// Inserts or updates a [`StorageClassInfo`].
+    pub fn add_storage_class(&mut self, sc: StorageClassInfo) -> &mut Self {
+        self.storage_classes.insert(sc.name.clone(), sc);
+        self
+    }
+
+    /// Removes a [`StorageClassInfo`] by name.
+    pub fn remove_storage_class(&mut self, name: &str) -> Option<StorageClassInfo> {
+        self.storage_classes.remove(name)
+    }
+
+    /// Inserts or updates a [`PersistentVolumeClaim`].
+    pub fn add_pvc(&mut self, pvc: PersistentVolumeClaim) -> &mut Self {
+        self.pvcs.insert(
+            (pvc.metadata.namespace.clone(), pvc.metadata.name.clone()),
+            pvc,
+        );
+        self
+    }
+
+    /// Inserts or updates a [`PersistentVolume`].
+    pub fn add_pv(&mut self, pv: PersistentVolume) -> &mut Self {
+        self.pvs.insert(pv.metadata.name.clone(), pv);
+        self
+    }
+
     /// Registers a `spec.tokenRequests` `audience` on the named `CSIDriver`.
     pub fn add_csi_driver_token_audience(
         &mut self,
@@ -440,6 +635,28 @@ impl ClusterStateLookup for FakeClusterState {
 
     fn get_node(&self, name: &str) -> Option<Node> {
         self.nodes.get(name).cloned()
+    }
+
+    fn get_runtime_class(&self, name: &str) -> Option<RuntimeClassInfo> {
+        self.runtime_classes.get(name).cloned()
+    }
+
+    fn get_storage_class(&self, name: &str) -> Option<StorageClassInfo> {
+        self.storage_classes.get(name).cloned()
+    }
+
+    fn default_storage_class(&self) -> Option<StorageClassInfo> {
+        select_default_storage_class(self.storage_classes.values()).cloned()
+    }
+
+    fn get_pvc(&self, namespace: &str, name: &str) -> Option<PersistentVolumeClaim> {
+        self.pvcs
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned()
+    }
+
+    fn get_pv(&self, name: &str) -> Option<PersistentVolume> {
+        self.pvs.get(name).cloned()
     }
 
     fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> bool {

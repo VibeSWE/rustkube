@@ -345,3 +345,86 @@ async fn malformed_record_of_another_known_owner_never_blocks_status() {
     std::fs::remove_file(&junk).expect("rm");
     assert_eq!(fresh.status("pod-b").await.expect("status(B)"), None);
 }
+
+// ------------------------------------------------------------ P1-2 (RuntimeClass handler)
+
+/// Kubelet resolves `spec.runtimeClassName` to `RuntimeClass.handler`, passes
+/// `runtime_handler` in `SandboxConfig`, fails sandbox creation with a
+/// `FailedCreatePodSandBox` event when a non-default handler is unavailable on
+/// the runtime, and succeeds when the handler is configured (or default/empty).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_class_handler_passed_to_sandbox_and_enforced() {
+    let h = Harness::start().await;
+
+    let mut unsupported_rc = rk_api_node::RuntimeClass::default();
+    unsupported_rc.metadata.name = "kata".to_owned();
+    unsupported_rc.handler = "kata-isolated".to_owned();
+    h.api.create(&unsupported_rc).expect("create kata rc");
+
+    let mut supported_rc = rk_api_node::RuntimeClass::default();
+    supported_rc.metadata.name = "gvisor".to_owned();
+    supported_rc.handler = "runsc".to_owned();
+    h.api.create(&supported_rc).expect("create gvisor rc");
+    h.rt.allow_runtime_handler("runsc");
+
+    // 1. Pod requesting unavailable non-default handler fails sandbox creation
+    //    with FailedCreatePodSandBox and does NOT silently start on default.
+    let mut bad = pod("rc-bad", vec![container("app")]);
+    bad.spec.runtime_class_name = Some("kata".to_owned());
+    let bad = h.create_pod(&bad);
+    wait_until(
+        "FailedCreatePodSandBox for unsupported runtime handler",
+        Duration::from_secs(5),
+        || h.has_event("FailedCreatePodSandBox", "kata-isolated"),
+    )
+    .await;
+    assert!(
+        h.rt.sandbox_config(&bad.metadata.uid).is_none(),
+        "unavailable non-default handler must not create a sandbox"
+    );
+    assert!(
+        h.containers_named(&bad.metadata.uid, "app").is_empty(),
+        "unavailable non-default handler must not start containers"
+    );
+    assert_ne!(
+        h.pod("rc-bad").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+
+    // 2. Pod requesting a configured non-default handler succeeds and passes
+    //    `runtime_handler` through SandboxConfig.
+    let mut good = pod("rc-good", vec![container("app")]);
+    good.spec.runtime_class_name = Some("gvisor".to_owned());
+    let good = h.create_pod(&good);
+    wait_until(
+        "configured RuntimeClass pod Running",
+        Duration::from_secs(5),
+        || {
+            h.pod("rc-good")
+                .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+    assert_eq!(
+        h.rt.sandbox_config(&good.metadata.uid)
+            .map(|c| c.runtime_handler),
+        Some("runsc".to_owned())
+    );
+
+    // 3. Default/empty handler still succeeds.
+    let plain = h.create_pod(&pod("rc-default", vec![container("app")]));
+    wait_until(
+        "default handler pod Running",
+        Duration::from_secs(5),
+        || {
+            h.pod("rc-default")
+                .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+    assert_eq!(
+        h.rt.sandbox_config(&plain.metadata.uid)
+            .map(|c| c.runtime_handler),
+        Some(String::new())
+    );
+}

@@ -76,6 +76,15 @@ impl<C, S> ControllerContext<C, S> {
         }
     }
 
+    /// The same handles under another request identity (a controller that
+    /// runs as its own principal, see
+    /// [`crate::ControllerManagerConfig::controller_requests`]).
+    #[must_use]
+    pub fn with_request(mut self, request: RequestContext) -> Self {
+        self.request = request;
+        self
+    }
+
     /// Attaches a bounded non-blocking [`EventRecorder`] to this context.
     #[must_use]
     pub fn with_event_recorder(mut self, recorder: EventRecorder) -> Self {

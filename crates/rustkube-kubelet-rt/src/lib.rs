@@ -353,6 +353,9 @@ pub struct RtRuntimeConfig {
     /// the pathname, so a tree that replaced the root at its path is never
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
+    /// Non-default CRI runtime handlers explicitly configured to run on this
+    /// adapter (`""` = default handler is always allowed).
+    pub supported_runtime_handlers: std::collections::BTreeSet<String>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -365,6 +368,7 @@ impl Default for RtRuntimeConfig {
             event_buffer: 1024,
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
+            supported_runtime_handlers: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1459,6 +1463,22 @@ impl Drop for RtPodRuntime {
 
 impl PodRuntime for RtPodRuntime {
     async fn create_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        if !cfg.runtime_handler.is_empty()
+            && !self
+                .inner
+                .cfg
+                .supported_runtime_handlers
+                .contains(&cfg.runtime_handler)
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "runtimeHandler",
+                &format!(
+                    "runtime handler {:?} is not supported by this runtime",
+                    cfg.runtime_handler
+                ),
+            ));
+        }
         let spec = sandbox_spec(cfg)?;
         self.blocking(move |i| {
             let r = i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec));

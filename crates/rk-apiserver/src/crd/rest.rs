@@ -1272,6 +1272,7 @@ where
                 ..rk_api_meta::ListMeta::default()
             };
             return Ok(RestReply::List(RawList {
+                format: WireFormat::Json,
                 meta: lm,
                 items: raw,
             }));
@@ -2127,7 +2128,7 @@ where
             let mut meta = stored_meta(&obj)?;
             check_preconditions(r, &meta, opts)?;
             self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-            let gc_changed = apply_gc_finalizers(&mut meta, opts);
+            let gc_changed = apply_gc_finalizers(&mut meta, opts, false);
             if !meta.finalizers.is_empty() {
                 let was_deleting = meta.deletion_timestamp.is_some();
                 mark_as_deleting(&mut meta, self.now());
@@ -2291,7 +2292,7 @@ where
                 continue;
             };
             let expect = ExpectRev::Exact(e.mod_rev);
-            apply_gc_finalizers(&mut m, &opts);
+            apply_gc_finalizers(&mut m, &opts, false);
             let committed = if m.finalizers.is_empty() {
                 self.cr_put(&r, &m.name, key, expect, None, None, Fence::Strict)
                     .await?

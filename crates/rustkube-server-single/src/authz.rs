@@ -17,7 +17,10 @@
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
 //!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
 //!   graph-backed Node authorizer permits named `get` ONLY for objects
-//!   referenced by a Pod bound to `<node-name>`.
+//!   referenced by a Pod bound to `<node-name>`. `storage.k8s.io`
+//!   `volumeattachments` are stripped likewise ([`crate::node_role`]): the
+//!   Node authorizer permits a named `get` ONLY of an attachment whose
+//!   `spec.nodeName` is `<node-name>`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,7 +42,9 @@ use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
-use crate::node_graph::{NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS};
+use crate::node_graph::{
+    NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
+};
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -204,13 +209,33 @@ pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
 /// `system:rk-controller-manager` were granted once. Present ⇒ never granted
 /// again, so an admin who later deletes or narrows them keeps that decision.
 pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// Migration marker: on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
 /// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
 /// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
 /// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Migration marker: on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// an **exact** v4 controller-manager `ClusterRole`
+/// ([`crate::rbac_migration::controller_manager_rules_v4`]) was upgraded in place to the
+/// role that also covers the Job controller (`batch` `jobs/status`), which
+/// the server runs since `batch/v1` Jobs are served. Administrator deletions
+/// and customisations are preserved, as before.
+pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
+/// Migration marker: on top of
+/// [`MIGRATION_V5_CONTROLLER_MANAGER`], the garbage collector and the
+/// Namespace controller were granted their own upstream-shaped roles
+/// ([`garbage_collector_cluster_role`],
+/// [`namespace_controller_cluster_role`]) once.
+pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V6_CONTROLLER_IDENTITIES`], the storage-protection controllers
+/// (`pvc-protection`, `pv-protection`, `volumeattributesclass-protection`)
+/// were granted their own narrowly scoped, revocable role
+/// ([`storage_protection_cluster_role`]) once. The ordered table of all
+/// migrations is [`crate::rbac_migration::MIGRATIONS`].
+pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -268,6 +293,19 @@ pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// Username the in-process garbage collector acts as (upstream runs it as
+/// the `generic-garbage-collector` service account bound to the role of the
+/// same name).
+pub const USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
+pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// Username the in-process Namespace controller acts as.
+pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
+pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -304,6 +342,20 @@ pub fn serviceaccount_controller_identity() -> Identity {
 #[must_use]
 pub fn controller_manager_identity() -> Identity {
     Identity::new(USER_CONTROLLER_MANAGER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process garbage collector
+/// ([`garbage_collector_cluster_role`]).
+#[must_use]
+pub fn garbage_collector_identity() -> Identity {
+    Identity::new(USER_GARBAGE_COLLECTOR).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process Namespace controller
+/// ([`namespace_controller_cluster_role`]).
+#[must_use]
+pub fn namespace_controller_identity() -> Identity {
+    Identity::new(USER_NAMESPACE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -509,17 +561,18 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
 /// default-ServiceAccount controller is the single owner of `default`
 /// ServiceAccounts (it applies `--no-automount-default-sa-token`
 /// consistently; two racing creators would not).
-pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::ReplicaSet,
     rk_controller_manager::ControllerName::Deployment,
     rk_controller_manager::ControllerName::EndpointSlice,
     rk_controller_manager::ControllerName::Namespace,
     rk_controller_manager::ControllerName::RootCaPublisher,
     rk_controller_manager::ControllerName::GarbageCollector,
+    rk_controller_manager::ControllerName::Job,
 ];
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
-/// (the only `create` grants): ReplicaSet → pods, Deployment → replicasets,
+/// (the only `create` grants): ReplicaSet / Job → pods, Deployment → replicasets,
 /// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
 /// configmaps, every controller → events.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
@@ -537,6 +590,7 @@ pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
     ("", "namespaces/status"),
     ("apps", "deployments/status"),
     ("apps", "replicasets/status"),
+    ("batch", "jobs/status"),
 ];
 
 fn strs(v: &[&str]) -> Vec<String> {
@@ -559,8 +613,14 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   (namespace cleanup); cluster-scoped RBAC stays read-only.
 /// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
+/// * **Job** creates and deletes pods (covered above) and writes
+///   `jobs/status`.
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
+    derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES)
+}
+
+fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
@@ -628,7 +688,7 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
         rules.push(rule(&["create"], g, rs));
     }
     let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+    for &(g, r) in subresources {
         subs.entry(g).or_default().push(r);
     }
     for (g, rs) in subs {
@@ -772,6 +832,138 @@ pub fn controller_manager_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_CONTROLLER_MANAGER, USER_CONTROLLER_MANAGER)
 }
 
+fn wildcard_rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyRule {
+    PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: strs(groups),
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+/// `ClusterRole/system:controller:generic-garbage-collector`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "patch", "update", "delete").Groups("*").Resources("*")
+/// eventsRule() = NewRule("create", "update", "patch").Groups("", "events.k8s.io").Resources("events")
+/// ```
+///
+/// (stored with sorted verbs, as `RuleOrDie` does — byte for byte upstream's
+/// `testdata/controller-roles.yaml`).
+///
+/// The collector lists and watches EVERY served resource (custom resources
+/// included), reads owners and patches or deletes dependents; a narrower
+/// role would leave dependents of kinds it cannot see behind.
+#[must_use]
+pub fn garbage_collector_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_GARBAGE_COLLECTOR),
+        rules: Some(vec![
+            wildcard_rule(
+                &["delete", "get", "list", "patch", "update", "watch"],
+                &["*"],
+                &["*"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`garbage_collector_cluster_role`] to [`USER_GARBAGE_COLLECTOR`].
+#[must_use]
+pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_GARBAGE_COLLECTOR, USER_GARBAGE_COLLECTOR)
+}
+
+/// `ClusterRole/system:controller:namespace-controller`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "delete").Groups("").Resources("namespaces")
+/// NewRule("update").Groups("").Resources("namespaces/finalize", "namespaces/status")
+/// NewRule("get", "list", "watch", "delete", "deletecollection").Groups("*").Resources("*")
+/// ```
+///
+/// The controller empties a terminating namespace of EVERY namespaced
+/// resource the server serves, custom resources included.
+#[must_use]
+pub fn namespace_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NAMESPACE_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
+            wildcard_rule(
+                &["update"],
+                &[""],
+                &["namespaces/finalize", "namespaces/status"],
+            ),
+            wildcard_rule(
+                &["delete", "deletecollection", "get", "list", "watch"],
+                &["*"],
+                &["*"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`namespace_controller_cluster_role`] to
+/// [`USER_NAMESPACE_CONTROLLER`].
+#[must_use]
+pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+}
+
+/// Narrowly scoped, revocable `ClusterRole` for the in-process
+/// storage-object-in-use protection controllers (`pvc-protection`,
+/// `pv-protection`, `volumeattributesclass-protection`): grants ONLY the verbs
+/// required by upstream's storage protection controllers.
+#[must_use]
+pub fn storage_protection_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_STORAGE_PROTECTION),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &[""],
+                &["persistentvolumeclaims", "persistentvolumes"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &["storage.k8s.io"],
+                &["volumeattributesclasses"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`storage_protection_cluster_role`] to
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+#[must_use]
+pub fn storage_protection_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_STORAGE_PROTECTION,
+        crate::storage_protection::STORAGE_PROTECTION_USER,
+    )
+}
+
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
@@ -786,7 +978,8 @@ fn is_node_graph_scoped_resource(resource: &str) -> bool {
 
 /// Strips unrestricted core-group `secrets`, `configmaps`,
 /// `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (and every `<resource>/*`
-/// subresource) from `rules` IN PLACE, dropping rules left with neither
+/// subresource) and `storage.k8s.io` `volumeattachments` (see
+/// [`crate::node_role`]) from `rules` IN PLACE, dropping rules left with neither
 /// `resources` nor `nonResourceURLs`. Every other (possibly admin-edited) rule
 /// is preserved verbatim, so narrowing a persisted `ClusterRole/system:node`
 /// never restores an admin-revoked grant.
@@ -795,6 +988,14 @@ pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
         if rule.api_groups.iter().any(String::is_empty) {
             rule.resources
                 .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
+        }
+        if rule
+            .api_groups
+            .iter()
+            .any(|g| g == crate::node_role::STORAGE_GROUP)
+        {
+            rule.resources
+                .retain(|r| !crate::node_role::is_volume_attachment_resource(r.as_str()));
         }
     }
     rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
@@ -852,7 +1053,6 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(sa_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
-    roles.push(controller_manager_cluster_role());
     roles
 }
 
@@ -877,7 +1077,6 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(sa_controller_cluster_role_binding());
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
-    bindings.push(controller_manager_cluster_role_binding());
     bindings
 }
 
@@ -959,6 +1158,13 @@ impl BootstrapPhaseAuthorizer {
             ("discovery.k8s.io", "endpointslices", "delete") => {
                 attrs.request.namespace == "default" && res.name == "kubernetes"
             }
+            // The two system PriorityClasses (created when absent).
+            ("scheduling.k8s.io", "priorityclasses", "create") => {
+                res.name.is_empty()
+                    || rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
+                        .iter()
+                        .any(|(n, _)| *n == res.name)
+            }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
                 "rbac.authorization.k8s.io",
@@ -1000,11 +1206,29 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 /// and the very same [`NodeAuthorizer`] rules are evaluated over it. Edge
 /// parity with the live graph is therefore by construction: Secrets,
 /// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
-/// node-side CSI Secrets and ServiceAccounts (`get` and `token`).
-fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) -> NodeGraph {
+/// node-side CSI Secrets and ServiceAccounts (`get` and `token`). A
+/// `volumeattachments` request reads only the VolumeAttachments
+/// (`attachments`): their edge to a node does not depend on Pods.
+fn snapshot_graph(
+    store: &RaftStore,
+    node: &str,
+    namespace: &str,
+    all_ns: bool,
+    attachments: bool,
+) -> NodeGraph {
     let snap = store.mvcc().snapshot();
     let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
+    if attachments {
+        for e in snap.iter_prefix(PREFIX_VOLUME_ATTACHMENTS) {
+            if let Ok(va) =
+                rk_wire::decode_protobuf::<rk_api_storage::VolumeAttachment>(&e.value, &opts)
+            {
+                crate::node_graph::apply_volume_attachment(&graph, &va);
+            }
+        }
+        return graph;
+    }
     let ns_prefix;
     let pods_prefix: &[u8] = if all_ns {
         PREFIX_PODS
@@ -1039,7 +1263,7 @@ fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) 
 ///
 /// A graph decision on a graph-gated object (Secrets, ConfigMaps, PVCs,
 /// PVs, ServiceAccounts, `serviceaccounts/token`,
-/// `persistentvolumeclaims/status`) — **Allow as well as deny** — is used
+/// `persistentvolumeclaims/status`, VolumeAttachments) — **Allow as well as deny** — is used
 /// ONLY while the graph is provably current: it has applied every
 /// acknowledged Pod / PVC / PV write ([`NodeGraphFeed::is_current`], measured
 /// against the feeder's own watch, so unrelated writes such as Lease
@@ -1066,7 +1290,14 @@ impl GraphNodeAuthorizer {
                 .strip_prefix(NODE_USER_PREFIX)
                 .unwrap_or_default();
             let all_ns = matches!(r.resource, "secrets" | "persistentvolumes");
-            let graph = snapshot_graph(&self.store, node, attrs.request.namespace, all_ns);
+            let attachments = r.resource == "volumeattachments";
+            let graph = snapshot_graph(
+                &self.store,
+                node,
+                attrs.request.namespace,
+                all_ns,
+                attachments,
+            );
             let mut res =
                 RbacTraitAuthorizer::explain(&self.node.with_graph(Arc::new(graph)), attrs);
             if res.decision == RbacDecision::Allow {

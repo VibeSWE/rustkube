@@ -64,6 +64,23 @@ pub enum ResourceId {
     HorizontalPodAutoscalers,
     PriorityClasses,
     CertificateSigningRequests,
+    // ---- served-surface additions (kept together; see `ALL`) --------------
+    /// `batch/v1` `jobs`.
+    Jobs,
+    /// `storage.k8s.io/v1` `storageclasses`.
+    StorageClasses,
+    /// `storage.k8s.io/v1` `csidrivers`.
+    CsiDrivers,
+    /// `storage.k8s.io/v1` `csinodes`.
+    CsiNodes,
+    /// `storage.k8s.io/v1` `csistoragecapacities`.
+    CsiStorageCapacities,
+    /// `storage.k8s.io/v1` `volumeattachments`.
+    VolumeAttachments,
+    /// `storage.k8s.io/v1` `volumeattributesclasses`.
+    VolumeAttributesClasses,
+    /// `node.k8s.io/v1` `runtimeclasses`.
+    RuntimeClasses,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -136,6 +153,9 @@ impl ResourceDef {
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
+            ("batch", _) => "batch/v1",
+            ("storage.k8s.io", _) => "storage.k8s.io/v1",
+            ("node.k8s.io", _) => "node.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             _ => "",
@@ -399,6 +419,42 @@ def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.i
     gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
     fields = ["spec.signerName"]);
 
+// ---- batch/v1 ----------------------------------------------------------------
+// `cronjobs` stay unserved: their owner node (`rk-controllers-rest`) is not
+// done (`tools/served-surface/surface.json`).
+def!(JOBS, Jobs, "batch", "v1", "jobs", "job", "Job", "JobList", ns = true,
+    prefix = "/registry/jobs/", sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true,
+    ttl = 0, short = [], fields = ["status.successful"]);
+
+// ---- storage.k8s.io/v1 -------------------------------------------------------
+def!(STORAGECLASSES, StorageClasses, "storage.k8s.io", "v1", "storageclasses", "storageclass",
+    "StorageClass", "StorageClassList", ns = false, prefix = "/registry/storageclasses/", sub = 0,
+    gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["sc"], fields = []);
+def!(CSIDRIVERS, CsiDrivers, "storage.k8s.io", "v1", "csidrivers", "csidriver", "CSIDriver",
+    "CSIDriverList", ns = false, prefix = "/registry/csidrivers/", sub = 0, gen = false,
+    ret = true, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(CSINODES, CsiNodes, "storage.k8s.io", "v1", "csinodes", "csinode", "CSINode",
+    "CSINodeList", ns = false, prefix = "/registry/csinodes/", sub = SUB_STATUS, gen = false,
+    ret = true, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(CSISTORAGECAPACITIES, CsiStorageCapacities, "storage.k8s.io", "v1", "csistoragecapacities",
+    "csistoragecapacity", "CSIStorageCapacity", "CSIStorageCapacityList", ns = true,
+    prefix = "/registry/csistoragecapacities/", sub = 0, gen = false, ret = false, cou = false,
+    uu = false, ttl = 0, short = [], fields = []);
+def!(VOLUMEATTACHMENTS, VolumeAttachments, "storage.k8s.io", "v1", "volumeattachments",
+    "volumeattachment", "VolumeAttachment", "VolumeAttachmentList", ns = false,
+    prefix = "/registry/volumeattachments/", sub = SUB_STATUS, gen = false, ret = true,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VOLUMEATTRIBUTESCLASSES, VolumeAttributesClasses, "storage.k8s.io", "v1",
+    "volumeattributesclasses", "volumeattributesclass", "VolumeAttributesClass",
+    "VolumeAttributesClassList", ns = false, prefix = "/registry/volumeattributesclasses/",
+    sub = 0, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["vac"],
+    fields = []);
+
+// ---- node.k8s.io/v1 ----------------------------------------------------------
+def!(RUNTIMECLASSES, RuntimeClasses, "node.k8s.io", "v1", "runtimeclasses", "runtimeclass",
+    "RuntimeClass", "RuntimeClassList", ns = false, prefix = "/registry/runtimeclasses/", sub = 0,
+    gen = false, ret = false, cou = true, uu = false, ttl = 0, short = [], fields = []);
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -417,7 +473,7 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 36] = [
+pub static ALL: [&ResourceDef; 44] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -454,10 +510,19 @@ pub static ALL: [&ResourceDef; 36] = [
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
     &CERTIFICATESIGNINGREQUESTS,
+    // Served-surface additions.
+    &JOBS,
+    &STORAGECLASSES,
+    &CSIDRIVERS,
+    &CSINODES,
+    &CSISTORAGECAPACITIES,
+    &VOLUMEATTACHMENTS,
+    &VOLUMEATTRIBUTESCLASSES,
+    &RUNTIMECLASSES,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 11] = [
+pub static GROUPS: [(&str, &str); 14] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v1"),
@@ -468,6 +533,9 @@ pub static GROUPS: [(&str, &str); 11] = [
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
     ("scheduling.k8s.io", "v1"),
+    ("batch", "v1"),
+    ("storage.k8s.io", "v1"),
+    ("node.k8s.io", "v1"),
     ("", "v1"),
 ];
 
@@ -675,6 +743,38 @@ macro_rules! with_kind {
             }
             __Rid::CertificateSigningRequests => {
                 type $K = $crate::kind::types::CertificateSigningRequest;
+                $body
+            }
+            __Rid::Jobs => {
+                type $K = $crate::kind::types::Job;
+                $body
+            }
+            __Rid::StorageClasses => {
+                type $K = $crate::kind::types::StorageClass;
+                $body
+            }
+            __Rid::CsiDrivers => {
+                type $K = $crate::kind::types::CSIDriver;
+                $body
+            }
+            __Rid::CsiNodes => {
+                type $K = $crate::kind::types::CSINode;
+                $body
+            }
+            __Rid::CsiStorageCapacities => {
+                type $K = $crate::kind::types::CSIStorageCapacity;
+                $body
+            }
+            __Rid::VolumeAttachments => {
+                type $K = $crate::kind::types::VolumeAttachment;
+                $body
+            }
+            __Rid::VolumeAttributesClasses => {
+                type $K = $crate::kind::types::VolumeAttributesClass;
+                $body
+            }
+            __Rid::RuntimeClasses => {
+                type $K = $crate::kind::types::RuntimeClass;
                 $body
             }
             __Rid::CustomResourceDefinitions => {

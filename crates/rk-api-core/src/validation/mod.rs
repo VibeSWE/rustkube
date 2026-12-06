@@ -32,8 +32,10 @@
 )]
 
 mod misc;
+mod persistent_volume;
 mod pod;
 mod service;
+mod template_security;
 
 pub use rk_api_meta::validation::*;
 
@@ -43,6 +45,7 @@ pub use self::misc::{
     validate_node_update, validate_secret, validate_secret_update, validate_service_account,
     validate_service_account_update, validate_taint_effect, validate_tolerations,
 };
+pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
     PodValidationOptions, ValidVolumes, is_valid_sysctl_name, validate_container_ports,
@@ -56,6 +59,10 @@ pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_service, validate_service_update, validate_service_update_with_options,
     validate_service_with_options,
+};
+pub use self::template_security::{
+    validate_app_armor_annotations_and_fields_match_on_create,
+    validate_seccomp_annotations_and_fields,
 };
 
 use rk_api_meta::IntOrString;

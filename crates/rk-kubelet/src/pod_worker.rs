@@ -38,7 +38,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
@@ -841,6 +841,50 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Resolves `spec.runtimeClassName` to its `RuntimeClass.handler` (`""`
+    /// when unset). Records `FailedCreatePodSandBox` and returns `None` when
+    /// the class cannot be fetched or has an empty handler.
+    async fn resolve_runtime_handler(&self, pod: &v1::Pod) -> Option<String> {
+        let Some(rc_name) = pod
+            .spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+        else {
+            return Some(String::new());
+        };
+        match self
+            .sh
+            .deps
+            .client
+            .get_typed::<RuntimeClassObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                rc_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(rc) if !rc.0.handler.is_empty() => Some(rc.0.handler),
+            Ok(_) => {
+                let msg = format!(
+                    "Failed to create pod sandbox: RuntimeClass {rc_name:?} has empty handler"
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                None
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Failed to create pod sandbox: failed to resolve RuntimeClass {rc_name:?}: {e}"
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                None
+            }
+        }
+    }
+
     /// Volumes → sandbox → network. `Ok(false)` = not ready yet (retry later).
     ///
     /// An existing sandbox (kubelet restart) is only adopted when the
@@ -897,6 +941,10 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
+            let Some(runtime_handler) = self.resolve_runtime_handler(&pod).await else {
+                self.retry_sandbox();
+                return Ok(false);
+            };
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),
@@ -908,6 +956,7 @@ impl<E: KubeletEnv> Worker<E> {
                 },
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+                runtime_handler,
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {

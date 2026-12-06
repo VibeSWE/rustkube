@@ -1,0 +1,143 @@
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "annotations": {
+      "rbac.authorization.kubernetes.io/autoupdate": "true"
+    },
+    "labels": {
+      "kubernetes.io/bootstrapping": "rbac-defaults"
+    },
+    "name": "system:rk-controller-manager"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "configmaps",
+        "endpoints",
+        "events",
+        "namespaces",
+        "namespaces/finalize",
+        "namespaces/status",
+        "persistentvolumeclaims",
+        "pods",
+        "pods/status",
+        "replicationcontrollers",
+        "serviceaccounts",
+        "services"
+      ],
+      "verbs": [
+        "create",
+        "delete",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "limitranges",
+        "nodes",
+        "persistentvolumes",
+        "resourcequotas",
+        "secrets"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "controllerrevisions",
+        "daemonsets",
+        "deployments",
+        "deployments/status",
+        "replicasets",
+        "replicasets/status",
+        "statefulsets"
+      ],
+      "verbs": [
+        "create",
+        "delete",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "discovery.k8s.io"
+      ],
+      "resources": [
+        "endpointslices"
+      ],
+      "verbs": [
+        "create",
+        "delete",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "batch",
+        "coordination.k8s.io",
+        "events.k8s.io",
+        "networking.k8s.io",
+        "policy"
+      ],
+      "resources": [
+        "cronjobs",
+        "events",
+        "ingresses",
+        "jobs",
+        "leases",
+        "networkpolicies",
+        "poddisruptionbudgets"
+      ],
+      "verbs": [
+        "create",
+        "delete",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "rbac.authorization.k8s.io"
+      ],
+      "resources": [
+        "clusterrolebindings",
+        "clusterroles",
+        "rolebindings",
+        "roles"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    }
+  ]
+}

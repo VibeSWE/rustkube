@@ -49,7 +49,7 @@
 //!   requeued so references to owners of a just-registered (possibly empty)
 //!   kind are verified immediately.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, GroupVersionResource, ListOptions,
     NamespaceScope, RawObject, RequestContext, RkClient, WatchOptions, WatchStream,
 };
-use rk_informer::ShutdownSignal;
+use rk_informer::{ShutdownController, ShutdownSignal};
 use tokio::task::JoinSet;
 
 use crate::gc::{GcState, is_stale_rv};
@@ -73,11 +73,16 @@ pub(crate) const LIST_PAGE_SIZE: i64 = 500;
 /// Consecutive `410 Expired` continuations tolerated before backing off.
 const MAX_EXPIRED_RESTARTS: usize = 3;
 
-/// Sleeps for `d` unless `shutdown` fires first (returns `false` on shutdown).
-async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
+/// Sleeps for `d` unless `shutdown` or `retire` fires first (returns `false` on stop).
+async fn sleep_or_stop(
+    d: Duration,
+    shutdown: &mut ShutdownSignal,
+    retire: &mut ShutdownSignal,
+) -> bool {
     tokio::select! {
         biased;
         () = shutdown.cancelled() => false,
+        () = retire.cancelled() => false,
         () = tokio::time::sleep(d) => true,
     }
 }
@@ -406,6 +411,7 @@ impl<C: RkClient> Monitor<C> {
         &mut self,
         collection: &CollectionRef,
         shutdown: &mut ShutdownSignal,
+        retire: &mut ShutdownSignal,
     ) -> Option<Result<(String, Vec<ObjectMeta>), ListFailure>> {
         let mut expired_restarts = 0usize;
         'restart: loop {
@@ -421,6 +427,7 @@ impl<C: RkClient> Monitor<C> {
                 let page = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return None,
+                    () = retire.cancelled() => return None,
                     r = self.client.list(&self.request, collection, &opts) => r,
                 };
                 let page = match page {
@@ -478,21 +485,89 @@ impl<C: RkClient> Monitor<C> {
         }
     }
 
-    async fn run(mut self, mut shutdown: ShutdownSignal) {
+    /// Withdraws every observation recorded by THIS monitor's `source_id`
+    /// from the dependency graph (leaving observations from any replacement
+    /// monitor untouched).
+    fn withdraw_all(&mut self) {
+        if self.cache.is_empty() {
+            return;
+        }
+        let (source_id, api_version) = (self.source_id, &self.api_version);
+        let cache = core::mem::take(&mut self.cache);
+        let keys = self.state.with_graph(|g| {
+            let mut keys = Vec::new();
+            for old in cache.values() {
+                keys.extend(g.observe_deleted_by_source(source_id, api_version, old));
+            }
+            keys
+        });
+        self.state.enqueue_all(keys);
+    }
+
+    /// Opens and drains one `WATCH` stream starting at `rv`. Returns `true`
+    /// when stopped by `shutdown` / `retire` (caller should exit), or `false`
+    /// when the watch ended and the caller should re-gate and relist.
+    async fn watch_stream(
+        &mut self,
+        collection: &CollectionRef,
+        rv: String,
+        backoff: Duration,
+        shutdown: &mut ShutdownSignal,
+        retire: &mut ShutdownSignal,
+    ) -> bool {
+        let opts = WatchOptions {
+            resource_version: rv,
+            allow_watch_bookmarks: true,
+            ..WatchOptions::default()
+        };
+        let watched = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return true,
+            () = retire.cancelled() => return true,
+            w = self.client.watch(&self.request, collection, &opts) => w,
+        };
+        let Ok(mut stream) = watched else {
+            // Nothing is observed between the LIST and a successful WATCH:
+            // re-gate until the next clean relist.
+            self.mark_unsynced();
+            return !sleep_or_stop(backoff, shutdown, retire).await;
+        };
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return true,
+                () = retire.cancelled() => return true,
+                ev = stream.next_event() => ev,
+            };
+            match next {
+                Some(Ok(ev)) => match self.apply_event(ev) {
+                    EventOutcome::Applied => {}
+                    EventOutcome::Relist | EventOutcome::Corrupt => break,
+                },
+                // Wire-level failure (malformed frame, transport reset) or clean EOF.
+                Some(Err(_)) | None => break,
+            }
+        }
+        // The watch ended for ANY reason: re-gate (and bump the epoch) BEFORE
+        // starting the replacement LIST.
+        self.mark_unsynced();
+        false
+    }
+
+    async fn run(mut self, mut shutdown: ShutdownSignal, mut retire: ShutdownSignal) {
         let collection = CollectionRef::new(self.info.gvr.clone(), NamespaceScope::Cluster);
         let mut backoff = INITIAL_BACKOFF;
-        while !shutdown.is_triggered() {
-            let Some(listed) = self.list_paged(&collection, &mut shutdown).await else {
+        while !shutdown.is_triggered() && !retire.is_triggered() {
+            let Some(listed) = self
+                .list_paged(&collection, &mut shutdown, &mut retire)
+                .await
+            else {
                 break;
             };
             let rv = match listed {
                 Ok((rv, _items)) if self.is_stale_list(&rv) => {
-                    // Reject stale LIST completely: do NOT withdraw newer
-                    // objects, do NOT roll back the cache, and do NOT reopen
-                    // GC. Keep the monitor unsynced and retry until a fresh
-                    // LIST with `list_rv >= max_seen_rv` arrives.
                     self.mark_unsynced();
-                    if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                    if !sleep_or_stop(backoff, &mut shutdown, &mut retire).await {
                         break;
                     }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -504,29 +579,8 @@ impl<C: RkClient> Monitor<C> {
                     rv
                 }
                 Err(failure) => {
-                    match failure {
-                        ListFailure::Client(e) if e.is_not_found() => {
-                            // This version is not served (e.g. the CRD was
-                            // deleted): withdraw ITS observations; objects
-                            // still served through another version stay.
-                            self.apply_list("", Vec::new());
-                            self.mark_synced();
-                        }
-                        ListFailure::Client(e) if e.is_method_not_allowed() => {
-                            // Not listable: the collector can never observe
-                            // this kind, so it must not wait for it.
-                            self.mark_synced();
-                        }
-                        // Codec / transport / server errors (or any failure on
-                        // a continuation page): the snapshot is unknown (events
-                        // may have been missed since the last watch), so fail
-                        // closed until a clean relist.
-                        ListFailure::Client(_)
-                        | ListFailure::Continuation
-                        | ListFailure::Decode
-                        | ListFailure::Inconsistent => self.mark_unsynced(),
-                    }
-                    if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                    self.handle_list_failure(failure);
+                    if !sleep_or_stop(backoff, &mut shutdown, &mut retire).await {
                         break;
                     }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -534,137 +588,206 @@ impl<C: RkClient> Monitor<C> {
                 }
             };
             backoff = INITIAL_BACKOFF;
-            let opts = WatchOptions {
-                resource_version: rv,
-                allow_watch_bookmarks: true,
-                ..WatchOptions::default()
-            };
-            let watched = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                w = self.client.watch(&self.request, &collection, &opts) => w,
-            };
-            let Ok(mut stream) = watched else {
-                // Nothing is observed between the LIST and a successful
-                // WATCH: re-gate until the next clean relist.
-                self.mark_unsynced();
-                if !sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                continue;
-            };
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => return self.finish(),
-                    ev = stream.next_event() => ev,
-                };
-                match next {
-                    Some(Ok(ev)) => match self.apply_event(ev) {
-                        EventOutcome::Applied => {}
-                        EventOutcome::Relist | EventOutcome::Corrupt => break,
-                    },
-                    // Wire-level failure (malformed frame, transport reset)
-                    // or clean end of stream.
-                    Some(Err(_)) | None => break,
-                }
+            if self
+                .watch_stream(&collection, rv, backoff, &mut shutdown, &mut retire)
+                .await
+            {
+                break;
             }
-            // The watch ended for ANY reason (in-band `ERROR` such as
-            // `410 Expired`, corrupt event, stream error, or clean EOF):
-            // nothing is observed until the replacement LIST completes, so
-            // re-gate (and bump the epoch) BEFORE starting it. Only a clean
-            // replacement LIST lowers the gate again.
-            self.mark_unsynced();
+        }
+        if retire.is_triggered() && !shutdown.is_triggered() {
+            self.withdraw_all();
         }
         self.finish();
     }
 
+    fn handle_list_failure(&mut self, failure: ListFailure) {
+        match failure {
+            ListFailure::Client(e) if e.is_not_found() => {
+                // This version is not served (e.g. the CRD was deleted):
+                // withdraw ITS observations; objects still served through
+                // another version stay.
+                self.withdraw_all();
+                self.mark_synced();
+            }
+            ListFailure::Client(e) if e.is_method_not_allowed() => {
+                // Not listable: the collector can never observe this kind, so
+                // it must not wait for it.
+                self.mark_synced();
+            }
+            // Codec / transport / server errors (or any failure on a
+            // continuation page): fail closed until a clean relist.
+            ListFailure::Client(_)
+            | ListFailure::Continuation
+            | ListFailure::Decode
+            | ListFailure::Inconsistent => self.mark_unsynced(),
+        }
+    }
+
     fn finish(&mut self) {
-        // Never leave the collector gated on a monitor that stopped (only
-        // happens on shutdown).
+        // Never leave the collector gated on a monitor that stopped (shutdown
+        // or retirement).
         self.mark_synced();
     }
 }
 
-/// GVRs whose initial-sync gate has been raised (shared by the registry
-/// hook, the initial snapshot, and nothing else).
-type Gated = Arc<Mutex<HashSet<GroupVersionResource>>>;
+/// Shared handoff between [`install_gate_with_tracker`] (synchronous registry
+/// hook) and [`supervise`] (asynchronous monitor task lifecycle).
+#[derive(Debug, Default)]
+pub(crate) struct MonitorGateTracker {
+    inner: Mutex<GateTrackerInner>,
+}
+
+#[derive(Debug, Default)]
+struct GateTrackerInner {
+    /// Entry IDs whose gate was raised synchronously by the hook/snapshot and
+    /// not yet claimed by a spawned monitor.
+    unclaimed: BTreeSet<u64>,
+    /// Entry IDs already claimed by a spawned monitor (that monitor owns
+    /// lowering the gate when synced or retired).
+    claimed: BTreeSet<u64>,
+    /// Entry IDs already retired by discovery reconciliation.
+    retired: BTreeSet<u64>,
+}
 
 /// Raises the collector's initial-sync gate for every registry kind not in
-/// `typed`, NOW and — through a synchronous [`ResourceRegistry`]
-/// registration hook — for every kind registered later, before
-/// [`ResourceRegistry::register`] returns.
-///
-/// Must be called before any controller runs and before [`supervise`];
-/// every gate raised here is lowered by exactly one monitor spawned by
-/// [`supervise`].
-///
-/// The returned guard owns the registry hook (and through it `state`); the
-/// manager drops it on shutdown so a registry shared by successive managers
-/// never retains (or keeps gating) a stopped manager's graph.
+/// `typed`, NOW and — through a synchronous [`ResourceRegistry`] change hook —
+/// for every kind added or replaced later, before `register()` / `refresh()`
+/// returns. Also balances gates for entries retired before [`supervise`]
+/// spawns their monitor.
+pub(crate) fn install_gate_with_tracker(
+    registry: &ResourceRegistry,
+    state: &GcState,
+    typed: &[GroupVersionResource],
+) -> (RegisterHookGuard, Arc<MonitorGateTracker>) {
+    let typed_set: Arc<HashSet<GroupVersionResource>> = Arc::new(typed.iter().cloned().collect());
+    let tracker = Arc::new(MonitorGateTracker::default());
+    let (hook_typed, hook_tracker, hook_state) =
+        (Arc::clone(&typed_set), Arc::clone(&tracker), state.clone());
+    // Hook FIRST, snapshot second: a kind registered in between is gated by
+    // the hook and found already gated by the snapshot (counted once).
+    let guard = registry.add_change_hook(Arc::new(
+        move |added: &[(u64, ResourceInfo)], removed: &[(u64, ResourceInfo)]| {
+            let mut g = hook_tracker
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (id, info) in added {
+                if !hook_typed.contains(&info.gvr)
+                    && !g.claimed.contains(id)
+                    && !g.retired.contains(id)
+                    && g.unclaimed.insert(*id)
+                {
+                    hook_state.monitor_started();
+                }
+            }
+            for (id, _) in removed {
+                g.retired.insert(*id);
+                if g.unclaimed.remove(id) {
+                    hook_state.monitor_synced();
+                }
+            }
+        },
+    ));
+    let entries = registry.entries();
+    let mut g = tracker.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    for (id, info) in entries {
+        if !typed_set.contains(&info.gvr)
+            && !g.claimed.contains(&id)
+            && !g.retired.contains(&id)
+            && g.unclaimed.insert(id)
+        {
+            state.monitor_started();
+        }
+    }
+    drop(g);
+    (guard, tracker)
+}
+
+/// Raises the collector's initial-sync gate for every registry kind not in
+/// `typed`, NOW and — through a synchronous [`ResourceRegistry`] change hook —
+/// for every kind registered later.
+#[cfg(test)]
 pub(crate) fn install_gate(
     registry: &ResourceRegistry,
     state: &GcState,
     typed: &[GroupVersionResource],
 ) -> RegisterHookGuard {
-    let gated: Gated = Arc::new(Mutex::new(typed.iter().cloned().collect()));
-    let (hook_gated, hook_state) = (Arc::clone(&gated), state.clone());
-    // Hook FIRST, snapshot second: a kind registered in between is gated by
-    // the hook and found already gated by the snapshot (counted once).
-    let guard = registry.add_register_hook(Arc::new(move |info: &ResourceInfo| {
-        if hook_gated
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(info.gvr.clone())
-        {
-            hook_state.monitor_started();
-        }
-    }));
-    let all = registry.all();
-    let mut g = gated.lock().unwrap_or_else(PoisonError::into_inner);
-    for info in all {
-        if g.insert(info.gvr.clone()) {
-            state.monitor_started();
-        }
-    }
-    guard
+    install_gate_with_tracker(registry, state, typed).0
 }
 
-/// Spawns one metadata monitor for every registry kind not in `typed` and
-/// keeps attaching monitors for newly registered kinds until `shutdown`.
+/// Spawns one metadata monitor for every active registry entry not in `typed`,
+/// retires monitors whose entries vanished from discovery, and attaches fresh
+/// monitors for added or replacement entries until `shutdown`.
 ///
-/// The gate of every monitored kind was already raised by [`install_gate`].
+/// The gate of every newly monitored entry was already raised synchronously by
+/// [`install_gate_with_tracker`].
 pub(crate) async fn supervise<C>(
     client: C,
     request: RequestContext,
     registry: ResourceRegistry,
     state: GcState,
     typed: Vec<GroupVersionResource>,
+    tracker: Arc<MonitorGateTracker>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     let mut rx = registry.subscribe();
-    let mut attached: HashSet<GroupVersionResource> = typed.into_iter().collect();
+    let typed_set: HashSet<GroupVersionResource> = typed.into_iter().collect();
+    let mut running: BTreeMap<u64, ShutdownController> = BTreeMap::new();
     let mut set = JoinSet::new();
     loop {
         rx.borrow_and_update();
-        for info in registry.all() {
-            if attached.insert(info.gvr.clone()) {
-                let m = Monitor {
-                    client: client.clone(),
-                    request: request.clone(),
-                    api_version: info.api_version(),
-                    source_id: state.next_source_id(),
-                    info,
-                    state: state.clone(),
-                    cache: HashMap::new(),
-                    max_seen_rv: None,
-                    synced: false,
-                };
-                // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind
-                set.spawn(m.run(shutdown.clone()));
+        while set.try_join_next().is_some() {}
+        let current: BTreeMap<u64, ResourceInfo> = registry.entries().into_iter().collect();
+        // Retire monitors for entries absent from the current snapshot.
+        running.retain(|id, stop| {
+            if current.contains_key(id) {
+                true
+            } else {
+                stop.shutdown();
+                false
             }
+        });
+        // Spawn monitors for newly discovered / replacement entries.
+        for (id, info) in current {
+            if typed_set.contains(&info.gvr) || running.contains_key(&id) {
+                continue;
+            }
+            let should_spawn = {
+                let mut g = tracker.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if g.retired.contains(&id) {
+                    false
+                } else if g.unclaimed.remove(&id) {
+                    g.claimed.insert(id);
+                    true
+                } else if g.claimed.insert(id) {
+                    state.monitor_started();
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_spawn {
+                continue;
+            }
+            let retire = ShutdownController::new();
+            let retire_sig = retire.signal();
+            running.insert(id, retire);
+            let m = Monitor {
+                client: client.clone(),
+                request: request.clone(),
+                api_version: info.api_version(),
+                source_id: state.next_source_id(),
+                info,
+                state: state.clone(),
+                cache: HashMap::new(),
+                max_seen_rv: None,
+                synced: false,
+            };
+            // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind
+            set.spawn(m.run(shutdown.clone(), retire_sig));
         }
         tokio::select! {
             biased;
@@ -676,6 +799,9 @@ pub(crate) async fn supervise<C>(
                 }
             }
         }
+    }
+    for (_, stop) in running {
+        stop.shutdown();
     }
     while set.join_next().await.is_some() {}
 }
