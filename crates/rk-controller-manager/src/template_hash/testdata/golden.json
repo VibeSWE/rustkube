@@ -1,0 +1,2670 @@
+[
+ {
+  "name": "empty",
+  "collisionCount": null,
+  "hash": "54f4c57dcb",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)<nil> EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {}
+ },
+ {
+  "name": "empty-cc0",
+  "collisionCount": 0,
+  "hash": "98789f664",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)<nil> EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {}
+ },
+ {
+  "name": "empty-cc1",
+  "collisionCount": 1,
+  "hash": "6554565b97",
+  "template": {}
+ },
+ {
+  "name": "empty-cc-max",
+  "collisionCount": 2147483647,
+  "hash": "7d688c8ff6",
+  "template": {}
+ },
+ {
+  "name": "empty-cc-neg",
+  "collisionCount": -1,
+  "hash": "6865669fbd",
+  "template": {}
+ },
+ {
+  "name": "labels-one",
+  "collisionCount": null,
+  "hash": "d446d945d",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)map[app:web] Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)<nil> EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "web"
+    }
+   }
+  }
+ },
+ {
+  "name": "labels-empty-map",
+  "collisionCount": null,
+  "hash": "54f4c57dcb",
+  "template": {
+   "metadata": {
+    "labels": {}
+   }
+  }
+ },
+ {
+  "name": "labels-many",
+  "collisionCount": null,
+  "hash": "7958b97797",
+  "template": {
+   "metadata": {
+    "annotations": {
+     "a": "first",
+     "kubectl.kubernetes.io/restartedAt": "2024-01-01T00:00:00Z",
+     "m": "with space and :colon",
+     "z": "last"
+    },
+    "labels": {
+     "B": "1",
+     "Z": "3",
+     "a": "2",
+     "a.b/c": "4",
+     "app": "web",
+     "app.kubernetes.io/name": "x",
+     "tier": "",
+     "é": "u"
+    }
+   }
+  }
+ },
+ {
+  "name": "meta-misc",
+  "collisionCount": null,
+  "hash": "c6546d577",
+  "template": {
+   "metadata": {
+    "deletionGracePeriodSeconds": 30,
+    "finalizers": [
+     "f/a",
+     "f/b"
+    ],
+    "generateName": "g-",
+    "name": "tmpl",
+    "namespace": "ns",
+    "ownerReferences": [
+     {
+      "apiVersion": "v1",
+      "controller": true,
+      "kind": "X",
+      "name": "x",
+      "uid": "u-1"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "meta-creation-null",
+  "collisionCount": null,
+  "hash": "5b65cb6f75",
+  "template": {
+   "metadata": {
+    "creationTimestamp": null,
+    "labels": {
+     "app": "a"
+    }
+   }
+  }
+ },
+ {
+  "name": "one-container",
+  "collisionCount": null,
+  "hash": "699767c7bc",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)<nil> Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)<nil> Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext)<nil> Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "args-absent",
+  "collisionCount": null,
+  "hash": "ff64f94cc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "command": [
+       "sh"
+      ],
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "args-empty",
+  "collisionCount": null,
+  "hash": "ff64f94cc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "args": [],
+      "command": [
+       "sh"
+      ],
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "containers-empty-list",
+  "collisionCount": null,
+  "hash": "54f4c57dcb",
+  "template": {
+   "spec": {
+    "containers": []
+   }
+  }
+ },
+ {
+  "name": "nodeselector-empty",
+  "collisionCount": null,
+  "hash": "699767c7bc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ],
+    "nodeSelector": {}
+   }
+  }
+ },
+ {
+  "name": "pointers-zero",
+  "collisionCount": null,
+  "hash": "59bdc58f67",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)<nil> Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)<nil> Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext){Capabilities:(*v1.Capabilities){Add:([]v1.Capability)[NET_ADMIN] Drop:([]v1.Capability)[ALL]} Privileged:(*bool)false SELinuxOptions:(*v1.SELinuxOptions)<nil> WindowsOptions:(*v1.WindowsSecurityContextOptions)<nil> RunAsUser:(*int64)0 RunAsGroup:(*int64)<nil> RunAsNonRoot:(*bool)true ReadOnlyRootFilesystem:(*bool)true AllowPrivilegeEscalation:(*bool)false ProcMount:(*v1.ProcMountType)Default SeccompProfile:(*v1.SeccompProfile){Type:(v1.SeccompProfileType)RuntimeDefault LocalhostProfile:(*string)<nil>} AppArmorProfile:(*v1.AppArmorProfile)<nil>} Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)0 ActiveDeadlineSeconds:(*int64)1 DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)false NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)false SecurityContext:(*v1.PodSecurityContext){SELinuxOptions:(*v1.SELinuxOptions)<nil> WindowsOptions:(*v1.WindowsSecurityContextOptions)<nil> RunAsUser:(*int64)<nil> RunAsGroup:(*int64)<nil> RunAsNonRoot:(*bool)<nil> SupplementalGroups:([]int64)<nil> SupplementalGroupsPolicy:(*v1.SupplementalGroupsPolicy)<nil> FSGroup:(*int64)<nil> Sysctls:([]v1.Sysctl)<nil> FSGroupChangePolicy:(*v1.PodFSGroupChangePolicy)<nil> SeccompProfile:(*v1.SeccompProfile)<nil> AppArmorProfile:(*v1.AppArmorProfile)<nil> SELinuxChangePolicy:(*v1.PodSELinuxChangePolicy)<nil>} ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)0 DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)rc EnableServiceLinks:(*bool)false PreemptionPolicy:(*v1.PreemptionPolicy)Never Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)false OS:(*v1.PodOS)<nil> HostUsers:(*bool)true SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "activeDeadlineSeconds": 1,
+    "automountServiceAccountToken": false,
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "add": [
+         "NET_ADMIN"
+        ],
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "procMount": "Default",
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "runAsUser": 0,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      }
+     }
+    ],
+    "enableServiceLinks": false,
+    "hostUsers": true,
+    "preemptionPolicy": "Never",
+    "priority": 0,
+    "runtimeClassName": "rc",
+    "securityContext": {},
+    "setHostnameAsFQDN": false,
+    "shareProcessNamespace": false,
+    "terminationGracePeriodSeconds": 0
+   }
+  }
+ },
+ {
+  "name": "security-context-full",
+  "collisionCount": null,
+  "hash": "7848895c49",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ],
+    "securityContext": {
+     "appArmorProfile": {
+      "type": "RuntimeDefault"
+     },
+     "fsGroup": 2000,
+     "fsGroupChangePolicy": "OnRootMismatch",
+     "runAsGroup": 3000,
+     "runAsUser": 1000,
+     "seLinuxChangePolicy": "Recursive",
+     "seLinuxOptions": {
+      "level": "s0:c123,c456"
+     },
+     "seccompProfile": {
+      "localhostProfile": "p.json",
+      "type": "Localhost"
+     },
+     "supplementalGroups": [
+      4,
+      5,
+      6
+     ],
+     "supplementalGroupsPolicy": "Strict",
+     "sysctls": [
+      {
+       "name": "net.ipv4.ip_forward",
+       "value": "1"
+      }
+     ],
+     "windowsOptions": {
+      "gmsaCredentialSpecName": "g",
+      "hostProcess": false,
+      "runAsUserName": "u"
+     }
+    }
+   }
+  }
+ },
+ {
+  "name": "quantity-00-100m",
+  "collisionCount": null,
+  "hash": "6dc5b4759d",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)<nil> Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)map[cpu:{i:(resource.int64Amount){value:(int64)100 scale:(resource.Scale)-3} d:(resource.infDecAmount){Dec:(*inf.Dec)<nil>} s:(string)100m Format:(resource.Format)DecimalSI}] Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext)<nil> Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "100m"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-01-1",
+  "collisionCount": null,
+  "hash": "557875dc4f",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-02-1.5",
+  "collisionCount": null,
+  "hash": "644d6469fb",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1.5"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-03-0.5",
+  "collisionCount": null,
+  "hash": "895867778",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "0.5"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-04-2000m",
+  "collisionCount": null,
+  "hash": "6fd846d945",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "2000m"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-05-128Mi",
+  "collisionCount": null,
+  "hash": "6865988948",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "128Mi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-06-1Gi",
+  "collisionCount": null,
+  "hash": "56b55bd8f7",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1Gi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-07-1536Mi",
+  "collisionCount": null,
+  "hash": "84b5dfcb94",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)<nil> Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)map[cpu:{i:(resource.int64Amount){value:(int64)1610612736 scale:(resource.Scale)0} d:(resource.infDecAmount){Dec:(*inf.Dec)<nil>} s:(string) Format:(resource.Format)BinarySI}] Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext)<nil> Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1536Mi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-08-1G",
+  "collisionCount": null,
+  "hash": "7b9965b55",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1G"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-09-1e3",
+  "collisionCount": null,
+  "hash": "64485c78f5",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1e3"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-10-1k",
+  "collisionCount": null,
+  "hash": "54d59ff749",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1k"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-11-100Ti",
+  "collisionCount": null,
+  "hash": "6f8d7d79b6",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "100Ti"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-12-1Pi",
+  "collisionCount": null,
+  "hash": "6fc846c497",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1Pi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-13-1Ei",
+  "collisionCount": null,
+  "hash": "7c5cfcd845",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)<nil> Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)map[cpu:{i:(resource.int64Amount){value:(int64)0 scale:(resource.Scale)0} d:(resource.infDecAmount){Dec:(*inf.Dec){unscaled:(big.Int){neg:(bool)false abs:(big.nat)[0 62500000]} scale:(inf.Scale)9}} s:(string) Format:(resource.Format)BinarySI}] Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext)<nil> Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1Ei"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-14-8Ei",
+  "collisionCount": null,
+  "hash": "6f6969c859",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "8Ei"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-15-123456789012345678901",
+  "collisionCount": null,
+  "hash": "546bffdfb6",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "123456789012345678901"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-16-0",
+  "collisionCount": null,
+  "hash": "6c54c5bc6f",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "0"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-17-1.0",
+  "collisionCount": null,
+  "hash": "557875dc4f",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1.0"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-18-+1",
+  "collisionCount": null,
+  "hash": "6f65fbd49d",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "+1"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-19-12e6",
+  "collisionCount": null,
+  "hash": "69ccfd6bd9",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "12e6"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-20-0.1n",
+  "collisionCount": null,
+  "hash": "cf859f87c",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "0.1n"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-21-250m",
+  "collisionCount": null,
+  "hash": "67549b6b6",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "250m"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-22-64M",
+  "collisionCount": null,
+  "hash": "58bbf88df4",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "64M"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-23-2Gi",
+  "collisionCount": null,
+  "hash": "5df499c996",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "2Gi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-24-3Ti",
+  "collisionCount": null,
+  "hash": "778796749",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "3Ti"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-25-16Pi",
+  "collisionCount": null,
+  "hash": "b44f677c6",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "16Pi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-26-7.5Gi",
+  "collisionCount": null,
+  "hash": "66bccf7db8",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "7.5Gi"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-27-999999999999999999",
+  "collisionCount": null,
+  "hash": "6f5d6c5677",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "999999999999999999"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-28-0100m",
+  "collisionCount": null,
+  "hash": "5bbfdc68cd",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "0100m"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-29-010",
+  "collisionCount": null,
+  "hash": "8695df4c99",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "010"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-30-1.G",
+  "collisionCount": null,
+  "hash": "594f7b96fc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1.G"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-31-1536Ki",
+  "collisionCount": null,
+  "hash": "6df988c7f4",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "1536Ki"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-32--1",
+  "collisionCount": null,
+  "hash": "f98bd94fc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "-1"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-many-keys",
+  "collisionCount": null,
+  "hash": "545756b799",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "resources": {
+       "limits": {
+        "cpu": "2",
+        "ephemeral-storage": "2Gi",
+        "example.com/gpu": "1",
+        "hugepages-2Mi": "64Mi",
+        "memory": "512Mi"
+       },
+       "requests": {
+        "cpu": "250m",
+        "memory": "64Mi"
+       }
+      }
+     }
+    ],
+    "overhead": {
+     "cpu": "10m"
+    }
+   }
+  }
+ },
+ {
+  "name": "quantity-ptr-sizelimit",
+  "collisionCount": null,
+  "hash": "5bc5d49954",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ],
+    "volumes": [
+     {
+      "emptyDir": {
+       "medium": "Memory",
+       "sizeLimit": "1Gi"
+      },
+      "name": "v"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-divisor",
+  "collisionCount": null,
+  "hash": "56fbb789bb",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "L",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "containerName": "c",
+          "divisor": "1Mi",
+          "resource": "limits.memory"
+         }
+        }
+       }
+      ],
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-divisor-absent",
+  "collisionCount": null,
+  "hash": "68b8b95fb6",
+  "dump": "(v1.PodTemplateSpec){ObjectMeta:(v1.ObjectMeta){Name:(string) GenerateName:(string) Namespace:(string) SelfLink:(string) UID:(types.UID) ResourceVersion:(string) Generation:(int64)0 CreationTimestamp:(v1.Time){Time:(time.Time){wall:(uint64)0 ext:(int64)0 loc:(*time.Location)<nil>}} DeletionTimestamp:(*v1.Time)<nil> DeletionGracePeriodSeconds:(*int64)<nil> Labels:(map[string]string)<nil> Annotations:(map[string]string)<nil> OwnerReferences:([]v1.OwnerReference)<nil> Finalizers:([]string)<nil> ManagedFields:([]v1.ManagedFieldsEntry)<nil>} Spec:(v1.PodSpec){Volumes:([]v1.Volume)<nil> InitContainers:([]v1.Container)<nil> Containers:([]v1.Container)[{Name:(string)c Image:(string)busybox Command:([]string)<nil> Args:([]string)<nil> WorkingDir:(string) Ports:([]v1.ContainerPort)<nil> EnvFrom:([]v1.EnvFromSource)<nil> Env:([]v1.EnvVar)[{Name:(string)L Value:(string) ValueFrom:(*v1.EnvVarSource){FieldRef:(*v1.ObjectFieldSelector)<nil> ResourceFieldRef:(*v1.ResourceFieldSelector){ContainerName:(string) Resource:(string)limits.cpu Divisor:(resource.Quantity){i:(resource.int64Amount){value:(int64)0 scale:(resource.Scale)0} d:(resource.infDecAmount){Dec:(*inf.Dec)<nil>} s:(string)0 Format:(resource.Format)DecimalSI}} ConfigMapKeyRef:(*v1.ConfigMapKeySelector)<nil> SecretKeyRef:(*v1.SecretKeySelector)<nil> FileKeyRef:(*v1.FileKeySelector)<nil>}}] Resources:(v1.ResourceRequirements){Limits:(v1.ResourceList)<nil> Requests:(v1.ResourceList)<nil> Claims:([]v1.ResourceClaim)<nil>} ResizePolicy:([]v1.ContainerResizePolicy)<nil> RestartPolicy:(*v1.ContainerRestartPolicy)<nil> RestartPolicyRules:([]v1.ContainerRestartRule)<nil> VolumeMounts:([]v1.VolumeMount)<nil> VolumeDevices:([]v1.VolumeDevice)<nil> LivenessProbe:(*v1.Probe)<nil> ReadinessProbe:(*v1.Probe)<nil> StartupProbe:(*v1.Probe)<nil> Lifecycle:(*v1.Lifecycle)<nil> TerminationMessagePath:(string) TerminationMessagePolicy:(v1.TerminationMessagePolicy) ImagePullPolicy:(v1.PullPolicy) SecurityContext:(*v1.SecurityContext)<nil> Stdin:(bool)false StdinOnce:(bool)false TTY:(bool)false}] EphemeralContainers:([]v1.EphemeralContainer)<nil> RestartPolicy:(v1.RestartPolicy) TerminationGracePeriodSeconds:(*int64)<nil> ActiveDeadlineSeconds:(*int64)<nil> DNSPolicy:(v1.DNSPolicy) NodeSelector:(map[string]string)<nil> ServiceAccountName:(string) DeprecatedServiceAccount:(string) AutomountServiceAccountToken:(*bool)<nil> NodeName:(string) HostNetwork:(bool)false HostPID:(bool)false HostIPC:(bool)false ShareProcessNamespace:(*bool)<nil> SecurityContext:(*v1.PodSecurityContext)<nil> ImagePullSecrets:([]v1.LocalObjectReference)<nil> Hostname:(string) Subdomain:(string) Affinity:(*v1.Affinity)<nil> SchedulerName:(string) Tolerations:([]v1.Toleration)<nil> HostAliases:([]v1.HostAlias)<nil> PriorityClassName:(string) Priority:(*int32)<nil> DNSConfig:(*v1.PodDNSConfig)<nil> ReadinessGates:([]v1.PodReadinessGate)<nil> RuntimeClassName:(*string)<nil> EnableServiceLinks:(*bool)<nil> PreemptionPolicy:(*v1.PreemptionPolicy)<nil> Overhead:(v1.ResourceList)<nil> TopologySpreadConstraints:([]v1.TopologySpreadConstraint)<nil> SetHostnameAsFQDN:(*bool)<nil> OS:(*v1.PodOS)<nil> HostUsers:(*bool)<nil> SchedulingGates:([]v1.PodSchedulingGate)<nil> ResourceClaims:([]v1.PodResourceClaim)<nil> Resources:(*v1.ResourceRequirements)<nil> HostnameOverride:(*string)<nil> SchedulingGroup:(*v1.PodSchedulingGroup)<nil> EvictionResponders:([]v1.EvictionResponder)<nil>}}",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "L",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "resource": "limits.cpu"
+         }
+        }
+       }
+      ],
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "quantity-divisor-zero",
+  "collisionCount": null,
+  "hash": "68b8b95fb6",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "L",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "divisor": "0",
+          "resource": "limits.cpu"
+         }
+        }
+       }
+      ],
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "int-or-string",
+  "collisionCount": null,
+  "hash": "b588567c8",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "livenessProbe": {
+       "httpGet": {
+        "httpHeaders": [
+         {
+          "name": "X",
+          "value": "y"
+         }
+        ],
+        "path": "/healthz",
+        "port": 8080,
+        "scheme": "HTTP"
+       },
+       "initialDelaySeconds": 3
+      },
+      "name": "c",
+      "ports": [
+       {
+        "containerPort": 8080,
+        "name": "http"
+       }
+      ],
+      "readinessProbe": {
+       "httpGet": {
+        "port": "http"
+       }
+      },
+      "startupProbe": {
+       "tcpSocket": {
+        "port": 0
+       },
+       "terminationGracePeriodSeconds": 5
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "lifecycle",
+  "collisionCount": null,
+  "hash": "6f6486c576",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "lifecycle": {
+       "postStart": {
+        "sleep": {
+         "seconds": 1
+        }
+       },
+       "preStop": {
+        "exec": {
+         "command": [
+          "sh",
+          "-c",
+          "sleep 5"
+         ]
+        }
+       },
+       "stopSignal": "SIGTERM"
+      },
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "affinity",
+  "collisionCount": null,
+  "hash": "7d999cffc5",
+  "template": {
+   "spec": {
+    "affinity": {
+     "nodeAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "preference": {
+         "matchFields": [
+          {
+           "key": "metadata.name",
+           "operator": "NotIn",
+           "values": [
+            "n1"
+           ]
+          }
+         ]
+        },
+        "weight": 1
+       }
+      ],
+      "requiredDuringSchedulingIgnoredDuringExecution": {
+       "nodeSelectorTerms": [
+        {
+         "matchExpressions": [
+          {
+           "key": "kubernetes.io/os",
+           "operator": "In",
+           "values": [
+            "linux",
+            "windows"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "podAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {},
+        "namespaceSelector": {},
+        "topologyKey": "zone"
+       }
+      ]
+     },
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchExpressions": [
+           {
+            "key": "k",
+            "operator": "Exists"
+           }
+          ],
+          "matchLabels": {
+           "app": "web",
+           "tier": "fe"
+          }
+         },
+         "matchLabelKeys": [
+          "pod-template-hash"
+         ],
+         "namespaces": [
+          "a"
+         ],
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "tolerations-topology",
+  "collisionCount": null,
+  "hash": "69d55d58d4",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c"
+     }
+    ],
+    "tolerations": [
+     {
+      "effect": "NoExecute",
+      "key": "node.kubernetes.io/not-ready",
+      "operator": "Exists",
+      "tolerationSeconds": 300
+     },
+     {
+      "operator": "Exists"
+     }
+    ],
+    "topologySpreadConstraints": [
+     {
+      "labelSelector": {
+       "matchLabels": {
+        "app": "x"
+       }
+      },
+      "matchLabelKeys": [
+       "a"
+      ],
+      "maxSkew": 1,
+      "minDomains": 2,
+      "nodeAffinityPolicy": "Honor",
+      "topologyKey": "zone",
+      "whenUnsatisfiable": "DoNotSchedule"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "volumes",
+  "collisionCount": null,
+  "hash": "7cf44d4dcc",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox",
+      "name": "c",
+      "volumeMounts": [
+       {
+        "mountPath": "/cm",
+        "name": "cm",
+        "readOnly": true,
+        "subPath": "s"
+       },
+       {
+        "mountPath": "/p",
+        "mountPropagation": "None",
+        "name": "p",
+        "recursiveReadOnly": "Disabled"
+       }
+      ]
+     }
+    ],
+    "volumes": [
+     {
+      "configMap": {
+       "defaultMode": 420,
+       "items": [
+        {
+         "key": "a",
+         "mode": 420,
+         "path": "a.txt"
+        }
+       ],
+       "name": "cfg",
+       "optional": true
+      },
+      "name": "cm"
+     },
+     {
+      "name": "sec",
+      "secret": {
+       "defaultMode": 256,
+       "secretName": "s"
+      }
+     },
+     {
+      "hostPath": {
+       "path": "/var/log",
+       "type": "DirectoryOrCreate"
+      },
+      "name": "hp"
+     },
+     {
+      "name": "pvc",
+      "persistentVolumeClaim": {
+       "claimName": "data",
+       "readOnly": false
+      }
+     },
+     {
+      "name": "p",
+      "projected": {
+       "defaultMode": 420,
+       "sources": [
+        {
+         "serviceAccountToken": {
+          "audience": "api",
+          "expirationSeconds": 3607,
+          "path": "token"
+         }
+        },
+        {
+         "configMap": {
+          "items": [
+           {
+            "key": "ca.crt",
+            "path": "ca.crt"
+           }
+          ],
+          "name": "kube-root-ca.crt"
+         }
+        },
+        {
+         "downwardAPI": {
+          "items": [
+           {
+            "fieldRef": {
+             "apiVersion": "v1",
+             "fieldPath": "metadata.namespace"
+            },
+            "path": "namespace"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "ed"
+     },
+     {
+      "image": {
+       "pullPolicy": "IfNotPresent",
+       "reference": "busybox:1"
+      },
+      "name": "img"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "env-misc",
+  "collisionCount": null,
+  "hash": "b945cf64d",
+  "template": {
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "A",
+        "value": "1"
+       },
+       {
+        "name": "B"
+       },
+       {
+        "name": "C",
+        "valueFrom": {
+         "secretKeyRef": {
+          "key": "k",
+          "name": "s",
+          "optional": false
+         }
+        }
+       },
+       {
+        "name": "D",
+        "valueFrom": {
+         "fieldRef": {
+          "fieldPath": "status.podIP"
+         }
+        }
+       }
+      ],
+      "envFrom": [
+       {
+        "configMapRef": {
+         "name": "cm"
+        },
+        "prefix": "P_"
+       },
+       {
+        "secretRef": {
+         "name": "s",
+         "optional": true
+        }
+       }
+      ],
+      "image": "busybox",
+      "imagePullPolicy": "Always",
+      "name": "c",
+      "resizePolicy": [
+       {
+        "resourceName": "cpu",
+        "restartPolicy": "NotRequired"
+       }
+      ],
+      "restartPolicy": "Always",
+      "stdin": true,
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File",
+      "tty": true,
+      "workingDir": "/w"
+     }
+    ],
+    "dnsConfig": {
+     "nameservers": [
+      "1.1.1.1"
+     ],
+     "options": [
+      {
+       "name": "ndots",
+       "value": "2"
+      },
+      {
+       "name": "edns0"
+      }
+     ],
+     "searches": [
+      "svc"
+     ]
+    },
+    "dnsPolicy": "None",
+    "hostAliases": [
+     {
+      "hostnames": [
+       "a",
+       "b"
+      ],
+      "ip": "10.0.0.1"
+     }
+    ],
+    "hostNetwork": true,
+    "hostPID": false,
+    "hostname": "h",
+    "imagePullSecrets": [
+     {
+      "name": "reg"
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "true"
+      ],
+      "image": "alpine",
+      "name": "init"
+     }
+    ],
+    "nodeName": "n1",
+    "os": {
+     "name": "linux"
+    },
+    "priorityClassName": "high",
+    "readinessGates": [
+     {
+      "conditionType": "x/ready"
+     }
+    ],
+    "resourceClaims": [
+     {
+      "name": "gpu",
+      "resourceClaimTemplateName": "t"
+     }
+    ],
+    "resources": {
+     "limits": {
+      "cpu": "1"
+     }
+    },
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "schedulingGates": [
+     {
+      "name": "g"
+     }
+    ],
+    "serviceAccount": "sa",
+    "serviceAccountName": "sa",
+    "subdomain": "s"
+   }
+  }
+ },
+ {
+  "name": "nginx",
+  "collisionCount": null,
+  "hash": "d4889d7fd",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "nginx"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "nginx-cc1",
+  "collisionCount": 1,
+  "hash": "69cf94d8c",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "nginx"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "nginx-cc7",
+  "collisionCount": 7,
+  "hash": "7c86dcd57c",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "nginx"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "coredns",
+  "collisionCount": null,
+  "hash": "7654644ff7",
+  "template": {
+   "metadata": {
+    "labels": {
+     "k8s-app": "kube-dns"
+    }
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "k8s-app",
+           "operator": "In",
+           "values": [
+            "kube-dns"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "kubernetes.io/hostname"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "args": [
+       "-conf",
+       "/etc/coredns/Corefile"
+      ],
+      "image": "registry.k8s.io/coredns/coredns:v1.12.0",
+      "imagePullPolicy": "IfNotPresent",
+      "livenessProbe": {
+       "failureThreshold": 5,
+       "httpGet": {
+        "path": "/health",
+        "port": 8080,
+        "scheme": "HTTP"
+       },
+       "initialDelaySeconds": 60,
+       "successThreshold": 1,
+       "timeoutSeconds": 5
+      },
+      "name": "coredns",
+      "ports": [
+       {
+        "containerPort": 53,
+        "name": "dns",
+        "protocol": "UDP"
+       },
+       {
+        "containerPort": 53,
+        "name": "dns-tcp",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 9153,
+        "name": "metrics",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "httpGet": {
+        "path": "/ready",
+        "port": 8181,
+        "scheme": "HTTP"
+       }
+      },
+      "resources": {
+       "limits": {
+        "memory": "170Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "70Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "add": [
+         "NET_BIND_SERVICE"
+        ],
+        "drop": [
+         "ALL"
+        ]
+       },
+       "readOnlyRootFilesystem": true
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/etc/coredns",
+        "name": "config-volume",
+        "readOnly": true
+       }
+      ]
+     }
+    ],
+    "dnsPolicy": "Default",
+    "nodeSelector": {
+     "kubernetes.io/os": "linux"
+    },
+    "priorityClassName": "system-cluster-critical",
+    "serviceAccountName": "coredns",
+    "tolerations": [
+     {
+      "key": "CriticalAddonsOnly",
+      "operator": "Exists"
+     }
+    ],
+    "volumes": [
+     {
+      "configMap": {
+       "items": [
+        {
+         "key": "Corefile",
+         "path": "Corefile"
+        }
+       ],
+       "name": "coredns"
+      },
+      "name": "config-volume"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "multi",
+  "collisionCount": null,
+  "hash": "746b6d65c8",
+  "template": {
+   "metadata": {
+    "annotations": {
+     "prometheus.io/scrape": "true"
+    },
+    "labels": {
+     "app": "multi",
+     "tier": "backend"
+    }
+   },
+   "spec": {
+    "affinity": {
+     "nodeAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "preference": {
+         "matchExpressions": [
+          {
+           "key": "disktype",
+           "operator": "In",
+           "values": [
+            "ssd"
+           ]
+          }
+         ]
+        },
+        "weight": 50
+       }
+      ]
+     },
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchLabels": {
+           "app": "multi"
+          }
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "sleep 3600"
+      ],
+      "env": [
+       {
+        "name": "POD_NAME",
+        "valueFrom": {
+         "fieldRef": {
+          "fieldPath": "metadata.name"
+         }
+        }
+       },
+       {
+        "name": "MODE",
+        "value": "prod"
+       }
+      ],
+      "image": "busybox:1.36",
+      "livenessProbe": {
+       "exec": {
+        "command": [
+         "true"
+        ]
+       },
+       "periodSeconds": 10
+      },
+      "name": "app",
+      "ports": [
+       {
+        "containerPort": 8080,
+        "name": "http"
+       }
+      ],
+      "readinessProbe": {
+       "initialDelaySeconds": 2,
+       "tcpSocket": {
+        "port": "http"
+       }
+      },
+      "resources": {
+       "limits": {
+        "cpu": "1",
+        "memory": "256Mi"
+       },
+       "requests": {
+        "cpu": "250m",
+        "memory": "64Mi"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 30,
+       "grpc": {
+        "port": 9090
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       },
+       {
+        "mountPath": "/etc/cfg",
+        "name": "cfg",
+        "readOnly": true
+       }
+      ]
+     },
+     {
+      "command": [
+       "sh",
+       "-c",
+       "tail -f /dev/null"
+      ],
+      "image": "busybox:1.36",
+      "lifecycle": {
+       "preStop": {
+        "exec": {
+         "command": [
+          "sh",
+          "-c",
+          "sleep 2"
+         ]
+        }
+       }
+      },
+      "name": "sidecar",
+      "securityContext": {
+       "runAsNonRoot": true,
+       "runAsUser": 1000
+      }
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "echo migrate"
+      ],
+      "image": "busybox:1.36",
+      "name": "migrate",
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       }
+      ]
+     }
+    ],
+    "terminationGracePeriodSeconds": 45,
+    "tolerations": [
+     {
+      "effect": "NoSchedule",
+      "key": "dedicated",
+      "operator": "Equal",
+      "value": "backend"
+     }
+    ],
+    "volumes": [
+     {
+      "emptyDir": {
+       "sizeLimit": "500Mi"
+      },
+      "name": "data"
+     },
+     {
+      "configMap": {
+       "defaultMode": 420,
+       "name": "multi-cfg",
+       "optional": true
+      },
+      "name": "cfg"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "multi-cc2",
+  "collisionCount": 2,
+  "hash": "6bbb57b568",
+  "template": {
+   "metadata": {
+    "annotations": {
+     "prometheus.io/scrape": "true"
+    },
+    "labels": {
+     "app": "multi",
+     "tier": "backend"
+    }
+   },
+   "spec": {
+    "affinity": {
+     "nodeAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "preference": {
+         "matchExpressions": [
+          {
+           "key": "disktype",
+           "operator": "In",
+           "values": [
+            "ssd"
+           ]
+          }
+         ]
+        },
+        "weight": 50
+       }
+      ]
+     },
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchLabels": {
+           "app": "multi"
+          }
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "sleep 3600"
+      ],
+      "env": [
+       {
+        "name": "POD_NAME",
+        "valueFrom": {
+         "fieldRef": {
+          "fieldPath": "metadata.name"
+         }
+        }
+       },
+       {
+        "name": "MODE",
+        "value": "prod"
+       }
+      ],
+      "image": "busybox:1.36",
+      "livenessProbe": {
+       "exec": {
+        "command": [
+         "true"
+        ]
+       },
+       "periodSeconds": 10
+      },
+      "name": "app",
+      "ports": [
+       {
+        "containerPort": 8080,
+        "name": "http"
+       }
+      ],
+      "readinessProbe": {
+       "initialDelaySeconds": 2,
+       "tcpSocket": {
+        "port": "http"
+       }
+      },
+      "resources": {
+       "limits": {
+        "cpu": "1",
+        "memory": "256Mi"
+       },
+       "requests": {
+        "cpu": "250m",
+        "memory": "64Mi"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 30,
+       "grpc": {
+        "port": 9090
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       },
+       {
+        "mountPath": "/etc/cfg",
+        "name": "cfg",
+        "readOnly": true
+       }
+      ]
+     },
+     {
+      "command": [
+       "sh",
+       "-c",
+       "tail -f /dev/null"
+      ],
+      "image": "busybox:1.36",
+      "lifecycle": {
+       "preStop": {
+        "exec": {
+         "command": [
+          "sh",
+          "-c",
+          "sleep 2"
+         ]
+        }
+       }
+      },
+      "name": "sidecar",
+      "securityContext": {
+       "runAsNonRoot": true,
+       "runAsUser": 1000
+      }
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "echo migrate"
+      ],
+      "image": "busybox:1.36",
+      "name": "migrate",
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       }
+      ]
+     }
+    ],
+    "terminationGracePeriodSeconds": 45,
+    "tolerations": [
+     {
+      "effect": "NoSchedule",
+      "key": "dedicated",
+      "operator": "Equal",
+      "value": "backend"
+     }
+    ],
+    "volumes": [
+     {
+      "emptyDir": {
+       "sizeLimit": "500Mi"
+      },
+      "name": "data"
+     },
+     {
+      "configMap": {
+       "defaultMode": 420,
+       "name": "multi-cfg",
+       "optional": true
+      },
+      "name": "cfg"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "served-rk-deployment-coredns",
+  "collisionCount": null,
+  "hash": "7db848f8f9",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "coredns",
+     "k8s-app": "kube-dns"
+    }
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "k8s-app",
+           "operator": "In",
+           "values": [
+            "kube-dns"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "kubernetes.io/hostname"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "args": [
+       "-conf",
+       "/etc/coredns/Corefile"
+      ],
+      "image": "registry.k8s.io/coredns/coredns:v1.12.0",
+      "imagePullPolicy": "IfNotPresent",
+      "livenessProbe": {
+       "failureThreshold": 5,
+       "httpGet": {
+        "path": "/health",
+        "port": 8080,
+        "scheme": "HTTP"
+       },
+       "initialDelaySeconds": 60,
+       "periodSeconds": 10,
+       "successThreshold": 1,
+       "timeoutSeconds": 5
+      },
+      "name": "coredns",
+      "ports": [
+       {
+        "containerPort": 53,
+        "name": "dns",
+        "protocol": "UDP"
+       },
+       {
+        "containerPort": 53,
+        "name": "dns-tcp",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 9153,
+        "name": "metrics",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "failureThreshold": 3,
+       "httpGet": {
+        "path": "/ready",
+        "port": 8181,
+        "scheme": "HTTP"
+       },
+       "periodSeconds": 10,
+       "successThreshold": 1,
+       "timeoutSeconds": 1
+      },
+      "resources": {
+       "limits": {
+        "memory": "170Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "70Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "add": [
+         "NET_BIND_SERVICE"
+        ],
+        "drop": [
+         "ALL"
+        ]
+       },
+       "readOnlyRootFilesystem": true
+      },
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File",
+      "volumeMounts": [
+       {
+        "mountPath": "/etc/coredns",
+        "name": "config-volume",
+        "readOnly": true
+       }
+      ]
+     }
+    ],
+    "dnsPolicy": "Default",
+    "nodeSelector": {
+     "kubernetes.io/os": "linux",
+     "nope": "nope"
+    },
+    "priorityClassName": "system-cluster-critical",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "serviceAccount": "coredns",
+    "serviceAccountName": "coredns",
+    "terminationGracePeriodSeconds": 30,
+    "tolerations": [
+     {
+      "key": "CriticalAddonsOnly",
+      "operator": "Exists"
+     }
+    ],
+    "volumes": [
+     {
+      "configMap": {
+       "defaultMode": 420,
+       "items": [
+        {
+         "key": "Corefile",
+         "path": "Corefile"
+        }
+       ],
+       "name": "coredns"
+      },
+      "name": "config-volume"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "served-rk-deployment-d1",
+  "collisionCount": null,
+  "hash": "c9458ddd9",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "d1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "V",
+        "value": "v2"
+       }
+      ],
+      "image": "busybox:1.36",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "c",
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "nodeSelector": {
+     "nope": "nope"
+    },
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ },
+ {
+  "name": "served-rk-deployment-multi",
+  "collisionCount": null,
+  "hash": "57f8c9745d",
+  "template": {
+   "metadata": {
+    "annotations": {
+     "prometheus.io/scrape": "true"
+    },
+    "labels": {
+     "app": "multi",
+     "tier": "backend"
+    }
+   },
+   "spec": {
+    "affinity": {
+     "nodeAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "preference": {
+         "matchExpressions": [
+          {
+           "key": "disktype",
+           "operator": "In",
+           "values": [
+            "ssd"
+           ]
+          }
+         ]
+        },
+        "weight": 50
+       }
+      ]
+     },
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchLabels": {
+           "app": "multi"
+          }
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "sleep 3600"
+      ],
+      "env": [
+       {
+        "name": "POD_NAME",
+        "valueFrom": {
+         "fieldRef": {
+          "apiVersion": "v1",
+          "fieldPath": "metadata.name"
+         }
+        }
+       },
+       {
+        "name": "MODE",
+        "value": "prod"
+       }
+      ],
+      "image": "busybox:1.36",
+      "imagePullPolicy": "IfNotPresent",
+      "livenessProbe": {
+       "exec": {
+        "command": [
+         "true"
+        ]
+       },
+       "failureThreshold": 3,
+       "periodSeconds": 10,
+       "successThreshold": 1,
+       "timeoutSeconds": 1
+      },
+      "name": "app",
+      "ports": [
+       {
+        "containerPort": 8080,
+        "name": "http",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "failureThreshold": 3,
+       "initialDelaySeconds": 2,
+       "periodSeconds": 10,
+       "successThreshold": 1,
+       "tcpSocket": {
+        "port": "http"
+       },
+       "timeoutSeconds": 1
+      },
+      "resources": {
+       "limits": {
+        "cpu": "1",
+        "memory": "256Mi"
+       },
+       "requests": {
+        "cpu": "250m",
+        "memory": "64Mi"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 30,
+       "grpc": {
+        "port": 9090,
+        "service": ""
+       },
+       "periodSeconds": 10,
+       "successThreshold": 1,
+       "timeoutSeconds": 1
+      },
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File",
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       },
+       {
+        "mountPath": "/etc/cfg",
+        "name": "cfg",
+        "readOnly": true
+       }
+      ]
+     },
+     {
+      "command": [
+       "sh",
+       "-c",
+       "tail -f /dev/null"
+      ],
+      "image": "busybox:1.36",
+      "imagePullPolicy": "IfNotPresent",
+      "lifecycle": {
+       "preStop": {
+        "exec": {
+         "command": [
+          "sh",
+          "-c",
+          "sleep 2"
+         ]
+        }
+       }
+      },
+      "name": "sidecar",
+      "resources": {},
+      "securityContext": {
+       "runAsNonRoot": true,
+       "runAsUser": 1000
+      },
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "initContainers": [
+     {
+      "command": [
+       "sh",
+       "-c",
+       "echo migrate"
+      ],
+      "image": "busybox:1.36",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "migrate",
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File",
+      "volumeMounts": [
+       {
+        "mountPath": "/data",
+        "name": "data"
+       }
+      ]
+     }
+    ],
+    "nodeSelector": {
+     "nope": "nope"
+    },
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 45,
+    "tolerations": [
+     {
+      "effect": "NoSchedule",
+      "key": "dedicated",
+      "operator": "Equal",
+      "value": "backend"
+     }
+    ],
+    "volumes": [
+     {
+      "emptyDir": {
+       "sizeLimit": "500Mi"
+      },
+      "name": "data"
+     },
+     {
+      "configMap": {
+       "defaultMode": 420,
+       "name": "multi-cfg",
+       "optional": true
+      },
+      "name": "cfg"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "served-rk-deployment-nginx",
+  "collisionCount": null,
+  "hash": "6bb67fbc88",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "nginx"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "nodeSelector": {
+     "nope": "nope"
+    },
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ },
+ {
+  "name": "served-up-daemonset-ds1",
+  "collisionCount": null,
+  "hash": "57c96bf449",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "ds1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ },
+ {
+  "name": "served-rk-daemonset-ds1",
+  "collisionCount": null,
+  "hash": "57c96bf449",
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "ds1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ }
+]
