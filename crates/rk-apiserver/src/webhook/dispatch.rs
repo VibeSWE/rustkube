@@ -166,11 +166,14 @@ impl CelAuthorizer for CelAuthz<'_> {
             verb: &c.verb,
             resource_request: c.path.is_none(),
             api_group: &c.group,
+            api_version: "",
             resource: &c.resource,
             subresource: &c.subresource,
             namespace: &c.namespace,
             name: &c.name,
             path: c.path.as_deref().unwrap_or(""),
+            field_selector: "",
+            label_selector: "",
         };
         let r = self.authz.explain_authz(&attrs);
         AuthzDecision {
@@ -826,14 +829,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 ))
             })?;
             next.stamp_type_meta();
-            if a.sub.is_empty() && next.rbac().is_some() {
-                let (url_name, old) = match a.op {
-                    AdmissionOperation::Update => (a.name, old),
-                    _ => ("", None),
-                };
-                Box::pin(self.check_rbac_write::<K>(a.ns, url_name, old, &next, w.identity))
-                    .await?;
-            }
+            // RBAC escalation/bind checks run immediately after mutating
+            // admission returns in `ApiPipeline::create_named` and
+            // `ApiPipeline::prepare_update` (upstream `create.go:202-209`,
+            // `update.go:180-211`), preserving the URL object name on SSA
+            // creates and avoiding duplicate checks.
             *obj = next;
         }
         Ok(())

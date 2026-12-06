@@ -83,6 +83,14 @@ impl<L: LabelEnum, const N: usize> EnumCounterTable<L, N> {
     pub fn iter(&self) -> impl Iterator<Item = (L, &Counter)> {
         L::ALL.iter().copied().zip(self.counters.iter())
     }
+
+    /// Resets every counter in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for counter in &self.counters {
+            counter.reset();
+        }
+    }
 }
 
 /// Dense array of packed 8-byte [`Gauge`]s keyed by a [`LabelEnum`].
@@ -130,6 +138,14 @@ impl<L: LabelEnum, const N: usize> EnumGaugeTable<L, N> {
     /// Iterates over `(variant, &Gauge)` pairs in canonical enum order.
     pub fn iter(&self) -> impl Iterator<Item = (L, &Gauge)> {
         L::ALL.iter().copied().zip(self.gauges.iter())
+    }
+
+    /// Resets every gauge in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for gauge in &self.gauges {
+            gauge.reset();
+        }
     }
 }
 
@@ -193,6 +209,14 @@ impl<L: LabelEnum, const N: usize, const B: usize> EnumHistogramTable<L, N, B> {
     /// Iterates over `(variant, &SparseHistogram)` pairs in canonical enum order.
     pub fn iter(&self) -> impl Iterator<Item = (L, &SparseHistogram<B>)> {
         L::ALL.iter().copied().zip(self.histograms.iter())
+    }
+
+    /// Resets every initialized histogram in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for hist in &self.histograms {
+            hist.reset();
+        }
     }
 }
 
@@ -409,6 +433,14 @@ impl<T, const K: usize> LabeledTable<T, K> {
             .iter()
             .filter_map(OnceLock::get)
             .map(|e| (&e.values, &e.metric))
+    }
+
+    /// Resets every currently registered metric in place using `reset_fn`
+    /// without allocating, locking, or invalidating existing [`SeriesId`] handles.
+    pub fn reset_with(&self, reset_fn: impl Fn(&T)) {
+        for (_, metric) in self.iter() {
+            reset_fn(metric);
+        }
     }
 
     #[inline]

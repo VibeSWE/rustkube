@@ -167,6 +167,28 @@ impl Verb {
     }
 }
 
+/// Non-resource authorization verb for an arbitrary HTTP method token:
+/// `strings.ToLower(req.Method)` (upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go:132`).
+///
+/// Borrows `'static` strings for all standard HTTP methods (zero allocations on
+/// the hot path) and lowercases any extension method token (e.g. `"PROPFIND"` ->
+/// `"propfind"`).
+#[must_use]
+pub fn non_resource_verb(raw_method: &str) -> Cow<'static, str> {
+    match raw_method {
+        "GET" | "get" => Cow::Borrowed("get"),
+        "HEAD" | "head" => Cow::Borrowed("head"),
+        "POST" | "post" => Cow::Borrowed("post"),
+        "PUT" | "put" => Cow::Borrowed("put"),
+        "PATCH" | "patch" => Cow::Borrowed("patch"),
+        "DELETE" | "delete" => Cow::Borrowed("delete"),
+        "OPTIONS" | "options" => Cow::Borrowed("options"),
+        "" => Cow::Borrowed(""),
+        other => Cow::Owned(other.to_lowercase()),
+    }
+}
+
 /// Request class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RequestKind {
@@ -471,6 +493,20 @@ impl RequestInfo<'_> {
     pub const fn is_resource_request(&self) -> bool {
         matches!(self.kind, RequestKind::Resource)
     }
+
+    /// Upstream `RequestInfo.Verb` (`requestinfo.go:132,175`):
+    /// * For resource requests: the routed Kubernetes verb (`""` for
+    ///   unsupported HTTP methods such as `OPTIONS` or `PROPFIND`).
+    /// * For non-resource and discovery requests: the lowercased original HTTP
+    ///   method token (`"propfind"`, `"head"`, `"options"`, …).
+    #[must_use]
+    pub fn authz_verb(&self, raw_method: &str) -> Cow<'static, str> {
+        if self.is_resource_request() {
+            Cow::Borrowed(self.verb.as_str())
+        } else {
+            non_resource_verb(raw_method)
+        }
+    }
 }
 
 /// Reusable percent-decoding buffers for [`parse_request`].
@@ -512,13 +548,35 @@ pub fn parse_request<'a>(
     target: &'a str,
     scratch: &'a mut UrlScratch,
 ) -> Result<RequestInfo<'a>, WireError> {
+    parse_request_inner(method, target, scratch, false)
+}
+
+/// Parses one request target (`/path?query`) into a [`RequestInfo`] following
+/// upstream `RequestInfoFactory.NewRequestInfo` (`requestinfo.go:127-274`),
+/// preserving `.` and `..` path segments (including `%2e` / `%2e%2e`) so they
+/// classify as resource requests for authorization before downstream storage
+/// key validation rejects them (`store.go:290`, `storage/interfaces.go:420`).
+pub fn parse_request_allow_dots<'a>(
+    method: Method,
+    target: &'a str,
+    scratch: &'a mut UrlScratch,
+) -> Result<RequestInfo<'a>, WireError> {
+    parse_request_inner(method, target, scratch, true)
+}
+
+fn parse_request_inner<'a>(
+    method: Method,
+    target: &'a str,
+    scratch: &'a mut UrlScratch,
+    allow_dots: bool,
+) -> Result<RequestInfo<'a>, WireError> {
     let target = target.split_once('#').map_or(target, |(t, _)| t);
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let UrlScratch {
         path: pbuf,
         query: qbuf,
     } = scratch;
-    let path = decode_path(raw_path, pbuf)?;
+    let path = decode_path_inner(raw_path, pbuf, allow_dots)?;
     let raw = collect_query(raw_query, qbuf);
     let mut info = route(method, path, raw.routing())?;
     info.query = raw.convert(scope_for(info.kind, info.verb))?;
@@ -574,6 +632,24 @@ fn has_forbidden_escape(raw: &[u8]) -> bool {
 /// Percent-decodes and validates a request path (see the module docs).
 /// Borrows `raw` when it has no escapes; otherwise decodes into `buf`.
 pub fn decode_path<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<&'a str, WireError> {
+    decode_path_inner(raw, buf, false)
+}
+
+/// Percent-decodes and validates a request path while preserving `.` and `..`
+/// segments (upstream `url.ParseRequestURI` + `requestinfo.go:295-301`) so
+/// downstream authorization and storage validation see the decoded segments.
+pub fn decode_path_allow_dots<'a>(
+    raw: &'a str,
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a str, WireError> {
+    decode_path_inner(raw, buf, true)
+}
+
+fn decode_path_inner<'a>(
+    raw: &'a str,
+    buf: &'a mut Vec<u8>,
+    allow_dots: bool,
+) -> Result<&'a str, WireError> {
     let path = if raw.contains('%') {
         if has_forbidden_escape(raw.as_bytes()) {
             return Err(err_value(
@@ -596,11 +672,11 @@ pub fn decode_path<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<&'a str, Wi
     } else {
         raw
     };
-    validate_path(path)?;
+    validate_path(path, allow_dots)?;
     Ok(path)
 }
 
-fn validate_path(path: &str) -> Result<(), WireError> {
+fn validate_path(path: &str, allow_dots: bool) -> Result<(), WireError> {
     let Some(body) = path.strip_prefix('/') else {
         return Err(err_value(
             WireErrorKind::BadPath,
@@ -619,10 +695,13 @@ fn validate_path(path: &str) -> Result<(), WireError> {
         return Ok(());
     }
     let body = body.strip_suffix('/').unwrap_or(body);
-    if body
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    let invalid_seg = if allow_dots {
+        body.split('/').any(str::is_empty)
+    } else {
+        body.split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    };
+    if invalid_seg {
         return Err(err_value(
             WireErrorKind::BadPath,
             "path contains an empty, '.' or '..' segment",
@@ -1893,5 +1972,56 @@ mod tests {
             (r.verb, r.resource, &*r.name, r.query.label_selector),
             (Verb::DeleteCollection, "ipaddresses", "", "type=link-local")
         );
+    }
+
+    #[test]
+    fn non_resource_verb_and_allow_dots_match_upstream_requestinfo() {
+        assert_eq!(non_resource_verb("PROPFIND"), "propfind");
+        assert_eq!(non_resource_verb("OPTIONS"), "options");
+        assert_eq!(non_resource_verb("HEAD"), "head");
+        assert_eq!(non_resource_verb("GET"), "get");
+
+        let mut s = UrlScratch::new();
+        let ri = parse_request_allow_dots(Method::Other, "/version", &mut s).unwrap();
+        assert!(!ri.is_resource_request());
+        assert_eq!(ri.authz_verb("PROPFIND"), "propfind");
+
+        s.reset();
+        let ri = parse_request_allow_dots(Method::Options, "/api/v1/pods", &mut s).unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.authz_verb("OPTIONS"), "");
+
+        s.reset();
+        let ri = parse_request_allow_dots(Method::Other, "/api/v1/pods", &mut s).unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.authz_verb("PROPFIND"), "");
+
+        s.reset();
+        let ri = parse_request_allow_dots(
+            Method::Get,
+            "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+            &mut s,
+        )
+        .unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.verb, Verb::Get);
+        assert_eq!(ri.namespace, "default");
+        assert_eq!(ri.resource, "configmaps");
+        assert_eq!(&*ri.name, "..");
+        assert_eq!(ri.path, "/api/v1/namespaces/default/configmaps/..");
+
+        s.reset();
+        let ri = parse_request_allow_dots(
+            Method::Get,
+            "/api/v1/namespaces/%2e%2e/configmaps/c",
+            &mut s,
+        )
+        .unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.verb, Verb::Get);
+        assert_eq!(ri.namespace, "..");
+        assert_eq!(ri.resource, "configmaps");
+        assert_eq!(&*ri.name, "c");
+        assert_eq!(ri.path, "/api/v1/namespaces/../configmaps/c");
     }
 }

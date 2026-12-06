@@ -146,11 +146,15 @@ where
     }
 
     /// Routes a core `v1` request for `bindings` / `componentstatuses`
-    /// (`Ok(None)`: not one of them, or not enabled).
+    /// (`Ok(None)`: not one of them, or not enabled). When `pre_authorized` is
+    /// `true`, the caller (`https.rs` via [`Self::authorize_request_with_method`])
+    /// has already authorized the request once, so the legacy handler does not
+    /// re-invoke the authorizer.
     pub(crate) async fn try_legacy_core(
         &self,
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<Option<RestReply>> {
         let Some(components) = self.component_statuses.as_ref() else {
             return Ok(None);
@@ -159,9 +163,11 @@ where
             return Ok(None);
         }
         match info.resource {
-            "bindings" => Box::pin(self.legacy_binding(info, req)).await.map(Some),
+            "bindings" => Box::pin(self.legacy_binding(info, req, pre_authorized))
+                .await
+                .map(Some),
             "componentstatuses" => self
-                .component_statuses_reply(components, info, req)
+                .component_statuses_reply(components, info, req, pre_authorized)
                 .map(Some),
             _ => Ok(None),
         }
@@ -171,6 +177,7 @@ where
         &self,
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         if !info.subresource.is_empty() || info.namespace.is_empty() {
             return Err(ApiError::route_not_found());
@@ -181,20 +188,31 @@ where
                 info.verb.as_str(),
             ));
         }
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: info.verb.as_str(),
-                resource_request: true,
-                api_group: "",
-                resource: "bindings",
-                subresource: "",
-                namespace: info.namespace,
-                name: &info.name,
-                path: info.path,
-            },
-        )?;
+        if !pre_authorized {
+            let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+            let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+                info.path,
+                info.verb.as_str(),
+                no_frag.split_once('?').map(|(_, q)| q),
+            );
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity: req.identity,
+                    verb: info.verb.as_str(),
+                    resource_request: true,
+                    api_group: "",
+                    api_version: "v1",
+                    resource: "bindings",
+                    subresource: "",
+                    namespace: info.namespace,
+                    name: &info.name,
+                    path: info.path,
+                    field_selector: &field_selector,
+                    label_selector: &label_selector,
+                },
+            )?;
+        }
         if info.verb != Verb::Create {
             return Err(ApiError::method_not_supported(
                 gr("", "bindings"),
@@ -241,30 +259,42 @@ where
         components: &ComponentStatusSource,
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         if !info.subresource.is_empty() || !info.namespace.is_empty() {
             return Err(ApiError::route_not_found());
         }
-        let raw_query = req.target.split_once('?').map_or("", |(_, q)| q);
-        let verb = if info.verb == Verb::Get && crate::rest::query_routes_watch(raw_query) {
-            Verb::Watch
-        } else {
-            info.verb
-        };
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: "",
-                resource: "componentstatuses",
-                subresource: "",
-                namespace: "",
-                name: &info.name,
-                path: info.path,
-            },
-        )?;
+        // Upstream `requestinfo.go:222` + `componentstatus/rest.go:135`: only
+        // nameless GETs rewrite `?watch=true` to `watch` (`rk-wire` already
+        // sets `info.verb = Verb::Watch` for collection watches); a named
+        // `GET /api/v1/componentstatuses/{name}?watch=true` stays `get` and
+        // returns `200 ComponentStatus`.
+        let verb = info.verb;
+        if !pre_authorized {
+            let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+            let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+                info.path,
+                verb.as_str(),
+                no_frag.split_once('?').map(|(_, q)| q),
+            );
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity: req.identity,
+                    verb: verb.as_str(),
+                    resource_request: true,
+                    api_group: "",
+                    api_version: "v1",
+                    resource: "componentstatuses",
+                    subresource: "",
+                    namespace: "",
+                    name: &info.name,
+                    path: info.path,
+                    field_selector: &field_selector,
+                    label_selector: &label_selector,
+                },
+            )?;
+        }
         let endpoint = match verb {
             Verb::Get => EndpointKind::Get,
             Verb::List => EndpointKind::List,
@@ -541,16 +571,124 @@ mod tests {
         assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["items"][0]["metadata"]["name"], "scheduler");
 
-        // Read-only: POST, DELETE, collection watch, and named watch are 405.
+        // Read-only: POST, DELETE, and collection watch are 405; named GET
+        // with `?watch=true` keeps verb `get` and returns 200 (upstream
+        // `requestinfo.go:222`, `componentstatus/rest.go:135`).
         for (method, target) in [
             (Method::Post, "/api/v1/componentstatuses"),
             (Method::Delete, "/api/v1/componentstatuses/etcd-0"),
             (Method::Get, "/api/v1/componentstatuses?watch=true"),
-            (Method::Get, "/api/v1/componentstatuses/etcd-0?watch=true"),
         ] {
             let r = send(&pipe, method, target, "application/json", b"{}", &id).await;
             assert_eq!(r.code, 405, "{method:?} {target}");
         }
+        let r = send(
+            &pipe,
+            Method::Get,
+            "/api/v1/componentstatuses/etcd-0?watch=true",
+            "application/json",
+            &[],
+            &id,
+        )
+        .await;
+        assert_eq!(r.code, 200, "named GET ?watch=true must return 200");
+        let watched_one: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(watched_one["kind"], "ComponentStatus");
+        assert_eq!(watched_one["metadata"]["name"], "etcd-0");
+    }
+
+    #[tokio::test]
+    async fn componentstatuses_named_watch_authorizes_get_once_and_returns_200() {
+        use std::sync::Mutex;
+
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let authz = RuleAuthz {
+            allow_fn: Box::new(move |a| {
+                seen_cb.lock().unwrap().push((
+                    a.verb.to_owned(),
+                    a.resource.to_owned(),
+                    a.name.to_owned(),
+                ));
+                a.api_group.is_empty()
+                    && a.api_version == "v1"
+                    && a.resource == "componentstatuses"
+                    && a.verb == "get"
+            }),
+        };
+        let pipe = make_pipeline(authz);
+        let reader = Identity::new("cs-get-only");
+
+        // Pre-body + preauthorized dispatch (matching https.rs) authorizes `get`
+        // exactly ONCE and returns 200 ComponentStatus.
+        let target = "/api/v1/componentstatuses/etcd-0?watch=true";
+        pipe.authorize_request_with_method("GET", target, &reader)
+            .await
+            .expect("get-only reader must be authorized for named ?watch=true");
+        let req = RestRequest {
+            method: Method::Get,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &[],
+            identity: &reader,
+            user_agent: "test/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        };
+        let r = pipe
+            .handle_preauthorized_with_method("GET", &req)
+            .await
+            .into_response()
+            .expect("non-streaming response");
+        assert_eq!(r.code, 200, "body: {}", String::from_utf8_lossy(&r.body));
+        let obj: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(obj["kind"], "ComponentStatus");
+        assert_eq!(obj["metadata"]["name"], "etcd-0");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "get".to_owned(),
+                "componentstatuses".to_owned(),
+                "etcd-0".to_owned()
+            )],
+            "named ComponentStatus GET ?watch=true must authorize `get` exactly once"
+        );
+
+        // Standalone handle() also authorizes `get` once and returns 200.
+        seen.lock().unwrap().clear();
+        let r = send(&pipe, Method::Get, target, "application/json", &[], &reader).await;
+        assert_eq!(r.code, 200);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "get".to_owned(),
+                "componentstatuses".to_owned(),
+                "etcd-0".to_owned()
+            )]
+        );
+
+        // Collection watch still authorizes `watch` (denied 403 for get-only reader).
+        seen.lock().unwrap().clear();
+        let r = send(
+            &pipe,
+            Method::Get,
+            "/api/v1/componentstatuses?watch=true",
+            "application/json",
+            &[],
+            &reader,
+        )
+        .await;
+        assert_eq!(r.code, 403);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "watch".to_owned(),
+                "componentstatuses".to_owned(),
+                String::new()
+            )]
+        );
     }
 
     #[tokio::test]

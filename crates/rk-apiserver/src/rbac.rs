@@ -13,15 +13,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_authz::RbacObjectCache;
 use rk_authz::escalation::{
-    ForbiddenError, RequestScope, check_cluster_role_binding_create,
-    check_cluster_role_binding_update, check_cluster_role_create, check_cluster_role_update,
-    check_role_binding_create, check_role_binding_update, check_role_create, check_role_update,
+    ForbiddenError, RequestScope, check_cluster_role_create, check_cluster_role_update,
+    check_role_create, check_role_update, is_only_mutating_gc_fields_cluster_role_binding,
+    is_only_mutating_gc_fields_role_binding,
 };
-use rk_authz_eval::RbacSnapshot;
+use rk_authz_eval::escalation::{confirm_no_escalation, escalation_allowed};
+use rk_authz_eval::{
+    EscalationErrorKind, RbacSnapshot, RoleRefSpec, UserInfo, defaulted_role_ref_group,
+};
 use rk_client_api::Identity;
 use rk_store_api::{KvStore, Revision, StoreError};
 
-use crate::auth::AuthzBridge;
+use crate::auth::{AuthzAttributes, AuthzBridge, Decision};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, RbacObject};
 use crate::pipeline::{ApiPipeline, MAX_RETRIES};
@@ -60,6 +63,7 @@ pub(crate) struct RbacSyncState {
     in_flight_writes: AtomicUsize,
     dirty_gen: AtomicU64,
     cleaned_dirty_gen: AtomicU64,
+    pub(crate) impersonation_modes: crate::auth::ImpersonationModeCache,
 }
 
 /// RAII guard armed BEFORE spawning any non-dry-run
@@ -119,6 +123,134 @@ fn forbidden(e: &ForbiddenError) -> ApiError {
         e.name(),
         &e.escalation().to_string(),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn rbac_write_error(e: &ForbiddenError) -> ApiResult<()> {
+    match e.kind() {
+        EscalationErrorKind::InvalidBinding => Ok(()),
+        EscalationErrorKind::RoleRefUnresolved => Err(ApiError::not_found(
+            gr("rbac.authorization.k8s.io", e.resource()),
+            e.name(),
+        )),
+        EscalationErrorKind::PermissionsNotHeld
+        | EscalationErrorKind::AggregationRuleRequiresClusterAdmin => Err(forbidden(e)),
+    }
+}
+
+/// Upstream `pkg/registry/rbac/{rolebinding,clusterrolebinding}/policybased/storage.go:70-140`,
+/// `pkg/registry/rbac/escalation_check.go:100-146`, and
+/// `pkg/registry/rbac/validation/rule.go:240-259`.
+///
+/// Order of checks:
+/// 1. Privileged callers (`system:masters`) skip escalation & role resolution
+///    and proceed directly to strategy validation (`422` on invalid fields).
+/// 2. Updates modifying only GC fields skip escalation & role resolution.
+/// 3. `RoleBinding` requires a non-empty request namespace (`400`).
+/// 4. Explicit `bind` authorization on the referenced `Role`/`ClusterRole`
+///    (with `roleRef.apiGroup` and `roleRef.name`) skips resolution & coverage.
+/// 5. Otherwise resolve `roleRef` by `kind` and `name` FIRST (ignoring
+///    `roleRef.apiGroup`):
+///    * `"Role"` / `"ClusterRole"`: validate namespace/name path segment (`400`),
+///      look up the role in `snap` (`404` with the binding `GroupResource` and
+///      missing role name when absent), and run `ConfirmNoEscalation` (`403` if
+///      uncovered). Only if resolution and coverage pass does a bad `apiGroup`
+///      proceed to strategy validation (`422`).
+///    * Any other `kind`: raw `500` Status (`responsewriters/status.go:72`,
+///      bare message `unsupported role reference kind: "<k>"`, empty `reason`,
+///      no `details`).
+#[allow(clippy::too_many_arguments)]
+fn check_binding_policy(
+    authz: &dyn crate::auth::Authorizer,
+    snap: &RbacSnapshot,
+    identity: &Identity,
+    binding_resource: &str,
+    binding_ns: &str,
+    is_namespaced_binding: bool,
+    object_name: &str,
+    role_ref: &rk_api_rbac::RoleRef,
+    gc_only: bool,
+) -> ApiResult<()> {
+    let user = UserInfo::new(&identity.username, &identity.groups);
+    if escalation_allowed(user) || gc_only {
+        return Ok(());
+    }
+    if is_namespaced_binding && binding_ns.is_empty() {
+        return Err(ApiError::bad_request("namespace is required"));
+    }
+    let role_resource = match role_ref.kind.as_str() {
+        "Role" => Some("roles"),
+        "ClusterRole" => Some("clusterroles"),
+        _ => None,
+    };
+    if let Some(res) = role_resource {
+        let bind_attrs = AuthzAttributes {
+            identity,
+            verb: "bind",
+            resource_request: true,
+            api_group: defaulted_role_ref_group(&role_ref.api_group),
+            api_version: "*",
+            resource: res,
+            subresource: "",
+            namespace: binding_ns,
+            name: &role_ref.name,
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        };
+        if authz.authorize(&bind_attrs) == Decision::Allow {
+            return Ok(());
+        }
+    }
+    match role_ref.kind.as_str() {
+        "Role" => {
+            if binding_ns.is_empty() {
+                return Err(ApiError::bad_request("Namespace parameter required."));
+            }
+            if role_ref.name.is_empty() {
+                return Err(ApiError::bad_request("Name parameter required."));
+            }
+            if let Some(err) = ApiError::invalid_name_param(&role_ref.name) {
+                return Err(err);
+            }
+        }
+        "ClusterRole" => {
+            if role_ref.name.is_empty() {
+                return Err(ApiError::bad_request("Name parameter required."));
+            }
+            if let Some(err) = ApiError::invalid_name_param(&role_ref.name) {
+                return Err(err);
+            }
+        }
+        other => {
+            return Err(ApiError::raw_internal(format!(
+                "unsupported role reference kind: {other:?}"
+            )));
+        }
+    }
+    let spec = RoleRefSpec {
+        api_group: role_ref.api_group.clone(),
+        kind: role_ref.kind.clone(),
+        name: role_ref.name.clone(),
+    };
+    // Upstream `genericregistry.Store.qualifiedResourceFromContext`
+    // (`store.go:936-939`) derives the NotFound GroupResource from the active
+    // request's `RequestInfo` (`rolebindings` / `clusterrolebindings`), paired
+    // with the missing `roleRef.name`.
+    let rules = snap.role_ref_rules(&spec, binding_ns).map_err(|_missing| {
+        ApiError::not_found(
+            gr("rbac.authorization.k8s.io", binding_resource),
+            &role_ref.name,
+        )
+    })?;
+    confirm_no_escalation(snap, user, binding_ns, rules).map_err(|e| {
+        ApiError::forbidden(
+            gr("rbac.authorization.k8s.io", binding_resource),
+            object_name,
+            &e.to_string(),
+        )
+    })
 }
 
 #[cold]
@@ -282,7 +414,9 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Policy-based RBAC write check: `old = None` on CREATE (`url_name` is
-    /// then ignored), the stored object on UPDATE / PATCH.
+    /// `""` on collection POST, or the URL object name on SSA/PUT create per
+    /// upstream `pkg/registry/rbac/escalation_check.go:79`), the stored object
+    /// on UPDATE / PATCH.
     pub(crate) async fn check_rbac_write<K: ApiKind>(
         &self,
         ns: &str,
@@ -297,31 +431,79 @@ impl<S: KvStore> ApiPipeline<S> {
         self.ensure_rbac_fresh().await?;
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
-        let (create, update) = (RequestScope::create(ns), RequestScope::update(ns, url_name));
-        let r = match (obj, old.and_then(ApiKind::rbac)) {
+        // Upstream `RoleEscalationAuthorized` (`escalation_check.go:79-88`)
+        // always takes `Name: requestInfo.Name` — `""` for collection POST and
+        // the URL name for PUT / PATCH (including SSA create of a missing role).
+        let scope = if url_name.is_empty() {
+            RequestScope::create(ns)
+        } else {
+            RequestScope::update(ns, url_name)
+        };
+        match (obj, old.and_then(ApiKind::rbac)) {
             (RbacObject::Role(n), Some(RbacObject::Role(o))) => {
-                check_role_update(&authz, &snap, identity, update, o, n)
+                check_role_update(&authz, &snap, identity, scope, o, n)
+                    .or_else(|e| rbac_write_error(&e))
             }
-            (RbacObject::Role(n), _) => check_role_create(&authz, &snap, identity, create, n),
+            (RbacObject::Role(n), _) => check_role_create(&authz, &snap, identity, scope, n)
+                .or_else(|e| rbac_write_error(&e)),
             (RbacObject::ClusterRole(n), Some(RbacObject::ClusterRole(o))) => {
-                check_cluster_role_update(&authz, &snap, identity, update, o, n)
+                check_cluster_role_update(&authz, &snap, identity, scope, o, n)
+                    .or_else(|e| rbac_write_error(&e))
             }
             (RbacObject::ClusterRole(n), _) => {
-                check_cluster_role_create(&authz, &snap, identity, create, n)
+                check_cluster_role_create(&authz, &snap, identity, scope, n)
+                    .or_else(|e| rbac_write_error(&e))
             }
             (RbacObject::RoleBinding(n), Some(RbacObject::RoleBinding(o))) => {
-                check_role_binding_update(&authz, &snap, identity, update, o, n)
+                let gc_only = is_only_mutating_gc_fields_role_binding(o, n);
+                check_binding_policy(
+                    &*self.authz,
+                    &snap,
+                    identity,
+                    "rolebindings",
+                    ns,
+                    true,
+                    &n.metadata.name,
+                    &n.role_ref,
+                    gc_only,
+                )
             }
-            (RbacObject::RoleBinding(n), _) => {
-                check_role_binding_create(&authz, &snap, identity, create, n)
-            }
+            (RbacObject::RoleBinding(n), _) => check_binding_policy(
+                &*self.authz,
+                &snap,
+                identity,
+                "rolebindings",
+                ns,
+                true,
+                &n.metadata.name,
+                &n.role_ref,
+                false,
+            ),
             (RbacObject::ClusterRoleBinding(n), Some(RbacObject::ClusterRoleBinding(o))) => {
-                check_cluster_role_binding_update(&authz, &snap, identity, o, n)
+                let gc_only = is_only_mutating_gc_fields_cluster_role_binding(o, n);
+                check_binding_policy(
+                    &*self.authz,
+                    &snap,
+                    identity,
+                    "clusterrolebindings",
+                    "",
+                    false,
+                    &n.metadata.name,
+                    &n.role_ref,
+                    gc_only,
+                )
             }
-            (RbacObject::ClusterRoleBinding(n), _) => {
-                check_cluster_role_binding_create(&authz, &snap, identity, n)
-            }
-        };
-        r.map_err(|e| forbidden(&e))
+            (RbacObject::ClusterRoleBinding(n), _) => check_binding_policy(
+                &*self.authz,
+                &snap,
+                identity,
+                "clusterrolebindings",
+                "",
+                false,
+                &n.metadata.name,
+                &n.role_ref,
+                false,
+            ),
+        }
     }
 }
