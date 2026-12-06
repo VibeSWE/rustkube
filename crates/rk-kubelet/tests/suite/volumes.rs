@@ -416,6 +416,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
         atomic_writer: false,
+        create_missing_sub_path: false,
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -464,7 +465,12 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         container_path: "/data".to_owned(),
         read_only: false,
         atomic_writer: false,
+        create_missing_sub_path: vols.kubelet_managed.contains("data"),
     };
+    assert!(
+        vols.kubelet_managed.contains("data"),
+        "emptyDir is kubelet-managed"
+    );
     assert!(mount("").open_source().is_ok());
     assert!(mount("app/conf/file").open_source().is_ok());
     std::os::unix::fs::symlink("conf", dir.join("app/in-tree")).expect("symlink");
@@ -538,6 +544,166 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::remove_file(&dir).ok();
     std::fs::rename(&moved, &dir).ok();
     mgr.teardown("pod-subpath-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
+/// directory outside any runtime `--volume-root`) is never written to by the
+/// kubelet: a missing writable `subPath` fails closed instead of being
+/// created on the host, both for a hand-built mount and through
+/// `container_mounts`, while an `emptyDir` of the same pod still gets it.
+#[test]
+fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+
+    let root = scratch("hostpath-subpath");
+    let host_dir = root.join("host-outside-volume-root");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let plans = vec![
+        VolumePlan {
+            name: "host".to_owned(),
+            kind: VolumeKind::HostPath {
+                path: host_dir.to_str().expect("utf-8").to_owned(),
+                type_: "Directory".to_owned(),
+            },
+        },
+        VolumePlan {
+            name: "scratch".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+    ];
+    let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
+    assert!(!vols.kubelet_managed.contains("host"));
+    assert!(vols.kubelet_managed.contains("scratch"));
+
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "host".to_owned(),
+            mount_path: "/host".to_owned(),
+            sub_path: "created/by/kubelet".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "scratch".to_owned(),
+            mount_path: "/scratch".to_owned(),
+            sub_path: "created/by/kubelet".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mounts = container_mounts(
+        &c,
+        &vols,
+        &std::collections::BTreeSet::new(),
+        &str::to_owned,
+    )
+    .expect("mounts");
+    let host = mounts
+        .iter()
+        .find(|m| m.container_path == "/host")
+        .expect("host mount");
+    assert!(!host.read_only && !host.atomic_writer);
+    assert!(
+        !host.create_missing_sub_path,
+        "hostPath is never kubelet-managed"
+    );
+    let e = host.open_source().expect_err("missing hostPath subPath");
+    assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+    assert!(
+        !host_dir.join("created").exists(),
+        "the kubelet must never create a directory beneath a hostPath root"
+    );
+    // Even a hand-built writable mount of the hostPath handle without the
+    // kubelet-managed flag creates nothing.
+    let hand = Mount {
+        host_path: host_dir.clone(),
+        root: vols.handles.get("host").cloned(),
+        sub_path: "other".to_owned(),
+        container_path: "/h".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        create_missing_sub_path: false,
+    };
+    assert_eq!(
+        hand.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert_eq!(
+        std::fs::read_dir(&host_dir).expect("read host dir").count(),
+        0,
+        "host directory untouched"
+    );
+    // The kubelet-managed emptyDir of the same pod still auto-creates.
+    let scratch_mount = mounts
+        .iter()
+        .find(|m| m.container_path == "/scratch")
+        .expect("scratch mount");
+    assert!(scratch_mount.create_missing_sub_path);
+    scratch_mount
+        .open_source()
+        .expect("emptyDir subPath auto-mkdir");
+    let scratch_dir = vols.paths.get("scratch").cloned().expect("scratch path");
+    assert!(scratch_dir.join("created/by/kubelet").is_dir());
+
+    mgr.teardown("pod-hostpath-subpath-1").expect("teardown");
+    assert!(host_dir.exists(), "hostPath sources are never removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Astra R1 P1 (rule 3): on a volume root prepared as `02770` every created
+/// nested `subPath` component keeps `setgid` (and the root's group), so
+/// group inheritance survives the whole chain.
+#[test]
+fn nested_writable_sub_path_creation_preserves_setgid() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::runtime::{Mount, sub_path_dir_mode};
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    assert_eq!(sub_path_dir_mode(0o42770), 0o2770);
+    assert_eq!(sub_path_dir_mode(0o40777), 0o777);
+    assert_eq!(sub_path_dir_mode(0o42000), 0o750);
+    assert_eq!(sub_path_dir_mode(0o40000), 0o750);
+
+    let root = scratch("setgid-subpath");
+    let mgr = HostVolumeManager::new(&root, false);
+    let plans = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+        },
+    }];
+    let vols = mgr.setup("pod-setgid-1", &plans).expect("setup");
+    let dir = vols.paths.get("data").cloned().expect("path");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).expect("chmod 02770");
+    let root_meta = std::fs::metadata(&dir).expect("stat root");
+    assert_eq!(root_meta.mode() & 0o7777, 0o2770, "setgid root prepared");
+    let m = Mount {
+        host_path: dir.clone(),
+        root: vols.handles.get("data").cloned(),
+        sub_path: "a/b/c".to_owned(),
+        container_path: "/data".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        create_missing_sub_path: true,
+    };
+    m.open_source().expect("nested subPath auto-mkdir");
+    for p in ["a", "a/b", "a/b/c"] {
+        let md = std::fs::metadata(dir.join(p)).expect("stat");
+        assert!(md.is_dir(), "{p}");
+        assert_ne!(md.mode() & 0o2000, 0, "{p}: setgid lost ({:o})", md.mode());
+        assert_eq!(md.mode() & 0o7777, 0o2770, "{p}: mode {:o}", md.mode());
+        assert_eq!(md.gid(), root_meta.gid(), "{p}: group inherited");
+    }
+    mgr.teardown("pod-setgid-1").expect("teardown");
     std::fs::remove_dir_all(&root).ok();
 }
 

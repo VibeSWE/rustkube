@@ -15,8 +15,10 @@
 //! exactly the inode that was checked — there is no TOCTOU window between
 //! "resolve" and "mount".
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 
 use crate::error::{Errno, Error, Result};
 
@@ -283,13 +285,26 @@ pub fn resolve_internal_in_root(root: impl AsFd, rel: &str) -> Result<Resolved> 
 
 /// `mkdir -p` beneath `root`, kernel-enforced: existing prefixes are resolved
 /// with `RESOLVE_BENEATH` (symlinks allowed only if they stay inside), and
-/// every newly created component is created with `mkdirat` and re-opened with
-/// `O_NOFOLLOW | RESOLVE_NO_SYMLINKS`, so a racing symlink swap can never
-/// redirect creation outside the root. Returns the pinned final directory.
+/// every missing component is created through a private staging directory
+/// (see below), so a racing symlink swap can never redirect creation outside
+/// the root. Returns the pinned final directory.
 ///
-/// Every directory *created* here is `fchmod`ed to exactly `mode` (including
+/// Every directory *created* here gets exactly `mode` (including
 /// `setgid`/sticky bits) so the kubelet's umask never strips permission
-/// bits; pre-existing directories are left untouched.
+/// bits; pre-existing directories are left untouched — **never** re-moded.
+///
+/// A missing component is never `mkdirat`ed under its final name and then
+/// re-opened by name for `fchmod` (a writer of the parent could substitute
+/// another directory in between and have its permissions widened). Instead
+/// a uniquely named `0o700` staging directory is created, opened
+/// `O_NOFOLLOW`, verified to be a fresh, empty, private directory owned by
+/// this process' euid on the parent's device (fail closed, touching nothing,
+/// otherwise), `fchmod`ed through that fd while still private, and then
+/// atomically moved to the final name with `renameat2(RENAME_NOREPLACE)`.
+/// If the final name appeared meanwhile, the staging directory is removed
+/// and the existing directory is opened without changing its mode. On a
+/// filesystem without `RENAME_NOREPLACE` (`EINVAL`) the component is created
+/// with a plain `mkdirat(mode)` (umask applies) and never `fchmod`ed by name.
 ///
 /// # Errors
 /// As [`resolve_subpath_beneath`]; [`Error::WrongType`] if an existing
@@ -343,43 +358,17 @@ fn ensure_dir_beneath_inner(
             Err(Error::Sys {
                 errno: Errno::NOENT,
                 ..
-            }) => {
-                let created = match fs::mkdirat(&current, component, mode) {
-                    Ok(()) => true,
-                    Err(Errno::EXIST) => false,
-                    Err(errno) => {
-                        return Err(Error::Sys {
-                            op: "mkdirat",
-                            errno,
-                        });
-                    }
-                };
-                let resolve =
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-                if created {
-                    // `fchmod` needs a real (non-`O_PATH`) fd on the new inode.
-                    let rd = openat2_retry(
-                        current.as_fd(),
-                        component,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                        resolve,
-                    )
-                    .map_err(map_resolve_err(rel, "openat2(created dir)"))?;
-                    fs::fchmod(&rd, mode).map_err(Error::sys("fchmod(created dir)"))?;
-                    fs::openat(&rd, ".", dir_flags | OFlags::CLOEXEC, Mode::empty())
-                        .map_err(Error::sys("openat(created dir)"))?
-                } else {
-                    openat2_retry(
-                        current.as_fd(),
-                        component,
-                        dir_flags | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                        resolve,
-                    )
-                    .map_err(map_resolve_err(rel, "openat2(created dir)"))?
-                }
-            }
+            }) => match create_dir_exclusive(current.as_fd(), component, mode, &mut |_, _| {})? {
+                Created::New(fd) => fd,
+                Created::Existing => openat2_retry(
+                    current.as_fd(),
+                    component,
+                    dir_flags | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                    STRICT_RESOLVE,
+                )
+                .map_err(map_resolve_err(rel, "openat2(existing dir)"))?,
+            },
             Err(Error::Sys {
                 errno: Errno::NOTDIR,
                 ..
@@ -393,4 +382,330 @@ fn ensure_dir_beneath_inner(
         };
     }
     Resolved::from_fd(current)
+}
+
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+const STRICT_RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+/// Name prefix of the private staging directories of [`create_dir_exclusive`].
+pub(crate) const STAGING_PREFIX: &str = ".rk-mkdir-";
+
+/// Staging-name collisions tolerated before giving up (`EEXIST`).
+const MAX_STAGING_ATTEMPTS: u32 = 16;
+
+/// Per-process staging-name sequence (uniqueness within the process).
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Outcome of [`create_dir_exclusive`].
+enum Created {
+    /// A new directory carrying exactly the requested mode, pinned (`O_PATH`)
+    /// from the very fd it was prepared through (never re-resolved by name).
+    New(OwnedFd),
+    /// The final name already exists (a concurrent creator won the
+    /// `RENAME_NOREPLACE` race) or was created by the `EINVAL` fallback: the
+    /// caller re-resolves it strictly and never changes its mode.
+    Existing,
+}
+
+/// A fresh, unpredictable staging-directory name.
+fn staging_name() -> String {
+    let mut rnd = [0_u8; 8];
+    // Best effort: the pid + per-process sequence already make it unique.
+    rustix::rand::getrandom(&mut rnd, rustix::rand::GetRandomFlags::empty()).ok();
+    format!(
+        "{STAGING_PREFIX}{}-{:x}-{:016x}",
+        rustix::process::getpid().as_raw_nonzero(),
+        STAGING_SEQ.fetch_add(1, Ordering::Relaxed),
+        u64::from_ne_bytes(rnd)
+    )
+}
+
+/// `true` iff `parent/name` (not following symlinks) is the inode of `fd`.
+fn same_inode_at(parent: BorrowedFd<'_>, name: &str, fd: &OwnedFd) -> bool {
+    match (
+        fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW),
+        fs::fstat(fd),
+    ) {
+        (Ok(a), Ok(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+        _ => false,
+    }
+}
+
+/// Best-effort removal of our (empty) staging directory: only while
+/// `parent/staging` still names the inode we created.
+fn remove_staging(parent: BorrowedFd<'_>, staging: &str, ours: &OwnedFd) {
+    if same_inode_at(parent, staging, ours) {
+        fs::unlinkat(parent, staging, AtFlags::REMOVEDIR).ok();
+    }
+}
+
+/// Proves `dir` is a staging directory this process just created: a
+/// directory on `parent`'s device, owned by our euid, with no group/other
+/// permission bits and no entries. A writer of `parent` that swapped another
+/// directory in under the staging name fails this check (unless it is an
+/// empty private directory owned by our own euid, which no other principal
+/// can be harmed by), so it is never `fchmod`ed, renamed or removed.
+fn verify_fresh_staging(parent: BorrowedFd<'_>, dir: &OwnedFd) -> Result<()> {
+    let refuse = |op: &'static str| Error::Sys {
+        op,
+        errno: Errno::PERM,
+    };
+    let st = fs::fstat(dir).map_err(Error::sys("fstat(staging dir)"))?;
+    let pst = fs::fstat(parent).map_err(Error::sys("fstat(staging parent)"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_dev != pst.st_dev {
+        return Err(refuse(
+            "verify staging dir: not a directory on the parent's device",
+        ));
+    }
+    if st.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(refuse("verify staging dir: foreign owner"));
+    }
+    if st.st_mode & 0o077 != 0 {
+        return Err(refuse("verify staging dir: not private"));
+    }
+    let entries = fs::Dir::read_from(dir).map_err(Error::sys("read staging dir"))?;
+    for entry in entries {
+        let entry = entry.map_err(Error::sys("read staging dir"))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Err(refuse("verify staging dir: not empty"));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `parent/name` with exactly `mode` without ever applying `mode`
+/// to an inode looked up by a name a writer of `parent` controls (see
+/// [`ensure_dir_beneath`]). `before_open` runs between the staging `mkdirat`
+/// and its `O_NOFOLLOW` open (a no-op outside tests, where it injects a
+/// substitution race).
+fn create_dir_exclusive(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    mode: Mode,
+    before_open: &mut dyn FnMut(BorrowedFd<'_>, &str),
+) -> Result<Created> {
+    let mut attempts = 0;
+    let staging = loop {
+        let candidate = staging_name();
+        match fs::mkdirat(parent, candidate.as_str(), Mode::from_raw_mode(0o700)) {
+            Ok(()) => break candidate,
+            Err(Errno::EXIST) if attempts < MAX_STAGING_ATTEMPTS => attempts += 1,
+            Err(errno) => {
+                return Err(Error::Sys {
+                    op: "mkdirat(staging dir)",
+                    errno,
+                });
+            }
+        }
+    };
+    before_open(parent, &staging);
+    // `fchmod` needs a real (non-`O_PATH`) fd on the new inode.
+    let rd = openat2_retry(
+        parent,
+        &staging,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+        STRICT_RESOLVE,
+    )
+    .map_err(map_resolve_err(name, "openat2(staging dir)"))?;
+    // Not provably ours: fail closed without touching it.
+    verify_fresh_staging(parent, &rd)?;
+    // Still private (`0o700`, only reachable by our euid): applying the
+    // final mode here can never widen anybody else's directory.
+    if let Err(errno) = fs::fchmod(&rd, mode) {
+        remove_staging(parent, &staging, &rd);
+        return Err(Error::Sys {
+            op: "fchmod(staging dir)",
+            errno,
+        });
+    }
+    match fs::renameat_with(
+        parent,
+        staging.as_str(),
+        parent,
+        name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {
+            // The staging name may have been swapped after our open: then the
+            // final name binds a foreign inode and ours was never published.
+            if !same_inode_at(parent, name, &rd) {
+                return Err(Error::Sys {
+                    op: "renameat2(staging dir): substituted before publication",
+                    errno: Errno::PERM,
+                });
+            }
+            let pinned = fs::openat(
+                &rd,
+                ".",
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(Error::sys("openat(created dir)"))?;
+            Ok(Created::New(pinned))
+        }
+        Err(Errno::EXIST) => {
+            remove_staging(parent, &staging, &rd);
+            Ok(Created::Existing)
+        }
+        Err(Errno::INVAL) => {
+            // No `RENAME_NOREPLACE` on this filesystem: plain `mkdirat`
+            // (umask applies), never a by-name `fchmod`.
+            remove_staging(parent, &staging, &rd);
+            match fs::mkdirat(parent, name, mode) {
+                Ok(()) | Err(Errno::EXIST) => Ok(Created::Existing),
+                Err(errno) => Err(Error::Sys {
+                    op: "mkdirat",
+                    errno,
+                }),
+            }
+        }
+        Err(errno) => {
+            remove_staging(parent, &staging, &rd);
+            Err(Error::Sys {
+                op: "renameat2(RENAME_NOREPLACE)",
+                errno,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::{Created, STAGING_PREFIX, create_dir_exclusive, ensure_dir_beneath_strict};
+    use rustix::fd::{AsFd, OwnedFd};
+    use rustix::fs::{self, Mode, OFlags};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rk-mount-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open_dir(p: &Path) -> OwnedFd {
+        fs::open(
+            p,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn staging_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(STAGING_PREFIX))
+            .collect()
+    }
+
+    /// Newly created components get exactly the requested mode (setgid
+    /// included); an existing private sibling and an existing prefix are
+    /// never re-moded; no staging directory is left behind.
+    #[test]
+    fn created_dirs_get_exact_mode_and_existing_siblings_are_never_widened() {
+        let t = scratch("exact");
+        std::fs::create_dir(t.join("victim")).unwrap();
+        std::fs::write(t.join("victim/secret"), b"s").unwrap();
+        set_mode(&t.join("victim"), 0o700);
+        std::fs::create_dir(t.join("pre")).unwrap();
+        set_mode(&t.join("pre"), 0o750);
+        let root = open_dir(&t);
+        let want = 0o2777;
+        let d = ensure_dir_beneath_strict(&root, "pre/a/b", Mode::from_raw_mode(want)).unwrap();
+        assert!(d.is_dir());
+        for p in ["pre/a", "pre/a/b"] {
+            assert_eq!(mode_of(&t.join(p)), want, "{p}");
+        }
+        assert_eq!(mode_of(&t.join("pre")), 0o750, "existing prefix untouched");
+        assert_eq!(mode_of(&t.join("victim")), 0o700, "sibling untouched");
+        // Idempotent: an existing target is opened, never re-moded.
+        set_mode(&t.join("pre/a/b"), 0o700);
+        ensure_dir_beneath_strict(&root, "pre/a/b", Mode::from_raw_mode(want)).unwrap();
+        assert_eq!(mode_of(&t.join("pre/a/b")), 0o700);
+        for dir in [t.clone(), t.join("pre"), t.join("pre/a")] {
+            assert!(staging_leftovers(&dir).is_empty(), "{}", dir.display());
+        }
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// A writer of the parent swaps another directory in under the staging
+    /// name between `mkdirat` and the open: it is refused (never `fchmod`ed,
+    /// renamed or removed) and nothing appears under the final name.
+    #[test]
+    fn substituted_staging_dir_is_never_chmoded_or_published() {
+        let t = scratch("swap");
+        // Non-empty private sibling (another container's directory).
+        std::fs::create_dir(t.join("victim")).unwrap();
+        std::fs::write(t.join("victim/secret"), b"s").unwrap();
+        set_mode(&t.join("victim"), 0o700);
+        // Empty but non-private sibling.
+        std::fs::create_dir(t.join("shared")).unwrap();
+        set_mode(&t.join("shared"), 0o755);
+        let root = open_dir(&t);
+        for (victim, mode) in [("victim", 0o700), ("shared", 0o755)] {
+            let mut swapped = String::new();
+            let res = create_dir_exclusive(
+                root.as_fd(),
+                "target",
+                Mode::from_raw_mode(0o777),
+                &mut |parent, staging| {
+                    fs::renameat(parent, staging, parent, format!("moved-{victim}")).unwrap();
+                    fs::renameat(parent, victim, parent, staging).unwrap();
+                    staging.clone_into(&mut swapped);
+                },
+            );
+            assert!(res.is_err(), "{victim}: substitution must fail closed");
+            assert!(!t.join("target").exists(), "{victim}: nothing published");
+            assert_eq!(mode_of(&t.join(&swapped)), mode, "{victim}: never re-moded");
+            // Restore for the next round.
+            std::fs::rename(t.join(&swapped), t.join(victim)).unwrap();
+            std::fs::remove_dir(t.join(format!("moved-{victim}"))).unwrap();
+        }
+        assert!(t.join("victim/secret").exists());
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// The final name appearing concurrently (here: before the call) wins:
+    /// `RENAME_NOREPLACE` refuses, the staging directory is removed and the
+    /// existing directory keeps its mode.
+    #[test]
+    fn racing_existing_target_is_kept_and_staging_removed() {
+        let t = scratch("race");
+        std::fs::create_dir(t.join("target")).unwrap();
+        set_mode(&t.join("target"), 0o700);
+        let root = open_dir(&t);
+        let got = create_dir_exclusive(
+            root.as_fd(),
+            "target",
+            Mode::from_raw_mode(0o777),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(matches!(got, Created::Existing));
+        assert_eq!(mode_of(&t.join("target")), 0o700);
+        assert!(staging_leftovers(&t).is_empty());
+        std::fs::remove_dir_all(&t).ok();
+    }
 }

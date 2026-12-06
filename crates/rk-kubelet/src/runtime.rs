@@ -169,6 +169,33 @@ pub struct Mount {
     /// the root (`RESOLVE_BENEATH`). Every other volume — anything a
     /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
     pub atomic_writer: bool,
+    /// The kubelet may create a missing writable `subPath` beneath this
+    /// volume root ([`Mount::open_source`]). Set **only** for roots the
+    /// kubelet materialised itself under its own pods directory (`emptyDir`,
+    /// published CSI volumes) — never for a pod-supplied `hostPath`, whose
+    /// root the out-of-process runtime may still refuse (`--volume-root`):
+    /// the kubelet never writes beneath a host directory before the runtime
+    /// authorised the mount.
+    pub create_missing_sub_path: bool,
+}
+
+/// Permission bits a created `subPath` component inherits from its volume
+/// root: rwx for user/group/other **plus `setgid`** (`0o2000`), so the
+/// group inheritance of a volume prepared as `02770` (e.g. `fsGroup`)
+/// survives on every nested component.
+pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o2777;
+
+/// Mode of a created `subPath` component for a volume root mode `root_mode`:
+/// the root's [`SUB_PATH_INHERITED_MODE_BITS`], falling back to `0o750`
+/// when the root grants no permission at all.
+#[must_use]
+pub const fn sub_path_dir_mode(root_mode: u32) -> u32 {
+    let inherited = root_mode & SUB_PATH_INHERITED_MODE_BITS;
+    if inherited & 0o777 == 0 {
+        0o750
+    } else {
+        inherited
+    }
 }
 
 impl Mount {
@@ -178,11 +205,13 @@ impl Mount {
     /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
     /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
     /// binds via `open_tree` / `/proc/self/fd`. For writable non-atomic-writer
-    /// mounts (`!read_only && !atomic_writer`), a missing `subPath` (`ENOENT`)
-    /// is created safely beneath the pinned root via
-    /// [`rk_mount::ensure_dir_beneath_strict`] (never following symlinks,
-    /// inheriting the volume root's permissions or `0o750`). The out-of-process
-    /// runtime re-applies the strict open policy at launch time.
+    /// mounts on a kubelet-managed root (`!read_only && !atomic_writer &&
+    /// create_missing_sub_path`), a missing `subPath` (`ENOENT`) is created
+    /// safely beneath the pinned root via [`rk_mount::ensure_dir_beneath_strict`]
+    /// (never following symlinks, inheriting the volume root's permission
+    /// and `setgid` bits — [`sub_path_dir_mode`]). A `hostPath` root is never
+    /// written to: a missing `subPath` there fails like any other. The
+    /// out-of-process runtime re-applies the strict open policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -214,18 +243,27 @@ impl Mount {
                 Err(rk_mount::Error::Sys {
                     errno: rk_mount::Errno::NOENT,
                     ..
-                }) if !self.read_only => {
+                }) if !self.read_only && self.create_missing_sub_path => {
                     // Upstream `pkg/kubelet/kubelet_pods.go` (`makeMounts` ->
                     // `SafeMakeDir`): create a missing `subPath` directory
-                    // beneath a writable volume root, inheriting the volume
-                    // root's permission bits (falling back to `0o750`),
-                    // without ever following symlinks or escaping `root`.
-                    let mode = rk_mount::rustix::fs::fstat(root)
-                        .ok()
-                        .map(|st| rk_mount::rustix::fs::Mode::from_raw_mode(st.st_mode & 0o777))
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or_else(|| rk_mount::rustix::fs::Mode::from_raw_mode(0o750));
-                    rk_mount::ensure_dir_beneath_strict(root, &self.sub_path, mode)
+                    // beneath a writable kubelet-managed volume root,
+                    // inheriting the root's permission + `setgid` bits
+                    // (falling back to `0o750`), without ever following
+                    // symlinks or escaping `root`.
+                    rk_mount::rustix::fs::fstat(root)
+                        .map_err(|errno| rk_mount::Error::Sys {
+                            op: "fstat(volume root)",
+                            errno,
+                        })
+                        .and_then(|st| {
+                            rk_mount::ensure_dir_beneath_strict(
+                                root,
+                                &self.sub_path,
+                                rk_mount::rustix::fs::Mode::from_raw_mode(sub_path_dir_mode(
+                                    st.st_mode,
+                                )),
+                            )
+                        })
                 }
                 Err(e) => Err(e),
             }
@@ -425,6 +463,20 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     /// Removes the sandbox and every container of the pod (`NotFound` is success).
     fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Releases the writable container filesystems (overlay rootfs mounts
+    /// and their upper layers) of every **exited** container of a completed
+    /// pod whose stopped sandbox, exited container records and log files are
+    /// retained until pod deletion: the records and logs stay readable
+    /// (`kubectl logs`, `previous=true`, `PodStatus`) while no mount or
+    /// writable-layer disk usage outlives completion. Idempotent;
+    /// [`Self::remove_sandbox`] releases whatever is left. Default: nothing
+    /// to release.
+    fn release_container_filesystems(
+        &self,
+        _pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(Ok(()))
+    }
     /// [`Self::stop_sandbox`] keeping `hold` alive until the stop has
     /// completely finished — even when this future is dropped first
     /// ([`TeardownHold`]).

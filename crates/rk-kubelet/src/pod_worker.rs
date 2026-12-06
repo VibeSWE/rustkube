@@ -256,6 +256,10 @@ struct PodState {
     sandbox_removed: bool,
     /// `<log_root>/<ns>_<name>_<uid>` has already been removed on pod deletion.
     logs_removed: bool,
+    /// [`PodRuntime::release_container_filesystems`] already succeeded for
+    /// this completed pod (overlay rootfs + upper layers released while the
+    /// stopped sandbox, container records and logs are retained).
+    rootfs_released: bool,
     next_wake: Option<Duration>,
     /// Next periodic rematerialisation of mutable volumes.
     volumes_refresh_at: Option<Instant>,
@@ -1513,6 +1517,7 @@ impl<E: KubeletEnv> Worker<E> {
                     container_path: "/etc/resolv.conf".to_owned(),
                     read_only: true,
                     atomic_writer: false,
+                    create_missing_sub_path: false,
                 });
             }
         }
@@ -1864,8 +1869,16 @@ impl<E: KubeletEnv> Worker<E> {
         // keep their stopped sandbox, exited container records and log files
         // until pod deletion so `pods/log` remains readable (upstream kubelet
         // container/log retention); deleting pods remove both immediately.
-        if !net_released || (self.is_deleting() && !Box::pin(self.remove_sandbox_and_logs()).await)
-        {
+        // Their writable container filesystems (overlay mounts + upper
+        // layers) are released right away, independently of that retention,
+        // so completed Jobs kept for history hold no mounts or layer disk.
+        if !net_released {
+            ok = false;
+        } else if self.is_deleting() {
+            if !Box::pin(self.remove_sandbox_and_logs()).await {
+                ok = false;
+            }
+        } else if !Box::pin(self.release_container_filesystems()).await {
             ok = false;
         }
         let vols = Arc::clone(&self.sh.deps.volumes);
@@ -1882,6 +1895,29 @@ impl<E: KubeletEnv> Worker<E> {
             .await;
         }
         ok
+    }
+
+    /// Releases the writable container filesystems of a completed (not yet
+    /// deleted) pod once ([`PodRuntime::release_container_filesystems`]):
+    /// the stopped sandbox, exited container records and logs stay until
+    /// deletion. `false` (retried by the cleanup back-off) on failure.
+    async fn release_container_filesystems(&mut self) -> bool {
+        if self.st.rootfs_released || self.st.sandbox_removed {
+            return true;
+        }
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        if let Err(e) = rt.release_container_filesystems(&self.uid).await {
+            self.record(
+                "",
+                EventType::Warning,
+                reason::FAILED_KILL_POD,
+                &e.to_string(),
+            )
+            .await;
+            return false;
+        }
+        self.st.rootfs_released = true;
+        true
     }
 
     /// Removes the runtime sandbox (and its exited container records) and the
@@ -2180,7 +2216,10 @@ async fn kill_pod<E: KubeletEnv>(
 
 /// Safely removes `<log_root>/<ns>_<name>_<uid>` without following symlinks or
 /// crossing mount boundaries. A missing `log_root` or pod log directory is
-/// already clean (`Ok(())`).
+/// already clean (`Ok(())`), and so is a component longer than `NAME_MAX`
+/// (`ENAMETOOLONG`): a valid pod name of 211+ bytes yields a 256+ byte
+/// `<ns>_<name>_<uid>` name that no directory can ever have carried, so
+/// deletion must finalize instead of retrying forever.
 pub(crate) fn remove_pod_logs_dir(
     log_root: &std::path::Path,
     namespace: &str,
@@ -2212,12 +2251,99 @@ pub(crate) fn remove_pod_logs_dir(
             ));
         }
     };
-    rk_mount::remove_tree_at(&root_fd, &pod_dir).map_err(|e| {
-        err(
+    match rk_mount::remove_tree_at(&root_fd, &pod_dir) {
+        Ok(()) => Ok(()),
+        // Over-long single component: it can never have been created.
+        Err(e) if e.errno() == Some(rk_mount::Errno::NAMETOOLONG) => Ok(()),
+        Err(e) => Err(err(
             ErrorKind::Volume,
             format!("remove pod log dir {pod_dir:?}: {e}"),
+        )),
+    }
+}
+
+/// `true` for a lowercase RFC 1123 name of `max` bytes at most (`[a-z0-9]`
+/// plus the `extra` punctuation, alphanumeric first and last).
+fn is_rfc1123_name(s: &str, max: usize, extra: &[u8]) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= max
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c))
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// Parses a pod log directory name `<namespace>_<name>_<uid>` written by
+/// this kubelet ([`crate::lifecycle::log_path`]): exactly three non-empty
+/// `_`-separated parts, a DNS-1123 label namespace, a DNS-1123 subdomain pod
+/// name and a UID of `[A-Za-z0-9-]` (no `_`, `/`, `.`). Anything else in the
+/// log root is never treated as a pod's.
+pub(crate) fn parse_pod_log_dir_name(dir: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = dir.split('_');
+    let (ns, name, uid) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || !is_rfc1123_name(ns, 63, b"-")
+        || !is_rfc1123_name(name, 253, b"-.")
+        || uid.is_empty()
+        || uid.len() > 128
+        || !uid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return None;
+    }
+    Some((ns, name, uid))
+}
+
+/// `(namespace, name, uid)` of every validated pod log directory
+/// ([`parse_pod_log_dir_name`]) directly under `log_root`, for the orphan
+/// sweep: a pod whose runtime records and volumes are already gone but whose
+/// log directory removal failed is still discovered and retried. A missing
+/// or inaccessible `log_root` holds nothing (as in [`remove_pod_logs_dir`]).
+///
+/// # Errors
+/// [`ErrorKind::Volume`] when `log_root` (or an entry) cannot be read: the
+/// sweep stays pending instead of concluding that no log directory leaked.
+pub(crate) fn list_pod_log_dirs(
+    log_root: &std::path::Path,
+) -> Result<Vec<(String, String, String)>> {
+    use rk_mount::rustix::fs::{Dir, FileType, Mode, OFlags};
+    let root_fd = match rk_mount::rustix::fs::open(
+        log_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rk_mount::Errno::NOENT | rk_mount::Errno::ACCESS | rk_mount::Errno::PERM) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("open log_root {}: {e}", log_root.display()),
+            ));
+        }
+    };
+    let dir = Dir::read_from(&root_fd).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            format!("read log_root {}: {e}", log_root.display()),
         )
-    })
+    })?;
+    let mut out = Vec::new();
+    for entry in dir {
+        let entry =
+            entry.map_err(|e| err(ErrorKind::Volume, format!("read log_root entry: {e}")))?;
+        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if let Some((ns, pod, uid)) = parse_pod_log_dir_name(name) {
+            out.push((ns.to_owned(), pod.to_owned(), uid.to_owned()));
+        }
+    }
+    Ok(out)
 }
 
 /// Safely removes any `<log_root>/*_<uid>` directories owned by an orphaned pod
@@ -2477,6 +2603,86 @@ mod tests {
         assert_eq!(pod_hostname(&p), "a".repeat(62));
         p.spec.hostname = "custom-host".to_owned();
         assert_eq!(pod_hostname(&p), "custom-host");
+    }
+
+    /// Astra R1 P1 (rule 3): a valid 211-byte pod name in `default` yields a
+    /// 256-byte `<ns>_<name>_<uid>` component (> `NAME_MAX`): removal treats
+    /// `ENAMETOOLONG` as already absent instead of failing forever, and
+    /// leaves every other pod's logs alone.
+    #[test]
+    fn remove_pod_logs_dir_treats_an_over_long_component_as_absent() {
+        let base = std::env::temp_dir().join(format!("rk-kubelet-longlog-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let log_root = base.join("logs");
+        let keep = log_root.join("default_keep_uid-2").join("app");
+        std::fs::create_dir_all(&keep).unwrap();
+        let name = "a".repeat(211);
+        let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";
+        let component = format!("default_{name}_{uid}");
+        assert_eq!(component.len(), 256);
+        assert!(parse_pod_log_dir_name(&component).is_some(), "valid shape");
+        remove_pod_logs_dir(&log_root, "default", &name, uid).unwrap();
+        // Idempotent and still clean with a 253-byte (maximum) name.
+        remove_pod_logs_dir(&log_root, "default", &"b".repeat(253), uid).unwrap();
+        assert!(keep.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn pod_log_dir_names_are_parsed_strictly() {
+        assert_eq!(
+            parse_pod_log_dir_name("default_web-0_0b7c3a1e-6f2d"),
+            Some(("default", "web-0", "0b7c3a1e-6f2d"))
+        );
+        assert_eq!(
+            parse_pod_log_dir_name("kube-system_coredns.v1_pod-0000002a"),
+            Some(("kube-system", "coredns.v1", "pod-0000002a"))
+        );
+        for bad in [
+            "",
+            "default",
+            "default_web",
+            "default_web_uid_extra",
+            "_web_uid",
+            "default__uid",
+            "default_web_",
+            "Default_web_uid",
+            "default_-web_uid",
+            "default_web_u.id",
+            "default_web_u/id",
+            "..",
+            ".rk-mkdir-1",
+        ] {
+            assert_eq!(parse_pod_log_dir_name(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Astra R1 P1 (rule 6): the orphan inventory lists every validated pod
+    /// log directory (even with no other pod state left) and nothing else.
+    #[test]
+    fn list_pod_log_dirs_inventories_only_validated_pod_dirs() {
+        let base = std::env::temp_dir().join(format!("rk-kubelet-loginv-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let log_root = base.join("logs");
+        assert!(
+            list_pod_log_dirs(&log_root).unwrap().is_empty(),
+            "missing root"
+        );
+        for d in ["default_gone_uid-1", "ns2_live_uid-2", "not-a-pod-dir"] {
+            std::fs::create_dir_all(log_root.join(d).join("app")).unwrap();
+        }
+        std::fs::write(log_root.join("default_file_uid-3"), b"x").unwrap();
+        std::os::unix::fs::symlink(&base, log_root.join("default_link_uid-4")).unwrap();
+        let mut got = list_pod_log_dirs(&log_root).unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("default".to_owned(), "gone".to_owned(), "uid-1".to_owned()),
+                ("ns2".to_owned(), "live".to_owned(), "uid-2".to_owned()),
+            ]
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

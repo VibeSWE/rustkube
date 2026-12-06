@@ -33,6 +33,13 @@ pub fn base_wall() -> SystemTime {
 pub fn config() -> KubeletConfig {
     let mut c = KubeletConfig::new(NODE);
     c.internal_ips = vec![HOST_IP.to_owned()];
+    // Hermetic: never inventory / reap the host's real `/var/log/pods`
+    // (the orphan sweep lists pod log directories). A per-process path
+    // that does not exist unless a test creates it.
+    c.log_root = std::env::temp_dir().join(format!(
+        "rk-kubelet-suite-logs-{}-absent",
+        std::process::id()
+    ));
     c
 }
 

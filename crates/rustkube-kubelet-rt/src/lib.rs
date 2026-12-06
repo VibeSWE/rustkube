@@ -1083,6 +1083,37 @@ impl Inner {
         self.release_pod_rootfs(uid, &ids)
     }
 
+    /// Releases (unmounts + deletes) the writable overlay rootfs — upper
+    /// layer, work dir and merged mount — of every **exited** container of
+    /// `pod` while the runtime keeps the stopped sandbox, the exited
+    /// container records and their log files (`kubectl logs`, including
+    /// `previous=true`, and `PodStatus` stay served until pod deletion).
+    /// Idempotent; [`Self::remove_sandbox`] later releases whatever is left.
+    fn release_exited_rootfs(&self, pod: &PodUid) -> Result<()> {
+        let listed = pod.clone();
+        let statuses = self
+            .call(REQUEST_TIMEOUT, |c| c.list_containers(Some(listed)))
+            .map_err(|e| rt_err("list containers", &e))?;
+        self.release_exited_rootfs_of(pod, &statuses)
+    }
+
+    /// [`Self::release_exited_rootfs`] over an already-taken listing: only
+    /// containers of `pod` the runtime reports [`ContainerState::Exited`] are
+    /// released (a created or running container keeps its rootfs); every
+    /// release is attempted, the first error wins.
+    fn release_exited_rootfs_of(&self, pod: &PodUid, statuses: &[ContainerStatus]) -> Result<()> {
+        let mut first = None;
+        for s in statuses
+            .iter()
+            .filter(|s| s.pod_uid.as_str() == pod.as_str() && s.state == ContainerState::Exited)
+        {
+            if let Err(e) = self.release_rootfs(&s.id) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Pod UIDs with a sandbox directory (pinned namespaces) under
     /// `<run_dir>/sandboxes`, read WITHOUT the runtime.
     fn offline_sandbox_uids(&self) -> Result<Vec<String>> {
@@ -1487,6 +1518,15 @@ impl PodRuntime for RtPodRuntime {
             .await
     }
 
+    /// Unmounts and deletes the overlay rootfs (upper layer included) of
+    /// every exited container of a completed pod; the stopped sandbox, the
+    /// exited container records and their logs are kept until
+    /// [`PodRuntime::remove_sandbox`].
+    async fn release_container_filesystems(&self, pod: &str) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking(move |i| i.release_exited_rootfs(&uid)).await
+    }
+
     async fn remove_sandbox_held(&self, pod: &str, hold: TeardownHold) -> Result<()> {
         let uid = pod_uid(pod)?;
         self.blocking_held(hold, move |i| i.remove_sandbox(&uid))
@@ -1695,6 +1735,36 @@ mod tests {
         );
     }
 
+    /// Astra R1 P1 (rule 2): mapping a writable `hostPath` mount whose
+    /// `subPath` is missing fails before the runtime is contacted and never
+    /// creates the directory on the host (the kubelet only auto-creates
+    /// beneath kubelet-managed roots).
+    #[test]
+    fn host_path_mount_spec_never_creates_a_missing_sub_path() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-hp-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("host dir");
+        let fd = rustix::fs::open(
+            dir.as_path(),
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("pin");
+        let m = Mount {
+            host_path: dir.clone(),
+            root: Some(rk_kubelet::runtime::VolumeHandle::new(fd)),
+            sub_path: "made/by/kubelet".to_owned(),
+            container_path: "/host".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            create_missing_sub_path: false,
+        };
+        let e = mount_spec(&m).expect_err("missing hostPath subPath");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(!dir.join("made").exists(), "nothing created on the host");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn unsupported_shapes_are_rejected_explicitly() {
         let mut cfg = container_cfg();
@@ -1705,6 +1775,7 @@ mod tests {
             container_path: "/data".to_owned(),
             read_only: true,
             atomic_writer: false,
+            create_missing_sub_path: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
@@ -1876,6 +1947,90 @@ mod tests {
         assert!(dir_of("kb-0").exists(), "other pod untouched");
         // Idempotent.
         inner.release_pod_rootfs(&pod_a, &[]).expect("again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Astra R1 P1 (rule 6): a completed pod's exited containers have their
+    /// writable overlay rootfs (upper layer, work dir, merged mount point)
+    /// released at completion, while the rootfs of a still-running / created
+    /// container and of other pods is untouched; the runtime records (and
+    /// the log files under `--log-root`) are never touched here.
+    #[test]
+    fn completed_pod_rootfs_is_released_while_records_and_logs_stay() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-done-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let inner = &rt.inner;
+        let (done, other) = (
+            PodUid::new("pod-done").expect("uid"),
+            PodUid::new("pod-other").expect("uid"),
+        );
+        let status = |id: &str, pod: &PodUid, state: ContainerState| ContainerStatus {
+            id: ContainerId::new(id).expect("id"),
+            pod_uid: pod.clone(),
+            name: "app".to_owned(),
+            state,
+            pid: 0,
+            created_ns: 1,
+            started_ns: 2,
+            exit: None,
+            log_path: dir
+                .join("logs")
+                .join(format!("{id}.log"))
+                .to_string_lossy()
+                .into_owned(),
+            log_incomplete: false,
+            logs_drained: Some(true),
+        };
+        let statuses = vec![
+            status("kd-0", &done, ContainerState::Exited),
+            status("kd-1", &done, ContainerState::Exited),
+            status("kd-2", &done, ContainerState::Created),
+            status("ko-0", &other, ContainerState::Exited),
+        ];
+        std::fs::create_dir_all(dir.join("logs")).expect("logs");
+        for s in &statuses {
+            inner.track_rootfs(&s.id, &s.pod_uid).expect("track");
+            for sub in ["upper/var/data", "work", "merged"] {
+                std::fs::create_dir_all(inner.container_dir(&s.id).join(sub)).expect("mkdir");
+            }
+            std::fs::write(&s.log_path, b"log line\n").expect("log");
+        }
+        inner
+            .release_exited_rootfs_of(&done, &statuses)
+            .expect("release");
+        let dir_of = |s: &str| inner.container_dir(&ContainerId::new(s).expect("id"));
+        for id in ["kd-0", "kd-1"] {
+            assert!(!dir_of(id).exists(), "{id}: upper/work/merged released");
+        }
+        assert!(
+            dir_of("kd-2").join("upper").exists(),
+            "non-exited container keeps its rootfs"
+        );
+        assert!(dir_of("ko-0").join("upper").exists(), "other pod untouched");
+        for s in &statuses {
+            assert!(
+                Path::new(&s.log_path).exists(),
+                "{}: logs stay readable",
+                s.id.as_str()
+            );
+        }
+        // Idempotent; the later sandbox removal still finds the leftovers.
+        inner
+            .release_exited_rootfs_of(&done, &statuses)
+            .expect("again");
+        let mut left: Vec<String> = inner
+            .pod_rootfs_dirs(&done)
+            .0
+            .iter()
+            .map(|i| i.as_str().to_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["kd-2".to_owned()]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

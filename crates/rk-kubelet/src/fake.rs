@@ -51,7 +51,7 @@ use crate::runtime::{
     PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, fnv1a64,
     parse_attempt,
 };
-use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
+use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1666,6 +1666,16 @@ impl PodRuntime for FakeRuntime {
         ready(Self::remove_sandbox_now(&self.inner, pod_uid))
     }
 
+    fn release_container_filesystems(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_container_filesystems {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
+    }
+
     fn remove_sandbox_held(
         &self,
         pod_uid: &str,
@@ -2270,6 +2280,11 @@ impl VolumeManager for FakeVolumes {
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
         Ok(PodVolumes {
             handles: BTreeMap::new(),
+            kubelet_managed: plans
+                .iter()
+                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {

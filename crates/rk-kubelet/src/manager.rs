@@ -24,7 +24,9 @@ use crate::events::{EventRecorder, EventTarget, EventType, reason};
 use crate::lease::LeaseController;
 use crate::lifecycle::Backoff;
 use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_node};
-use crate::pod_worker::{cleanup_orphan, run_worker, teardown_pod_offline, teardown_pod_runtime};
+use crate::pod_worker::{
+    cleanup_orphan, list_pod_log_dirs, run_worker, teardown_pod_offline, teardown_pod_runtime,
+};
 use crate::probes::{ProbeEvent, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
@@ -758,6 +760,9 @@ async fn sweep_orphans<E: KubeletEnv>(
         }
         Err(_) => incomplete = true,
     }
+    if add_log_dir_candidates(sh, &mut candidates).await.is_err() {
+        incomplete = true;
+    }
     // 2. Then what the API (cache) knows.
     let known: HashSet<String> = informer
         .lister()
@@ -807,6 +812,33 @@ async fn sweep_orphans<E: KubeletEnv>(
     armed.finished = true;
     pending.store(incomplete, Ordering::Release);
     Ok(cleaned)
+}
+
+/// Adds every validated pod log directory `<log_root>/<ns>_<name>_<uid>`
+/// ([`list_pod_log_dirs`]) to the orphan `candidates`: a pod whose runtime
+/// records and volumes are already gone but whose log removal failed has
+/// its logs as its only remaining state. Candidates are **named**, so the
+/// claim re-checks the live API object by namespace/name in addition to the
+/// pod cache and live workers ([`claim_orphan`]): an active pod's log
+/// directory is never touched.
+///
+/// # Errors
+/// Unreadable log root: the caller keeps the sweep pending.
+async fn add_log_dir_candidates<E: KubeletEnv>(
+    sh: &Shared<E>,
+    candidates: &mut BTreeMap<String, Option<(String, String)>>,
+) -> Result<()> {
+    let log_root = sh.config.log_root.clone();
+    let dirs = tokio::task::spawn_blocking(move || list_pod_log_dirs(&log_root))
+        .await
+        .map_err(|e| err(ErrorKind::Volume, e.to_string()))??;
+    for (ns, name, uid) in dirs {
+        let named = candidates.entry(uid).or_insert(None);
+        if named.is_none() {
+            *named = Some((ns, name));
+        }
+    }
+    Ok(())
 }
 
 /// `true` when `leaked` holds a UID that neither the pod cache (desired

@@ -513,6 +513,28 @@ async fn completed_pod_retains_records_and_logs_until_deleted() {
     assert!(ctr_log_dir.join("0.log").exists());
     assert!(h.net.teardowns().contains(&uid));
     assert!(h.vols.teardowns().contains(&uid));
+    // Astra R1 P1 (rule 6): the writable container filesystems (overlay
+    // rootfs + upper layers) are released at completion — independently of
+    // the retained sandbox / records / logs — exactly once, and the sandbox
+    // is NOT removed yet.
+    assert_eq!(
+        h.ops_matching(&format!("release_container_filesystems {uid}"))
+            .len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(h.op_index(&format!("remove_sandbox {uid}")).is_none());
+    // Status and logs stay readable after the release.
+    let st = h.pod("done").expect("pod");
+    assert!(
+        status_of(&st, "app").is_some_and(|c| c.state.terminated.is_some()),
+        "terminated container status retained"
+    );
+    assert_eq!(
+        std::fs::read(ctr_log_dir.join("0.log")).expect("log readable"),
+        b"2026-01-01T00:00:00Z stdout F hello completed\n"
+    );
 
     // Once deleted, retained sandbox, container records, and log directory are all cleaned up.
     h.api
@@ -527,6 +549,89 @@ async fn completed_pod_retains_records_and_logs_until_deleted() {
     assert!(
         !pod_log_dir.exists(),
         "pod log directory must be removed after pod deletion"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 6): a pod whose runtime records, rootfs and volumes
+/// are already gone but whose log directory survived (a failed log removal)
+/// is still discovered by the orphan sweep through its validated
+/// `<ns>_<name>_<uid>` log directory and reaped, while an active pod's log
+/// directory is never touched.
+#[tokio::test(start_paused = true)]
+async fn orphan_sweep_reaps_a_pod_whose_logs_are_its_only_state() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-orphan-logs-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::build(cfg);
+    let live = h.create_pod(&pod("live", vec![container("app")]));
+    let live_dir = base
+        .join("logs")
+        .join(format!("default_live_{}", live.metadata.uid));
+    let orphan_uid = "orphan-logs-uid-1";
+    let orphan_dir = base.join("logs").join(format!("default_gone_{orphan_uid}"));
+    let unrelated = base.join("logs").join("not-a-pod-dir");
+    for d in [&live_dir, &orphan_dir, &unrelated] {
+        std::fs::create_dir_all(d.join("app")).expect("mkdir");
+        std::fs::write(d.join("app").join("0.log"), b"x\n").expect("log");
+    }
+    // Nothing but the log directory is left of the orphan.
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(!h.vols.teardowns().contains(&orphan_uid.to_owned()));
+    h.kubelet.start().await.expect("start");
+    wait_until("orphan log dir reaped", Duration::from_secs(30), || {
+        !orphan_dir.exists()
+    })
+    .await;
+    wait_until("live pod Running", Duration::from_secs(30), || {
+        h.pod("live").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert!(
+        live_dir.join("app").join("0.log").exists(),
+        "an active pod's logs are never touched"
+    );
+    assert!(unrelated.join("app").join("0.log").exists());
+    assert_eq!(h.kubelet.stats().orphans_cleaned, 1);
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 3): a valid 211-byte pod name in `default` makes the
+/// `<ns>_<name>_<uid>` log directory name 256 bytes (> `NAME_MAX`); its
+/// removal (`ENAMETOOLONG`: it can never have existed) must not wedge the
+/// deletion.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_pod_with_a_211_byte_name_finalizes() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-long-name-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::create_dir_all(base.join("logs")).expect("log root");
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::start_with(cfg).await;
+    let name = "a".repeat(211);
+    h.api
+        .force_next_uid("pods", "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11");
+    let created = h.create_pod(&pod(&name, vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    assert_eq!(format!("default_{name}_{uid}").len(), 256);
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod(&name).is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.api
+        .delete::<v1::Pod>("default", &name, None)
+        .expect("delete");
+    wait_until("deleted and finalized", Duration::from_secs(60), || {
+        h.pod(&name).is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(
+        !h.has_event("FailedKillPod", "pod log directory cleanup failed"),
+        "log cleanup never failed"
     );
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&base).ok();
