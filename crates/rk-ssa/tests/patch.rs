@@ -170,6 +170,9 @@ fn json_patch_rfc6901_escapes_and_indexes() {
 
 #[test]
 fn json_patch_whole_document_and_move_rules() {
+    // Matching `evanphx/json-patch.v4`: `replace` with `path: ""` accepts
+    // object/array values and rejects scalars; `add`, `remove`, `move`, and
+    // `copy` reject empty root pointers `""` with 422 Invalid.
     ok(
         jp(
             r#"{"a":1}"#,
@@ -177,9 +180,33 @@ fn json_patch_whole_document_and_move_rules() {
         ),
         "[1,2]",
     );
-    ok(
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"replace","path":"","value":1}]"#),
+        PatchErrorKind::Invalid,
+    );
+    err(
         jp(r#"{"a":1}"#, r#"[{"op":"add","path":"","value":{"b":2}}]"#),
-        r#"{"b":2}"#,
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"move","from":"","path":"/b"}]"#),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"move","from":"/a","path":""}]"#),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"move","from":"","path":""}]"#),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"copy","from":"","path":"/b"}]"#),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(r#"{"a":1}"#, r#"[{"op":"copy","from":"/a","path":""}]"#),
+        PatchErrorKind::Invalid,
     );
     ok(
         jp(
@@ -282,17 +309,14 @@ fn json_patch_decode_errors_are_400_and_apply_errors_422() {
 #[test]
 fn json_patch_copy_bomb_is_bounded() {
     let blob = "x".repeat(1024);
-    let d = format!(r#"{{"a":"{blob}"}}"#);
-    // Each pair doubles the document: {a, l: R, r: R} (2^32 KiB if unbounded).
-    let ops: Vec<String> = (0..64)
-        .map(|i| {
-            if i % 2 == 0 {
-                r#"{"op":"copy","from":"","path":"/l"}"#.to_owned()
-            } else {
-                r#"{"op":"copy","from":"/l","path":"/r"}"#.to_owned()
-            }
-        })
-        .collect();
+    let d = format!(r#"{{"a":"{blob}","l":[]}}"#);
+    // Each copy doubles `/l` (2^32 KiB if unbounded), using valid non-empty
+    // pointers matching `evanphx/json-patch.v4`.
+    let mut ops = vec![r#"{"op":"copy","from":"/a","path":"/l/-"}"#];
+    ops.extend(std::iter::repeat_n(
+        r#"{"op":"copy","from":"/l","path":"/l/-"}"#,
+        32,
+    ));
     let patch = format!("[{}]", ops.join(","));
     let start = std::time::Instant::now();
     let e = err(jp(&d, &patch), PatchErrorKind::Invalid);

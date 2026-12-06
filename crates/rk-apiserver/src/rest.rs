@@ -372,6 +372,162 @@ fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
     Ok(())
 }
 
+/// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", submitted, detail)})`
+/// (upstream `patch.go`: cite only the submitted patch bytes, never the merged
+/// stored object, so unrelated stored fields such as Secret `data` cannot leak
+/// in `422` diagnostics).
+#[cold]
+#[inline(never)]
+pub(crate) fn patch_decode_invalid(submitted_patch: &[u8], detail: impl Into<String>) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("patch"),
+        String::from_utf8_lossy(submitted_patch).into_owned(),
+        detail,
+    ));
+    ApiError::invalid("", "", "", &errs)
+}
+
+/// How [`decode_patched_typed`] handles a missing/empty `apiVersion` in the
+/// patched document for JSON and merge patches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingApiVersionPolicy {
+    /// Built-in typed resource endpoints (including built-in `/scale`):
+    /// missing/empty/null `apiVersion` returns `422 Invalid` under
+    /// `fieldValidation=Strict` and `400 BadRequest` under `Warn` / `Ignore`.
+    Reject,
+    /// Custom-resource `/scale` endpoints: missing/empty/null `apiVersion`
+    /// is accepted and stamped with canonical `autoscaling/v1`.
+    StampCanonical,
+}
+
+/// Maps a wire-decode failure on a merged/patched JSON document to an
+/// [`ApiError`] without echoing merged-document field values or keys
+/// (`TooLarge` stays `413`; all other decode errors become `422 Invalid`
+/// citing only `submitted_patch`).
+#[cold]
+#[inline(never)]
+fn map_wire_patch_err(submitted_patch: &[u8], err: &rk_wire::WireError) -> ApiError {
+    match err.kind() {
+        rk_wire::WireErrorKind::TooLarge => ApiError::wire(err),
+        rk_wire::WireErrorKind::StrictDecoding => {
+            patch_decode_invalid(submitted_patch, "strict decoding error in patched object")
+        }
+        rk_wire::WireErrorKind::TooDeep => patch_decode_invalid(
+            submitted_patch,
+            "patched object exceeds maximum JSON nesting depth",
+        ),
+        _ => patch_decode_invalid(submitted_patch, "failed to decode patched object"),
+    }
+}
+
+/// Decodes the JSON document produced by applying a JSON / merge / strategic
+/// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
+/// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
+/// missing/empty/null `apiVersion` -> `422 Invalid` under `Strict` or
+/// `400 BadRequest` under `Warn`/`Ignore`, or stamped on CR `/scale`;
+/// missing/empty/null `kind` -> `200 OK`; non-empty mismatch -> `422 Invalid`
+/// without echoing merged field values), ignores top-level `TypeMeta`
+/// mismatches on strategic merge patches (upstream
+/// `smpPatcher.applyPatchToCurrentObject` in `patch.go:457`), stamps the
+/// canonical target GVK, and maps patched-object decode failures to
+/// `422 Invalid` citing only `submitted_patch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_patched_typed<M: Message>(
+    patch_kind: PatchKind,
+    patched: &[u8],
+    submitted_patch: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+    type_meta_mut: impl FnOnce(&mut M) -> &mut TypeMeta,
+    expected_gvk: (&str, &str),
+    missing_api_version: MissingApiVersionPolicy,
+) -> ApiResult<M> {
+    let (expected_api_version, expected_kind) = expected_gvk;
+    let mut obj: M = rk_wire::decode_json(patched, opts, warnings)
+        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let tm = type_meta_mut(&mut obj);
+    if patch_kind != PatchKind::Strategic {
+        if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!(
+                    "patched object apiVersion does not match expected \"{expected_api_version}\""
+                ),
+            ));
+        }
+        if !tm.kind.is_empty() && tm.kind != expected_kind {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!("patched object kind does not match expected \"{expected_kind}\""),
+            ));
+        }
+        if tm.api_version.is_empty() && missing_api_version == MissingApiVersionPolicy::Reject {
+            if opts.validation == rk_wire::FieldValidation::Strict {
+                return Err(patch_decode_invalid(
+                    submitted_patch,
+                    "Object 'apiVersion' is missing in patch",
+                ));
+            }
+            return Err(ApiError::bad_request(
+                "Object 'apiVersion' is missing in patch",
+            ));
+        }
+    }
+    if tm.api_version != expected_api_version {
+        expected_api_version.clone_into(&mut tm.api_version);
+    }
+    if tm.kind != expected_kind {
+        expected_kind.clone_into(&mut tm.kind);
+    }
+    Ok(obj)
+}
+
+/// Decodes a patched document for a served [`ApiKind`], honouring supported
+/// cohabiting cross-version conversions (such as `events.k8s.io/v1` `Event`
+/// at the core `v1` Events endpoint) before falling back to
+/// [`decode_patched_typed`].
+fn decode_patched_kind<K: ApiKind>(
+    patch_kind: PatchKind,
+    patched: &[u8],
+    submitted_patch: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+) -> ApiResult<K> {
+    if patch_kind != PatchKind::Strategic && K::SUPPORTS_ALTERNATE_JSON {
+        let peek_opts = DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            ..*opts
+        };
+        let mut ignored = Vec::new();
+        if let Ok(peek_tm) = rk_wire::decode_json::<TypeMeta>(patched, &peek_opts, &mut ignored) {
+            if !peek_tm.api_version.is_empty() && peek_tm.api_version != K::DEF.api_version() {
+                if let Some(res) = K::decode_alternate_json(
+                    &peek_tm.api_version,
+                    &peek_tm.kind,
+                    patched,
+                    opts,
+                    warnings,
+                ) {
+                    let mut obj = res.map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+                    obj.stamp_type_meta();
+                    return Ok(obj);
+                }
+            }
+        }
+    }
+    decode_patched_typed(
+        patch_kind,
+        patched,
+        submitted_patch,
+        opts,
+        warnings,
+        K::type_meta_mut,
+        (K::DEF.api_version(), K::DEF.kind),
+        MissingApiVersionPolicy::Reject,
+    )
+}
+
 fn query_verbose(target: &str) -> bool {
     target.split_once('?').is_some_and(|(_, q)| {
         q.split('&')
@@ -1585,8 +1741,16 @@ where
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) =
                 patch::apply::<rk_api_autoscaling::Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut scale: rk_api_autoscaling::Scale =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut scale: rk_api_autoscaling::Scale = decode_patched_typed(
+                kind,
+                &raw,
+                c.req.body,
+                &opts,
+                &mut warnings,
+                |s: &mut rk_api_autoscaling::Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
+                MissingApiVersionPolicy::Reject,
+            )?;
             let patched_rv = scale.metadata.resource_version.as_str();
             if !patched_rv.is_empty() {
                 check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
@@ -1859,8 +2023,7 @@ where
             let read_rev = entry.mod_rev;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
-            let mut new: K =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
             mark_managed_fields_reset(&mut new, &raw);
             let patched_rv = new.meta().resource_version.as_str();

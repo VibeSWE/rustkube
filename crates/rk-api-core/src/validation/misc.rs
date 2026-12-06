@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use rk_api_meta::Quantity;
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_config_map_key,
     is_dns1123_subdomain, is_qualified_name, is_valid_cidr, is_valid_ip, is_valid_label_value,
@@ -12,10 +13,13 @@ use rk_api_meta::validation::{
     validate_object_meta, validate_object_meta_update, validate_qualified_name,
 };
 
+use super::pod::{
+    is_huge_page, is_native_resource, validate_container_resource_name, validate_resource_name,
+};
 use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};
 use crate::core_v1::{
-    Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, Namespace, Node, Secret,
-    ServiceAccount, Taint, Toleration,
+    Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, LimitRange, Namespace, Node,
+    Secret, ServiceAccount, Taint, Toleration,
 };
 
 const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
@@ -720,5 +724,358 @@ pub fn validate_service_account(sa: &ServiceAccount) -> ErrorList {
 pub fn validate_service_account_update(new: &ServiceAccount, old: &ServiceAccount) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
     errs.append(validate_service_account(new));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// LimitRange.
+// ---------------------------------------------------------------------------
+
+/// `helper.IsStandardLimitRangeType`.
+const STANDARD_LIMIT_RANGE_TYPES: [&str; 3] = ["Pod", "Container", "PersistentVolumeClaim"];
+
+/// `resource.MaxMilliValue` (`math.MaxInt64 / 1000`).
+const MAX_MILLI_VALUE: i64 = i64::MAX / 1000;
+
+/// `validateLimitRangeTypeName`.
+fn validate_limit_range_type_name(value: &str, path: &FieldPath) -> ErrorList {
+    let errs = invalid_each(path, value, is_qualified_name(value));
+    if !errs.is_empty() {
+        return errs;
+    }
+    if !value.contains('/') && !STANDARD_LIMIT_RANGE_TYPES.contains(&value) {
+        return FieldError::invalid(
+            path,
+            value,
+            "must be a standard limit type or fully qualified",
+        )
+        .into();
+    }
+    errs
+}
+
+/// `validateLimitRangeResourceName`.
+fn validate_limit_range_resource_name(
+    limit_type: &str,
+    value: &str,
+    path: &FieldPath,
+) -> ErrorList {
+    match limit_type {
+        "Pod" | "Container" => validate_container_resource_name(value, path),
+        _ => validate_resource_name(value, path),
+    }
+}
+
+/// Validates the resource name map of one `LimitRangeItem` field and records
+/// every key into `keys`.
+fn collect_limit_range_keys<'a>(
+    limit_type: &str,
+    map: Option<&'a BTreeMap<String, Quantity>>,
+    path: &FieldPath,
+    keys: &mut BTreeSet<&'a str>,
+    errs: &mut ErrorList,
+) {
+    for k in map.into_iter().flatten().map(|(k, _)| k.as_str()) {
+        errs.append(validate_limit_range_resource_name(
+            limit_type,
+            k,
+            &path.key(k),
+        ));
+        keys.insert(k);
+    }
+}
+
+/// Enforces `maxLimitRequestRatio` >= 1 and `<= max/min` for resource `k`.
+#[allow(clippy::cast_precision_loss)]
+fn validate_limit_range_ratio(
+    k: &str,
+    ratio: &Quantity,
+    min_q: Option<&Quantity>,
+    max_q: Option<&Quantity>,
+    one: &Quantity,
+    idx_path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    if ratio < one {
+        errs.push(FieldError::invalid(
+            &idx_path.child("maxLimitRequestRatio").key(k),
+            ratio.as_str(),
+            format!("ratio {} is less than 1", ratio.as_str()),
+        ));
+    }
+    let (Some(mn), Some(mx)) = (min_q, max_q) else {
+        return;
+    };
+    let (ratio_val, min_val, max_val) =
+        match (ratio.as_bytes_i64(), mn.as_bytes_i64(), mx.as_bytes_i64()) {
+            (Some(r), Some(min_i), Some(max_i))
+                if r < MAX_MILLI_VALUE && min_i < MAX_MILLI_VALUE && max_i < MAX_MILLI_VALUE =>
+            {
+                (
+                    ratio
+                        .as_milli_i64()
+                        .map_or(r as f64, |m| (m as f64) / 1000.0),
+                    mn.as_milli_i64().unwrap_or(min_i) as f64,
+                    mx.as_milli_i64().unwrap_or(max_i) as f64,
+                )
+            }
+            (r, min_i, max_i) => (
+                r.unwrap_or(i64::MAX) as f64,
+                min_i.unwrap_or(i64::MAX) as f64,
+                max_i.unwrap_or(i64::MAX) as f64,
+            ),
+        };
+    let max_ratio_limit = max_val / min_val;
+    if ratio_val > max_ratio_limit {
+        errs.push(FieldError::invalid(
+            &idx_path.child("maxLimitRequestRatio").key(k),
+            ratio.as_str(),
+            format!(
+                "ratio {} is greater than max/min = {max_ratio_limit:.6}",
+                ratio.as_str()
+            ),
+        ));
+    }
+}
+
+/// Validates cross-field quantity ordering, ratio, and overcommit rules for
+/// one resource key `k` of a `LimitRangeItem`.
+fn validate_limit_range_resource_bounds(
+    limit: &crate::core_v1::LimitRangeItem,
+    is_pod: bool,
+    k: &str,
+    one: &Quantity,
+    idx_path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let min_q = limit.min.as_ref().and_then(|m| m.get(k));
+    let max_q = limit.max.as_ref().and_then(|m| m.get(k));
+    let def_q = (!is_pod)
+        .then(|| limit.default.as_ref().and_then(|m| m.get(k)))
+        .flatten();
+    let def_req_q = (!is_pod)
+        .then(|| limit.default_request.as_ref().and_then(|m| m.get(k)))
+        .flatten();
+
+    if let (Some(mn), Some(mx)) = (min_q, max_q) {
+        if mn > mx {
+            errs.push(FieldError::invalid(
+                &idx_path.child("min").key(k),
+                mn.as_str(),
+                format!(
+                    "min value {} is greater than max value {}",
+                    mn.as_str(),
+                    mx.as_str()
+                ),
+            ));
+        }
+    }
+    if let (Some(dr), Some(mn)) = (def_req_q, min_q) {
+        if mn > dr {
+            errs.push(FieldError::invalid(
+                &idx_path.child("defaultRequest").key(k),
+                dr.as_str(),
+                format!(
+                    "min value {} is greater than default request value {}",
+                    mn.as_str(),
+                    dr.as_str()
+                ),
+            ));
+        }
+    }
+    if let (Some(dr), Some(mx)) = (def_req_q, max_q) {
+        if dr > mx {
+            errs.push(FieldError::invalid(
+                &idx_path.child("defaultRequest").key(k),
+                dr.as_str(),
+                format!(
+                    "default request value {} is greater than max value {}",
+                    dr.as_str(),
+                    mx.as_str()
+                ),
+            ));
+        }
+    }
+    if let (Some(dr), Some(df)) = (def_req_q, def_q) {
+        if dr > df {
+            errs.push(FieldError::invalid(
+                &idx_path.child("defaultRequest").key(k),
+                dr.as_str(),
+                format!(
+                    "default request value {} is greater than default limit value {}",
+                    dr.as_str(),
+                    df.as_str()
+                ),
+            ));
+        }
+    }
+    if let (Some(df), Some(mn)) = (def_q, min_q) {
+        if mn > df {
+            errs.push(FieldError::invalid(
+                &idx_path.child("default").key(k),
+                mn.as_str(),
+                format!(
+                    "min value {} is greater than default value {}",
+                    mn.as_str(),
+                    df.as_str()
+                ),
+            ));
+        }
+    }
+    if let (Some(df), Some(mx)) = (def_q, max_q) {
+        if df > mx {
+            errs.push(FieldError::invalid(
+                &idx_path.child("default").key(k),
+                mx.as_str(),
+                format!(
+                    "default value {} is greater than max value {}",
+                    df.as_str(),
+                    mx.as_str()
+                ),
+            ));
+        }
+    }
+    if let Some(ratio) = limit
+        .max_limit_request_ratio
+        .as_ref()
+        .and_then(|m| m.get(k))
+    {
+        validate_limit_range_ratio(k, ratio, min_q, max_q, one, idx_path, errs);
+    }
+    let overcommit_allowed = is_native_resource(k) && !is_huge_page(k);
+    if !overcommit_allowed {
+        if let (Some(df), Some(dr)) = (def_q, def_req_q) {
+            if df != dr {
+                errs.push(FieldError::invalid(
+                    &idx_path.child("defaultRequest").key(k),
+                    dr.as_str(),
+                    format!(
+                        "default value {} must equal to defaultRequest value {} in {k}",
+                        df.as_str(),
+                        dr.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_limit_range_item(
+    limit: &crate::core_v1::LimitRangeItem,
+    idx_path: &FieldPath,
+    one: &Quantity,
+    errs: &mut ErrorList,
+) {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    collect_limit_range_keys(
+        &limit.type_,
+        limit.max.as_ref(),
+        &idx_path.child("max"),
+        &mut keys,
+        errs,
+    );
+    collect_limit_range_keys(
+        &limit.type_,
+        limit.min.as_ref(),
+        &idx_path.child("min"),
+        &mut keys,
+        errs,
+    );
+
+    let is_pod = limit.type_ == "Pod";
+    if is_pod {
+        if limit.default.as_ref().is_some_and(|m| !m.is_empty()) {
+            errs.push(FieldError::forbidden(
+                &idx_path.child("default"),
+                "may not be specified when `type` is 'Pod'",
+            ));
+        }
+        if limit
+            .default_request
+            .as_ref()
+            .is_some_and(|m| !m.is_empty())
+        {
+            errs.push(FieldError::forbidden(
+                &idx_path.child("defaultRequest"),
+                "may not be specified when `type` is 'Pod'",
+            ));
+        }
+    } else {
+        collect_limit_range_keys(
+            &limit.type_,
+            limit.default.as_ref(),
+            &idx_path.child("default"),
+            &mut keys,
+            errs,
+        );
+        collect_limit_range_keys(
+            &limit.type_,
+            limit.default_request.as_ref(),
+            &idx_path.child("defaultRequest"),
+            &mut keys,
+            errs,
+        );
+    }
+
+    if limit.type_ == "PersistentVolumeClaim" {
+        let has_min = limit
+            .min
+            .as_ref()
+            .is_some_and(|m| m.contains_key("storage"));
+        let has_max = limit
+            .max
+            .as_ref()
+            .is_some_and(|m| m.contains_key("storage"));
+        if !has_min && !has_max {
+            errs.push(FieldError::required(
+                &idx_path.child("limits"),
+                "either minimum or maximum storage value is required, but neither was provided",
+            ));
+        }
+    }
+
+    collect_limit_range_keys(
+        &limit.type_,
+        limit.max_limit_request_ratio.as_ref(),
+        &idx_path.child("maxLimitRequestRatio"),
+        &mut keys,
+        errs,
+    );
+
+    for k in keys {
+        validate_limit_range_resource_bounds(limit, is_pod, k, one, idx_path, errs);
+    }
+}
+
+/// `ValidateLimitRange`: mirrors upstream `pkg/apis/core/validation/validation.go:7948-8074`.
+#[must_use]
+pub fn validate_limit_range(lr: &LimitRange) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&lr.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let mut limit_type_set = BTreeSet::new();
+    let fld_path = FieldPath::new("spec").child("limits");
+    let one = Quantity::new_milli(1000, rk_api_meta::Format::DecimalSI);
+
+    for (i, limit) in lr.spec.limits.iter().flatten().enumerate() {
+        let idx_path = fld_path.index(i);
+        errs.append(validate_limit_range_type_name(
+            &limit.type_,
+            &idx_path.child("type"),
+        ));
+        if !limit_type_set.insert(limit.type_.as_str()) {
+            errs.push(FieldError::duplicate(&idx_path.child("type"), &limit.type_));
+        }
+        validate_limit_range_item(limit, &idx_path, &one, &mut errs);
+    }
+
+    errs
+}
+
+/// Strategy-level LimitRange update: `ValidateObjectMetaUpdate` plus
+/// [`validate_limit_range`].
+#[must_use]
+pub fn validate_limit_range_update(new: &LimitRange, old: &LimitRange) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_limit_range(new));
     errs
 }

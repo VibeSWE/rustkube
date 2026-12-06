@@ -207,7 +207,7 @@ where
             if_none_match: "",
             accept_encoding: "",
         };
-        self.pipeline.handle(&req).await
+        Box::pin(self.pipeline.handle(&req)).await
     }
 
     fn status_error(&self, r: &RestResponse) -> ClientError {

@@ -58,12 +58,12 @@ const CMS: &str = "/api/v1/namespaces/default/configmaps";
 // PKI
 // ---------------------------------------------------------------------------
 
-struct Pki {
+pub(crate) struct Pki {
     ca: ClusterCa,
     client: SignedCertificate,
 }
 
-fn pki() -> Pki {
+pub(crate) fn pki() -> Pki {
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
     let client = ca
         .sign_leaf(
@@ -86,7 +86,7 @@ fn b64(s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
 }
 
-fn ca_b64(p: &Pki) -> String {
+pub(crate) fn ca_b64(p: &Pki) -> String {
     b64(p.ca.cert_pem())
 }
 
@@ -100,13 +100,13 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 // Mock mTLS webhook server
 // ---------------------------------------------------------------------------
 
-struct Reply {
+pub(crate) struct Reply {
     status: u16,
     body: Value,
     delay: Duration,
 }
 
-fn ok(body: Value) -> Reply {
+pub(crate) fn ok(body: Value) -> Reply {
     Reply {
         status: 200,
         body,
@@ -114,13 +114,13 @@ fn ok(body: Value) -> Reply {
     }
 }
 
-type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
+pub(crate) type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
 type AsyncHandler =
     Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
 
-struct Mock {
+pub(crate) struct Mock {
     addr: SocketAddr,
-    port: u16,
+    pub(crate) port: u16,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     hosts: Arc<Mutex<Vec<(String, String)>>>,
     connections: Arc<AtomicUsize>,
@@ -135,7 +135,7 @@ impl Mock {
         self.hosts.lock().unwrap().clone()
     }
 
-    fn count(&self, path: &str) -> usize {
+    pub(crate) fn count(&self, path: &str) -> usize {
         self.calls().iter().filter(|(p, _)| p == path).count()
     }
 
@@ -148,7 +148,7 @@ impl Mock {
     }
 }
 
-async fn serve(p: &Pki, handler: Handler) -> Mock {
+pub(crate) async fn serve(p: &Pki, handler: Handler) -> Mock {
     serve_on(p, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), handler).await
 }
 
@@ -293,7 +293,7 @@ fn patch(review: &Value, ops: &Value) -> Value {
 // Pipeline + requests
 // ---------------------------------------------------------------------------
 
-fn pipeline(p: &Pki, mock_port: u16, with_identity: bool) -> ApiPipeline<MvccCacher> {
+pub(crate) fn pipeline(p: &Pki, mock_port: u16, with_identity: bool) -> ApiPipeline<MvccCacher> {
     pipeline_with(p, mock_port, with_identity, true)
 }
 
@@ -1750,7 +1750,7 @@ fn converting(review: &Value) -> Value {
                         "convertedObjects": objs}})
 }
 
-fn conversion_spec(mock: &Mock, ca: &str) -> Value {
+pub(crate) fn conversion_spec(mock: &Mock, ca: &str) -> Value {
     json!({"conversion": {"strategy": "Webhook", "webhook": {
         "clientConfig": {"url": mock.url("/convert"), "caBundle": ca},
         "conversionReviewVersions": ["v1"]}}})

@@ -502,7 +502,7 @@ where
             .filter(|r| new_ref.as_ref().is_none_or(|n| !same_rs(r, n)))
             .cloned()
             .collect();
-        let new_rs = self.get_new_rs(d, rs_list, &old, create).await?;
+        let new_rs = Box::pin(self.get_new_rs(d, rs_list, &old, create)).await?;
         if let Some(n) = &new_rs {
             if rs_list.iter().any(|r| same_rs(r, n)) {
                 replace_rs(rs_list, n);
@@ -775,14 +775,13 @@ where
         d: &mut DObj,
         mut rs_list: Vec<RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let (new_rs, old) = self
-            .get_all_and_sync_revision(d, &mut rs_list, false)
-            .await?;
-        let (new_rs, old) = self.scale(d, new_rs, old).await?;
+        let (new_rs, old) =
+            Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
+        let (new_rs, old) = Box::pin(self.scale(d, new_rs, old)).await?;
         if d.spec.paused && rollback_to(d).is_none() {
-            self.cleanup(&old, d).await?;
+            Box::pin(self.cleanup(&old, d)).await?;
         }
-        self.sync_deployment_status(d, &old, new_rs.as_ref()).await
+        Box::pin(self.sync_deployment_status(d, &old, new_rs.as_ref())).await
     }
 
     /// Upstream `isScalingEvent`.
@@ -992,24 +991,22 @@ where
         d: &mut DObj,
         mut rs_list: Vec<RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let (new_rs, old) = self
-            .get_all_and_sync_revision(d, &mut rs_list, true)
-            .await?;
+        let (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
         let Some(new_rs) = new_rs else {
-            return self.sync_rollout_status(d, &old, None).await;
+            return Box::pin(self.sync_rollout_status(d, &old, None)).await;
         };
-        let (scaled_up, new_rs) = self.reconcile_new_rs(&old, &new_rs, d).await?;
+        let (scaled_up, new_rs) = Box::pin(self.reconcile_new_rs(&old, &new_rs, d)).await?;
         if scaled_up {
-            return self.sync_rollout_status(d, &old, Some(&new_rs)).await;
+            return Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await;
         }
-        let (scaled_down, old) = self.reconcile_old_rss(old, &new_rs, d).await?;
+        let (scaled_down, old) = Box::pin(self.reconcile_old_rss(old, &new_rs, d)).await?;
         if scaled_down {
-            return self.sync_rollout_status(d, &old, Some(&new_rs)).await;
+            return Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await;
         }
         if deployment_complete(d, &d.status) {
-            self.cleanup(&old, d).await?;
+            Box::pin(self.cleanup(&old, d)).await?;
         }
-        self.sync_rollout_status(d, &old, Some(&new_rs)).await
+        Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await
     }
 
     /// Upstream `oldPodsRunning` over `getPodMapForDeployment`: `true` while
@@ -1047,37 +1044,34 @@ where
         d: &mut DObj,
         mut rs_list: Vec<RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let (mut new_rs, mut old) = self
-            .get_all_and_sync_revision(d, &mut rs_list, false)
-            .await?;
+        let (mut new_rs, mut old) =
+            Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
         let mut scaled_down = false;
         for slot in &mut old {
             if rs_spec_replicas(slot) == 0 {
                 continue;
             }
-            let (scaled, updated) = self.scale_rs(slot, 0, d).await?;
+            let (scaled, updated) = Box::pin(self.scale_rs(slot, 0, d)).await?;
             scaled_down |= scaled;
             *slot = updated;
         }
         if scaled_down {
-            return self.sync_rollout_status(d, &old, new_rs.as_ref()).await;
+            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await;
         }
         if self.old_pods_running(d, new_rs.as_ref(), &old, &rs_list) {
-            return self.sync_rollout_status(d, &old, new_rs.as_ref()).await;
+            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await;
         }
         if new_rs.is_none() {
-            (new_rs, old) = self
-                .get_all_and_sync_revision(d, &mut rs_list, true)
-                .await?;
+            (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
         }
         if let Some(rs) = new_rs.as_ref() {
-            let (_, updated) = self.scale_rs(rs, d_replicas(d), d).await?;
+            let (_, updated) = Box::pin(self.scale_rs(rs, d_replicas(d), d)).await?;
             new_rs = Some(updated);
         }
         if deployment_complete(d, &d.status) {
-            self.cleanup(&old, d).await?;
+            Box::pin(self.cleanup(&old, d)).await?;
         }
-        self.sync_rollout_status(d, &old, new_rs.as_ref()).await
+        Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await
     }
 
     /// Upstream `syncDeployment`.
@@ -1093,33 +1087,30 @@ where
         {
             if d.status.observed_generation < d.metadata.generation {
                 d.status.observed_generation = d.metadata.generation;
-                self.update_status(&d).await?;
+                Box::pin(self.update_status(&d)).await?;
             }
             return Ok(ReconcileAction::Done);
         }
-        let mut rs_list = self.claim_replica_sets(&d).await?;
+        let mut rs_list = Box::pin(self.claim_replica_sets(&d)).await?;
         if d.metadata.deletion_timestamp.is_some() {
-            let (new_rs, old) = self
-                .get_all_and_sync_revision(&mut d, &mut rs_list, false)
-                .await?;
-            return self
-                .sync_deployment_status(&mut d, &old, new_rs.as_ref())
-                .await;
+            let (new_rs, old) =
+                Box::pin(self.get_all_and_sync_revision(&mut d, &mut rs_list, false)).await?;
+            return Box::pin(self.sync_deployment_status(&mut d, &old, new_rs.as_ref())).await;
         }
-        self.check_paused_conditions(&mut d).await?;
+        Box::pin(self.check_paused_conditions(&mut d)).await?;
         if d.spec.paused {
-            return self.sync_scale(&mut d, rs_list).await;
+            return Box::pin(self.sync_scale(&mut d, rs_list)).await;
         }
         if rollback_to(&d).is_some() {
-            return self.rollback(&mut d, rs_list).await;
+            return Box::pin(self.rollback(&mut d, rs_list)).await;
         }
-        if self.is_scaling_event(&mut d, &mut rs_list).await? {
-            return self.sync_scale(&mut d, rs_list).await;
+        if Box::pin(self.is_scaling_event(&mut d, &mut rs_list)).await? {
+            return Box::pin(self.sync_scale(&mut d, rs_list)).await;
         }
         if d.spec.strategy.type_ == RECREATE {
-            self.rollout_recreate(&mut d, rs_list).await
+            Box::pin(self.rollout_recreate(&mut d, rs_list)).await
         } else {
-            self.rollout_rolling(&mut d, rs_list).await
+            Box::pin(self.rollout_rolling(&mut d, rs_list)).await
         }
     }
 }

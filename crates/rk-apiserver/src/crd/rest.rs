@@ -1812,25 +1812,54 @@ where
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
-            let (obj, w2) = decode_body(&r.ver, &patched, fv)?;
+            let (submitted_av, submitted_kind) = inspect_cr_patch_type_meta(&patched, c.req.body)?;
+            let decode_ver = if c.info.subresource == "status" {
+                resolve_status_patch_version(&r.crd, &submitted_av, c.req.body)?
+            } else {
+                r.ver.as_ref()
+            };
+            let (mut obj, w2) = decode_body(decode_ver, &patched, fv).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
+            })?;
             warnings.extend(w2);
-            check_gvk(&obj, &r.crd, &r.ver)?;
-            let mut meta = meta_of(&obj, fv, &mut warnings)?;
-            let read_rv = rv_string(entry.mod_rev);
-            if pinned {
-                let matched = check_apply_rv(
-                    r.gr(),
-                    c.name(),
-                    Some(&meta.resource_version),
-                    entry.mod_rev,
-                )?;
-                if matched {
-                    meta.resource_version = read_rv;
+            let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
+                map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
+            })?;
+            if c.info.subresource == "status" {
+                if decode_ver.name != r.ver.name {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+                    }
+                    // Upstream `patch.go` converts the patched object while
+                    // decoding it, so any conversion failure is a `422`
+                    // decode error citing only the submitted patch bytes —
+                    // never a `500`, and never webhook-returned text (which
+                    // may quote stored field values).
+                    obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver))
+                        .await
+                        .map_err(|_conversion_err| {
+                            crate::rest::patch_decode_invalid(
+                                c.req.body,
+                                STATUS_PATCH_CONVERT_FAILED,
+                            )
+                        })?;
                 } else {
-                    meta.resource_version.clear();
+                    stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
                 }
             } else {
+                check_cr_patch_gvk(&submitted_av, &submitted_kind, &r.crd, &r.ver, c.req.body)?;
+            }
+            let read_rv = rv_string(entry.mod_rev);
+            let matched = check_apply_rv(
+                r.gr(),
+                c.name(),
+                Some(&meta.resource_version),
+                entry.mod_rev,
+            )?;
+            if matched {
                 meta.resource_version = read_rv;
+            } else {
+                meta.resource_version.clear();
             }
             match self
                 .cr_update(r, ns, c.name(), obj, meta, c.info.subresource, w)
@@ -1962,16 +1991,23 @@ where
             return self.cr_apply_scale(c, r, n).await;
         };
         let fv = c.q().field_validation;
+        let opts = rk_wire::DecodeOptions::with_validation(fv);
         let pinned = patch_pinned_rv(kind, c.req.body);
         for _ in 0..MAX_RETRIES {
             let (entry, obj) = self.cr_fetch(r, c.ns, c.name()).await?;
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
-            let (patched, warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut ignored = Vec::new();
-            let mut scale: Scale =
-                rk_wire::decode_json(&patched, &rk_wire::DecodeOptions::default(), &mut ignored)
-                    .map_err(|e| ApiError::wire(&e))?;
+            let (patched, mut warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
+            let mut scale: Scale = crate::rest::decode_patched_typed(
+                kind,
+                &patched,
+                c.req.body,
+                &opts,
+                &mut warnings,
+                |s: &mut Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
+                crate::rest::MissingApiVersionPolicy::StampCanonical,
+            )?;
             if !pinned {
                 scale.metadata.resource_version.clear();
             }
@@ -2396,6 +2432,178 @@ fn cr_unconditional_update_invalid(r: &CrRef, name: &str) -> ApiError {
         "must be specified for an update",
     ));
     ApiError::invalid(&r.crd.group, &r.crd.names.kind, name, &errs)
+}
+
+/// Validates that `av` is a non-empty `<version>` or `<group>/<version>`
+/// (matching upstream `schema.ParseGroupVersion` non-empty version rules).
+fn is_valid_cr_api_version(av: &str) -> bool {
+    match av.split_once('/') {
+        None => !av.is_empty(),
+        Some((group, ver)) => !group.is_empty() && !ver.is_empty() && !ver.contains('/'),
+    }
+}
+
+/// Validates the patched custom-resource document's root object shape and
+/// `TypeMeta` (`kind` and `apiVersion` types and non-emptiness) before
+/// schema pruning/defaulting, returning `(apiVersion, kind)` without ever
+/// echoing merged-document values into `422` diagnostics.
+fn inspect_cr_patch_type_meta(
+    patched: &[u8],
+    submitted_patch: &[u8],
+) -> ApiResult<(String, String)> {
+    let raw: Value = serde_json::from_slice(patched).map_err(|_decode_err| {
+        crate::rest::patch_decode_invalid(submitted_patch, "failed to decode patched object")
+    })?;
+    let Some(map) = raw.as_object() else {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            "the patched object must be a JSON object",
+        ));
+    };
+    let kind = match map.get("kind") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'kind' must be a string",
+            ));
+        }
+    };
+    let api_version = match map.get("apiVersion") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => {
+            if !is_valid_cr_api_version(s) {
+                return Err(crate::rest::patch_decode_invalid(
+                    submitted_patch,
+                    "failed to decode patched object: invalid 'apiVersion'",
+                ));
+            }
+            s.clone()
+        }
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'apiVersion' must be a string",
+            ));
+        }
+    };
+    Ok((api_version, kind))
+}
+
+/// Fixed `422` detail for a `/status` PATCH whose patched `apiVersion` is
+/// not a declared group/version of the CRD (upstream `converter.go`
+/// `request to convert CR from an invalid group/version`). The submitted
+/// `apiVersion` is deliberately not quoted: a JSON patch may have copied it
+/// from a stored field.
+const STATUS_PATCH_UNDECLARED_VERSION: &str =
+    "failed to decode patched object: request to convert CR from an invalid group/version";
+
+/// Fixed `422` detail for a failed cross-version `/status` PATCH conversion
+/// (never echoes the conversion webhook's message).
+const STATUS_PATCH_CONVERT_FAILED: &str =
+    "failed to decode patched object: conversion to the requested version failed";
+
+/// Resolves the declared CRD version matching the patched `apiVersion` for
+/// `/status` PATCH decoding/defaulting. Like upstream's CR converter
+/// (`validVersions` holds every `spec.versions[*]`, served or not), any
+/// declared version of the CRD's own group is accepted; any other
+/// group/version (wrong group, undeclared version, group-less) is a
+/// `422 Invalid` decode error raised before anything is written.
+fn resolve_status_patch_version<'a>(
+    crd: &'a CompiledCrd,
+    submitted_av: &str,
+    submitted_patch: &[u8],
+) -> ApiResult<&'a CompiledVersion> {
+    submitted_av
+        .split_once('/')
+        .filter(|(group, _)| *group == crd.group)
+        .and_then(|(_, ver_name)| crd.version(ver_name))
+        .map(AsRef::as_ref)
+        .ok_or_else(|| {
+            crate::rest::patch_decode_invalid(submitted_patch, STATUS_PATCH_UNDECLARED_VERSION)
+        })
+}
+
+/// Stamps the endpoint's canonical `apiVersion` / `kind` onto a patched CR
+/// object (used for `/status` PATCH, where upstream preserves the stored
+/// object's TypeMeta and updates only status).
+fn stamp_cr_gvk(obj: &mut Value, crd: &CompiledCrd, ver: &CompiledVersion) {
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "apiVersion".to_owned(),
+            Value::from(crd.api_version(&ver.name)),
+        );
+        map.insert("kind".to_owned(), Value::from(crd.names.kind.clone()));
+    }
+}
+
+/// Validates `apiVersion` / `kind` of a patched main custom resource without
+/// ever echoing merged-document field values into the `422` response.
+fn check_cr_patch_gvk(
+    av: &str,
+    kind: &str,
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    submitted_patch: &[u8],
+) -> ApiResult<()> {
+    let want_av = crd.api_version(&ver.name);
+    if av != want_av {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!("patched object apiVersion does not match expected \"{want_av}\""),
+        ));
+    }
+    if kind != crd.names.kind {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            format!(
+                "patched object kind does not match expected \"{}\"",
+                crd.names.kind
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps post-patch custom-resource decode errors (`400 BadRequest` from
+/// `decode_body` or `meta_of`) to `422 Invalid` citing only the submitted
+/// patch bytes and a static error class (never forwarding merged-document
+/// values or keys from `err.message()`).
+#[cold]
+#[inline(never)]
+fn map_cr_patch_decode_err(
+    submitted_patch: &[u8],
+    detail: &'static str,
+    err: ApiError,
+) -> ApiError {
+    if err.code() == 400 {
+        crate::rest::patch_decode_invalid(submitted_patch, detail)
+    } else {
+        err
+    }
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {

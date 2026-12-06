@@ -2052,3 +2052,247 @@ fn pod_template_spec_deletion_cost_update_compat() {
         );
     }
 }
+
+fn make_limit_range(
+    limits: Vec<rk_api_core::core_v1::LimitRangeItem>,
+) -> rk_api_core::core_v1::LimitRange {
+    rk_api_core::core_v1::LimitRange {
+        metadata: ObjectMeta {
+            name: "lr".into(),
+            namespace: "default".into(),
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_core::core_v1::LimitRangeSpec {
+            limits: Some(limits),
+        },
+        ..rk_api_core::core_v1::LimitRange::default()
+    }
+}
+
+#[test]
+fn limit_range_validation_bounds() {
+    use rk_api_core::core_v1::LimitRangeItem;
+    use rk_api_core::validation::validate_limit_range;
+
+    // Valid: Pod + Container + PersistentVolumeClaim + third-party qualified type.
+    let valid = make_limit_range(vec![
+        LimitRangeItem {
+            type_: "Pod".into(),
+            max: Some(fixtures::resources(&[
+                ("cpu", "100m"),
+                ("memory", "10000Mi"),
+            ])),
+            min: Some(fixtures::resources(&[("cpu", "5m"), ("memory", "100Mi")])),
+            max_limit_request_ratio: Some(fixtures::resources(&[("cpu", "10")])),
+            ..LimitRangeItem::default()
+        },
+        LimitRangeItem {
+            type_: "Container".into(),
+            max: Some(fixtures::resources(&[
+                ("cpu", "100m"),
+                ("memory", "10000Mi"),
+            ])),
+            min: Some(fixtures::resources(&[("cpu", "5m"), ("memory", "100Mi")])),
+            default: Some(fixtures::resources(&[("cpu", "50m"), ("memory", "500Mi")])),
+            default_request: Some(fixtures::resources(&[("cpu", "10m"), ("memory", "200Mi")])),
+            max_limit_request_ratio: Some(fixtures::resources(&[("cpu", "10")])),
+        },
+        LimitRangeItem {
+            type_: "PersistentVolumeClaim".into(),
+            min: Some(fixtures::resources(&[("storage", "5Gi")])),
+            max: Some(fixtures::resources(&[("storage", "10Gi")])),
+            ..LimitRangeItem::default()
+        },
+        LimitRangeItem {
+            type_: "thirdparty.com/foo".into(),
+            max: Some(fixtures::resources(&[("storage", "10000T")])),
+            min: Some(fixtures::resources(&[("storage", "100Mi")])),
+            ..LimitRangeItem::default()
+        },
+    ]);
+    assert_valid(&validate_limit_range(&valid));
+
+    // W11: min > max.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "1")])),
+        max: Some(fixtures::resources(&[("cpu", "500m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].min[cpu]");
+    assert!(
+        errs.to_string()
+            .contains("min value 1 is greater than max value 500m"),
+        "{errs}"
+    );
+
+    // default > max, default < min, defaultRequest > default, defaultRequest < min.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "100m")])),
+        max: Some(fixtures::resources(&[("cpu", "1")])),
+        default: Some(fixtures::resources(&[("cpu", "2")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].default[cpu]");
+    assert!(
+        errs.to_string()
+            .contains("default value 2 is greater than max value 1"),
+        "{errs}"
+    );
+
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "500m")])),
+        max: Some(fixtures::resources(&[("cpu", "2")])),
+        default: Some(fixtures::resources(&[("cpu", "200m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].default[cpu]");
+    assert!(
+        errs.to_string()
+            .contains("min value 500m is greater than default value 200m"),
+        "{errs}"
+    );
+
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "100m")])),
+        max: Some(fixtures::resources(&[("cpu", "2")])),
+        default: Some(fixtures::resources(&[("cpu", "500m")])),
+        default_request: Some(fixtures::resources(&[("cpu", "800m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].defaultRequest[cpu]");
+    assert!(
+        errs.to_string()
+            .contains("default request value 800m is greater than default limit value 500m"),
+        "{errs}"
+    );
+
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "500m")])),
+        max: Some(fixtures::resources(&[("cpu", "2")])),
+        default_request: Some(fixtures::resources(&[("cpu", "100m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].defaultRequest[cpu]");
+    assert!(
+        errs.to_string()
+            .contains("min value 500m is greater than default request value 100m"),
+        "{errs}"
+    );
+}
+
+#[test]
+fn limit_range_validation_types_ratios_and_update() {
+    use rk_api_core::core_v1::LimitRangeItem;
+    use rk_api_core::validation::{validate_limit_range, validate_limit_range_update};
+
+    // Pod forbids default and defaultRequest.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Pod".into(),
+        default: Some(fixtures::resources(&[("cpu", "100m")])),
+        default_request: Some(fixtures::resources(&[("cpu", "100m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert!(
+        errs.contains(T::Forbidden, "spec.limits[0].default"),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(T::Forbidden, "spec.limits[0].defaultRequest"),
+        "{errs}"
+    );
+
+    // Duplicate type & invalid non-standard type.
+    let errs = validate_limit_range(&make_limit_range(vec![
+        LimitRangeItem {
+            type_: "Pod".into(),
+            ..LimitRangeItem::default()
+        },
+        LimitRangeItem {
+            type_: "Pod".into(),
+            ..LimitRangeItem::default()
+        },
+    ]));
+    assert_only(&errs, T::Duplicate, "spec.limits[1].type");
+
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "foo".into(),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Invalid, "spec.limits[0].type");
+
+    // PersistentVolumeClaim requires min or max storage.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "PersistentVolumeClaim".into(),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(&errs, T::Required, "spec.limits[0].limits");
+
+    // maxLimitRequestRatio < 1 and > max/min.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Pod".into(),
+        max_limit_request_ratio: Some(fixtures::resources(&[("cpu", "800m")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(
+        &errs,
+        T::Invalid,
+        "spec.limits[0].maxLimitRequestRatio[cpu]",
+    );
+    assert!(
+        errs.to_string().contains("ratio 800m is less than 1"),
+        "{errs}"
+    );
+
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("memory", "512Mi")])),
+        max: Some(fixtures::resources(&[("memory", "2Gi")])),
+        max_limit_request_ratio: Some(fixtures::resources(&[("memory", "10")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(
+        &errs,
+        T::Invalid,
+        "spec.limits[0].maxLimitRequestRatio[memory]",
+    );
+    assert!(
+        errs.to_string()
+            .contains("ratio 10 is greater than max/min = 4.000000"),
+        "{errs}"
+    );
+
+    // Non-overcommittable resource (extended / hugepages): default must equal defaultRequest.
+    let errs = validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        default: Some(fixtures::resources(&[("example.com/gpu", "2")])),
+        default_request: Some(fixtures::resources(&[("example.com/gpu", "1")])),
+        ..LimitRangeItem::default()
+    }]));
+    assert_only(
+        &errs,
+        T::Invalid,
+        "spec.limits[0].defaultRequest[example.com/gpu]",
+    );
+
+    // Update validation rejects invalid spec on update too.
+    let mut old = make_limit_range(vec![LimitRangeItem {
+        type_: "Container".into(),
+        max: Some(fixtures::resources(&[("cpu", "1")])),
+        ..LimitRangeItem::default()
+    }]);
+    old.metadata.resource_version = "1".into();
+    let mut bad_new = old.clone();
+    bad_new.spec.limits = Some(vec![LimitRangeItem {
+        type_: "Container".into(),
+        min: Some(fixtures::resources(&[("cpu", "2")])),
+        max: Some(fixtures::resources(&[("cpu", "1")])),
+        ..LimitRangeItem::default()
+    }]);
+    let errs = validate_limit_range_update(&bad_new, &old);
+    assert_only(&errs, T::Invalid, "spec.limits[0].min[cpu]");
+}

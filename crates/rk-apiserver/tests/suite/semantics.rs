@@ -523,6 +523,622 @@ fn status_scale_and_patch() {
 }
 
 #[test]
+fn json_patch_root_replace_validates_type_meta_and_decode_as_422() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "jp"}, "data": {"k": "v1"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let orig_uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!orig_uid.is_empty());
+
+    let path = format!("{CMS}/jp");
+    let json_patch = |body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            "application/json-patch+json",
+            "application/json",
+        ))
+    };
+
+    // Root replace with mismatched kind -> 422 Invalid; stored data untouched.
+    let (c, err) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"NoSuchKind","metadata":{"name":"jp"}}}]"#,
+    );
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v1", "{cur}");
+
+    // Root replace with mismatched apiVersion -> 422 Invalid; stored data untouched.
+    let (c, err) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"apps/v1","kind":"ConfigMap","metadata":{"name":"jp"}}}]"#,
+    );
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+
+    // Root replace with JSON array `[]` -> 422 Invalid (not 400); stored data untouched.
+    let (c, err) = json_patch(br#"[{"op":"replace","path":"","value":[]}]"#);
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v1", "{cur}");
+
+    // Patched field with wrong JSON type -> 422 Invalid (matching upstream patch.go:349).
+    let (c, err) = json_patch(br#"[{"op":"replace","path":"/data","value":123}]"#);
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+
+    // Malformed patch syntax itself stays 400 BadRequest.
+    let (c, err) = json_patch(b"{bad");
+    assert_eq!(c, 400, "{err}");
+    assert_eq!(err["reason"], "BadRequest", "{err}");
+
+    // Valid root replace with matching GVK -> 200 OK, retains original metadata.uid.
+    let (c, replaced) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"k":"v2"}}}]"#,
+    );
+    assert_eq!(c, 200, "{replaced}");
+    assert_eq!(replaced["data"]["k"], "v2", "{replaced}");
+    assert_eq!(replaced["metadata"]["uid"], orig_uid, "{replaced}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v2", "{cur}");
+    assert_eq!(cur["metadata"]["uid"], orig_uid, "{cur}");
+}
+
+#[test]
+fn patch_api_version_missing_empty_or_null_returns_400() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "av-check"}, "data": {"k": "orig"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/av-check");
+    let patch_with = |ct: &str, body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            ct,
+            "application/json",
+        ))
+    };
+
+    // JSON-patch root replacement with missing, empty, or null apiVersion -> 400 BadRequest.
+    let jp_cases: &[(&str, &[u8])] = &[
+        (
+            "missing",
+            br#"[{"op":"replace","path":"","value":{"kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+        (
+            "empty",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"","kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+        (
+            "null",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":null,"kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+    ];
+    for (label, body) in jp_cases {
+        let (c, err) = patch_with("application/json-patch+json", body);
+        assert_eq!(c, 400, "json-patch apiVersion={label}: {err}");
+        assert_eq!(
+            err["reason"], "BadRequest",
+            "json-patch apiVersion={label}: {err}"
+        );
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(
+            cur["data"]["k"], "orig",
+            "apiVersion={label} must not mutate: {cur}"
+        );
+    }
+
+    // Merge-patch clearing or emptying apiVersion -> 400 BadRequest, stored data untouched.
+    let mp_cases: &[(&str, &[u8])] = &[
+        ("empty", br#"{"apiVersion":"","data":{"k":"overwritten"}}"#),
+        ("null", br#"{"apiVersion":null,"data":{"k":"overwritten"}}"#),
+    ];
+    for (label, body) in mp_cases {
+        let (c, err) = patch_with("application/merge-patch+json", body);
+        assert_eq!(c, 400, "merge-patch apiVersion={label}: {err}");
+        assert_eq!(
+            err["reason"], "BadRequest",
+            "merge-patch apiVersion={label}: {err}"
+        );
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(
+            cur["data"]["k"], "orig",
+            "merge apiVersion={label} must not mutate: {cur}"
+        );
+    }
+}
+
+#[test]
+fn patch_kind_missing_empty_null_succeeds_and_mismatched_returns_422() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "kind-check"}, "data": {"k": "v0"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/kind-check");
+    let patch_with = |ct: &str, body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            ct,
+            "application/json",
+        ))
+    };
+
+    // Missing, empty, or null kind with valid apiVersion -> 200 OK with canonical kind.
+    let ok_cases: &[(&str, &str, &[u8], &str)] = &[
+        (
+            "jp-missing",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","metadata":{"name":"kind-check"},"data":{"k":"v1"}}}]"#,
+            "v1",
+        ),
+        (
+            "jp-empty",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"","metadata":{"name":"kind-check"},"data":{"k":"v2"}}}]"#,
+            "v2",
+        ),
+        (
+            "jp-null",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":null,"metadata":{"name":"kind-check"},"data":{"k":"v3"}}}]"#,
+            "v3",
+        ),
+        (
+            "mp-null",
+            "application/merge-patch+json",
+            br#"{"kind":null,"data":{"k":"v4"}}"#,
+            "v4",
+        ),
+    ];
+    for (label, ct, body, want) in ok_cases {
+        let (c, out) = patch_with(ct, body);
+        assert_eq!(c, 200, "{label}: {out}");
+        assert_eq!(out["apiVersion"], "v1", "{label}: {out}");
+        assert_eq!(out["kind"], "ConfigMap", "{label}: {out}");
+        assert_eq!(out["data"]["k"], *want, "{label}: {out}");
+    }
+
+    // Mismatched non-empty kind -> 422 Invalid (even if apiVersion is omitted), stored data untouched.
+    let bad_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "jp-mismatch",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"Secret","metadata":{"name":"kind-check"},"data":{"k":"bad"}}}]"#,
+        ),
+        (
+            "jp-mismatch-no-av",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"kind":"NoSuchKind","metadata":{"name":"kind-check"},"data":{"k":"bad"}}}]"#,
+        ),
+        (
+            "mp-mismatch",
+            "application/merge-patch+json",
+            br#"{"kind":"NoSuchKind","data":{"k":"bad"}}"#,
+        ),
+    ];
+    for (label, ct, body) in bad_cases {
+        let (c, err) = patch_with(ct, body);
+        assert_eq!(c, 422, "{label}: {err}");
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(cur["data"]["k"], "v4", "{label} must not mutate: {cur}");
+    }
+}
+
+#[test]
+fn patch_decode_errors_do_not_disclose_stored_secret_or_configmap_data() {
+    let a = api();
+    let secrets = "/api/v1/namespaces/ns/secrets";
+    let secret_b64 = "c3VwZXItc2VjcmV0LXRva2VuLXZhbHVl";
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        secrets,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "creds"},
+            "data": {"db_password_key": secret_b64}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let secret_path = format!("{secrets}/creds");
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "smp-bad-labels",
+            "application/strategic-merge-patch+json",
+            br#"{"metadata":{"labels":123}}"#,
+        ),
+        (
+            "merge-bad-labels",
+            "application/merge-patch+json",
+            br#"{"metadata":{"labels":123}}"#,
+        ),
+        (
+            "json-bad-labels",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/metadata/labels","value":123}]"#,
+        ),
+        (
+            "json-bad-kind",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"}]"#,
+        ),
+    ];
+    for (label, ct, body) in cases {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &secret_path,
+            body,
+            ct,
+            "application/json",
+        ));
+        assert_eq!(c, 422, "{label}: {err}");
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains("db_password_key") && !raw_err.contains(secret_b64),
+            "{label} leaked stored Secret data in 422 response: {raw_err}"
+        );
+    }
+
+    // Same guarantee for ConfigMap unrelated stored data.
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cm-private"},
+            "data": {"private_cm_key": "private-cm-sentinel"}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let cm_path = format!("{CMS}/cm-private");
+    for (label, ct, body) in cases {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &cm_path,
+            body,
+            ct,
+            "application/json",
+        ));
+        assert_eq!(c, 422, "{label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains("private_cm_key") && !raw_err.contains("private-cm-sentinel"),
+            "{label} leaked stored ConfigMap data in 422 response: {raw_err}"
+        );
+    }
+}
+
+#[test]
+fn strategic_merge_patch_accepts_mismatched_type_meta_and_returns_canonical() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "smp-tm"}, "data": {"k": "v1"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/smp-tm");
+
+    let (c, out) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &path,
+        br#"{"apiVersion":"apps/v1","kind":"Deployment","data":{"k":"v2"}}"#,
+        "application/strategic-merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "SMP with mismatched GVK should succeed: {out}");
+    assert_eq!(out["apiVersion"], "v1", "{out}");
+    assert_eq!(out["kind"], "ConfigMap", "{out}");
+    assert_eq!(out["data"]["k"], "v2", "{out}");
+
+    // Stored object has canonical TypeMeta and updated data.
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["apiVersion"], "v1", "{cur}");
+    assert_eq!(cur["kind"], "ConfigMap", "{cur}");
+    assert_eq!(cur["data"]["k"], "v2", "{cur}");
+}
+
+#[test]
+fn patch_cleared_api_version_strict_returns_422_and_default_returns_400() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cm-av-strict"},
+            "data": {"secret_key": "cm-strict-sentinel"}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/cm-av-strict");
+    let mp = "application/merge-patch+json";
+    let clear_av = br#"{"apiVersion":null,"data":{"k":"overwritten"}}"#;
+
+    // Default (Warn) and Ignore validation return 400 BadRequest.
+    for target in [path.as_str(), &format!("{path}?fieldValidation=Ignore")] {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            target,
+            clear_av,
+            mp,
+            "application/json",
+        ));
+        assert_eq!(c, 400, "target={target}: {err}");
+        assert_eq!(err["reason"], "BadRequest", "target={target}: {err}");
+    }
+
+    // fieldValidation=Strict returns 422 Invalid citing only submitted patch bytes (no stored leak).
+    let (c, err) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{path}?fieldValidation=Strict"),
+        clear_av,
+        mp,
+        "application/json",
+    ));
+    assert_eq!(c, 422, "Strict cleared apiVersion expected 422: {err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let raw_err = err.to_string();
+    assert!(
+        !raw_err.contains("cm-strict-sentinel") && !raw_err.contains("secret_key"),
+        "Strict cleared apiVersion leaked stored ConfigMap data: {raw_err}"
+    );
+
+    // Stored ConfigMap remains intact.
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["secret_key"], "cm-strict-sentinel", "{cur}");
+    assert!(cur["data"].get("k").is_none(), "{cur}");
+
+    // Built-in Deployment /scale JSON patch root replace with omitted apiVersion is
+    // rejected: 400 BadRequest under Ignore/Warn and 422 Invalid under Strict.
+    let deps = "/apis/apps/v1/namespaces/ns/deployments";
+    let (c, dep) = req(
+        &a,
+        Method::Post,
+        deps,
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "dep-scale-av"},
+            "spec": {
+                "replicas": 2,
+                "selector": {"matchLabels": {"app": "dep-scale-av"}},
+                "template": {
+                    "metadata": {"labels": {"app": "dep-scale-av"}},
+                    "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+                }
+            }
+        }),
+    );
+    assert_eq!(c, 201, "{dep}");
+    let scale_path = format!("{deps}/dep-scale-av/scale");
+    let scale_omit_av = br#"[{"op":"replace","path":"","value":{"kind":"Scale","metadata":{"name":"dep-scale-av"},"spec":{"replicas":4}}}]"#;
+    for (label, target, want_code, want_reason) in [
+        (
+            "Ignore",
+            format!("{scale_path}?fieldValidation=Ignore"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "Warn",
+            format!("{scale_path}?fieldValidation=Warn"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "Strict",
+            format!("{scale_path}?fieldValidation=Strict"),
+            422,
+            "Invalid",
+        ),
+    ] {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &target,
+            scale_omit_av,
+            "application/json-patch+json",
+            "application/json",
+        ));
+        assert_eq!(
+            c, want_code,
+            "Deployment /scale missing apiVersion ({label}) expected {want_code}: {err}"
+        );
+        assert_eq!(
+            err["reason"], want_reason,
+            "Deployment /scale missing apiVersion ({label}): {err}"
+        );
+    }
+    let (c, cur_scale) = req(&a, Method::Get, &scale_path, Value::Null);
+    assert_eq!(c, 200, "{cur_scale}");
+    assert_eq!(cur_scale["spec"]["replicas"], 2, "{cur_scale}");
+}
+
+#[test]
+fn event_core_v1_patch_accepts_events_k8s_io_v1_root_replace() {
+    let a = api();
+    let core_events = "/api/v1/namespaces/ns/events";
+    let v1_events = "/apis/events.k8s.io/v1/namespaces/ns/events";
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        core_events,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ev-convert", "namespace": "ns"},
+            "involvedObject": {"kind": "Pod", "name": "p1", "namespace": "ns"},
+            "reason": "Started",
+            "message": "initial core message",
+            "type": "Normal",
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingComponent": "my-ctrl",
+            "reportingInstance": "my-inst",
+            "action": "Start"
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+
+    // Root replace with events.k8s.io/v1 Event at core v1 endpoint -> 200 OK in core v1 form.
+    let (c, out) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{core_events}/ev-convert"),
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"ev-convert","namespace":"ns"},"regarding":{"kind":"Pod","name":"p1","namespace":"ns"},"reason":"Started","note":"updated via events.k8s.io/v1","type":"Normal","eventTime":"2026-01-01T00:00:00.000000Z","reportingController":"my-ctrl","reportingInstance":"my-inst","action":"Start"}}]"#,
+        "application/json-patch+json",
+        "application/json",
+    ));
+    assert_eq!(
+        c, 200,
+        "events.k8s.io/v1 root replace at core v1 endpoint expected 200: {out}"
+    );
+    assert_eq!(out["apiVersion"], "v1", "{out}");
+    assert_eq!(out["kind"], "Event", "{out}");
+    assert_eq!(out["message"], "updated via events.k8s.io/v1", "{out}");
+    assert_eq!(out["involvedObject"]["name"], "p1", "{out}");
+    assert_eq!(out["reportingComponent"], "my-ctrl", "{out}");
+
+    let (c, got) = req(
+        &a,
+        Method::Get,
+        &format!("{core_events}/ev-convert"),
+        Value::Null,
+    );
+    assert_eq!(c, 200);
+    assert_eq!(got["message"], "updated via events.k8s.io/v1", "{got}");
+
+    // Reverse: core v1 Event root replace at events.k8s.io/v1 endpoint (updating series) -> 200 OK.
+    let (c, out_v1) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{v1_events}/ev-convert"),
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-convert","namespace":"ns"},"involvedObject":{"kind":"Pod","name":"p1","namespace":"ns"},"reason":"Started","message":"updated via events.k8s.io/v1","type":"Normal","eventTime":"2026-01-01T00:00:00.000000Z","reportingComponent":"my-ctrl","reportingInstance":"my-inst","action":"Start","series":{"count":2,"lastObservedTime":"2026-01-01T00:01:00.000000Z"}}}]"#,
+        "application/json-patch+json",
+        "application/json",
+    ));
+    assert_eq!(
+        c, 200,
+        "core v1 root replace at events.k8s.io/v1 endpoint expected 200: {out_v1}"
+    );
+    assert_eq!(out_v1["apiVersion"], "events.k8s.io/v1", "{out_v1}");
+    assert_eq!(out_v1["kind"], "Event", "{out_v1}");
+    assert_eq!(out_v1["note"], "updated via events.k8s.io/v1", "{out_v1}");
+    assert_eq!(out_v1["series"]["count"], 2, "{out_v1}");
+}
+
+#[test]
+fn patch_copy_from_stored_secret_never_leaks_in_422_status() {
+    let a = api();
+    let secrets = "/api/v1/namespaces/ns/secrets";
+    let sentinel_b64 = "c2VudGluZWwtc2VjcmV0LWNvcHktcjQ=";
+    let sentinel_key = "secret";
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        secrets,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "creds-copy"},
+            "data": {sentinel_key: sentinel_b64, "sentinel_key_name_r4": sentinel_b64}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let secret_path = format!("{secrets}/creds-copy");
+    let jp = "application/json-patch+json";
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "copy-into-kind",
+            &secret_path,
+            br#"[{"op":"copy","from":"/data/secret","path":"/kind"}]"#,
+        ),
+        (
+            "copy-into-apiVersion",
+            &secret_path,
+            br#"[{"op":"copy","from":"/data/secret","path":"/apiVersion"}]"#,
+        ),
+        (
+            "copy-into-bad-labels-type",
+            &secret_path,
+            br#"[{"op":"copy","from":"/data/secret","path":"/metadata/labels"}]"#,
+        ),
+        (
+            "copy-into-bad-timestamp",
+            &secret_path,
+            br#"[{"op":"copy","from":"/data/secret","path":"/metadata/creationTimestamp"}]"#,
+        ),
+        (
+            "copy-data-into-metadata-strict",
+            &format!("{secret_path}?fieldValidation=Strict"),
+            br#"[{"op":"copy","from":"/data","path":"/metadata"}]"#,
+        ),
+    ];
+    for (label, target, body) in cases {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            target,
+            body,
+            jp,
+            "application/json",
+        ));
+        assert_eq!(c, 422, "{label} expected 422 Invalid, got {c}: {err}");
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains(sentinel_b64) && !raw_err.contains("sentinel_key_name_r4"),
+            "{label} leaked stored Secret value/key in 422 Status: {raw_err}"
+        );
+    }
+}
+
+#[test]
 fn negotiation_tables_partials_and_protobuf() {
     let a = api();
     assert_eq!(req(&a, Method::Post, CMS, cm("a", "fe")).0, 201);
