@@ -1991,12 +1991,6 @@
     "resource.k8s.io/v1/resourceslices",
     "storagemigration.k8s.io/v1/storageversionmigrations",
     "storagemigration.k8s.io/v1/storageversionmigrations/status",
-    "v1/nodes/proxy",
-    "v1/pods/attach",
-    "v1/pods/exec",
-    "v1/pods/portforward",
-    "v1/pods/proxy",
-    "v1/pods/resize",
-    "v1/services/proxy"
+    "v1/pods/resize"
   ]
 }

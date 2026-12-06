@@ -166,6 +166,12 @@ pub struct Opts {
     pub isolation: &'static str,
     pub extra_rt: Vec<String>,
     pub cgroup: bool,
+    /// Always run the anchor compiled into this test binary (the current
+    /// `rustkube-anchor` source), never a `rustkube-anchor` binary that happens
+    /// to sit next to `rustkube-rt`: `cargo test -p rustkube-rt` does not
+    /// rebuild that sibling, so it can predate the anchor protocol a test
+    /// exercises (e.g. the 4-fd `Store` parking a container's stdin writer).
+    pub in_tree_anchor: bool,
 }
 
 /// anchor + rt under test.
@@ -225,7 +231,8 @@ impl Stack {
         let real_anchor = explicit_anchor
             .clone()
             .unwrap_or_else(|| rt.with_file_name("rustkube-anchor"));
-        let use_real_anchor = explicit_anchor.is_some() || real_anchor.exists();
+        let use_real_anchor =
+            !o.in_tree_anchor && (explicit_anchor.is_some() || real_anchor.exists());
         let (mut cmd, anchor_bin) = if use_real_anchor {
             (
                 Command::new(&real_anchor),

@@ -27,7 +27,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
@@ -73,6 +73,19 @@ pub enum Phase {
     Done,
 }
 
+/// One attach output reader: either separate `[stdout, stderr]` pipes
+/// (`Request::AttachStreams`) or a single merged pipe carrying both streams
+/// (legacy `Request::Attach`, preserving upgrade compatibility for older
+/// single-FD clients).
+#[derive(Debug)]
+pub(crate) enum AttachTarget {
+    /// Separate `[stdout, stderr]` write ends (`None` once that stream's reader
+    /// closed its end).
+    Split([Option<OwnedFd>; 2]),
+    /// Single merged write end receiving both stdout and stderr.
+    Merged(OwnedFd),
+}
+
 /// Runtime handles of a started container.
 #[derive(Debug)]
 pub struct Live {
@@ -82,11 +95,28 @@ pub struct Live {
     pub(crate) pidfd: OwnedFd,
     pub(crate) streams: [Option<OwnedFd>; 2],
     pub(crate) splitters: [LineSplitter; 2],
+    /// Write end of the container's stdin pipe (`Some` for `stdin: true`
+    /// containers while still open; taken by the first stdin attach when
+    /// `stdin_once` is set, else cloned per attach and held open until exit).
+    pub(crate) stdin: Option<OwnedFd>,
+    pub(crate) stdin_once: bool,
+    /// The container's spec says `stdin: true` (for a `tty` container the
+    /// input path is the pty master, so this gates attach input there).
+    pub(crate) stdin_allowed: bool,
+    /// R3 P1-4: the anchor parks a dup of [`Self::stdin`] (4-fd `Store`), so
+    /// an rt restart re-adopts the open stdin instead of delivering EOF; it
+    /// must be told (`CloseStdin`) when `stdinOnce` hands the last rt-side
+    /// writer to an attach session.
+    pub(crate) anchor_stdin: bool,
+    /// R3 P1-5: the payload runs on a pty; `streams[0]` is its master
+    /// (`stdout` + `stderr`, logged as `stdout`), `streams[1]` is at EOF.
+    pub(crate) tty: bool,
     pub(crate) log: Option<CriLog>,
     pub(crate) log_errors: u32,
     pub(crate) prior_log_error: bool,
     pub(crate) log_error_reported: bool,
-    pub(crate) attach: Vec<OwnedFd>,
+    /// Attach readers (split or legacy merged pipe write ends).
+    pub(crate) attach: Vec<AttachTarget>,
     pub(crate) phase: Phase,
     pub(crate) anchor_status: Option<i32>,
     pub(crate) oom_kills: u64,
@@ -139,6 +169,70 @@ impl Live {
     #[must_use]
     pub fn logs_drained(&self) -> bool {
         self.phase == Phase::Done && self.streams.iter().all(Option::is_none)
+    }
+
+    /// Reclaims any attach pipe write end whose reader has already closed
+    /// (`POLLERR`/`POLLHUP`/`POLLNVAL`) via a single zero-timeout `poll(2)`,
+    /// independently of whether the container is producing output. Sessions
+    /// with no remaining open output pipe are removed.
+    pub(crate) fn prune_dead_attach(&mut self) {
+        if self.attach.is_empty() {
+            return;
+        }
+        use rustix::event::{PollFd, PollFlags};
+        let closed = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
+        let zero = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut dead: Vec<bool> = Vec::with_capacity(self.attach.len() * 2);
+        {
+            let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(self.attach.len() * 2);
+            for target in &self.attach {
+                match target {
+                    AttachTarget::Split(pair) => {
+                        for fd in pair.iter().flatten() {
+                            pfds.push(PollFd::new(fd, PollFlags::empty()));
+                        }
+                    }
+                    AttachTarget::Merged(fd) => {
+                        pfds.push(PollFd::new(fd, PollFlags::empty()));
+                    }
+                }
+            }
+            if pfds.is_empty() {
+                self.attach.clear();
+                return;
+            }
+            loop {
+                match rustix::event::poll(&mut pfds, Some(&zero)) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+            dead.extend(pfds.iter().map(|p| p.revents().intersects(closed)));
+        }
+        let mut idx = 0usize;
+        self.attach.retain_mut(|target| match target {
+            AttachTarget::Split(pair) => {
+                for slot in pair.iter_mut() {
+                    if slot.is_some() {
+                        let is_dead = dead.get(idx).copied().unwrap_or(false);
+                        idx += 1;
+                        if is_dead {
+                            *slot = None;
+                        }
+                    }
+                }
+                pair.iter().any(Option::is_some)
+            }
+            AttachTarget::Merged(_) => {
+                let is_dead = dead.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                !is_dead
+            }
+        });
     }
 }
 
@@ -268,7 +362,8 @@ pub fn launch_spec(
         } else {
             Vec::new()
         },
-        tty: false,
+        stdin: spec.stdin,
+        tty: spec.tty,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
     }
@@ -302,11 +397,13 @@ impl Rt {
     ///
     /// # Errors
     /// `fcntl`/`epoll_ctl` failure.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt(
         &mut self,
         id: ContainerId,
         pid: i32,
         fds: [OwnedFd; 3],
+        stdin: Option<OwnedFd>,
         anchor_status: Option<i32>,
         prior_log_error: bool,
         recovered: bool,
@@ -316,6 +413,9 @@ impl Rt {
         set_nonblocking(&err)?;
         let rec = self.journal.state().containers.get(&id);
         let pod = rec.and_then(|r| r.spec.pod_uid.clone());
+        let stdin_once = rec.is_some_and(|r| r.spec.stdin_once);
+        let stdin_allowed = rec.is_some_and(|r| r.spec.stdin);
+        let tty = rec.is_some_and(|r| r.spec.tty);
         let log_path = rec.and_then(|r| {
             if r.spec.log_path.is_empty() {
                 pod.as_ref().and_then(|p| self.default_log_path(p, &id))
@@ -369,6 +469,11 @@ impl Rt {
                 pidfd,
                 streams: [Some(out), Some(err)],
                 splitters: [LineSplitter::default(), LineSplitter::default()],
+                stdin,
+                stdin_once,
+                stdin_allowed,
+                anchor_stdin: false,
+                tty,
                 log,
                 log_errors,
                 prior_log_error,
@@ -448,6 +553,7 @@ impl Rt {
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             let _ = epoll::delete(ep, &l.pidfd);
             l.phase = Phase::Done;
+            l.stdin = None;
         }
     }
 
@@ -533,6 +639,7 @@ impl Rt {
         if let Some(l) = self.slot_mut(i) {
             l.phase = Phase::Done;
             l.stop_deadline = None;
+            l.stdin = None;
         }
         emit!(
             "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} waited_us={}",
@@ -581,9 +688,31 @@ impl Rt {
         } else {
             let data = self.buf.get(..n).unwrap_or_default();
             sp.feed(&mut self.logbuf, now, stream_kind(k), data);
-            // Attach readers get raw bytes; a full or closed pipe detaches the reader.
-            l.attach
-                .retain(|w| matches!(rustix::io::write(w, data), Ok(m) if m == data.len()));
+            // Reclaim any disconnected readers (including on the opposite,
+            // silent stream) before forwarding raw bytes.
+            l.prune_dead_attach();
+            // Attach readers get the raw bytes on the pipe of the same stream
+            // (split) or on their single merged pipe (legacy). A reader that
+            // fell behind (full pipe) is detached; a split reader that closed
+            // only this stream's end keeps receiving the other stream.
+            l.attach.retain_mut(|target| match target {
+                AttachTarget::Split(pair) => {
+                    let Some(slot) = pair.get_mut(k) else {
+                        return false;
+                    };
+                    if let Some(w) = slot.as_ref() {
+                        match rustix::io::write(w, data) {
+                            Ok(m) if m == data.len() => {}
+                            Err(rustix::io::Errno::PIPE) => *slot = None,
+                            _ => return false,
+                        }
+                    }
+                    pair.iter().any(Option::is_some)
+                }
+                AttachTarget::Merged(w) => {
+                    matches!(rustix::io::write(w, data), Ok(m) if m == data.len())
+                }
+            });
         }
         self.write_log(i, now);
     }
@@ -952,25 +1081,53 @@ impl Rt {
     /// Answers are matched on the `(id, pid)` incarnation: a late `StoreAck` /
     /// `StoreRejected` for an earlier incarnation of a reused id (whose `Store` timed
     /// out) can never be taken for this one.
-    fn store(&mut self, id: ContainerId, pid: i32, fds3: &[OwnedFd; 3]) -> io::Result<Option<i32>> {
+    ///
+    /// R3 P1-4: with `stdin` (the container's open stdin writer) the anchor
+    /// is asked to park it as a 4th fd so an rt restart can re-adopt it;
+    /// an older anchor refuses 4 fds (`BAD_FDS`, fds closed, nothing
+    /// parked) and the `Store` is retried with the 3 classic fds. Returns
+    /// `(early_status, anchor_parked_stdin)`.
+    fn store(
+        &mut self,
+        id: ContainerId,
+        pid: i32,
+        fds3: &[OwnedFd; 3],
+        stdin: Option<&OwnedFd>,
+    ) -> io::Result<(Option<i32>, bool)> {
         let b = [fds3[0].as_fd(), fds3[1].as_fd(), fds3[2].as_fd()];
-        self.anchor_send_sync(&Msg::for_id(Op::Store, id, pid), &b, rt::ANCHOR_TIMEOUT)?;
+        if let Some(w) = stdin {
+            let b4 = [b[0], b[1], b[2], w.as_fd()];
+            match self.store_fds(id, pid, &b4)? {
+                Ok(status) => return Ok((status, true)),
+                Err((wire::reject::BAD_FDS, _)) => {
+                    emit!(
+                        "RK rt anchor_stdin_unparked id={id} pid={pid} reason=anchor_predates_4fd_store"
+                    );
+                }
+                Err((why, cap)) => return Err(store_rejected(why, cap)),
+            }
+        }
+        match self.store_fds(id, pid, &b)? {
+            Ok(status) => Ok((status, false)),
+            Err((why, cap)) => Err(store_rejected(why, cap)),
+        }
+    }
+
+    /// One `Store` round trip: `Ok(Ok(early_status))` on `StoreAck`,
+    /// `Ok(Err((reason, capacity)))` on `StoreRejected`.
+    fn store_fds(
+        &mut self,
+        id: ContainerId,
+        pid: i32,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<Result<Option<i32>, (u32, u32)>> {
+        self.anchor_send_sync(&Msg::for_id(Op::Store, id, pid), fds, rt::ANCHOR_TIMEOUT)?;
         loop {
             let (m, _) = self.anchor_recv(rt::ANCHOR_TIMEOUT)?;
             let ours = store_answer_matches(&m, id, pid);
             match m.op {
-                Op::StoreAck if ours => return Ok(m.status),
-                Op::StoreRejected if ours => {
-                    let why = match m.aux {
-                        wire::reject::TABLE_FULL => "table_full",
-                        wire::reject::BAD_FDS => "bad_fds",
-                        _ => "unknown",
-                    };
-                    return Err(io::Error::other(format!(
-                        "anchor rejected store: {why} (capacity {})",
-                        m.aux2
-                    )));
-                }
+                Op::StoreAck if ours => return Ok(Ok(m.status)),
+                Op::StoreRejected if ours => return Ok(Err((m.aux, m.aux2))),
                 Op::Reaped => self.note_reaped(&m),
                 _ => {}
             }
@@ -1170,12 +1327,24 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
-        let Some(fds3) = fds.take3() else {
-            Self::abort_launcher(ours, child);
-            self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
-            return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
+        // A `tty` payload's stdin is its pty slave: the launcher hands back
+        // `[pidfd, master, stderr_r(EOF)]` and attach input goes to the master.
+        let (fds3, stdin_w) = if spec.stdin && !spec.tty {
+            let Some([p, o, e, i]) = fds.take4() else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "launched_without_stdin_fds");
+                return Err(api_err(ErrorCode::Internal, "launcher sent incomplete fds"));
+            };
+            ([p, o, e], Some(i))
+        } else {
+            let Some(fds3) = fds.take3() else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
+                return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
+            };
+            (fds3, None)
         };
-        let early = match self.store(id, msg.pid, &fds3) {
+        let (early, anchor_stdin) = match self.store(id, msg.pid, &fds3, stdin_w.as_ref()) {
             Ok(st) => st,
             Err(e) => {
                 Self::abort_launcher(ours, child);
@@ -1189,7 +1358,7 @@ impl Rt {
                 ));
             }
         };
-        let i = match self.adopt(id, msg.pid, fds3, early, false, false) {
+        let i = match self.adopt(id, msg.pid, fds3, stdin_w, early, false, false) {
             Ok(i) => i,
             Err(e) => {
                 Self::abort_launcher(ours, child);
@@ -1198,6 +1367,9 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("adopt: {e}")));
             }
         };
+        if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            l.anchor_stdin = anchor_stdin;
+        }
         if let Err(e) = self.append(EventKind::ContainerStarted { id, pid: msg.pid }) {
             // Never committed: the launcher kills the payload; the adopted slot observes
             // that exit (journaled once the journal accepts writes) and drains.
@@ -1306,15 +1478,17 @@ impl Rt {
         Ok((msg.pid, fds))
     }
 
-    /// `Attach`: a pipe read end that receives the container's raw output from now on.
+    /// Legacy `Attach`: one merged pipe read end receiving both stdout and
+    /// stderr bytes from now on (for older single-FD clients).
     ///
     /// # Errors
     /// API error.
-    pub(crate) fn attach(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
+    pub(crate) fn attach_legacy(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
         let l = self
             .live_mut(id)
             .filter(|l| l.phase == Phase::Running)
             .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        l.prune_dead_attach();
         if l.attach.len() >= MAX_ATTACH {
             return Err(api_err(
                 ErrorCode::ResourceExhausted,
@@ -1324,8 +1498,101 @@ impl Rt {
         let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
             .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
         set_nonblocking(&w).map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
-        l.attach.push(w);
+        l.attach.push(AttachTarget::Merged(w));
         Ok(r)
+    }
+
+    /// `AttachStreams`: `[stdout_r, stderr_r]` (plus `stdin_w` as FD 2 when
+    /// `want_stdin` is set and the container has an open stdin pipe), and
+    /// `(fds, has_stdin, tty)`.
+    ///
+    /// R3 P1-5: for a `tty` container FD 2 is always a dup of the pty master
+    /// (`TIOCSWINSZ` resize; input only when `has_stdin` = the spec's
+    /// `stdin`), `stdout_r` carries the terminal output and `stderr_r` is at
+    /// EOF. A terminal is never "consumed": like containerd, `stdinOnce` does
+    /// not close a tty's input.
+    ///
+    /// R3 P1-4: when `stdinOnce` hands the last rt-side stdin writer to this
+    /// session, the anchor's parked dup is closed too (`CloseStdin`), so the
+    /// payload still sees EOF once the session ends.
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn attach_streams(
+        &mut self,
+        id: &ContainerId,
+        want_stdin: bool,
+    ) -> Result<(Vec<OwnedFd>, bool, bool), ApiErr> {
+        let internal = |e: io::Error| api_err(ErrorCode::Internal, e.to_string());
+        let pipe = || -> Result<(OwnedFd, OwnedFd), ApiErr> {
+            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+            set_nonblocking(&w).map_err(internal)?;
+            Ok((r, w))
+        };
+        let l = self
+            .live_mut(id)
+            .filter(|l| l.phase == Phase::Running)
+            .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        l.prune_dead_attach();
+        if l.attach.len() >= MAX_ATTACH {
+            return Err(api_err(
+                ErrorCode::ResourceExhausted,
+                "too many attach sessions",
+            ));
+        }
+        if l.tty {
+            let master = l
+                .streams
+                .first()
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    api_err(
+                        ErrorCode::FailedPrecondition,
+                        "container terminal already closed",
+                    )
+                })?
+                .try_clone()
+                .map_err(internal)?;
+            let (out_r, out_w) = pipe()?;
+            let (err_r, err_w) = pipe()?;
+            drop(err_w); // the payload's stderr is the terminal: EOF at once
+            l.attach.push(AttachTarget::Split([Some(out_w), None]));
+            return Ok((vec![out_r, err_r, master], l.stdin_allowed, true));
+        }
+        let (out_r, out_w) = pipe()?;
+        let (err_r, err_w) = pipe()?;
+        let mut close_parked = None;
+        let stdin_fd = if want_stdin {
+            if l.stdin_once {
+                let taken = l.stdin.take();
+                if taken.is_some() && l.anchor_stdin {
+                    l.anchor_stdin = false;
+                    close_parked = Some((l.id, l.pid));
+                }
+                taken
+            } else {
+                l.stdin
+                    .as_ref()
+                    .map(OwnedFd::try_clone)
+                    .transpose()
+                    .map_err(internal)?
+            }
+        } else {
+            None
+        };
+        l.attach
+            .push(AttachTarget::Split([Some(out_w), Some(err_w)]));
+        if let Some((cid, pid)) = close_parked {
+            // Queued, never dropped on EAGAIN: the parked writer must go.
+            self.anchor_send(Msg::for_id(Op::CloseStdin, cid, pid), None);
+        }
+        let has_stdin = stdin_fd.is_some();
+        let fds = match stdin_fd {
+            Some(fd) => vec![out_r, err_r, fd],
+            None => vec![out_r, err_r],
+        };
+        Ok((fds, has_stdin, false))
     }
 
     /// Satisfied waiters get their (deferred) responses.
@@ -1362,6 +1629,20 @@ impl Rt {
             .flatten()
             .any(|l| l.pod.as_ref() == Some(pod) && l.phase != Phase::Done)
     }
+}
+
+/// The error for a `StoreRejected{aux: why, aux2: capacity}` answer.
+#[cold]
+#[inline(never)]
+fn store_rejected(why: u32, capacity: u32) -> io::Error {
+    let why = match why {
+        wire::reject::TABLE_FULL => "table_full",
+        wire::reject::BAD_FDS => "bad_fds",
+        _ => "unknown",
+    };
+    io::Error::other(format!(
+        "anchor rejected store: {why} (capacity {capacity})"
+    ))
 }
 
 /// `true` iff an anchor `StoreAck`/`StoreRejected` answers *this* `(id, pid)`
@@ -1558,7 +1839,7 @@ mod tests {
                 .unwrap(),
         );
         let i = rt
-            .adopt(id, pid, [pidfd, out, err], None, false, true)
+            .adopt(id, pid, [pidfd, out, err], None, None, false, true)
             .unwrap();
         let l = rt.live(&id).unwrap();
         assert!(l.log_incomplete() && l.needs_log_persist());
@@ -2018,6 +2299,11 @@ mod tests {
             pidfd: pid_r,
             streams: [Some(r0), Some(r1)],
             splitters: [LineSplitter::default(), LineSplitter::default()],
+            stdin: None,
+            stdin_once: false,
+            stdin_allowed: false,
+            anchor_stdin: false,
+            tty: false,
             log: None,
             attach: Vec::new(),
             leaf: None,

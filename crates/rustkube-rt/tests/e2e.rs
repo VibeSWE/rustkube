@@ -51,6 +51,7 @@ fn stack(tag: &str, extra: &[&str]) -> Stack {
             isolation: "full",
             extra_rt: extra.iter().map(|s| (*s).to_owned()).collect(),
             cgroup: true,
+            in_tree_anchor: false,
         },
     )
 }

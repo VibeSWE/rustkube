@@ -331,8 +331,11 @@ async fn bridge_exec(session: &Session, ws: ChannelSet, spdy: StreamProtocol, op
                     sent_status = true;
                     ChannelMsg::Status(status_json(spdy, payload))
                 }
-                ChannelMsg::Data(Channel::Stdout | Channel::Stderr, _)
-                | ChannelMsg::Close(Channel::Stdout | Channel::Stderr) => msg,
+                ChannelMsg::Data(Channel::Stdout | Channel::Stderr, _) => msg,
+                // Upstream `v5.channel.k8s.io` remotecommand has no server → client
+                // `[255, ch]` close signal (`client-go/tools/remotecommand/websocket.go`
+                // logs `"Unknown stream, discarding message" id=255`); SPDY stdout /
+                // stderr FINs are therefore not forwarded to the WebSocket side.
                 _ => continue,
             };
             if to_ws.send(msg).await.is_err() {
@@ -1621,5 +1624,129 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    /// Reads raw WebSocket frames from `peer` until `Close`, failing if any
+    /// binary frame carries channel `255` (`CLOSE_CHANNEL`).
+    async fn collect_ws_exec_no_255<R: AsyncRead + Unpin>(
+        peer: &mut R,
+        ws: &mut WsCodec,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut buf = BytesMut::new();
+        let (mut stdout, mut stderr, mut err_ch, mut closed) =
+            (Vec::new(), Vec::new(), Vec::new(), false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closed {
+                while let Some(msg) = ws.decode(&mut buf).unwrap() {
+                    match msg {
+                        Message::Binary(p) => {
+                            if let Some((&ch, body)) = p.split_first() {
+                                assert_ne!(
+                                    ch, CLOSE_CHANNEL,
+                                    "server must not emit channel 255 on v5 exec: {p:?}"
+                                );
+                                match ch {
+                                    1 => stdout.extend_from_slice(body),
+                                    2 => stderr.extend_from_slice(body),
+                                    3 => err_ch.extend_from_slice(body),
+                                    _ => panic!("unexpected exec channel {ch}: {p:?}"),
+                                }
+                            }
+                        }
+                        Message::Close(_) => closed = true,
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    let n = peer.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "EOF before Close");
+                }
+            }
+        })
+        .await
+        .expect("translated v5 exec did not close");
+        (stdout, stderr, err_ch)
+    }
+
+    /// Regression for upstream `client-go/tools/remotecommand/websocket.go`:
+    /// `v5.channel.k8s.io` exec/attach translation must honor client → server
+    /// `[255, 0]` stdin half-close, while NEVER emitting server → client
+    /// channel `255` frames when SPDY stdout/stderr streams FIN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_v5_translation_never_emits_channel_255_and_honors_stdin_close() {
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let (client_io, mut client_peer) = duplex(64 * 1024);
+        let (up_io, kubelet_io) = duplex(64 * 1024);
+        let kubelet = tokio::spawn(async move {
+            let (session, conn) = Session::new(kubelet_io, Role::Server, SessionConfig::default());
+            let driver = tokio::spawn(async move {
+                drop(conn.await);
+            });
+            let streams = ExecStreams::accept(&session, opts, StreamProtocol::V4)
+                .await
+                .unwrap();
+            let (wire, mut app) = ChannelSet::pair(QUEUE);
+            let serve = tokio::spawn(streams.serve(wire));
+            let mut stdin = Vec::new();
+            while let Some(msg) = app.rx.recv().await {
+                match msg {
+                    ChannelMsg::Data(Channel::Stdin, d) => stdin.extend_from_slice(&d),
+                    ChannelMsg::Close(Channel::Stdin) => break,
+                    _ => {}
+                }
+            }
+            for msg in [
+                ChannelMsg::Data(Channel::Stdout, Bytes::from(stdin)),
+                ChannelMsg::Data(Channel::Stdout, Bytes::from_static(b"out\n")),
+                ChannelMsg::Data(Channel::Stderr, Bytes::from_static(b"err\n")),
+                ChannelMsg::Status(status::exit_code(3)),
+            ] {
+                app.tx.send(msg).await.unwrap();
+            }
+            drop(app);
+            drop(serve.await);
+            drop(driver.await);
+        });
+        let (_stop_tx, stop) = no_stop();
+        let bridge = tokio::spawn(exec(
+            client_io,
+            up_io,
+            (StreamProtocol::V5, StreamProtocol::V4),
+            opts,
+            stop,
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+        ));
+        let mut ws = WsCodec::new(Role::Client, MAX_WS_MESSAGE);
+        let mut out = BytesMut::new();
+        ws.encode(&Message::Binary(Bytes::from_static(b"\x00hi\n")), &mut out);
+        ws.encode(
+            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL, 0])),
+            &mut out,
+        );
+        client_peer.write_all(&out).await.unwrap();
+        client_peer.flush().await.unwrap();
+
+        let (stdout, stderr, err_ch) = collect_ws_exec_no_255(&mut client_peer, &mut ws).await;
+        assert_eq!(stdout, b"hi\nout\n");
+        assert_eq!(stderr, b"err\n");
+        assert_eq!(
+            status::parse(&err_ch).unwrap(),
+            status::Outcome::ExitCode(3)
+        );
+        drop(client_peer);
+        tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("bridge did not finish")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), kubelet)
+            .await
+            .expect("kubelet did not finish")
+            .unwrap();
     }
 }

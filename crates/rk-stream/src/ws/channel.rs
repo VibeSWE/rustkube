@@ -153,8 +153,11 @@ impl ExecCodec {
     /// client writing stdout, a server writing resize), that the protocol lacks, or that
     /// is not enabled for this exchange (e.g. stdout on a server restricted with
     /// [`ExecCodec::with_options`] to `stdout: false`).
-    /// `Close` is a no-op before v5 (those protocols cannot half-close a channel), and a
-    /// `Status` is rendered as plain text — or omitted on success — before v4.
+    /// `Close` is a no-op before v5 (those protocols cannot half-close a channel) and on
+    /// the server side (upstream `v5.channel.k8s.io` remotecommand defines `[255, ch]`
+    /// client → server only; `client-go/tools/remotecommand/websocket.go` logs
+    /// `"Unknown stream, discarding message" id=255` if a server emits it). A `Status` is
+    /// rendered as plain text — or omitted on success — before v4.
     pub fn encode(&self, msg: &ChannelMsg, ws: &mut WsCodec, dst: &mut BytesMut) -> Result<()> {
         let outbound = |ch: Channel| {
             if self.is_inbound(ch) || !self.is_enabled(ch) {
@@ -190,7 +193,14 @@ impl ExecCodec {
             }
             ChannelMsg::Close(ch) => {
                 outbound(*ch)?;
-                if self.protocol.supports_close() {
+                // Upstream `v5.channel.k8s.io` remotecommand defines `[255, ch]`
+                // CLOSE strictly client → server (for stdin half-close; KEP-4006).
+                // `client-go/tools/remotecommand/websocket.go` does not register
+                // stream 255 in `readDemuxLoop` and logs `"Unknown stream,
+                // discarding message" id=255` to stderr if a server emits it;
+                // server → client completion is signaled by the final `Status` on
+                // channel 3 followed by the WebSocket Close frame.
+                if self.protocol.supports_close() && self.local == Role::Client {
                     ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, *ch as u8]], dst);
                 }
             }
@@ -1448,9 +1458,17 @@ mod tests {
             ChannelMsg::Data(Channel::Stdout, Bytes::from_static(b"out")),
             ChannelMsg::Data(Channel::Stderr, Bytes::from_static(b"err")),
             ChannelMsg::Status(crate::channel::status::exit_code(2)),
-            ChannelMsg::Close(Channel::Stdout),
         ] {
             assert_eq!(client_rx.decode(wire(&server, &msg)).unwrap(), Some(msg));
+        }
+        // Server → client Close on v5 must emit nothing on the wire (upstream
+        // `client-go/tools/remotecommand/websocket.go` only accepts `[255, ch]`
+        // client → server and logs `"Unknown stream, discarding message" id=255`).
+        for ch in [Channel::Stdout, Channel::Stderr, Channel::Error] {
+            assert!(
+                wire(&server, &ChannelMsg::Close(ch)).is_empty(),
+                "server must not emit v5 CLOSE frame for {ch:?}"
+            );
         }
         // Exact v5 CLOSE bytes: [255, 0].
         let close = wire(&client, &ChannelMsg::Close(Channel::Stdin));

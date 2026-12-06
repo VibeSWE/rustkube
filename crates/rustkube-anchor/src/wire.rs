@@ -9,17 +9,22 @@
 //! | op | direction | fds | meaning |
 //! |----|-----------|-----|---------|
 //! | `Launched` | launch → rt | pidfd, stdout, stderr (+ stdin for exec) | process started; launcher exits next |
-//! | `Store` | rt → anchor | pidfd, stdout, stderr | park these fds under `id` (always answered) |
+//! | `Store` | rt → anchor | pidfd, stdout, stderr (+ stdin writer) | park these fds under `id` (always answered) |
 //! | `StoreAck` | anchor → rt | – | parked (`aux` = slot, `status` = raw status if reaped *before* `Store`) |
 //! | `StoreRejected` | anchor → rt | – | not parked, fds closed (`aux` = [`reject`] reason) |
 //! | `Remove` | rt → anchor | – | container finished & logs drained; drop slot |
 //! | `LogError` | rt → anchor | – | a CRI log append failed; sticky, replayed as `Entry.flags` [`flags::LOG_ERROR`] |
 //! | `Hello` | rt → anchor | – | (re)connected: replay all slots |
-//! | `Entry` | anchor → rt | pidfd, stdout, stderr | one slot (+ anchor-reaped status) |
+//! | `Entry` | anchor → rt | pidfd, stdout, stderr (+ stdin writer) | one slot (+ anchor-reaped status) |
 //! | `End` | anchor → rt | – | replay done (`aux` = slots, `aux2` = capacity) |
 //! | `Sync`/`SyncAck` | rt ↔ anchor | – | barrier (`aux` = live slots, `aux2` = capacity) |
 //! | `Reaped` | anchor → rt | – | anchor reaped `id` (`status`), unsolicited |
 //! | `Watch` | rt → anchor | pidfd | reap-promptly hint for a non-container child (exec session) |
+//! | `CloseStdin` | rt → anchor | – | close the parked stdin writer of incarnation `(id, pid)` (`stdinOnce` consumed it) |
+//!
+//! `CloseStdin` is only ever sent to an anchor that accepted a 4-fd `Store`
+//! (an older anchor rejects 4 fds with [`reject::BAD_FDS`] and rt retries
+//! with 3), so a peer that predates the op never receives it.
 //!
 //! Layout (little endian): `[0..3] b"RKA"`, `[3] version` ([`VERSION`]), `[4] op`,
 //! `[5] flags`, `[6] has_status` (0/1), `[7] 0`, `[8..12] pid`, `[12..16] raw_status`
@@ -83,6 +88,8 @@ pub enum Op {
     LogError = 12,
     /// rt → anchor: watch this pidfd and reap its process promptly.
     Watch = 13,
+    /// rt → anchor: close the parked stdin writer of `(id, pid)`.
+    CloseStdin = 14,
 }
 
 impl Op {
@@ -103,6 +110,7 @@ impl Op {
             11 => Self::StoreRejected,
             12 => Self::LogError,
             13 => Self::Watch,
+            14 => Self::CloseStdin,
             _ => return None,
         })
     }
@@ -669,7 +677,7 @@ mod tests {
         use proptest::prelude::*;
 
         fn any_op() -> impl Strategy<Value = Op> {
-            (1u8..=13).prop_map(|b| Op::from_u8(b).unwrap())
+            (1u8..=14).prop_map(|b| Op::from_u8(b).unwrap())
         }
 
         proptest! {

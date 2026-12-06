@@ -76,7 +76,7 @@ impl AnchorConfig {
     }
 }
 
-/// Hard cap on `--max-slots` (3 fds per slot must fit the raised `RLIMIT_NOFILE`).
+/// Hard cap on `--max-slots` (up to 4 fds per slot must fit the raised `RLIMIT_NOFILE`).
 pub const MAX_SLOTS_LIMIT: usize = 16_384;
 /// Capacity of the `Watch` table (exec sessions awaiting prompt reaping).
 pub const MAX_WATCHES: usize = 64;
@@ -144,7 +144,7 @@ pub struct Anchor {
     reparent: Vec<(usize, u32, Instant)>,
 }
 
-/// Raises `RLIMIT_NOFILE` soft to hard (3 fds per container slot). Best effort.
+/// Raises `RLIMIT_NOFILE` soft to hard (up to 4 fds per container slot). Best effort.
 pub fn raise_nofile_limit() -> Option<u64> {
     use rustix::process::{Resource, getrlimit, setrlimit};
     let lim = getrlimit(Resource::Nofile);
@@ -588,6 +588,7 @@ impl Anchor {
                 }
             }
             Op::LogError => self.log_error(&msg),
+            Op::CloseStdin => self.close_stdin(&msg),
             Op::Watch => self.watch(&mut fds),
             Op::Hello => {
                 if let Some(c) = self.client.as_mut() {
@@ -620,6 +621,24 @@ impl Anchor {
             msg.id,
             msg.pid,
             u8::from(persisted)
+        );
+    }
+
+    /// Closes the parked stdin writer of exactly incarnation `(id, pid)`
+    /// (`stdinOnce`: the first attach took the only other writer, so the
+    /// payload must see EOF once that session ends — never kept open here).
+    fn close_stdin(&mut self, msg: &Msg) {
+        let closed = self
+            .table
+            .find_incarnation(&msg.id, msg.pid)
+            .and_then(|i| self.table.get_mut(i))
+            .and_then(|s| s.stdin.take())
+            .is_some();
+        emit!(
+            "RK anchor close_stdin id={} pid={} closed={}",
+            msg.id,
+            msg.pid,
+            u8::from(closed)
         );
     }
 
@@ -660,7 +679,14 @@ impl Anchor {
     /// Parks a container and always answers with `StoreAck` or `StoreRejected`
     /// (transactional, see the module docs).
     fn store(&mut self, msg: Msg, fds: &mut wire::Fds) {
-        let Some(fds3) = fds.take3() else {
+        // `[pidfd, stdout_r, stderr_r]`, optionally followed by the container's
+        // stdin writer (parked so an rt restart can re-adopt it).
+        let parked = if fds.count() == 4 {
+            fds.take4().map(|[p, o, e, i]| ([p, o, e], Some(i)))
+        } else {
+            fds.take3().map(|f| (f, None))
+        };
+        let Some((fds3, stdin)) = parked else {
             emit!(
                 "RK anchor store_rejected id={} reason=bad_fds fds={}",
                 msg.id,
@@ -689,6 +715,7 @@ impl Anchor {
             id: msg.id,
             pid: msg.pid,
             fds: fds3,
+            stdin,
             status,
             polled: false,
             log_error: false,
@@ -821,7 +848,13 @@ impl Anchor {
                     ..Msg::for_id(Op::Entry, slot.id, slot.pid)
                 };
                 let [a, b, d] = &slot.fds;
-                match wire::send(&c.fd, &msg, &[a.as_fd(), b.as_fd(), d.as_fd()]) {
+                let sent = match &slot.stdin {
+                    Some(i) => {
+                        wire::send(&c.fd, &msg, &[a.as_fd(), b.as_fd(), d.as_fd(), i.as_fd()])
+                    }
+                    None => wire::send(&c.fd, &msg, &[a.as_fd(), b.as_fd(), d.as_fd()]),
+                };
+                match sent {
                     Ok(()) => r.sent += 1,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         return ReplayOutcome::Blocked;
@@ -919,6 +952,7 @@ mod tests {
             id: id(name),
             pid,
             fds: [pipe_cloexec().0, pipe_cloexec().0, pipe_cloexec().0],
+            stdin: None,
             status: None,
             polled: false,
             log_error: false,
@@ -1361,6 +1395,59 @@ mod tests {
             "stale pid ignored"
         );
         assert_eq!(recv1(&peer).op, Op::End);
+    }
+
+    /// R3 P1-4: the optional 4th `Store` fd (the container's stdin writer) is
+    /// parked, replayed as the 4th `Entry` fd, and closed by `CloseStdin` for
+    /// exactly that incarnation (the payload's reader then sees EOF).
+    #[test]
+    fn stdin_writer_is_parked_replayed_and_closed() {
+        let (mut a, peer) = anchor_with_client(4, None);
+        let (mut fds, _w) = fds3();
+        let (in_r, in_w) = pipe_cloexec();
+        fds.0[3] = Some(in_w);
+        a.handle(Msg::for_id(Op::Store, id("c00"), 0), fds);
+        let ack = recv1(&peer);
+        assert_eq!(ack.op, Op::StoreAck);
+        let slot = usize::try_from(ack.aux).unwrap();
+        assert!(a.table.get(slot).unwrap().stdin.is_some());
+        a.handle(Msg::bare(Op::Hello), wire::Fds::default());
+        let (entry, mut efds) = wire::recv(&peer).unwrap().unwrap();
+        assert_eq!((entry.op, efds.count()), (Op::Entry, 4));
+        let replayed = efds.take4().unwrap();
+        assert_eq!(recv1(&peer).op, Op::End);
+        // A stale incarnation's `CloseStdin` is ignored.
+        a.handle(
+            Msg::for_id(Op::CloseStdin, id("c00"), 1),
+            wire::Fds::default(),
+        );
+        assert!(a.table.get(slot).unwrap().stdin.is_some());
+        a.handle(
+            Msg::for_id(Op::CloseStdin, id("c00"), 0),
+            wire::Fds::default(),
+        );
+        assert!(a.table.get(slot).unwrap().stdin.is_none());
+        // Once the replayed copy is closed too, the reader sees EOF: the anchor
+        // no longer holds a writer.
+        drop(replayed);
+        rustix::io::ioctl_fionbio(&in_r, true).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(rustix::io::read(&in_r, &mut b).unwrap(), 0);
+        // A plain 3-fd `Store` still parks no stdin and replays 3 fds.
+        let (fds, _w) = fds3();
+        a.handle(Msg::for_id(Op::Store, id("c01"), 0), fds);
+        assert_eq!(recv1(&peer).op, Op::StoreAck);
+        a.handle(Msg::bare(Op::Hello), wire::Fds::default());
+        let mut counts = Vec::new();
+        loop {
+            let (m, f) = wire::recv(&peer).unwrap().unwrap();
+            if m.op == Op::End {
+                break;
+            }
+            counts.push((m.id, f.count()));
+        }
+        counts.sort_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        assert_eq!(counts, [(id("c00"), 3), (id("c01"), 3)]);
     }
 
     /// `Remove` frees the slot (fds closed) and `Sync` reports the live count.

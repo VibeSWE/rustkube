@@ -231,6 +231,15 @@ impl rk_apiserver::Authorizer for RbacAuthz {
 struct TestBackend {
     log_root: PathBuf,
     calls: Arc<AtomicUsize>,
+    /// The pod UID each runtime call was addressed with.
+    uids: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl TestBackend {
+    fn record(&self, pod: &PodRef) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.uids.lock().unwrap().push(pod.uid.clone());
+    }
 }
 
 fn process(stdio: ProcessStdio, f: impl FnOnce() -> i32 + Send + 'static) -> ProcessIo {
@@ -336,10 +345,10 @@ fn pipes(
 impl StreamingBackend for TestBackend {
     fn exec<'a>(
         &'a self,
-        _target: &'a ContainerRef,
+        target: &'a ContainerRef,
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(&target.pod);
         Box::pin(async move { exec_process(req) })
     }
 
@@ -348,7 +357,7 @@ impl StreamingBackend for TestBackend {
         target: &'a ContainerRef,
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(&target.pod);
         let c = target.container.clone();
         Box::pin(async move {
             pipes(req, move |input| {
@@ -364,10 +373,10 @@ impl StreamingBackend for TestBackend {
 
     fn dial<'a>(
         &'a self,
-        _pod: &'a PodRef,
+        pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(pod);
         Box::pin(async move {
             let s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
             Ok(OwnedFd::from(s))
@@ -379,7 +388,7 @@ impl StreamingBackend for TestBackend {
         target: &ContainerRef,
         _previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(&target.pod);
         ConfinedLogTarget::cri(
             self.log_root.clone(),
             format!("{}_{}_uid-1", target.pod.namespace, target.pod.name),
@@ -674,6 +683,8 @@ struct Rig {
     kubelet_client: SignedCertificate,
     /// Kubelet runtime calls (exec, attach, dial, log_target).
     kubelet_calls: Arc<AtomicUsize>,
+    /// The pod UID each of those calls was addressed with.
+    kubelet_uids: Arc<Mutex<Vec<Option<String>>>>,
     /// TCP connections accepted in front of the kubelet.
     kubelet_accepts: Arc<AtomicUsize>,
     /// Storage point / range reads.
@@ -732,9 +743,11 @@ impl Rig {
             rk_authz::PrivilegedGroups::new(vec!["system:masters".to_owned()]),
         )));
         let calls = Arc::new(AtomicUsize::new(0));
+        let kubelet_uids = Arc::new(Mutex::new(Vec::new()));
         let backend = Arc::new(TestBackend {
             log_root: log_root.clone(),
             calls: Arc::clone(&calls),
+            uids: Arc::clone(&kubelet_uids),
         });
         let kubelet = KubeletServer::new(
             NODE,
@@ -835,6 +848,7 @@ impl Rig {
             kubelet_port,
             kubelet_client,
             kubelet_calls: calls,
+            kubelet_uids,
             kubelet_accepts,
             store_reads,
             connects,
@@ -1990,6 +2004,66 @@ async fn port_forward_over_websocket_and_spdy() {
         )
         .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+/// R1 P1-3: every kubelet request names the UID of the Pod object the API
+/// server resolved — `/exec|attach/{ns}/{pod}/{uid}/{c}`,
+/// `/portForward/{ns}/{pod}/{uid}` and `/containerLogs/…?podUID=` — so the
+/// kubelet can never serve a same-name previous Pod's sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kubelet_requests_name_the_resolved_pod_uid() {
+    let rig = Rig::start().await;
+    let pod = rig
+        .admin_json("GET", "/api/v1/namespaces/default/pods/web", &Value::Null)
+        .await;
+    let uid = pod["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!uid.is_empty());
+
+    rig.write_log("web", "app", &["uid-bound"]);
+    let (code, _, body) = rig
+        .call(
+            Some("log-reader"),
+            "GET",
+            "/api/v1/namespaces/default/pods/web/log",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let o = ws_exec(
+        &rig,
+        "streamer",
+        "/api/v1/namespaces/default/pods/web/exec?command=upper&command=0&stdin=true&stdout=true",
+        &stdin_then_close(b"uid"),
+    )
+    .await;
+    assert_eq!(o.status, status::Outcome::Success);
+    let o = ws_exec(
+        &rig,
+        "streamer",
+        "/api/v1/namespaces/default/pods/web/attach?stdout=true",
+        &[],
+    )
+    .await;
+    assert_eq!(o.status, status::Outcome::Success);
+    let (p1, p2) = (echo_server(b"P1:").await, echo_server(b"P2:").await);
+    let (got0, _) = ws_v5_port_forward(
+        &rig,
+        "/api/v1/namespaces/default/pods/web/portforward",
+        p1,
+        p2,
+        b"a",
+        b"b",
+    )
+    .await;
+    assert_eq!(got0, b"P1:a");
+
+    let seen = rig.kubelet_uids.lock().unwrap().clone();
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert!(
+        seen.iter().all(|u| u.as_deref() == Some(uid.as_str())),
+        "kubelet calls {seen:?} must all name pod uid {uid}"
+    );
 }
 
 // ---------------------------------------------------------------------------

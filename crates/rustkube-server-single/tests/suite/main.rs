@@ -11939,7 +11939,8 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
     let kc = handle.pki().admin_kubeconfig(handle.server_url());
     let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
 
-    // Discovery lists what is served: `pods/log`, and no other connect subresource.
+    // Discovery lists `pods/log` alongside the other connect subresources served
+    // by `rk-apiserver-node-proxy`.
     let (code, body) = raw_https_get(addr, "/api/v1", &ca, Some(admin)).await;
     assert_eq!(code, 200, "{body}");
     let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -11951,7 +11952,7 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
     assert_eq!(log["kind"], "Pod");
     assert_eq!(log["namespaced"], true);
     assert_eq!(log["verbs"], serde_json::json!(["get"]));
-    for unserved in [
+    for served in [
         "pods/exec",
         "pods/attach",
         "pods/portforward",
@@ -11960,8 +11961,8 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
         "nodes/proxy",
     ] {
         assert!(
-            !resources.iter().any(|r| r["name"] == unserved),
-            "{unserved} is not served and must not be in discovery"
+            resources.iter().any(|r| r["name"] == served),
+            "{served} is served by rk-apiserver-node-proxy and must be in discovery"
         );
     }
 
@@ -12151,12 +12152,15 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
         }
     }
 
-    // The other connect subresources are not served (and not in discovery).
-    for unserved in ["exec?command=true", "attach", "portforward", "proxy/"] {
-        let path = format!("/api/v1/namespaces/default/pods/logs/{unserved}");
-        let (code, body) = raw_https_get(addr, &path, &ca, Some(admin)).await;
-        assert_eq!(code, 404, "{path}: {body}");
-    }
+    // An unknown pod subresource is still 404.
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/pods/logs/nosuch",
+        &ca,
+        Some(admin),
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
 
     // A pod that is not there.
     let (code, body) = raw_https_get(
@@ -14314,3 +14318,6 @@ async fn watch_r2_loopback_informer_advances_rv_via_periodic_bookmarks() {
     let _ignored = inf_task.await;
     handle.shutdown().await.unwrap();
 }
+
+/// Build-graph node `rk-apiserver-node-proxy` through the shipped server.
+mod node_proxy;
