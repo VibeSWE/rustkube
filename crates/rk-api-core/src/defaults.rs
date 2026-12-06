@@ -26,9 +26,9 @@ use rk_api_meta::Quantity;
 use crate::core_v1::{
     ClientIPConfig, ConfigMap, Container, ContainerPort, EmptyDirVolumeSource, Endpoints, EnvVar,
     EphemeralContainerCommon, HTTPGetAction, Lifecycle, LifecycleHandler, LimitRange,
-    LimitRangeItem, Namespace, Node, PersistentVolumeClaim, PersistentVolumeSpec, Pod, PodIP,
-    PodSecurityContext, PodSpec, PodStatus, PodTemplateSpec, Probe, ResourceRequirements, Secret,
-    Service, SessionAffinityConfig, Volume, VolumeSource,
+    LimitRangeItem, Namespace, Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeSpec,
+    Pod, PodIP, PodSecurityContext, PodSpec, PodStatus, PodTemplate, PodTemplateSpec, Probe,
+    ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume, VolumeSource,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -449,6 +449,10 @@ fn apply_marker_volume_defaults(s: &mut VolumeSource) {
         set_if_empty(&mut x.storage_mode, "ThinProvisioned");
         set_if_empty(&mut x.fs_type, "xfs");
     }
+    // `SetObjectDefaults_PodTemplate` / `SetObjectDefaults_Pod`
+    // (`pkg/apis/core/v1/zz_generated.defaults.go:649-655`): default
+    // `volumeMode` and normalise sub-milli quantities on embedded PVC
+    // templates.
     if let Some(t) = s
         .ephemeral
         .as_deref_mut()
@@ -457,6 +461,8 @@ fn apply_marker_volume_defaults(s: &mut VolumeSource) {
         t.spec
             .volume_mode
             .get_or_insert_with(|| "Filesystem".to_owned());
+        apply_defaults_resource_list(t.spec.resources.limits.as_mut());
+        apply_defaults_resource_list(t.spec.resources.requests.as_mut());
     }
 }
 
@@ -836,6 +842,11 @@ pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old: Option<&PodSpec>) 
     }
 }
 
+/// `SetObjectDefaults_PodTemplate` (`pkg/apis/core/v1/zz_generated.defaults.go:567`).
+pub fn apply_defaults_pod_template(pt: &mut PodTemplate) {
+    apply_defaults_pod_template_spec(&mut pt.template);
+}
+
 /// `pod.containerRequestsFromLimits`: a missing request defaults to its limit.
 fn requests_from_limits(c: &mut Container) {
     let Some(limits) = c.resources.limits.as_ref() else {
@@ -1095,6 +1106,42 @@ pub fn apply_defaults_limit_range_item(item: &mut LimitRangeItem) {
 pub fn apply_defaults_limit_range(lr: &mut LimitRange) {
     for item in lr.spec.limits.iter_mut().flatten() {
         apply_defaults_limit_range_item(item);
+    }
+}
+
+/// `SetObjectDefaults_PersistentVolume` (`pkg/apis/core/v1/defaults.go:324-335`,
+/// `pkg/apis/core/v1/zz_generated.defaults.go:133-181`): `status.phase = "Pending"`,
+/// `spec.persistentVolumeReclaimPolicy = "Retain"`, `spec.volumeMode = "Filesystem"`,
+/// milli round-up of `spec.capacity`, and per-source defaults on `hostPath`,
+/// `rbd`, `iscsi`, `azureDisk` and `scaleIO`.
+pub fn apply_defaults_persistent_volume(pv: &mut PersistentVolume) {
+    set_if_empty(&mut pv.status.phase, "Pending");
+    set_if_empty(&mut pv.spec.persistent_volume_reclaim_policy, "Retain");
+    if pv.spec.volume_mode.is_none() {
+        pv.spec.volume_mode = Some("Filesystem".to_owned());
+    }
+    apply_defaults_resource_list(pv.spec.capacity.as_mut());
+    let src = &mut pv.spec.persistent_volume_source;
+    if let Some(h) = src.host_path.as_deref_mut() {
+        h.type_.get_or_insert_with(String::new);
+    }
+    if let Some(r) = src.rbd.as_deref_mut() {
+        set_if_empty(&mut r.pool, "rbd");
+        set_if_empty(&mut r.user, "admin");
+        set_if_empty(&mut r.keyring, "/etc/ceph/keyring");
+    }
+    if let Some(i) = src.iscsi.as_deref_mut() {
+        set_if_empty(&mut i.iscsi_interface, "default");
+    }
+    if let Some(a) = src.azure_disk.as_deref_mut() {
+        a.caching_mode.get_or_insert_with(|| "ReadWrite".to_owned());
+        a.fs_type.get_or_insert_with(|| "ext4".to_owned());
+        a.read_only.get_or_insert(false);
+        a.kind.get_or_insert_with(|| "Shared".to_owned());
+    }
+    if let Some(x) = src.scale_io.as_deref_mut() {
+        set_if_empty(&mut x.storage_mode, "ThinProvisioned");
+        set_if_empty(&mut x.fs_type, "xfs");
     }
 }
 

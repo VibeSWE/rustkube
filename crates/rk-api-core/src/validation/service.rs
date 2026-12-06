@@ -4,13 +4,16 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use rk_api_meta::validation::{
-    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_valid_cidr, is_valid_ip,
-    is_valid_port_num, name_is_dns_label, validate_dns1123_label, validate_dns1123_subdomain,
-    validate_labels, validate_object_meta, validate_object_meta_update, validate_qualified_name,
+    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain, is_valid_cidr,
+    is_valid_ip, is_valid_ip_for_legacy_field, is_valid_port_num, name_is_dns_label,
+    parse_ip_sloppy, validate_dns1123_label, validate_dns1123_subdomain, validate_labels,
+    validate_object_meta, validate_object_meta_update, validate_qualified_name,
 };
 
 use super::{validate_non_special_ip, validate_port_num_or_name, validate_protocol};
-use crate::core_v1::{Service, ServicePort, ServiceSpec, SessionAffinityConfig};
+use crate::core_v1::{
+    LoadBalancerStatus, Service, ServicePort, ServiceSpec, SessionAffinityConfig,
+};
 use crate::defaults::service_externally_accessible;
 
 /// `core.MaxClientIPServiceAffinitySeconds`.
@@ -750,5 +753,91 @@ pub fn validate_service_update_with_options(
     errs.append(validate_load_balancer_class(Some(os), ns));
     errs.append(validate_external_traffic_update(os, ns));
     errs.append(validate_service_spec(new, opts));
+    errs
+}
+
+/// `supportedLoadBalancerIPMode` (sorted, matching upstream `sets.List`).
+const SUPPORTED_LOAD_BALANCER_IP_MODES: [&str; 2] = ["Proxy", "VIP"];
+
+/// `ValidateLoadBalancerStatus` (`pkg/apis/core/validation/validation.go:9084`).
+#[must_use]
+pub fn validate_load_balancer_status(
+    status: &LoadBalancerStatus,
+    old_status: Option<&LoadBalancerStatus>,
+    path: &FieldPath,
+    spec: &ServiceSpec,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let ingr_path = path.child("ingress");
+    if spec.type_ != "LoadBalancer" && !status.ingress.is_empty() {
+        errs.push(FieldError::forbidden(
+            &ingr_path,
+            "may only be used when `spec.type` is 'LoadBalancer'",
+        ));
+        return errs;
+    }
+    let existing_ips: Vec<&str> = old_status
+        .into_iter()
+        .flat_map(|s| s.ingress.iter())
+        .map(|i| i.ip.as_str())
+        .filter(|ip| !ip.is_empty())
+        .collect();
+    for (i, ingress) in status.ingress.iter().enumerate() {
+        let idx_path = ingr_path.index(i);
+        if !ingress.ip.is_empty() {
+            errs.append(is_valid_ip_for_legacy_field(
+                &idx_path.child("ip"),
+                &ingress.ip,
+                &existing_ips,
+            ));
+        }
+        match (ingress.ip_mode.as_deref(), ingress.ip.is_empty()) {
+            (None, false) => errs.push(FieldError::required(
+                &idx_path.child("ipMode"),
+                "must be specified when `ip` is set",
+            )),
+            (Some(_), true) => errs.push(FieldError::forbidden(
+                &idx_path.child("ipMode"),
+                "may not be specified when `ip` is not set",
+            )),
+            (Some(mode), false) if !SUPPORTED_LOAD_BALANCER_IP_MODES.contains(&mode) => {
+                errs.push(FieldError::not_supported(
+                    &idx_path.child("ipMode"),
+                    mode,
+                    &SUPPORTED_LOAD_BALANCER_IP_MODES,
+                ));
+            }
+            _ => {}
+        }
+        if !ingress.hostname.is_empty() {
+            let hp = idx_path.child("hostname");
+            errs.append(invalid_each(
+                &hp,
+                &ingress.hostname,
+                is_dns1123_subdomain(&ingress.hostname),
+            ));
+            if parse_ip_sloppy(&ingress.hostname).is_some() {
+                errs.push(FieldError::invalid(
+                    &hp,
+                    &ingress.hostname,
+                    "must be a DNS name, not an IP address",
+                ));
+            }
+        }
+    }
+    errs
+}
+
+/// `ValidateServiceStatusUpdate` (`pkg/apis/core/validation/validation.go:7393`).
+#[must_use]
+pub fn validate_service_status_update(new: &Service, old: &Service) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    errs.append(validate_load_balancer_status(
+        &new.status.load_balancer,
+        Some(&old.status.load_balancer),
+        &FieldPath::new("status").child("loadBalancer"),
+        &new.spec,
+    ));
     errs
 }

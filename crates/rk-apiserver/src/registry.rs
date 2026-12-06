@@ -327,7 +327,7 @@ def!(REPLICATIONCONTROLLERS, ReplicationControllers, "", "v1", "replicationcontr
     prefix = "/registry/controllers/", sub = SUB_STATUS | SUB_SCALE, gen = true, ret = false,
     cou = false, uu = true, ttl = 0, short = ["rc"], fields = ["status.replicas"]);
 def!(PODTEMPLATES, PodTemplates, "", "v1", "podtemplates", "podtemplate", "PodTemplate",
-    "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = false,
+    "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = true,
     ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- apps/v1 ---------------------------------------------------------------
@@ -388,7 +388,7 @@ def!(NETWORKPOLICIES, NetworkPolicies, "networking.k8s.io", "v1", "networkpolici
     short = ["netpol"], fields = []);
 def!(INGRESSCLASSES, IngressClasses, "networking.k8s.io", "v1", "ingressclasses",
     "ingressclass", "IngressClass", "IngressClassList", ns = false,
-    prefix = "/registry/ingressclasses/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
+    prefix = "/registry/ingressclasses/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = []);
 def!(IPADDRESSES, IpAddresses, "networking.k8s.io", "v1", "ipaddresses", "ipaddress",
     "IPAddress", "IPAddressList", ns = false, prefix = "/registry/ipaddresses/", sub = 0,

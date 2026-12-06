@@ -31,14 +31,17 @@
     )
 )]
 
+mod drop_disabled;
 mod misc;
 mod persistent_volume;
 mod pod;
+mod pv;
 mod service;
 mod template_security;
 
 pub use rk_api_meta::validation::*;
 
+pub use self::drop_disabled::{drop_disabled_pod_spec_fields, drop_disabled_pod_template_fields};
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
     validate_endpoints_update, validate_limit_range, validate_limit_range_update,
@@ -53,14 +56,16 @@ pub use self::pod::{
     validate_containers, validate_env, validate_env_from, validate_pod,
     validate_pod_ephemeral_containers_update, validate_pod_spec, validate_pod_spec_with_options,
     validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
-    validate_pod_specific_annotations_with_options, validate_pod_template_spec,
-    validate_pod_template_spec_with_options, validate_pod_update, validate_probe,
+    validate_pod_specific_annotations_with_options, validate_pod_template,
+    validate_pod_template_spec, validate_pod_template_spec_with_options,
+    validate_pod_template_update, validate_pod_update, validate_probe,
     validate_resource_requirements, validate_volume_devices, validate_volumes,
 };
+pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
-    validate_service, validate_service_update, validate_service_update_with_options,
-    validate_service_with_options,
+    validate_load_balancer_status, validate_service, validate_service_status_update,
+    validate_service_update, validate_service_update_with_options, validate_service_with_options,
 };
 pub use self::template_security::{
     validate_app_armor_annotations_and_fields_match_on_create,

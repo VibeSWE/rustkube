@@ -1776,4 +1776,77 @@ mod tests {
         let r = parse(Method::Get, "/api/v1/namespaces/ns/pods/p/status/").unwrap();
         assert_eq!((r.subresource, r.rest), ("status", ""));
     }
+
+    #[test]
+    fn ipaddress_ipv6_names_with_colons() {
+        for (method, verb) in [
+            (Method::Get, Verb::Get),
+            (Method::Put, Verb::Update),
+            (Method::Patch, Verb::Patch),
+            (Method::Delete, Verb::Delete),
+        ] {
+            for name in ["fe80::42:1dff:fe84:f9e2", "2001:db8::1", "::"] {
+                let target = format!("/apis/networking.k8s.io/v1/ipaddresses/{name}");
+                let r = parse(method, &target).unwrap();
+                assert_eq!(
+                    (r.verb, r.api_group, r.api_version, r.resource, &*r.name),
+                    (verb, "networking.k8s.io", "v1", "ipaddresses", name)
+                );
+                assert!(matches!(r.name, Cow::Borrowed(_)));
+            }
+        }
+        // Percent-encoded colons in path decode cleanly.
+        let r = parse(
+            Method::Get,
+            "/apis/networking.k8s.io/v1/ipaddresses/fe80%3A%3A42%3A1dff%3Afe84%3Af9e2",
+        )
+        .unwrap();
+        assert_eq!((r.verb, &*r.name), (Verb::Get, "fe80::42:1dff:fe84:f9e2"));
+
+        // Legacy `/watch/` path with IPv6 name.
+        let r = parse(
+            Method::Get,
+            "/apis/networking.k8s.io/v1/watch/ipaddresses/fe80::42:1dff:fe84:f9e2",
+        )
+        .unwrap();
+        assert_eq!((r.verb, &*r.name), (Verb::Watch, "fe80::42:1dff:fe84:f9e2"));
+
+        // `fieldSelector=metadata.name=<ipv6>` (both raw and percent-encoded colons).
+        for (target, expected_verb, expected_name) in [
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3Dfe80::42:1dff:fe84:f9e2",
+                Verb::List,
+                "fe80::42:1dff:fe84:f9e2",
+            ),
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3Dfe80%3A%3A42%3A1dff%3Afe84%3Af9e2&watch=true",
+                Verb::Watch,
+                "fe80::42:1dff:fe84:f9e2",
+            ),
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3D%3A%3A",
+                Verb::List,
+                "::",
+            ),
+        ] {
+            let r = parse(Method::Get, target).unwrap();
+            assert_eq!(
+                (r.verb, &*r.name),
+                (expected_verb, expected_name),
+                "{target}"
+            );
+            assert!(matches!(r.name, Cow::Borrowed(_)));
+        }
+
+        // DeleteCollection with labelSelector.
+        let r = parse(
+            Method::Delete,
+            "/apis/networking.k8s.io/v1/ipaddresses?labelSelector=type%3Dlink-local",
+        )
+        .unwrap();
+        assert_eq!(
+            (r.verb, r.resource, &*r.name, r.query.label_selector),
+            (Verb::DeleteCollection, "ipaddresses", "", "type=link-local")
+        );
+    }
 }

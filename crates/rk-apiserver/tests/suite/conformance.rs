@@ -2251,3 +2251,1016 @@ fn r2_p3_malformed_and_overflow_rv_create_vs_update() {
         assert_eq!(c, 400, "Update CR with RV={bad_rv} must fail 400: {err}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Audit-2 Batch A2-B7: built-in kind defaulting, validation & generation
+// (SN1, SN10, SN7/DL4, WV2/DL7, LS4)
+// ---------------------------------------------------------------------------
+
+const INGS: &str = "/apis/networking.k8s.io/v1/namespaces/ns/ingresses";
+const ICS: &str = "/apis/networking.k8s.io/v1/ingressclasses";
+const NPS: &str = "/apis/networking.k8s.io/v1/namespaces/ns/networkpolicies";
+const IPADDRS: &str = "/apis/networking.k8s.io/v1/ipaddresses";
+const CIDRS: &str = "/apis/networking.k8s.io/v1/servicecidrs";
+const PTMPLS: &str = "/api/v1/namespaces/ns/podtemplates";
+const PVS: &str = "/api/v1/persistentvolumes";
+
+#[test]
+fn networking_kinds_validate_create_update_and_status() {
+    let a = api();
+    let backend = json!({"service": {"name": "s", "port": {"number": 80}}});
+
+    // SN1: Ingress missing pathType -> 422; valid create -> 201; bad /status IP -> 422.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        INGS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+               "metadata": {"name": "bad-pt"},
+               "spec": {"rules": [{"http": {"paths": [{"path": "/", "backend": backend}]}}]}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("pathType"), "{o}");
+
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        INGS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+               "metadata": {"name": "ann-mismatch",
+                            "annotations": {"kubernetes.io/ingress.class": "b"}},
+               "spec": {"ingressClassName": "a", "defaultBackend": backend}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("must match `ingressClassName`"), "{o}");
+
+    let (c, ing) = req(
+        &a,
+        Method::Post,
+        INGS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+               "metadata": {"name": "ok"},
+               "spec": {"defaultBackend": backend}}),
+    );
+    assert_eq!(c, 201, "{ing}");
+
+    let (c, o) = patch(
+        &a,
+        &format!("{INGS}/ok/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"ip":"abc"}]}}}"#,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("status.loadBalancer.ingress[0].ip"), "{o}");
+
+    let (c, o) = patch(
+        &a,
+        &format!("{INGS}/ok/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4"}]}}}"#,
+    );
+    assert_eq!(c, 200, "{o}");
+
+    // SN1: IngressClass missing controller -> 422; controller immutable on update -> 422.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        ICS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IngressClass",
+               "metadata": {"name": "no-ctrl"}, "spec": {}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.controller"), "{o}");
+
+    let (c, ic) = req(
+        &a,
+        Method::Post,
+        ICS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IngressClass",
+               "metadata": {"name": "ic1"},
+               "spec": {"controller": "example.com/c"}}),
+    );
+    assert_eq!(c, 201, "{ic}");
+    let mut ic_mut = ic.clone();
+    ic_mut["spec"]["controller"] = json!("example.com/d");
+    let (c, o) = req(&a, Method::Put, &format!("{ICS}/ic1"), ic_mut);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("field is immutable"), "{o}");
+
+    // SN1: NetworkPolicy bad CIDR / except / endPort / empty peer -> 422; valid defaults work.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        NPS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+               "metadata": {"name": "bad-np"},
+               "spec": {"podSelector": {},
+                        "ingress": [{"from": [{"ipBlock": {"cidr": "10.0.0.0/33"}}]}]}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("must be a valid CIDR value"), "{o}");
+
+    let (c, np) = req(
+        &a,
+        Method::Post,
+        NPS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+               "metadata": {"name": "ok-np"},
+               "spec": {"podSelector": {}, "ingress": [{"ports": [{"port": 80}]}]}}),
+    );
+    assert_eq!(c, 201, "{np}");
+    assert_eq!(np["spec"]["policyTypes"], json!(["Ingress"]));
+    assert_eq!(np["spec"]["ingress"][0]["ports"][0]["protocol"], "TCP");
+
+    // SN1: IPAddress bad name & missing parentRef -> 422; parentRef immutable -> 422.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IPAddress",
+               "metadata": {"name": "not-an-ip"},
+               "spec": {"parentRef": {"resource": "services", "name": "x", "namespace": "ns"}}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("metadata.name"), "{o}");
+
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IPAddress",
+               "metadata": {"name": "192.168.7.7"}, "spec": {}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.parentRef"), "{o}");
+
+    let (c, ipa) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IPAddress",
+               "metadata": {"name": "192.168.7.7"},
+               "spec": {"parentRef": {"resource": "services", "name": "x", "namespace": "ns"}}}),
+    );
+    assert_eq!(c, 201, "{ipa}");
+    let mut ipa_mut = ipa.clone();
+    ipa_mut["spec"]["parentRef"]["name"] = json!("y");
+    let (c, o) = req(&a, Method::Put, &format!("{IPADDRS}/192.168.7.7"), ipa_mut);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.parentRef"), "{o}");
+
+    // SN1: ServiceCIDR invalid CIDR -> 422; valid create + dual-stack add -> 200; mutate -> 422.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        CIDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "ServiceCIDR",
+               "metadata": {"name": "bad-cidr"},
+               "spec": {"cidrs": ["10.0.0.0/33"]}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.cidrs[0]"), "{o}");
+
+    let (c, sc) = req(
+        &a,
+        Method::Post,
+        CIDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "ServiceCIDR",
+               "metadata": {"name": "sc1"},
+               "spec": {"cidrs": ["10.96.0.0/16"]}}),
+    );
+    assert_eq!(c, 201, "{sc}");
+    let mut sc_bad_upd = sc.clone();
+    sc_bad_upd["spec"]["cidrs"] = json!(["10.97.0.0/16"]);
+    assert_eq!(
+        req(&a, Method::Put, &format!("{CIDRS}/sc1"), sc_bad_upd).0,
+        422
+    );
+    let mut sc_dual = sc.clone();
+    sc_dual["spec"]["cidrs"] = json!(["10.96.0.0/16", "fd00:10:96::/112"]);
+    assert_eq!(
+        req(&a, Method::Put, &format!("{CIDRS}/sc1"), sc_dual).0,
+        200
+    );
+}
+
+#[test]
+fn ingress_class_tracks_metadata_generation() {
+    let a = api();
+    let (c, ic) = req(
+        &a,
+        Method::Post,
+        ICS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IngressClass",
+               "metadata": {"name": "gen-ic"},
+               "spec": {"controller": "example.com/c"}}),
+    );
+    assert_eq!(c, 201, "{ic}");
+    assert_eq!(ic["metadata"]["generation"], 1, "{ic}");
+
+    // Label-only update keeps generation at 1.
+    let (c, ic2) = patch(
+        &a,
+        &format!("{ICS}/gen-ic"),
+        "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"a":"b"}}}"#,
+    );
+    assert_eq!(c, 200, "{ic2}");
+    assert_eq!(ic2["metadata"]["generation"], 1, "{ic2}");
+
+    // Spec update bumps generation to 2.
+    let (c, ic3) = patch(
+        &a,
+        &format!("{ICS}/gen-ic"),
+        "application/merge-patch+json",
+        r#"{"spec":{"parameters":{"kind":"Config","name":"cfg","apiGroup":"example.com"}}}"#,
+    );
+    assert_eq!(c, 200, "{ic3}");
+    assert_eq!(ic3["metadata"]["generation"], 2, "{ic3}");
+    assert_eq!(ic3["spec"]["parameters"]["scope"], "Cluster", "{ic3}");
+}
+
+#[test]
+fn service_status_updates_are_validated() {
+    let a = api();
+
+    // ClusterIP Service must reject status.loadBalancer.ingress.
+    let (c, _) = req(&a, Method::Post, SVCS, svc("cip", "ClusterIP"));
+    assert_eq!(c, 201);
+    let (c, o) = patch(
+        &a,
+        &format!("{SVCS}/cip/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4"}]}}}"#,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("may only be used when `spec.type` is 'LoadBalancer'"),
+        "{o}"
+    );
+
+    // LoadBalancer Service rejects invalid ingress IP and ipMode-without-ip.
+    let (c, lb) = req(&a, Method::Post, SVCS, svc("lb", "LoadBalancer"));
+    assert_eq!(c, 201, "{lb}");
+    let (c, o) = patch(
+        &a,
+        &format!("{SVCS}/lb/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"ip":"not-an-ip"}]}}}"#,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("status.loadBalancer.ingress[0].ip"), "{o}");
+
+    let (c, o) = patch(
+        &a,
+        &format!("{SVCS}/lb/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"hostname":"a.example.com","ipMode":"VIP"}]}}}"#,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("may not be specified when `ip` is not set"),
+        "{o}"
+    );
+
+    // Valid LoadBalancer ingress succeeds and defaults ipMode to VIP.
+    let (c, o) = patch(
+        &a,
+        &format!("{SVCS}/lb/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4"}]}}}"#,
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(o["status"]["loadBalancer"]["ingress"][0]["ipMode"], "VIP");
+}
+
+#[test]
+fn pod_template_defaults_validates_and_tracks_generation() {
+    let a = api();
+
+    // Invalid templates are rejected on create.
+    for body in [
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-bad"},
+               "template": {"spec": {"containers": [{"name": "Bad", "image": "nginx"}]}}}),
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-empty"},
+               "template": {"spec": {"containers": []}}}),
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-pull"},
+               "template": {"spec": {"containers": [{"name": "c", "image": "nginx",
+                                                     "imagePullPolicy": "Sometimes"}]}}}),
+    ] {
+        let (c, o) = req(&a, Method::Post, PTMPLS, body);
+        assert_eq!(c, 422, "{o}");
+    }
+
+    // Valid minimal PodTemplate receives PodSpec defaults and generation = 1.
+    let (c, pt) = req(
+        &a,
+        Method::Post,
+        PTMPLS,
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-ok"},
+               "template": {"spec": {"containers": [{"name": "c", "image": "nginx"}]}}}),
+    );
+    assert_eq!(c, 201, "{pt}");
+    assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
+    assert_eq!(pt["template"]["spec"]["dnsPolicy"], "ClusterFirst", "{pt}");
+    assert_eq!(pt["template"]["spec"]["restartPolicy"], "Always", "{pt}");
+    assert_eq!(
+        pt["template"]["spec"]["terminationGracePeriodSeconds"], 30,
+        "{pt}"
+    );
+    assert_eq!(
+        pt["template"]["spec"]["containers"][0]["imagePullPolicy"], "Always",
+        "{pt}"
+    );
+
+    // Label update keeps generation at 1.
+    let (c, pt2) = patch(
+        &a,
+        &format!("{PTMPLS}/pt-ok"),
+        "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"touched":"1"}}}"#,
+    );
+    assert_eq!(c, 200, "{pt2}");
+    assert_eq!(pt2["metadata"]["generation"], 1, "{pt2}");
+
+    // Template update bumps generation to 2.
+    let (c, pt3) = patch(
+        &a,
+        &format!("{PTMPLS}/pt-ok"),
+        "application/merge-patch+json",
+        r#"{"template":{"spec":{"containers":[{"name":"c","image":"nginx:1.27"}]}}}"#,
+    );
+    assert_eq!(c, 200, "{pt3}");
+    assert_eq!(pt3["metadata"]["generation"], 2, "{pt3}");
+
+    // Invalid template update is rejected with 422.
+    let mut bad_put = pt3.clone();
+    bad_put["template"]["spec"]["containers"][0]["name"] = json!("Bad");
+    let (c, o) = req(&a, Method::Put, &format!("{PTMPLS}/pt-ok"), bad_put);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("template.spec.containers[0].name"), "{o}");
+}
+
+#[test]
+fn persistent_volume_defaults_and_tracks_last_phase_transition_time() {
+    let t0 = 1_800_000_000;
+    let tick = Arc::new(AtomicI64::new(t0));
+    let a = api().with_clock(TestClock(tick.clone()));
+
+    let (c, pv) = req(
+        &a,
+        Method::Post,
+        PVS,
+        json!({"apiVersion": "v1", "kind": "PersistentVolume",
+               "metadata": {"name": "pv-min"},
+               "spec": {"capacity": {"storage": "1Gi"},
+                        "accessModes": ["ReadWriteOnce"],
+                        "hostPath": {"path": "/tmp/y"}}}),
+    );
+    assert_eq!(c, 201, "{pv}");
+    assert_eq!(pv["spec"]["volumeMode"], "Filesystem", "{pv}");
+    assert_eq!(
+        pv["spec"]["persistentVolumeReclaimPolicy"], "Retain",
+        "{pv}"
+    );
+    assert_eq!(pv["spec"]["hostPath"]["type"], "", "{pv}");
+    assert_eq!(pv["status"]["phase"], "Pending", "{pv}");
+    let created_ts = pv["status"]["lastPhaseTransitionTime"]
+        .as_str()
+        .expect("lastPhaseTransitionTime must be set on create")
+        .to_owned();
+
+    // Advance clock; same-phase status update omitting lastPhaseTransitionTime preserves it.
+    tick.store(t0 + 60, Ordering::SeqCst);
+    let mut same_phase = pv.clone();
+    same_phase["status"] = json!({"phase": "Pending", "message": "still pending"});
+    let (c, pv2) = req(&a, Method::Put, &format!("{PVS}/pv-min/status"), same_phase);
+    assert_eq!(c, 200, "{pv2}");
+    assert_eq!(
+        pv2["status"]["lastPhaseTransitionTime"].as_str(),
+        Some(created_ts.as_str()),
+        "{pv2}"
+    );
+
+    // Advance clock; phase change stamps a new lastPhaseTransitionTime.
+    tick.store(t0 + 120, Ordering::SeqCst);
+    let (c, pv3) = patch(
+        &a,
+        &format!("{PVS}/pv-min/status"),
+        "application/merge-patch+json",
+        r#"{"status":{"phase":"Available"}}"#,
+    );
+    assert_eq!(c, 200, "{pv3}");
+    assert_eq!(pv3["status"]["phase"], "Available", "{pv3}");
+    let transitioned_ts = pv3["status"]["lastPhaseTransitionTime"]
+        .as_str()
+        .expect("lastPhaseTransitionTime must be set on transition");
+    assert_ne!(transitioned_ts, created_ts, "{pv3}");
+
+    // P2-h: distinct client-supplied lastPhaseTransitionTime on phase transition is preserved.
+    tick.store(t0 + 240, Ordering::SeqCst);
+    let custom_ts = "2025-01-02T03:04:05Z";
+    let mut custom_phase = pv3.clone();
+    custom_phase["status"] = json!({
+        "phase": "Bound",
+        "lastPhaseTransitionTime": custom_ts,
+    });
+    let (c, pv4) = req(
+        &a,
+        Method::Put,
+        &format!("{PVS}/pv-min/status"),
+        custom_phase,
+    );
+    assert_eq!(c, 200, "{pv4}");
+    assert_eq!(pv4["status"]["phase"], "Bound", "{pv4}");
+    assert_eq!(
+        pv4["status"]["lastPhaseTransitionTime"].as_str(),
+        Some(custom_ts),
+        "{pv4}"
+    );
+}
+
+#[test]
+fn r2_p1a_pod_template_and_ingress_class_noop_put_generation() {
+    let a = api();
+    let (c, pt) = req(
+        &a,
+        Method::Post,
+        PTMPLS,
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-p1a"},
+               "template": {"spec": {"containers": [{"name": "c", "image": "nginx"}]}}}),
+    );
+    assert_eq!(c, 201, "{pt}");
+    assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
+
+    // PUT with `nodeSelector: {}` is semantically equal to omitted `nodeSelector` -> generation stays 1.
+    let mut noop_put = pt.clone();
+    noop_put["template"]["spec"]["nodeSelector"] = json!({});
+    let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p1a"), noop_put);
+    assert_eq!(c, 200, "{pt2}");
+    assert_eq!(
+        pt2["metadata"]["generation"], 1,
+        "no-op nodeSelector:{{}} PUT must not bump generation: {pt2}"
+    );
+
+    // IngressClass no-op PUT keeps generation at 1.
+    let (c, ic) = req(
+        &a,
+        Method::Post,
+        ICS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IngressClass",
+               "metadata": {"name": "ic-p1a"},
+               "spec": {"controller": "example.com/ctrl"}}),
+    );
+    assert_eq!(c, 201, "{ic}");
+    assert_eq!(ic["metadata"]["generation"], 1, "{ic}");
+    let (c, ic2) = req(&a, Method::Put, &format!("{ICS}/ic-p1a"), ic);
+    assert_eq!(c, 200, "{ic2}");
+    assert_eq!(ic2["metadata"]["generation"], 1, "{ic2}");
+}
+
+#[test]
+fn r2_p1b_persistent_volume_create_and_update_spec_validation() {
+    let a = api();
+    let (c, pv_bad) = req(
+        &a,
+        Method::Post,
+        PVS,
+        json!({"apiVersion": "v1", "kind": "PersistentVolume",
+               "metadata": {"name": "pv-p1b-bad"},
+               "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"]}}),
+    );
+    assert_eq!(c, 422, "{pv_bad}");
+
+    let (c, pv) = req(
+        &a,
+        Method::Post,
+        PVS,
+        json!({"apiVersion": "v1", "kind": "PersistentVolume",
+               "metadata": {"name": "pv-p1b"},
+               "spec": {"capacity": {"storage": "1Gi"},
+                        "accessModes": ["ReadWriteOnce"],
+                        "hostPath": {"path": "/tmp/pv-p1b"}}}),
+    );
+    assert_eq!(c, 201, "{pv}");
+    assert_eq!(pv["spec"]["volumeMode"], "Filesystem", "{pv}");
+
+    let (c, o) = patch(
+        &a,
+        &format!("{PVS}/pv-p1b"),
+        "application/merge-patch+json",
+        r#"{"spec":{"volumeMode":"Block"}}"#,
+    );
+    assert_eq!(c, 422, "changing PV volumeMode must fail 422: {o}");
+    assert!(msg(&o).contains("volumeMode"), "{o}");
+    assert!(msg(&o).contains("field is immutable"), "{o}");
+
+    let (c, o) = patch(
+        &a,
+        &format!("{PVS}/pv-p1b"),
+        "application/merge-patch+json",
+        r#"{"spec":{"hostPath":{"path":"/tmp/pv-p1b-changed"}}}"#,
+    );
+    assert_eq!(c, 422, "changing PV source must fail 422: {o}");
+    assert!(msg(&o).contains("spec.persistentvolumesource"), "{o}");
+}
+
+#[test]
+fn r2_p2b_pod_template_drops_disabled_fields() {
+    let a = api();
+    let (c, pt) = req(
+        &a,
+        Method::Post,
+        PTMPLS,
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-p2b"},
+        "template": {"spec": {
+            "containers": [{"name": "c", "image": "nginx"}],
+            "volumes": [{"name": "v", "emptyDir": {"mode": 420}}]
+        }}}),
+    );
+    assert_eq!(c, 201, "{pt}");
+    assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
+    assert!(
+        pt["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
+        "emptyDir.mode must be dropped on create: {pt}"
+    );
+
+    // PUT adding disabled `emptyDir.mode: 420` drops it before generation comparison -> generation stays 1.
+    let mut put = pt.clone();
+    put["template"]["spec"]["volumes"][0]["emptyDir"]["mode"] = json!(420);
+    let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p2b"), put);
+    assert_eq!(c, 200, "{pt2}");
+    assert_eq!(
+        pt2["metadata"]["generation"], 1,
+        "dropped emptyDir.mode must not bump generation: {pt2}"
+    );
+    assert!(
+        pt2["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
+        "emptyDir.mode must be dropped on update: {pt2}"
+    );
+}
+
+#[test]
+fn r2_p2c_pod_template_ephemeral_pvc_quantity_normalisation() {
+    let a = api();
+    let (c, pt_eph) = req(
+        &a,
+        Method::Post,
+        PTMPLS,
+        json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-p2c"},
+        "template": {"spec": {
+            "containers": [{"name": "c", "image": "nginx"}],
+            "volumes": [{
+                "name": "scratch",
+                "ephemeral": {
+                    "volumeClaimTemplate": {
+                        "spec": {
+                            "accessModes": ["ReadWriteOnce"],
+                            "resources": {"requests": {"storage": "1.0001"}}
+                        }
+                    }
+                }
+            }]
+        }}}),
+    );
+    assert_eq!(c, 201, "{pt_eph}");
+    assert_eq!(
+        pt_eph["template"]["spec"]["volumes"][0]["ephemeral"]["volumeClaimTemplate"]["spec"]["resources"]
+            ["requests"]["storage"],
+        "1001m",
+        "{pt_eph}"
+    );
+}
+
+#[test]
+fn r2_p2d_service_cidr_status_reset_object_meta_preserves_generate_name() {
+    let a = api();
+    let (c, sc) = req(
+        &a,
+        Method::Post,
+        CIDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "ServiceCIDR",
+               "metadata": {"name": "sc-p2d", "labels": {"orig": "1"}},
+               "spec": {"cidrs": ["10.99.0.0/16"]}}),
+    );
+    assert_eq!(c, 201, "{sc}");
+    let mut sc_st = sc.clone();
+    sc_st["metadata"]["generateName"] = json!("sc-gen-");
+    sc_st["metadata"]["labels"] = json!({"injected": "yes"});
+    sc_st["status"] = json!({"conditions": []});
+    let (c, sc_after) = req(&a, Method::Put, &format!("{CIDRS}/sc-p2d/status"), sc_st);
+    assert_eq!(c, 200, "{sc_after}");
+    assert_eq!(
+        sc_after["metadata"]["generateName"], "sc-gen-",
+        "{sc_after}"
+    );
+    assert_eq!(
+        sc_after["metadata"]["labels"],
+        json!({"orig": "1"}),
+        "{sc_after}"
+    );
+}
+
+#[test]
+fn r2_p2e_networking_422_rejected_values_match_upstream() {
+    let a = api();
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        INGS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+               "metadata": {"name": "ing-empty-p2e"},
+               "spec": {"rules": []}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("Invalid value: []:"), "{o}");
+
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        CIDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "ServiceCIDR",
+               "metadata": {"name": "sc-three-p2e"},
+               "spec": {"cidrs": ["10.96.0.0/16", "10.97.0.0/16", "10.98.0.0/16"]}}),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o)
+            .contains(r#"Invalid value: {"CIDRs":["10.96.0.0/16","10.97.0.0/16","10.98.0.0/16"]}"#),
+        "{o}"
+    );
+
+    let (c, ip) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "IPAddress",
+               "metadata": {"name": "10.99.0.10"},
+               "spec": {"parentRef": {"resource": "services", "namespace": "ns", "name": "s1"}}}),
+    );
+    assert_eq!(c, 201, "{ip}");
+    let (c, o) = patch(
+        &a,
+        &format!("{IPADDRS}/10.99.0.10"),
+        "application/merge-patch+json",
+        r#"{"spec":{"parentRef":{"resource":"services","namespace":"ns","name":"s2"}}}"#,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("Invalid value: null: field is immutable"),
+        "{o}"
+    );
+}
+
+#[test]
+fn r2_p2f_ingress_create_deprecated_class_annotation_warning() {
+    let a = api();
+    let backend = json!({"service": {"name": "s", "port": {"number": 80}}});
+    let ing_ann = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "Ingress",
+        "metadata": {
+            "name": "ing-deprecated-class",
+            "annotations": {"kubernetes.io/ingress.class": "nginx"}
+        },
+        "spec": {"defaultBackend": backend}
+    });
+    match call(&a, Method::Post, INGS, &ing_ann) {
+        RestReply::Response(r) => {
+            assert_eq!(r.code, 201);
+            assert!(
+                r.warnings.iter().any(|w| w
+                    == r#"annotation "kubernetes.io/ingress.class" is deprecated, please use 'spec.ingressClassName' instead"#),
+                "missing deprecation warning: {:?}",
+                r.warnings
+            );
+        }
+        _ => panic!("expected response"),
+    }
+
+    let ing_class = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "Ingress",
+        "metadata": {"name": "ing-modern-class"},
+        "spec": {"ingressClassName": "nginx", "defaultBackend": backend}
+    });
+    match call(&a, Method::Post, INGS, &ing_class) {
+        RestReply::Response(r) => {
+            assert_eq!(r.code, 201);
+            assert!(
+                r.warnings.is_empty(),
+                "modern ingressClassName must not warn: {:?}",
+                r.warnings
+            );
+        }
+        _ => panic!("expected response"),
+    }
+}
+
+/// Regression for `[sig-network] ServiceCIDR and IPAddress API should support
+/// IPAddress API operations [Conformance]` (`test/e2e/network/service_cidrs.go:212-330`)
+/// plus IPv6 URL/selector/watch/Table/pagination and `noopNameGenerator` parity.
+#[test]
+fn r4_ipaddress_ipv6_e2e_api_operations() {
+    let a = api();
+    let parent_ref = json!({
+        "group": "mygroup",
+        "resource": "myresources",
+        "namespace": "foo",
+        "name": "bar"
+    });
+    let make_ip = |name: &str, label: &str| {
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IPAddress",
+            "metadata": {"name": name, "labels": {"type": label}},
+            "spec": {"parentRef": parent_ref}
+        })
+    };
+
+    // 1. Discovery lists `ipaddresses` under `networking.k8s.io/v1`.
+    let (c, disc) = req(&a, Method::Get, "/apis/networking.k8s.io/v1", Value::Null);
+    assert_eq!(c, 200, "{disc}");
+    assert!(
+        disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "ipaddresses" && r["namespaced"] == false),
+        "ipaddresses missing from discovery: {disc}"
+    );
+
+    // 2. Reject non-canonical IPv6, IPv4-mapped IPv6, leading-zero IPv4, and non-IP names.
+    for (bad, expect_substr) in [
+        ("not-an-ip", "must be a valid IP address"),
+        (
+            "2001:4860:4860:0::8888",
+            "must be in canonical form (\"2001:4860:4860::8888\")",
+        ),
+        ("0:0:0:0:0:0:0:0", "must be in canonical form (\"::\")"),
+        ("::ffff:1.1.1.1", "must not be an IPv4-mapped IPv6 address"),
+        ("1.1.1.01", "must not have leading 0s"),
+    ] {
+        let (c, o) = req(&a, Method::Post, IPADDRS, make_ip(bad, "bad"));
+        assert_eq!(c, 422, "{bad}: {o}");
+        assert!(msg(&o).contains(expect_substr), "{bad}: {o}");
+    }
+
+    // 3. `noopNameGenerator` (`pkg/registry/networking/ipaddress/strategy.go:37-45`):
+    //    `generateName` is used verbatim without appending a random suffix.
+    let (c, gen_ok) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IPAddress",
+            "metadata": {"generateName": "2001:db8::9"},
+            "spec": {"parentRef": parent_ref}
+        }),
+    );
+    assert_eq!(c, 201, "noopNameGenerator create failed: {gen_ok}");
+    assert_eq!(gen_ok["metadata"]["name"], "2001:db8::9");
+    let (c, gen_dup) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IPAddress",
+            "metadata": {"generateName": "2001:db8::9"},
+            "spec": {"parentRef": parent_ref}
+        }),
+    );
+    assert_eq!(c, 409, "duplicate noopNameGenerator must 409: {gen_dup}");
+    let (c, gen_bad) = req(
+        &a,
+        Method::Post,
+        IPADDRS,
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IPAddress",
+            "metadata": {"generateName": "not-an-ip"},
+            "spec": {"parentRef": parent_ref}
+        }),
+    );
+    assert_eq!(c, 422, "{gen_bad}");
+    assert!(
+        msg(&gen_bad).contains(r#"metadata.name: Invalid value: "not-an-ip":"#),
+        "must not append random suffix to generateName: {gen_bad}"
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Delete,
+            &format!("{IPADDRS}/2001:db8::9"),
+            Value::Null
+        )
+        .0,
+        200
+    );
+
+    // 4. Create IPv4, IPv6 (`fe80::42:1dff:fe84:f9e2` from upstream e2e), and `::`.
+    let v4 = "255.255.255.255";
+    let v6 = "fe80::42:1dff:fe84:f9e2";
+    let v6_zero = "::";
+    let (c, created_v4) = req(&a, Method::Post, IPADDRS, make_ip(v4, "broadcast"));
+    assert_eq!(c, 201, "{created_v4}");
+    assert!(!rv(&created_v4).is_empty());
+
+    let (c, created_v6) = req(&a, Method::Post, IPADDRS, make_ip(v6, "link-local"));
+    assert_eq!(c, 201, "{created_v6}");
+    assert_eq!(created_v6["metadata"]["name"], v6);
+    let v6_rv1: u64 = rv(&created_v6).parse().unwrap();
+
+    let (c, created_zero) = req(&a, Method::Post, IPADDRS, make_ip(v6_zero, "zero"));
+    assert_eq!(c, 201, "{created_zero}");
+    assert_eq!(created_zero["metadata"]["name"], v6_zero);
+
+    // 5. Patch (merge-patch, json-patch, SSA) on IPv6 name with colons.
+    let (c, patched_v6) = patch(
+        &a,
+        &format!("{IPADDRS}/{v6}"),
+        "application/merge-patch+json",
+        r#"{"metadata":{"annotations":{"patched":"true"}}}"#,
+    );
+    assert_eq!(c, 200, "{patched_v6}");
+    assert_eq!(patched_v6["metadata"]["annotations"]["patched"], "true");
+    let v6_rv2: u64 = rv(&patched_v6).parse().unwrap();
+    assert!(v6_rv2 > v6_rv1, "RV must advance: {v6_rv1} -> {v6_rv2}");
+
+    let (c, jpatched_v6) = patch(
+        &a,
+        &format!("{IPADDRS}/{v6}"),
+        "application/json-patch+json",
+        r#"[{"op":"add","path":"/metadata/annotations/jpatched","value":"yes"}]"#,
+    );
+    assert_eq!(c, 200, "{jpatched_v6}");
+    assert_eq!(jpatched_v6["metadata"]["annotations"]["jpatched"], "yes");
+
+    let ssa_doc = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {"name": v6, "annotations": {"ssa": "true"}},
+        "spec": {"parentRef": parent_ref}
+    });
+    let (c, ssa_v6) = patch(
+        &a,
+        &format!("{IPADDRS}/{v6}?fieldManager=e2e-test&force=true"),
+        "application/apply-patch+yaml",
+        &ssa_doc.to_string(),
+    );
+    assert_eq!(c, 200, "{ssa_v6}");
+    assert_eq!(ssa_v6["metadata"]["annotations"]["ssa"], "true");
+
+    // 6. Update (GET then PUT) on IPv6 name; immutable parentRef rejected.
+    let (c, mut fetched_v6) = req(&a, Method::Get, &format!("{IPADDRS}/{v6}"), Value::Null);
+    assert_eq!(c, 200, "{fetched_v6}");
+    fetched_v6["metadata"]["annotations"]["updated"] = json!("true");
+    let (c, updated_v6) = req(&a, Method::Put, &format!("{IPADDRS}/{v6}"), fetched_v6);
+    assert_eq!(c, 200, "{updated_v6}");
+    assert_eq!(updated_v6["metadata"]["annotations"]["updated"], "true");
+
+    let mut bad_update = updated_v6;
+    bad_update["spec"]["parentRef"]["name"] = json!("mutated");
+    let (c, o) = req(&a, Method::Put, &format!("{IPADDRS}/{v6}"), bad_update);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.parentRef"), "{o}");
+
+    // 7. Get by raw colons, percent-encoded colons, `::`, and Table representation.
+    let (c, pct) = req(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}/fe80%3A%3A42%3A1dff%3Afe84%3Af9e2"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{pct}");
+    assert_eq!(pct["metadata"]["name"], v6);
+
+    let (c, z) = req(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}/{v6_zero}"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{z}");
+    assert_eq!(z["metadata"]["name"], v6_zero);
+
+    let (c, tbl) = json_of(call_raw(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}/{v6}"),
+        &[],
+        "",
+        "application/json;as=Table;g=meta.k8s.io;v=v1",
+    ));
+    assert_eq!(c, 200, "{tbl}");
+    assert_eq!(tbl["kind"], "Table");
+    assert_eq!(tbl["rows"][0]["cells"][0], v6);
+    assert_eq!(tbl["rows"][0]["cells"][1], "myresources.mygroup/foo/bar");
+
+    // 8. List with labelSelector, fieldSelector metadata.name (raw + encoded + `::`), and pagination.
+    let (c, list) = req(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}?labelSelector=type%3Dlink-local"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["metadata"]["name"], v6);
+
+    for qs in [
+        format!("fieldSelector=metadata.name%3D{v6}"),
+        "fieldSelector=metadata.name%3Dfe80%3A%3A42%3A1dff%3Afe84%3Af9e2".to_owned(),
+    ] {
+        let (c, flist) = req(&a, Method::Get, &format!("{IPADDRS}?{qs}"), Value::Null);
+        assert_eq!(c, 200, "{qs}: {flist}");
+        assert_eq!(flist["items"].as_array().unwrap().len(), 1, "{qs}: {flist}");
+        assert_eq!(flist["items"][0]["metadata"]["name"], v6);
+    }
+
+    let (c, zlist) = req(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}?fieldSelector=metadata.name%3D%3A%3A"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{zlist}");
+    assert_eq!(zlist["items"].as_array().unwrap().len(), 1);
+    assert_eq!(zlist["items"][0]["metadata"]["name"], v6_zero);
+
+    // Pagination (`limit=1` + `continue`) across IPv4 + IPv6 keys.
+    let mut seen = Vec::new();
+    let mut cont = String::new();
+    loop {
+        let path = if cont.is_empty() {
+            format!("{IPADDRS}?limit=1")
+        } else {
+            format!("{IPADDRS}?limit=1&continue={cont}")
+        };
+        let (c, page) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(c, 200, "{page}");
+        for item in page["items"].as_array().unwrap() {
+            seen.push(item["metadata"]["name"].as_str().unwrap().to_owned());
+        }
+        cont = page["metadata"]["continue"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if cont.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, vec![v4, v6_zero, v6]);
+
+    // 9. Watch with labelSelector, fieldSelector metadata.name=<ipv6>, and legacy `/watch/`.
+    for wpath in [
+        format!("{IPADDRS}?watch=true&labelSelector=type%3Dlink-local"),
+        format!(
+            "{IPADDRS}?watch=true&fieldSelector=metadata.name%3Dfe80%3A%3A42%3A1dff%3Afe84%3Af9e2"
+        ),
+        format!("/apis/networking.k8s.io/v1/watch/ipaddresses/{v6}"),
+    ] {
+        let reply = call(&a, Method::Get, &wpath, &Value::Null);
+        assert!(matches!(reply, RestReply::Watch(_)), "{wpath}");
+        let evs = drain(reply).unwrap();
+        assert_eq!(evs.len(), 1, "{wpath}: {evs:?}");
+        assert_eq!(evs[0].kind, "ADDED");
+        assert_eq!(evs[0].object["metadata"]["name"], v6);
+    }
+
+    // 10. Delete individual IPv4 & `::`, then DeleteCollection for IPv6 `type=link-local`.
+    assert_eq!(
+        req(&a, Method::Delete, &format!("{IPADDRS}/{v4}"), Value::Null).0,
+        200
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Delete,
+            &format!("{IPADDRS}/{v6_zero}"),
+            Value::Null
+        )
+        .0,
+        200
+    );
+    let (c, dc) = req(
+        &a,
+        Method::Delete,
+        &format!("{IPADDRS}?labelSelector=type%3Dlink-local"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{dc}");
+    assert_eq!(dc["items"].as_array().unwrap().len(), 1);
+    assert_eq!(dc["items"][0]["metadata"]["name"], v6);
+
+    let (c, after) = req(
+        &a,
+        Method::Get,
+        &format!("{IPADDRS}?labelSelector=type%3Dlink-local"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{after}");
+    assert!(after["items"].as_array().unwrap().is_empty(), "{after}");
+}

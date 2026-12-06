@@ -457,7 +457,8 @@ fn validate_label_selector_requirement(
     errs
 }
 
-/// `metav1validation.ValidateLabelSelector` with
+/// `metav1validation.ValidateLabelSelector`
+/// (`apimachinery/pkg/apis/meta/v1/validation/validation.go:64-74`) with
 /// `AllowInvalidLabelValueInSelector: false` (`None` is valid).
 #[must_use]
 pub fn validate_label_selector(sel: Option<&LabelSelector>, path: &FieldPath) -> ErrorList {
@@ -465,7 +466,9 @@ pub fn validate_label_selector(sel: Option<&LabelSelector>, path: &FieldPath) ->
 }
 
 /// `metav1validation.ValidateLabelSelector(sel, opts, path)` (`None` is
-/// valid).
+/// valid). Matches upstream: `allow_invalid_label_value_in_selector` relaxes
+/// `matchExpressions` values only (`validation.go:71`); `matchLabels` are
+/// always validated strictly (`validation.go:69`).
 #[must_use]
 pub fn validate_label_selector_with_options(
     sel: Option<&LabelSelector>,
@@ -599,5 +602,36 @@ mod tests {
             FieldErrorType::Required,
             "spec.selector.matchExpressions[0].values"
         ));
+
+        // P2-a: `allow_invalid_label_value` relaxes matchExpressions values
+        // only, never matchLabels (`apimachinery/pkg/apis/meta/v1/validation/validation.go:69`).
+        let mut ml = BTreeMap::new();
+        ml.insert("app".to_owned(), "bad value!".to_owned());
+        let sel_both = LabelSelector {
+            match_labels: Some(ml),
+            match_expressions: vec![LabelSelectorRequirement {
+                key: "tier".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["bad expr!".to_owned()],
+            }],
+        };
+        let relaxed = validate_label_selector_with_options(
+            Some(&sel_both),
+            LabelSelectorValidationOptions {
+                allow_invalid_label_value_in_selector: true,
+            },
+            &p,
+        );
+        assert!(
+            relaxed.contains(FieldErrorType::Invalid, "spec.selector.matchLabels"),
+            "{relaxed}"
+        );
+        assert!(
+            !relaxed.contains(
+                FieldErrorType::Invalid,
+                "spec.selector.matchExpressions[0].values[0]"
+            ),
+            "{relaxed}"
+        );
     }
 }

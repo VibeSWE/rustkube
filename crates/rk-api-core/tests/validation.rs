@@ -22,8 +22,9 @@ use rk_api_core::validation::{
     PodValidationOptions, ServiceValidationOptions, validate_binding, validate_config_map,
     validate_config_map_update, validate_endpoints, validate_namespace, validate_node,
     validate_node_update, validate_pod, validate_pod_specific_annotation_updates,
-    validate_pod_template_spec, validate_pod_template_spec_with_options, validate_pod_update,
-    validate_secret, validate_secret_update, validate_service, validate_service_account,
+    validate_pod_template, validate_pod_template_spec, validate_pod_template_spec_with_options,
+    validate_pod_template_update, validate_pod_update, validate_secret, validate_secret_update,
+    validate_service, validate_service_account, validate_service_status_update,
     validate_service_update, validate_service_update_with_options, validate_service_with_options,
 };
 use rk_api_meta::validation::FieldPath;
@@ -3488,6 +3489,98 @@ fn p2_3_annotation_subscript_go_simple_lowercase() {
 }
 
 #[test]
+fn service_status_update_validation() {
+    let mut old = fixtures::service();
+    old.metadata.resource_version = "1".into();
+    old.spec.type_ = "ClusterIP".into();
+    let mut new = old.clone();
+    new.status.load_balancer.ingress = vec![rk_api_core::LoadBalancerIngress {
+        ip: "1.2.3.4".into(),
+        ip_mode: Some("VIP".into()),
+        ..Default::default()
+    }];
+    let errs = validate_service_status_update(&new, &old);
+    assert_only(&errs, T::Forbidden, "status.loadBalancer.ingress");
+
+    let mut lb_old = old.clone();
+    lb_old.spec.type_ = "LoadBalancer".into();
+    let mut lb_bad_ip = lb_old.clone();
+    lb_bad_ip.status.load_balancer.ingress = vec![rk_api_core::LoadBalancerIngress {
+        ip: "not-an-ip".into(),
+        ip_mode: Some("VIP".into()),
+        ..Default::default()
+    }];
+    assert_only(
+        &validate_service_status_update(&lb_bad_ip, &lb_old),
+        T::Invalid,
+        "status.loadBalancer.ingress[0].ip",
+    );
+
+    let mut lb_ipmode_no_ip = lb_old.clone();
+    lb_ipmode_no_ip.status.load_balancer.ingress = vec![rk_api_core::LoadBalancerIngress {
+        hostname: "a.example.com".into(),
+        ip_mode: Some("VIP".into()),
+        ..Default::default()
+    }];
+    assert_only(
+        &validate_service_status_update(&lb_ipmode_no_ip, &lb_old),
+        T::Forbidden,
+        "status.loadBalancer.ingress[0].ipMode",
+    );
+
+    let mut lb_ok = lb_old.clone();
+    lb_ok.status.load_balancer.ingress = vec![rk_api_core::LoadBalancerIngress {
+        ip: "1.2.3.4".into(),
+        ip_mode: Some("Proxy".into()),
+        ..Default::default()
+    }];
+    assert_valid(&validate_service_status_update(&lb_ok, &lb_old));
+}
+
+#[test]
+fn pod_template_create_and_update_validation() {
+    let mut pt = rk_api_core::PodTemplate {
+        metadata: rk_api_meta::ObjectMeta {
+            name: "pt1".into(),
+            namespace: "default".into(),
+            resource_version: "1".into(),
+            ..Default::default()
+        },
+        template: fixtures::pod_template(),
+        ..Default::default()
+    };
+    assert_valid(&validate_pod_template(&pt));
+
+    let mut bad = pt.clone();
+    if let Some(c) = bad
+        .template
+        .spec
+        .containers
+        .as_mut()
+        .and_then(|v| v.first_mut())
+    {
+        c.name = "Bad".into();
+    }
+    let errs = validate_pod_template(&bad);
+    assert!(
+        errs.contains(T::Invalid, "template.spec.containers[0].name"),
+        "{errs}"
+    );
+    let errs_upd = validate_pod_template_update(&bad, &pt);
+    assert!(
+        errs_upd.contains(T::Invalid, "template.spec.containers[0].name"),
+        "{errs_upd}"
+    );
+
+    pt.template.spec.containers = Some(Vec::new());
+    let errs_empty = validate_pod_template(&pt);
+    assert!(
+        errs_empty.contains(T::Required, "template.spec.containers"),
+        "{errs_empty}"
+    );
+}
+
+#[test]
 fn shared_podspec_checks_on_pod_and_pod_template_spec() {
     use rk_api_core::core_v1::{
         EnvVar, EnvVarSource, HostAlias, ObjectFieldSelector, TopologySpreadConstraint,
@@ -3992,5 +4085,169 @@ fn r3_p2_e_host_aliases_ipv4_mapped_leading_zeros_error_detail() {
     assert_eq!(
         errs_mapped.iter().next().unwrap().detail,
         "must not be an IPv4-mapped IPv6 address"
+    );
+}
+
+#[test]
+fn pod_template_drops_disabled_fields() {
+    use std::collections::BTreeMap;
+
+    use rk_api_core::validation::drop_disabled_pod_template_fields;
+    use rk_api_core::{EmptyDirVolumeSource, Lifecycle, PodSchedulingGroup};
+
+    let mut anns = BTreeMap::new();
+    anns.insert(
+        "pod.beta.kubernetes.io/init-containers".to_owned(),
+        "[]".to_owned(),
+    );
+    anns.insert("keep".to_owned(), "yes".to_owned());
+    let mut tpl = fixtures::pod_template();
+    tpl.metadata.annotations = Some(anns);
+    tpl.spec.volumes = vec![Volume {
+        name: "tmp".to_owned(),
+        volume_source: VolumeSource {
+            empty_dir: Some(Box::new(EmptyDirVolumeSource {
+                mode: Some(0o755),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    }];
+    if let Some(c) = tpl.spec.containers.as_mut().and_then(|v| v.first_mut()) {
+        c.volume_mounts = vec![VolumeMount {
+            name: "tmp".to_owned(),
+            mount_path: "/tmp".to_owned(),
+            bind_mount_options: vec!["nosuid".to_owned()],
+            ..Default::default()
+        }];
+        c.lifecycle = Some(Box::new(Lifecycle {
+            stop_signal: Some("SIGTERM".to_owned()),
+            ..Default::default()
+        }));
+    }
+    tpl.spec.scheduling_group = Some(Box::new(PodSchedulingGroup {
+        pod_group_name: Some("g1".to_owned()),
+    }));
+
+    // Create drops all disabled fields and legacy init-container annotations.
+    let mut created = tpl.clone();
+    drop_disabled_pod_template_fields(&mut created, None);
+    assert_eq!(
+        created
+            .spec
+            .volumes
+            .first()
+            .and_then(|v| v.volume_source.empty_dir.as_deref())
+            .and_then(|e| e.mode),
+        None
+    );
+    let c0 = created
+        .spec
+        .containers
+        .as_ref()
+        .and_then(|v| v.first())
+        .expect("c0");
+    assert!(
+        c0.volume_mounts
+            .first()
+            .is_some_and(|m| m.bind_mount_options.is_empty())
+    );
+    assert!(c0.lifecycle.is_none());
+    assert!(created.spec.scheduling_group.is_none());
+    assert_eq!(
+        created
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("pod.beta.kubernetes.io/init-containers")),
+        None
+    );
+    assert_eq!(
+        created
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("keep"))
+            .map(String::as_str),
+        Some("yes")
+    );
+
+    // Update preserves emptyDir.mode if old already had it in use.
+    let mut updated = tpl.clone();
+    drop_disabled_pod_template_fields(&mut updated, Some(&tpl));
+    assert_eq!(
+        updated
+            .spec
+            .volumes
+            .first()
+            .and_then(|v| v.volume_source.empty_dir.as_deref())
+            .and_then(|e| e.mode),
+        Some(0o755)
+    );
+}
+
+#[test]
+fn persistent_volume_create_and_update_validation() {
+    use std::collections::BTreeMap;
+
+    use rk_api_core::validation::{validate_persistent_volume, validate_persistent_volume_update};
+    use rk_api_core::{
+        HostPathVolumeSource, PersistentVolume, PersistentVolumeSource, PersistentVolumeSpec,
+    };
+
+    let mut cap = BTreeMap::new();
+    cap.insert("storage".to_owned(), Quantity::parse("1Gi").expect("qty"));
+    let pv = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pv-1".to_owned(),
+            resource_version: "1".to_owned(),
+            ..Default::default()
+        },
+        spec: PersistentVolumeSpec {
+            capacity: Some(cap),
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            persistent_volume_reclaim_policy: "Retain".to_owned(),
+            volume_mode: Some("Filesystem".to_owned()),
+            persistent_volume_source: PersistentVolumeSource {
+                host_path: Some(Box::new(HostPathVolumeSource {
+                    path: "/tmp/pv1".to_owned(),
+                    type_: Some(String::new()),
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_valid(&validate_persistent_volume(&pv));
+
+    // Create rejects missing volume source, bad volumeMode, bad reclaim policy.
+    let mut bad_create = pv.clone();
+    bad_create.spec.persistent_volume_source.host_path = None;
+    bad_create.spec.volume_mode = Some("Invalid".to_owned());
+    let errs = validate_persistent_volume(&bad_create);
+    assert!(errs.contains(T::Required, "spec"), "{errs}");
+    assert!(errs.contains(T::NotSupported, "spec.volumeMode"), "{errs}");
+
+    // Update rejects immutable volumeMode (`validation.go:2312`).
+    let mut bad_vm = pv.clone();
+    bad_vm.spec.volume_mode = Some("Block".to_owned());
+    let errs = validate_persistent_volume_update(&bad_vm, &pv);
+    assert!(errs.contains(T::Immutable, "volumeMode"), "{errs}");
+
+    // Update rejects immutable persistentvolumesource (`validation.go:2308`).
+    let mut bad_src = pv.clone();
+    if let Some(hp) = bad_src
+        .spec
+        .persistent_volume_source
+        .host_path
+        .as_deref_mut()
+    {
+        hp.path = "/tmp/other".to_owned();
+    }
+    let errs = validate_persistent_volume_update(&bad_src, &pv);
+    assert!(
+        errs.contains(T::Forbidden, "spec.persistentvolumesource"),
+        "{errs}"
     );
 }

@@ -174,6 +174,11 @@ pub trait ApiKind:
     /// adopt the status of `new`.
     fn adopt_status(&mut self, _new: &Self) {}
 
+    /// Clock-dependent part of `/status` `PrepareForUpdate` (run right after
+    /// [`Self::adopt_status`]), e.g. `PersistentVolume`'s
+    /// `status.lastPhaseTransitionTime`.
+    fn stamp_status_update_time(&mut self, _old: &Self, _now: rk_api_meta::Time) {}
+
     /// Extra `ShouldDeleteDuringUpdate` gate (namespaces also require empty
     /// `spec.finalizers`).
     fn deletable_on_update(&self) -> bool {
@@ -344,6 +349,12 @@ pub trait ApiKind:
     /// Whether this kind accepts JSON payloads carrying an alternate cohabiting
     /// `apiVersion` (e.g. `events.k8s.io/v1` <-> `v1` for `Event`).
     const SUPPORTS_ALTERNATE_JSON: bool = false;
+
+    /// Whether this kind uses a no-op name generator that returns
+    /// `metadata.generateName` verbatim instead of appending a random suffix
+    /// (upstream `ipaddress.Strategy` embeds `noopNameGenerator{}` at
+    /// `pkg/registry/networking/ipaddress/strategy.go:37-45`).
+    const NOOP_NAME_GENERATOR: bool = false;
 
     /// Decodes a JSON document carrying an alternate cohabiting `apiVersion`
     /// into `Self` (returning `None` when `(api_version, kind)` is not a
@@ -713,6 +724,10 @@ api_kind!(Service, rk_api_core::ServiceList, SERVICES {
     /// `serviceStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_core::validation::validate_service_status_update(self, old)
+    }
+
     fn service_mut(&mut self) -> Option<&mut Service> {
         Some(self)
     }
@@ -935,6 +950,11 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
 });
 
 api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES {
+    defaults!(rk_api_core::defaults::apply_defaults_persistent_volume);
+    validators!(
+        rk_api_core::validation::validate_persistent_volume,
+        rk_api_core::validation::validate_persistent_volume_update
+    );
     printer_table!();
     status_kind!();
 
@@ -946,6 +966,26 @@ api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES
             phase: "Pending".to_owned(),
             ..Default::default()
         };
+    }
+
+    fn stamp_create_time(&mut self, now: rk_api_meta::Time) {
+        self.status.last_phase_transition_time = Some(now);
+    }
+
+    /// `persistentvolumeStatusStrategy.PrepareForUpdate`
+    /// (`pkg/registry/core/persistentvolume/strategy.go:144-160`).
+    fn stamp_status_update_time(&mut self, old: &Self, now: rk_api_meta::Time) {
+        if old.status.phase == self.status.phase
+            && self.status.last_phase_transition_time.is_none()
+        {
+            self.status.last_phase_transition_time = old.status.last_phase_transition_time;
+        } else if old.status.phase != self.status.phase
+            && (self.status.last_phase_transition_time.is_none()
+                || self.status.last_phase_transition_time
+                    == old.status.last_phase_transition_time)
+        {
+            self.status.last_phase_transition_time = Some(now);
+        }
     }
 });
 
@@ -1232,7 +1272,37 @@ api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICA
 });
 
 api_kind!(PodTemplate, rk_api_core::PodTemplateList, PODTEMPLATES {
+    defaults!(rk_api_core::defaults::apply_defaults_pod_template);
+    validators!(
+        rk_api_core::validation::validate_pod_template,
+        rk_api_core::validation::validate_pod_template_update
+    );
     printer_table!();
+
+    /// `podTemplateStrategy.PrepareForCreate`
+    /// (`pkg/registry/core/podtemplate/strategy.go:52`): drop disabled pod
+    /// template fields before validation.
+    fn prepare_for_create(&mut self) {
+        rk_api_core::validation::drop_disabled_pod_template_fields(&mut self.template, None);
+    }
+
+    /// `podTemplateStrategy.PrepareForUpdate`
+    /// (`pkg/registry/core/podtemplate/strategy.go:82`): drop disabled pod
+    /// template fields before generation comparison and validation.
+    fn prepare_for_update(&mut self, old: &Self) {
+        rk_api_core::validation::drop_disabled_pod_template_fields(
+            &mut self.template,
+            Some(&old.template),
+        );
+    }
+
+    /// `podTemplateStrategy.PrepareForUpdate`
+    /// (`pkg/registry/core/podtemplate/strategy.go:86`): uses
+    /// `apiequality.Semantic.DeepEqual` so `None` and `Some(empty)` maps/slices
+    /// (e.g. `nodeSelector: {}`) do not bump `metadata.generation`.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_api_core::semantic_eq(&self.template, &old.template)
+    }
 });
 
 // ---------------------------------------------------------------------------
@@ -2053,6 +2123,10 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
     admission_variant!(Ingress);
+    validators!(
+        rk_api_networking::validation::validate_ingress_create,
+        rk_api_networking::validation::validate_ingress_update
+    );
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2065,10 +2139,38 @@ api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
     /// `ingressStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_networking::validation::validate_ingress_status_update(self, old)
+    }
+
+    /// `ingressStrategy.WarningsOnCreate`
+    /// (`pkg/registry/networking/ingress/strategy.go:103-111`): warn when the
+    /// deprecated `kubernetes.io/ingress.class` annotation is set without
+    /// `spec.ingressClassName`.
+    fn warnings_on_create(&self) -> Vec<String> {
+        let ann = rk_api_networking::validation::ANNOTATION_INGRESS_CLASS;
+        let has_ann = self
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(ann));
+        if has_ann && self.spec.ingress_class_name.is_none() {
+            vec![format!(
+                "annotation {ann:?} is deprecated, please use 'spec.ingressClassName' instead"
+            )]
+        } else {
+            Vec::new()
+        }
+    }
 });
 
 api_kind!(NetworkPolicy, rk_api_networking::NetworkPolicyList, NETWORKPOLICIES {
     defaults!(rk_api_networking::defaults::apply_defaults_network_policy);
+    validators!(
+        rk_api_networking::validation::validate_network_policy,
+        rk_api_networking::validation::validate_network_policy_update
+    );
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2076,11 +2178,20 @@ api_kind!(NetworkPolicy, rk_api_networking::NetworkPolicyList, NETWORKPOLICIES {
     ) -> Result<Table, WireError> {
         crate::table::network_policy(items, list, opts)
     }
-    spec_eq!();
+    fn spec_eq(&self, old: &Self) -> bool {
+        // Upstream `networkPolicyStrategy.PrepareForUpdate` uses
+        // `reflect.DeepEqual` (`pkg/registry/networking/networkpolicy/strategy.go:61`),
+        // which distinguishes nil vs empty map (`matchLabels: None` vs `Some({})`).
+        self.spec == old.spec
+    }
 });
 
 api_kind!(IngressClass, rk_api_networking::IngressClassList, INGRESSCLASSES {
     defaults!(rk_api_networking::defaults::apply_defaults_ingress_class);
+    validators!(
+        rk_api_networking::validation::validate_ingress_class,
+        rk_api_networking::validation::validate_ingress_class_update
+    );
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2088,9 +2199,15 @@ api_kind!(IngressClass, rk_api_networking::IngressClassList, INGRESSCLASSES {
     ) -> Result<Table, WireError> {
         crate::table::ingress_class(items, list, opts)
     }
+    spec_eq!();
 });
 
 api_kind!(IPAddress, rk_api_networking::IPAddressList, IPADDRESSES {
+    const NOOP_NAME_GENERATOR: bool = true;
+    validators!(
+        rk_api_networking::validation::validate_ip_address,
+        rk_api_networking::validation::validate_ip_address_update
+    );
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2101,6 +2218,10 @@ api_kind!(IPAddress, rk_api_networking::IPAddressList, IPADDRESSES {
 });
 
 api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
+    validators!(
+        rk_api_networking::validation::validate_service_cidr,
+        rk_api_networking::validation::validate_service_cidr_update
+    );
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2109,6 +2230,25 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
         crate::table::service_cidr(items, list, opts)
     }
     status_kind!(reset);
+
+    /// `serviceCIDRStatusStrategy.GetResetFields` + `PrepareForUpdate`
+    /// (`pkg/registry/networking/servicecidr/strategy.go:136-157`,
+    /// `apimachinery/pkg/apis/meta/v1/helpers.go:265`): `spec` and the
+    /// `ResetObjectMetaForStatus` metadata fields are restored from `old`
+    /// (so submitted fields outside that list, such as `metadata.generateName`,
+    /// survive).
+    ///
+    /// Also notes `ServiceCIDRStatusFieldWiping`
+    /// (`pkg/registry/networking/servicecidr/strategy.go:71-86`,
+    /// `pkg/features/kube_features.go:2160-2163`, default `true` since v1.36):
+    /// fixed at its v1.37.3 default (`status_kind!(reset)`); RustKube exposes
+    /// no feature-gate flag to disable it.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["metadata"]]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_networking::validation::validate_service_cidr_status_update(self, old)
+    }
 });
 
 // ---------------------------------------------------------------------------

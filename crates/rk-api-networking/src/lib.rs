@@ -7,6 +7,8 @@
 //!   carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and `type_meta()`.
 //! * [`defaults`]: upstream `SetDefaults_*` ports for NetworkPolicy and IngressClass
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
+//! * [`validation`]: upstream `pkg/apis/networking/validation` ports for
+//!   NetworkPolicy, Ingress, IngressClass, IPAddress and ServiceCIDR.
 //!
 //! Zero async, zero I/O, zero `unsafe`.
 
@@ -30,6 +32,7 @@ pub mod defaults;
     clippy::cast_possible_wrap
 )]
 pub mod generated;
+pub mod validation;
 
 pub use generated::networking_v1;
 pub use generated::networking_v1::{GROUP, VERSION};

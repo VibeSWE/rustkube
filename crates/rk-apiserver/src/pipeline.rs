@@ -1087,7 +1087,9 @@ impl<S: KvStore> ApiPipeline<S> {
         mut obj: K,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, Vec<String>)> {
-        let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
+        let generated = !K::NOOP_NAME_GENERATOR
+            && obj.meta().name.is_empty()
+            && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
         let requested = obj.service().is_some().then(|| obj.clone());
@@ -1179,7 +1181,11 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         if m.name.is_empty() && !m.generate_name.is_empty() {
             let base = m.generate_name.clone();
-            obj.meta_mut().name = self.generate_name(&base);
+            obj.meta_mut().name = if K::NOOP_NAME_GENERATOR {
+                base
+            } else {
+                self.generate_name(&base)
+            };
         }
         obj.prepare_named(None);
     }
@@ -1457,7 +1463,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .tracking
             .is_on()
             .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
-        let mut new = before_update(old, new, mode)?;
+        let mut new = before_update(old, new, mode, self.now())?;
         if let Some(m) = managed {
             new.meta_mut().managed_fields = m;
             keep_managed_timestamps(&mut new, old);
@@ -2532,7 +2538,12 @@ pub(crate) fn validate_create<K: ApiKind>(obj: &K) -> ApiResult<()> {
 }
 
 /// `rest.BeforeUpdate` + the mode's `PrepareForUpdate`.
-pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> ApiResult<K> {
+pub(crate) fn before_update<K: ApiKind>(
+    old: &K,
+    new: K,
+    mode: UpdateMode,
+    now: rk_api_meta::Time,
+) -> ApiResult<K> {
     let mut new = match mode {
         UpdateMode::Main | UpdateMode::Scale => {
             let mut n = new;
@@ -2544,7 +2555,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             }
             n
         }
-        UpdateMode::Status => status_base(old, new),
+        UpdateMode::Status => status_base(old, new, now),
         UpdateMode::Approval => approval_base(old, new),
         UpdateMode::EphemeralContainers => ephemeral_containers_base(old, new),
         UpdateMode::Finalize => {
@@ -2618,10 +2629,11 @@ fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
 /// The object a `/status` write stores: `old` with the request's status
 /// (and, under a [`ApiKind::STATUS_RESET`] strategy, the request's metadata
 /// minus the reset paths).
-fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
+fn status_base<K: ApiKind>(old: &K, mut new: K, now: rk_api_meta::Time) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
     base.adopt_status(&new);
+    base.stamp_status_update_time(old, now);
     if let Some(reset) = K::STATUS_RESET {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
     }
@@ -2631,6 +2643,12 @@ fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
 
 /// The status strategy keeps only `spec` (and the listed metadata paths):
 /// metadata comes from the request.
+///
+/// When `reset` includes `["metadata"]`, restores only the exact
+/// `metav1.ResetObjectMetaForStatus` field list
+/// (`apimachinery/pkg/apis/meta/v1/helpers.go:265-276`), preserving
+/// request fields outside that list (such as `generateName` and
+/// `managedFields`).
 fn status_reset_meta(
     mut meta: rk_api_meta::ObjectMeta,
     old: &rk_api_meta::ObjectMeta,
@@ -2638,8 +2656,18 @@ fn status_reset_meta(
 ) -> rk_api_meta::ObjectMeta {
     meta.generation = old.generation;
     for path in reset {
-        if let ["metadata", field] = path {
-            keep_meta_field(&mut meta, old, field);
+        match path {
+            ["metadata"] => {
+                meta.deletion_timestamp = old.deletion_timestamp;
+                meta.generation = old.generation;
+                meta.self_link.clone_from(&old.self_link);
+                meta.labels.clone_from(&old.labels);
+                meta.annotations.clone_from(&old.annotations);
+                meta.finalizers.clone_from(&old.finalizers);
+                meta.owner_references.clone_from(&old.owner_references);
+            }
+            ["metadata", field] => keep_meta_field(&mut meta, old, field),
+            _ => {}
         }
     }
     meta

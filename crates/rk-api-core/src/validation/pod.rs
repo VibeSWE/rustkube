@@ -24,10 +24,11 @@ use crate::core_v1::{
     EnvFromSource, EnvVar, EphemeralContainer, EphemeralContainerCommon, FileKeySelector,
     HostAlias, KeyToPath, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
     ObjectFieldSelector, Pod, PodCertificateProjection, PodDNSConfig, PodOS, PodSecurityContext,
-    PodSpec, PodTemplateSpec, PreferredSchedulingTerm, Probe, ProbeHandler, ProjectedVolumeSource,
-    ResourceClaim, ResourceFieldSelector, ResourceRequirements, SeccompProfile, SecretKeySelector,
-    SecurityContext, ServiceAccountTokenProjection, Toleration, TopologySpreadConstraint, Volume,
-    VolumeDevice, VolumeMount, VolumeSource, WindowsSecurityContextOptions,
+    PodSpec, PodTemplate, PodTemplateSpec, PreferredSchedulingTerm, Probe, ProbeHandler,
+    ProjectedVolumeSource, ResourceClaim, ResourceFieldSelector, ResourceRequirements,
+    SeccompProfile, SecretKeySelector, SecurityContext, ServiceAccountTokenProjection, Toleration,
+    TopologySpreadConstraint, Volume, VolumeDevice, VolumeMount, VolumeSource,
+    WindowsSecurityContextOptions,
 };
 use crate::semantic_eq;
 
@@ -4642,6 +4643,36 @@ pub fn validate_pod_template_spec_with_options(
 #[must_use]
 pub fn validate_pod_template_spec(t: &PodTemplateSpec, path: &FieldPath) -> ErrorList {
     validate_pod_template_spec_with_options(t, PodValidationOptions::TEMPLATE, path)
+}
+
+/// `ValidatePodTemplate` (`pkg/apis/core/validation/validation.go:6974`).
+#[must_use]
+pub fn validate_pod_template(pt: &PodTemplate) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &pt.metadata,
+        true,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    errs.append(validate_pod_template_spec(
+        &pt.template,
+        &FieldPath::new("template"),
+    ));
+    errs
+}
+
+/// `ValidatePodTemplateUpdate` (`pkg/apis/core/validation/validation.go:6982`).
+#[must_use]
+pub fn validate_pod_template_update(new: &PodTemplate, old: &PodTemplate) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let opts = PodValidationOptions::for_pod_template_update(&old.template);
+    errs.append(validate_pod_template_spec_with_options(
+        &new.template,
+        opts,
+        &FieldPath::new("template"),
+    ));
+    errs
 }
 
 /// `validateContainersOnlyForPod`: no leading / trailing whitespace in images.
