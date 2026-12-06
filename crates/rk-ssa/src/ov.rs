@@ -12,7 +12,7 @@ use rk_dyndoc::{DynDoc, DynNode, NodeId, ValueKind, ValueRef};
 
 use crate::error::{PatchError, arena};
 
-/// Object key: borrowed from an input arena, owned only for RFC 6901-unescaped
+/// Object key: borrowed from an input arena, owned only for `~0` / `~1`-unescaped
 /// JSON-patch tokens.
 pub(crate) type Key<'a> = Cow<'a, str>;
 
@@ -128,12 +128,19 @@ impl<'s, 'a> View<'s, 'a> {
         }
     }
 
-    /// Array element / object member addressed by an RFC 6901 token.
+    /// Array element / object member addressed by a JSON-patch token
+    /// (`partialDoc.get` / `partialArray.get`, see [`parse_index`]).
     pub(crate) fn child(self, tok: &str) -> Option<Self> {
         match self.kind() {
             ValueKind::Object => self.field(tok),
             ValueKind::Array => {
-                let idx = parse_index(tok, usize::MAX, false)?;
+                let len = match self {
+                    Self::Ov(Ov::Arr(a)) => a.len(),
+                    Self::Ov(Ov::Ref(v) | Ov::Pruned(v)) => v.len(),
+                    Self::Val(v, _) => v.len(),
+                    Self::Ov(Ov::Obj(_)) => return None,
+                };
+                let idx = parse_index(tok, len, false)?;
                 match self {
                     Self::Ov(Ov::Arr(a)) => a.get(idx).map(Self::Ov),
                     Self::Ov(Ov::Ref(v)) => v.index(idx).map(|c| Self::Val(c, false)),
@@ -156,23 +163,38 @@ impl<'s, 'a> View<'s, 'a> {
     }
 }
 
-/// RFC 6901 array index: decimal without leading zeros (`"0"` allowed),
-/// `< len`, or `== len` / `"-"` when `allow_end` (JSON-patch `add`).
+/// JSON-patch array index exactly as `gopkg.in/evanphx/json-patch.v4`
+/// (v4.13.0, vendored by Kubernetes v1.37.3) resolves it in `partialArray`
+/// `set` / `get` / `remove` (`patch.go:409-427`, `:468-522`) and `add`
+/// (`patch.go:429-466`):
+///
+/// * the token goes through `strconv.Atoi`: an optional `+` / `-` sign and
+///   leading zeros are accepted (`"01"` is `1`, `"+1"` is `1`, `"-0"` is `0`),
+///   anything else (`""`, `"1.0"`, `"x"`, 64-bit overflow) is invalid;
+/// * `SupportNegativeIndices` defaults to `true`, so a negative index counts
+///   from the end: `-1` is the last element;
+/// * `add` (`allow_end`) sees `len + 1` slots: `"-"` and `len` append, `-1`
+///   also appends, `-(len + 1)` prepends;
+/// * every other operation requires `idx < len` (and `"-"` is invalid).
 pub(crate) fn parse_index(tok: &str, len: usize, allow_end: bool) -> Option<usize> {
     if tok == "-" {
         return allow_end.then_some(len);
     }
-    let bytes = tok.as_bytes();
-    let valid = match bytes {
-        [b'0'] => true,
-        [] | [b'0', ..] => false,
-        _ => bytes.iter().all(u8::is_ascii_digit),
+    // `i64::from_str` and Go's `strconv.Atoi` (64-bit `int`) accept and
+    // reject the same spellings: optional sign, ASCII digits, no `_`.
+    let idx: i64 = tok.parse().ok()?;
+    let slots = if allow_end { len.checked_add(1)? } else { len };
+    let signed_slots = i64::try_from(slots).ok()?;
+    let idx = if idx < 0 {
+        if idx < -signed_slots {
+            return None;
+        }
+        idx + signed_slots
+    } else {
+        idx
     };
-    if !valid {
-        return None;
-    }
-    let idx: usize = tok.parse().ok()?;
-    (idx < len || (allow_end && idx == len)).then_some(idx)
+    let idx = usize::try_from(idx).ok()?;
+    (idx < slots).then_some(idx)
 }
 
 fn wrap(v: ValueRef<'_>, pruned: bool) -> Ov<'_> {
