@@ -8,18 +8,24 @@
 # write <= 50 ms, per-pod overhead < 1 MiB) plus per-metric regression thresholds.
 #
 # Usage:
-#   # (b) compare an already-captured RustKube report (or per-node reports to merge)
+#   # (b) compare the 3 per-node RustKube captures (each validated, then merged;
+#   #     pre-merged merged_cluster reports are rejected because merging hides gaps)
 #   tools/bench-vs-k3s-baseline/run.sh \
 #       --baseline-report <k3s-3node.json> \
-#       --rustkube-report <rustkube-3node.json> \
+#       --rustkube-node-report <node-a.json> \
+#       --rustkube-node-report <node-b.json> \
+#       --rustkube-node-report <node-c.json> \
 #       --server-version-json <kubectl-version.json> \
 #       --report-out <comparison.json>
 #
-#   # (a) live: verify the shipped release binary + serving identity, capture, compare
+#   # (a) live: verify the shipped release binary + serving identity, capture THIS
+#   #     node (single-node capture), merge with the 2 peer nodes' captures, compare.
+#   #     --measure-arg accepts only allowlisted --flag=VALUE tuning tokens.
 #   tools/bench-vs-k3s-baseline/run.sh \
 #       --baseline-report <k3s-3node.json> \
 #       --bin-dir <dir containing rustkube-server-single> \
 #       --kubeconfig <kubeconfig> \
+#       --rustkube-node-report <peer-b.json> --rustkube-node-report <peer-c.json> \
 #       --measure-arg=--metrics-url=<url> --measure-arg=--pod-count=<n> \
 #       --duration 24h --interval 60s \
 #       --report-out <comparison.json>

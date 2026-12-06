@@ -10,8 +10,10 @@ Only `self.assert*` is used (no bare `assert`), so `python3 -O` / `-OO` run the 
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 TOOL_DIR = pathlib.Path(__file__).resolve().parent
@@ -189,6 +192,67 @@ def rk_cluster(**kw: Any) -> Dict[str, Any]:
     return merged([rk_node(n, **kw) for n in NODE_NAMES])
 
 
+def rk_nodes(**kw: Any) -> List[Dict[str, Any]]:
+    return [rk_node(n, **kw) for n in NODE_NAMES]
+
+
+def merged_allow_dups(hosts: Tuple[str, ...]) -> Dict[str, Any]:
+    """Harness merge with its duplicate/empty-identity guard switched off (forged-cluster fixture)."""
+    return measure.merge_node_reports([rk_node(h) for h in hosts], allow_duplicate_nodes=True, allow_skips=False)
+
+
+def rk_single_labeled_3node() -> Dict[str, Any]:
+    """Astra R1 P1-1 repro: ONE local capture run with `--cluster-nodes 3 --node-role cluster`."""
+    rep = rk_node(NODE_NAMES[0])
+    rep["target"]["node_count"] = 3
+    rep["target"]["node_role"] = "cluster"
+    return rep
+
+
+def rk_single_forged_cluster_fields() -> Dict[str, Any]:
+    """A single-node capture that also forges every merged-cluster identity field except `mode`."""
+    rep = rk_single_labeled_3node()
+    rep["merged_nodes"] = list(NODE_NAMES)
+    rep["host"]["hostname"] = ",".join(NODE_NAMES)
+    return rep
+
+
+def node_with(idx: int, path: Tuple[str, ...], value: Any) -> List[Dict[str, Any]]:
+    nodes = rk_nodes()
+    set_path(nodes[idx], path, value)
+    return nodes
+
+
+def cli_report(mod: Any, *, nodes: Optional[List[Any]] = None, rk_report: Any = None,
+               live: bool = False, extra: Tuple[str, ...] = ()) -> Dict[str, Any]:
+    """Run `mod.main` end-to-end on temp files; a usage error becomes {"verdict": "EXIT<code>"}."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+
+        def w(name: str, obj: Any) -> str:
+            p = root / name
+            p.write_text(json.dumps(obj), encoding="utf-8")
+            return str(p)
+
+        argv = ["--baseline-report", w("k3s.json", k3s_cluster())]
+        if rk_report is not None:
+            argv += ["--rustkube-report", w("rk.json", rk_report)]
+        for i, n in enumerate(nodes or []):
+            argv += ["--rustkube-node-report", w(f"node{i}.json", n)]
+        if live:
+            argv += ["--bin-dir", str(root / "no-such-bin"), "--kubeconfig", w("kubeconfig", {})]
+        else:
+            argv += ["--server-version-json", w("version.json", RK_VERSION)]
+        out = root / "out.json"
+        argv += [*extra, "--report-out", str(out), "--quiet"]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                mod.main(argv)
+        except SystemExit as exc:
+            return {"verdict": f"EXIT{exc.code}"}
+        return json.loads(out.read_text(encoding="utf-8"))
+
+
 RK_VERSION = {
     "clientVersion": {"gitVersion": "v1.37.3", "gitCommit": "abc123", "compiler": "gc"},
     "serverVersion": {"major": "1", "minor": "37", "gitVersion": "v1.37.3", "gitCommit": "rustkube",
@@ -338,7 +402,65 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("pods_per_runtime_total", lambda m: c(m, k3s_cluster(), merged(
             [rk_node(n, rt_pss=MIB * pods_total // 3) for n in NODE_NAMES])), "FAIL",
          ("bench_per_pod_overhead", "FAIL")),
+        # --- Astra R1 P1-1: 3 distinct, corroborated node captures before the 3-node PSS gate ---
+        ("p1_1_single_capture_labeled_3node", lambda m: c(m, k3s_cluster(), rk_single_labeled_3node()), "FAIL",
+         ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_single_capture_forged_fields", lambda m: c(m, k3s_cluster(), rk_single_forged_cluster_fields()),
+         "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_two_node_merge", lambda m: c(m, k3s_cluster(), merged([rk_node(n) for n in NODE_NAMES[:2]])),
+         "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_duplicate_identities", lambda m: c(m, k3s_cluster(), merged_allow_dups(
+            (NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[1]))), "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_empty_identity", lambda m: c(m, k3s_cluster(), merged_allow_dups(
+            ("", NODE_NAMES[1], NODE_NAMES[2]))), "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_hostname_uncorroborated", lambda m: c(m, k3s_cluster(), set_path(
+            rk_cluster(), ("merged_nodes",), ["forged-x", "forged-y", "forged-z"])), "FAIL",
+         ("bench_3node_pss_hard_gate", "FAIL")),
+        ("p1_1_node_count_uncorroborated", lambda m: c(m, k3s_cluster(), set_path(
+            rk_cluster(), ("target", "node_count"), 4)), "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        # --- Astra R1 P1-2: control-plane PSS must be matched (> 0) ---
+        ("p1_2_control_plane_pss_zero", lambda m: c(m, k3s_cluster(), _cand_with(
+            ("memory_process", "by_role", "control_plane", "pss_bytes"), 0)), "FAIL", None),
+        ("p1_2_runtime_only_nodes", lambda m: cli_report(m, nodes=[rk_node(n, cp_pss=0) for n in NODE_NAMES]),
+         "FAIL", None),
+        # --- Astra R1 P1-3: every node validated BEFORE merging (CLI path) ---
+        ("p1_3_cli_valid_nodes_pass", lambda m: cli_report(m, nodes=rk_nodes()), "PASS",
+         ("bench_3node_pss_hard_gate", "PASS")),
+        ("p1_3_node_zero_writes_null_p95", lambda m: cli_report(m, nodes=_zero_write_node_set()), "FAIL", None),
+        ("p1_3_node_zero_capture_samples", lambda m: cli_report(m, nodes=node_with(
+            2, ("capture", "sample_count"), 0)), "FAIL", None),
+        ("p1_3_node_api_unavailable", lambda m: cli_report(m, nodes=node_with(
+            0, ("summary", "latency", "api", "available"), False)), "FAIL", None),
+        ("p1_3_node_nan_read_p99", lambda m: cli_report(m, nodes=node_with(
+            1, ("summary", "latency", "api", "reads", "p99_ms"), float("nan"))), "FAIL", None),
+        ("p1_3_node_cp_pss_zero", lambda m: cli_report(m, nodes=node_with(
+            2, ("summary", "memory_process", "by_role", "control_plane", "pss_bytes"), 0)), "FAIL", None),
+        ("p1_3_premerged_report_rejected", lambda m: cli_report(m, rk_report=rk_cluster()), "FAIL", None),
+        ("p1_3_single_report_labeled_3node", lambda m: cli_report(m, rk_report=rk_single_labeled_3node()),
+         "FAIL", ("bench_3node_pss_hard_gate", "FAIL")),
+        # --- Astra R1 P1-4: --measure-arg allowlist (usage error, exit 2) ---
+        ("p1_4_measure_arg_cluster_nodes", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--cluster-nodes=3",)), "EXIT2", None),
+        ("p1_4_measure_arg_kubeconfig", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--kubeconfig=/tmp/other",)), "EXIT2", None),
+        ("p1_4_measure_arg_merge", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--merge",)), "EXIT2", None),
+        ("p1_4_measure_arg_positional", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=evil.json",)), "EXIT2", None),
+        ("p1_4_measure_arg_abbrev_output", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--out=/tmp/x.json",)), "EXIT2", None),
+        ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
+                                 "--measure-arg=--no-kubectl")), "FAIL", None),
     ]
+
+
+def _zero_write_node_set() -> List[Dict[str, Any]]:
+    """Astra R1 P1-3 repro: node b has 0 write samples and a null write p95 (merge would hide it)."""
+    nodes = rk_nodes()
+    set_path(nodes[1], ("summary", "latency", "api", "writes", "count"), 0)
+    set_path(nodes[1], ("summary", "latency", "api", "writes", "p95_ms"), None)
+    return nodes
 
 
 def _normalize_kw(kw: Dict[str, Any]) -> Dict[str, Any]:
@@ -473,7 +595,11 @@ class HarnessSchemaContractTests(unittest.TestCase):
             self.assertEqual(rep["target"]["node_count"], 3)
 
     def test_end_to_end_real_measure_capture_merge_and_compare(self) -> None:
-        """Real measure.py captures over a fake /proc + loopback mock metrics, real --merge, then compare."""
+        """Real measure.py captures over a fake /proc + loopback mock metrics, then per-node validate + merge.
+
+        The RustKube control plane is the shipped `rustkube-server-single` binary (Astra R1 P1-2): its
+        /proc comm is the 15-char truncation `rustkube-server`, and each node has its own hostname (P1-1).
+        """
         sys.path.insert(0, str(HARNESS_DIR))
         try:
             import test_measure as tm  # noqa: WPS433 - harness's own fixture helpers
@@ -508,7 +634,8 @@ class HarnessSchemaContractTests(unittest.TestCase):
                         ck, "/system.slice/k3s.service", current=800 * MIB, anon=710 * MIB, file_b=70 * MIB,
                         shmem=4 * MIB, slab_unreclaimable=12 * MIB, sock=2 * MIB, pagetables=4 * MIB)
                     tm._write_fake_proc_entry(
-                        pr, 300, "rustkube", ["/usr/bin/rustkube", "server"], pss_kib=24_576,
+                        pr, 300, "rustkube-server", ["/usr/bin/rustkube-server-single", "--config", "x"],
+                        pss_kib=24_576,
                         pss_anon_kib=17_408, pss_file_kib=7_168, rss_kib=25_600, priv_dirty_kib=17_000,
                         cgroup_rel="/system.slice/rustkube.service")
                     tm._write_fake_proc_entry(
@@ -525,17 +652,30 @@ class HarnessSchemaContractTests(unittest.TestCase):
                         out = root / f"{target}-{i}.json"
                         argv = list(common)
                         argv[1], argv[3] = str(proc), str(cg)
-                        rc = measure.main(["--target", target, *argv,
-                                           "--metrics-url", f"http://127.0.0.1:{port}/metrics", "-o", str(out)])
+                        with unittest.mock.patch.object(measure.socket, "gethostname",
+                                                        return_value=f"e2e-{target}-node-{i}"):
+                            rc = measure.main(["--target", target, *argv, "--metrics-url",
+                                               f"http://127.0.0.1:{port}/metrics", "-o", str(out)])
                         self.assertEqual(rc, 0)
                         outs.append(str(out))
+                for path in rk_nodes:
+                    node = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+                    cp = node["summary"]["memory_process"]["by_role"]["control_plane"]
+                    self.assertEqual(cp["count"], 1, "rustkube-server-single not classified as control plane")
+                    self.assertGreater(cp["pss_bytes"], 0)
                 k3s_merged, rk_merged = root / "k3s-3node.json", root / "rk-3node.json"
                 for nodes, out in ((k3s_nodes, k3s_merged), (rk_nodes, rk_merged)):
-                    self.assertEqual(measure.main(["--merge", *nodes, "--allow-duplicate-nodes", "-o", str(out)]), 0)
+                    self.assertEqual(measure.main(["--merge", *nodes, "-o", str(out)]), 0)
                 vjson = root / "version.json"
                 vjson.write_text(json.dumps(RK_VERSION), encoding="utf-8")
                 out = root / "cmp.json"
+                # The pre-merged report is rejected (merging hides per-node gaps) ...
                 rc = cb.main(["--baseline-report", str(k3s_merged), "--rustkube-report", str(rk_merged),
+                              "--server-version-json", str(vjson), "--report-out", str(out), "--quiet"])
+                self.assertEqual(rc, 1)
+                # ... the per-node captures are validated individually, then merged and compared.
+                node_args = [a for path in rk_nodes for a in ("--rustkube-node-report", path)]
+                rc = cb.main(["--baseline-report", str(k3s_merged), *node_args,
                               "--server-version-json", str(vjson), "--report-out", str(out), "--quiet"])
                 text = out.read_text(encoding="utf-8")
                 rep = json.loads(text, parse_constant=lambda s: self.fail(f"non-strict JSON constant {s}"))
@@ -543,6 +683,9 @@ class HarnessSchemaContractTests(unittest.TestCase):
                 self.assertEqual(rep["verdict"], "PASS")
                 self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["PASS"] * 3)
                 self.assertGreater(metric(rep, "core_plumbing_pss_mib")["ratio_k3s_over_rustkube"], 10.0)
+                self.assertGreater(metric(rep, "control_plane_pss_mib")["rustkube"], 0.0)
+                self.assertEqual(rep["rustkube"]["distinct_node_identities"], 3)
+                self.assertNotIn("e2e-rustkube-node-", text)
                 self.assertEqual(rep["harness"]["baseline_schema_version"], 1)
                 self.assertIn("metrics", rep["harness_side_by_side"])
                 hn = socket.gethostname()
@@ -721,12 +864,179 @@ class BehaviorTests(unittest.TestCase):
         self.assertIn("coverage", "\n".join(rep["warnings"]))
 
 
+class AstraR1BlockerTests(unittest.TestCase):
+    """Targeted regression tests for the four Astra R1 P1 blockers."""
+
+    # --- P1-1 ---------------------------------------------------------------------------
+    def test_p1_1_distinct_node_identities(self) -> None:
+        cases = [
+            (rk_cluster(), 3, None),
+            (rk_single_labeled_3node(), 1, "single-node capture"),
+            (rk_single_forged_cluster_fields(), 1, "single-node capture"),
+            (merged([rk_node(n) for n in NODE_NAMES[:2]]), 2, None),
+            (merged_allow_dups((NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[1])), 2, "duplicate"),
+            (merged_allow_dups(("", NODE_NAMES[1], NODE_NAMES[2])), 0, "empty/invalid"),
+            (merged_allow_dups((" pad", NODE_NAMES[1], NODE_NAMES[2])), 0, "empty/invalid"),
+            (del_path(rk_cluster(), ("merged_nodes",)), 0, "merged_nodes missing"),
+            (set_path(rk_cluster(), ("merged_nodes",), ["x", "y", "z"]), 3, "does not corroborate"),
+            (set_path(rk_cluster(), ("host", "hostname"), "a,b,c"), 3, "does not corroborate"),
+            (set_path(rk_cluster(), ("target", "node_count"), 4), 3, "target.node_count=4"),
+            (set_path(rk_cluster(), ("target", "node_count"), "3"), 3, "target.node_count=non_numeric"),
+        ]
+        for i, (rep, want_n, want_problem) in enumerate(cases):
+            n, problem = cb.distinct_node_identities(rep)
+            self.assertEqual(n, want_n, i)
+            if want_problem is None:
+                self.assertIsNone(problem, i)
+            else:
+                self.assertIn(want_problem, problem or "", i)
+
+    def test_p1_1_single_capture_labeled_3node_fails_gate_but_would_otherwise_pass(self) -> None:
+        cand = rk_single_labeled_3node()
+        rep = run_compare(k3s_cluster(), cand)
+        g = gate(rep, "bench_3node_pss_hard_gate")
+        self.assertEqual((rep["verdict"], g["status"], g["counts_for_gate"]), ("FAIL", "FAIL", False))
+        self.assertLess(g["actual"], cb.PSS_3NODE_LIMIT_MIB)  # the PSS value itself would have passed
+        self.assertEqual(rep["summary"]["failed_exit_criteria"], ["bench_3node_pss_hard_gate"])
+        self.assertNotIn("counts_for_gate", gate(run_compare(k3s_cluster(), rk_cluster()),
+                                                 "bench_3node_pss_hard_gate"))
+
+    # --- P1-2 ---------------------------------------------------------------------------
+    def test_p1_2_classifier_matches_rustkube_server_single(self) -> None:
+        argv = ["/usr/local/bin/rustkube-server-single", "--data-dir", "/var/lib/rk"]
+        for target in ("rustkube", "auto"):
+            self.assertEqual(measure.classify_process("rustkube-server", argv, target), ("rustkube", "control_plane"))
+            # comm-only (no argv, e.g. zombie): 15-char truncated /proc comm
+            self.assertEqual(measure.classify_process("rustkube-server", [], target), ("rustkube", "control_plane"))
+        self.assertIsNone(measure.classify_process("rustkube-server", argv, "k3s"))
+        self.assertEqual(measure.classify_process("rustkube-rt", ["/usr/bin/rustkube-rt"], "rustkube"),
+                         ("rustkube", "runtime_daemon"))
+
+    def test_p1_2_control_plane_pss_required_nonzero(self) -> None:
+        for bad in (0, None, "__delete__"):
+            cand = rk_cluster()
+            path = ("summary",) + cb.CONTROL_PLANE_PSS_PATH
+            del_path(cand, path) if bad == "__delete__" else set_path(cand, path, bad)
+            rep = run_compare(k3s_cluster(), cand)
+            self.assertEqual(rep["verdict"], "FAIL", bad)
+            self.assertTrue(any("rustkube: summary.memory_process.by_role.control_plane.pss_bytes" in e
+                                for e in rep["errors"]), (bad, rep["errors"]))
+        # Runtime daemon alone satisfies process_count/core_process_count but not the control-plane check.
+        node = rk_node(NODE_NAMES[0], cp_pss=0)
+        errs = cb.validate_report(node, "n", "rustkube")
+        self.assertEqual(errs, ["n: summary.memory_process.by_role.control_plane.pss_bytes is 0 "
+                                "(control-plane process not matched)"])
+        self.assertEqual(cb.validate_report(rk_node(NODE_NAMES[0]), "n", "rustkube"), [])
+
+    # --- P1-3 ---------------------------------------------------------------------------
+    def test_p1_3_merge_would_hide_bad_node_but_per_node_validation_fails_closed(self) -> None:
+        nodes = _zero_write_node_set()
+        hidden = run_compare(k3s_cluster(), merged(copy.deepcopy(nodes)))
+        self.assertEqual(hidden["verdict"], "PASS", "fixture no longer demonstrates the merge-hides-gap hazard")
+        cand, errors = cb.merge_validated_nodes(nodes, 1)
+        self.assertIsNone(cand)
+        self.assertTrue(any(e.startswith("rustkube node report #1: required api_write_p95_ms") for e in errors),
+                        errors)
+        self.assertEqual(cb.merge_validated_nodes(rk_nodes(), 1)[1], [])
+
+    def test_p1_3_each_per_node_defect_detected(self) -> None:
+        cases: List[Tuple[Tuple[str, ...], Any, str]] = [
+            (("capture", "sample_count"), 0, "zero-sample capture"),
+            (("summary", "latency", "api", "writes", "count"), 0, "api_write_p95_ms"),
+            (("summary", "latency", "api", "writes", "p95_ms"), None, "api_write_p95_ms (latency.api.writes.p95_ms) null"),
+            (("summary", "latency", "api", "reads", "p99_ms"), float("nan"), "api_read_p99_ms"),
+            (("summary", "latency", "api", "all", "p50_ms"), -1.0, "api_all_p50_ms (latency.api.all.p50_ms) negative"),
+            (("summary", "latency", "api", "all", "p95_ms"), float("inf"), "api_all_p95_ms"),
+            (("summary", "latency", "api", "available"), False, "latency.api unavailable"),
+            (("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"), True, "core_plumbing_pss_mib"),
+            (("summary", "memory_process", "by_role", "control_plane", "pss_bytes"), 0, "control_plane.pss_bytes is 0"),
+            (("summary", "memory_process", "process_count"), 0, "process_count"),
+            (("host", "hostname"), "", "host.hostname missing/invalid"),
+            (("host", "hostname"), "a,b", "host.hostname missing/invalid"),
+            (("host", "hostname"), None, "host.hostname missing/invalid"),
+            (("mode",), "merged_cluster", "already a merged_cluster report"),
+            (("target", "detected"), "k3s", "target.detected='k3s'"),
+        ]
+        for idx in range(3):
+            for path, value, needle in cases:
+                errors = cb.validate_node_reports(node_with(idx, path, value), 1)
+                self.assertTrue(any(e.startswith(f"rustkube node report #{idx}:") and needle in e for e in errors),
+                                (idx, path, value, errors))
+                self.assertFalse(any(n in e for n in NODE_NAMES for e in errors), errors)
+        self.assertEqual(cb.validate_node_reports(rk_nodes(), 1), [])
+        self.assertTrue(any("duplicate node identity" in e
+                            for e in cb.validate_node_reports([rk_node("x"), rk_node("y"), rk_node("x")], 1)))
+        self.assertTrue(cb.validate_node_reports([None], 1))
+
+    def test_p1_3_min_latency_samples_applies_per_node(self) -> None:
+        nodes = node_with(2, ("summary", "latency", "api", "writes", "count"), 99)
+        self.assertEqual(cb.validate_node_reports(nodes, 99), [])
+        errors = cb.validate_node_reports(nodes, 100)
+        self.assertTrue(any(e.startswith("rustkube node report #2: required api_write_p50_ms") for e in errors))
+
+    # --- P1-4 ---------------------------------------------------------------------------
+    def _harness_option_strings(self) -> List[str]:
+        parser = measure.build_arg_parser()
+        return sorted({o for a in parser._actions for o in a.option_strings})
+
+    def test_p1_4_allowlist_is_subset_of_harness_flags_and_excludes_owned_flags(self) -> None:
+        harness = set(self._harness_option_strings())
+        allowed = cb.MEASURE_ARG_VALUE_FLAGS | cb.MEASURE_ARG_BOOL_FLAGS
+        self.assertTrue(allowed <= harness, allowed - harness)
+        owned = {"--merge", "--diff", "--diff-format", "--allow-duplicate-nodes", "--fail-on-budget",
+                 "--allow-skips", "--target", "--node-role", "--cluster-nodes", "--pid", "--process-regex",
+                 "--cgroup-path", "--proc-root", "--cgroup-root", "--kubeconfig", "--duration", "--interval",
+                 "-o", "--output", "--samples-out", "--no-samples-file", "--compact", "-h", "--help",
+                 "--metrics-token", "--bpftool-bin"}
+        self.assertTrue(owned <= harness, owned - harness)
+        self.assertEqual(allowed & owned, set())
+        parser = measure.build_arg_parser()
+        bool_actions = {o for a in parser._actions if a.nargs == 0 for o in a.option_strings}
+        self.assertEqual(cb.MEASURE_ARG_BOOL_FLAGS, cb.MEASURE_ARG_BOOL_FLAGS & bool_actions)
+        self.assertEqual(cb.MEASURE_ARG_VALUE_FLAGS & bool_actions, set())
+
+    def test_p1_4_every_non_allowlisted_harness_flag_rejected(self) -> None:
+        allowed = cb.MEASURE_ARG_VALUE_FLAGS | cb.MEASURE_ARG_BOOL_FLAGS
+        for opt in self._harness_option_strings():
+            if opt in allowed:
+                continue
+            for tok in (opt, f"{opt}=secret-value-123"):
+                errs = cb.validate_measure_args([tok])
+                self.assertEqual(len(errs), 1, tok)
+                self.assertNotIn("secret-value-123", errs[0])
+
+    def test_p1_4_allowlisted_forms(self) -> None:
+        ok = ["--metrics-url=https://127.0.0.1:6443/metrics", "--metrics-token-file=/run/t", "--pod-count=23",
+              "--node-name=n1", "--rate-window=2s", "--no-kubectl", "--insecure-skip-verify", "--probe-sched-yield",
+              "--metrics-url=--merge"]  # a value that merely looks like a flag stays a value (single token)
+        self.assertEqual(cb.validate_measure_args(ok), [])
+        bad = ["--metrics-url", "--metrics-url=", "--no-kubectl=true", "--metrics-u=x", "--kube=/x", "--out=/x",
+               "--clus=3", "-ox", "x.json", "", "--", "--target", "--node-role=cluster",
+               "--cluster-nodes=3", "--merge", "--diff", "--kubeconfig=/k"]
+        for i, tok in enumerate(bad):
+            errs = cb.validate_measure_args([tok])
+            self.assertEqual(len(errs), 1, tok)
+            self.assertIn(f"--measure-arg #0", errs[0])
+        errs = cb.validate_measure_args(["/home/someone/secret-token-file"])
+        self.assertIn("<non-flag token>", errs[0])
+        self.assertNotIn("secret-token-file", errs[0])
+
+    def test_p1_4_run_live_capture_refuses_non_allowlisted_args_defensively(self) -> None:
+        ns = cb.build_parser().parse_args(["--baseline-report", "x", "--bin-dir", "b", "--kubeconfig", "k"])
+        ns.measure_arg = ["--cluster-nodes=3"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "o.json"
+            self.assertIn("rejected", cb.run_live_capture(ns, out) or "")
+            self.assertFalse(out.exists())
+
+
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self._tmp.name)
         self.base = self._write("k3s.json", k3s_cluster())
         self.cand = self._write("rk.json", rk_cluster())
+        self.nodes = [self._write(f"rk-node{i}.json", n) for i, n in enumerate(rk_nodes())]
         self.ver = self._write("version.json", RK_VERSION)
 
     def tearDown(self) -> None:
@@ -737,6 +1047,9 @@ class CliTests(unittest.TestCase):
         p.write_text(raw if raw is not None else json.dumps(obj), encoding="utf-8")
         return str(p)
 
+    def _node_args(self, paths: Optional[List[str]] = None) -> List[str]:
+        return [a for p in (self.nodes if paths is None else paths) for a in ("--rustkube-node-report", p)]
+
     def _main(self, *argv: str) -> Tuple[int, Dict[str, Any]]:
         out = self.root / "out.json"
         if out.exists():
@@ -745,48 +1058,55 @@ class CliTests(unittest.TestCase):
         return rc, json.loads(out.read_text(encoding="utf-8"))
 
     def test_report_mode_pass_and_fail_exit_codes(self) -> None:
-        rc, rep = self._main("--baseline-report", self.base, "--rustkube-report", self.cand,
-                             "--server-version-json", self.ver)
-        self.assertEqual((rc, rep["verdict"], rep["mode"]), (0, "PASS", "report"))
-        bad = self._write("bad.json", None, raw=json.dumps(rk_cluster()).replace(
+        rc, rep = self._main("--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver)
+        self.assertEqual((rc, rep["verdict"], rep["mode"]), (0, "PASS", "report"), rep["errors"])
+        bad = self._write("bad.json", None, raw=json.dumps(rk_node(NODE_NAMES[1])).replace(
             '"p95_ms": 14.0', '"p95_ms": NaN', 1))
-        rc, rep = self._main("--baseline-report", self.base, "--rustkube-report", bad,
-                             "--server-version-json", self.ver)
+        rc, rep = self._main("--baseline-report", self.base,
+                             *self._node_args([self.nodes[0], bad, self.nodes[2]]), "--server-version-json", self.ver)
         self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
-        self.assertIn("api_write_p95_ms", rep["summary"]["failed_metrics"])
+        self.assertTrue(any("node report #1" in e and "api_write_p95_ms" in e and "nan" in e
+                            for e in rep["errors"]), rep["errors"])
         self.assertEqual(gate(rep, "bench_api_write_p95_normal")["status"], "FAIL")
 
     def test_infinity_literal_and_invalid_json_and_missing_file(self) -> None:
-        inf = self._write("inf.json", None, raw=json.dumps(rk_cluster()).replace(
+        inf = self._write("inf.json", None, raw=json.dumps(rk_node(NODE_NAMES[2])).replace(
             '"total_plumbing_excl_dns_rss_bytes": ', '"total_plumbing_excl_dns_rss_bytes": Infinity, "x": ', 1))
-        rc, rep = self._main("--baseline-report", self.base, "--rustkube-report", inf,
+        rc, rep = self._main("--baseline-report", self.base, *self._node_args(self.nodes[:2] + [inf]),
                              "--server-version-json", self.ver)
         self.assertEqual(rc, 1)
-        self.assertEqual(metric(rep, "core_plumbing_rss_mib")["status"], "FAIL")
+        self.assertTrue(any("node report #2" in e and "core_plumbing_rss_mib" in e and "inf" in e
+                            for e in rep["errors"]), rep["errors"])
         broken = self._write("broken.json", None, raw="{not json")
-        rc, rep = self._main("--baseline-report", broken, "--rustkube-report", self.cand,
-                             "--server-version-json", self.ver)
+        rc, rep = self._main("--baseline-report", broken, *self._node_args(), "--server-version-json", self.ver)
         self.assertEqual(rc, 1)
         self.assertTrue(any("invalid JSON" in e for e in rep["errors"]))
-        rc, rep = self._main("--baseline-report", str(self.root / "nope.json"), "--rustkube-report", self.cand,
+        rc, rep = self._main("--baseline-report", str(self.root / "nope.json"), *self._node_args(),
                              "--server-version-json", self.ver)
         self.assertEqual(rc, 1)
         self.assertTrue(any("not found" in e for e in rep["errors"]))
 
     def test_node_report_mode_merges_with_harness(self) -> None:
-        nodes = [self._write(f"n{i}.json", rk_node(n)) for i, n in enumerate(NODE_NAMES)]
-        argv = ["--baseline-report", self.base, "--server-version-json", self.ver]
-        for n in nodes:
-            argv += ["--rustkube-node-report", n]
-        rc, rep = self._main(*argv)
+        nodes = self.nodes
+        rc, rep = self._main("--baseline-report", self.base, "--server-version-json", self.ver, *self._node_args())
         self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["errors"])
         self.assertEqual(rep["rustkube"]["node_count"], 3)
-        dup = ["--baseline-report", self.base, "--server-version-json", self.ver,
-               "--rustkube-node-report", nodes[0], "--rustkube-node-report", nodes[0],
-               "--rustkube-node-report", nodes[1]]
-        rc, rep = self._main(*dup)
+        self.assertEqual(rep["rustkube"]["distinct_node_identities"], 3)
+        rc, rep = self._main("--baseline-report", self.base, "--server-version-json", self.ver,
+                             *self._node_args([nodes[0], nodes[0], nodes[1]]))
         self.assertEqual(rc, 1)
-        self.assertTrue(any("merge_node_reports" in e for e in rep["errors"]))
+        self.assertTrue(any("node report #1: duplicate node identity" in e for e in rep["errors"]), rep["errors"])
+        self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["FAIL"] * 3)
+        text = json.dumps(rep)
+        for n in NODE_NAMES:
+            self.assertNotIn(n, text)
+        # Fewer than 3 distinct node captures can never pass the 3-node gate.
+        rc, rep = self._main("--baseline-report", self.base, "--server-version-json", self.ver,
+                             *self._node_args(nodes[:2]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(gate(rep, "bench_3node_pss_hard_gate")["status"], "FAIL")
+        self.assertIs(gate(rep, "bench_3node_pss_hard_gate")["counts_for_gate"], False)
+        self.assertIn("2 distinct corroborated node capture(s)", gate(rep, "bench_3node_pss_hard_gate")["detail"])
 
     def test_usage_errors_exit_2(self) -> None:
         cases = [
@@ -803,6 +1123,19 @@ class CliTests(unittest.TestCase):
              "--regression-threshold-pct", "nan"],
             ["--baseline-report", self.base, "--rustkube-report", self.cand, "--server-version-json", self.ver,
              "--min-latency-samples", "0"],
+            # --measure-arg is live-mode only, and allowlisted even there.
+            ["--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver,
+             "--measure-arg=--metrics-url=http://x/metrics"],
+            ["--baseline-report", self.base, "--bin-dir", str(self.root), "--kubeconfig", self.ver,
+             "--measure-arg=--merge"],
+            ["--baseline-report", self.base, "--bin-dir", str(self.root), "--kubeconfig", self.ver,
+             "--measure-arg=--cluster-nodes=3"],
+            ["--baseline-report", self.base, *self._node_args(), "--bin-dir", str(self.root)],
+            # --expected-nodes / --allow-duplicate-nodes no longer exist (no uncorroborated node-count knob).
+            ["--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver,
+             "--expected-nodes", "3"],
+            ["--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver,
+             "--allow-duplicate-nodes"],
         ]
         devnull = open(os.devnull, "w", encoding="utf-8")
         old = sys.stderr
@@ -838,22 +1171,83 @@ class CliTests(unittest.TestCase):
         return {"bin": str(bin_dir), "kubectl": str(kubectl), "measure": str(measure_stub),
                 "marker": str(marker), "kubeconfig": kubeconfig, "server": str(server)}
 
+    def _live(self, fx: Dict[str, str], *extra: str) -> Tuple[int, Dict[str, Any]]:
+        return self._main("--baseline-report", self.base, "--bin-dir", fx["bin"], "--kubeconfig", fx["kubeconfig"],
+                          "--kubectl", fx["kubectl"], "--measure-py", fx["measure"], *extra)
+
     def test_live_mode_with_stubbed_binary_kubectl_and_harness(self) -> None:
-        fx = self._live_fixture(RK_VERSION, rk_cluster())
+        # This host captures node a only; nodes b and c are the peers' own per-node captures.
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
         secret = "--metrics-token-file=/var/secret/token-value-xyz"
-        rc, rep = self._main("--baseline-report", self.base, "--bin-dir", fx["bin"], "--kubeconfig",
-                             fx["kubeconfig"], "--kubectl", fx["kubectl"], "--measure-py", fx["measure"],
-                             f"--measure-arg={secret}")
+        rc, rep = self._live(fx, *self._node_args(self.nodes[1:]), f"--measure-arg={secret}")
         self.assertEqual((rc, rep["verdict"], rep["mode"]), (0, "PASS", "live"), rep["errors"])
         self.assertEqual(rep["rustkube"]["binary"]["sha256"], cb.sha256_file(pathlib.Path(fx["server"])))
         self.assertIn("rustkube-server-single", rep["rustkube"]["binary"]["version_output"])
         self.assertTrue(rep["rustkube"]["identity"]["verified"])
-        ran = pathlib.Path(fx["marker"]).read_text(encoding="utf-8")
-        for tok in ("--target rustkube", "--cluster-nodes 3", "--node-role cluster", secret):
-            self.assertIn(tok, ran)
+        self.assertEqual(rep["rustkube"]["distinct_node_identities"], 3)
+        ran = pathlib.Path(fx["marker"]).read_text(encoding="utf-8").split(" ")
+        self.assertIn(secret, ran)
+        self.assertEqual(ran[ran.index("--target") + 1], "rustkube")
+        # Astra R1 P1-1: a single-node capture is never labeled as a 3-node cluster.
+        self.assertNotIn("--cluster-nodes", ran)
+        self.assertNotIn("--node-role", ran)
+        # Harness-owned flags come after every forwarded tuning token.
+        self.assertLess(ran.index(secret), ran.index("--target"))
         text = (self.root / "out.json").read_text(encoding="utf-8")
         self.assertNotIn("token-value-xyz", text)
         self.assertNotIn(fx["kubeconfig"], text)
+
+    def test_live_single_local_capture_cannot_pass_3node_gate(self) -> None:
+        """Astra R1 P1-1 repro: one ~26 MiB local capture must not PASS `3-node PSS <= 96 MiB`."""
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        rc, rep = self._live(fx)
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        g = gate(rep, "bench_3node_pss_hard_gate")
+        self.assertEqual(g["status"], "FAIL")
+        self.assertIs(g["counts_for_gate"], False)
+        self.assertIn("1 distinct corroborated node capture(s)", g["detail"])
+        self.assertEqual(rep["rustkube"]["distinct_node_identities"], 1)
+        # Even if the local measure.py report claims a 3-node cluster, it is still one node.
+        fx = self._live_fixture(RK_VERSION, rk_single_labeled_3node())
+        rc, rep = self._live(fx)
+        self.assertEqual(rc, 1)
+        self.assertEqual(gate(rep, "bench_3node_pss_hard_gate")["status"], "FAIL")
+
+    def test_live_peer_with_same_identity_as_local_rejected(self) -> None:
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        rc, rep = self._live(fx, *self._node_args([self.nodes[0], self.nodes[1]]))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("node report #1: duplicate node identity" in e for e in rep["errors"]), rep["errors"])
+
+    def test_live_peer_with_invalid_measurements_rejected_before_merge(self) -> None:
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        bad_peer = self._write("bad-peer.json", _zero_write_node_set()[1])
+        rc, rep = self._live(fx, *self._node_args([bad_peer, self.nodes[2]]))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("node report #1: required api_write_p95_ms" in e for e in rep["errors"]), rep["errors"])
+
+    def test_live_mode_rejects_forbidden_measure_args_before_running(self) -> None:
+        """Astra R1 P1-4: mode/identity/output overrides via --measure-arg are usage errors (exit 2)."""
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        forbidden = ["--merge", "--merge=a.json", "--diff=a", "--kubeconfig=/tmp/other", "--out=/tmp/x",
+                     "--output=/tmp/x", "-o", "-o/tmp/x", "--target=k3s", "--target=auto", "--cluster-nodes=3",
+                     "--node-role=cluster", "--host=x", "--duration=1s", "--interval=1s", "--proc-root=/tmp/p",
+                     "--pid=1", "--process-regex=.", "--allow-duplicate-nodes", "--allow-skips",
+                     "--metrics-token=abc", "--metrics-url", "--no-kubectl=1", "positional.json", ""]
+        devnull = open(os.devnull, "w", encoding="utf-8")
+        old = sys.stderr
+        sys.stderr = devnull
+        try:
+            for tok in forbidden:
+                with self.assertRaises(SystemExit) as cm:
+                    cb.main(["--baseline-report", self.base, "--bin-dir", fx["bin"], "--kubeconfig",
+                             fx["kubeconfig"], "--kubectl", fx["kubectl"], "--measure-py", fx["measure"],
+                             *self._node_args(self.nodes[1:]), f"--measure-arg={tok}", "--quiet"])
+                self.assertEqual(cm.exception.code, 2, tok)
+                self.assertFalse(pathlib.Path(fx["marker"]).exists(), f"capture ran with --measure-arg={tok}")
+        finally:
+            sys.stderr = old
+            devnull.close()
 
     def test_live_mode_refuses_non_rustkube_server_before_benchmarking(self) -> None:
         fx = self._live_fixture(K3S_VERSION, rk_cluster())
@@ -872,20 +1266,20 @@ class CliTests(unittest.TestCase):
         self.assertFalse(pathlib.Path(fx["marker"]).exists())
 
     def test_live_mode_capture_of_wrong_target_fails(self) -> None:
-        fx = self._live_fixture(RK_VERSION, k3s_cluster())
-        rc, rep = self._main("--baseline-report", self.base, "--bin-dir", fx["bin"], "--kubeconfig",
-                             fx["kubeconfig"], "--kubectl", fx["kubectl"], "--measure-py", fx["measure"])
+        fx = self._live_fixture(RK_VERSION, k3s_node(NODE_NAMES[0]))
+        rc, rep = self._live(fx, *self._node_args(self.nodes[1:]))
         self.assertEqual(rc, 1)
-        self.assertTrue(any("rustkube: target.detected='k3s'" in e for e in rep["errors"]))
+        self.assertTrue(any("rustkube node report #0: target.detected='k3s'" in e for e in rep["errors"]),
+                        rep["errors"])
 
     def test_optimize_levels_same_verdicts_via_subprocess(self) -> None:
-        bad = self._write("bad.json", set_path(rk_cluster(), ("summary", "latency", "api", "writes", "p95_ms"),
-                                               51.0))
+        bad = self._write("bad.json", set_path(rk_node(NODE_NAMES[1]), ("summary", "latency", "api", "writes",
+                                                                          "p95_ms"), 51.0))
         for flag in ([], ["-O"], ["-OO"]):
-            for cand, want_rc in ((self.cand, 0), (bad, 1)):
+            for cand, want_rc in ((self.nodes, 0), ([self.nodes[0], bad, self.nodes[2]], 1)):
                 out = self.root / "sub.json"
                 proc = subprocess.run(
-                    [sys.executable, *flag, str(SCRIPT), "--baseline-report", self.base, "--rustkube-report", cand,
+                    [sys.executable, *flag, str(SCRIPT), "--baseline-report", self.base, *self._node_args(cand),
                      "--server-version-json", self.ver, "--report-out", str(out)],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=120)
                 self.assertEqual(proc.returncode, want_rc, (flag, proc.stderr.decode()[-2000:]))
@@ -904,7 +1298,35 @@ class CliTests(unittest.TestCase):
 MUTATIONS: List[Tuple[str, str, str]] = [
     ("pss gate <= becomes <", "ok = mib <= PSS_3NODE_LIMIT_MIB", "ok = mib < PSS_3NODE_LIMIT_MIB"),
     ("pss limit loosened", "PSS_3NODE_LIMIT_MIB = 96.0", "PSS_3NODE_LIMIT_MIB = 97.0"),
-    ("node-count check dropped", "if nproblem is not None or nodes != EXPECTED_NODE_COUNT:", "if False:"),
+    # Astra R1 P1-1: distinct, corroborated node identities gate the 3-node PSS criterion.
+    ("P1-1 identity gate dropped", "if iproblem is not None or distinct != EXPECTED_NODE_COUNT:", "if False:"),
+    ("P1-1 distinct count unchecked", "if iproblem is not None or distinct != EXPECTED_NODE_COUNT:",
+     "if iproblem is not None:"),
+    ("P1-1 single-capture mode accepted", "    if mode != \"merged_cluster\":\n        return 1,",
+     "    if False:\n        return 1,"),
+    ("P1-1 empty identity accepted", "    if not all(_valid_identity(n) for n in names):", "    if False:"),
+    ("P1-1 hostname corroboration dropped",
+     "    if not isinstance(hostname, str) or hostname.split(\",\") != names:", "    if False:"),
+    ("P1-1 node_count corroboration dropped", "    if problem is not None or nodes != distinct:", "    if False:"),
+    # Astra R1 P1-2: control-plane PSS must be > 0.
+    ("P1-2 control-plane PSS unchecked", "        if problem is not None or not cp_pss:", "        if False:"),
+    # Astra R1 P1-3: per-node validation before merging.
+    ("P1-3 per-node validation skipped", "    errors = validate_node_reports(nodes, min_samples)\n    if errors:",
+     "    errors = []\n    if errors:"),
+    ("P1-3 per-node required metrics unchecked",
+     "            _v, problem = _sampled_value(node, path, cpath, min_samples, 1.0)\n            if problem is not None:",
+     "            _v, problem = _sampled_value(node, path, cpath, min_samples, 1.0)\n            if False:"),
+    ("P1-3 per-node api availability unchecked",
+     "        if not api_ok:\n", "        if False:\n"),
+    ("P1-3 pre-merged --rustkube-report accepted",
+     "            if isinstance(candidate, dict) and candidate.get(\"mode\") == \"merged_cluster\":",
+     "            if False:"),
+    # Astra R1 P1-4: --measure-arg allowlist.
+    ("P1-4 allowlist not enforced in main", "    if bad_measure_args:\n        parser.error",
+     "    if False:\n        parser.error"),
+    ("P1-4 non-allowlisted flag accepted",
+     "        else:\n            errors.append(f\"--measure-arg #{i} ({shown}) is not an allowed",
+     "        elif False:\n            errors.append(f\"--measure-arg #{i} ({shown}) is not an allowed"),
     ("zero pss accepted", "    elif not pss:\n", "    elif False:\n"),
     ("write p95 <= becomes <", "ok = v <= API_WRITE_P95_LIMIT_MS", "ok = v < API_WRITE_P95_LIMIT_MS"),
     ("write sample floor dropped", "if cproblem is not None or (cnt or 0) < min_samples:",

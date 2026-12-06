@@ -56,6 +56,7 @@ K3S_CONTROL_NAMES = frozenset({"k3s", "k3s-server", "k3s-agent"})
 RUSTKUBE_CONTROL_NAMES = frozenset(
     {
         "rustkube",
+        "rustkube-server-single", "rustkube-server",  # shipped release binary (+ its 15-char /proc comm)
         "rk-apiserver",
         "rk-kubelet",
         "rk-scheduler",

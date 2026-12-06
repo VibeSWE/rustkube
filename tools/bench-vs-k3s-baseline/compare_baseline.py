@@ -14,10 +14,25 @@ Two modes:
             verifies the shipped release binary (sha256 + `--version`), verifies the
             serving apiserver identity via `kubectl version -o json`
             (`compiler == "rustc"` and `gitCommit == "rustkube"`), then re-runs
-            `measure.py --target rustkube` on this host and compares.
-(b) report: `--rustkube-report <json>` (or `--rustkube-node-report` x N, merged with
+            `measure.py --target rustkube` on this host as a single-node capture
+            (never `--cluster-nodes N`) and merges it with the peer nodes'
+            `--rustkube-node-report` captures.
+(b) report: `--rustkube-node-report` x N (one per node, merged with
             `measure.merge_node_reports`) plus `--server-version-json` (captured
             `kubectl version -o json` or raw `/version` body) for the identity proof.
+            `--rustkube-report` accepts only a single per-node capture (diagnostic;
+            it can never satisfy the 3-node gate): pre-merged `merged_cluster`
+            reports are rejected because merging hides per-node gaps.
+
+Every per-node report is validated individually BEFORE merging (sample counts,
+required metrics, control-plane PSS > 0, distinct non-empty host identity), and the
+3-node PSS gate counts only a merged report built from exactly 3 distinct,
+corroborated node identities (`merged_nodes` == `host.hostname` split ==
+`target.node_count`), never an uncorroborated `node_count` scalar.
+
+`--measure-arg` is restricted to `MEASURE_ARG_VALUE_FLAGS` / `MEASURE_ARG_BOOL_FLAGS`
+(metrics/probe tuning only); mode, target, identity, process-discovery and output
+flags of measure.py are harness-owned and rejected as usage errors.
 
 Exit criteria (verbatim from `docs/build-graph/graph.yaml`, see `EXIT_CRITERIA`):
   * `3-node PSS <= 96 MiB hard gate`
@@ -156,6 +171,21 @@ PEAK_METRICS: Tuple[Tuple[str, str, Tuple[str, ...], float, str], ...] = (
 
 PER_POD_METRIC_ID = "per_pod_overhead_kib"
 
+CONTROL_PLANE_PSS_PATH = ("memory_process", "by_role", "control_plane", "pss_bytes")
+
+# `--measure-arg` allowlist (exact option strings of measure.py). Value flags must use the
+# single-token `--flag=value` form; boolean flags must be bare. Everything else -- positional
+# tokens, short options, argparse prefix abbreviations, and every harness-owned flag (`--merge`,
+# `--diff`, `--target`, `--node-role`, `--cluster-nodes`, `--kubeconfig`, `-o/--output`,
+# `--duration`, `--interval`, `--proc-root`, `--pid`, `--process-regex`, ...) -- is rejected.
+MEASURE_ARG_VALUE_FLAGS = frozenset({
+    "--metrics-url", "--metrics-token-file", "--metrics-cacert", "--metrics-cert", "--metrics-key",
+    "--probe-url", "--probe-count", "--probe-timeout", "--pod-count", "--node-name",
+    "--rate-window", "--checkpoint-every",
+})
+MEASURE_ARG_BOOL_FLAGS = frozenset({"--insecure-skip-verify", "--no-kubectl", "--probe-sched-yield"})
+_FLAG_NAME_RE = re.compile(r"^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$")
+
 
 # ---------------------------------------------------------------------------
 # Value validation (fail-closed)
@@ -276,6 +306,12 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
                 errors.append(
                     f"{role}: summary.memory_process.core_process_count is {problem or 0} (only dns/aux matched)"
                 )
+        # A runtime daemon alone must never satisfy the process checks: the control plane
+        # (rustkube-server-single / k3s-server) has to be matched with real PSS.
+        cp_pss, problem = number_at(mem, ("by_role", "control_plane", "pss_bytes"))
+        if problem is not None or not cp_pss:
+            errors.append(f"{role}: summary.memory_process.by_role.control_plane.pss_bytes is {problem or 0} "
+                          "(control-plane process not matched)")
         _approx, _missing, _smaps, unreliable = measure._assess_core_pss_reliability(
             mem, report.get("processes")
         )
@@ -294,6 +330,107 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
 
 def node_count_of(report: Dict[str, Any]) -> Tuple[Optional[int], Optional[str]]:
     return count_at(report, ("target", "node_count"))
+
+
+def _valid_identity(name: Any) -> bool:
+    return isinstance(name, str) and bool(name) and name == name.strip() and "," not in name and name != "?"
+
+
+def distinct_node_identities(report: Dict[str, Any]) -> Tuple[int, Optional[str]]:
+    """Distinct node identities backing a merged cluster report, corroborated three ways.
+
+    `merged_nodes` (per-node `host.hostname`s recorded by measure.merge_node_reports) must be
+    non-empty unique identities, equal the comma-split merged `host.hostname`, and match
+    `target.node_count`. A single-node capture (any mode other than `merged_cluster`) counts as
+    at most one node no matter what `node_count` it claims.
+    """
+    mode = report.get("mode")
+    if mode != "merged_cluster":
+        return 1, f"mode={mode!r} is a single-node capture, not a merged per-node cluster report"
+    names = report.get("merged_nodes")
+    if not isinstance(names, list) or not names:
+        return 0, "merged_nodes missing"
+    if not all(_valid_identity(n) for n in names):
+        return 0, "merged_nodes contains an empty/invalid node identity"
+    distinct = len(set(names))
+    if distinct != len(names):
+        return distinct, "merged_nodes contains duplicate node identities"
+    host = report.get("host") or {}
+    hostname = host.get("hostname") if isinstance(host, dict) else None
+    if not isinstance(hostname, str) or hostname.split(",") != names:
+        return distinct, "host.hostname does not corroborate merged_nodes"
+    nodes, problem = node_count_of(report)
+    if problem is not None or nodes != distinct:
+        return distinct, f"target.node_count={nodes if problem is None else problem} does not match merged_nodes"
+    return distinct, None
+
+
+def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
+    """Validate EVERY per-node RustKube report before merging (merging hides per-node gaps).
+
+    Messages name nodes by index only (hostnames of unmerged nodes are not in the redaction set).
+    """
+    errors: List[str] = []
+    seen: Dict[str, int] = {}
+    for i, node in enumerate(nodes):
+        role = f"rustkube node report #{i}"
+        errors.extend(validate_report(node, role, "rustkube"))
+        if not isinstance(node, dict):
+            continue
+        if node.get("mode") == "merged_cluster":
+            errors.append(f"{role}: is already a merged_cluster report; pass each node's own capture")
+        host = node.get("host")
+        hn = host.get("hostname") if isinstance(host, dict) else None
+        if not _valid_identity(hn):
+            errors.append(f"{role}: host.hostname missing/invalid (a distinct node identity is required)")
+        elif hn in seen:
+            errors.append(f"{role}: duplicate node identity (same host.hostname as node report #{seen[hn]})")
+        else:
+            seen[hn] = i
+        summary = node.get("summary")
+        if not isinstance(summary, dict):
+            continue
+        api = (summary.get("latency") or {}).get("api") if isinstance(summary.get("latency"), dict) else None
+        api_ok = isinstance(api, dict) and api.get("available") is True
+        if not api_ok:
+            errors.append(f"{role}: latency.api unavailable")
+        for mid, _l, path, _d, _u, tier, cpath, _k in COMPARE_METRICS:
+            if tier != REQUIRED:
+                continue
+            _v, problem = _sampled_value(node, path, cpath, min_samples, 1.0)
+            if problem is not None:
+                errors.append(f"{role}: required {mid} ({'.'.join(path)}) {problem}")
+    return errors
+
+
+def merge_validated_nodes(nodes: Sequence[Any], min_samples: int) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Fail closed: merge only when every node report validated individually."""
+    errors = validate_node_reports(nodes, min_samples)
+    if errors:
+        return None, errors
+    try:
+        return measure.merge_node_reports(list(nodes), allow_duplicate_nodes=False, allow_skips=False), []
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, [f"measure.merge_node_reports rejected node reports: {type(exc).__name__}: {str(exc)[:200]}"]
+
+
+def validate_measure_args(tokens: Sequence[str]) -> List[str]:
+    """Reject every `--measure-arg` token outside the explicit tuning allowlist. Never echoes values."""
+    errors: List[str] = []
+    for i, tok in enumerate(tokens):
+        name, has_value, value = tok.partition("=")
+        shown = name if _FLAG_NAME_RE.match(name) else "<non-flag token>"
+        if name in MEASURE_ARG_VALUE_FLAGS:
+            if not has_value or not value:
+                errors.append(f"--measure-arg #{i} ({shown}) must use the single-token {shown}=VALUE form")
+        elif name in MEASURE_ARG_BOOL_FLAGS:
+            if has_value:
+                errors.append(f"--measure-arg #{i} ({shown}) is a boolean flag and takes no value")
+        else:
+            errors.append(f"--measure-arg #{i} ({shown}) is not an allowed measure.py tuning flag "
+                          "(harness-owned mode/target/identity/discovery/output flags and positional "
+                          "tokens are forbidden)")
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -399,13 +536,16 @@ def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int) -> List[
 
     # 1) 3-node PSS <= 96 MiB hard gate (same field measure.py gates ADR-019 on).
     gid = "bench_3node_pss_hard_gate"
-    nodes, nproblem = node_count_of(candidate)
+    distinct, iproblem = distinct_node_identities(candidate)
     pss, problem = number_at(candidate, ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"))
-    if nproblem is not None or nodes != EXPECTED_NODE_COUNT:
-        gates.append(_gate(gid, _criterion(gid), "FAIL", None if pss is None else pss / MIB,
-                           PSS_3NODE_LIMIT_MIB, "<=", "MiB",
-                           f"candidate target.node_count={nodes if nproblem is None else nproblem}; "
-                           f"gate requires a {EXPECTED_NODE_COUNT}-node cluster capture"))
+    if iproblem is not None or distinct != EXPECTED_NODE_COUNT:
+        g = _gate(gid, _criterion(gid), "FAIL", None if pss is None else pss / MIB,
+                  PSS_3NODE_LIMIT_MIB, "<=", "MiB",
+                  f"{distinct} distinct corroborated node capture(s)"
+                  + (f" ({iproblem})" if iproblem else "")
+                  + f"; gate requires merged captures from {EXPECTED_NODE_COUNT} distinct nodes")
+        g["counts_for_gate"] = False
+        gates.append(g)
     elif problem is not None:
         gates.append(_gate(gid, _criterion(gid), "FAIL", None, PSS_3NODE_LIMIT_MIB, "<=", "MiB",
                            f"summary.memory_process.total_plumbing_excl_dns_pss_bytes {problem}"))
@@ -768,19 +908,22 @@ def kubectl_server_version(kubectl: str, kubeconfig: str) -> Tuple[Optional[Any]
 
 
 def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path) -> Optional[str]:
-    cmd: List[str] = [
-        sys.executable, str(args.measure_py),
+    """Capture THIS node only (measure.py defaults: --node-role single, --cluster-nodes 1).
+
+    The 3-node gate is satisfied only by merging this capture with the peers' per-node reports.
+    """
+    if validate_measure_args(args.measure_arg or []):
+        return "--measure-arg rejected (not in the tuning allowlist); capture not run"
+    # Allowlisted tuning tokens first, harness-owned flags last (argparse: last one wins).
+    cmd: List[str] = [sys.executable, str(args.measure_py), *(args.measure_arg or [])]
+    cmd += [
         "--target", "rustkube",
-        "--node-role", "cluster" if args.expected_nodes >= 3 else "single",
-        "--cluster-nodes", str(args.expected_nodes),
         "--kubeconfig", args.kubeconfig,
         "--duration", args.duration,
         "--interval", args.interval,
         "--no-samples-file",
         "-o", str(out_path),
     ]
-    for extra in args.measure_arg or []:
-        cmd.append(extra)
     timeout = max(60.0, measure.parse_duration(args.duration) + 600.0)
     rc, _out, _err = _run(cmd, timeout=timeout)
     if rc != 0:
@@ -967,6 +1110,7 @@ def _provenance(rep: Any) -> Dict[str, Any]:
         "captured_at_utc": rep.get("captured_at_utc"),
         "capture_duration_actual_sec": c.get("duration_actual_sec"),
         "capture_sample_count": c.get("sample_count"),
+        "distinct_node_identities": distinct_node_identities(rep)[0],
     }
 
 
@@ -1023,9 +1167,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-report", required=True,
                    help="Recorded K3s baseline report (tools/baseline-harness schema_version 1).")
     src = p.add_argument_group("RustKube source (choose report mode OR live mode)")
-    src.add_argument("--rustkube-report", help="Already-captured RustKube measure.py report.")
+    src.add_argument("--rustkube-report",
+                     help="Report mode: ONE per-node RustKube measure.py capture (diagnostic only: cannot satisfy "
+                          "the 3-node gate; pre-merged merged_cluster reports are rejected).")
     src.add_argument("--rustkube-node-report", action="append", default=[],
-                     help="Per-node RustKube report; repeat per node, merged via measure.merge_node_reports.")
+                     help="Per-node RustKube capture (repeat per node; each validated, then merged via "
+                          "measure.merge_node_reports). Live mode: the PEER nodes' captures merged with this "
+                          "host's live capture.")
     src.add_argument("--server-version-json",
                      help="Report mode: `kubectl version -o json` output or raw /version body of the RustKube server.")
     src.add_argument("--bin-dir", help="Live mode: directory containing the shipped release rustkube-server-single.")
@@ -1034,11 +1182,11 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--measure-py", type=pathlib.Path, default=DEFAULT_MEASURE_PY,
                      help="Live mode: baseline-harness measure.py to run (default: the in-repo harness).")
     src.add_argument("--measure-arg", action="append", default=[],
-                     help="Live mode: extra token forwarded to measure.py (e.g. --metrics-url=...); never echoed.")
+                     help="Live mode: allowlisted measure.py tuning token, e.g. --measure-arg=--metrics-url=URL "
+                          "(allowed: " + ", ".join(sorted(MEASURE_ARG_VALUE_FLAGS | MEASURE_ARG_BOOL_FLAGS))
+                          + "); never echoed.")
     src.add_argument("--duration", default="0", help="Live mode: measure.py --duration (default single-shot).")
     src.add_argument("--interval", default="60s", help="Live mode: measure.py --interval.")
-    p.add_argument("--expected-nodes", type=_pos_int, default=EXPECTED_NODE_COUNT,
-                   help="Live mode: --cluster-nodes passed to measure.py (gate requires 3).")
     p.add_argument("--regression-threshold-pct", type=_nonneg_float, default=DEFAULT_REGRESSION_THRESHOLD_PCT,
                    help="Max allowed RustKube regression vs K3s per metric (default 10%%).")
     p.add_argument("--metric-threshold", action="append", default=[], type=_parse_override,
@@ -1049,8 +1197,6 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Minimum histogram observations per latency family (default 1).")
     p.add_argument("--fail-on-parity-warnings", action="store_true",
                    help="Treat any hardware/environment/workload parity warning as FAIL.")
-    p.add_argument("--allow-duplicate-nodes", action="store_true",
-                   help="Forwarded to measure.merge_node_reports for --rustkube-node-report.")
     p.add_argument("--report-out", help="Write the JSON comparison report here.")
     p.add_argument("--quiet", action="store_true", help="Do not print the text summary.")
     return p
@@ -1070,19 +1216,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    report_mode = bool(args.rustkube_report or args.rustkube_node_report)
     live_mode = bool(args.bin_dir or args.kubeconfig)
-    if report_mode and live_mode:
+    report_mode = not live_mode and bool(args.rustkube_report or args.rustkube_node_report)
+    if live_mode and args.rustkube_report:
         parser.error("choose report mode (--rustkube-report/--rustkube-node-report) OR live mode "
-                     "(--bin-dir/--kubeconfig), not both")
+                     "(--bin-dir/--kubeconfig + peer --rustkube-node-report), not both")
     if not report_mode and not live_mode:
-        parser.error("no RustKube source: pass --rustkube-report, --rustkube-node-report, or --bin-dir + --kubeconfig")
+        parser.error("no RustKube source: pass --rustkube-node-report x N, --rustkube-report, "
+                     "or --bin-dir + --kubeconfig")
     if args.rustkube_report and args.rustkube_node_report:
         parser.error("--rustkube-report and --rustkube-node-report are mutually exclusive")
     if live_mode and not (args.bin_dir and args.kubeconfig):
         parser.error("live mode needs both --bin-dir and --kubeconfig")
     if report_mode and not args.server_version_json:
         parser.error("report mode needs --server-version-json (RustKube identity proof)")
+    if args.measure_arg and not live_mode:
+        parser.error("--measure-arg is live-mode only")
+    bad_measure_args = validate_measure_args(args.measure_arg)
+    if bad_measure_args:
+        parser.error("; ".join(bad_measure_args))
 
     errors: List[str] = []
     baseline: Any = None
@@ -1094,6 +1246,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except InputError as exc:
         errors.append(str(exc))
 
+    nodes: List[Any] = []
+    for i, path in enumerate(args.rustkube_node_report):
+        try:
+            nodes.append(load_json(path, f"--rustkube-node-report[{i}]"))
+        except InputError as exc:
+            errors.append(str(exc))
+
     if report_mode:
         try:
             identity = verify_rustkube_identity(load_json(args.server_version_json, "--server-version-json"))
@@ -1104,21 +1263,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 candidate = load_json(args.rustkube_report, "--rustkube-report")
             except InputError as exc:
                 errors.append(str(exc))
-        else:
-            nodes: List[Any] = []
-            for i, path in enumerate(args.rustkube_node_report):
-                try:
-                    nodes.append(load_json(path, f"--rustkube-node-report[{i}]"))
-                except InputError as exc:
-                    errors.append(str(exc))
-            if not errors:
-                try:
-                    candidate = measure.merge_node_reports(
-                        nodes, allow_duplicate_nodes=args.allow_duplicate_nodes, allow_skips=False)
-                except (ValueError, KeyError, TypeError) as exc:
-                    errors.append(f"measure.merge_node_reports rejected node reports: {type(exc).__name__}: "
-                                  f"{str(exc)[:200]}")
-                    candidate = None
+            if isinstance(candidate, dict) and candidate.get("mode") == "merged_cluster":
+                errors.append("--rustkube-report: pre-merged merged_cluster report rejected (merging hides "
+                              "per-node gaps); pass each node's capture via --rustkube-node-report")
+        elif not errors:
+            candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
+            errors.extend(merr)
     else:
         binary, berr = inspect_release_binary(args.bin_dir)
         errors.extend(berr)
@@ -1141,9 +1291,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     errors.append(cerr)
                 else:
                     try:
-                        candidate = load_json(str(out), "measure.py capture")
+                        local = load_json(str(out), "measure.py capture")
                     except InputError as exc:
                         errors.append(str(exc))
+                    else:
+                        nodes.insert(0, local)
+                        candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
+                        errors.extend(merr)
 
     report = compare(
         baseline, candidate, identity,
@@ -1156,7 +1310,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         binary=binary,
         extra_errors=errors,
     )
-    report = redact(report, [], secrets=_secret_tokens(args))
+    # Unmerged node hostnames (local capture + peers, e.g. after a per-node validation failure) are
+    # redacted too.
+    report = redact(report, _hostnames(*nodes), secrets=_secret_tokens(args))
     if args.report_out:
         write_report(pathlib.Path(args.report_out), report)
     if not args.quiet:
