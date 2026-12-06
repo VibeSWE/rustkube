@@ -80,7 +80,8 @@
   title: K3s baseline captured and backup in place
   phase: 0
   track: ops
-  status: todo
+  status: done
+  owner: user + ops-supervisor
   depends_on:
   - ops-k3s-etcd-backup
   - tool-baseline-harness
@@ -97,6 +98,10 @@
   - fable
   - neon
   - astra
+  evidence:
+  - '2026-12-04 23:58Z to 2026-12-05 23:58Z: 3-node K3s v1.37.2+k3s1 cluster 24h baseline captured (4,320 uninterrupted samples); temporary RBAC (rk-baseline-metrics SA/ClusterRole/ClusterRoleBinding) deleted and token files shredded'
+  - 'Cluster totals (archived off-repo, no hostnames/paths): control-plane PSS 2.36 GB (~786 MB/node), total plumbing PSS 3.71 GB (70 pod shims ~11.2 MB/pod + 520 MB runtime daemons), idle CPU 22.5% of 1 core, API latency p50 5.4 ms / p95 23.7 ms / p99 89 ms (writes p95 24.6 ms / p99 8.2 s; etcd p99 4.0 s; 887 5xx over 24h), PLEG relist p99 5.0 ms'
+  - 'Evaluated against profile adr019_adr024_3node_ha (K3s fails 7 gates, passes API-write & etcd p95); etcd backup verified present (ops-k3s-etcd-backup)'
 - id: ops-k3s-corpus-and-census
   kind: ops
   title: Export real-object corpus and API usage census from K3s
@@ -684,7 +689,7 @@
   - fable
   - neon
   - astra
-  notes: "Landed in 4a10b75 (rk-scheduler-core opt-level=3 zero-alloc kernel + rk-scheduler with Fit, NodeName, NodeAffinity, TaintToleration, InterPodAffinity, PodTopologySpread, preemption, async bind via pods/binding, sealed-floor RvTracker tombstones, Astra 6.2 R6 approved, 119/119 crate tests, MSRV 1.85.0, 1,705/1,705 ci-tier1.sh green)."
+  notes: "Landed in 4a10b75 (rk-scheduler-core opt-level=3 zero-alloc kernel + rk-scheduler with Fit, NodeName, NodeAffinity, TaintToleration, InterPodAffinity, PodTopologySpread, async bind via pods/binding, sealed-floor RvTracker tombstones, Astra 6.2 R6 approved, 119/119 crate tests, MSRV 1.85.0, 1,705/1,705 ci-tier1.sh green; preemption is owned by rk-scheduler-preemption-dra)."
 - id: dogfood-scheduler-on-k3s
   kind: test-gate
   title: rk-scheduler as secondary scheduler on live K3s
@@ -2252,7 +2257,7 @@
   phase: 2
   track: 09
   status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): a matching PV and PVC both stay Pending; the binder is not started."
+  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): a matching PV and PVC both stay Pending; the binder is not started. Closing this node is also gated on upstream audit S1 (P0: kubernetes.io/pvc-protection and pv-protection finalizers)."
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core
@@ -2775,9 +2780,11 @@
   soft_after: []
   deliverable: The remaining built-in admission plugins.
   exit_criteria:
-  - PSA baseline/restricted fixtures from upstream pass
+  - PSA baseline/restricted fixtures from upstream pass (audit A1 PodSecurity admission repro)
   - quota accounting never overshoots under concurrency
   - LimitRange defaults applied
+  - CertificateSubjectRestriction rejects system:masters CSRs (audit N4)
+  - DefaultIngressClass admission populates default IngressClass when omitted (audit W5)
   effort: M
   dogfood: none
   proposed_by:
