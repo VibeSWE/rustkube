@@ -36,15 +36,19 @@ use rk_api_admissionregistration::{
     MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
 };
+use rk_api_core::Endpoints;
+use rk_api_meta::ObjectMeta;
 use rk_api_meta::schema::Message;
 use rk_apiserver::rest::{RestReply, RestRequest};
 use rk_apiserver::webhook::{Endpoint, WebhookClient};
 use rk_apiserver::{
-    ApiPipeline, Authorizer, AuthzAttributes, ClientIdentity, Decision, WebhookOptions,
+    ApiPipeline, Authorizer, AuthzAttributes, ClientIdentity, Decision, UpdateMode, WebhookOptions,
+    WriteOpts,
 };
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SignedCertificate, SystemClock};
 use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::KvStore;
 use rk_wire::{DecodeOptions, Method};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -297,14 +301,13 @@ pub(crate) fn pipeline(p: &Pki, mock_port: u16, with_identity: bool) -> ApiPipel
     pipeline_with(p, mock_port, with_identity, true)
 }
 
-/// `allow_loopback`: the local mock webhooks listen on loopback, which the
-/// destination policy refuses unless explicitly allowed (tests only).
-fn pipeline_with(
+fn pipeline_with_store<S: KvStore>(
+    store: S,
     p: &Pki,
     mock_port: u16,
     with_identity: bool,
     allow_loopback: bool,
-) -> ApiPipeline<MvccCacher> {
+) -> ApiPipeline<S> {
     let identity = with_identity.then(|| ClientIdentity {
         chain: vec![cert_of(&p.client)],
         key: key_of(&p.client),
@@ -316,13 +319,29 @@ fn pipeline_with(
             a
         }
     };
-    ApiPipeline::new(MvccCacher::new())
-        .with_crds()
-        .with_webhook_options(WebhookOptions {
-            client_identity: identity,
-            dial_override: Some(Arc::new(dial)),
-            allow_loopback_for_tests: allow_loopback,
-        })
+    ApiPipeline::new(store).with_webhook_options(WebhookOptions {
+        client_identity: identity,
+        dial_override: Some(Arc::new(dial)),
+        allow_loopback_for_tests: allow_loopback,
+    })
+}
+
+/// `allow_loopback`: the local mock webhooks listen on loopback, which the
+/// destination policy refuses unless explicitly allowed (tests only).
+fn pipeline_with(
+    p: &Pki,
+    mock_port: u16,
+    with_identity: bool,
+    allow_loopback: bool,
+) -> ApiPipeline<MvccCacher> {
+    pipeline_with_store(
+        MvccCacher::new(),
+        p,
+        mock_port,
+        with_identity,
+        allow_loopback,
+    )
+    .with_crds()
 }
 
 struct Resp {
@@ -1794,6 +1813,306 @@ async fn r3_p1_2_rbac_put_create_mutating_webhook_preserves_url_name_and_checks_
     )
     .await;
     assert_eq!(r.code, 403, "{}", r.body);
+}
+
+/// P1-1 follow-up (upstream `registry/generic/registry/store.go:721-809`,
+/// `endpoints/handlers/update.go:179`): on a create-on-PUT collision where the
+/// client supplied a numeric `resourceVersion` and an `UPDATE`-only mutating
+/// webhook denies, mutating admission runs against the winner BEFORE the RV
+/// conflict check and returns `403` (not `409`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_p1_1_race_with_denying_update_webhook_returns_403_before_rv_conflict() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/deny-update" => ok(deny(review, 403, "update denied by mutating webhook")),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+
+    // Seed a valid stored Endpoints payload as the concurrent create winner.
+    let seed = pipeline(&p, mock.port, true);
+    let ep_url = "/api/v1/namespaces/default/endpoints/race-deny";
+    let r = req(
+        &seed,
+        Method::Put,
+        ep_url,
+        &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "race-deny"}}),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let winner_bytes = seed
+        .store()
+        .get(b"/registry/services/endpoints/default/race-deny", None)
+        .await
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+
+    let store = crate::create_on_update::RacingCreateStore::single_collision(
+        "/registry/services/endpoints/default/race-deny",
+        winner_bytes,
+    );
+    let api = pipeline_with_store(store, &p, mock.port, true, true);
+    let rule = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": [""],
+        "apiVersions": ["v1"],
+        "resources": ["endpoints"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "deny-update",
+        vec![webhook(
+            "deny-update.example.com",
+            url_client(&mock, "/deny-update", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let w = WriteOpts::new(&admin, false);
+    let ep = Endpoints {
+        metadata: ObjectMeta {
+            name: "race-deny".to_owned(),
+            resource_version: "12345".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Endpoints::default()
+    };
+    let err = api
+        .update_put::<Endpoints>("default", "race-deny", ep, UpdateMode::Main, &w)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        403,
+        "create-collision retry with denying UPDATE mutating webhook must return 403 before RV conflict: {}",
+        err.message()
+    );
+    assert!(
+        err.message().contains("update denied by mutating webhook"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(
+        mock.count("/deny-update"),
+        1,
+        "UPDATE mutating webhook must run once on retry"
+    );
+}
+
+/// Ordinary existing-object stale-RV PUT with a denying mutating webhook must
+/// return `403` (mutating admission precedes RV comparison per upstream
+/// `store.go:721-809`), while a mismatched UID still fails `409` BEFORE
+/// mutating admission (`etcd3/store.go:510`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_p1_1_ordinary_stale_rv_put_with_denying_mutating_webhook_returns_403() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/deny-update" => ok(deny(review, 403, "mutating denied")),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+
+    let cm_url = "/api/v1/namespaces/default/configmaps/cm-stale";
+    let ep_url = "/api/v1/namespaces/default/endpoints/ep-stale";
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            CMS,
+            &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm-stale"}}),
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Put,
+            ep_url,
+            &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "ep-stale"}}),
+        )
+        .await
+        .code,
+        201
+    );
+
+    let rule = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": [""],
+        "apiVersions": ["v1"],
+        "resources": ["configmaps", "endpoints"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "deny-update",
+        vec![webhook(
+            "deny-update.example.com",
+            url_client(&mock, "/deny-update", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    // Ordinary ConfigMap stale-RV PUT -> 403 (mutating admission runs before RV conflict).
+    let r = req(
+        &api,
+        Method::Put,
+        cm_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cm-stale", "resourceVersion": "12345"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "stale-RV PUT with denying mutating webhook must return 403: {}",
+        r.body
+    );
+    assert_eq!(mock.count("/deny-update"), 1);
+
+    // Ordinary Endpoints stale-RV PUT -> 403.
+    let r = req(
+        &api,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "ep-stale", "resourceVersion": "12345"}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 403, "{}", r.body);
+    assert_eq!(mock.count("/deny-update"), 2);
+
+    // Wrong UID + stale RV -> 409 BEFORE mutating webhook runs.
+    let r = req(
+        &api,
+        Method::Put,
+        cm_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "cm-stale",
+                "uid": "11111111-1111-1111-1111-111111111111",
+                "resourceVersion": "12345"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 409,
+        "UID precondition must still precede mutating admission: {}",
+        r.body
+    );
+    assert_eq!(
+        mock.count("/deny-update"),
+        2,
+        "mutating webhook must NOT run when UID precondition fails"
+    );
+}
+
+/// Stale-RV PUT with an allowing mutating webhook still returns `409 Conflict`,
+/// and a fresh-RV PUT invokes the mutating webhook exactly once per attempt
+/// (never twice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_p1_1_stale_rv_put_with_allowing_mutating_webhook_returns_409_and_calls_once() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/allow-update" => ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]),
+            )),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+
+    let ep_url = "/api/v1/namespaces/default/endpoints/ep-allow";
+    let created = req(
+        &api,
+        Method::Put,
+        ep_url,
+        &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "ep-allow"}}),
+    )
+    .await;
+    assert_eq!(created.code, 201, "{}", created.body);
+    let live_rv = created.body["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rule = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": [""],
+        "apiVersions": ["v1"],
+        "resources": ["endpoints"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "allow-update",
+        vec![webhook(
+            "allow-update.example.com",
+            url_client(&mock, "/allow-update", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    // 1. Stale-RV PUT with allowing mutating webhook -> webhook runs once, then 409 Conflict.
+    let r = req(
+        &api,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "ep-allow", "resourceVersion": "12345"}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 409, "{}", r.body);
+    assert_eq!(r.body["reason"], "Conflict", "{}", r.body);
+    assert_eq!(
+        mock.count("/allow-update"),
+        1,
+        "allowing mutating webhook must run once before RV conflict check"
+    );
+
+    // 2. Fresh-RV PUT with allowing mutating webhook -> 200 OK, webhook called ONCE (not twice).
+    let r = req(
+        &api,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "ep-allow", "resourceVersion": live_rv}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["metadata"]["labels"]["mutated"], "yes", "{}", r.body);
+    assert_eq!(
+        mock.count("/allow-update"),
+        2,
+        "fresh-RV PUT must invoke mutating webhook exactly once (total 2)"
+    );
 }
 
 fn deployment(name: &str) -> Value {

@@ -19,8 +19,12 @@ use rk_admission::{
     AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionError, AdmissionObject,
     AdmissionOperation, BuiltinPlugin,
 };
+use rk_api_coordination::{Lease, LeaseSpec};
+use rk_api_core::Endpoints;
+use rk_api_meta::ObjectMeta;
 use rk_apiserver::{
     AdmissionPlugin, ApiPipeline, Authorizer, AuthzAttributes, Decision, PipelineConfig,
+    UpdateMode, WriteOpts,
 };
 use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
@@ -675,7 +679,7 @@ impl Authorizer for SubRules {
 /// Deterministic `KvStore` wrapper that injects a concurrent winning write
 /// right before the caller's `ExpectRev::Absent` create write on `target_key`,
 /// forcing a create-on-PUT collision without sleeps or threads.
-struct RacingCreateStore {
+pub(crate) struct RacingCreateStore {
     inner: MvccCacher,
     target_key: Vec<u8>,
     winner_payload: Bytes,
@@ -687,7 +691,7 @@ struct RacingCreateStore {
 }
 
 impl RacingCreateStore {
-    fn single_collision(target_key: &str, winner_payload: Bytes) -> Self {
+    pub(crate) fn single_collision(target_key: &str, winner_payload: Bytes) -> Self {
         Self {
             inner: MvccCacher::new(),
             target_key: target_key.as_bytes().to_vec(),
@@ -1154,6 +1158,10 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
     .value;
 
     // 1. Unconditional PUT colliding on create -> retries against winner, runs UPDATE admission, returns 200.
+    // Call `ApiPipeline::update_put` directly on `RacingCreateStore` so the test
+    // binary does not monomorphize all 44 `RestRequest` kinds for the mock store.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let w = WriteOpts::new(&admin, false);
     let plugin = RecordingPlugin {
         log: Arc::new(Mutex::new(Vec::new())),
         stamp_create_only_label: true,
@@ -1164,28 +1172,37 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
         winner_bytes.clone(),
     );
     let raced = ApiPipeline::new(store).with_admission_plugin(Arc::new(plugin));
-    let (c, out) = json_of(call(
-        &raced,
-        Method::Put,
-        "/api/v1/namespaces/ns/endpoints/race-ep",
-        &json!({
-            "apiVersion": "v1",
-            "kind": "Endpoints",
-            "metadata": {"name": "race-ep", "labels": {"who": "loser"}}
-        }),
-    ));
-    assert_eq!(
-        c, 200,
-        "create-on-PUT collision must retry as UPDATE and return 200: {out}"
-    );
-    assert_eq!(
-        out["metadata"]["uid"], winner_uid,
-        "retry must update the winning object's UID: {out}"
-    );
-    assert_eq!(out["metadata"]["labels"]["who"], "loser", "{out}");
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("who".to_owned(), "loser".to_owned());
+    let ep_req = Endpoints {
+        metadata: ObjectMeta {
+            name: "race-ep".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        ..Endpoints::default()
+    };
+    let (out, created) = rk_dst::block_on(raced.update_put::<Endpoints>(
+        "ns",
+        "race-ep",
+        ep_req,
+        UpdateMode::Main,
+        &w,
+    ))
+    .expect("create-on-PUT collision must retry as UPDATE and succeed");
     assert!(
-        out["metadata"]["labels"].get("create-only-leak").is_none(),
-        "retry must start from original pristine input, not attempt-1 create mutation: {out}"
+        !created,
+        "create-on-PUT collision must retry as UPDATE (created=false -> HTTP 200)"
+    );
+    assert_eq!(
+        out.metadata.uid, winner_uid,
+        "retry must update the winning object's UID"
+    );
+    let out_labels = out.metadata.labels.as_ref().expect("labels");
+    assert_eq!(out_labels.get("who").map(String::as_str), Some("loser"));
+    assert!(
+        !out_labels.contains_key("create-only-leak"),
+        "retry must start from original pristine input, not attempt-1 create mutation"
     );
     let events = log.lock().unwrap().clone();
     assert_eq!(
@@ -1205,21 +1222,28 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
         winner_bytes.clone(),
     );
     let raced = ApiPipeline::new(store);
-    let (c, out) = json_of(call(
-        &raced,
-        Method::Put,
-        "/api/v1/namespaces/ns/endpoints/race-ep",
-        &json!({
-            "apiVersion": "v1",
-            "kind": "Endpoints",
-            "metadata": {"name": "race-ep", "resourceVersion": "12345"}
-        }),
-    ));
-    assert_eq!(c, 409, "{out}");
-    assert_eq!(out["reason"], "Conflict", "{out}");
+    let ep_rv = Endpoints {
+        metadata: ObjectMeta {
+            name: "race-ep".to_owned(),
+            resource_version: "12345".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Endpoints::default()
+    };
+    let err = rk_dst::block_on(raced.update_put::<Endpoints>(
+        "ns",
+        "race-ep",
+        ep_rv,
+        UpdateMode::Main,
+        &w,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), 409, "{}", err.message());
+    assert_eq!(err.reason(), "Conflict", "{}", err.message());
     assert!(
-        msg(&out).contains("the object has been modified"),
-        "versioned collision must report Conflict modified, not AlreadyExists: {out}"
+        err.message().contains("the object has been modified"),
+        "versioned collision must report Conflict modified, not AlreadyExists: {}",
+        err.message()
     );
 
     // 3. Lease (`AllowUnconditionalUpdate == false`) colliding on create -> retry returns 422 Invalid.
@@ -1242,22 +1266,32 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
         .value;
     let store = RacingCreateStore::single_collision("/registry/leases/ns/race-lease", lease_bytes);
     let raced = ApiPipeline::new(store);
-    let (c, out) = json_of(call(
-        &raced,
-        Method::Put,
-        "/apis/coordination.k8s.io/v1/namespaces/ns/leases/race-lease",
-        &json!({
-            "apiVersion": "coordination.k8s.io/v1",
-            "kind": "Lease",
-            "metadata": {"name": "race-lease"},
-            "spec": {"holderIdentity": "w2"}
-        }),
-    ));
+    let lease_req = Lease {
+        metadata: ObjectMeta {
+            name: "race-lease".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LeaseSpec {
+            holder_identity: Some("w2".to_owned()),
+            ..LeaseSpec::default()
+        },
+        ..Lease::default()
+    };
+    let err = rk_dst::block_on(raced.update_put::<Lease>(
+        "ns",
+        "race-lease",
+        lease_req,
+        UpdateMode::Main,
+        &w,
+    ))
+    .unwrap_err();
     assert_eq!(
-        c, 422,
-        "Lease create collision must retry and fail 422 (RV required for update): {out}"
+        err.code(),
+        422,
+        "Lease create collision must retry and fail 422 (RV required for update): {}",
+        err.message()
     );
-    assert_eq!(out["reason"], "Invalid", "{out}");
+    assert_eq!(err.reason(), "Invalid", "{}", err.message());
 
     // 4. Perpetual collisions are bounded by MAX_RETRIES and return 409 Conflict.
     let store = RacingCreateStore::perpetual_collision(
@@ -1265,18 +1299,28 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
         winner_bytes,
     );
     let raced = ApiPipeline::new(store);
-    let (c, out) = json_of(call(
-        &raced,
-        Method::Put,
-        "/api/v1/namespaces/ns/endpoints/race-ep",
-        &json!({
-            "apiVersion": "v1",
-            "kind": "Endpoints",
-            "metadata": {"name": "race-ep"}
-        }),
-    ));
-    assert_eq!(c, 409, "bounded retry exhaustion must return 409: {out}");
-    assert_eq!(out["reason"], "Conflict", "{out}");
+    let ep_empty = Endpoints {
+        metadata: ObjectMeta {
+            name: "race-ep".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Endpoints::default()
+    };
+    let err = rk_dst::block_on(raced.update_put::<Endpoints>(
+        "ns",
+        "race-ep",
+        ep_empty,
+        UpdateMode::Main,
+        &w,
+    ))
+    .unwrap_err();
+    assert_eq!(
+        err.code(),
+        409,
+        "bounded retry exhaustion must return 409: {}",
+        err.message()
+    );
+    assert_eq!(err.reason(), "Conflict", "{}", err.message());
     assert_eq!(
         raced.store().attempts.load(Ordering::SeqCst),
         16,

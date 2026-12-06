@@ -435,6 +435,29 @@ fn parse_object_rv(raw: &str) -> ApiResult<Option<Revision>> {
     }
 }
 
+/// Validates the incoming `metadata.resourceVersion` against `mod_rev` and
+/// adopts `mod_rev` when `AllowUnconditionalUpdate` permits an empty RV
+/// (`registry/generic/registry/store.go:730-735, 789-809`).
+fn check_update_rv<K: ApiKind>(
+    attempt: &mut K,
+    name: &str,
+    mod_rev: Revision,
+) -> ApiResult<Option<Revision>> {
+    let want = parse_object_rv(&attempt.meta().resource_version)?;
+    if want.is_none() && !K::DEF.unconditional_update {
+        return Err(unconditional_update_invalid::<K>(name));
+    }
+    if want.is_some_and(|r| r != mod_rev) {
+        return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+    }
+    if want.is_none() {
+        // Unconditional update (`AllowUnconditionalUpdate`): adopt the latest
+        // stored resourceVersion (`store.go:789-795`).
+        attempt.meta_mut().resource_version = rv_string(mod_rev);
+    }
+    Ok(want)
+}
+
 /// Upstream `UpdateStrategy.AllowCreateOnUpdate(ctx)` for `(K, mode)`.
 ///
 /// Main resources follow `K::DEF.create_on_update`. Among subresources,
@@ -1469,12 +1492,16 @@ impl<S: KvStore> ApiPipeline<S> {
     /// UID precondition (`etcd3/store.go:510`) and the absent-object branch
     /// (`generic/registry/store.go:705-746`):
     /// * When `is_put` is `true`, a non-empty `obj.meta().uid` is checked as a
-    ///   storage UID precondition (`409 Conflict`) **before** RV parsing,
-    ///   admission, or create-on-update (comparing against `""` on an absent
-    ///   `AllowCreateOnUpdate` resource, and against `old.meta().uid` when the
-    ///   object exists). When `uid` is empty on a missing `AllowCreateOnUpdate`
-    ///   resource (including `Service/status`), creation succeeds even with a
-    ///   numeric `resourceVersion`.
+    ///   storage UID precondition (`409 Conflict`) **before** mutating
+    ///   admission, RV parsing, or create-on-update (comparing against `""` on
+    ///   an absent `AllowCreateOnUpdate` resource, and against `old.meta().uid`
+    ///   when the object exists). On an existing object (including a
+    ///   create-collision retry), mutating UPDATE admission runs against `old`
+    ///   BEFORE the RV comparison (`registry/generic/registry/store.go:721-809`,
+    ///   `endpoints/handlers/update.go:179`), so a denying mutating webhook
+    ///   returns `403` rather than `409`. When `uid` is empty on a missing
+    ///   `AllowCreateOnUpdate` resource (including `Service/status`), creation
+    ///   succeeds even with a numeric `resourceVersion`.
     /// * When `is_put` is `false` (PATCH / SSA / internal writers), no client
     ///   PUT UID precondition is enforced and a PATCH racing deletion retains
     ///   its `resourceVersion` fence (`want.is_none()` required to create).
@@ -1550,34 +1577,44 @@ impl<S: KvStore> ApiPipeline<S> {
                     &old.meta().uid,
                 ));
             }
-            let want = parse_object_rv(&obj.meta().resource_version)?;
-            if want.is_none() && !K::DEF.unconditional_update {
-                return Err(unconditional_update_invalid::<K>(name));
-            }
-            if want.is_some_and(|r| r != entry.mod_rev) {
-                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
-            }
             let mut attempt = obj.clone();
-            if want.is_none() {
-                // Unconditional update (`AllowUnconditionalUpdate`): adopt
-                // the latest stored resourceVersion.
-                attempt.meta_mut().resource_version = rv_string(entry.mod_rev);
-            }
-            attempt.convert_incoming();
-            if let Tracking::Update(manager) = w.tracking {
-                crate::ssa::track(
-                    Some(&old),
-                    &mut attempt,
-                    manager,
-                    mode.subresource(),
-                    self.now(),
-                );
-            }
+            let want = if is_put {
+                // Upstream `registry/generic/registry/store.go:721-809` +
+                // `endpoints/handlers/update.go:162-190` at v1.37.3:
+                // on a client PUT (including create-collision retries),
+                // `objInfo.UpdatedObject` runs field tracking and mutating
+                // UPDATE admission against `old` BEFORE `ObjectResourceVersion`
+                // and the RV conflict comparison (`409`), so a denying
+                // mutating webhook returns `403` instead of `409`.
+                self.track_incoming_update(&old, &mut attempt, mode, w);
+                if mode != UpdateMode::Scale {
+                    let a = Admit {
+                        op: AdmissionOperation::Update,
+                        ns,
+                        name,
+                        sub: mode.subresource(),
+                    };
+                    self.admit_mutate::<K>(&a, &mut attempt, Some(&old), w)
+                        .await?;
+                }
+                check_update_rv(&mut attempt, name, entry.mod_rev)?
+            } else {
+                // Non-PUT callers (PATCH / SSA / internal): check the pinned
+                // revision fence first so a stale patch retries against the
+                // latest object before re-running mutating admission.
+                let want = check_update_rv(&mut attempt, name, entry.mod_rev)?;
+                self.track_incoming_update(&old, &mut attempt, mode, w);
+                want
+            };
             if mode == UpdateMode::Main {
                 self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
                     .await?;
             }
-            let (mut new, plan) = match self.prepare_update(ns, name, &old, attempt, mode, w).await
+            // When `is_put` is true, mutating admission already ran once above
+            // before the RV check (`already_mutated = is_put`).
+            let (mut new, plan) = match self
+                .prepare_update(ns, name, &old, attempt, mode, w, is_put)
+                .await
             {
                 Ok(v) => v,
                 // A Service allocation `422` (e.g. a requested NodePort
@@ -1639,6 +1676,19 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(ApiError::conflict_modified(qr::<K>(), name))
     }
 
+    fn track_incoming_update<K: ApiKind>(
+        &self,
+        old: &K,
+        attempt: &mut K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) {
+        attempt.convert_incoming();
+        if let Tracking::Update(manager) = w.tracking {
+            crate::ssa::track(Some(old), attempt, manager, mode.subresource(), self.now());
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_update<K: ApiKind>(
         &self,
@@ -1648,6 +1698,7 @@ impl<S: KvStore> ApiPipeline<S> {
         new: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
+        already_mutated: bool,
     ) -> ApiResult<(K, SvcPlan)> {
         let sub = mode.subresource();
         let mut new = new;
@@ -1657,7 +1708,7 @@ impl<S: KvStore> ApiPipeline<S> {
             name,
             sub,
         };
-        if mode != UpdateMode::Scale {
+        if !already_mutated && mode != UpdateMode::Scale {
             self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
         }
         let mut plan = SvcPlan::default();
