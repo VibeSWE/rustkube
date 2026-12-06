@@ -9,6 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -323,6 +324,10 @@ struct StreamSummary {
     start_rv: u64,
     effective_start_rv: u64,
     max_rv: u64,
+    /// Largest RV certified by the WatchList `initial-events-end` bookmark
+    /// or anything delivered after it (every delivery for a plain watch);
+    /// only this may prove sentinel fence coverage (R9 P1-3).
+    fence_certified_rv: u64,
     /// Earliest positive `recv_ns` of an event or bookmark on this stream
     /// carrying `rv >= max_rv`, when available (R8 P1-2).
     max_rv_recv_ns: Option<u64>,
@@ -408,7 +413,8 @@ struct CrudMutation {
     value: Option<String>,
     /// Permitted commit RVs for this mutation (`None`: unconstrained RV, e.g.
     /// Deletes or unread `Unknown` writes; `Some(set)`: must be in `set`).
-    allowed_rvs: Option<BTreeSet<u64>>,
+    /// Shared across every ambiguous writer of one `(key, value)` (R9 P1-4).
+    allowed_rvs: Option<Arc<BTreeSet<u64>>>,
     expected_prev_rv: Option<u64>,
     /// Recorded object `metadata.uid` from the HTTP response, when known.
     uid: Option<String>,
@@ -781,6 +787,9 @@ impl WatchValidator {
             stream.start_rv
         };
         let mut last_rv = effective_start_rv;
+        // Progress bookmarks delivered before WatchList's `initial-events-end`
+        // never certify fence coverage on their own (R9 P1-3).
+        let mut fence_certified_rv = last_rv;
         let mut max_rv_recv_ns: Option<u64> = None;
         let mut last_bookmark_rv: Option<u64> = None;
         let mut per_key_last_rv: HashMap<String, u64> = HashMap::new();
@@ -843,6 +852,23 @@ impl WatchValidator {
                             ),
                         });
                     }
+                    // R9 P1-3: the end bookmark may not regress below ANY RV the
+                    // stream already delivered (a prior progress bookmark or
+                    // event), or it would certify coverage it never reached.
+                    let delivered_rv = last_rv.max(last_bookmark_rv.unwrap_or(0));
+                    if ev.rv < delivered_rv {
+                        violations.push(WatchViolation {
+                            kind: WatchViolationKind::RegressingBookmark,
+                            watch_id: stream.watch_id,
+                            event_index: Some(idx),
+                            key: None,
+                            rv: Some(ev.rv),
+                            message: format!(
+                                "initial-events-end bookmark rv={} regressed below previously delivered rv={delivered_rv}",
+                                ev.rv
+                            ),
+                        });
+                    }
                     let floor_rv = max_initial_rv.max(stream.start_rv).max(baseline_rv);
                     if ev.rv < floor_rv {
                         violations.push(WatchViolation {
@@ -860,6 +886,7 @@ impl WatchValidator {
                     in_initial = false;
                     saw_initial_end = true;
                     effective_start_rv = ev.rv;
+                    fence_certified_rv = fence_certified_rv.max(ev.rv);
                     if ev.rv > last_rv {
                         last_rv = ev.rv;
                         max_rv_recv_ns = (ev.recv_ns > 0).then_some(ev.recv_ns);
@@ -910,6 +937,9 @@ impl WatchValidator {
                             Some(max_rv_recv_ns.map_or(ev.recv_ns, |t| t.min(ev.recv_ns)));
                     }
                     last_bookmark_rv = Some(last_bookmark_rv.map_or(ev.rv, |b| b.max(ev.rv)));
+                    if !in_initial {
+                        fence_certified_rv = fence_certified_rv.max(ev.rv);
+                    }
                 }
                 continue;
             }
@@ -1188,6 +1218,7 @@ impl WatchValidator {
             } else if ev.rv == last_rv && ev.recv_ns > 0 {
                 max_rv_recv_ns = Some(max_rv_recv_ns.map_or(ev.recv_ns, |t| t.min(ev.recv_ns)));
             }
+            fence_certified_rv = fence_certified_rv.max(ev.rv);
             per_key_last_rv.insert(key.clone(), ev.rv);
             per_key_last_kind.insert(key.clone(), ev.kind);
             live_events.push(LiveWatchEvent {
@@ -1258,6 +1289,7 @@ impl WatchValidator {
                 start_rv: stream.start_rv,
                 effective_start_rv,
                 max_rv: last_rv,
+                fence_certified_rv,
                 max_rv_recv_ns,
                 base_live,
                 base_uids,
@@ -1578,7 +1610,19 @@ impl WatchValidator {
         }
         let mut unknown_create_counts: HashMap<(String, String), usize> = HashMap::new();
         let mut unknown_update_counts: HashMap<(String, String), usize> = HashMap::new();
+        // Earliest invocation of any ambiguous writer of each `(key, value)`.
+        let mut unknown_earliest_call: HashMap<(String, String), u64> = HashMap::new();
         for op in ops {
+            if let (
+                KvInput::Create { key, value } | KvInput::Update { key, value, .. },
+                KvOutput::Unknown { .. },
+            ) = (&op.input, &op.output)
+            {
+                let call = unknown_earliest_call
+                    .entry((key.clone(), value.clone()))
+                    .or_insert(op.call);
+                *call = (*call).min(op.call);
+            }
             match (&op.input, &op.output) {
                 (KvInput::Create { key, value }, KvOutput::Created { rv })
                 | (KvInput::Update { key, value, .. }, KvOutput::Updated { rv }) => {
@@ -1618,7 +1662,51 @@ impl WatchValidator {
         let mut committed_deletes: Vec<CommittedDelete> = Vec::new();
         let mut mutations: Vec<CrudMutation> = Vec::new();
 
-        for op in ops {
+        // R9 P1-4: index the unclaimed read-confirmed RVs of every ambiguously
+        // written `(key, value)` ONCE (O(R)) and share the set across all of
+        // its writers, instead of rebuilding it per ambiguous write (O(U * R)).
+        let mut unclaimed_by_pair: HashMap<(String, String), Option<Arc<BTreeSet<u64>>>> =
+            HashMap::new();
+        for (pair_idx, (pair, all)) in read_confirmed_rvs.iter().enumerate() {
+            if (pair_idx & 63) == 0 && ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::SearchBudgetExhausted,
+                    watch_id: summaries.first().map_or(0, |s| s.watch_id),
+                    event_index: None,
+                    key: None,
+                    rv: None,
+                    message: "watch validation exceeded checker timeout".to_owned(),
+                });
+                return 0;
+            }
+            let total_unk = unknown_create_counts.get(pair).copied().unwrap_or(0)
+                + unknown_update_counts.get(pair).copied().unwrap_or(0);
+            if total_unk == 0 {
+                continue;
+            }
+            let claimed = claimed_definite_rvs.get(pair);
+            let unclaimed: BTreeSet<u64> = all
+                .iter()
+                .copied()
+                .filter(|rv| claimed.is_none_or(|c| !c.contains(rv)))
+                .collect();
+            let allowed = (!unclaimed.is_empty() && unclaimed.len() >= total_unk)
+                .then(|| Arc::new(unclaimed));
+            unclaimed_by_pair.insert(pair.clone(), allowed);
+        }
+
+        for (op_idx, op) in ops.iter().enumerate() {
+            if (op_idx & 255) == 0 && ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::SearchBudgetExhausted,
+                    watch_id: summaries.first().map_or(0, |s| s.watch_id),
+                    event_index: None,
+                    key: None,
+                    rv: None,
+                    message: "watch validation exceeded checker timeout".to_owned(),
+                });
+                return committed_writes.len() + committed_deletes.len();
+            }
             let op_uid = ctx.op_uids.and_then(|m| m.get(&op.id)).cloned();
             match (&op.input, &op.output) {
                 (KvInput::Create { key, value }, KvOutput::Created { rv }) => {
@@ -1630,8 +1718,7 @@ impl WatchValidator {
                         *rv,
                         op.call,
                     ));
-                    let mut rvs = BTreeSet::new();
-                    rvs.insert(*rv);
+                    let rvs = Arc::new(BTreeSet::from([*rv]));
                     mutations.push(CrudMutation {
                         kind: WatchEventKind::Added,
                         key: key.clone(),
@@ -1660,8 +1747,7 @@ impl WatchValidator {
                         *rv,
                         op.call,
                     ));
-                    let mut rvs = BTreeSet::new();
-                    rvs.insert(*rv);
+                    let rvs = Arc::new(BTreeSet::from([*rv]));
                     mutations.push(CrudMutation {
                         kind: WatchEventKind::Modified,
                         key: key.clone(),
@@ -1675,24 +1761,10 @@ impl WatchValidator {
                     });
                 }
                 (KvInput::Create { key, value }, KvOutput::Unknown { .. }) => {
-                    let pair = (key.clone(), value.clone());
-                    let unclaimed: BTreeSet<u64> = read_confirmed_rvs
-                        .get(&pair)
-                        .map(|all| {
-                            let claimed = claimed_definite_rvs.get(&pair);
-                            all.iter()
-                                .copied()
-                                .filter(|rv| claimed.is_none_or(|c| !c.contains(rv)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total_unk = unknown_create_counts.get(&pair).copied().unwrap_or(0)
-                        + unknown_update_counts.get(&pair).copied().unwrap_or(0);
-                    let allowed_rvs = if !unclaimed.is_empty() && unclaimed.len() >= total_unk {
-                        Some(unclaimed)
-                    } else {
-                        None
-                    };
+                    let allowed_rvs = unclaimed_by_pair
+                        .get(&(key.clone(), value.clone()))
+                        .cloned()
+                        .flatten();
                     mutations.push(CrudMutation {
                         kind: WatchEventKind::Added,
                         key: key.clone(),
@@ -1713,24 +1785,10 @@ impl WatchValidator {
                     },
                     KvOutput::Unknown { .. },
                 ) => {
-                    let pair = (key.clone(), value.clone());
-                    let unclaimed: BTreeSet<u64> = read_confirmed_rvs
-                        .get(&pair)
-                        .map(|all| {
-                            let claimed = claimed_definite_rvs.get(&pair);
-                            all.iter()
-                                .copied()
-                                .filter(|rv| claimed.is_none_or(|c| !c.contains(rv)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total_unk = unknown_create_counts.get(&pair).copied().unwrap_or(0)
-                        + unknown_update_counts.get(&pair).copied().unwrap_or(0);
-                    let allowed_rvs = if !unclaimed.is_empty() && unclaimed.len() >= total_unk {
-                        Some(unclaimed)
-                    } else {
-                        None
-                    };
+                    let allowed_rvs = unclaimed_by_pair
+                        .get(&(key.clone(), value.clone()))
+                        .cloned()
+                        .flatten();
                     mutations.push(CrudMutation {
                         kind: WatchEventKind::Modified,
                         key: key.clone(),
@@ -1878,6 +1936,30 @@ impl WatchValidator {
             }
         }
 
+        // R9 P1-2: every definite Delete acknowledged before the final quorum
+        // List was invoked committed at some `d <= final_rv`, and strictly above
+        // every RV the cluster had provably reached before the Delete was
+        // invoked (and above its predecessor). A final-List version `k@r` with
+        // `r` at or below that floor was live throughout `[r, final_rv]`, so the
+        // Delete would have removed it: such a stale survivor is a violation
+        // regardless of any bookmark the stream received in between.
+        if final_rv > 0 {
+            if let Some(final_call) = final_list_call_ns {
+                if !self.check_post_fence_deletes_reflected(
+                    ops,
+                    summaries,
+                    &committed_deletes,
+                    final_rv,
+                    final_live,
+                    final_call,
+                    ctx.deadline,
+                    violations,
+                ) {
+                    return committed_writes.len() + committed_deletes.len();
+                }
+            }
+        }
+
         // Every read-confirmed RV not already claimed by `initial_live` or a
         // definite write proves that one of the `Unknown` writes of `(key, value)`
         // committed at THAT RV, so watches covering it must deliver it (R6 finding 10).
@@ -1904,18 +1986,7 @@ impl WatchValidator {
                 (false, true) => Some(WatchEventKind::Modified),
                 _ => None,
             };
-            let earliest_call = ops
-                .iter()
-                .filter(|op| match (&op.input, &op.output) {
-                    (
-                        KvInput::Create { key, value } | KvInput::Update { key, value, .. },
-                        KvOutput::Unknown { .. },
-                    ) => key == &pair.0 && value == &pair.1,
-                    _ => false,
-                })
-                .map(|op| op.call)
-                .min()
-                .unwrap_or(0);
+            let earliest_call = unknown_earliest_call.get(pair).copied().unwrap_or(0);
             for &rv in all_rvs {
                 if claimed.is_none_or(|c| !c.contains(&rv)) {
                     committed_writes.push((
@@ -1988,7 +2059,7 @@ impl WatchValidator {
                 });
             }
             if let Some(fence_rv) = s.required_fence_rv {
-                if s.max_rv < fence_rv {
+                if s.max_rv < fence_rv || s.fence_certified_rv < fence_rv {
                     violations.push(WatchViolation {
                         kind: WatchViolationKind::IncompleteCoverage,
                         watch_id: s.watch_id,
@@ -1996,8 +2067,8 @@ impl WatchValidator {
                         key: None,
                         rv: Some(fence_rv),
                         message: format!(
-                            "watch#{} never reached required sentinel fence rv={fence_rv} (max_rv={})",
-                            s.watch_id, s.max_rv
+                            "watch#{} never reached required sentinel fence rv={fence_rv} (max_rv={}, certified_rv={})",
+                            s.watch_id, s.max_rv, s.fence_certified_rv
                         ),
                     });
                 }
@@ -2489,6 +2560,126 @@ impl WatchValidator {
         }
 
         committed_writes.len() + committed_deletes.len()
+    }
+
+    /// R9 P1-2: rejects a final quorum List that still holds a version a
+    /// definite Delete acknowledged before that List must have removed (see
+    /// the call site). Returns `false` if `deadline` expired (after recording
+    /// [`WatchViolationKind::SearchBudgetExhausted`]).
+    #[allow(clippy::too_many_arguments)]
+    fn check_post_fence_deletes_reflected(
+        &self,
+        ops: &[Operation<KvInput, KvOutput>],
+        summaries: &[StreamSummary],
+        committed_deletes: &[CommittedDelete],
+        final_rv: u64,
+        final_live: &BTreeMap<String, LiveEntry>,
+        final_list_call_ns: u64,
+        deadline: Option<Instant>,
+        violations: &mut Vec<WatchViolation>,
+    ) -> bool {
+        let wid = summaries.first().map_or(0, |s| s.watch_id);
+        let timed_out = |violations: &mut Vec<WatchViolation>| {
+            violations.push(WatchViolation {
+                kind: WatchViolationKind::SearchBudgetExhausted,
+                watch_id: wid,
+                event_index: None,
+                key: None,
+                rv: Some(final_rv),
+                message: "watch validation exceeded checker timeout".to_owned(),
+            });
+            false
+        };
+        let relevant: Vec<&CommittedDelete> = committed_deletes
+            .iter()
+            .filter(|d| {
+                d.return_ns > 0
+                    && d.return_ns < final_list_call_ns
+                    && final_live.contains_key(&d.key)
+            })
+            .collect();
+        if relevant.is_empty() {
+            return true;
+        }
+        // `(time, rv)`: the cluster had provably reached `rv` by `time`.
+        let mut evidence: Vec<(u64, u64)> = Vec::new();
+        if self.config.check_realtime_causality {
+            for (op_idx, op) in ops.iter().enumerate() {
+                if (op_idx & 255) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                    return timed_out(violations);
+                }
+                if op.return_ == 0 {
+                    continue;
+                }
+                let rv = match &op.output {
+                    KvOutput::Created { rv }
+                    | KvOutput::Updated { rv }
+                    | KvOutput::Found { rv, .. }
+                    | KvOutput::Deleted {
+                        prev_rv: Some(rv), ..
+                    } => *rv,
+                    KvOutput::ListOk { list_rv, .. } => *list_rv,
+                    _ => continue,
+                };
+                if rv > 0 {
+                    evidence.push((op.return_, rv));
+                }
+            }
+            for s in summaries {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return timed_out(violations);
+                }
+                evidence.extend(
+                    s.live_events
+                        .iter()
+                        .filter(|ev| ev.recv_ns > 0 && ev.rv > 0)
+                        .map(|ev| (ev.recv_ns, ev.rv)),
+                );
+                evidence.extend(s.bookmark_floors.iter().copied());
+                if let (Some(t), Some(rv)) = (s.watchlist_end_recv_ns, s.watchlist_end_rv) {
+                    if t > 0 {
+                        evidence.push((t, rv));
+                    }
+                }
+            }
+            evidence.sort_unstable();
+            let mut running = 0u64;
+            for entry in &mut evidence {
+                running = running.max(entry.1);
+                entry.1 = running;
+            }
+        }
+        for (d_idx, d) in relevant.into_iter().enumerate() {
+            if (d_idx & 63) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return timed_out(violations);
+            }
+            let Some(fin) = final_live.get(&d.key) else {
+                continue;
+            };
+            // Largest RV committed strictly before the Delete was invoked.
+            let pos = evidence.partition_point(|&(t, _)| t < d.call_ns);
+            let reached = pos
+                .checked_sub(1)
+                .and_then(|p| evidence.get(p))
+                .map_or(0, |&(_, rv)| rv);
+            let floor = reached
+                .max(d.prev_rv.unwrap_or(0))
+                .max(d.precondition_rv.unwrap_or(0));
+            if floor > 0 && fin.rv <= floor {
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::FinalStateMismatch,
+                    watch_id: wid,
+                    event_index: None,
+                    key: Some(d.key.clone()),
+                    rv: Some(final_rv),
+                    message: format!(
+                        "definite DELETE of {:?} (call={}ns, return={}ns) committed above rv={floor} and by final List call {final_list_call_ns}ns, yet final quorum List at rv={final_rv} still holds {:?}@{}",
+                        d.key, d.call_ns, d.return_ns, fin.value, fin.rv
+                    ),
+                });
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3557,7 +3748,7 @@ impl<'a> JointLateSearch<'a> {
             let mut choices: Vec<(u64, u64, bool)> = Vec::new();
             match &m.allowed_rvs {
                 Some(rvs) => {
-                    for &r in rvs {
+                    for &r in rvs.as_ref() {
                         if r > floor && r <= self.rv_cap {
                             choices.push((r, r, true));
                         }
@@ -7400,5 +7591,299 @@ mod tests {
                 .any(|e| e.kind == WatchViolationKind::SearchBudgetExhausted),
             "expected SearchBudgetExhausted on tight deadline, got {errs:?}"
         );
+    }
+
+    fn r9_get(
+        id: usize,
+        key: &str,
+        value: &str,
+        rv: u64,
+        call: u64,
+    ) -> Operation<KvInput, KvOutput> {
+        Operation {
+            id,
+            client_id: id,
+            input: KvInput::Get {
+                key: key.to_owned(),
+                mode: crate::kv_model::GetRvMode::Quorum,
+            },
+            call,
+            output: KvOutput::Found {
+                value: value.to_owned(),
+                rv,
+            },
+            return_: call + 1,
+        }
+    }
+
+    // R9 P1-2: a definite status-only Delete acknowledged after fence 5 and
+    // before the final quorum List must be reflected in that List even when
+    // the stream received a later bookmark (rv=8) after the Delete returned.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r9_p1_2_definite_post_fence_delete_with_intervening_bookmark_rejected_if_live_in_final_list()
+    {
+        let initial: BTreeMap<String, LiveEntry> = BTreeMap::from([(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        )]);
+        let drain = LiveEntry {
+            value: "d".to_owned(),
+            rv: 5,
+        };
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 4,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: vec![
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Added,
+                    key: Some("drain".to_owned()),
+                    value: Some("d".to_owned()),
+                    rv: 5,
+                    recv_ns: 12,
+                    ..Default::default()
+                },
+                // Progress bookmark received AFTER the Delete returned.
+                RecordedWatchEvent {
+                    kind: WatchEventKind::Bookmark,
+                    rv: 8,
+                    recv_ns: 27,
+                    ..Default::default()
+                },
+            ],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+        let ops_for = |final_items: &BTreeMap<String, LiveEntry>| {
+            vec![
+                Operation {
+                    id: 0,
+                    client_id: 0,
+                    input: KvInput::Create {
+                        key: "drain".to_owned(),
+                        value: "d".to_owned(),
+                    },
+                    call: 10,
+                    output: KvOutput::Created { rv: 5 },
+                    return_: 15,
+                },
+                // Status-only success: no predecessor RV or value.
+                Operation {
+                    id: 1,
+                    client_id: 1,
+                    input: KvInput::Delete {
+                        key: "x".to_owned(),
+                        precondition_rv: None,
+                    },
+                    call: 20,
+                    output: KvOutput::Deleted {
+                        prev_rv: None,
+                        prev_value: None,
+                    },
+                    return_: 25,
+                },
+                Operation {
+                    id: 2,
+                    client_id: 0,
+                    input: KvInput::List {
+                        mode: ListRvMode::Quorum,
+                    },
+                    call: 30,
+                    output: KvOutput::ListOk {
+                        list_rv: 9,
+                        items: final_items.clone(),
+                    },
+                    return_: 35,
+                },
+            ]
+        };
+
+        let mut stale_final = initial.clone();
+        stale_final.insert("drain".to_owned(), drain.clone());
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&stream),
+                &ops_for(&stale_final),
+                4,
+                &initial,
+                9,
+                &stale_final,
+            )
+            .expect_err("acknowledged post-fence Delete cannot leave x@2 in final List at rv=9");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+
+        // Nearest valid control: the final List reflects the Delete.
+        let clean_final = BTreeMap::from([("drain".to_owned(), drain)]);
+        let res = WatchValidator::default().validate_with_baseline(
+            &[stream],
+            &ops_for(&clean_final),
+            4,
+            &initial,
+            9,
+            &clean_final,
+        );
+        assert!(
+            res.is_ok(),
+            "Delete reflected in final List must pass: {res:?}"
+        );
+    }
+
+    // R9 P1-3: a WatchList `initial-events-end` bookmark at rv=5 after a
+    // progress bookmark at rv=10 regresses; it must not certify fence 10.
+    #[test]
+    fn r9_p1_3_regressing_initial_events_end_bookmark_rejected() {
+        let initial: BTreeMap<String, LiveEntry> = BTreeMap::from([(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        )]);
+        let initial_added = RecordedWatchEvent {
+            kind: WatchEventKind::Added,
+            key: Some("x".to_owned()),
+            value: Some("v1".to_owned()),
+            rv: 2,
+            recv_ns: 5,
+            ..Default::default()
+        };
+        let progress = RecordedWatchEvent {
+            kind: WatchEventKind::Bookmark,
+            rv: 10,
+            recv_ns: 6,
+            ..Default::default()
+        };
+        let end = RecordedWatchEvent {
+            kind: WatchEventKind::Bookmark,
+            rv: 5,
+            initial_events_end: true,
+            recv_ns: 7,
+            ..Default::default()
+        };
+        let stream_with = |events: Vec<RecordedWatchEvent>| WatchStreamRecord {
+            watch_id: 0,
+            label: "watchlist".to_owned(),
+            start_rv: 4,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events,
+            completed_cleanly: true,
+            required_fence_rv: Some(10),
+            ..Default::default()
+        };
+
+        let bad = stream_with(vec![initial_added.clone(), progress.clone(), end.clone()]);
+        let errs = WatchValidator::default()
+            .validate_with_baseline(&[bad], &[], 4, &initial, 10, &initial)
+            .expect_err("initial-events-end rv=5 after progress bookmark rv=10 must fail");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e.kind,
+                WatchViolationKind::RegressingBookmark | WatchViolationKind::IncompleteCoverage
+            )),
+            "expected RegressingBookmark/IncompleteCoverage, got {errs:?}"
+        );
+
+        // Nearest valid control: end bookmark at 5, then the progress bookmark at 10.
+        let progress_after = RecordedWatchEvent {
+            recv_ns: 8,
+            ..progress
+        };
+        let ok = stream_with(vec![initial_added, end, progress_after]);
+        let res =
+            WatchValidator::default().validate_with_baseline(&[ok], &[], 4, &initial, 10, &initial);
+        assert!(
+            res.is_ok(),
+            "non-regressing WatchList bookmarks must pass: {res:?}"
+        );
+    }
+
+    // R9 P1-4: 2,500 ambiguous Updates of one `(key, value)` plus 2,500 reads
+    // confirming distinct RVs of it must not rebuild the read-confirmed set per
+    // Update (O(U * R)); a 5 ms budget is honoured promptly.
+    #[test]
+    fn r9_p1_4_crud_reconciliation_2500_ambiguous_updates_respects_deadline() {
+        let n = 2500usize;
+        let initial: BTreeMap<String, LiveEntry> = BTreeMap::from([(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v0".to_owned(),
+                rv: 1,
+            },
+        )]);
+        let mut ops = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            ops.push(Operation {
+                id: i,
+                client_id: i,
+                input: KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 1,
+                    value: "v".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Unknown {
+                    detail: "timeout".to_owned(),
+                },
+                return_: 20,
+            });
+        }
+        for i in 0..n {
+            ops.push(r9_get(n + i, "x", "v", (i as u64) + 2, 30 + (i as u64) * 2));
+        }
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 1,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: Vec::new(),
+            completed_cleanly: true,
+            required_fence_rv: None,
+            ..Default::default()
+        };
+        let budget = std::time::Duration::from_millis(5);
+        let started = Instant::now();
+        let res = WatchValidator::default().validate_with_context(
+            &[stream],
+            &ops,
+            1,
+            &initial,
+            0,
+            &BTreeMap::new(),
+            WatchValidationContext {
+                deadline: Some(started + budget),
+                ..WatchValidationContext::default()
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(30),
+            "2,500 ambiguous Updates + 2,500 reads overshot a 5ms budget: elapsed={elapsed:?}"
+        );
+        if let Err(errs) = &res {
+            assert!(
+                errs.iter()
+                    .all(|e| e.kind == WatchViolationKind::SearchBudgetExhausted),
+                "only a budget timeout may fail this valid history: {errs:?}"
+            );
+        }
     }
 }

@@ -824,6 +824,24 @@ struct Ownership {
 }
 
 impl Ownership {
+    /// `true` iff `uid` is proven to be this attempt's creation of `key`.
+    fn is_proven(&self, key: &str, uid: &str) -> bool {
+        self.proven.get(key).is_some_and(|uids| uids.contains(uid))
+    }
+
+    /// `true` iff any `Create` request for `key` is still in flight or ended
+    /// ambiguously without a Create-response UID (R8 P1-10).
+    fn has_unresolved_create_for_key(&self, key: &str) -> bool {
+        self.creates.values().any(|rec| {
+            rec.key == key
+                && rec.uid.is_none()
+                && matches!(
+                    rec.outcome,
+                    CreateOutcome::InFlight | CreateOutcome::Ambiguous
+                )
+        })
+    }
+
     /// Enrols `(key, uid)` as proven. Called ONLY from
     /// [`SharedState::finish_create`] upon a successful HTTP Create response.
     fn enrol(&mut self, key: &str, uid: &str) {
@@ -871,6 +889,10 @@ struct SharedState {
     /// `(key, rv) -> metadata.uid` observed across CRUD/Get/List/Watch responses
     /// to catch foreign/substituted UIDs at the same `(key, rv)` (R8 P1-10).
     version_uids: Mutex<BTreeMap<(String, u64), String>>,
+    /// Every contradiction found by [`SharedState::record_version_uid`]: a
+    /// second, different UID for an already-recorded `(key, rv)`. Never
+    /// silently discarded; surfaced as a protocol violation (R9 P1-6).
+    version_uid_conflicts: Mutex<Vec<String>>,
     wire_json: AtomicUsize,
     wire_proto: AtomicUsize,
     secondary_quorum_reads_succeeded: AtomicUsize,
@@ -977,16 +999,24 @@ impl SharedState {
         }
     }
 
-    /// Records `(key, rv) -> uid` (ignoring any prior conflicting entry, which
-    /// is checked explicitly by `GET` and the post-workload UID cross-check).
+    /// Records `(key, rv) -> uid`. A different UID already recorded for the
+    /// same `(key, rv)` (e.g. by an earlier `GET`) is a server protocol
+    /// violation: the contradiction is kept in
+    /// [`SharedState::version_uid_conflicts`], never silently dropped (R9 P1-6).
     fn record_version_uid(&self, key: &str, rv: u64, uid: &str) {
-        if rv == 0 || uid.is_empty() {
-            return;
+        if let Err(detail) = self.observe_version_uid(key, rv, uid) {
+            if let Ok(mut conflicts) = self.version_uid_conflicts.lock() {
+                conflicts.push(detail);
+            }
         }
-        if let Ok(mut map) = self.version_uids.lock() {
-            map.entry((key.to_owned(), rv))
-                .or_insert_with(|| uid.to_owned());
-        }
+    }
+
+    /// Every `(key, rv)` UID contradiction recorded so far (R9 P1-6).
+    fn version_uid_conflicts(&self) -> Vec<String> {
+        self.version_uid_conflicts
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
     }
 
     /// Records `(key, rv) -> uid` and returns `Err` if a different non-empty UID
@@ -1010,19 +1040,17 @@ impl SharedState {
         Ok(())
     }
 
-    /// `true` iff any `Create` request for `key` is still in flight or ended
-    /// ambiguously without a Create-response UID (R8 P1-10).
-    fn has_unresolved_create_for_key(&self, key: &str) -> bool {
-        self.ownership.lock().is_ok_and(|o| {
-            o.creates.values().any(|rec| {
-                rec.key == key
-                    && rec.uid.is_none()
-                    && matches!(
-                        rec.outcome,
-                        CreateOutcome::InFlight | CreateOutcome::Ambiguous
-                    )
-            })
-        })
+    /// `true` iff an observed `(key, uid)` is admissible: `uid` is proven to
+    /// be this attempt's creation of `key`, OR some `Create` of `key` is still
+    /// in flight or ended ambiguously without a Create-response UID.
+    ///
+    /// Both facts are read from ONE ownership snapshot (a single lock
+    /// acquisition), so a Create completing concurrently is seen either as
+    /// still unresolved or as proven, never as neither (R9 P1-5).
+    fn is_proven_or_unresolved_create(&self, key: &str, uid: &str) -> bool {
+        self.ownership
+            .lock()
+            .is_ok_and(|o| o.is_proven(key, uid) || o.has_unresolved_create_for_key(key))
     }
 
     /// Notes that a watch delivered an `ADDED` event carrying `nonce` for
@@ -1046,9 +1074,7 @@ impl SharedState {
     /// `true` iff `uid` is proven (by a successful HTTP Create response) to be
     /// an object this attempt created under `key` (see [`Ownership`]).
     fn is_proven(&self, key: &str, uid: &str) -> bool {
-        self.ownership
-            .lock()
-            .is_ok_and(|o| o.proven.get(key).is_some_and(|uids| uids.contains(uid)))
+        self.ownership.lock().is_ok_and(|o| o.is_proven(key, uid))
     }
 
     /// Every proven `(object name, UID)` pair.
@@ -1295,6 +1321,7 @@ pub async fn run_http_linearizability(
         observation_floors: Mutex::new(BTreeMap::new()),
         op_uids: Mutex::new(BTreeMap::new()),
         version_uids: Mutex::new(BTreeMap::new()),
+        version_uid_conflicts: Mutex::new(Vec::new()),
         wire_json: AtomicUsize::new(0),
         wire_proto: AtomicUsize::new(0),
         secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -1972,8 +1999,7 @@ async fn run_http_linearizability_inner(
                             continue;
                         }
                     }
-                    if !shared.is_proven(key, got_uid) && !shared.has_unresolved_create_for_key(key)
-                    {
+                    if !shared.is_proven_or_unresolved_create(key, got_uid) {
                         op.output = KvOutput::ProtocolError {
                             detail: format!(
                                 "GET {key:?}@rv={rv} returned unowned foreign UID {got_uid:?}"
@@ -2035,7 +2061,7 @@ async fn run_http_linearizability_inner(
         },
     );
 
-    Ok(LinearizabilityRunReport {
+    let report = LinearizabilityRunReport {
         run_nonce: run_nonce.to_owned(),
         initial_rv,
         sentinel_rv,
@@ -2053,7 +2079,25 @@ async fn run_http_linearizability_inner(
         watch_runs,
         cleanup_error: None,
         cleanup_unconfirmed: None,
-    })
+    };
+
+    // Every `(key, rv)` UID contradiction observed by a Create/Update/Delete
+    // response, a watch event, or the baseline is a protocol violation of the
+    // server under test (R9 P1-6). The checkers above usually prove it in
+    // detail (e.g. a watch event's UID against the CRUD response); when they
+    // did not, the recorded contradiction itself fails the run instead of
+    // being discarded.
+    let uid_conflicts = shared.version_uid_conflicts();
+    if !uid_conflicts.is_empty() && report.verdict() != RunVerdict::Violation {
+        return Err(fail(
+            DriverErrorKind::ProtocolViolation,
+            format!(
+                "contradicting metadata.uid for the same (key, resourceVersion): {}",
+                uid_conflicts.join("; ")
+            ),
+        ));
+    }
+    Ok(report)
 }
 
 async fn check_no_preflight_collisions(
@@ -3681,8 +3725,9 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                                         KvOutput::ProtocolError {
                                             detail: format!("GET {key:?}: {detail}"),
                                         }
-                                    } else if !p.shared.is_proven(&key, &cm.metadata.uid)
-                                        && !p.shared.has_unresolved_create_for_key(&key)
+                                    } else if !p
+                                        .shared
+                                        .is_proven_or_unresolved_create(&key, &cm.metadata.uid)
                                     {
                                         KvOutput::ProtocolError {
                                             detail: format!(
@@ -4460,7 +4505,11 @@ async fn list_scoped(
         if let Some(nonce) = create_nonce {
             create_nonces.insert(name.clone(), nonce);
         }
-        shared.record_version_uid(&name, rv, &uid);
+        // A List item contradicting a UID already observed (e.g. by a GET)
+        // at the same `(key, rv)` is a protocol violation of THIS List (R9 P1-6).
+        if let Err(detail) = shared.observe_version_uid(&name, rv, &uid) {
+            return Err(ListScopedError::ProtocolViolation { name, detail });
+        }
         uids.insert(name, uid);
     }
     Ok(ScopedList {
@@ -4685,6 +4734,7 @@ mod tests {
             observation_floors: Mutex::new(BTreeMap::new()),
             op_uids: Mutex::new(BTreeMap::new()),
             version_uids: Mutex::new(BTreeMap::new()),
+            version_uid_conflicts: Mutex::new(Vec::new()),
             wire_json: AtomicUsize::new(0),
             wire_proto: AtomicUsize::new(0),
             secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -5479,5 +5529,222 @@ mod tests {
         let mut list_wrong = cm;
         list_wrong.type_meta = TypeMeta::new("v1", "Secret");
         assert!(validate_scoped_cm_payload(&list_wrong, "default", None, None, false).is_err());
+    }
+
+    // R9 P1-5: a GET racing a Create that completes concurrently must see the
+    // Create either as still unresolved or as proven, never as neither. The
+    // combined check reads both facts from ONE ownership snapshot.
+    #[test]
+    fn r9_p1_5_concurrent_get_and_create_completion_uses_single_ownership_snapshot() {
+        // Deterministic halves of the race.
+        let shared = test_shared_state();
+        let nonce = shared.begin_create("p-k0");
+        assert!(
+            shared.is_proven_or_unresolved_create("p-k0", "uid-a"),
+            "in-flight Create admits the not-yet-acknowledged UID"
+        );
+        shared.finish_create(&nonce, CreateOutcome::Created, Some("uid-a"), None);
+        assert!(shared.is_proven_or_unresolved_create("p-k0", "uid-a"));
+        assert!(
+            !shared.is_proven_or_unresolved_create("p-k0", "uid-foreign"),
+            "after the Create resolved, a different UID is foreign"
+        );
+
+        // Concurrent stress: checkers spin on the combined check while the
+        // Create for each key completes; every observation must admit the UID.
+        // Bounded by rounds AND wall-clock (each check scans every recorded
+        // Create, so the cost per round grows with the round count).
+        let shared = Arc::new(test_shared_state());
+        let rounds = 1500usize;
+        let budget = Duration::from_secs(3);
+        let started = Instant::now();
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let (shared, current, checks, failures, done) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&current),
+                    Arc::clone(&checks),
+                    Arc::clone(&failures),
+                    Arc::clone(&done),
+                );
+                scope.spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        let i = current.load(Ordering::Acquire);
+                        if i == usize::MAX {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        let key = format!("p-k{i}");
+                        let uid = format!("uid-{i}");
+                        if !shared.is_proven_or_unresolved_create(&key, &uid) {
+                            failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                        checks.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+            for i in 0..rounds {
+                if i > 0 && started.elapsed() > budget {
+                    break;
+                }
+                let key = format!("p-k{i}");
+                let nonce = shared.begin_create(&key);
+                current.store(i, Ordering::Release);
+                let seen = checks.load(Ordering::Acquire);
+                while checks.load(Ordering::Acquire) < seen + 2 {
+                    std::thread::yield_now();
+                }
+                let uid = format!("uid-{i}");
+                shared.finish_create(&nonce, CreateOutcome::Created, Some(uid.as_str()), None);
+                let seen = checks.load(Ordering::Acquire);
+                while checks.load(Ordering::Acquire) < seen + 2 {
+                    std::thread::yield_now();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        assert_eq!(
+            failures.load(Ordering::Relaxed),
+            0,
+            "a concurrently completing Create was observed as neither unresolved nor proven"
+        );
+    }
+
+    /// Serves `body` (JSON) to every HTTP request on a loopback listener.
+    async fn r9_serve_json(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                    drop(sock.shutdown().await);
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    // R9 P1-6: a worker List returning UID B for the same `(key, rv)` a GET
+    // already observed as UID A is a protocol violation of that List, and any
+    // other contradicting observation is recorded, never silently discarded.
+    #[test]
+    fn r9_p1_6_worker_list_contradicting_get_uid_for_same_key_rv_recorded_as_violation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let mut cm = build_configmap("default", "p-k0", "a", "r-x", "a-test", None, Some(7));
+            cm.metadata.uid = "uid-b".to_owned();
+            let encoded = encode_kube_message(&cm, ContentFormat::Json).expect("encode item");
+            let item: serde_json::Value =
+                serde_json::from_slice(&encoded.bytes).expect("item JSON");
+            let body = serde_json::json!({
+                "kind": "ConfigMapList",
+                "apiVersion": "v1",
+                "metadata": {"resourceVersion": "9"},
+                "items": [item],
+            })
+            .to_string();
+            let (url, server) = r9_serve_json(body).await;
+            let client = TargetConfig::plain_url(url)
+                .build_client(WirePreference::JsonOnly)
+                .expect("client");
+            let collection = CollectionRef::namespaced(
+                GroupVersionResource::core_v1("configmaps"),
+                "default".to_owned(),
+            );
+            let selector = format!("{RUN_LABEL_KEY}=r-x");
+
+            // GET first recorded UID A for p-k0@7.
+            let shared = test_shared_state();
+            shared
+                .observe_version_uid("p-k0", 7, "uid-a")
+                .expect("first observation");
+            let res = list_scoped(
+                &client,
+                &collection,
+                "default",
+                "p-",
+                "r-x",
+                &selector,
+                ListRvMode::Quorum,
+                &shared,
+            )
+            .await;
+            match res {
+                Err(ListScopedError::ProtocolViolation { name, detail }) => {
+                    assert_eq!(name, "p-k0");
+                    assert!(
+                        detail.contains("uid-b") && detail.contains("uid-a"),
+                        "{detail}"
+                    );
+                }
+                Err(other) => {
+                    panic!("contradicting List UID must be a ProtocolViolation, got {other}")
+                }
+                Ok(_) => panic!("contradicting List UID must not be accepted"),
+            }
+
+            // Nearest valid control: the List agrees with the GET's UID.
+            let shared_ok = test_shared_state();
+            shared_ok
+                .observe_version_uid("p-k0", 7, "uid-b")
+                .expect("first observation");
+            let Ok(ok) = list_scoped(
+                &client,
+                &collection,
+                "default",
+                "p-",
+                "r-x",
+                &selector,
+                ListRvMode::Quorum,
+                &shared_ok,
+            )
+            .await
+            else {
+                panic!("consistent List must pass");
+            };
+            assert_eq!(ok.uids.get("p-k0").map(String::as_str), Some("uid-b"));
+            server.abort();
+        });
+
+        // Every other recording path keeps the contradiction.
+        let shared = test_shared_state();
+        shared.record_version_uid("p-k1", 3, "uid-a");
+        shared.record_version_uid("p-k1", 3, "uid-a");
+        assert!(shared.version_uid_conflicts().is_empty());
+        shared.record_version_uid("p-k1", 3, "uid-b");
+        let conflicts = shared.version_uid_conflicts();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts
+                .iter()
+                .all(|c| c.contains("uid-b") && c.contains("uid-a"))
+        );
     }
 }

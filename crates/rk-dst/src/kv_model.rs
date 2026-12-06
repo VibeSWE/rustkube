@@ -337,6 +337,58 @@ fn rewrite_placeholder_rv(
     }
 }
 
+/// Index of the snapshot that introduced the entry `chain[j].live[key]` (the
+/// earliest snapshot of the unbroken run ending at `j` carrying that exact entry).
+fn introducing_snapshot(chain: &[SnapshotEntry], j: usize, key: &str) -> usize {
+    let entry = chain.get(j).and_then(|s| s.live.get(key));
+    let mut i = j;
+    while i > 0 && chain.get(i - 1).and_then(|s| s.live.get(key)) == entry {
+        i -= 1;
+    }
+    i
+}
+
+/// Rewrites every entry introduced by a mutation snapshot (index
+/// `>= first_mutation_idx`) whose RV lies below that snapshot's `rev_lo`.
+///
+/// A mutation snapshot commits exactly one write, so the entry it introduces
+/// carries that snapshot's commit RV. A hidden write's entry holds the lower
+/// bound of its commit interval as a placeholder; once the interval's floor
+/// rises, the placeholder rises with it (R9 P0-1), including for keys that are
+/// no longer in `pending_rv_bounds` (removed or overwritten since).
+fn resync_hidden_placeholders(
+    chain: &mut [SnapshotEntry],
+    live: &mut BTreeMap<String, LiveEntry>,
+    first_mutation_idx: usize,
+) {
+    let mut stale: Vec<(usize, String, LiveEntry, u64)> = Vec::new();
+    for i in first_mutation_idx.max(1)..chain.len() {
+        let (Some(prev), Some(cur)) = (chain.get(i - 1), chain.get(i)) else {
+            continue;
+        };
+        for (key, entry) in cur.live.as_ref() {
+            if entry.rv < cur.rev_lo && prev.live.get(key) != Some(entry) {
+                stale.push((i, key.clone(), entry.clone(), cur.rev_lo));
+            }
+        }
+    }
+    for (i, key, old, new_rv) in stale {
+        // Revisions strictly increase, so a tail entry equal to `old` is the
+        // same run that `i` introduced.
+        let reaches_tail = chain.last().is_some_and(|s| s.live.get(&key) == Some(&old));
+        rewrite_placeholder_rv(chain, i, &key, old.rv, &old.value, new_rv);
+        if reaches_tail && live.get(&key) == Some(&old) {
+            live.insert(
+                key,
+                LiveEntry {
+                    value: old.value,
+                    rv: new_rv,
+                },
+            );
+        }
+    }
+}
+
 impl KvState {
     /// Returns the permissible `[rv_lo, rv_hi]` range for a currently-live key.
     fn key_rv_bounds(&self, key: &str, cur_rv: u64) -> (u64, u64) {
@@ -488,14 +540,39 @@ impl KvState {
 
     /// Raises `snapshots[snap_idx].rev_lo` to at least `min_rv`, propagates
     /// strict monotonic revision bounds across the snapshot chain, and
-    /// synchronizes `pending_rv_bounds`, `live`, and `rev` accordingly (R8 P0-1).
-    fn enforce_snapshot_min_rv(&mut self, snap_idx: usize, min_rv: u64) -> bool {
+    /// synchronizes `pending_rv_bounds`, `live`, `rev`, and every historical
+    /// hidden-write placeholder accordingly (R8 P0-1, R9 P0-1).
+    ///
+    /// `first_mutation_idx` is the index of the first snapshot produced by a
+    /// modeled mutation (every earlier one is an exact baseline snapshot).
+    fn enforce_snapshot_min_rv(
+        &mut self,
+        snap_idx: usize,
+        min_rv: u64,
+        first_mutation_idx: usize,
+    ) -> bool {
+        self.tighten_snapshot_bounds(snap_idx, min_rv, u64::MAX, first_mutation_idx)
+    }
+
+    /// Narrows `snapshots[snap_idx]` to `[min_rv, max_rv]` (intersected with
+    /// its current bounds) and resynchronizes the branch (see
+    /// [`Self::enforce_snapshot_min_rv`]).
+    fn tighten_snapshot_bounds(
+        &mut self,
+        snap_idx: usize,
+        min_rv: u64,
+        max_rv: u64,
+        first_mutation_idx: usize,
+    ) -> bool {
         let mut chain = (*self.snapshots).clone();
         let Some(target) = chain.get_mut(snap_idx) else {
             return false;
         };
         if target.rev_lo < min_rv {
             target.rev_lo = min_rv;
+        }
+        if target.rev_hi > max_rv {
+            target.rev_hi = max_rv;
         }
         if target.rev_lo > target.rev_hi || !propagate_snapshot_bounds(&mut chain) {
             return false;
@@ -527,6 +604,10 @@ impl KvState {
         for key in newly_pinned {
             self.pending_rv_bounds.remove(&key);
         }
+        // R9 P0-1: a hidden write whose key is no longer pending (e.g. an
+        // unguarded Delete dropped it) still owns the placeholder RV its
+        // snapshots carry; it must follow the tightened commit bound too.
+        resync_hidden_placeholders(&mut chain, &mut self.live, first_mutation_idx);
         if let Some(last) = chain.last() {
             self.rev = self.rev.max(last.rev_lo);
         }
@@ -997,6 +1078,76 @@ impl KvModel {
         self
     }
 
+    /// Index of the first snapshot produced by a modeled mutation: the
+    /// pre-baseline snapshots and the baseline itself are all exact.
+    fn first_mutation_snapshot_idx(&self) -> usize {
+        self.pre_baseline_snapshots.len() + 1
+    }
+
+    /// Successors of a `Get(rv=0)` that returned `target` from a recorded
+    /// snapshot of `key`.
+    ///
+    /// An entry introduced by a mutation snapshot carries that snapshot's
+    /// commit RV, so `target.rv` must lie inside the introducing snapshot's
+    /// current `[rev_lo, rev_hi]` (a hidden write's stale placeholder never
+    /// matches below a tightened floor, R9 P0-1), and an unpinned introducing
+    /// snapshot is pinned to `target.rv`.
+    fn any_get_snapshot_successors(
+        &self,
+        state: &KvState,
+        key: &str,
+        target: &LiveEntry,
+        out: &mut Vec<KvState>,
+    ) {
+        let chain = state.snapshots.as_ref();
+        // Untracked chain (or a live map the chain does not mirror): an exact
+        // live entry is its own committed RV.
+        if state.live.get(key) == Some(target)
+            && !state.pending_rv_bounds.contains_key(key)
+            && chain.last().is_none_or(|s| *s.live != state.live)
+        {
+            out.push(state.clone());
+            return;
+        }
+        if chain.is_empty() {
+            return;
+        }
+        let first_mutation = self.first_mutation_snapshot_idx();
+        let mut seen = BTreeSet::new();
+        for (j, snap) in chain.iter().enumerate() {
+            if snap.live.get(key) != Some(target) {
+                continue;
+            }
+            let si = introducing_snapshot(chain, j, key);
+            if !seen.insert(si) {
+                continue;
+            }
+            let Some(intro) = chain.get(si) else {
+                continue;
+            };
+            if si < first_mutation || (intro.rev_lo == intro.rev_hi && intro.rev_lo == target.rv) {
+                out.push(state.clone());
+                return;
+            }
+            if target.rv < intro.rev_lo || target.rv > intro.rev_hi {
+                continue;
+            }
+            let mut next = state.clone();
+            let pinned = if state
+                .pending_rv_bounds
+                .get(key)
+                .is_some_and(|&(_, _, p_si)| p_si == Some(si))
+            {
+                next.pin_pending_key(key, target.rv, self.track_snapshots)
+            } else {
+                next.tighten_snapshot_bounds(si, target.rv, target.rv, first_mutation)
+            };
+            if pinned {
+                out.push(next);
+            }
+        }
+    }
+
     /// Cluster revision the client had already observed when it invoked
     /// `op_id`, if the driver recorded one.
     fn causal_floor(&self, op_id: usize) -> Option<u64> {
@@ -1059,7 +1210,8 @@ impl KvModel {
         let min_rv = tc.min_existing_rv.checked_add(1)?;
         let mut next = state.clone();
         next.retry_conflict_commits.remove(&op_id);
-        if !next.enforce_snapshot_min_rv(threshold_snap, min_rv) {
+        if !next.enforce_snapshot_min_rv(threshold_snap, min_rv, self.first_mutation_snapshot_idx())
+        {
             return None;
         }
         Some(next)
@@ -2563,9 +2715,13 @@ impl KvModel {
                         }
                     }
                     GetRvMode::Any => {
-                        if state.existed_in_any_snapshot(key, Some(&target)) {
-                            out.push(state.clone());
-                        } else if state.live.get(key).is_some_and(|cur| {
+                        let before = out.len();
+                        self.any_get_snapshot_successors(state, key, &target, out);
+                        let from_snapshot = out.len() > before;
+                        if from_snapshot {
+                            return;
+                        }
+                        if state.live.get(key).is_some_and(|cur| {
                             cur.value == *value && state.pending_rv_bounds.contains_key(key)
                         }) {
                             let mut next = state.clone();
@@ -5600,6 +5756,94 @@ mod tests {
         assert!(
             res_ok.is_linearizable(),
             "hidden Update pinned to RV 11 (> bookmark 10) during Delete [50,60] must be legal: {res_ok:?}"
+        );
+    }
+
+    // R9 P0-1: once consuming retry credit raises a hidden Update's commit
+    // floor to RV 11, the historical entry that Update introduced must follow
+    // it, even after an unguarded successful Delete dropped the key from
+    // `pending_rv_bounds`: a `Get(rv=0)` can no longer return it at RV 3.
+    #[test]
+    fn r9_p0_1_hidden_update_cannot_serve_get_any_below_tightened_post_delete_bound() {
+        let initial = r4_live(&[("x", "v0", 2)]);
+        // Bookmark at RV 10 received before both Deletes are invoked.
+        let watch = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 10,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: None,
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Bookmark,
+                key: None,
+                value: None,
+                uid: None,
+                rv: 10,
+                initial_events_end: false,
+                recv_ns: 40,
+            }],
+            completed_cleanly: true,
+            required_fence_rv: None,
+            ..Default::default()
+        };
+        let build = |get_rv: u64| {
+            vec![
+                // Hidden Update (no watch event, no CAS successor).
+                r4_op(0, r4_update("x", 2, "v1"), 10, r4_unknown(), 20),
+                // Unguarded successful Delete: drops `x` from pending bounds.
+                r4_op(
+                    1,
+                    r4_delete("x", None),
+                    45,
+                    KvOutput::Deleted {
+                        prev_rv: None,
+                        prev_value: None,
+                    },
+                    58,
+                ),
+                // Retry-exhausted Delete: needs both writes above RV 10.
+                r4_op(2, r4_delete("x", None), 50, KvOutput::Conflict, 60),
+                // Watch-cache read of the hidden Update's value.
+                r4_op(
+                    3,
+                    KvInput::Get {
+                        key: "x".to_owned(),
+                        mode: GetRvMode::Any,
+                    },
+                    70,
+                    KvOutput::Found {
+                        value: "v1".to_owned(),
+                        rv: get_rv,
+                    },
+                    80,
+                ),
+                // A second writer of `v1` that can never commit keeps the
+                // hidden-RV branch of op 0 alive despite the read hint.
+                r4_op(4, r4_update("x", 999, "v1"), 90, r4_unknown(), 95),
+            ]
+        };
+        let check = |ops: &[Operation<KvInput, KvOutput>]| {
+            let model = KvModel::with_initial(2, initial.clone())
+                .with_delete_retry_budget(2)
+                .with_history_hints(ops, std::slice::from_ref(&watch));
+            check_operations(&model, ops, &CheckConfig::default())
+        };
+
+        let ops_bad = build(3);
+        let res_bad = check(&ops_bad);
+        assert!(
+            res_bad.is_illegal(),
+            "hidden Update relied on for retry credit (> RV 10) must not serve Get(rv=0) at RV 3: {res_bad:?}"
+        );
+
+        // Nearest valid control: the read reports the Update at RV 11.
+        let ops_ok = build(11);
+        let res_ok = check(&ops_ok);
+        assert!(
+            res_ok.is_linearizable(),
+            "hidden Update at RV 11 explains both the retry-exhausted 409 and the read: {res_ok:?}"
         );
     }
 }

@@ -5,6 +5,7 @@
 #
 # Usage:
 #   ./tools/apiserver-linearizability/run-release-smoke.sh [BIN_DIR]
+#   ./tools/apiserver-linearizability/run-release-smoke.sh --self-test
 #
 # Defaults BIN_DIR to <repo-root>/target/release (set RK_BUILD_RELEASE=1 to
 # build missing release binaries automatically).
@@ -12,6 +13,231 @@ set -euo pipefail
 umask 077
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Validates one rk-linearizability JSON report: `validate_report <report> <fmt> <watches>`.
+# Every check uses explicit `require` (never `assert`) so it holds under
+# PYTHONOPTIMIZE=1 / `python3 -O` (R8 P1-13).
+validate_report() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+
+path, fmt, expected_watches = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"error: {msg}")
+
+def expected_format_for_watch(mode: str, watch_id: int) -> str:
+    """Exact wire format the driver assigns to watch `watch_id`
+    (`WireMode::preference_for`: mixed -> even json, odd protobuf)."""
+    if mode == "json":
+        return "json"
+    if mode == "protobuf":
+        return "protobuf"
+    require(mode == "mixed", f"unknown wire mode {mode!r}")
+    return "json" if watch_id % 2 == 0 else "protobuf"
+
+with open(path, encoding="utf-8") as f:
+    r = json.load(f)
+
+require(isinstance(r.get("porcupine"), dict) and "Linearizable" in r["porcupine"], f"{fmt}: porcupine not linearizable: {r.get('porcupine')}")
+require(isinstance(r.get("watch_validation"), dict) and "Ok" in r["watch_validation"], f"{fmt}: watch_validation not Ok: {r.get('watch_validation')}")
+require(r.get("cleanup_error") is None, f"{fmt}: cleanup failed: {r.get('cleanup_error')}")
+require(r.get("cleanup_unconfirmed") is None, f"{fmt}: cleanup unconfirmed: {r.get('cleanup_unconfirmed')}")
+
+watch_runs = r.get("watch_runs") or []
+watches = r.get("watches") or []
+w_ok = r["watch_validation"]["Ok"]
+
+require(expected_watches >= 1, f"{fmt}: expected_watches must be >= 1, got {expected_watches}")
+require(isinstance(watch_runs, list) and len(watch_runs) >= 1 and len(watch_runs) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch_runs, got {len(watch_runs)}")
+require(isinstance(watches, list) and len(watches) >= 1 and len(watches) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch records, got {len(watches)}")
+require(w_ok.get("streams_checked", 0) >= 1 and w_ok.get("streams_checked") == expected_watches, f"{fmt}: expected streams_checked={expected_watches} (>= 1), got {w_ok.get('streams_checked')}")
+
+for w in watch_runs:
+    require(isinstance(w, dict) and w.get("end") == "ReachedFence", f"{fmt}: watch did not reach fence: {w}")
+for ws in watches:
+    require(isinstance(ws, dict) and ws.get("completed_cleanly") is True, f"{fmt}: watch did not complete cleanly: {ws}")
+
+# Pair each watch record with its run by watch_id; ids must be exactly
+# 0..expected_watches-1 (no duplicates, no zip-order assumptions).
+def ids_of(items, what):
+    ids = []
+    for it in items:
+        wid = it.get("watch_id")
+        require(isinstance(wid, int) and not isinstance(wid, bool), f"{fmt}: {what} has non-integer watch_id: {it}")
+        ids.append(wid)
+    require(sorted(ids) == list(range(expected_watches)), f"{fmt}: {what} watch_ids {sorted(ids)} != 0..{expected_watches - 1}")
+    return ids
+
+runs_by_id = dict(zip(ids_of(watch_runs, "watch_runs"), watch_runs))
+records_by_id = dict(zip(ids_of(watches, "watches"), watches))
+
+# Every segment (initial connection + each resume) of EVERY watch MUST have
+# negotiated EXACTLY the wire format the driver assigned to THAT watch: an
+# explicit, non-empty `wire_formats` list with one entry per reported segment
+# and no fallback to the legacy aggregate `wire_format` field (R9 P1-7), checked
+# per watch rather than across the aggregate of all watches (R9 P1-8).
+stream_formats = []
+all_stream_segments = []
+for wid in range(expected_watches):
+    ws = records_by_id[wid]
+    w_run = runs_by_id[wid]
+    expected = expected_format_for_watch(fmt, wid)
+    segments = w_run.get("segments")
+    require(isinstance(segments, int) and not isinstance(segments, bool) and segments >= 1, f"{fmt}: watch#{wid} reported invalid segments={segments!r}")
+    seg_fmts = ws.get("wire_formats")
+    require(isinstance(seg_fmts, list) and len(seg_fmts) >= 1, f"{fmt}: watch#{wid} must record a non-empty wire_formats list, got {seg_fmts!r}")
+    require(len(seg_fmts) == segments, f"{fmt}: watch#{wid} recorded {len(seg_fmts)} wire_formats for {segments} segments: {seg_fmts}")
+    for seg_idx, sf in enumerate(seg_fmts):
+        require(sf == expected, f"{fmt}: watch#{wid} segment {seg_idx} negotiated {sf!r}, expected {expected!r} (all segments: {seg_fmts})")
+    require(ws.get("wire_format") == expected, f"{fmt}: watch#{wid} wire_format {ws.get('wire_format')!r} != expected {expected!r}")
+    all_stream_segments.append(seg_fmts)
+    stream_formats.append(ws.get("wire_format"))
+
+require(len(stream_formats) == expected_watches, f"{fmt}: watch stream_formats must cover every watch")
+wf = r.get("wire_formats") or {}
+if fmt == "json":
+    require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) == 0, f"unexpected wire formats for json: {wf}")
+elif fmt == "protobuf":
+    require(wf.get("protobuf", 0) > 0 and wf.get("json", 0) == 0, f"expected pure protobuf traffic: {wf}")
+else:
+    require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) > 0, f"expected mixed json+protobuf traffic: {wf}")
+
+# Verify KEP-3157 WatchList coverage when 2+ watch streams are configured.
+expected_watchlist = expected_watches // 2
+watchlist_streams = sum(1 for ws in watches if ws.get("send_initial_events") is True)
+require(watchlist_streams == expected_watchlist, f"{fmt}: expected {expected_watchlist} WatchList streams, got {watchlist_streams}")
+require(w_ok.get("initial_events_end_observed", 0) >= expected_watchlist, f"{fmt}: expected initial_events_end_observed >= {expected_watchlist}, got {w_ok}")
+
+summary = {
+    "format": fmt,
+    "run_nonce": r["run_nonce"],
+    "initial_rv": r["initial_rv"],
+    "sentinel_rv": r["sentinel_rv"],
+    "final_rv": r["final_rv"],
+    "op_counts": r["op_counts"],
+    "wire_formats": wf,
+    "watch_wire_formats": stream_formats,
+    "watch_segment_wire_formats": all_stream_segments,
+    "porcupine": {
+        "verdict": "Linearizable",
+        "ops": len(r["porcupine"]["Linearizable"]["linearization"]),
+        "steps": r["porcupine"]["Linearizable"]["steps"],
+        "cache_hits": r["porcupine"]["Linearizable"]["cache_hits"],
+    },
+    "watch_validation": w_ok,
+    "watch_runs": watch_runs,
+}
+print(json.dumps(summary, indent=2))
+PY
+}
+
+# Offline self-test of `validate_report` (no binaries or server needed):
+# valid reports for every mode pass, and each malformed report is rejected,
+# all under PYTHONOPTIMIZE=1 (R9 P1-7, P1-8).
+run_self_test() {
+    local dir
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' RETURN
+    python3 - "$dir" <<'PY'
+import copy, json, os, sys
+
+out = sys.argv[1]
+
+def report(mode, segs, fmts=None):
+    n = len(segs)
+    if fmts is None:
+        fmts = []
+        for wid, k in enumerate(segs):
+            f = mode if mode != "mixed" else ("json" if wid % 2 == 0 else "protobuf")
+            fmts.append([f] * k)
+    watches = []
+    for wid in range(n):
+        rec = {
+            "watch_id": wid,
+            "completed_cleanly": True,
+            "send_initial_events": wid % 2 == 1,
+            "wire_format": fmts[wid][0] if fmts[wid] else mode,
+            "wire_formats": fmts[wid],
+        }
+        watches.append(rec)
+    wf = {"json": 5 if mode in ("json", "mixed") else 0, "protobuf": 5 if mode in ("protobuf", "mixed") else 0}
+    return {
+        "porcupine": {"Linearizable": {"linearization": [], "steps": 1, "cache_hits": 0}},
+        "watch_validation": {"Ok": {"streams_checked": n, "initial_events_end_observed": n // 2}},
+        "cleanup_error": None,
+        "cleanup_unconfirmed": None,
+        "watch_runs": [{"watch_id": wid, "segments": k, "end": "ReachedFence"} for wid, k in enumerate(segs)],
+        "watches": watches,
+        "wire_formats": wf,
+        "run_nonce": "selftest",
+        "initial_rv": 1,
+        "sentinel_rv": 2,
+        "final_rv": 3,
+        "op_counts": {},
+    }
+
+cases = []
+for mode in ("json", "protobuf", "mixed"):
+    cases.append((f"ok-{mode}-1", mode, 1, report(mode, [1]), True))
+    cases.append((f"ok-{mode}-4", mode, 4, report(mode, [1, 2, 1, 3]), True))
+
+# R9 P1-7: explicit non-empty wire_formats, exactly one per segment.
+r = report("json", [1]); r["watches"][0]["wire_formats"] = []
+cases.append(("p1_7-empty-wire-formats", "json", 1, r, False))
+r = report("protobuf", [1]); del r["watches"][0]["wire_formats"]
+cases.append(("p1_7-missing-wire-formats", "protobuf", 1, r, False))
+r = report("json", [2]); r["watches"][0]["wire_formats"] = ["json"]
+cases.append(("p1_7-fewer-formats-than-segments", "json", 1, r, False))
+r = report("json", [1]); r["watches"][0]["wire_formats"] = ["json", "json"]
+cases.append(("p1_7-more-formats-than-segments", "json", 1, r, False))
+r = report("json", [1]); r["watches"][0]["wire_formats"] = None
+cases.append(("p1_7-null-wire-formats", "json", 1, r, False))
+
+# R9 P1-8: each watch checked against ITS OWN assigned format in mixed mode.
+r = report("mixed", [1, 1, 1, 1], fmts=[["json"], ["json"], ["json"], ["protobuf"]])
+cases.append(("p1_8-mixed-watch1-negotiated-json", "mixed", 4, r, False))
+r = report("mixed", [1, 1], fmts=[["protobuf"], ["json"]])
+cases.append(("p1_8-mixed-swapped", "mixed", 2, r, False))
+r = report("mixed", [1, 2], fmts=[["json"], ["protobuf", "json"]])
+cases.append(("p1_8-mixed-resume-switched", "mixed", 2, r, False))
+r = report("protobuf", [2]); r["watches"][0]["wire_formats"] = ["protobuf", "json"]
+cases.append(("p1_8-protobuf-resume-fell-back-to-json", "protobuf", 1, r, False))
+
+with open(os.path.join(out, "cases.tsv"), "w", encoding="utf-8") as idx:
+    for name, mode, n, rep, ok in cases:
+        path = os.path.join(out, f"{name}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(rep, f)
+        idx.write(f"{name}\t{mode}\t{n}\t{'pass' if ok else 'reject'}\t{path}\n")
+PY
+    local failed=0 name mode n want path
+    while IFS=$'\t' read -r name mode n want path; do
+        if PYTHONOPTIMIZE=1 validate_report "$path" "$mode" "$n" >/dev/null 2>"$dir/err"; then
+            got=pass
+        else
+            got=reject
+        fi
+        if [[ "$got" == "$want" ]]; then
+            echo "[release-smoke self-test] ok   $name ($got)" >&2
+        else
+            echo "[release-smoke self-test] FAIL $name: expected $want, got $got: $(cat "$dir/err")" >&2
+            failed=1
+        fi
+    done < "$dir/cases.tsv"
+    if [[ "$failed" -ne 0 ]]; then
+        echo "[release-smoke self-test] FAILED" >&2
+        return 1
+    fi
+    echo "[release-smoke self-test] all report validation cases passed (PYTHONOPTIMIZE=1)" >&2
+}
+
+if [[ "${1:-}" == "--self-test" ]]; then
+    run_self_test
+    exit $?
+fi
+
 BIN_DIR="${1:-${RK_RELEASE_BIN_DIR:-$REPO_ROOT/target/release}}"
 
 SERVER_BIN="${RK_SERVER_BIN:-$BIN_DIR/rustkube-server-single}"
@@ -365,109 +591,7 @@ for fmt in json protobuf mixed; do
         --watch-timeout-secs "$WATCH_TIMEOUT_SECS" \
         --json-report "$REPORT_PATH"
 
-    python3 - "$REPORT_PATH" "$fmt" "$WATCHES" <<'PY'
-import json, sys
-
-path, fmt, expected_watches = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
-def require(cond: bool, msg: str) -> None:
-    if not cond:
-        raise SystemExit(f"error: {msg}")
-
-with open(path, encoding="utf-8") as f:
-    r = json.load(f)
-
-require(isinstance(r.get("porcupine"), dict) and "Linearizable" in r["porcupine"], f"{fmt}: porcupine not linearizable: {r.get('porcupine')}")
-require(isinstance(r.get("watch_validation"), dict) and "Ok" in r["watch_validation"], f"{fmt}: watch_validation not Ok: {r.get('watch_validation')}")
-require(r.get("cleanup_error") is None, f"{fmt}: cleanup failed: {r.get('cleanup_error')}")
-require(r.get("cleanup_unconfirmed") is None, f"{fmt}: cleanup unconfirmed: {r.get('cleanup_unconfirmed')}")
-
-watch_runs = r.get("watch_runs") or []
-watches = r.get("watches") or []
-w_ok = r["watch_validation"]["Ok"]
-
-require(expected_watches >= 1, f"{fmt}: expected_watches must be >= 1, got {expected_watches}")
-require(len(watch_runs) >= 1 and len(watch_runs) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch_runs, got {len(watch_runs)}")
-require(len(watches) >= 1 and len(watches) == expected_watches, f"{fmt}: expected {expected_watches} (>= 1) watch records, got {len(watches)}")
-require(w_ok.get("streams_checked", 0) >= 1 and w_ok.get("streams_checked") == expected_watches, f"{fmt}: expected streams_checked={expected_watches} (>= 1), got {w_ok.get('streams_checked')}")
-
-for w in watch_runs:
-    require(w.get("end") == "ReachedFence", f"{fmt}: watch did not reach fence: {w}")
-for ws in watches:
-    require(ws.get("completed_cleanly") is True, f"{fmt}: watch did not complete cleanly: {ws.get('watch_id')}")
-
-# Verify per-stream negotiated wire_format across EVERY connection/resume
-# (R7 P1-16, R8 P1-13, R8 P1-14): protobuf mode MUST negotiate protobuf on
-# EVERY watch connection/resume, json mode MUST negotiate json on EVERY watch
-# connection/resume, and mixed mode MUST negotiate BOTH json and protobuf!
-all_stream_segments = []
-stream_formats = []
-for ws, w_run in zip(watches, watch_runs):
-    seg_fmts = ws.get("wire_formats")
-    if not seg_fmts:
-        seg_fmts = [ws.get("wire_format")]
-    expected_segs = w_run.get("segments", 1)
-    require(
-        len(seg_fmts) >= expected_segs and len(seg_fmts) >= 1,
-        f"{fmt}: watch#{ws.get('watch_id')} recorded {len(seg_fmts)} wire_formats for {expected_segs} segments: {seg_fmts}",
-    )
-    all_stream_segments.append(seg_fmts)
-    stream_formats.append(ws.get("wire_format"))
-
-require(len(stream_formats) >= 1, f"{fmt}: watch stream_formats must be non-empty")
-wf = r.get("wire_formats") or {}
-if fmt == "json":
-    require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) == 0, f"unexpected wire formats for json: {wf}")
-    require(
-        all(sf == "json" for segs in all_stream_segments for sf in segs),
-        f"json mode expected all watch connections/resumes json, got {all_stream_segments}",
-    )
-elif fmt == "protobuf":
-    require(wf.get("protobuf", 0) > 0 and wf.get("json", 0) == 0, f"expected pure protobuf traffic: {wf}")
-    require(
-        all(sf == "protobuf" for segs in all_stream_segments for sf in segs),
-        f"protobuf mode expected all watch connections/resumes protobuf, got {all_stream_segments}",
-    )
-else:
-    require(wf.get("json", 0) > 0 and wf.get("protobuf", 0) > 0, f"expected mixed json+protobuf traffic: {wf}")
-    for idx, segs in enumerate(all_stream_segments):
-        require(
-            len(set(segs)) == 1 and segs[0] in ("json", "protobuf"),
-            f"mixed mode watch#{idx} switched wire format across resumes: {segs}",
-        )
-    if expected_watches >= 2:
-        flat_fmts = {sf for segs in all_stream_segments for sf in segs}
-        require(
-            "json" in flat_fmts and "protobuf" in flat_fmts,
-            f"mixed mode expected both json and protobuf watch streams, got {all_stream_segments}",
-        )
-
-# Verify KEP-3157 WatchList coverage when 2+ watch streams are configured.
-expected_watchlist = expected_watches // 2
-watchlist_streams = sum(1 for ws in watches if ws.get("send_initial_events") is True)
-require(watchlist_streams == expected_watchlist, f"{fmt}: expected {expected_watchlist} WatchList streams, got {watchlist_streams}")
-require(w_ok.get("initial_events_end_observed", 0) >= expected_watchlist, f"{fmt}: expected initial_events_end_observed >= {expected_watchlist}, got {w_ok}")
-
-summary = {
-    "format": fmt,
-    "run_nonce": r["run_nonce"],
-    "initial_rv": r["initial_rv"],
-    "sentinel_rv": r["sentinel_rv"],
-    "final_rv": r["final_rv"],
-    "op_counts": r["op_counts"],
-    "wire_formats": wf,
-    "watch_wire_formats": stream_formats,
-    "porcupine": {
-        "verdict": "Linearizable",
-        "ops": len(r["porcupine"]["Linearizable"]["linearization"]),
-        "steps": r["porcupine"]["Linearizable"]["steps"],
-        "cache_hits": r["porcupine"]["Linearizable"]["cache_hits"],
-    },
-    "watch_validation": w_ok,
-    "watch_runs": watch_runs,
-}
-print(json.dumps(summary, indent=2))
-PY
+    validate_report "$REPORT_PATH" "$fmt" "$WATCHES"
 done
 
 # Verify graceful SIGTERM shutdown and clean exit status (R7 P2-1).

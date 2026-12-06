@@ -7238,3 +7238,38 @@ fn r8_p1_14_resumed_protobuf_watch_negotiating_json_is_recorded() {
         server.shutdown().await;
     });
 }
+
+// R9 P1-7 / P1-8: the release smoke report validator (run under
+// PYTHONOPTIMIZE=1) requires an explicit non-empty `wire_formats` list with
+// exactly one entry per segment, and checks every segment of every watch
+// against the exact format assigned to THAT watch (mixed: even json, odd
+// protobuf), rejecting e.g. `wire_formats: []` and `[json, json, json, protobuf]`.
+#[test]
+fn r9_p1_7_p1_8_release_smoke_report_validator_rejects_bad_wire_formats() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/apiserver-linearizability/run-release-smoke.sh");
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("--self-test")
+        .env("PYTHONOPTIMIZE", "1")
+        .output()
+        .expect("run release smoke --self-test (needs bash + python3)");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "release smoke report validator self-test failed: {stderr}"
+    );
+    for case in [
+        "p1_7-empty-wire-formats (reject)",
+        "p1_7-missing-wire-formats (reject)",
+        "p1_7-more-formats-than-segments (reject)",
+        "p1_8-mixed-watch1-negotiated-json (reject)",
+        "p1_8-mixed-swapped (reject)",
+        "ok-mixed-4 (pass)",
+    ] {
+        assert!(
+            stderr.contains(&format!("ok   {case}")),
+            "self-test case {case} missing from output: {stderr}"
+        );
+    }
+}
