@@ -21,8 +21,8 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use rk_store_api::{
     BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION, KvEntry,
-    KvStore, ListPage, MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor,
-    WatchEvent, WriteOp,
+    KvStore, ListBound, ListPage, ListPageOpts, MAX_REVISION, Revision, StoreError, TxnOutcome,
+    TxnRequest, WatchCursor, WatchEvent, WriteOp,
 };
 
 use crate::faults::{Fault, FaultPlan, FaultPoint};
@@ -531,6 +531,23 @@ impl KvStore for SimKvStore {
         limit: usize,
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
+        self.list_page_opts(
+            prefix,
+            ListPageOpts {
+                bound: start_after.map_or(ListBound::Prefix, ListBound::After),
+                limit,
+                at,
+                require_lease: start_after.is_some() && at.is_some(),
+            },
+        )
+        .await
+    }
+
+    async fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
         yield_ticks(self.pre_latency()).await;
         let mut g = self.lock();
         if let Some(f) = g.fault(FaultPoint::Read, Some(prefix)) {
@@ -539,24 +556,38 @@ impl KvStore for SimKvStore {
                 .push(format!("list {} -> FAULT {}", show(prefix), f.name()));
             return Err(StoreError::Transient("injected read failure"));
         }
-        let at = g.check_read_rev(at)?;
-        let limit = if limit == 0 { usize::MAX } else { limit };
+        let at = g.check_read_rev(opts.at)?;
+        let limit = if opts.limit == 0 {
+            usize::MAX
+        } else {
+            opts.limit
+        };
         let mut entries = Vec::new();
         let mut continue_after = None;
-        let start = Bytes::copy_from_slice(start_after.unwrap_or(prefix));
+        let mut remaining = 0u64;
+        let start_slice = match opts.bound {
+            ListBound::From(s) | ListBound::After(s) if s >= prefix => s,
+            ListBound::Prefix | ListBound::From(_) | ListBound::After(_) => prefix,
+        };
+        let start = Bytes::copy_from_slice(start_slice);
         for (k, _) in g.versions.range(start..) {
             if !k.starts_with(prefix) {
                 break;
             }
-            if start_after.is_some_and(|s| k.as_ref() <= s) {
-                continue;
+            if let ListBound::After(s) = opts.bound {
+                if k.as_ref() <= s {
+                    continue;
+                }
             }
             if let Some(e) = g.at(k, at) {
                 if entries.len() == limit {
-                    continue_after = entries.last().map(|e: &KvEntry| e.key.clone());
-                    break;
+                    if continue_after.is_none() {
+                        continue_after = entries.last().map(|e: &KvEntry| e.key.clone());
+                    }
+                    remaining += 1;
+                } else {
+                    entries.push(e.clone());
                 }
-                entries.push(e.clone());
             }
         }
         g.trace.push(format!(
@@ -569,6 +600,7 @@ impl KvStore for SimKvStore {
             entries,
             rev: Revision(at),
             continue_after,
+            remaining_item_count: Some(remaining),
         })
     }
 

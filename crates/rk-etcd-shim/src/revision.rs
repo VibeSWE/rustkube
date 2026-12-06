@@ -23,7 +23,7 @@ use core::task::{Context, Poll};
 
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage,
-    Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent,
+    ListPageOpts, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent,
 };
 
 /// Revision of an empty store in etcd numbering (stock etcd starts at `1`).
@@ -239,6 +239,16 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
         let fut = self
             .inner
             .list_page(prefix, start_after, limit, at.map(to_store));
+        async move { fut.await.map(page_to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        mut opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        opts.at = opts.at.map(to_store);
+        let fut = self.inner.list_page_opts(prefix, opts);
         async move { fut.await.map(page_to_etcd).map_err(error_to_etcd) }
     }
 
