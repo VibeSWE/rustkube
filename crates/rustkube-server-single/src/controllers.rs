@@ -59,7 +59,13 @@ use crate::error::ServerError;
 
 const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
+const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
+/// Standard kubelet-managed node conditions marked `Unknown` when a node stops
+/// heartbeating (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:995`).
+/// `NetworkUnavailable` and custom conditions are never overwritten.
+const MONITORED_NODE_CONDITIONS: [&str; 4] =
+    ["Ready", "MemoryPressure", "DiskPressure", "PIDPressure"];
 /// Marks a `spec.unschedulable` cordon applied by the node controller to an
 /// abandoned former Node (lifted automatically if that Node becomes active again).
 pub const ANNOTATION_ABANDONED_CORDON: &str = "rustkube.io/abandoned-node-cordon";
@@ -394,10 +400,12 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// `Some(false)` when the joined worker `node` has not renewed its
-/// `kube-node-lease` Lease within `grace` (a Node younger than `grace`
-/// without a Lease yet is still fresh); `None` on a read error.
-async fn lease_fresh<C: RkClient>(
+/// `Some(true)` when the joined worker `node` posted EITHER a fresh `Ready`
+/// status heartbeat OR a fresh `kube-node-lease` Lease renewal within `grace`
+/// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:931-960`); a
+/// Node younger than `grace` without a Lease yet is still fresh. `None` on a
+/// transient Lease read error.
+async fn node_health_fresh<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     node: &Node,
@@ -405,6 +413,14 @@ async fn lease_fresh<C: RkClient>(
 ) -> Option<bool> {
     let grace = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
     let now = unix_now();
+    // Upstream `node_lifecycle_controller.go:931`: a fresh Ready status
+    // heartbeat keeps the node healthy even if its Lease is not renewed.
+    if let Some(ready) = node.status.conditions.iter().find(|c| c.type_ == "Ready") {
+        let hb = ready.last_heartbeat_time.unix_seconds();
+        if hb > 0 && now.saturating_sub(hb) < grace {
+            return Some(true);
+        }
+    }
     let last = match client
         .get_typed::<LeaseObj>(
             ctx,
@@ -429,21 +445,23 @@ async fn lease_fresh<C: RkClient>(
 /// Joined-worker lease monitoring: `Some(grace)` in agent-join mode.
 type LeaseGrace = Option<Duration>;
 
-/// Who owns the `node.kubernetes.io/not-ready` / `unreachable` NoSchedule
+/// Who owns node health (`Unknown` conditions) and the
+/// `node.kubernetes.io/not-ready` / `unreachable` / `unschedulable` NoSchedule
 /// taints.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaintOwner {
     /// This reconciler (no NodeLifecycle controller runs, e.g.
-    /// `--no-controllers`): it applies / removes them itself.
+    /// `--no-controllers`): it handles agent-join health monitoring and
+    /// applies / removes condition taints (and removes stale `unschedulable`
+    /// taints on uncordon) itself.
     Server,
     /// `rk-controller-manager`'s NodeLifecycle controller (upstream
-    /// `node_lifecycle_controller.go`), which derives them from the node's
-    /// conditions. Writing them here too would fight it: it removes a
-    /// `not-ready` taint from a node whose `Ready` is `True` or absent and
-    /// swaps it for `unreachable` once `Ready` is `Unknown`, while this
-    /// reconciler re-adds `not-ready` to every abandoned node. Cordoning
-    /// abandoned nodes, `spec.podCIDR` and the agent-join `Unknown`
-    /// conditions stay here.
+    /// `pkg/controller/nodelifecycle/node_lifecycle_controller.go`), which is
+    /// the sole owner of node health (`Unknown` conditions) and condition /
+    /// `unschedulable` taints. Running a separate Lease check or writing those
+    /// taints here would fight it (e.g. falsely marking a status-heartbeating
+    /// worker `Unknown`). Only cordoning abandoned nodes and `spec.podCIDR`
+    /// stay here.
     NodeLifecycle,
 }
 
@@ -456,10 +474,13 @@ async fn reconcile_node<C: RkClient>(
     lease_grace: LeaseGrace,
     taints: TaintOwner,
 ) -> bool {
-    // A joined worker that stopped renewing its Lease (powered off,
-    // partitioned) is `unreachable`.
-    let reachable = match lease_grace {
-        Some(grace) if node_name != local_node_name => {
+    // When `NodeLifecycle` is running, it alone decides node health (status
+    // heartbeat OR Lease renewal) and owns the four standard conditions +
+    // taints (`node_lifecycle_controller.go:931,995`). Only when controllers
+    // are disabled (`TaintOwner::Server`) does this reconciler perform the
+    // joined-worker health check.
+    let reachable = match (taints, lease_grace) {
+        (TaintOwner::Server, Some(grace)) if node_name != local_node_name => {
             let Ok(node) = client
                 .get_typed::<NodeObj>(
                     ctx,
@@ -471,7 +492,7 @@ async fn reconcile_node<C: RkClient>(
             else {
                 return false;
             };
-            match lease_fresh(client, ctx, &node.0, grace).await {
+            match node_health_fresh(client, ctx, &node.0, grace).await {
                 Some(fresh) => fresh,
                 None => return false,
             }
@@ -489,17 +510,20 @@ async fn reconcile_node<C: RkClient>(
         (taints == TaintOwner::Server).then_some(reachable),
     ))
     .await;
-    if reachable {
+    if reachable || taints == TaintOwner::NodeLifecycle {
         spec_ok
     } else {
         Box::pin(mark_node_status_unknown(client, ctx, node_name)).await && spec_ok
     }
 }
 
-/// Upstream `NodeLifecycleController.tryUpdateNodeHealth`: once a worker's
-/// Lease expired, every node condition it last posted (notably
-/// `Ready=True`) becomes `Unknown` / `NodeStatusUnknown`, so nothing keeps
-/// trusting a dead kubelet's last report.
+/// Upstream `NodeLifecycleController.tryUpdateNodeHealth`
+/// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:995-1027`):
+/// marks ONLY the four standard kubelet conditions (`Ready`, `MemoryPressure`,
+/// `DiskPressure`, `PIDPressure`) `Unknown` / `NodeStatusUnknown` when a
+/// worker stops heartbeating (used only when `--no-controllers` disables
+/// `NodeLifecycle`). `NetworkUnavailable` and custom conditions are never
+/// modified.
 async fn mark_node_status_unknown<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -520,7 +544,7 @@ async fn mark_node_status_unknown<C: RkClient>(
         let now = rk_api_meta::Time::from_unix_seconds(unix_now());
         let mut changed = false;
         for c in &mut node.0.status.conditions {
-            if c.status != "Unknown" {
+            if MONITORED_NODE_CONDITIONS.contains(&c.type_.as_str()) && c.status != "Unknown" {
                 c.status = "Unknown".to_owned();
                 c.reason = "NodeStatusUnknown".to_owned();
                 c.message = "Kubelet stopped posting node status.".to_owned();
@@ -644,6 +668,19 @@ async fn reconcile_node_spec<C: RkClient>(
             annotations.remove(ANNOTATION_ABANDONED_CORDON);
             node.0.spec.unschedulable = false;
             changed = true;
+        }
+        // When controllers are disabled (`--no-controllers`, `TaintOwner::Server`),
+        // an `unschedulable:NoSchedule` taint persisted while `NodeLifecycle`
+        // previously ran must be cleared once the node is uncordoned.
+        if condition_taints.is_some() && !node.0.spec.unschedulable {
+            let before = node.0.spec.taints.len();
+            node.0
+                .spec
+                .taints
+                .retain(|t| !(t.key == TAINT_UNSCHEDULABLE && t.effect == EFFECT_NO_SCHEDULE));
+            if node.0.spec.taints.len() != before {
+                changed = true;
+            }
         }
         if node
             .0

@@ -180,7 +180,14 @@ where
         content_type: &str,
         raw_items: bool,
     ) -> RestReply {
-        let accept = self.format.content_type();
+        // Upstream client-go negotiates protobuf first with JSON fallback so
+        // JSON-only endpoints (CRDs and CRD `/scale` subresources) succeed over
+        // the default protobuf loopback transport instead of returning 406.
+        let accept = if self.format == ContentFormat::Protobuf {
+            "application/vnd.kubernetes.protobuf,application/json"
+        } else {
+            self.format.content_type()
+        };
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
@@ -225,10 +232,17 @@ where
 
     fn object(&self, reply: RestReply) -> Result<RawObject, ClientError> {
         match reply {
-            RestReply::Response(r) if r.code < 300 => Ok(RawObject {
-                body: EncodedBody::new(self.format, r.body),
-                resource_version: r.resource_version,
-            }),
+            RestReply::Response(r) if r.code < 300 => {
+                let fmt = if r.content_type.starts_with("application/json") {
+                    ContentFormat::Json
+                } else {
+                    self.format
+                };
+                Ok(RawObject {
+                    body: EncodedBody::new(fmt, r.body),
+                    resource_version: r.resource_version,
+                })
+            }
             RestReply::Response(r) => Err(self.status_error(&r)),
             RestReply::List(_) | RestReply::Watch(_) => {
                 Err(ClientError::codec("unexpected stream reply"))

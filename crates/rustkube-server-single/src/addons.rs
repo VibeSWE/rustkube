@@ -28,11 +28,15 @@
 //! be created, so a restart after a crash re-adopts the table its
 //! predecessor left behind instead of refusing it as foreign.
 
+use std::sync::Arc;
+
+use rk_apiserver::ApiPipeline;
 use rk_controller_manager::ManagerHandle;
 use rk_informer::ShutdownSignal;
 use rk_proxy::rk_proxy_nft::{
     NftBackend, NftError, OwnedTeardown, ProxyNftApplier, TableOwnership,
 };
+use rk_raft_store::RaftStore;
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -92,6 +96,7 @@ impl Addons {
     pub(crate) async fn start(
         config: &ServerConfig,
         loopback: &SingleNodeLoopback,
+        pipeline: &Arc<ApiPipeline<RaftStore>>,
         root_ca_pem: &str,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
@@ -100,6 +105,7 @@ impl Addons {
         if config.enable_controllers {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
                 loopback,
+                pipeline,
                 root_ca_pem,
             )?));
         }

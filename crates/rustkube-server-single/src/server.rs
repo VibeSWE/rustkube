@@ -4,6 +4,7 @@
 //! audit, cluster bootstrap, in-process controllers, `rk-scheduler`, and
 //! `rk-kubelet` over `AuditingLoopback`.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +15,10 @@ use rk_admission::AdmissionChain;
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
-use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
+use rk_controller_manager::{
+    ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle, ResourceInfo,
+    ResourceRegistry,
+};
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::api::NodeObj;
@@ -36,8 +40,10 @@ use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
     KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
+    build_authorizer_with, controller_manager_identity, daemonset_controller_identity,
+    disruption_controller_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
+    node_controller_identity, nodelifecycle_controller_identity, statefulset_controller_identity,
+    write_bootstrap_marker,
 };
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_kubernetes_endpoint_slice_reconciler,
@@ -807,6 +813,7 @@ impl SingleNodeServer {
         let addons = match Box::pin(Addons::start(
             &config,
             &loopback,
+            &pipeline,
             pki.ca_cert_pem(),
             &mut shutdown,
             init_deadline,
@@ -1453,6 +1460,7 @@ async fn degraded_bringup(
         match Box::pin(Addons::start(
             &config,
             &loopback,
+            &pipeline,
             &root_ca_pem,
             &mut cancel,
             deadline,
@@ -1552,8 +1560,70 @@ async fn shutdown_store(store: RaftStore) {
     .await;
 }
 
+/// Builds a [`ResourceRegistry`] backed by the API pipeline's live served-API
+/// discovery catalog (`ApiCatalog`) so controllers such as Disruption can
+/// resolve CRD `/scale` subresources (`pkg/controller/disruption/disruption.go:383`)
+/// dynamically as CRDs are installed.
+#[must_use]
+pub fn discovery_backed_registry<S>(pipeline: &Arc<ApiPipeline<S>>) -> ResourceRegistry
+where
+    S: rk_store_api::KvStore + 'static,
+    S::Watch: 'static,
+{
+    let weak_kind = Arc::downgrade(pipeline);
+    let weak_scale = Arc::downgrade(pipeline);
+    ResourceRegistry::builtin()
+        .with_discovery(Arc::new(move |api_version: &str, kind: &str| {
+            let pipe = weak_kind.upgrade()?;
+            let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+            let snap = pipe.catalog().snapshot();
+            let v = snap.served_version(group, version)?;
+            let r = v.resources.iter().find(|r| r.kind == kind)?;
+            Some(ResourceInfo::new(
+                group,
+                version,
+                &r.resource,
+                &r.kind,
+                r.namespaced,
+            ))
+        }))
+        .with_scale_lookup(Arc::new(move |gvr| {
+            let pipe = weak_scale.upgrade()?;
+            let snap = pipe.catalog().snapshot();
+            let v = snap.served_version(&gvr.group, &gvr.version)?;
+            let r = v.resources.iter().find(|r| r.resource == gvr.resource)?;
+            Some(r.subresources.iter().any(|s| s.name == "scale"))
+        }))
+}
+
+/// Per-controller least-privilege request identities for the newly wired
+/// workload controllers (`controller_policy.go`), keeping each controller
+/// isolated to its exact upstream rules.
+#[must_use]
+pub(crate) fn workload_controller_requests() -> BTreeMap<ControllerName, RequestContext> {
+    BTreeMap::from([
+        (
+            ControllerName::DaemonSet,
+            RequestContext::new(daemonset_controller_identity()),
+        ),
+        (
+            ControllerName::StatefulSet,
+            RequestContext::new(statefulset_controller_identity()),
+        ),
+        (
+            ControllerName::Disruption,
+            RequestContext::new(disruption_controller_identity()),
+        ),
+        (
+            ControllerName::NodeLifecycle,
+            RequestContext::new(nodelifecycle_controller_identity()),
+        ),
+    ])
+}
+
 pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
+    pipeline: &Arc<ApiPipeline<RaftStore>>,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
     let cfg = ControllerManagerConfig {
@@ -1562,6 +1632,8 @@ pub(crate) fn start_core_controllers(
         controllers: CORE_CONTROLLERS.to_vec(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
+        controller_requests: workload_controller_requests(),
+        registry: discovery_backed_registry(pipeline),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
