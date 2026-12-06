@@ -1610,7 +1610,15 @@ async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
     let first = Box::pin(create_bootstrap_csr(&admin, "first", "node-x")).await;
     let uid = first.0.metadata.uid.clone();
     assert_eq!(
-        acquire_claim(&admin, &ctx(), "node-x", &uid, now + 600, now).await,
+        Box::pin(acquire_claim(
+            &admin,
+            &ctx(),
+            "node-x",
+            &uid,
+            now + 600,
+            now
+        ))
+        .await,
         Some(ClaimOutcome::Ours)
     );
     let mut approved = first.clone();
