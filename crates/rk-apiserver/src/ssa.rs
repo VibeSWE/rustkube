@@ -147,6 +147,17 @@ pub(crate) fn check_patch_options(
 }
 
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
+///
+/// For `"ephemeralcontainers"`, upstream defines `GetResetFieldsFilter()` on
+/// `podEphemeralContainersStrategy` (`pkg/registry/core/pod/strategy.go:359`),
+/// but `EphemeralContainersREST` (`pkg/registry/core/pod/storage/storage.go:395-422`)
+/// implements neither `rest.ResetFieldsStrategy` nor `rest.ResetFieldsFilterStrategy`,
+/// and `ephemeralContainersStore` (`storage.go:110-111`) only swaps `UpdateStrategy`
+/// onto a copy of the main store without exposing a reset filter on the REST wrapper.
+/// The handler installer (`k8s.io/apiserver/pkg/endpoints/installer.go:703-714`)
+/// therefore passes a `nil` reset-fields filter to `NewDefaultFieldManager`, so live
+/// v1.37.3 applies no ephemeral reset filter and `"ephemeralcontainers"` falls
+/// through to [`FieldScope::All`].
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
     match sub {

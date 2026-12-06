@@ -354,7 +354,9 @@ pub fn apply_defaults_ephemeral_container(c: &mut EphemeralContainerCommon) {
         TERMINATION_MESSAGE_PATH_DEFAULT,
     );
     set_if_empty(&mut c.termination_message_policy, "File");
-    apply_defaults_ports(&mut c.ports);
+    if let Some(ports) = c.ports.as_deref_mut() {
+        apply_defaults_ports(ports);
+    }
     apply_defaults_env(&mut c.env);
     apply_defaults_resources(&mut c.resources);
     for p in [
@@ -499,6 +501,339 @@ pub fn apply_defaults_pod_spec(s: &mut PodSpec) {
 /// Pod-only).
 pub fn apply_defaults_pod_template_spec(t: &mut PodTemplateSpec) {
     apply_defaults_pod_spec(&mut t.spec);
+}
+
+fn any_container_volume_mounts(
+    spec: &PodSpec,
+) -> impl Iterator<Item = &crate::core_v1::VolumeMount> {
+    spec.containers
+        .iter()
+        .flatten()
+        .chain(&spec.init_containers)
+        .flat_map(|c| &c.volume_mounts)
+        .chain(
+            spec.ephemeral_containers
+                .iter()
+                .flat_map(|c| &c.ephemeral_container_common.volume_mounts),
+        )
+}
+
+fn bind_mount_options_in_use(spec: &PodSpec) -> bool {
+    any_container_volume_mounts(spec).any(|vm| !vm.bind_mount_options.is_empty())
+}
+
+fn container_stop_signals_in_use(spec: &PodSpec) -> bool {
+    let has = |lc: Option<&Lifecycle>| lc.is_some_and(|l| l.stop_signal.is_some());
+    spec.containers
+        .iter()
+        .flatten()
+        .chain(&spec.init_containers)
+        .any(|c| has(c.lifecycle.as_deref()))
+        || spec
+            .ephemeral_containers
+            .iter()
+            .any(|c| has(c.ephemeral_container_common.lifecycle.as_deref()))
+}
+
+fn grpc_probe_mode_in_use(spec: &PodSpec) -> bool {
+    let probe_uses = |p: Option<&Probe>| {
+        p.and_then(|p| p.probe_handler.grpc.as_deref())
+            .is_some_and(|g| g.mode.is_some())
+    };
+    let has = |l: Option<&Probe>, r: Option<&Probe>, s: Option<&Probe>| {
+        probe_uses(l) || probe_uses(r) || probe_uses(s)
+    };
+    spec.containers
+        .iter()
+        .flatten()
+        .chain(&spec.init_containers)
+        .any(|c| {
+            has(
+                c.liveness_probe.as_deref(),
+                c.readiness_probe.as_deref(),
+                c.startup_probe.as_deref(),
+            )
+        })
+        || spec.ephemeral_containers.iter().any(|c| {
+            let ec = &c.ephemeral_container_common;
+            has(
+                ec.liveness_probe.as_deref(),
+                ec.readiness_probe.as_deref(),
+                ec.startup_probe.as_deref(),
+            )
+        })
+}
+
+fn http_probe_protocol_in_use(spec: &PodSpec) -> bool {
+    let probe_uses = |p: Option<&Probe>| {
+        p.and_then(|p| p.probe_handler.http_get.as_deref())
+            .is_some_and(|h| h.protocol.is_some())
+    };
+    let handler_uses = |h: Option<&LifecycleHandler>| {
+        h.and_then(|h| h.http_get.as_deref())
+            .is_some_and(|g| g.protocol.is_some())
+    };
+    let lc_uses = |lc: Option<&Lifecycle>| {
+        lc.is_some_and(|l| {
+            handler_uses(l.post_start.as_deref()) || handler_uses(l.pre_stop.as_deref())
+        })
+    };
+    spec.containers
+        .iter()
+        .flatten()
+        .chain(&spec.init_containers)
+        .any(|c| {
+            probe_uses(c.liveness_probe.as_deref())
+                || probe_uses(c.readiness_probe.as_deref())
+                || probe_uses(c.startup_probe.as_deref())
+                || lc_uses(c.lifecycle.as_deref())
+        })
+        || spec.ephemeral_containers.iter().any(|c| {
+            let ec = &c.ephemeral_container_common;
+            probe_uses(ec.liveness_probe.as_deref())
+                || probe_uses(ec.readiness_probe.as_deref())
+                || probe_uses(ec.startup_probe.as_deref())
+                || lc_uses(ec.lifecycle.as_deref())
+        })
+}
+
+fn empty_dir_volume_mode_in_use(spec: &PodSpec) -> bool {
+    spec.volumes.iter().any(|v| {
+        v.volume_source
+            .empty_dir
+            .as_deref()
+            .is_some_and(|e| e.mode.is_some())
+    })
+}
+
+fn atomic_write_volume_user_fields_in_use(spec: &PodSpec) -> bool {
+    spec.volumes.iter().any(|v| {
+        let s = &v.volume_source;
+        s.secret
+            .as_deref()
+            .is_some_and(|x| x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some()))
+            || s.config_map.as_deref().is_some_and(|x| {
+                x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some())
+            })
+            || s.downward_api.as_deref().is_some_and(|x| {
+                x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some())
+            })
+            || s.projected.as_deref().is_some_and(|x| {
+                x.default_user.is_some()
+                    || x.sources.iter().flatten().any(|p| {
+                        p.secret
+                            .as_deref()
+                            .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
+                            || p.config_map
+                                .as_deref()
+                                .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
+                            || p.downward_api
+                                .as_deref()
+                                .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
+                            || p.service_account_token
+                                .as_deref()
+                                .is_some_and(|y| y.user.is_some())
+                            || p.cluster_trust_bundle
+                                .as_deref()
+                                .is_some_and(|y| y.user.is_some())
+                            || p.pod_certificate
+                                .as_deref()
+                                .is_some_and(|y| y.user.is_some())
+                    })
+            })
+    })
+}
+
+fn wipe_lifecycle_stop_signal(lc: &mut Option<Box<Lifecycle>>) {
+    if let Some(l) = lc.as_deref_mut() {
+        if l.stop_signal.is_some() {
+            l.stop_signal = None;
+            if *l == Lifecycle::default() {
+                *lc = None;
+            }
+        }
+    }
+}
+
+fn drop_probe_grpc_tls(p: Option<&mut Probe>) {
+    if let Some(g) = p.and_then(|p| p.probe_handler.grpc.as_deref_mut()) {
+        g.mode = None;
+    }
+}
+
+fn drop_probe_http_protocol(p: Option<&mut Probe>) {
+    if let Some(h) = p.and_then(|p| p.probe_handler.http_get.as_deref_mut()) {
+        h.protocol = None;
+    }
+}
+
+fn drop_lifecycle_http_protocol(lc: Option<&mut Lifecycle>) {
+    if let Some(l) = lc {
+        if let Some(h) = l
+            .post_start
+            .as_deref_mut()
+            .and_then(|h| h.http_get.as_deref_mut())
+        {
+            h.protocol = None;
+        }
+        if let Some(h) = l
+            .pre_stop
+            .as_deref_mut()
+            .and_then(|h| h.http_get.as_deref_mut())
+        {
+            h.protocol = None;
+        }
+    }
+}
+
+fn drop_disabled_container_fields(spec: &mut PodSpec, old: Option<&PodSpec>) {
+    if !old.is_some_and(bind_mount_options_in_use) {
+        for c in spec
+            .containers
+            .iter_mut()
+            .flatten()
+            .chain(&mut spec.init_containers)
+        {
+            for vm in &mut c.volume_mounts {
+                vm.bind_mount_options.clear();
+            }
+        }
+        for c in &mut spec.ephemeral_containers {
+            for vm in &mut c.ephemeral_container_common.volume_mounts {
+                vm.bind_mount_options.clear();
+            }
+        }
+    }
+    if !old.is_some_and(container_stop_signals_in_use) {
+        for c in spec
+            .containers
+            .iter_mut()
+            .flatten()
+            .chain(&mut spec.init_containers)
+        {
+            wipe_lifecycle_stop_signal(&mut c.lifecycle);
+        }
+        for c in &mut spec.ephemeral_containers {
+            wipe_lifecycle_stop_signal(&mut c.ephemeral_container_common.lifecycle);
+        }
+    }
+    if !old.is_some_and(grpc_probe_mode_in_use) {
+        for c in spec
+            .containers
+            .iter_mut()
+            .flatten()
+            .chain(&mut spec.init_containers)
+        {
+            drop_probe_grpc_tls(c.liveness_probe.as_deref_mut());
+            drop_probe_grpc_tls(c.readiness_probe.as_deref_mut());
+            drop_probe_grpc_tls(c.startup_probe.as_deref_mut());
+        }
+        for c in &mut spec.ephemeral_containers {
+            let ec = &mut c.ephemeral_container_common;
+            drop_probe_grpc_tls(ec.liveness_probe.as_deref_mut());
+            drop_probe_grpc_tls(ec.readiness_probe.as_deref_mut());
+            drop_probe_grpc_tls(ec.startup_probe.as_deref_mut());
+        }
+    }
+    if !old.is_some_and(http_probe_protocol_in_use) {
+        for c in spec
+            .containers
+            .iter_mut()
+            .flatten()
+            .chain(&mut spec.init_containers)
+        {
+            drop_probe_http_protocol(c.liveness_probe.as_deref_mut());
+            drop_probe_http_protocol(c.readiness_probe.as_deref_mut());
+            drop_probe_http_protocol(c.startup_probe.as_deref_mut());
+            drop_lifecycle_http_protocol(c.lifecycle.as_deref_mut());
+        }
+        for c in &mut spec.ephemeral_containers {
+            let ec = &mut c.ephemeral_container_common;
+            drop_probe_http_protocol(ec.liveness_probe.as_deref_mut());
+            drop_probe_http_protocol(ec.readiness_probe.as_deref_mut());
+            drop_probe_http_protocol(ec.startup_probe.as_deref_mut());
+            drop_lifecycle_http_protocol(ec.lifecycle.as_deref_mut());
+        }
+    }
+}
+
+fn drop_atomic_write_volume_users(v: &mut Volume) {
+    let s = &mut v.volume_source;
+    if let Some(x) = s.secret.as_deref_mut() {
+        x.default_user = None;
+        for i in &mut x.items {
+            i.user = None;
+        }
+    }
+    if let Some(x) = s.config_map.as_deref_mut() {
+        x.default_user = None;
+        for i in &mut x.items {
+            i.user = None;
+        }
+    }
+    if let Some(x) = s.downward_api.as_deref_mut() {
+        x.default_user = None;
+        for i in &mut x.items {
+            i.user = None;
+        }
+    }
+    if let Some(x) = s.projected.as_deref_mut() {
+        x.default_user = None;
+        for p in x.sources.iter_mut().flatten() {
+            if let Some(y) = p.secret.as_deref_mut() {
+                for i in &mut y.items {
+                    i.user = None;
+                }
+            }
+            if let Some(y) = p.config_map.as_deref_mut() {
+                for i in &mut y.items {
+                    i.user = None;
+                }
+            }
+            if let Some(y) = p.downward_api.as_deref_mut() {
+                for i in &mut y.items {
+                    i.user = None;
+                }
+            }
+            if let Some(y) = p.service_account_token.as_deref_mut() {
+                y.user = None;
+            }
+            if let Some(y) = p.cluster_trust_bundle.as_deref_mut() {
+                y.user = None;
+            }
+            if let Some(y) = p.pod_certificate.as_deref_mut() {
+                y.user = None;
+            }
+        }
+    }
+}
+
+/// `dropDisabledFields` (`pkg/api/pod/util.go:729-839`) for Kubernetes v1.37.3
+/// default-disabled feature gates: drops fields guarded by off-by-default alpha
+/// / beta gates (`VolumeBindMountOptions`, `ContainerStopSignals`,
+/// `GRPCContainerProbeTLS`, `H2CContainerProbe`, `EmptyDirVolumeMode`,
+/// `AtomicWriteVolumeUserFields`, `GenericWorkload`, `EvictionRequestAPI`)
+/// unless already in use in `old`.
+pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old: Option<&PodSpec>) {
+    drop_disabled_container_fields(spec, old);
+    if !old.is_some_and(empty_dir_volume_mode_in_use) {
+        for v in &mut spec.volumes {
+            if let Some(e) = v.volume_source.empty_dir.as_deref_mut() {
+                e.mode = None;
+            }
+        }
+    }
+    if !old.is_some_and(atomic_write_volume_user_fields_in_use) {
+        for v in &mut spec.volumes {
+            drop_atomic_write_volume_users(v);
+        }
+    }
+    if !old.is_some_and(|o| o.scheduling_group.is_some()) {
+        spec.scheduling_group = None;
+    }
+    if !old.is_some_and(|o| !o.eviction_responders.is_empty()) {
+        spec.eviction_responders.clear();
+    }
 }
 
 /// `pod.containerRequestsFromLimits`: a missing request defaults to its limit.

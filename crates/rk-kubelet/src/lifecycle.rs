@@ -687,6 +687,7 @@ pub fn security_config(
         .map(|s| {
             s.supplemental_groups
                 .iter()
+                .flatten()
                 .filter_map(|g| u32::try_from(*g).ok())
                 .collect()
         })

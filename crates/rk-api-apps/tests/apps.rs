@@ -818,3 +818,59 @@ fn workload_template_pod_deletion_cost_update_compat() {
         );
     }
 }
+
+#[test]
+fn p1_1_workloads_host_users_volume_devices_update_compat() {
+    use rk_api_core::core_v1::{
+        PersistentVolumeClaimVolumeSource, Volume, VolumeDevice, VolumeSource,
+    };
+
+    let add_userns_voldev = |tpl: &mut PodTemplateSpec| {
+        tpl.spec.host_users = Some(false);
+        tpl.spec.volumes.push(Volume {
+            name: "blk".into(),
+            volume_source: VolumeSource {
+                persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: "pvc-blk".into(),
+                    read_only: false,
+                })),
+                ..VolumeSource::default()
+            },
+        });
+        tpl.spec.containers.as_mut().expect("c")[0]
+            .volume_devices
+            .push(VolumeDevice {
+                name: "blk".into(),
+                device_path: "/dev/xvda".into(),
+            });
+    };
+
+    let field = "spec.template.spec.containers[0].volumeDevices";
+
+    // Deployment
+    let mut d = deployment();
+    add_userns_voldev(&mut d.spec.template);
+    assert_only(&validate_deployment(&d), T::Forbidden, field);
+    let mut d_img = d.clone();
+    d_img.spec.template.spec.containers.as_mut().expect("c")[0].image = "nginx:1.28".into();
+    let errs = validate_deployment_update(&d_img, &d);
+    assert!(errs.is_empty(), "deployment legacy update: {errs}");
+
+    // DaemonSet
+    let mut ds = daemon_set();
+    add_userns_voldev(&mut ds.spec.template);
+    assert_only(&validate_daemon_set(&ds), T::Forbidden, field);
+    let mut ds_img = ds.clone();
+    ds_img.spec.template.spec.containers.as_mut().expect("c")[0].image = "nginx:1.28".into();
+    let errs = validate_daemon_set_update(&ds_img, &ds);
+    assert!(errs.is_empty(), "daemonset legacy update: {errs}");
+
+    // StatefulSet
+    let mut ss = stateful_set();
+    add_userns_voldev(&mut ss.spec.template);
+    assert_only(&validate_stateful_set(&ss), T::Forbidden, field);
+    let mut ss_img = ss.clone();
+    ss_img.spec.template.spec.containers.as_mut().expect("c")[0].image = "nginx:1.28".into();
+    let errs = validate_stateful_set_update(&ss_img, &ss);
+    assert!(errs.is_empty(), "statefulset legacy update: {errs}");
+}

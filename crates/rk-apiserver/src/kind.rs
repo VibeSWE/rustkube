@@ -232,6 +232,16 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// `/ephemeralcontainers` `PrepareForUpdate`: `self` is a copy of the stored
+    /// object; adopt only `spec.ephemeralContainers` from `new` and drop
+    /// default-disabled pod fields relative to `old`.
+    fn adopt_ephemeral_containers(&mut self, _new: &Self, _old: &Self) {}
+
+    /// `/ephemeralcontainers` `ValidateUpdate`.
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
     /// Upstream `certificates/approval` + `certificates/signing` admission:
     /// `Some((verb, signerName))` when this `mode` write of `self` over
     /// `old` additionally requires `verb` (`approve` / `sign`) on
@@ -458,7 +468,7 @@ macro_rules! status_kind {
 macro_rules! spec_eq {
     () => {
         fn spec_eq(&self, old: &Self) -> bool {
-            self.spec == old.spec
+            rk_api_core::semantic_eq(&self.spec, &old.spec)
         }
     };
 }
@@ -577,6 +587,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
             qos_class: pod_qos(&self.spec).to_owned(),
             ..rk_api_core::PodStatus::default()
         };
+        rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, None);
         if !self.spec.scheduling_gates.is_empty() {
             self.status.conditions.push(rk_api_core::PodCondition {
                 type_: "PodScheduled".to_owned(),
@@ -586,10 +597,46 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
                 ..rk_api_core::PodCondition::default()
             });
         }
+        // `mutateTopologySpreadConstraints` (`pkg/registry/core/pod/strategy.go:99,932-948`):
+        // merge pod label values for `matchLabelKeys` into `labelSelector.matchExpressions`
+        // before `ValidatePodCreate`. Both `MatchLabelKeysInPodTopologySpread` and
+        // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.37.3.
+        if let Some(labels) = self.metadata.labels.as_ref() {
+            for constraint in &mut self.spec.topology_spread_constraints {
+                if constraint.match_label_keys.is_empty() {
+                    continue;
+                }
+                let Some(sel) = constraint.label_selector.as_deref_mut() else {
+                    continue;
+                };
+                for key in &constraint.match_label_keys {
+                    if let Some(value) = labels.get(key) {
+                        sel.match_expressions
+                            .push(rk_api_meta::LabelSelectorRequirement {
+                                key: key.clone(),
+                                operator: "In".to_owned(),
+                                values: vec![value.clone()],
+                            });
+                    }
+                }
+            }
+        }
     }
 
     fn prepare_for_update(&mut self, old: &Self) {
         self.status.clone_from(&old.status);
+        rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, Some(&old.spec));
+    }
+
+    fn adopt_ephemeral_containers(&mut self, new: &Self, old: &Self) {
+        self.spec
+            .ephemeral_containers
+            .clone_from(&new.spec.ephemeral_containers);
+        rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, Some(&old.spec));
+    }
+
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        rk_api_core::validation::validate_pod_ephemeral_containers_update(self, old)
     }
 
     fn adopt_status(&mut self, new: &Self) {
@@ -1216,12 +1263,6 @@ fn opt_nonneg(r: &mut StatusRules, field: &str, v: Option<i32>) {
     }
 }
 
-/// `apiequality.Semantic.DeepEqual` for annotations (`nil` == empty).
-fn annotations_eq(a: &ObjectMeta, b: &ObjectMeta) -> bool {
-    let norm = |m: &ObjectMeta| m.annotations.clone().filter(|m| !m.is_empty());
-    norm(a) == norm(b)
-}
-
 api_kind!(Deployment, rk_api_apps::DeploymentList, DEPLOYMENTS {
     defaults!(rk_api_apps::defaults::apply_defaults_deployment);
     validators!(
@@ -1242,7 +1283,8 @@ api_kind!(Deployment, rk_api_apps::DeploymentList, DEPLOYMENTS {
     /// **or annotation** changes bump `metadata.generation` (annotations
     /// are copied onto the ReplicaSets).
     fn spec_eq(&self, old: &Self) -> bool {
-        self.spec == old.spec && annotations_eq(&self.metadata, &old.metadata)
+        rk_api_core::semantic_eq(&self.spec, &old.spec)
+            && rk_api_core::semantic_eq(&self.metadata.annotations, &old.metadata.annotations)
     }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -1673,8 +1715,8 @@ api_kind!(EndpointSlice, rk_api_discovery::EndpointSliceList, ENDPOINTSLICES {
 
     fn spec_eq(&self, old: &Self) -> bool {
         self.address_type == old.address_type
-            && self.endpoints == old.endpoints
-            && self.ports == old.ports
+            && rk_api_core::semantic_eq(&self.endpoints, &old.endpoints)
+            && rk_api_core::semantic_eq(&self.ports, &old.ports)
     }
 });
 

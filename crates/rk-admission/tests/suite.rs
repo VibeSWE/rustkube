@@ -3839,7 +3839,7 @@ fn arb_container() -> impl Strategy<Value = Container> {
                         Some(limits)
                     },
                     requests: None,
-                    claims: Vec::new(),
+                    claims: None,
                 },
                 ..Container::default()
             }

@@ -304,6 +304,7 @@ mod tests {
         for n in [
             "pods",
             "pods/binding",
+            "pods/ephemeralcontainers",
             "pods/eviction",
             "pods/status",
             "namespaces/finalize",

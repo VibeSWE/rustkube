@@ -772,7 +772,7 @@ fn pod_level_resources() {
             p.spec.resources = Some(Box::new(ResourceRequirements {
                 requests: (!reqs.is_empty()).then(|| fixtures::resources(reqs)),
                 limits: (!lims.is_empty()).then(|| fixtures::resources(lims)),
-                claims: Vec::new(),
+                claims: None,
             }));
         })
     };
@@ -1266,7 +1266,7 @@ fn hugepages_must_be_page_size_multiples() {
             p.spec.resources = Some(Box::new(ResourceRequirements {
                 requests: Some(list.clone()),
                 limits: Some(list),
-                claims: Vec::new(),
+                claims: None,
             }));
         })
     };
@@ -1303,7 +1303,7 @@ fn hugepages_must_be_page_size_multiples() {
         p.spec.resources = Some(Box::new(ResourceRequirements {
             requests: Some(list.clone()),
             limits: Some(list),
-            claims: Vec::new(),
+            claims: None,
         }));
     });
     assert!(
@@ -1836,7 +1836,7 @@ fn legacy_indivisible_hugepages_are_kept_on_update() {
         p.spec.resources = Some(Box::new(ResourceRequirements {
             requests: Some(list.clone()),
             limits: Some(list),
-            claims: Vec::new(),
+            claims: None,
         }));
     };
     for (where_, legacy) in [
@@ -2295,4 +2295,1702 @@ fn limit_range_validation_types_ratios_and_update() {
     }]);
     let errs = validate_limit_range_update(&bad_new, &old);
     assert_only(&errs, T::Invalid, "spec.limits[0].min[cpu]");
+}
+
+#[test]
+fn wv3_env_field_ref_selectors() {
+    use rk_api_core::core_v1::{EnvVar, EnvVarSource, ObjectFieldSelector};
+
+    let env_fr = |api_version: &str, field_path: &str| {
+        pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0].env.push(EnvVar {
+                name: "X".into(),
+                value: String::new(),
+                value_from: Some(Box::new(EnvVarSource {
+                    field_ref: Some(Box::new(ObjectFieldSelector {
+                        api_version: api_version.to_owned(),
+                        field_path: field_path.to_owned(),
+                    })),
+                    ..EnvVarSource::default()
+                })),
+            });
+        })
+    };
+
+    for ok in [
+        "metadata.name",
+        "metadata.namespace",
+        "metadata.uid",
+        "spec.nodeName",
+        "spec.host",
+        "spec.serviceAccountName",
+        "status.hostIP",
+        "status.hostIPs",
+        "status.podIP",
+        "status.podIPs",
+        "metadata.annotations['MyKey']",
+        "metadata.annotations['example.com/My-Key']",
+        "metadata.labels['app.kubernetes.io/name']",
+    ] {
+        assert_valid(&env_fr("v1", ok));
+    }
+
+    let p = "spec.containers[0].env[1].valueFrom.fieldRef";
+    assert_only(
+        &env_fr("", "metadata.name"),
+        T::Required,
+        &format!("{p}.apiVersion"),
+    );
+    assert_only(&env_fr("v1", ""), T::Required, &format!("{p}.fieldPath"));
+    assert_only(
+        &env_fr("v2", "metadata.name"),
+        T::Invalid,
+        &format!("{p}.fieldPath"),
+    );
+    assert_only(
+        &env_fr("v1", "spec.bogus"),
+        T::Invalid,
+        &format!("{p}.fieldPath"),
+    );
+    assert_only(
+        &env_fr("v1", "spec.nodeName['x']"),
+        T::Invalid,
+        &format!("{p}.fieldPath"),
+    );
+    assert_only(
+        &env_fr("v1", "metadata.annotations['Bad Key']"),
+        T::Invalid,
+        p,
+    );
+    assert_only(&env_fr("v1", "metadata.labels['Bad Label']"), T::Invalid, p);
+    assert_only(
+        &env_fr("v1", "metadata.labels"),
+        T::NotSupported,
+        &format!("{p}.fieldPath"),
+    );
+    assert_only(
+        &env_fr("v1", "metadata.annotations"),
+        T::NotSupported,
+        &format!("{p}.fieldPath"),
+    );
+}
+
+#[test]
+fn wv3_env_resource_and_key_selectors() {
+    use rk_api_core::core_v1::{
+        ConfigMapKeySelector, EnvVar, EnvVarSource, FileKeySelector, ResourceFieldSelector,
+        SecretKeySelector,
+    };
+
+    let env_with = |src: EnvVarSource| {
+        pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0].env.push(EnvVar {
+                name: "X".into(),
+                value: String::new(),
+                value_from: Some(Box::new(src)),
+            });
+        })
+    };
+    let res_ref = |resource: &str, divisor: &str| EnvVarSource {
+        resource_field_ref: Some(Box::new(ResourceFieldSelector {
+            container_name: String::new(),
+            resource: resource.to_owned(),
+            divisor: if divisor.is_empty() {
+                Quantity::default()
+            } else {
+                Quantity::parse(divisor).expect("q")
+            },
+        })),
+        ..EnvVarSource::default()
+    };
+
+    let rfr = "spec.containers[0].env[1].valueFrom.resourceFieldRef";
+    assert_valid(&env_with(res_ref("limits.cpu", "")));
+    assert_valid(&env_with(res_ref("requests.memory", "1Mi")));
+    assert_valid(&env_with(res_ref("limits.hugepages-2Mi", "1Mi")));
+    assert_only(
+        &env_with(res_ref("", "")),
+        T::Required,
+        &format!("{rfr}.resource"),
+    );
+    assert_only(
+        &env_with(res_ref("bogus", "")),
+        T::NotSupported,
+        &format!("{rfr}.resource"),
+    );
+    assert_only(
+        &env_with(res_ref("limits.cpu", "2m")),
+        T::Invalid,
+        &format!("{rfr}.divisor"),
+    );
+
+    assert_valid(&env_with(EnvVarSource {
+        config_map_key_ref: Some(Box::new(ConfigMapKeySelector {
+            local_object_reference: LocalObjectReference { name: "cm1".into() },
+            key: "k.1".into(),
+            optional: None,
+        })),
+        ..EnvVarSource::default()
+    }));
+    assert_only(
+        &env_with(EnvVarSource {
+            config_map_key_ref: Some(Box::new(ConfigMapKeySelector {
+                local_object_reference: LocalObjectReference { name: "cm1".into() },
+                key: String::new(),
+                optional: None,
+            })),
+            ..EnvVarSource::default()
+        }),
+        T::Required,
+        "spec.containers[0].env[1].valueFrom.configMapKeyRef.key",
+    );
+    assert_only(
+        &env_with(EnvVarSource {
+            secret_key_ref: Some(Box::new(SecretKeySelector {
+                local_object_reference: LocalObjectReference {
+                    name: "Bad_Name".into(),
+                },
+                key: "k".into(),
+                optional: None,
+            })),
+            ..EnvVarSource::default()
+        }),
+        T::Invalid,
+        "spec.containers[0].env[1].valueFrom.secretKeyRef.name",
+    );
+    assert_only(
+        &pod_with(|p| {
+            use rk_api_core::core_v1::{EmptyDirVolumeSource, Volume, VolumeSource};
+            p.spec.volumes.push(Volume {
+                name: "v1".into(),
+                volume_source: VolumeSource {
+                    empty_dir: Some(Box::new(EmptyDirVolumeSource::default())),
+                    ..VolumeSource::default()
+                },
+            });
+            p.spec.containers.as_mut().expect("c")[0].env.push(EnvVar {
+                name: "X".into(),
+                value: String::new(),
+                value_from: Some(Box::new(EnvVarSource {
+                    file_key_ref: Some(Box::new(FileKeySelector {
+                        volume_name: "v1".into(),
+                        path: "../escape".into(),
+                        key: "K".into(),
+                        optional: None,
+                    })),
+                    ..EnvVarSource::default()
+                })),
+            });
+        }),
+        T::Invalid,
+        "spec.containers[0].env[1].valueFrom.fileKeyRef.path",
+    );
+}
+
+#[test]
+fn wv3_volume_downward_api_field_ref() {
+    use rk_api_core::core_v1::{
+        DownwardAPIProjection, DownwardAPIVolumeFile, DownwardAPIVolumeSource, EnvVar,
+        EnvVarSource, ObjectFieldSelector,
+    };
+
+    let dapi_vol = |api_version: &str, field_path: &str| {
+        pod_with(|p| {
+            p.spec.volumes.push(Volume {
+                name: "dapi".into(),
+                volume_source: VolumeSource {
+                    downward_api: Some(Box::new(DownwardAPIVolumeSource {
+                        items: vec![DownwardAPIVolumeFile {
+                            path: "n".into(),
+                            field_ref: Some(Box::new(ObjectFieldSelector {
+                                api_version: api_version.to_owned(),
+                                field_path: field_path.to_owned(),
+                            })),
+                            ..DownwardAPIVolumeFile::default()
+                        }],
+                        default_mode: Some(0o644),
+                        default_user: None,
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+        })
+    };
+    for ok in [
+        "metadata.name",
+        "metadata.namespace",
+        "metadata.labels",
+        "metadata.annotations",
+        "metadata.uid",
+        "metadata.annotations['foo']",
+    ] {
+        assert_valid(&dapi_vol("v1", ok));
+    }
+    assert_only(
+        &dapi_vol("v1", "spec.bogus"),
+        T::Invalid,
+        "spec.volumes[1].downwardAPI.fieldRef.fieldPath",
+    );
+    assert_only(
+        &dapi_vol("v1", "status.podIP"),
+        T::NotSupported,
+        "spec.volumes[1].downwardAPI.fieldRef.fieldPath",
+    );
+    assert_only(
+        &dapi_vol("v2", "metadata.name"),
+        T::Invalid,
+        "spec.volumes[1].downwardAPI.fieldRef.fieldPath",
+    );
+    assert_only(
+        &dapi_vol("v1", "metadata.annotations['Bad Key']"),
+        T::Invalid,
+        "spec.volumes[1].downwardAPI.fieldRef",
+    );
+
+    let proj_bad = with_projection(VolumeProjection {
+        downward_api: Some(Box::new(DownwardAPIProjection {
+            items: vec![DownwardAPIVolumeFile {
+                path: "ip".into(),
+                field_ref: Some(Box::new(ObjectFieldSelector {
+                    api_version: "v1".into(),
+                    field_path: "status.podIP".into(),
+                })),
+                ..DownwardAPIVolumeFile::default()
+            }],
+        })),
+        ..VolumeProjection::default()
+    });
+    assert_only(
+        &proj_bad,
+        T::NotSupported,
+        &format!("{SRC0}.downwardAPI.fieldRef.fieldPath"),
+    );
+
+    let mut tpl = fixtures::pod_template();
+    tpl.spec.containers.as_mut().expect("c")[0]
+        .env
+        .push(EnvVar {
+            name: "X".into(),
+            value: String::new(),
+            value_from: Some(Box::new(EnvVarSource {
+                field_ref: Some(Box::new(ObjectFieldSelector {
+                    api_version: "v1".into(),
+                    field_path: "spec.bogus".into(),
+                })),
+                ..EnvVarSource::default()
+            })),
+        });
+    assert_only(
+        &validate_pod_template_spec(&tpl, &FieldPath::new("spec").child("template")),
+        T::Invalid,
+        "spec.template.spec.containers[0].env[1].valueFrom.fieldRef.fieldPath",
+    );
+}
+
+#[test]
+fn wv4_topology_spread_constraints() {
+    use rk_api_core::core_v1::TopologySpreadConstraint;
+    use rk_api_meta::generated::meta_v1::{LabelSelector, LabelSelectorRequirement};
+
+    let valid_tsc = || TopologySpreadConstraint {
+        max_skew: 1,
+        topology_key: "topology.kubernetes.io/zone".into(),
+        when_unsatisfiable: "DoNotSchedule".into(),
+        label_selector: Some(Box::new(LabelSelector {
+            match_labels: Some(fixtures::map(&[("app", "web")])),
+            match_expressions: Vec::new(),
+        })),
+        min_domains: Some(2),
+        node_affinity_policy: Some("Honor".into()),
+        node_taints_policy: Some("Ignore".into()),
+        match_label_keys: vec!["pod-template-hash".into()],
+    };
+    let with_tsc = |f: fn(&mut TopologySpreadConstraint)| {
+        pod_with(|p| {
+            let mut c = valid_tsc();
+            f(&mut c);
+            p.spec.topology_spread_constraints.push(c);
+        })
+    };
+
+    assert_valid(&with_tsc(|_| {}));
+    assert_only(
+        &with_tsc(|c| c.max_skew = 0),
+        T::Invalid,
+        "spec.topologySpreadConstraints[0].maxSkew",
+    );
+    assert_only(
+        &with_tsc(|c| c.topology_key.clear()),
+        T::Required,
+        "spec.topologySpreadConstraints[0].topologyKey",
+    );
+    assert_only(
+        &with_tsc(|c| {
+            c.min_domains = None;
+            c.when_unsatisfiable = "Maybe".into();
+        }),
+        T::NotSupported,
+        "spec.topologySpreadConstraints[0].whenUnsatisfiable",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.topology_spread_constraints.push(valid_tsc());
+            p.spec.topology_spread_constraints.push(valid_tsc());
+        }),
+        T::Duplicate,
+        "spec.topologySpreadConstraints[0].{topologyKey, whenUnsatisfiable}",
+    );
+    assert_only(
+        &with_tsc(|c| {
+            c.when_unsatisfiable = "ScheduleAnyway".into();
+            c.min_domains = Some(2);
+        }),
+        T::Invalid,
+        "spec.topologySpreadConstraints[0].minDomains",
+    );
+    assert_only(
+        &with_tsc(|c| c.node_affinity_policy = Some("Bogus".into())),
+        T::NotSupported,
+        "spec.topologySpreadConstraints[0].nodeAffinityPolicy",
+    );
+    assert_only(
+        &with_tsc(|c| c.label_selector = None),
+        T::Forbidden,
+        "spec.topologySpreadConstraints[0].matchLabelKeys",
+    );
+    assert_only(
+        &with_tsc(|c| {
+            c.label_selector = Some(Box::new(LabelSelector {
+                match_labels: None,
+                match_expressions: vec![LabelSelectorRequirement {
+                    key: "app".into(),
+                    operator: "Bogus".into(),
+                    values: Vec::new(),
+                }],
+            }));
+        }),
+        T::Invalid,
+        "spec.topologySpreadConstraints[0].labelSelector.matchExpressions[0].operator",
+    );
+}
+
+#[test]
+fn wv4_host_aliases_and_host_users() {
+    use rk_api_core::core_v1::HostAlias;
+
+    assert_valid(&pod_with(|p| {
+        p.spec.host_aliases.push(HostAlias {
+            ip: "127.0.0.1".into(),
+            hostnames: vec!["foo.local".into()],
+        });
+    }));
+    for bad_ip in ["999.1.1.1", "010.0.0.1", "::ffff:1.2.3.4", ""] {
+        assert_only(
+            &pod_with(|p| {
+                p.spec.host_aliases.push(HostAlias {
+                    ip: bad_ip.into(),
+                    hostnames: vec!["a".into()],
+                });
+            }),
+            T::Invalid,
+            "spec.hostAliases[0].ip",
+        );
+    }
+    assert_only(
+        &pod_with(|p| {
+            p.spec.host_aliases.push(HostAlias {
+                ip: "10.0.0.1".into(),
+                hostnames: vec!["Bad_Host".into()],
+            });
+        }),
+        T::Invalid,
+        "spec.hostAliases[0].hostnames[0]",
+    );
+
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0].ports.clear();
+            p.spec.host_users = Some(false);
+            p.spec.host_network = true;
+        }),
+        T::Forbidden,
+        "spec.hostNetwork",
+    );
+    let hu_errs = pod_with(|p| {
+        p.spec.host_users = Some(false);
+        p.spec.host_pid = true;
+        p.spec.host_ipc = true;
+    });
+    assert!(hu_errs.contains(T::Forbidden, "spec.HostPID"), "{hu_errs}");
+    assert!(hu_errs.contains(T::Forbidden, "spec.HostIPC"), "{hu_errs}");
+    assert_valid(&pod_with(|p| {
+        p.spec.containers.as_mut().expect("c")[0].ports.clear();
+        p.spec.host_users = Some(true);
+        p.spec.host_network = true;
+    }));
+}
+
+#[test]
+fn wv4_pod_os() {
+    use rk_api_core::core_v1::{Capabilities, PodOS, WindowsSecurityContextOptions};
+
+    assert_valid(&pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "linux".into(),
+        }));
+    }));
+    assert_valid(&pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "windows".into(),
+        }));
+    }));
+    assert_only(
+        &pod_with(|p| {
+            p.spec.os = Some(Box::new(PodOS {
+                name: String::new(),
+            }));
+        }),
+        T::Required,
+        "spec.os.name",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.os = Some(Box::new(PodOS {
+                name: "plan9".into(),
+            }));
+        }),
+        T::NotSupported,
+        "spec.os",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.os = Some(Box::new(PodOS {
+                name: "linux".into(),
+            }));
+            p.spec.security_context = Some(Box::new(PodSecurityContext {
+                windows_options: Some(Box::<WindowsSecurityContextOptions>::default()),
+                ..PodSecurityContext::default()
+            }));
+        }),
+        T::Forbidden,
+        "spec.securityContext.windowsOptions",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.os = Some(Box::new(PodOS {
+                name: "windows".into(),
+            }));
+            p.spec.security_context = Some(Box::new(PodSecurityContext {
+                run_as_user: Some(1),
+                ..PodSecurityContext::default()
+            }));
+        }),
+        T::Forbidden,
+        "spec.securityContext.runAsUser",
+    );
+    let win_errs = pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "windows".into(),
+        }));
+        p.spec.host_pid = true;
+        p.spec.host_ipc = true;
+        p.spec.containers.as_mut().expect("c")[0].security_context =
+            Some(Box::new(SecurityContext {
+                capabilities: Some(Box::<Capabilities>::default()),
+                ..SecurityContext::default()
+            }));
+    });
+    assert!(
+        win_errs.contains(T::Forbidden, "spec.hostPID"),
+        "{win_errs}"
+    );
+    assert!(
+        win_errs.contains(T::Forbidden, "spec.hostIPC"),
+        "{win_errs}"
+    );
+    assert!(
+        win_errs.contains(
+            T::Forbidden,
+            "spec.containers[0].securityContext.capabilities"
+        ),
+        "{win_errs}"
+    );
+
+    let mut tpl = fixtures::pod_template();
+    tpl.spec.os = Some(Box::new(PodOS {
+        name: "plan9".into(),
+    }));
+    assert_only(
+        &validate_pod_template_spec(&tpl, &FieldPath::new("spec").child("template")),
+        T::NotSupported,
+        "spec.template.spec.os",
+    );
+}
+
+#[test]
+fn wv4_volume_mount_propagation_and_rro() {
+    let mount_with = |m: VolumeMount, priv_ctr: bool| {
+        pod_with(|p| {
+            let c = &mut p.spec.containers.as_mut().expect("c")[0];
+            if priv_ctr {
+                c.security_context = Some(Box::new(SecurityContext {
+                    privileged: Some(true),
+                    ..SecurityContext::default()
+                }));
+            }
+            c.volume_mounts.push(m);
+        })
+    };
+    let base_mount = || VolumeMount {
+        name: "config".into(),
+        mount_path: "/m".into(),
+        ..VolumeMount::default()
+    };
+
+    assert_only(
+        &mount_with(
+            VolumeMount {
+                mount_propagation: Some("Sometimes".into()),
+                ..base_mount()
+            },
+            false,
+        ),
+        T::NotSupported,
+        "spec.containers[0].volumeMounts.mountPropagation",
+    );
+    assert_only(
+        &mount_with(
+            VolumeMount {
+                mount_propagation: Some("Bidirectional".into()),
+                ..base_mount()
+            },
+            false,
+        ),
+        T::Forbidden,
+        "spec.containers[0].volumeMounts.mountPropagation",
+    );
+    assert_valid(&mount_with(
+        VolumeMount {
+            mount_propagation: Some("Bidirectional".into()),
+            ..base_mount()
+        },
+        true,
+    ));
+    assert_only(
+        &mount_with(
+            VolumeMount {
+                recursive_read_only: Some("Enabled".into()),
+                ..base_mount()
+            },
+            false,
+        ),
+        T::Forbidden,
+        "spec.containers[0].volumeMounts.recursiveReadOnly",
+    );
+    assert_only(
+        &mount_with(
+            VolumeMount {
+                read_only: true,
+                mount_propagation: Some("HostToContainer".into()),
+                recursive_read_only: Some("IfPossible".into()),
+                ..base_mount()
+            },
+            false,
+        ),
+        T::Forbidden,
+        "spec.containers[0].volumeMounts.recursiveReadOnly",
+    );
+    assert_only(
+        &mount_with(
+            VolumeMount {
+                recursive_read_only: Some("Bogus".into()),
+                ..base_mount()
+            },
+            false,
+        ),
+        T::NotSupported,
+        "spec.containers[0].volumeMounts.recursiveReadOnly",
+    );
+    assert_valid(&mount_with(
+        VolumeMount {
+            read_only: true,
+            mount_propagation: Some("None".into()),
+            recursive_read_only: Some("Enabled".into()),
+            ..base_mount()
+        },
+        false,
+    ));
+}
+
+#[test]
+fn wv4_resize_policy() {
+    use rk_api_core::core_v1::ContainerResizePolicy;
+
+    let rp = |r: &str, p: &str| ContainerResizePolicy {
+        resource_name: r.into(),
+        restart_policy: p.into(),
+    };
+    assert_valid(&pod_with(|p| {
+        p.spec.containers.as_mut().expect("c")[0]
+            .resize_policy
+            .push(rp("cpu", "NotRequired"));
+    }));
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0]
+                .resize_policy
+                .push(rp("cpu", "Sometimes"));
+        }),
+        T::NotSupported,
+        "spec.containers[0].resizePolicy",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0]
+                .resize_policy
+                .push(rp("ephemeral-storage", "NotRequired"));
+        }),
+        T::NotSupported,
+        "spec.containers[0].resizePolicy",
+    );
+    assert_only(
+        &pod_with(|p| {
+            let list = &mut p.spec.containers.as_mut().expect("c")[0].resize_policy;
+            list.push(rp("cpu", "NotRequired"));
+            list.push(rp("cpu", "NotRequired"));
+        }),
+        T::Duplicate,
+        "spec.containers[0].resizePolicy[1]",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.restart_policy = "Never".into();
+            p.spec.containers.as_mut().expect("c")[0]
+                .resize_policy
+                .push(rp("cpu", "RestartContainer"));
+        }),
+        T::Invalid,
+        "spec.containers[0].resizePolicy",
+    );
+    assert_only(
+        &pod_with(|p| {
+            let mut init = p.spec.containers.as_ref().expect("c")[0].clone();
+            init.name = "init".into();
+            init.liveness_probe = None;
+            init.resize_policy.push(rp("cpu", "RestartContainer"));
+            p.spec.init_containers.push(init);
+        }),
+        T::Invalid,
+        "spec.initContainers[0].resizePolicy[0].restartPolicy",
+    );
+}
+
+#[test]
+fn p1_1_host_users_volume_devices_update_compat() {
+    use rk_api_core::core_v1::{
+        PersistentVolumeClaimVolumeSource, Volume, VolumeDevice, VolumeSource,
+    };
+
+    let make_pod_with_userns_voldev = || {
+        let mut p = fixtures::pod();
+        p.spec.host_users = Some(false);
+        p.spec.volumes.push(Volume {
+            name: "blk".into(),
+            volume_source: VolumeSource {
+                persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: "pvc-blk".into(),
+                    read_only: false,
+                })),
+                ..VolumeSource::default()
+            },
+        });
+        p.spec.containers.as_mut().expect("c")[0]
+            .volume_devices
+            .push(VolumeDevice {
+                name: "blk".into(),
+                device_path: "/dev/xvda".into(),
+            });
+        p
+    };
+
+    // Create must reject `hostUsers: false` + `volumeDevices`.
+    let old = make_pod_with_userns_voldev();
+    assert_only(
+        &validate_pod(&old),
+        T::Forbidden,
+        "spec.containers[0].volumeDevices",
+    );
+
+    // Update of an already-stored pod (image-only change) succeeds via
+    // `AllowUserNamespacesWithVolumeDevices` derived from `old`.
+    let mut new = old.clone();
+    new.spec.containers.as_mut().expect("c")[0].image = "nginx:1.28".into();
+    assert_valid(&validate_pod_update(&new, &old));
+
+    // Template update also preserves compat when `old` template already used both.
+    let mut old_tpl = fixtures::pod_template();
+    old_tpl.spec = old.spec.clone();
+    let path = FieldPath::new("spec").child("template");
+    assert_only(
+        &validate_pod_template_spec(&old_tpl, &path),
+        T::Forbidden,
+        "spec.template.spec.containers[0].volumeDevices",
+    );
+    let mut new_tpl = old_tpl.clone();
+    new_tpl.spec.containers.as_mut().expect("c")[0].image = "nginx:1.28".into();
+    let opts = PodValidationOptions::for_pod_template_update(&old_tpl);
+    assert!(opts.allow_user_namespaces_with_volume_devices);
+    assert_valid(&validate_pod_template_spec_with_options(
+        &new_tpl, opts, &path,
+    ));
+
+    // A clean old template updated to add `hostUsers: false` + `volumeDevices`
+    // is still rejected.
+    let clean_tpl = fixtures::pod_template();
+    let clean_opts = PodValidationOptions::for_pod_template_update(&clean_tpl);
+    assert!(!clean_opts.allow_user_namespaces_with_volume_devices);
+    assert_only(
+        &validate_pod_template_spec_with_options(&new_tpl, clean_opts, &path),
+        T::Forbidden,
+        "spec.template.spec.containers[0].volumeDevices",
+    );
+}
+
+#[test]
+fn p1_3_file_key_ref_volumes() {
+    use rk_api_core::core_v1::{
+        ConfigMapVolumeSource, EmptyDirVolumeSource, EnvVar, EnvVarSource, FileKeySelector,
+        LocalObjectReference, Volume, VolumeSource,
+    };
+
+    let fkr_env = |vol: &str| EnvVar {
+        name: "FROM_FILE".into(),
+        value: String::new(),
+        value_from: Some(Box::new(EnvVarSource {
+            file_key_ref: Some(Box::new(FileKeySelector {
+                volume_name: vol.into(),
+                path: "cfg.env".into(),
+                key: "APP_KEY".into(),
+                optional: None,
+            })),
+            ..EnvVarSource::default()
+        })),
+    };
+
+    // Missing volume -> NotFound on regular container.
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0]
+                .env
+                .push(fkr_env("missing"));
+        }),
+        T::NotFound,
+        "spec.containers[0].env[1].valueFrom.fileKeyRef.volumeName",
+    );
+
+    // Non-emptyDir (ConfigMap) volume -> Invalid on regular container.
+    assert_only(
+        &pod_with(|p| {
+            p.spec.volumes.push(Volume {
+                name: "cm-vol".into(),
+                volume_source: VolumeSource {
+                    config_map: Some(Box::new(ConfigMapVolumeSource {
+                        local_object_reference: LocalObjectReference { name: "cm".into() },
+                        default_mode: Some(0o644),
+                        ..ConfigMapVolumeSource::default()
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            p.spec.containers.as_mut().expect("c")[0]
+                .env
+                .push(fkr_env("cm-vol"));
+        }),
+        T::Invalid,
+        "spec.containers[0].env[1].valueFrom.fileKeyRef.volumeName",
+    );
+
+    // Init container referencing missing / non-emptyDir volume -> rejected too.
+    assert_only(
+        &pod_with(|p| {
+            let mut init = p.spec.containers.as_ref().expect("c")[0].clone();
+            init.name = "init".into();
+            init.liveness_probe = None;
+            init.env.push(fkr_env("missing-init"));
+            p.spec.init_containers.push(init);
+        }),
+        T::NotFound,
+        "spec.initContainers[0].env[1].valueFrom.fileKeyRef.volumeName",
+    );
+    assert_only(
+        &pod_with(|p| {
+            p.spec.volumes.push(Volume {
+                name: "cm-vol".into(),
+                volume_source: VolumeSource {
+                    config_map: Some(Box::new(ConfigMapVolumeSource {
+                        local_object_reference: LocalObjectReference { name: "cm".into() },
+                        default_mode: Some(0o644),
+                        ..ConfigMapVolumeSource::default()
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            let mut init = p.spec.containers.as_ref().expect("c")[0].clone();
+            init.name = "init".into();
+            init.liveness_probe = None;
+            init.env.push(fkr_env("cm-vol"));
+            p.spec.init_containers.push(init);
+        }),
+        T::Invalid,
+        "spec.initContainers[0].env[1].valueFrom.fileKeyRef.volumeName",
+    );
+
+    // emptyDir volume -> accepted for both regular and init containers.
+    assert_valid(&pod_with(|p| {
+        p.spec.volumes.push(Volume {
+            name: "ed-vol".into(),
+            volume_source: VolumeSource {
+                empty_dir: Some(Box::new(EmptyDirVolumeSource::default())),
+                ..VolumeSource::default()
+            },
+        });
+        p.spec.containers.as_mut().expect("c")[0]
+            .env
+            .push(fkr_env("ed-vol"));
+        let mut init = p.spec.containers.as_ref().expect("c")[0].clone();
+        init.name = "init".into();
+        init.liveness_probe = None;
+        p.spec.init_containers.push(init);
+    }));
+}
+
+#[test]
+fn p1_4_ephemeral_containers_validation() {
+    use rk_api_core::core_v1::{
+        ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource, EphemeralContainer,
+        EphemeralContainerCommon, ObjectFieldSelector, ResourceRequirements, Volume, VolumeMount,
+        VolumeSource,
+    };
+    use rk_api_core::validation::validate_pod_ephemeral_containers_update;
+
+    let old = fixtures::pod();
+    let ctr_name = old.spec.containers.as_ref().expect("c")[0].name.clone();
+    let base_ec = |name: &str| EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: name.into(),
+            image: "busybox:1.36".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: ctr_name.clone(),
+    };
+
+    // Valid debug container targeting the regular container.
+    let mut good = old.clone();
+    good.spec.ephemeral_containers.push(base_ec("dbg"));
+    assert_valid(&validate_pod_ephemeral_containers_update(&good, &old));
+
+    // Invalid Downward API fieldPath inside ephemeral container env.
+    let mut bad_env = old.clone();
+    let mut ec = base_ec("dbg");
+    ec.ephemeral_container_common.env.push(EnvVar {
+        name: "BAD".into(),
+        value: String::new(),
+        value_from: Some(Box::new(EnvVarSource {
+            field_ref: Some(Box::new(ObjectFieldSelector {
+                api_version: "v1".into(),
+                field_path: "spec.bogus".into(),
+            })),
+            ..EnvVarSource::default()
+        })),
+    });
+    bad_env.spec.ephemeral_containers.push(ec);
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&bad_env, &old),
+        T::Invalid,
+        "spec.ephemeralContainers[0].env[0].valueFrom.fieldRef.fieldPath",
+    );
+
+    // Unknown targetContainerName -> NotFound.
+    let mut bad_target = old.clone();
+    let mut ec = base_ec("dbg");
+    ec.target_container_name = "no-such-container".into();
+    bad_target.spec.ephemeral_containers.push(ec);
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&bad_target, &old),
+        T::NotFound,
+        "spec.ephemeralContainers[0].targetContainerName",
+    );
+
+    // Name colliding with regular container -> Duplicate.
+    let mut dup_name = old.clone();
+    dup_name.spec.ephemeral_containers.push(base_ec(&ctr_name));
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&dup_name, &old),
+        T::Duplicate,
+        "spec.ephemeralContainers[0].name",
+    );
+
+    // Disallowed fields: ports, resources, subPath.
+    let mut bad_fields = old.clone();
+    bad_fields.spec.volumes.push(Volume {
+        name: "v".into(),
+        volume_source: VolumeSource {
+            empty_dir: Some(Box::new(EmptyDirVolumeSource::default())),
+            ..VolumeSource::default()
+        },
+    });
+    let old_with_vol = bad_fields.clone();
+    let mut ec = base_ec("dbg");
+    ec.ephemeral_container_common.ports = Some(vec![ContainerPort {
+        container_port: 8080,
+        protocol: "TCP".into(),
+        ..ContainerPort::default()
+    }]);
+    ec.ephemeral_container_common.resources = ResourceRequirements {
+        limits: Some(std::collections::BTreeMap::from([(
+            "cpu".into(),
+            Quantity::parse("100m").expect("q"),
+        )])),
+        ..ResourceRequirements::default()
+    };
+    ec.ephemeral_container_common
+        .volume_mounts
+        .push(VolumeMount {
+            name: "v".into(),
+            mount_path: "/mnt".into(),
+            sub_path: "sub".into(),
+            ..VolumeMount::default()
+        });
+    bad_fields.spec.ephemeral_containers.push(ec);
+    let errs = validate_pod_ephemeral_containers_update(&bad_fields, &old_with_vol);
+    assert!(
+        errs.contains(T::Forbidden, "spec.ephemeralContainers[0].ports"),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(T::Forbidden, "spec.ephemeralContainers[0].resources"),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(
+            T::Forbidden,
+            "spec.ephemeralContainers[0].volumeMounts[0].subPath"
+        ),
+        "{errs}"
+    );
+}
+
+#[test]
+fn p1_4_ephemeral_containers_immutability_and_static_pod() {
+    use rk_api_core::core_v1::{EphemeralContainer, EphemeralContainerCommon};
+    use rk_api_core::validation::{
+        MIRROR_POD_ANNOTATION_KEY, validate_pod_ephemeral_containers_update,
+    };
+
+    let old = fixtures::pod();
+    let ctr_name = old.spec.containers.as_ref().expect("c")[0].name.clone();
+    let base_ec = |name: &str| EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: name.into(),
+            image: "busybox:1.36".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: ctr_name.clone(),
+    };
+    let mut good = old.clone();
+    good.spec.ephemeral_containers.push(base_ec("dbg"));
+
+    // Existing ephemeral container cannot be modified or removed.
+    let mut modified = good.clone();
+    modified.spec.ephemeral_containers[0]
+        .ephemeral_container_common
+        .image = "alpine:3".into();
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&modified, &good),
+        T::Forbidden,
+        "spec.ephemeralContainers",
+    );
+    let mut removed = good.clone();
+    removed.spec.ephemeral_containers.clear();
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&removed, &good),
+        T::Forbidden,
+        "spec.ephemeralContainers",
+    );
+
+    // Static (mirror) pod rejects ephemeral containers.
+    let mut mirror_old = old.clone();
+    mirror_old.spec.node_name = "node-1".into();
+    mirror_old
+        .metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(MIRROR_POD_ANNOTATION_KEY.into(), "abc".into());
+    let mut mirror_new = mirror_old.clone();
+    mirror_new.spec.ephemeral_containers.push(base_ec("dbg"));
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&mirror_new, &mirror_old),
+        T::Forbidden,
+        "[]",
+    );
+}
+
+#[test]
+fn p2_1_topology_match_label_keys_legacy_vs_preferred_update() {
+    use rk_api_core::core_v1::TopologySpreadConstraint;
+    use rk_api_meta::generated::meta_v1::{LabelSelector, LabelSelectorRequirement};
+
+    // Post-merge valid pod (`rev` only in `matchExpressions` once): preferred
+    // validation passes, so `old_pod_violates_match_label_keys_validation` is false.
+    let mut merged_old = fixtures::pod_template();
+    merged_old
+        .spec
+        .topology_spread_constraints
+        .push(TopologySpreadConstraint {
+            max_skew: 1,
+            topology_key: "topology.kubernetes.io/zone".into(),
+            when_unsatisfiable: "DoNotSchedule".into(),
+            match_label_keys: vec!["rev".into()],
+            label_selector: Some(Box::new(LabelSelector {
+                match_labels: None,
+                match_expressions: vec![LabelSelectorRequirement {
+                    key: "rev".into(),
+                    operator: "In".into(),
+                    values: vec!["one".into()],
+                }],
+            })),
+            ..TopologySpreadConstraint::default()
+        });
+    let opts_merged = PodValidationOptions::for_pod_template_update(&merged_old);
+    assert!(!opts_merged.old_pod_violates_match_label_keys_validation);
+    let path = FieldPath::new("spec").child("template");
+    assert_valid(&validate_pod_template_spec_with_options(
+        &merged_old,
+        opts_merged,
+        &path,
+    ));
+
+    // Legacy violating template (`rev` in both `matchLabels` and `matchExpressions`):
+    // `old_pod_violates_match_label_keys_validation` flips to true, so update runs
+    // legacy `ValidateMatchLabelKeysInTopologySpread` (reporting under
+    // `...matchLabelKeys[0]` instead of `...[0]`).
+    let mut legacy_old = merged_old.clone();
+    legacy_old.spec.topology_spread_constraints[0]
+        .label_selector
+        .as_deref_mut()
+        .expect("sel")
+        .match_labels = Some(std::collections::BTreeMap::from([(
+        "rev".into(),
+        "one".into(),
+    )]));
+    let opts_legacy = PodValidationOptions::for_pod_template_update(&legacy_old);
+    assert!(opts_legacy.old_pod_violates_match_label_keys_validation);
+    let errs = validate_pod_template_spec_with_options(&legacy_old, opts_legacy, &path);
+    assert!(
+        errs.contains(
+            T::Invalid,
+            "spec.template.spec.topologySpreadConstraints[0].matchLabelKeys[0]"
+        ),
+        "{errs}"
+    );
+}
+
+#[test]
+fn p2_2_windows_supplemental_groups_present_empty_rejected() {
+    use rk_api_core::core_v1::PodOS;
+
+    // Present-but-empty `supplementalGroups: Some(vec![])` must be rejected on Windows.
+    assert_only(
+        &pod_with(|p| {
+            p.spec.os = Some(Box::new(PodOS {
+                name: "windows".into(),
+            }));
+            p.spec.security_context = Some(Box::new(PodSecurityContext {
+                supplemental_groups: Some(Vec::new()),
+                ..PodSecurityContext::default()
+            }));
+        }),
+        T::Forbidden,
+        "spec.securityContext.supplementalGroups",
+    );
+
+    // Omitted (`None`) `supplementalGroups` is accepted on Windows.
+    assert_valid(&pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "windows".into(),
+        }));
+        p.spec.security_context = Some(Box::new(PodSecurityContext {
+            supplemental_groups: None,
+            ..PodSecurityContext::default()
+        }));
+    }));
+
+    // Linux pod update between `None` and `Some(vec![])` is semantically equal.
+    let mut linux_old = fixtures::pod();
+    linux_old.spec.security_context = Some(Box::new(PodSecurityContext {
+        supplemental_groups: None,
+        ..PodSecurityContext::default()
+    }));
+    let mut linux_new = linux_old.clone();
+    linux_new
+        .spec
+        .security_context
+        .as_deref_mut()
+        .expect("sc")
+        .supplemental_groups = Some(Vec::new());
+    assert_valid(&validate_pod_update(&linux_new, &linux_old));
+}
+
+#[test]
+fn p2_3_annotation_subscript_go_simple_lowercase() {
+    use rk_api_core::core_v1::{EnvVar, EnvVarSource, ObjectFieldSelector};
+
+    // U+0130 ('İ'): Go `strings.ToLower("İ") == "i"` (valid qualified name),
+    // whereas Rust `str::to_lowercase` expands to `"i\u{0307}"`.
+    assert_valid(&pod_with(|p| {
+        p.spec.containers.as_mut().expect("c")[0].env.push(EnvVar {
+            name: "ANN".into(),
+            value: String::new(),
+            value_from: Some(Box::new(EnvVarSource {
+                field_ref: Some(Box::new(ObjectFieldSelector {
+                    api_version: "v1".into(),
+                    field_path: "metadata.annotations['\u{0130}']".into(),
+                })),
+                ..EnvVarSource::default()
+            })),
+        });
+    }));
+
+    // Bad annotation subscript key is still rejected.
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0].env.push(EnvVar {
+                name: "ANN".into(),
+                value: String::new(),
+                value_from: Some(Box::new(EnvVarSource {
+                    field_ref: Some(Box::new(ObjectFieldSelector {
+                        api_version: "v1".into(),
+                        field_path: "metadata.annotations['Bad Key']".into(),
+                    })),
+                    ..EnvVarSource::default()
+                })),
+            });
+        }),
+        T::Invalid,
+        "spec.containers[0].env[1].valueFrom.fieldRef",
+    );
+}
+
+#[test]
+fn shared_podspec_checks_on_pod_and_pod_template_spec() {
+    use rk_api_core::core_v1::{
+        EnvVar, EnvVarSource, HostAlias, ObjectFieldSelector, TopologySpreadConstraint,
+    };
+
+    let tpl_path = FieldPath::new("template");
+
+    // (1) Downward API env `valueFrom.fieldRef.fieldPath: spec.bogus`
+    let bad_env = EnvVar {
+        name: "BAD".into(),
+        value: String::new(),
+        value_from: Some(Box::new(EnvVarSource {
+            field_ref: Some(Box::new(ObjectFieldSelector {
+                api_version: "v1".into(),
+                field_path: "spec.bogus".into(),
+            })),
+            ..EnvVarSource::default()
+        })),
+    };
+    assert_only(
+        &pod_with(|p| {
+            p.spec.containers.as_mut().expect("c")[0]
+                .env
+                .push(bad_env.clone());
+        }),
+        T::Invalid,
+        "spec.containers[0].env[1].valueFrom.fieldRef.fieldPath",
+    );
+    let mut tpl = fixtures::pod_template();
+    tpl.spec.containers.as_mut().expect("c")[0]
+        .env
+        .push(bad_env);
+    assert_only(
+        &validate_pod_template_spec(&tpl, &tpl_path),
+        T::Invalid,
+        "template.spec.containers[0].env[1].valueFrom.fieldRef.fieldPath",
+    );
+
+    // (2) `hostAliases`: bad IP and bad hostname
+    let bad_ha = HostAlias {
+        ip: "bad".into(),
+        hostnames: vec!["Bad_Host".into()],
+    };
+    let pod_ha = pod_with(|p| p.spec.host_aliases.push(bad_ha.clone()));
+    assert!(
+        pod_ha.contains(T::Invalid, "spec.hostAliases[0].ip"),
+        "{pod_ha}"
+    );
+    assert!(
+        pod_ha.contains(T::Invalid, "spec.hostAliases[0].hostnames[0]"),
+        "{pod_ha}"
+    );
+    let mut tpl = fixtures::pod_template();
+    tpl.spec.host_aliases.push(bad_ha);
+    let tpl_ha = validate_pod_template_spec(&tpl, &tpl_path);
+    assert!(
+        tpl_ha.contains(T::Invalid, "template.spec.hostAliases[0].ip"),
+        "{tpl_ha}"
+    );
+    assert!(
+        tpl_ha.contains(T::Invalid, "template.spec.hostAliases[0].hostnames[0]"),
+        "{tpl_ha}"
+    );
+
+    // (3) `topologySpreadConstraints`: `maxSkew: 0`
+    let bad_tsc = TopologySpreadConstraint {
+        max_skew: 0,
+        topology_key: "topology.kubernetes.io/zone".into(),
+        when_unsatisfiable: "DoNotSchedule".into(),
+        ..TopologySpreadConstraint::default()
+    };
+    assert_only(
+        &pod_with(|p| p.spec.topology_spread_constraints.push(bad_tsc.clone())),
+        T::Invalid,
+        "spec.topologySpreadConstraints[0].maxSkew",
+    );
+    let mut tpl = fixtures::pod_template();
+    tpl.spec.topology_spread_constraints.push(bad_tsc);
+    assert_only(
+        &validate_pod_template_spec(&tpl, &tpl_path),
+        T::Invalid,
+        "template.spec.topologySpreadConstraints[0].maxSkew",
+    );
+}
+
+#[test]
+fn r3_p1_2_semantic_eq_nil_and_empty_slices_maps_and_pointers() {
+    use std::collections::BTreeMap;
+
+    use rk_api_core::core_v1::{PodSecurityContext, ResourceRequirements};
+    use rk_api_core::semantic_eq;
+    use rk_api_meta::Quantity;
+
+    // PodSpec: omitted vs empty supplementalGroups are semantically equal.
+    let mut a = fixtures::pod().spec;
+    let mut b = a.clone();
+    a.security_context = Some(Box::new(PodSecurityContext {
+        supplemental_groups: None,
+        ..PodSecurityContext::default()
+    }));
+    b.security_context = Some(Box::new(PodSecurityContext {
+        supplemental_groups: Some(Vec::new()),
+        ..PodSecurityContext::default()
+    }));
+    assert!(semantic_eq(&a, &b));
+    assert!(semantic_eq(&b, &a));
+
+    b.security_context
+        .as_deref_mut()
+        .unwrap()
+        .supplemental_groups = Some(vec![1000]);
+    assert!(!semantic_eq(&a, &b));
+
+    // PodTemplateSpec: omitted vs empty nodeSelector map are semantically equal.
+    let mut ta = fixtures::pod_template();
+    let mut tb = ta.clone();
+    ta.spec.node_selector = None;
+    tb.spec.node_selector = Some(BTreeMap::new());
+    assert!(semantic_eq(&ta, &tb));
+    tb.spec.node_selector = Some(BTreeMap::from([("disk".into(), "ssd".into())]));
+    assert!(!semantic_eq(&ta, &tb));
+
+    // Pointer semantics: None != Some(Box::new(default)).
+    let mut pa = fixtures::pod().spec;
+    let mut pb = pa.clone();
+    pa.security_context = None;
+    pb.security_context = Some(Box::new(PodSecurityContext::default()));
+    assert!(!semantic_eq(&pa, &pb));
+
+    // Quantities compare numerically (`100m` == `0.1`).
+    let qa = ResourceRequirements {
+        limits: Some(BTreeMap::from([(
+            "cpu".into(),
+            Quantity::parse("100m").unwrap(),
+        )])),
+        ..ResourceRequirements::default()
+    };
+    let qb = ResourceRequirements {
+        limits: Some(BTreeMap::from([(
+            "cpu".into(),
+            Quantity::parse("0.1").unwrap(),
+        )])),
+        ..ResourceRequirements::default()
+    };
+    assert!(semantic_eq(&qa, &qb));
+}
+
+#[test]
+fn r3_p1_3_windows_options_validated_on_ephemeral_and_pod() {
+    use rk_api_core::core_v1::{
+        EphemeralContainer, EphemeralContainerCommon, PodOS, PodSecurityContext, SecurityContext,
+        WindowsSecurityContextOptions,
+    };
+    use rk_api_core::validation::validate_pod_ephemeral_containers_update;
+
+    let mut old = fixtures::pod();
+    old.spec.os = Some(Box::new(PodOS {
+        name: "windows".into(),
+    }));
+    let mut new = old.clone();
+    new.spec.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "mcr.microsoft.com/windows/nanoserver:ltsc2022".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            security_context: Some(Box::new(SecurityContext {
+                windows_options: Some(Box::new(WindowsSecurityContextOptions {
+                    run_as_user_name: Some(String::new()),
+                    ..WindowsSecurityContextOptions::default()
+                })),
+                ..SecurityContext::default()
+            })),
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    let errs = validate_pod_ephemeral_containers_update(&new, &old);
+    assert!(
+        errs.iter().any(|e| e.type_ == T::Invalid
+            && e.field
+                == "spec.ephemeralContainers[0].securityContext.windowsOptions.runAsUserName"
+            && e.detail.contains("cannot be an empty string")),
+        "{errs}"
+    );
+
+    // Control chars, multiple backslashes, invalid user chars, empty gmsaCredentialSpec.
+    let errs_pod = pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "windows".into(),
+        }));
+        p.spec.security_context = Some(Box::new(PodSecurityContext {
+            windows_options: Some(Box::new(WindowsSecurityContextOptions {
+                gmsa_credential_spec_name: Some("BAD_NAME".into()),
+                gmsa_credential_spec: Some(String::new()),
+                run_as_user_name: Some("DOM\\a\\b".into()),
+                ..WindowsSecurityContextOptions::default()
+            })),
+            ..PodSecurityContext::default()
+        }));
+    });
+    assert!(
+        errs_pod.contains(
+            T::Invalid,
+            "spec.securityContext.windowsOptions.gmsaCredentialSpecName"
+        ),
+        "{errs_pod}"
+    );
+    assert!(
+        errs_pod.contains(
+            T::Invalid,
+            "spec.securityContext.windowsOptions.gmsaCredentialSpec"
+        ),
+        "{errs_pod}"
+    );
+    assert!(
+        errs_pod.contains(
+            T::Invalid,
+            "spec.securityContext.windowsOptions.runAsUserName"
+        ),
+        "{errs_pod}"
+    );
+
+    // Valid Windows `DOMAIN\User` passes.
+    let valid_win = pod_with(|p| {
+        p.spec.os = Some(Box::new(PodOS {
+            name: "windows".into(),
+        }));
+        p.spec.security_context = Some(Box::new(PodSecurityContext {
+            windows_options: Some(Box::new(WindowsSecurityContextOptions {
+                run_as_user_name: Some("CONTOSO\\ContainerUser".into()),
+                ..WindowsSecurityContextOptions::default()
+            })),
+            ..PodSecurityContext::default()
+        }));
+    });
+    assert!(valid_win.is_empty(), "{valid_win}");
+}
+
+#[test]
+fn r3_p2_a_explicitly_empty_forbidden_lists_on_ephemeral_containers() {
+    use rk_api_core::core_v1::{
+        EphemeralContainer, EphemeralContainerCommon, ResourceRequirements,
+    };
+    use rk_api_core::validation::validate_pod_ephemeral_containers_update;
+
+    let old = fixtures::pod();
+    let mut new = old.clone();
+    new.spec.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "busybox:1.36".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            ports: Some(Vec::new()),
+            resize_policy: Some(Vec::new()),
+            restart_policy_rules: Some(Vec::new()),
+            resources: ResourceRequirements {
+                claims: Some(Vec::new()),
+                ..ResourceRequirements::default()
+            },
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    let errs = validate_pod_ephemeral_containers_update(&new, &old);
+    for field in [
+        "spec.ephemeralContainers[0].ports",
+        "spec.ephemeralContainers[0].resizePolicy",
+        "spec.ephemeralContainers[0].restartPolicyRules",
+        "spec.ephemeralContainers[0].resources",
+    ] {
+        assert!(
+            errs.contains(T::Forbidden, field),
+            "missing {field}: {errs}"
+        );
+    }
+}
+
+#[test]
+fn r3_p2_b_drop_disabled_pod_spec_fields_drops_bind_mount_options() {
+    use rk_api_core::core_v1::{EphemeralContainer, EphemeralContainerCommon, VolumeMount};
+    use rk_api_core::defaults::drop_disabled_pod_spec_fields;
+
+    let old = fixtures::pod();
+    let mut spec = old.spec.clone();
+    spec.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "busybox:1.36".into(),
+            volume_mounts: vec![VolumeMount {
+                name: "v".into(),
+                mount_path: "/mnt".into(),
+                bind_mount_options: vec!["ro".into()],
+                ..VolumeMount::default()
+            }],
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    drop_disabled_pod_spec_fields(&mut spec, Some(&old.spec));
+    assert!(
+        spec.ephemeral_containers[0]
+            .ephemeral_container_common
+            .volume_mounts[0]
+            .bind_mount_options
+            .is_empty(),
+        "bindMountOptions must be dropped when VolumeBindMountOptions is off"
+    );
+
+    // Preserved when already in use in `old`.
+    let mut old_used = old.spec.clone();
+    old_used.containers.as_mut().unwrap()[0]
+        .volume_mounts
+        .push(VolumeMount {
+            name: "v".into(),
+            mount_path: "/mnt".into(),
+            bind_mount_options: vec!["ro".into()],
+            ..VolumeMount::default()
+        });
+    let mut spec2 = old_used.clone();
+    spec2.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "busybox:1.36".into(),
+            volume_mounts: vec![VolumeMount {
+                name: "v".into(),
+                mount_path: "/mnt".into(),
+                bind_mount_options: vec!["ro".into()],
+                ..VolumeMount::default()
+            }],
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    drop_disabled_pod_spec_fields(&mut spec2, Some(&old_used));
+    assert_eq!(
+        spec2.ephemeral_containers[0]
+            .ephemeral_container_common
+            .volume_mounts[0]
+            .bind_mount_options,
+        vec!["ro"]
+    );
+}
+
+#[test]
+fn r3_p2_c_grandfathered_sys_admin_pod_accepts_ephemeral_append() {
+    use rk_api_core::core_v1::{
+        Capabilities, EphemeralContainer, EphemeralContainerCommon, SecurityContext,
+    };
+    use rk_api_core::validation::validate_pod_ephemeral_containers_update;
+
+    let mut old = fixtures::pod();
+    old.spec.containers.as_mut().unwrap()[0].security_context = Some(Box::new(SecurityContext {
+        allow_privilege_escalation: Some(false),
+        capabilities: Some(Box::new(Capabilities {
+            add: vec!["CAP_SYS_ADMIN".into()],
+            drop: Vec::new(),
+        })),
+        ..SecurityContext::default()
+    }));
+    // Create still rejects it.
+    let create_errs = validate_pod(&old);
+    assert!(
+        create_errs.contains(T::Invalid, "spec.containers[0].securityContext"),
+        "{create_errs}"
+    );
+    // Appending a debug container to the grandfathered pod succeeds.
+    let mut new = old.clone();
+    new.spec.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "busybox:1.36".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    let errs = validate_pod_ephemeral_containers_update(&new, &old);
+    assert!(errs.is_empty(), "{errs}");
+}
+
+#[test]
+fn r3_p2_d_ephemeral_changed_image_diff_and_missing_resource_claim() {
+    use rk_api_core::core_v1::{
+        EphemeralContainer, EphemeralContainerCommon, PodResourceClaim, ResourceClaim,
+        ResourceRequirements,
+    };
+    use rk_api_core::validation::validate_pod_ephemeral_containers_update;
+
+    // 1. Changing an existing ephemeral container's image includes old/new diff.
+    let mut old = fixtures::pod();
+    old.spec.ephemeral_containers.push(EphemeralContainer {
+        ephemeral_container_common: EphemeralContainerCommon {
+            name: "dbg".into(),
+            image: "busybox:1.36".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            ..EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    let mut changed = old.clone();
+    changed.spec.ephemeral_containers[0]
+        .ephemeral_container_common
+        .image = "alpine:3.19".into();
+    let errs = validate_pod_ephemeral_containers_update(&changed, &old);
+    let forbidden = errs
+        .iter()
+        .find(|e| e.type_ == T::Forbidden && e.field == "spec.ephemeralContainers")
+        .expect("expected Forbidden on spec.ephemeralContainers");
+    assert!(
+        forbidden.detail.contains("busybox:1.36") && forbidden.detail.contains("alpine:3.19"),
+        "expected old/new image diff in detail: {}",
+        forbidden.detail
+    );
+
+    // 2. Ephemeral container with missing `resources.claims` gives NotFound AND Forbidden.
+    let base = fixtures::pod();
+    let mut with_claim = base.clone();
+    with_claim
+        .spec
+        .ephemeral_containers
+        .push(EphemeralContainer {
+            ephemeral_container_common: EphemeralContainerCommon {
+                name: "dbg".into(),
+                image: "busybox:1.36".into(),
+                image_pull_policy: "IfNotPresent".into(),
+                termination_message_path: "/dev/termination-log".into(),
+                termination_message_policy: "File".into(),
+                resources: ResourceRequirements {
+                    claims: Some(vec![ResourceClaim {
+                        name: "missing".into(),
+                        request: String::new(),
+                    }]),
+                    ..ResourceRequirements::default()
+                },
+                ..EphemeralContainerCommon::default()
+            },
+            target_container_name: String::new(),
+        });
+    let errs = validate_pod_ephemeral_containers_update(&with_claim, &base);
+    assert!(
+        errs.iter().any(|e| e.type_ == T::NotFound
+            && e.field == "spec.ephemeralContainers[0].resources.claims[0]"
+            && e.detail.contains("pod.spec.resourceClaims which is empty")),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(T::Forbidden, "spec.ephemeralContainers[0].resources"),
+        "{errs}"
+    );
+
+    // Regular container referencing a claim missing from non-empty pod.spec.resourceClaims.
+    let errs_ctr = pod_with(|p| {
+        p.spec.resource_claims.push(PodResourceClaim {
+            name: "gpu".into(),
+            ..PodResourceClaim::default()
+        });
+        p.spec.containers.as_mut().unwrap()[0].resources.claims = Some(vec![ResourceClaim {
+            name: "other".into(),
+            request: String::new(),
+        }]);
+    });
+    assert!(
+        errs_ctr.iter().any(|e| e.type_ == T::NotFound
+            && e.field == "spec.containers[0].resources.claims[0]"
+            && e.detail == "must be one of the names in pod.spec.resourceClaims: gpu"),
+        "{errs_ctr}"
+    );
+}
+
+#[test]
+fn r3_p2_e_host_aliases_ipv4_mapped_leading_zeros_error_detail() {
+    use rk_api_core::core_v1::HostAlias;
+
+    let errs = pod_with(|p| {
+        p.spec.host_aliases.push(HostAlias {
+            ip: "::ffff:192.168.001.1".into(),
+            hostnames: vec!["app.local".into()],
+        });
+    });
+    assert_eq!(errs.len(), 1, "{errs}");
+    let first = errs.iter().next().unwrap();
+    assert_eq!(first.type_, T::Invalid);
+    assert_eq!(first.field, "spec.hostAliases[0].ip");
+    assert_eq!(first.detail, "must not have leading 0s");
+
+    // Plain IPv4-mapped IPv6 without leading 0s keeps the IPv4-mapped message.
+    let errs_mapped = pod_with(|p| {
+        p.spec.host_aliases.push(HostAlias {
+            ip: "::ffff:192.168.1.1".into(),
+            hostnames: vec!["app.local".into()],
+        });
+    });
+    assert_eq!(errs_mapped.len(), 1, "{errs_mapped}");
+    assert_eq!(
+        errs_mapped.iter().next().unwrap().detail,
+        "must not be an IPv4-mapped IPv6 address"
+    );
 }

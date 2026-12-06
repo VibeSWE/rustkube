@@ -840,7 +840,7 @@ fn lower_message(
                 f.go
             )));
         }
-        let flags = field_flags(f);
+        let flags = field_flags(&qual, f);
         fields.push(FieldModel {
             ir: f.clone(),
             ident,
@@ -960,7 +960,7 @@ fn check_tag(
 }
 
 /// `FieldDesc.flags` bits of `f`.
-fn field_flags(f: &IrField) -> u8 {
+fn field_flags(qual: &str, f: &IrField) -> u8 {
     let mut flags = 0u8;
     for (on, bit) in [
         (f.omit_empty, flag::OMIT_EMPTY),
@@ -974,6 +974,22 @@ fn field_flags(f: &IrField) -> u8 {
         if on {
             flags |= bit;
         }
+    }
+    // Upstream validators distinguish present-but-empty `[]` from omitted/`null`
+    // despite `omitempty` on these slice fields:
+    // - `validateWindows` (`validation.go:5048`): `securityContext.SupplementalGroups != nil`
+    // - `validateFieldAllowList` (`validation.go:3912`): `ports`, `resizePolicy`,
+    //   `restartPolicyRules`, and `resources.claims` on `EphemeralContainerCommon`.
+    if matches!(
+        (qual, f.go.as_str()),
+        ("core/v1.PodSecurityContext", "SupplementalGroups")
+            | (
+                "core/v1.EphemeralContainerCommon",
+                "Ports" | "ResizePolicy" | "RestartPolicyRules"
+            )
+            | ("core/v1.ResourceRequirements", "Claims")
+    ) {
+        flags |= flag::NULLABLE;
     }
     flags
 }

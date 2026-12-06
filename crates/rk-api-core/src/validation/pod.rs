@@ -8,25 +8,28 @@ use rk_api_meta::Quantity;
 use rk_api_meta::generated::meta_v1::LabelSelector;
 use rk_api_meta::validation::{
     BadValue, DNS1123_LABEL_MAX_LENGTH, DNS1123_SUBDOMAIN_MAX_LENGTH, ErrorList, FieldError,
-    FieldPath, inclusive_range_error, invalid_each, is_dns1123_label, is_dns1123_subdomain,
-    is_env_var_name, is_qualified_name, is_valid_ip, is_valid_label_value, is_valid_port_name,
-    is_valid_port_num, json_quote, json_string_list, json_string_map, name_is_dns_subdomain,
-    validate_annotations, validate_dns1123_label, validate_label_name, validate_label_selector,
-    validate_labels, validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
-    validate_qualified_name,
+    FieldPath, inclusive_range_error, invalid_each, is_config_map_key, is_dns1123_label,
+    is_dns1123_subdomain, is_env_var_name, is_qualified_name, is_valid_ip, is_valid_label_value,
+    is_valid_port_name, is_valid_port_num, json_quote, json_string_list, json_string_map,
+    name_is_dns_subdomain, validate_annotations, validate_dns1123_label, validate_label_name,
+    validate_label_selector, validate_labels, validate_nonnegative_field, validate_object_meta,
+    validate_object_meta_update, validate_positive_field, validate_qualified_name,
 };
 
 use super::misc::validate_tolerations;
 use super::{FILE_MODE_ERROR_MSG, validate_port_num_or_name, validate_protocol};
 use crate::core_v1::{
-    Affinity, AppArmorProfile, ClusterTrustBundleProjection, Container, ContainerPort,
-    ContainerRestartRule, DownwardAPIVolumeFile, EnvFromSource, EnvVar, KeyToPath, NodeAffinity,
-    NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, PodCertificateProjection,
-    PodDNSConfig, PodSecurityContext, PodSpec, PodTemplateSpec, PreferredSchedulingTerm, Probe,
-    ProbeHandler, ProjectedVolumeSource, ResourceFieldSelector, ResourceRequirements,
-    SeccompProfile, SecurityContext, ServiceAccountTokenProjection, Toleration, Volume,
-    VolumeDevice, VolumeMount, VolumeSource,
+    Affinity, AppArmorProfile, ClusterTrustBundleProjection, ConfigMapKeySelector, Container,
+    ContainerPort, ContainerResizePolicy, ContainerRestartRule, DownwardAPIVolumeFile,
+    EnvFromSource, EnvVar, EphemeralContainer, EphemeralContainerCommon, FileKeySelector,
+    HostAlias, KeyToPath, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    ObjectFieldSelector, Pod, PodCertificateProjection, PodDNSConfig, PodOS, PodSecurityContext,
+    PodSpec, PodTemplateSpec, PreferredSchedulingTerm, Probe, ProbeHandler, ProjectedVolumeSource,
+    ResourceClaim, ResourceFieldSelector, ResourceRequirements, SeccompProfile, SecretKeySelector,
+    SecurityContext, ServiceAccountTokenProjection, Toleration, TopologySpreadConstraint, Volume,
+    VolumeDevice, VolumeMount, VolumeSource, WindowsSecurityContextOptions,
 };
+use crate::semantic_eq;
 
 /// `math.MaxInt32`.
 const MAX_INT32: i64 = 2_147_483_647;
@@ -65,6 +68,38 @@ pub struct PodValidationOptions {
     /// invalid deletion-cost annotation (`pkg/api/pod/util.go:498`, see
     /// [`Self::for_pod_update`]).
     pub allow_invalid_pod_deletion_cost: bool,
+    /// `opts.AllowInvalidTopologySpreadConstraintLabelSelector`: skip the
+    /// `labelSelector` check on `topologySpreadConstraints`. Only ever `true`
+    /// on update when the *old* pod already persisted an invalid selector
+    /// (`pkg/api/pod/util.go:459`).
+    pub allow_invalid_topology_spread_constraint_label_selector: bool,
+    /// `opts.OldPodViolatesMatchLabelKeysValidation`: switch
+    /// `topologySpreadConstraints[*].matchLabelKeys` validation from preferred
+    /// (`ValidateMatchLabelKeysAndMismatchLabelKeys`) to legacy
+    /// (`ValidateMatchLabelKeysInTopologySpread`) on update when the *old*
+    /// pod/template failed preferred validation (`pkg/api/pod/util.go:460-464`,
+    /// `pkg/apis/core/validation/validation.go:9204-9210`).
+    pub old_pod_violates_match_label_keys_validation: bool,
+    /// `opts.AllowUserNamespacesHostNetworkSupport`: permit `hostNetwork: true`
+    /// with `hostUsers: false`. Default `false` in v1.37 (`UserNamespacesHostNetworkSupport`
+    /// is alpha/off); `true` on update only when the *old* pod already used both
+    /// (`pkg/api/pod/util.go:447`).
+    pub allow_user_namespaces_host_network_support: bool,
+    /// `opts.AllowUserNamespacesWithVolumeDevices`: permit `volumeDevices`
+    /// with `hostUsers: false` on update when the *old* pod/template already
+    /// persisted both (`pkg/api/pod/util.go:491`,
+    /// `pkg/apis/core/validation/validation.go:4066`).
+    pub allow_user_namespaces_with_volume_devices: bool,
+    /// `opts.AllowExistingRestartContainerForNonSidecarInitContainer`: permit
+    /// `resizePolicy[*].restartPolicy: RestartContainer` on non-sidecar init
+    /// containers on update when the *old* pod already persisted it
+    /// (`pkg/api/pod/util.go:439`).
+    pub allow_existing_restart_container_for_non_sidecar_init_container: bool,
+    /// `opts.AllowSysAdminWhenPrivilegeEscalationFalse`: permit
+    /// `allowPrivilegeEscalation: false` together with `CAP_SYS_ADMIN` on
+    /// update when the *old* pod/template already persisted it
+    /// (`pkg/api/pod/util.go:496`, `validation.go:8832`).
+    pub allow_sys_admin_when_privilege_escalation_false: bool,
 }
 
 impl PodValidationOptions {
@@ -74,6 +109,12 @@ impl PodValidationOptions {
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
         allow_invalid_pod_deletion_cost: false,
+        allow_invalid_topology_spread_constraint_label_selector: false,
+        old_pod_violates_match_label_keys_validation: false,
+        allow_user_namespaces_host_network_support: false,
+        allow_user_namespaces_with_volume_devices: false,
+        allow_existing_restart_container_for_non_sidecar_init_container: false,
+        allow_sys_admin_when_privilege_escalation_false: false,
     };
     /// Options for an embedded `PodTemplateSpec` (Deployment, ReplicaSet,
     /// DaemonSet, StatefulSet, Job, PodTemplate, ...).
@@ -82,6 +123,12 @@ impl PodValidationOptions {
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
         allow_invalid_pod_deletion_cost: false,
+        allow_invalid_topology_spread_constraint_label_selector: false,
+        old_pod_violates_match_label_keys_validation: false,
+        allow_user_namespaces_host_network_support: false,
+        allow_user_namespaces_with_volume_devices: false,
+        allow_existing_restart_container_for_non_sidecar_init_container: false,
+        allow_sys_admin_when_privilege_escalation_false: false,
     };
 
     /// `GetValidationOptionsFromPodSpecAndMeta(new, old, ...)` for
@@ -98,6 +145,19 @@ impl PodValidationOptions {
             allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
                 old.metadata.annotations.as_ref(),
             ),
+            allow_invalid_topology_spread_constraint_label_selector:
+                has_invalid_topology_spread_constraint_label_selector(&old.spec),
+            old_pod_violates_match_label_keys_validation:
+                has_invalid_topology_spread_constraint_match_label_keys(&old.spec),
+            allow_user_namespaces_host_network_support: old.spec.host_users == Some(false)
+                && old.spec.host_network,
+            allow_user_namespaces_with_volume_devices: has_user_namespaces_with_volume_devices(
+                &old.spec,
+            ),
+            allow_existing_restart_container_for_non_sidecar_init_container:
+                has_restart_container_for_non_sidecar_init_container(&old.spec),
+            allow_sys_admin_when_privilege_escalation_false:
+                has_sys_admin_when_privilege_escalation_false(&old.spec),
             ..Self::POD
         }
     }
@@ -116,9 +176,89 @@ impl PodValidationOptions {
             allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
                 old.metadata.annotations.as_ref(),
             ),
+            allow_invalid_topology_spread_constraint_label_selector:
+                has_invalid_topology_spread_constraint_label_selector(&old.spec),
+            old_pod_violates_match_label_keys_validation:
+                has_invalid_topology_spread_constraint_match_label_keys(&old.spec),
+            allow_user_namespaces_host_network_support: old.spec.host_users == Some(false)
+                && old.spec.host_network,
+            allow_user_namespaces_with_volume_devices: has_user_namespaces_with_volume_devices(
+                &old.spec,
+            ),
+            allow_existing_restart_container_for_non_sidecar_init_container:
+                has_restart_container_for_non_sidecar_init_container(&old.spec),
+            allow_sys_admin_when_privilege_escalation_false:
+                has_sys_admin_when_privilege_escalation_false(&old.spec),
             ..Self::TEMPLATE
         }
     }
+}
+
+/// `useAllowSysAdminWhenPrivilegeEscalationFalse` (`pkg/api/pod/util.go:575-605`).
+fn has_sys_admin_when_privilege_escalation_false(spec: &PodSpec) -> bool {
+    let check = |sc: Option<&SecurityContext>| {
+        let Some(sc) = sc else { return false };
+        if sc.allow_privilege_escalation == Some(true) {
+            return false;
+        }
+        sc.capabilities
+            .as_deref()
+            .is_some_and(|c| c.add.iter().any(|a| a == "CAP_SYS_ADMIN"))
+    };
+    spec.init_containers
+        .iter()
+        .chain(spec.containers.iter().flatten())
+        .any(|c| check(c.security_context.as_deref()))
+        || spec
+            .ephemeral_containers
+            .iter()
+            .any(|c| check(c.ephemeral_container_common.security_context.as_deref()))
+}
+
+/// `hasInvalidTopologySpreadConstraintLabelSelector` (`pkg/api/pod/util.go:459`).
+fn has_invalid_topology_spread_constraint_label_selector(spec: &PodSpec) -> bool {
+    let empty = FieldPath::new("");
+    spec.topology_spread_constraints
+        .iter()
+        .any(|c| !validate_label_selector(c.label_selector.as_deref(), &empty).is_empty())
+}
+
+/// `hasInvalidTopologySpreadConstrainMatchLabelKeys` (`pkg/api/pod/util.go:375`).
+fn has_invalid_topology_spread_constraint_match_label_keys(spec: &PodSpec) -> bool {
+    let empty = FieldPath::new("");
+    spec.topology_spread_constraints.iter().any(|c| {
+        !validate_match_label_keys(&c.match_label_keys, c.label_selector.as_deref(), &empty)
+            .is_empty()
+    })
+}
+
+/// `hasUserNamespacesWithVolumeDevices` (`pkg/api/pod/util.go:1944`).
+fn has_user_namespaces_with_volume_devices(spec: &PodSpec) -> bool {
+    if spec.host_users != Some(false) {
+        return false;
+    }
+    spec.init_containers
+        .iter()
+        .any(|c| !c.volume_devices.is_empty())
+        || spec
+            .containers
+            .iter()
+            .flatten()
+            .any(|c| !c.volume_devices.is_empty())
+        || spec
+            .ephemeral_containers
+            .iter()
+            .any(|c| !c.ephemeral_container_common.volume_devices.is_empty())
+}
+
+/// `hasRestartContainerForNonSidecarInitContainer` (`pkg/api/pod/util.go:439`).
+fn has_restart_container_for_non_sidecar_init_container(spec: &PodSpec) -> bool {
+    spec.init_containers.iter().any(|c| {
+        c.restart_policy.as_deref() != Some("Always")
+            && c.resize_policy
+                .iter()
+                .any(|p| p.restart_policy == "RestartContainer")
+    })
 }
 
 /// `helper.GetDeletionCostFromPodAnnotations`
@@ -353,30 +493,282 @@ pub fn validate_container_ports(ports: &[ContainerPort], path: &FieldPath) -> Er
     errs
 }
 
-/// `validateEnvVarValueFrom`.
+/// `validEnvDownwardAPIFieldPathExpressions` (`pkg/apis/core/validation/validation.go:2855`),
+/// sorted as `sets.List` returns them for the `NotSupported` list.
+const ENV_DOWNWARD_API_FIELD_PATHS: [&str; 9] = [
+    "metadata.name",
+    "metadata.namespace",
+    "metadata.uid",
+    "spec.nodeName",
+    "spec.serviceAccountName",
+    "status.hostIP",
+    "status.hostIPs",
+    "status.podIP",
+    "status.podIPs",
+];
+
+/// `validVolumeDownwardAPIFieldPathExpressions` (`pkg/apis/core/validation/validation.go:1119`),
+/// sorted as `sets.List` returns them for the `NotSupported` list.
+const VOLUME_DOWNWARD_API_FIELD_PATHS: [&str; 5] = [
+    "metadata.annotations",
+    "metadata.labels",
+    "metadata.name",
+    "metadata.namespace",
+    "metadata.uid",
+];
+
+/// `fieldpath.SplitMaybeSubscriptedPath` (`pkg/fieldpath/fieldpath.go:107`).
+fn split_maybe_subscripted_path(field_path: &str) -> (&str, &str, bool) {
+    let Some(s) = field_path.strip_suffix("']") else {
+        return (field_path, "", false);
+    };
+    let Some((path, subscript)) = s.split_once("['") else {
+        return (field_path, "", false);
+    };
+    if path.is_empty() {
+        return (field_path, "", false);
+    }
+    (path, subscript, true)
+}
+
+/// `podshelper.ConvertDownwardAPIFieldLabel` (`pkg/apis/core/pods/helpers.go:61`).
+fn convert_downward_api_field_label<'a>(version: &str, label: &'a str) -> Result<&'a str, String> {
+    if version != "v1" {
+        return Err(format!("unsupported pod version: {version}"));
+    }
+    let (path, _, is_subscripted) = split_maybe_subscripted_path(label);
+    if is_subscripted {
+        return match path {
+            "metadata.annotations" | "metadata.labels" => Ok(label),
+            _ => Err(format!("field label does not support subscript: {label}")),
+        };
+    }
+    match label {
+        "metadata.annotations"
+        | "metadata.labels"
+        | "metadata.name"
+        | "metadata.namespace"
+        | "metadata.uid"
+        | "spec.nodeName"
+        | "spec.restartPolicy"
+        | "spec.serviceAccountName"
+        | "spec.schedulerName"
+        | "status.phase"
+        | "status.hostIP"
+        | "status.hostIPs"
+        | "status.podIP"
+        | "status.podIPs" => Ok(label),
+        // Backwards compatibility with old v1 clients sending `spec.host`.
+        "spec.host" => Ok("spec.nodeName"),
+        _ => Err(format!("field label not supported: {label}")),
+    }
+}
+
+/// Go `strings.ToLower` (`unicode.ToLower` per rune, simple 1:1 Unicode
+/// lowercase mapping, `pkg/apis/core/validation/validation.go:2951`).
+/// Rust's `str::to_lowercase` uses full SpecialCasing (expanding `U+0130` `'İ'`
+/// to `"i\u{0307}"` rather than `'i'`), which disagrees with Go on annotation
+/// subscript validation.
+fn go_to_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\u{0130}' {
+            out.push('i');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// `validateObjectFieldSelector` (`pkg/apis/core/validation/validation.go:2930`).
+fn validate_object_field_selector(
+    fs: &ObjectFieldSelector,
+    expressions: &[&str],
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if fs.api_version.is_empty() {
+        errs.push(FieldError::required(&path.child("apiVersion"), ""));
+        return errs;
+    }
+    if fs.field_path.is_empty() {
+        errs.push(FieldError::required(&path.child("fieldPath"), ""));
+        return errs;
+    }
+    let internal = match convert_downward_api_field_label(&fs.api_version, &fs.field_path) {
+        Ok(p) => p,
+        Err(err) => {
+            errs.push(FieldError::invalid(
+                &path.child("fieldPath"),
+                &fs.field_path,
+                format!("error converting fieldPath: {err}"),
+            ));
+            return errs;
+        }
+    };
+    let (base, subscript, is_subscripted) = split_maybe_subscripted_path(internal);
+    if is_subscripted {
+        match base {
+            "metadata.annotations" => {
+                errs.append(validate_qualified_name(&go_to_lower(subscript), path));
+            }
+            "metadata.labels" => {
+                errs.append(validate_qualified_name(subscript, path));
+            }
+            _ => {
+                errs.push(FieldError::invalid(
+                    path,
+                    base,
+                    "does not support subscript",
+                ));
+            }
+        }
+    } else if !expressions.contains(&base) {
+        errs.push(FieldError::not_supported(
+            &path.child("fieldPath"),
+            base,
+            expressions,
+        ));
+    }
+    errs
+}
+
+/// `validateConfigMapKeySelector` (`pkg/apis/core/validation/validation.go:3091`).
+fn validate_config_map_key_selector(s: &ConfigMapKeySelector, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let name = &s.local_object_reference.name;
+    errs.append(invalid_each(
+        &path.child("name"),
+        name,
+        name_is_dns_subdomain(name, false),
+    ));
+    if s.key.is_empty() {
+        errs.push(FieldError::required(&path.child("key"), ""));
+    } else {
+        errs.append(invalid_each(
+            &path.child("key"),
+            &s.key,
+            is_config_map_key(&s.key),
+        ));
+    }
+    errs
+}
+
+/// `validateSecretKeySelector` (`pkg/apis/core/validation/validation.go:3109`).
+fn validate_secret_key_selector(s: &SecretKeySelector, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let name = &s.local_object_reference.name;
+    errs.append(invalid_each(
+        &path.child("name"),
+        name,
+        name_is_dns_subdomain(name, false),
+    ));
+    if s.key.is_empty() {
+        errs.push(FieldError::required(&path.child("key"), ""));
+    } else {
+        errs.append(invalid_each(
+            &path.child("key"),
+            &s.key,
+            is_config_map_key(&s.key),
+        ));
+    }
+    errs
+}
+
+/// `validateFileKeySelector` (`pkg/apis/core/validation/validation.go:3127`).
+fn validate_file_key_selector(s: &FileKeySelector, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if s.key.is_empty() {
+        errs.push(FieldError::required(&path.child("key"), ""));
+    } else {
+        errs.append(invalid_each(
+            &path.child("key"),
+            &s.key,
+            is_env_var_name(&s.key),
+        ));
+    }
+    if s.volume_name.is_empty() {
+        errs.push(FieldError::required(&path.child("volumeName"), ""));
+    } else {
+        errs.append(validate_dns1123_label(
+            &s.volume_name,
+            &path.child("volumeName"),
+        ));
+    }
+    if s.path.is_empty() {
+        errs.push(FieldError::required(&path.child("path"), ""));
+    } else if s.path.split('/').any(|seg| seg == "..") {
+        errs.push(FieldError::invalid(
+            &path.child("path"),
+            &s.path,
+            "must not contain '..'",
+        ));
+    }
+    errs
+}
+
+/// `validateEnvVarValueFrom` (`pkg/apis/core/validation/validation.go:2881`).
 fn validate_env_value_from(e: &EnvVar, path: &FieldPath) -> ErrorList {
     let Some(src) = e.value_from.as_deref() else {
         return ErrorList::new();
     };
-    let n = [
-        src.field_ref.is_some(),
-        src.resource_field_ref.is_some(),
-        src.config_map_key_ref.is_some(),
-        src.secret_key_ref.is_some(),
-        src.file_key_ref.is_some(),
-    ]
-    .into_iter()
-    .filter(|b| *b)
-    .count();
-    let msg = match n {
-        0 => {
-            "must specify one of: `fieldRef`, `resourceFieldRef`, `configMapKeyRef` or `secretKeyRef`"
-        }
-        1 if !e.value.is_empty() => "may not be specified when `value` is not empty",
-        1 => return ErrorList::new(),
-        _ => "may not have more than one field specified at a time",
-    };
-    FieldError::invalid(path, "", msg).into()
+    let mut errs = ErrorList::new();
+    let mut n = 0usize;
+    if let Some(fr) = src.field_ref.as_deref() {
+        n += 1;
+        errs.append(validate_object_field_selector(
+            fr,
+            &ENV_DOWNWARD_API_FIELD_PATHS,
+            &path.child("fieldRef"),
+        ));
+    }
+    if let Some(rf) = src.resource_field_ref.as_deref() {
+        n += 1;
+        errs.append(validate_container_resource_field_selector(
+            rf,
+            &path.child("resourceFieldRef"),
+            false,
+        ));
+    }
+    if let Some(cm) = src.config_map_key_ref.as_deref() {
+        n += 1;
+        errs.append(validate_config_map_key_selector(
+            cm,
+            &path.child("configMapKeyRef"),
+        ));
+    }
+    if let Some(sec) = src.secret_key_ref.as_deref() {
+        n += 1;
+        errs.append(validate_secret_key_selector(
+            sec,
+            &path.child("secretKeyRef"),
+        ));
+    }
+    if let Some(fkr) = src.file_key_ref.as_deref() {
+        n += 1;
+        errs.append(validate_file_key_selector(fkr, &path.child("fileKeyRef")));
+    }
+    // `EnvFiles` is beta/on in v1.37.3 (`AllowEnvFilesValidation: true`).
+    match n {
+        0 => errs.push(FieldError::invalid(
+            path,
+            "",
+            "must specify one of: `fieldRef`, `resourceFieldRef`, `configMapKeyRef`, `secretKeyRef` or `fileKeyRef`",
+        )),
+        _ if !e.value.is_empty() => errs.push(FieldError::invalid(
+            path,
+            "",
+            "may not be specified when `value` is not empty",
+        )),
+        1 => {}
+        _ => errs.push(FieldError::invalid(
+            path,
+            "",
+            "may not have more than one field specified at a time",
+        )),
+    }
+    errs
 }
 
 /// `ValidateEnv` (relaxed environment-variable names).
@@ -478,14 +870,80 @@ fn validate_local_non_reserved_path(p: &str, path: &FieldPath) -> ErrorList {
     errs
 }
 
-/// `ValidateVolumeMounts` (`subPath` / `subPathExpr` errors are reported on
-/// the unindexed list path, like upstream).
+/// `supportedMountPropagations` (sorted, `pkg/apis/core/validation/validation.go:1456`).
+const SUPPORTED_MOUNT_PROPAGATIONS: [&str; 3] = ["Bidirectional", "HostToContainer", "None"];
+
+/// `validateMountPropagation` (`pkg/apis/core/validation/validation.go:1449`).
+fn validate_mount_propagation(mp: &str, container: &Container, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if !SUPPORTED_MOUNT_PROPAGATIONS.contains(&mp) {
+        errs.push(FieldError::not_supported(
+            path,
+            mp,
+            &SUPPORTED_MOUNT_PROPAGATIONS,
+        ));
+    }
+    let privileged = container
+        .security_context
+        .as_deref()
+        .and_then(|sc| sc.privileged)
+        .unwrap_or(false);
+    if mp == "Bidirectional" && !privileged {
+        errs.push(FieldError::forbidden(
+            path,
+            "Bidirectional mount propagation is available only to privileged containers",
+        ));
+    }
+    errs
+}
+
+/// `supportedRRO` (sorted, `pkg/apis/core/validation/validation.go:1496`).
+const SUPPORTED_RECURSIVE_READ_ONLY: [&str; 3] = ["Disabled", "Enabled", "IfPossible"];
+
+/// `validateMountRecursiveReadOnly` (`pkg/apis/core/validation/validation.go:1480`).
+/// `RecursiveReadOnlyMounts` is GA/locked-on in v1.37.3.
+fn validate_mount_recursive_read_only(m: &VolumeMount, path: &FieldPath) -> ErrorList {
+    let Some(rro) = m.recursive_read_only.as_deref() else {
+        return ErrorList::new();
+    };
+    let mut errs = ErrorList::new();
+    match rro {
+        "Disabled" => {}
+        "Enabled" | "IfPossible" => {
+            if !m.read_only {
+                errs.push(FieldError::forbidden(
+                    path,
+                    "may only be specified when readOnly is true",
+                ));
+            }
+            if m.mount_propagation.as_deref().is_some_and(|p| p != "None") {
+                errs.push(FieldError::forbidden(
+                    path,
+                    "may only be specified when mountPropagation is None or not specified",
+                ));
+            }
+        }
+        other => {
+            errs.push(FieldError::not_supported(
+                path,
+                other,
+                &SUPPORTED_RECURSIVE_READ_ONLY,
+            ));
+        }
+    }
+    errs
+}
+
+/// `ValidateVolumeMounts` (`pkg/apis/core/validation/validation.go:3176`;
+/// `subPath`, `subPathExpr`, `mountPropagation` and `recursiveReadOnly` errors
+/// are reported on the unindexed list path, like upstream).
 fn validate_volume_mounts(
-    mounts: &[VolumeMount],
-    devices: &[VolumeDevice],
+    container: &Container,
     vols: &ValidVolumes,
     path: &FieldPath,
 ) -> ErrorList {
+    let mounts = &container.volume_mounts;
+    let devices = &container.volume_devices;
     let mut errs = ErrorList::new();
     let mut points = BTreeSet::new();
     for (i, m) in mounts.iter().enumerate() {
@@ -539,6 +997,17 @@ fn validate_volume_mounts(
                 &path.child("subPathExpr"),
             ));
         }
+        if let Some(mp) = m.mount_propagation.as_deref() {
+            errs.append(validate_mount_propagation(
+                mp,
+                container,
+                &path.child("mountPropagation"),
+            ));
+        }
+        errs.append(validate_mount_recursive_read_only(
+            m,
+            &path.child("recursiveReadOnly"),
+        ));
     }
     errs
 }
@@ -782,10 +1251,65 @@ fn validate_huge_page_value(
     .into()
 }
 
+/// `validateResourceClaimNames` (`pkg/apis/core/validation/validation.go:8332-8387`).
+fn validate_resource_claim_names(
+    claims: &[ResourceClaim],
+    pod_claim_names: &BTreeSet<&str>,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for (i, claim) in claims.iter().enumerate() {
+        let ip = path.index(i);
+        let name = claim.name.as_str();
+        if name.is_empty() {
+            errs.push(FieldError::required(&ip, ""));
+            continue;
+        }
+        if names.contains(name) {
+            errs.push(FieldError::duplicate(&ip, name));
+        } else {
+            let key = if claim.request.is_empty() {
+                for existing in &names {
+                    if let Some((prefix, _)) = existing.split_once('/') {
+                        if prefix == name {
+                            errs.push(FieldError::duplicate(&ip, name));
+                        }
+                    }
+                }
+                name.to_owned()
+            } else {
+                errs.append(validate_dns1123_label(&claim.request, &ip.child("request")));
+                format!("{name}/{}", claim.request)
+            };
+            if names.contains(&key) {
+                errs.push(FieldError::duplicate(&ip, &key));
+            }
+            names.insert(key);
+        }
+        if !pod_claim_names.contains(name) {
+            let mut err = FieldError::not_found(&ip, name);
+            if pod_claim_names.is_empty() {
+                err.detail =
+                    "must be one of the names in pod.spec.resourceClaims which is empty".to_owned();
+            } else {
+                let list: Vec<&str> = pod_claim_names.iter().copied().collect();
+                err.detail = format!(
+                    "must be one of the names in pod.spec.resourceClaims: {}",
+                    list.join(", ")
+                );
+            }
+            errs.push(err);
+        }
+    }
+    errs
+}
+
 /// `validateResourceRequirements` with the given resource-name validator.
 fn validate_resource_requirements_with(
     r: &ResourceRequirements,
     name_fn: fn(&str, &FieldPath) -> ErrorList,
+    pod_claim_names: Option<&BTreeSet<&str>>,
     opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
@@ -838,6 +1362,15 @@ fn validate_resource_requirements_with(
             "HugePages require cpu or memory",
         ));
     }
+    if let Some(pod_claims) = pod_claim_names {
+        if let Some(claims) = r.claims.as_deref() {
+            errs.append(validate_resource_claim_names(
+                claims,
+                pod_claims,
+                &path.child("claims"),
+            ));
+        }
+    }
     errs
 }
 
@@ -847,9 +1380,11 @@ fn validate_resource_requirements_with(
 /// pages only alongside `cpu` or `memory`.
 #[must_use]
 pub fn validate_resource_requirements(r: &ResourceRequirements, path: &FieldPath) -> ErrorList {
+    let empty = BTreeSet::new();
     validate_resource_requirements_with(
         r,
         validate_container_resource_name,
+        Some(&empty),
         PodValidationOptions::POD,
         path,
     )
@@ -995,7 +1530,7 @@ fn validate_pod_resources(
         return FieldError::forbidden(&rp, "may not be set for a windows pod").into();
     }
     let mut errs = ErrorList::new();
-    if !r.claims.is_empty() {
+    if r.claims.as_deref().is_some_and(|c| !c.is_empty()) {
         errs.push(FieldError::forbidden(
             &rp.child("claims"),
             "claims may not be set for Resources at pod-level",
@@ -1004,6 +1539,7 @@ fn validate_pod_resources(
     errs.append(validate_resource_requirements_with(
         r,
         validate_pod_resource_name,
+        None,
         opts,
         &rp,
     ));
@@ -1233,7 +1769,7 @@ fn validate_pod_security_context(spec: &PodSpec, path: &FieldPath) -> ErrorList 
     errs.append(validate_id(sc.run_as_user, &path.child("runAsUser")));
     errs.append(validate_id(sc.run_as_group, &path.child("runAsGroup")));
     let gp = path.child("supplementalGroups");
-    for (i, g) in sc.supplemental_groups.iter().enumerate() {
+    for (i, g) in sc.supplemental_groups.iter().flatten().enumerate() {
         errs.append(validate_id(Some(*g), &gp.index(i)));
     }
     if !sc.sysctls.is_empty() {
@@ -1274,12 +1810,192 @@ fn validate_pod_security_context(spec: &PodSpec, path: &FieldPath) -> ErrorList 
             ));
         }
     }
+    errs.append(validate_windows_security_context_options(
+        sc.windows_options.as_deref(),
+        &path.child("windowsOptions"),
+    ));
+    errs
+}
+
+const MAX_GMSA_CREDENTIAL_SPEC_LENGTH_KIB: usize = 64;
+const MAX_GMSA_CREDENTIAL_SPEC_LENGTH: usize = MAX_GMSA_CREDENTIAL_SPEC_LENGTH_KIB * 1024;
+const MAX_RUN_AS_USER_NAME_DOMAIN_LENGTH: usize = 256;
+const MAX_RUN_AS_USER_NAME_USER_LENGTH: usize = 104;
+
+/// `validNetBiosRegex`: `^[^\\/:\*\?"<>|\.][^\\/:\*\?"<>|]{0,14}$`.
+fn is_valid_netbios_domain(domain: &str) -> bool {
+    let mut chars = domain.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let forbidden = |c: char| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    if first == '.' || forbidden(first) {
+        return false;
+    }
+    let mut count = 1usize;
+    for c in chars {
+        count += 1;
+        if count > 15 || forbidden(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `validWindowsUserDomainDNSRegex`: dot-separated ASCII alphanumeric/hyphen
+/// labels of length 1..=63 starting and ending with ASCII alphanumeric.
+fn is_valid_windows_user_domain_dns(domain: &str) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return false;
+        };
+        bytes.len() <= 63
+            && first.is_ascii_alphanumeric()
+            && last.is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+fn validate_windows_run_as_user_name(run_as: &str, up: &FieldPath, errs: &mut ErrorList) {
+    if run_as.is_empty() {
+        errs.push(FieldError::invalid(
+            up,
+            run_as,
+            "runAsUserName cannot be an empty string",
+        ));
+    } else if run_as.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        errs.push(FieldError::invalid(
+            up,
+            run_as,
+            "runAsUserName cannot contain control characters",
+        ));
+    } else if run_as.matches('\\').count() > 1 {
+        errs.push(FieldError::invalid(
+            up,
+            run_as,
+            "runAsUserName cannot contain more than one backslash",
+        ));
+    } else {
+        let (has_domain, domain, user) = match run_as.split_once('\\') {
+            Some((d, u)) => (true, d, u),
+            None => (false, "", run_as),
+        };
+        if domain.len() >= MAX_RUN_AS_USER_NAME_DOMAIN_LENGTH {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                format!(
+                    "runAsUserName's Domain length must be under {MAX_RUN_AS_USER_NAME_DOMAIN_LENGTH} characters"
+                ),
+            ));
+        }
+        if has_domain
+            && !(is_valid_netbios_domain(domain) || is_valid_windows_user_domain_dns(domain))
+        {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                "runAsUserName's Domain doesn't match the NetBios nor the DNS format",
+            ));
+        }
+        if user.is_empty() {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                "runAsUserName's User cannot be empty",
+            ));
+        } else if user.len() > MAX_RUN_AS_USER_NAME_USER_LENGTH {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                format!(
+                    "runAsUserName's User length must not be longer than {MAX_RUN_AS_USER_NAME_USER_LENGTH} characters"
+                ),
+            ));
+        }
+        if !user.is_empty() && user.bytes().all(|b| b == b'.' || b == b' ') {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                "runAsUserName's User cannot contain only periods or spaces",
+            ));
+        }
+        if user.bytes().any(|b| {
+            matches!(
+                b,
+                b'"' | b'/'
+                    | b'\\'
+                    | b':'
+                    | b';'
+                    | b'|'
+                    | b'='
+                    | b','
+                    | b'+'
+                    | b'*'
+                    | b'?'
+                    | b'<'
+                    | b'>'
+                    | b'@'
+                    | b'['
+                    | b']'
+            )
+        }) {
+            errs.push(FieldError::invalid(
+                up,
+                run_as,
+                r#"runAsUserName's User cannot contain the following characters: "/\:;|=,+*?<>@[]"#,
+            ));
+        }
+    }
+}
+
+/// `validateWindowsSecurityContextOptions` (`pkg/apis/core/validation/validation.go:8883-8960`).
+fn validate_windows_security_context_options(
+    wo: Option<&WindowsSecurityContextOptions>,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let Some(wo) = wo else {
+        return errs;
+    };
+    if let Some(name) = wo.gmsa_credential_spec_name.as_deref() {
+        errs.append(invalid_each(
+            &path.child("gmsaCredentialSpecName"),
+            name,
+            is_dns1123_subdomain(name),
+        ));
+    }
+    if let Some(spec) = wo.gmsa_credential_spec.as_deref() {
+        let sp = path.child("gmsaCredentialSpec");
+        if spec.is_empty() {
+            errs.push(FieldError::invalid(
+                &sp,
+                spec,
+                "gmsaCredentialSpec cannot be an empty string",
+            ));
+        } else if spec.len() > MAX_GMSA_CREDENTIAL_SPEC_LENGTH {
+            errs.push(FieldError::invalid(
+                &sp,
+                spec,
+                format!("gmsaCredentialSpec size must be under {MAX_GMSA_CREDENTIAL_SPEC_LENGTH_KIB} KiB"),
+            ));
+        }
+    }
+    if let Some(run_as) = wo.run_as_user_name.as_deref() {
+        validate_windows_run_as_user_name(run_as, &path.child("runAsUserName"), &mut errs);
+    }
     errs
 }
 
 /// `ValidateSecurityContext` for one container: user / group ids,
 /// `procMount` (`Default` / `Unmasked`, the latter only with
-/// `hostUsers: false`), seccomp and AppArmor profiles, and
+/// `hostUsers: false`), seccomp and AppArmor profiles, Windows options, and
 /// `allowPrivilegeEscalation: false` versus `privileged` / `CAP_SYS_ADMIN`.
 ///
 /// `privileged` is allowed (the cluster-policy `capabilities` switch is a
@@ -1287,6 +2003,7 @@ fn validate_pod_security_context(spec: &PodSpec, path: &FieldPath) -> ErrorList 
 fn validate_security_context(
     sc: Option<&SecurityContext>,
     host_users: bool,
+    allow_sys_admin_when_privilege_escalation_false: bool,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -1324,7 +2041,7 @@ fn validate_security_context(
             .capabilities
             .as_deref()
             .is_some_and(|c| c.add.iter().any(|a| a == "CAP_SYS_ADMIN"));
-        if adds_sys_admin {
+        if !allow_sys_admin_when_privilege_escalation_false && adds_sys_admin {
             errs.push(FieldError::invalid(
                 path,
                 BadValue::Omitted,
@@ -1332,6 +2049,10 @@ fn validate_security_context(
             ));
         }
     }
+    errs.append(validate_windows_security_context_options(
+        sc.windows_options.as_deref(),
+        &path.child("windowsOptions"),
+    ));
     errs.append(validate_app_armor_profile(
         sc.app_armor_profile.as_deref(),
         &path.child("appArmorProfile"),
@@ -1343,10 +2064,59 @@ fn validate_security_context(
 // Containers.
 // ---------------------------------------------------------------------------
 
-/// `validateContainerCommon`.
+/// `supportedResizeResources` (sorted, `pkg/apis/core/validation/validation.go:3739`).
+const SUPPORTED_RESIZE_RESOURCES: [&str; 2] = ["cpu", "memory"];
+/// `supportedResizePolicies` (sorted, `pkg/apis/core/validation/validation.go:3740`).
+const SUPPORTED_RESIZE_POLICIES: [&str; 2] = ["NotRequired", "RestartContainer"];
+
+/// `validateResizePolicy` (`pkg/apis/core/validation/validation.go:3742`).
+fn validate_resize_policy(
+    policy_list: &[ContainerResizePolicy],
+    pod_restart_policy: &str,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut seen = BTreeSet::new();
+    for (i, p) in policy_list.iter().enumerate() {
+        if !seen.insert(p.resource_name.as_str()) {
+            errs.push(FieldError::duplicate(&path.index(i), &p.resource_name));
+        }
+        match p.resource_name.as_str() {
+            "cpu" | "memory" => {}
+            "" => errs.push(FieldError::required(path, "")),
+            other => errs.push(FieldError::not_supported(
+                path,
+                other,
+                &SUPPORTED_RESIZE_RESOURCES,
+            )),
+        }
+        match p.restart_policy.as_str() {
+            "NotRequired" | "RestartContainer" => {}
+            "" => errs.push(FieldError::required(path, "")),
+            other => errs.push(FieldError::not_supported(
+                path,
+                other,
+                &SUPPORTED_RESIZE_POLICIES,
+            )),
+        }
+        if pod_restart_policy == "Never" && p.restart_policy != "NotRequired" {
+            errs.push(FieldError::invalid(
+                path,
+                &p.restart_policy,
+                "must be 'NotRequired' when pod `restartPolicy` is 'Never'",
+            ));
+        }
+    }
+    errs
+}
+
+/// `validateContainerCommon` (`pkg/apis/core/validation/validation.go:3997`).
+#[allow(clippy::too_many_arguments)]
 fn validate_container_common(
     c: &Container,
     vols: &ValidVolumes,
+    pod_claim_names: &BTreeSet<&str>,
+    pod_restart_policy: &str,
     host_users: bool,
     opts: PodValidationOptions,
     path: &FieldPath,
@@ -1376,12 +2146,7 @@ fn validate_container_common(
     errs.append(validate_container_ports(&c.ports, &path.child("ports")));
     errs.append(validate_env(&c.env, &path.child("env")));
     errs.append(validate_env_from(&c.env_from, &path.child("envFrom")));
-    errs.append(validate_volume_mounts(
-        &c.volume_mounts,
-        &c.volume_devices,
-        vols,
-        &path.child("volumeMounts"),
-    ));
+    errs.append(validate_volume_mounts(c, vols, &path.child("volumeMounts")));
     errs.append(validate_volume_devices(
         &c.volume_devices,
         &c.volume_mounts,
@@ -1395,12 +2160,19 @@ fn validate_container_common(
     errs.append(validate_resource_requirements_with(
         &c.resources,
         validate_container_resource_name,
+        Some(pod_claim_names),
         opts,
         &path.child("resources"),
+    ));
+    errs.append(validate_resize_policy(
+        &c.resize_policy,
+        pod_restart_policy,
+        &path.child("resizePolicy"),
     ));
     errs.append(validate_security_context(
         c.security_context.as_deref(),
         host_users,
+        opts.allow_sys_admin_when_privilege_escalation_false,
         &path.child("securityContext"),
     ));
     errs
@@ -1514,12 +2286,23 @@ pub fn validate_containers(
     vols: &ValidVolumes,
     path: &FieldPath,
 ) -> ErrorList {
-    validate_containers_impl(containers, vols, true, PodValidationOptions::POD, path)
+    let empty_claims = BTreeSet::new();
+    validate_containers_impl(
+        containers,
+        vols,
+        &empty_claims,
+        "",
+        true,
+        PodValidationOptions::POD,
+        path,
+    )
 }
 
 fn validate_containers_impl(
     containers: &[Container],
     vols: &ValidVolumes,
+    pod_claim_names: &BTreeSet<&str>,
+    pod_restart_policy: &str,
     host_users: bool,
     opts: PodValidationOptions,
     path: &FieldPath,
@@ -1532,7 +2315,15 @@ fn validate_containers_impl(
     let mut names = BTreeSet::new();
     for (i, c) in containers.iter().enumerate() {
         let ip = path.index(i);
-        errs.append(validate_container_common(c, vols, host_users, opts, &ip));
+        errs.append(validate_container_common(
+            c,
+            vols,
+            pod_claim_names,
+            pod_restart_policy,
+            host_users,
+            opts,
+            &ip,
+        ));
         if !names.insert(c.name.as_str()) {
             errs.push(FieldError::duplicate(&ip.child("name"), &c.name));
         }
@@ -1553,11 +2344,16 @@ const INIT_FORBIDDEN: &str = "may not be set for init containers without restart
 /// containers; `restartPolicy` / `restartPolicyRules` per
 /// `validateInitContainerRestartPolicy` (v1.37: `Always`, `OnFailure` and
 /// `Never` are all accepted); probes and lifecycle only for restartable
-/// (sidecar, `restartPolicy: Always`) ones.
+/// (sidecar, `restartPolicy: Always`) ones; `resizePolicy` with
+/// `RestartContainer` forbidden on non-sidecar init containers
+/// (`pkg/apis/core/validation/validation.go:3923-3993`).
+#[allow(clippy::too_many_arguments)]
 fn validate_init_containers(
     inits: &[Container],
     regular: &[Container],
     vols: &ValidVolumes,
+    pod_claim_names: &BTreeSet<&str>,
+    pod_restart_policy: &str,
     host_users: bool,
     opts: PodValidationOptions,
     path: &FieldPath,
@@ -1566,7 +2362,15 @@ fn validate_init_containers(
     let mut names: BTreeSet<&str> = regular.iter().map(|c| c.name.as_str()).collect();
     for (i, c) in inits.iter().enumerate() {
         let ip = path.index(i);
-        errs.append(validate_container_common(c, vols, host_users, opts, &ip));
+        errs.append(validate_container_common(
+            c,
+            vols,
+            pod_claim_names,
+            pod_restart_policy,
+            host_users,
+            opts,
+            &ip,
+        ));
         let rp = c.restart_policy.as_deref();
         match rp {
             None if !c.restart_policy_rules.is_empty() => errs.push(FieldError::required(
@@ -1589,16 +2393,161 @@ fn validate_init_containers(
         errs.append(check_host_port_conflicts(std::slice::from_ref(c), path));
         if sidecar {
             errs.append(validate_container_probes(c, &ip));
-            continue;
+        } else {
+            let set = [
+                ("lifecycle", c.lifecycle.is_some()),
+                ("livenessProbe", c.liveness_probe.is_some()),
+                ("readinessProbe", c.readiness_probe.is_some()),
+                ("startupProbe", c.startup_probe.is_some()),
+            ];
+            for (name, _) in set.iter().filter(|(_, present)| *present) {
+                errs.push(FieldError::forbidden(&ip.child(name), INIT_FORBIDDEN));
+            }
+            if !opts.allow_existing_restart_container_for_non_sidecar_init_container {
+                for (j, p) in c.resize_policy.iter().enumerate() {
+                    if p.restart_policy == "RestartContainer" {
+                        errs.push(FieldError::invalid(
+                            &ip.child("resizePolicy").index(j).child("restartPolicy"),
+                            &p.restart_policy,
+                            "must not be set to 'RestartContainer' for non-sidecar initContainers",
+                        ));
+                    }
+                }
+            }
         }
-        let set = [
-            ("lifecycle", c.lifecycle.is_some()),
-            ("livenessProbe", c.liveness_probe.is_some()),
-            ("readinessProbe", c.readiness_probe.is_some()),
-            ("startupProbe", c.startup_probe.is_some()),
+    }
+    errs
+}
+
+/// Converts [`EphemeralContainerCommon`] to [`Container`] (mirrors Go's
+/// `(*core.Container)(&ec.EphemeralContainerCommon)` cast at
+/// `pkg/apis/core/validation/validation.go:3860`).
+fn ephemeral_common_as_container(ec: &EphemeralContainerCommon) -> Container {
+    Container {
+        name: ec.name.clone(),
+        image: ec.image.clone(),
+        command: ec.command.clone(),
+        args: ec.args.clone(),
+        working_dir: ec.working_dir.clone(),
+        ports: ec.ports.clone().unwrap_or_default(),
+        env_from: ec.env_from.clone(),
+        env: ec.env.clone(),
+        resources: ec.resources.clone(),
+        resize_policy: ec.resize_policy.clone().unwrap_or_default(),
+        restart_policy: ec.restart_policy.clone(),
+        restart_policy_rules: ec.restart_policy_rules.clone().unwrap_or_default(),
+        volume_mounts: ec.volume_mounts.clone(),
+        volume_devices: ec.volume_devices.clone(),
+        liveness_probe: ec.liveness_probe.clone(),
+        readiness_probe: ec.readiness_probe.clone(),
+        startup_probe: ec.startup_probe.clone(),
+        lifecycle: ec.lifecycle.clone(),
+        termination_message_path: ec.termination_message_path.clone(),
+        termination_message_policy: ec.termination_message_policy.clone(),
+        image_pull_policy: ec.image_pull_policy.clone(),
+        security_context: ec.security_context.clone(),
+        stdin: ec.stdin,
+        stdin_once: ec.stdin_once,
+        tty: ec.tty,
+    }
+}
+
+/// `validateEphemeralContainers` (`pkg/apis/core/validation/validation.go:3840-3920`).
+#[allow(clippy::too_many_arguments)]
+fn validate_ephemeral_containers(
+    ephemeral: &[EphemeralContainer],
+    regular: &[Container],
+    inits: &[Container],
+    vols: &ValidVolumes,
+    pod_claim_names: &BTreeSet<&str>,
+    pod_restart_policy: &str,
+    host_users: bool,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if ephemeral.is_empty() {
+        return errs;
+    }
+    let mut other_names: BTreeSet<&str> = BTreeSet::new();
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    for c in regular.iter().chain(inits) {
+        other_names.insert(c.name.as_str());
+        all_names.insert(c.name.as_str());
+    }
+    let disallowed_msg = "cannot be set for an Ephemeral Container";
+    for (i, ec) in ephemeral.iter().enumerate() {
+        let ip = path.index(i);
+        let common = &ec.ephemeral_container_common;
+        let ctr = ephemeral_common_as_container(common);
+        errs.append(validate_container_common(
+            &ctr,
+            vols,
+            pod_claim_names,
+            pod_restart_policy,
+            host_users,
+            opts,
+            &ip,
+        ));
+        // `validateContainerOnlyForPod` (`validation.go:3864,4565`).
+        if common.image.trim() != common.image {
+            errs.push(FieldError::invalid(
+                &ip.child("image"),
+                &common.image,
+                "must not have leading or trailing whitespace",
+            ));
+        }
+        // Ephemeral containers must have a name unique across all container types.
+        if all_names.contains(common.name.as_str()) {
+            errs.push(FieldError::duplicate(&ip.child("name"), &common.name));
+        } else {
+            all_names.insert(common.name.as_str());
+        }
+        // Target container must exist and be non-ephemeral (`validation.go:3874`).
+        if !ec.target_container_name.is_empty()
+            && !other_names.contains(ec.target_container_name.as_str())
+        {
+            errs.push(FieldError::not_found(
+                &ip.child("targetContainerName"),
+                &ec.target_container_name,
+            ));
+        }
+        // `allowedEphemeralContainerFields` (`validation.go:96-119,3881,3901-3920`):
+        // compares each forbidden field against its Go zero value (`nil` slice
+        // != `[]`, so explicitly empty `ports: []` / `resizePolicy: []` /
+        // `restartPolicyRules: []` / `resources.claims: []` are forbidden).
+        let disallowed = [
+            ("ports", common.ports.is_some()),
+            (
+                "resources",
+                common.resources != ResourceRequirements::default(),
+            ),
+            ("resizePolicy", common.resize_policy.is_some()),
+            ("restartPolicy", common.restart_policy.is_some()),
+            ("restartPolicyRules", common.restart_policy_rules.is_some()),
+            ("livenessProbe", common.liveness_probe.is_some()),
+            ("readinessProbe", common.readiness_probe.is_some()),
+            ("startupProbe", common.startup_probe.is_some()),
+            ("lifecycle", common.lifecycle.is_some()),
         ];
-        for (name, _) in set.iter().filter(|(_, present)| *present) {
-            errs.push(FieldError::forbidden(&ip.child(name), INIT_FORBIDDEN));
+        for (field, present) in disallowed {
+            if present {
+                errs.push(FieldError::forbidden(&ip.child(field), disallowed_msg));
+            }
+        }
+        // VolumeMount subpaths are disallowed (`validation.go:3886-3893`).
+        let vmp = ip.child("volumeMounts");
+        for (j, vm) in common.volume_mounts.iter().enumerate() {
+            let jp = vmp.index(j);
+            if !vm.sub_path.is_empty() {
+                errs.push(FieldError::forbidden(&jp.child("subPath"), disallowed_msg));
+            }
+            if !vm.sub_path_expr.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &jp.child("subPathExpr"),
+                    disallowed_msg,
+                ));
+            }
         }
     }
     errs
@@ -1738,17 +2687,19 @@ fn validate_container_resource_divisor(
     errs
 }
 
-/// `validateContainerResourceFieldSelector(fs, ..., volume=true)` with the
-/// downward-API huge-page prefixes: `containerName` is required, then
-/// `resource` (one of the container resource paths or a
-/// `requests.hugepages-` / `limits.hugepages-` prefix), then the divisor.
-fn validate_volume_resource_field_selector(
+/// `validateContainerResourceFieldSelector` (`pkg/apis/core/validation/validation.go:2965`)
+/// with the downward-API huge-page prefixes: when `volume` is `true`,
+/// `containerName` is required; then `resource` (one of the container resource
+/// paths or a `requests.hugepages-` / `limits.hugepages-` prefix); then the
+/// divisor.
+fn validate_container_resource_field_selector(
     fs: &ResourceFieldSelector,
     path: &FieldPath,
+    volume: bool,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
     let r = fs.resource.as_str();
-    if fs.container_name.is_empty() {
+    if volume && fs.container_name.is_empty() {
         errs.push(FieldError::required(&path.child("containerName"), ""));
     } else if r.is_empty() {
         errs.push(FieldError::required(&path.child("resource"), ""));
@@ -1766,9 +2717,8 @@ fn validate_volume_resource_field_selector(
     errs
 }
 
-/// `validateDownwardAPIVolumeFile` (errors are reported under the
-/// *source* path, not `items[i]`, like upstream). The `fieldRef`
-/// field-path expression itself is not checked.
+/// `validateDownwardAPIVolumeFile` (`pkg/apis/core/validation/validation.go:1126`;
+/// errors are reported under the *source* path, not `items[i]`, like upstream).
 fn validate_downward_api_file(f: &DownwardAPIVolumeFile, path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
     let pp = path.child("path");
@@ -1778,12 +2728,11 @@ fn validate_downward_api_file(f: &DownwardAPIVolumeFile, path: &FieldPath) -> Er
     errs.append(validate_local_non_reserved_path(&f.path, &pp));
     match (f.field_ref.as_deref(), f.resource_field_ref.as_deref()) {
         (Some(fr), rf) => {
-            let fp = path.child("fieldRef");
-            if fr.api_version.is_empty() {
-                errs.push(FieldError::required(&fp.child("apiVersion"), ""));
-            } else if fr.field_path.is_empty() {
-                errs.push(FieldError::required(&fp.child("fieldPath"), ""));
-            }
+            errs.append(validate_object_field_selector(
+                fr,
+                &VOLUME_DOWNWARD_API_FIELD_PATHS,
+                &path.child("fieldRef"),
+            ));
             if rf.is_some() {
                 errs.push(FieldError::invalid(
                     path,
@@ -1792,9 +2741,10 @@ fn validate_downward_api_file(f: &DownwardAPIVolumeFile, path: &FieldPath) -> Er
                 ));
             }
         }
-        (None, Some(rf)) => errs.append(validate_volume_resource_field_selector(
+        (None, Some(rf)) => errs.append(validate_container_resource_field_selector(
             rf,
             &path.child("resourceFieldRef"),
+            true,
         )),
         (None, None) => errs.push(FieldError::required(
             path,
@@ -2879,13 +3829,538 @@ fn validate_pod_spec_scalars(spec: &PodSpec, path: &FieldPath) -> ErrorList {
     errs
 }
 
+/// `supportedScheduleActions` (sorted, `pkg/apis/core/validation/validation.go:9169`).
+const SUPPORTED_SCHEDULE_ACTIONS: [&str; 2] = ["DoNotSchedule", "ScheduleAnyway"];
+/// `supportedPodTopologySpreadNodePolicies` (sorted, `pkg/apis/core/validation/validation.go:9276`).
+const SUPPORTED_NODE_INCLUSION_POLICIES: [&str; 2] = ["Honor", "Ignore"];
+
+/// `validateNodeInclusionPolicy` (`pkg/apis/core/validation/validation.go:9280`).
+fn validate_node_inclusion_policy(policy: Option<&str>, path: &FieldPath) -> ErrorList {
+    let Some(p) = policy else {
+        return ErrorList::new();
+    };
+    if !SUPPORTED_NODE_INCLUSION_POLICIES.contains(&p) {
+        return FieldError::not_supported(path, p, &SUPPORTED_NODE_INCLUSION_POLICIES).into();
+    }
+    ErrorList::new()
+}
+
+/// `validateLabelKeys` (`pkg/apis/core/validation/validation.go:9375`).
+fn validate_label_keys(
+    label_keys: &[String],
+    label_selector: Option<&LabelSelector>,
+    path: &FieldPath,
+) -> ErrorList {
+    if label_keys.is_empty() {
+        return ErrorList::new();
+    }
+    if label_selector.is_none() {
+        return FieldError::forbidden(path, "must not be specified when labelSelector is not set")
+            .into();
+    }
+    let mut errs = ErrorList::new();
+    for (i, key) in label_keys.iter().enumerate() {
+        errs.append(validate_label_name(key, &path.index(i)));
+    }
+    errs
+}
+
+/// `ValidateMatchLabelKeysAndMismatchLabelKeys` (`pkg/apis/core/validation/validation.go:9295`).
+/// Both `MatchLabelKeysInPodTopologySpread` and
+/// `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.37.3.
+fn validate_match_label_keys(
+    match_label_keys: &[String],
+    label_selector: Option<&LabelSelector>,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = validate_label_keys(
+        match_label_keys,
+        label_selector,
+        &path.child("matchLabelKeys"),
+    );
+    if let Some(sel) = label_selector {
+        let mut key_indices = BTreeMap::new();
+        for (i, key) in match_label_keys.iter().enumerate() {
+            key_indices.insert(key.as_str(), i);
+        }
+        let mut selector_keys = BTreeSet::new();
+        if let Some(ml) = sel.match_labels.as_ref() {
+            for key in ml.keys() {
+                selector_keys.insert(key.as_str());
+            }
+        }
+        for expr in &sel.match_expressions {
+            let key = expr.key.as_str();
+            if let Some(&i) = key_indices.get(key) {
+                if selector_keys.contains(key) {
+                    errs.push(FieldError::invalid(
+                        &path.index(i),
+                        key,
+                        "exists in both matchLabelKeys and labelSelector",
+                    ));
+                }
+            }
+            selector_keys.insert(key);
+        }
+    }
+    errs
+}
+
+/// `ValidateMatchLabelKeysInTopologySpread` (`pkg/apis/core/validation/validation.go:9344`):
+/// legacy validation used on update when the old pod/template violated
+/// preferred `ValidateMatchLabelKeysAndMismatchLabelKeys`.
+fn validate_match_label_keys_in_topology_spread(
+    match_label_keys: &[String],
+    label_selector: Option<&LabelSelector>,
+    path: &FieldPath,
+) -> ErrorList {
+    if match_label_keys.is_empty() {
+        return ErrorList::new();
+    }
+    let mut errs = ErrorList::new();
+    let mut selector_keys = BTreeSet::new();
+    if let Some(sel) = label_selector {
+        if let Some(ml) = sel.match_labels.as_ref() {
+            for key in ml.keys() {
+                selector_keys.insert(key.as_str());
+            }
+        }
+        for expr in &sel.match_expressions {
+            selector_keys.insert(expr.key.as_str());
+        }
+    } else {
+        errs.push(FieldError::forbidden(
+            path,
+            "must not be specified when labelSelector is not set",
+        ));
+    }
+    for (i, key) in match_label_keys.iter().enumerate() {
+        errs.append(validate_label_name(key, &path.index(i)));
+        if selector_keys.contains(key.as_str()) {
+            errs.push(FieldError::invalid(
+                &path.index(i),
+                key,
+                "exists in both matchLabelKeys and labelSelector",
+            ));
+        }
+    }
+    errs
+}
+
+/// `validateTopologySpreadConstraints` (`pkg/apis/core/validation/validation.go:9173`).
+fn validate_topology_spread_constraints(
+    constraints: &[TopologySpreadConstraint],
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    for (i, c) in constraints.iter().enumerate() {
+        let sp = path.index(i);
+        errs.append(validate_positive_field(
+            i64::from(c.max_skew),
+            &sp.child("maxSkew"),
+        ));
+        if c.topology_key.is_empty() {
+            errs.push(FieldError::required(
+                &sp.child("topologyKey"),
+                "can not be empty",
+            ));
+        }
+        if !SUPPORTED_SCHEDULE_ACTIONS.contains(&c.when_unsatisfiable.as_str()) {
+            errs.push(FieldError::not_supported(
+                &sp.child("whenUnsatisfiable"),
+                &c.when_unsatisfiable,
+                &SUPPORTED_SCHEDULE_ACTIONS,
+            ));
+        }
+        // `ValidateSpreadConstraintNotRepeat` (`validation.go:9265`).
+        if constraints
+            .get(i + 1..)
+            .unwrap_or_default()
+            .iter()
+            .any(|r| {
+                r.topology_key == c.topology_key && r.when_unsatisfiable == c.when_unsatisfiable
+            })
+        {
+            errs.push(FieldError::duplicate(
+                &sp.child("{topologyKey, whenUnsatisfiable}"),
+                format!("{{{}, {}}}", c.topology_key, c.when_unsatisfiable),
+            ));
+        }
+        // `validateMinDomains` (`validation.go:9234`).
+        if let Some(md) = c.min_domains {
+            let mp = sp.child("minDomains");
+            errs.append(validate_positive_field(i64::from(md), &mp));
+            if c.when_unsatisfiable != "DoNotSchedule" {
+                errs.push(FieldError::invalid(
+                    &mp,
+                    i64::from(md),
+                    format!(
+                        "can only use minDomains if whenUnsatisfiable=DoNotSchedule, not {}",
+                        c.when_unsatisfiable
+                    ),
+                ));
+            }
+        }
+        errs.append(validate_node_inclusion_policy(
+            c.node_affinity_policy.as_deref(),
+            &sp.child("nodeAffinityPolicy"),
+        ));
+        errs.append(validate_node_inclusion_policy(
+            c.node_taints_policy.as_deref(),
+            &sp.child("nodeTaintsPolicy"),
+        ));
+        // `validation.go:9202-9224`: `MatchLabelKeysInPodTopologySpread` and
+        // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are both beta/on in
+        // v1.37.3, so updates fall back to legacy validation only when the old
+        // pod/template failed preferred validation.
+        if opts.old_pod_violates_match_label_keys_validation {
+            errs.append(validate_match_label_keys_in_topology_spread(
+                &c.match_label_keys,
+                c.label_selector.as_deref(),
+                &sp.child("matchLabelKeys"),
+            ));
+        } else {
+            errs.append(validate_match_label_keys(
+                &c.match_label_keys,
+                c.label_selector.as_deref(),
+                &sp,
+            ));
+        }
+        if !opts.allow_invalid_topology_spread_constraint_label_selector {
+            errs.append(validate_label_selector(
+                c.label_selector.as_deref(),
+                &sp.child("labelSelector"),
+            ));
+        }
+    }
+    errs
+}
+
+/// Parses a dotted-quad IPv4 string allowing leading zeros in each decimal
+/// octet, returning the normalized 4 octets (`netutils.ParseIPSloppy` for IPv4).
+fn parse_sloppy_ipv4_octets(value: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut count = 0usize;
+    for part in value.split('.') {
+        let slot = octets.get_mut(count)?;
+        count += 1;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let stripped = part.trim_start_matches('0');
+        let norm = if stripped.is_empty() { "0" } else { stripped };
+        *slot = norm.parse::<u8>().ok()?;
+    }
+    (count == 4).then_some(octets)
+}
+
+/// Checks whether `value` parses as an IPv4 or IPv4-embedded IPv6 address once
+/// leading zeros are stripped from the dotted-quad IPv4 octets
+/// (`netutils.ParseIPSloppy`).
+fn is_sloppy_ip(value: &str) -> bool {
+    if !value.contains('.') {
+        return false;
+    }
+    match value.rsplit_once(':') {
+        None => parse_sloppy_ipv4_octets(value).is_some(),
+        Some((prefix, v4)) => {
+            let Some([a, b, c, d]) = parse_sloppy_ipv4_octets(v4) else {
+                return false;
+            };
+            let normalized = format!("{prefix}:{a}.{b}.{c}.{d}");
+            normalized.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+    }
+}
+
+/// `IsValidIPForLegacyField` (`pkg/apis/core/validation/validation.go:10040`,
+/// `staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:30-87`) with
+/// `StrictIPCIDRValidation` enabled (beta/on in v1.37.3).
+fn validate_ip_for_legacy_field(value: &str, path: &FieldPath) -> ErrorList {
+    use std::net::IpAddr;
+    match value.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
+            FieldError::invalid(path, value, "must not be an IPv4-mapped IPv6 address").into()
+        }
+        Ok(_) => ErrorList::new(),
+        Err(_) if is_sloppy_ip(value) => {
+            FieldError::invalid(path, value, "must not have leading 0s").into()
+        }
+        Err(_) => FieldError::invalid(
+            path,
+            value,
+            "must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)",
+        )
+        .into(),
+    }
+}
+
+/// `ValidateHostAliases` (`pkg/apis/core/validation/validation.go:4459`).
+fn validate_host_aliases(host_aliases: &[HostAlias], path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    for (i, ha) in host_aliases.iter().enumerate() {
+        let ip = path.index(i);
+        errs.append(validate_ip_for_legacy_field(&ha.ip, &ip.child("ip")));
+        let hp = ip.child("hostnames");
+        for (j, hostname) in ha.hostnames.iter().enumerate() {
+            errs.append(invalid_each(
+                &hp.index(j),
+                hostname,
+                is_dns1123_subdomain(hostname),
+            ));
+        }
+    }
+    errs
+}
+
+/// Visits every container's `securityContext` in `podshelper.VisitContainersWithPath`
+/// order (`initContainers`, `containers`, `ephemeralContainers`).
+fn visit_container_security_contexts(
+    spec: &PodSpec,
+    path: &FieldPath,
+    mut f: impl FnMut(Option<&SecurityContext>, FieldPath),
+) {
+    let init_p = path.child("initContainers");
+    for (i, c) in spec.init_containers.iter().enumerate() {
+        f(c.security_context.as_deref(), init_p.index(i));
+    }
+    let ctr_p = path.child("containers");
+    for (i, c) in spec.containers.iter().flatten().enumerate() {
+        f(c.security_context.as_deref(), ctr_p.index(i));
+    }
+    let eph_p = path.child("ephemeralContainers");
+    for (i, c) in spec.ephemeral_containers.iter().enumerate() {
+        f(
+            c.ephemeral_container_common.security_context.as_deref(),
+            eph_p.index(i),
+        );
+    }
+}
+
+/// `validOS` (sorted, `pkg/apis/core/validation/validation.go:125`).
+const VALID_OS: [&str; 2] = ["linux", "windows"];
+
+/// `validateOS` (`pkg/apis/core/validation/validation.go:9025`).
+fn validate_os(os: &PodOS, path: &FieldPath) -> ErrorList {
+    if os.name.is_empty() {
+        return FieldError::required(&path.child("name"), "").into();
+    }
+    if !VALID_OS.contains(&os.name.as_str()) {
+        return FieldError::not_supported(path, &os.name, &VALID_OS).into();
+    }
+    ErrorList::new()
+}
+
+/// `validateLinux` (`pkg/apis/core/validation/validation.go:5002`).
+fn validate_linux(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let msg = "windows options cannot be set for a linux pod";
+    if spec
+        .security_context
+        .as_deref()
+        .is_some_and(|sc| sc.windows_options.is_some())
+    {
+        errs.push(FieldError::forbidden(
+            &path.child("securityContext").child("windowsOptions"),
+            msg,
+        ));
+    }
+    visit_container_security_contexts(spec, path, |sc, c_path| {
+        if sc.is_some_and(|s| s.windows_options.is_some()) {
+            errs.push(FieldError::forbidden(
+                &c_path.child("securityContext").child("windowsOptions"),
+                msg,
+            ));
+        }
+    });
+    errs
+}
+
+/// `validateWindows` (`pkg/apis/core/validation/validation.go:5019`).
+fn validate_windows(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let msg = "cannot be set for a windows pod";
+    if let Some(sc) = spec.security_context.as_deref() {
+        let scp = path.child("securityContext");
+        let pod_fields = [
+            ("appArmorProfile", sc.app_armor_profile.is_some()),
+            ("seLinuxOptions", sc.se_linux_options.is_some()),
+            ("seccompProfile", sc.seccomp_profile.is_some()),
+            ("fsGroup", sc.fs_group.is_some()),
+            ("fsGroupChangePolicy", sc.fs_group_change_policy.is_some()),
+            ("sysctls", !sc.sysctls.is_empty()),
+            ("runAsUser", sc.run_as_user.is_some()),
+            ("runAsGroup", sc.run_as_group.is_some()),
+            // `validation.go:5048`: `securityContext.SupplementalGroups != nil`
+            // rejects present-but-empty `[]` as well as non-empty lists.
+            ("supplementalGroups", sc.supplemental_groups.is_some()),
+            (
+                "supplementalGroupsPolicy",
+                sc.supplemental_groups_policy.is_some(),
+            ),
+            ("seLinuxChangePolicy", sc.se_linux_change_policy.is_some()),
+        ];
+        for (field, present) in pod_fields {
+            if present {
+                errs.push(FieldError::forbidden(&scp.child(field), msg));
+            }
+        }
+    }
+    let spec_fields = [
+        ("hostUsers", spec.host_users.is_some()),
+        ("hostPID", spec.host_pid),
+        ("hostIPC", spec.host_ipc),
+        (
+            "shareProcessNamespace",
+            spec.share_process_namespace.is_some(),
+        ),
+    ];
+    for (field, present) in spec_fields {
+        if present {
+            errs.push(FieldError::forbidden(&path.child(field), msg));
+        }
+    }
+    visit_container_security_contexts(spec, path, |sc, c_path| {
+        let Some(sc) = sc else {
+            return;
+        };
+        let scp = c_path.child("securityContext");
+        let ctr_fields = [
+            ("appArmorProfile", sc.app_armor_profile.is_some()),
+            ("seLinuxOptions", sc.se_linux_options.is_some()),
+            ("seccompProfile", sc.seccomp_profile.is_some()),
+            ("capabilities", sc.capabilities.is_some()),
+            (
+                "readOnlyRootFilesystem",
+                sc.read_only_root_filesystem.is_some(),
+            ),
+            ("privileged", sc.privileged.is_some()),
+            (
+                "allowPrivilegeEscalation",
+                sc.allow_privilege_escalation.is_some(),
+            ),
+            ("procMount", sc.proc_mount.is_some()),
+            ("runAsUser", sc.run_as_user.is_some()),
+            ("runAsGroup", sc.run_as_group.is_some()),
+        ];
+        for (field, present) in ctr_fields {
+            if present {
+                errs.push(FieldError::forbidden(&scp.child(field), msg));
+            }
+        }
+    });
+    errs
+}
+
+/// `validateHostUsers` (`pkg/apis/core/validation/validation.go:4040`).
+/// Note upstream's exact field-path casing (`hostNetwork`, `HostPID`, `HostIPC`,
+/// `<container>.volumeDevices`).
+fn validate_host_users(spec: &PodSpec, opts: PodValidationOptions, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if spec.host_users != Some(false) {
+        return errs;
+    }
+    let msg = "when `hostUsers` is false";
+    if !opts.allow_user_namespaces_host_network_support && spec.host_network {
+        errs.push(FieldError::forbidden(&path.child("hostNetwork"), msg));
+    }
+    if spec.host_pid {
+        errs.push(FieldError::forbidden(&path.child("HostPID"), msg));
+    }
+    if spec.host_ipc {
+        errs.push(FieldError::forbidden(&path.child("HostIPC"), msg));
+    }
+    if !opts.allow_user_namespaces_with_volume_devices {
+        let init_p = path.child("initContainers");
+        for (i, c) in spec.init_containers.iter().enumerate() {
+            if !c.volume_devices.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &init_p.index(i).child("volumeDevices"),
+                    msg,
+                ));
+            }
+        }
+        let ctr_p = path.child("containers");
+        for (i, c) in spec.containers.iter().flatten().enumerate() {
+            if !c.volume_devices.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &ctr_p.index(i).child("volumeDevices"),
+                    msg,
+                ));
+            }
+        }
+        let eph_p = path.child("ephemeralContainers");
+        for (i, c) in spec.ephemeral_containers.iter().enumerate() {
+            if !c.ephemeral_container_common.volume_devices.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &eph_p.index(i).child("volumeDevices"),
+                    msg,
+                ));
+            }
+        }
+    }
+    errs
+}
+
+/// `validateFileKeyRefVolumes` (`pkg/apis/core/validation/validation.go:4082-4117`):
+/// every `env[*].valueFrom.fileKeyRef.volumeName` across `initContainers`,
+/// `containers`, and `ephemeralContainers` must name an existing `emptyDir`
+/// volume in `spec.volumes`.
+fn validate_file_key_ref_volumes(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut volume_sources: BTreeMap<&str, &VolumeSource> = BTreeMap::new();
+    for v in &spec.volumes {
+        volume_sources.insert(v.name.as_str(), &v.volume_source);
+    }
+    let mut check_envs = |env: &[EnvVar], c_path: FieldPath| {
+        let env_path = c_path.child("env");
+        for (j, e) in env.iter().enumerate() {
+            let Some(fkr) = e
+                .value_from
+                .as_deref()
+                .and_then(|v| v.file_key_ref.as_deref())
+            else {
+                continue;
+            };
+            let vol_path = env_path
+                .index(j)
+                .child("valueFrom")
+                .child("fileKeyRef")
+                .child("volumeName");
+            match volume_sources.get(fkr.volume_name.as_str()) {
+                None => errs.push(FieldError::not_found(&vol_path, &fkr.volume_name)),
+                Some(src) if src.empty_dir.is_none() => errs.push(FieldError::invalid(
+                    &vol_path,
+                    &fkr.volume_name,
+                    "referenced volume must be of type emptyDir",
+                )),
+                Some(_) => {}
+            }
+        }
+    };
+    let init_p = path.child("initContainers");
+    for (i, c) in spec.init_containers.iter().enumerate() {
+        check_envs(&c.env, init_p.index(i));
+    }
+    let ctr_p = path.child("containers");
+    for (i, c) in spec.containers.iter().flatten().enumerate() {
+        check_envs(&c.env, ctr_p.index(i));
+    }
+    let eph_p = path.child("ephemeralContainers");
+    for (i, c) in spec.ephemeral_containers.iter().enumerate() {
+        check_envs(&c.ephemeral_container_common.env, eph_p.index(i));
+    }
+    errs
+}
+
 /// `ValidatePodSpec` for a `Pod` ([`PodValidationOptions::POD`]).
 #[must_use]
 pub fn validate_pod_spec(spec: &PodSpec, path: &FieldPath) -> ErrorList {
     validate_pod_spec_with_options(spec, PodValidationOptions::POD, path)
 }
 
-/// `ValidatePodSpec(spec, path, opts)`.
+/// `ValidatePodSpec(spec, path, opts)` (`pkg/apis/core/validation/validation.go:4777`).
 #[must_use]
 pub fn validate_pod_spec_with_options(
     spec: &PodSpec,
@@ -2902,10 +4377,18 @@ pub fn validate_pod_spec_with_options(
     let host_users = spec.host_users.unwrap_or(true);
     let (vols, verrs) = validate_volumes(&spec.volumes, &path.child("volumes"));
     errs.append(verrs);
+    let pod_claim_names: BTreeSet<&str> = spec
+        .resource_claims
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
     let containers = spec.containers.as_deref().unwrap_or_default();
     errs.append(validate_containers_impl(
         containers,
         &vols,
+        &pod_claim_names,
+        &spec.restart_policy,
         host_users,
         opts,
         &path.child("containers"),
@@ -2914,9 +4397,22 @@ pub fn validate_pod_spec_with_options(
         &spec.init_containers,
         containers,
         &vols,
+        &pod_claim_names,
+        &spec.restart_policy,
         host_users,
         opts,
         &path.child("initContainers"),
+    ));
+    errs.append(validate_ephemeral_containers(
+        &spec.ephemeral_containers,
+        containers,
+        &spec.init_containers,
+        &vols,
+        &pod_claim_names,
+        &spec.restart_policy,
+        host_users,
+        opts,
+        &path.child("ephemeralContainers"),
     ));
     errs.append(validate_pod_resources(spec, opts, path));
     errs.append(validate_host_network(spec, opts, path));
@@ -2958,8 +4454,31 @@ pub fn validate_pod_spec_with_options(
         &path.child("dnsConfig"),
     ));
     errs.append(validate_gates(spec, path));
+    errs.append(validate_topology_spread_constraints(
+        &spec.topology_spread_constraints,
+        opts,
+        &path.child("topologySpreadConstraints"),
+    ));
     errs.append(validate_windows_host_process_pod(spec, path));
+    errs.append(validate_host_users(spec, opts, path));
     errs.append(validate_pod_spec_scalars(spec, path));
+    if !spec.host_aliases.is_empty() {
+        errs.append(validate_host_aliases(
+            &spec.host_aliases,
+            &path.child("hostAliases"),
+        ));
+    }
+    if let Some(os) = spec.os.as_deref() {
+        let os_errs = validate_os(os, &path.child("os"));
+        if !os_errs.is_empty() {
+            errs.append(os_errs);
+        } else if os.name == "linux" {
+            errs.append(validate_linux(spec, path));
+        } else if os.name == "windows" {
+            errs.append(validate_windows(spec, path));
+        }
+    }
+    errs.append(validate_file_key_ref_volumes(spec, path));
     errs
 }
 
@@ -3443,7 +4962,7 @@ fn munge_gated_scheduling_constraints(
     path: &FieldPath,
     errs: &mut ErrorList,
 ) {
-    if munged.node_selector != old.node_selector {
+    if !semantic_eq(&munged.node_selector, &old.node_selector) {
         errs.append(validate_node_selector_mutation(
             munged.node_selector.as_ref(),
             old.node_selector.as_ref(),
@@ -3538,15 +5057,165 @@ pub fn validate_pod_update(new: &Pod, old: &Pod) -> ErrorList {
         os,
         &sp.child("schedulingGates"),
     ));
-    if ns == os {
+    if semantic_eq(ns, os) {
         return errs;
     }
     let mut munged = munge_pod_spec(ns, os);
     if !os.scheduling_gates.is_empty() {
         munge_gated_scheduling_constraints(&mut munged, os, &sp, &mut errs);
     }
-    if munged != *os {
+    if !semantic_eq(&munged, os) {
         errs.push(FieldError::forbidden(&sp, POD_UPDATE_FORBIDDEN));
+    }
+    errs
+}
+
+/// Renders a unified-style line diff between `old_ec` and `new_ec` (mirroring
+/// upstream `diff.Diff(old, *new)` at `validation.go:6479`).
+fn format_ephemeral_container_diff(
+    old_ec: &EphemeralContainer,
+    new_ec: &EphemeralContainer,
+) -> String {
+    let old_text = format!("{old_ec:#?}");
+    let new_text = format!("{new_ec:#?}");
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    let (m, n) = (old_lines.len(), new_lines.len());
+    let stride = n + 1;
+    let mut dp = vec![0usize; (m + 1) * stride];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            let val = if old_lines.get(i) == new_lines.get(j) {
+                dp.get((i + 1) * stride + (j + 1)).copied().unwrap_or(0) + 1
+            } else {
+                let down = dp.get((i + 1) * stride + j).copied().unwrap_or(0);
+                let right = dp.get(i * stride + (j + 1)).copied().unwrap_or(0);
+                down.max(right)
+            };
+            if let Some(cell) = dp.get_mut(i * stride + j) {
+                *cell = val;
+            }
+        }
+    }
+
+    let mut ops: Vec<(char, &str)> = Vec::with_capacity(m + n);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if let (Some(&ol), Some(&nl)) = (old_lines.get(i), new_lines.get(j)) {
+            if ol == nl {
+                ops.push((' ', ol));
+                i += 1;
+                j += 1;
+                continue;
+            }
+        }
+        let down = dp.get((i + 1) * stride + j).copied().unwrap_or(0);
+        let right = dp.get(i * stride + (j + 1)).copied().unwrap_or(0);
+        if down >= right {
+            if let Some(&ol) = old_lines.get(i) {
+                ops.push(('-', ol));
+            }
+            i += 1;
+        } else {
+            if let Some(&nl) = new_lines.get(j) {
+                ops.push(('+', nl));
+            }
+            j += 1;
+        }
+    }
+    while let Some(&ol) = old_lines.get(i) {
+        ops.push(('-', ol));
+        i += 1;
+    }
+    while let Some(&nl) = new_lines.get(j) {
+        ops.push(('+', nl));
+        j += 1;
+    }
+
+    // Emit unified hunks with 3 lines of context around changed lines.
+    const CONTEXT: usize = 3;
+    let mut keep = vec![false; ops.len()];
+    for (idx, &(tag, _)) in ops.iter().enumerate() {
+        if tag != ' ' {
+            let lo = idx.saturating_sub(CONTEXT);
+            let hi = (idx + CONTEXT + 1).min(ops.len());
+            for slot in keep.get_mut(lo..hi).into_iter().flatten() {
+                *slot = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut in_hunk = false;
+    for (idx, &(tag, line)) in ops.iter().enumerate() {
+        if keep.get(idx).copied().unwrap_or(false) {
+            if !in_hunk {
+                out.push_str("@@\n");
+                in_hunk = true;
+            }
+            out.push(tag);
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            in_hunk = false;
+        }
+    }
+    out
+}
+
+/// `ValidatePodEphemeralContainersUpdate` (`pkg/apis/core/validation/validation.go:6454-6485`):
+/// validates metadata/spec/annotations of `new` (with update-compat options
+/// derived from `old`), rejects static (mirror) pods, and requires all existing
+/// `old.spec.ephemeralContainers` entries to remain present and unchanged.
+#[must_use]
+pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorList {
+    let mp = FieldPath::new("metadata");
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &mp);
+    errs.append(validate_pod_metadata_and_spec(
+        new,
+        PodValidationOptions::for_pod_update(old),
+    ));
+    errs.append(validate_pod_specific_annotation_updates(
+        new,
+        old,
+        &mp.child("annotations"),
+    ));
+    // Static pods do not support ephemeral containers (`validation.go:6462`).
+    if old
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(MIRROR_POD_ANNOTATION_KEY))
+    {
+        return FieldError::forbidden(
+            &FieldPath::new(""),
+            "static pods do not support ephemeral containers",
+        )
+        .into();
+    }
+    let mut new_index: BTreeMap<&str, &EphemeralContainer> = BTreeMap::new();
+    let spec_path = FieldPath::new("spec").child("ephemeralContainers");
+    for ec in &new.spec.ephemeral_containers {
+        new_index.insert(ec.ephemeral_container_common.name.as_str(), ec);
+    }
+    for old_ec in &old.spec.ephemeral_containers {
+        let name = old_ec.ephemeral_container_common.name.as_str();
+        match new_index.get(name) {
+            None => errs.push(FieldError::forbidden(
+                &spec_path,
+                format!("existing ephemeral containers {name:?} may not be removed\n"),
+            )),
+            Some(new_ec) if !semantic_eq(*new_ec, old_ec) => {
+                let spec_diff = format_ephemeral_container_diff(old_ec, new_ec);
+                errs.push(FieldError::forbidden(
+                    &spec_path,
+                    format!(
+                        "existing ephemeral containers {name:?} may not be changed\n{spec_diff}"
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
     }
     errs
 }
