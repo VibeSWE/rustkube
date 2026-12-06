@@ -61,6 +61,10 @@ RUSTKUBE_VERSION = {
 }
 UPSTREAM_VERSION = {**RUSTKUBE_VERSION, "gitCommit": "0123456789abcdef", "compiler": "gc", "goVersion": "go1.25.1"}
 FAKE_CSR = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBfake\n-----END CERTIFICATE REQUEST-----\n"
+# CPython < 3.13 `fcntl` lacks F_GET_SEALS / F_SEAL_*: stable Linux ABI values as fallbacks.
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_SEALS_NEED = (getattr(fcntl, "F_SEAL_WRITE", 0x8) | getattr(fcntl, "F_SEAL_SHRINK", 0x2)
+               | getattr(fcntl, "F_SEAL_GROW", 0x4) | getattr(fcntl, "F_SEAL_SEAL", 0x1))
 PLAIN_INFO = mod.KubeconfigInfo("https://127.0.0.1:1", "127.0.0.1", 1, None, None, None, "tok", True)
 
 
@@ -510,10 +514,14 @@ class FakeDeps:
         cfg: Any,
         versions: dict[str, Any],
         workdir: pathlib.Path,
+        *,
+        on_sealed: Callable[[Any], None] | None = None,
     ) -> tuple[pathlib.Path, dict[str, Any]]:
         run_bin = workdir / "bin" / "kube-state-metrics-run"
         run_bin.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(run_bin.parent, 0o700)
+        if on_sealed is not None:
+            on_sealed(run_bin)
         return run_bin, {"version": PIN["version"], "source": "fake", "path": str(run_bin)}
 
     def ksm_self_report(self, binary: pathlib.Path) -> dict[str, Any]:
@@ -1696,7 +1704,7 @@ class ProcessTeardown(TmpCase):
             f"import pathlib, sys; sys.path.insert(0, {str(TOOLS_DIR)!r})\n"
             "import test_kube_state_metrics as m\n"
             "class D(m.RealDeps):\n"
-            "    def ensure_ksm_binary(self, cfg, versions, workdir):\n"
+            "    def ensure_ksm_binary(self, cfg, versions, workdir, **_kw):\n"
             "        return pathlib.Path('/fake/ksm'), {'version': 'v2.20.0', 'source': 'fake'}\n"
             "    def ksm_self_report(self, binary):\n"
             "        res = ','.join(sorted(m.RESOURCES))\n"
@@ -2880,9 +2888,83 @@ class AstraR5(TmpCase):
         self.assertTrue(_k_r5_p2_sigterm_after_workdir_creation(mod))
 
 
+class AstraR6Blockers(TmpCase):
+    """Astra R6 P1 regressions (each also guarded by a mutant below)."""
+
+    # -- P1-1: sealing works on CPython 3.12 (no fcntl.F_ADD_SEALS / F_GET_SEALS / F_SEAL_*) --
+
+    def test_r6_p1_1_seals_without_fcntl_seal_constants(self) -> None:
+        self.assertTrue(_k_r6_p1_1_seals_without_fcntl_constants(mod))
+
+    # -- P1-2: a namespace never cascades onto another client's replacement object --------
+
+    def test_r6_p1_2_delete_phase_uid_replaced_preserves_the_namespace(self) -> None:
+        self.assertTrue(_k_r6_p1_2_delete_phase_uid_replaced_preserves_ns(mod))
+
+    def test_r6_p1_2_unconfirmed_child_delete_preserves_the_namespace(self) -> None:
+        self.assertTrue(_k_r6_p1_2_unconfirmed_child_preserves_ns(mod))
+
+    def test_r6_p1_2_malformed_child_uid_preserves_the_namespace(self) -> None:
+        self.assertTrue(_k_r6_p1_2_malformed_child_uid_preserves_ns(mod))
+
+    # -- P1-3: kubeconfig YAML syntax errors never echo the raw line ----------------------
+
+    def test_r6_p1_3_yaml_syntax_error_never_echoes_credentials(self) -> None:
+        self.assertTrue(_k_r6_p1_3_yaml_errors_never_echo_text(mod))
+
+    def test_r6_p1_3_cli_stderr_and_report_never_carry_credentials(self) -> None:
+        self.assertTrue(_k_r6_p1_3_cli_never_leaks(mod))
+
+    # -- P1-4: a closed stderr pipe never turns a successful exit into 120 ----------------
+
+    def test_r6_p1_4_broken_stderr_is_neutralized(self) -> None:
+        self.assertTrue(_k_r6_p1_4_broken_stderr_neutralized(mod))
+
+    def test_r6_p1_4_real_cli_with_closed_stderr_pipe_exits_0(self) -> None:
+        for flags in (["-B"], ["-B", "-O"], ["-B", "-OO"]):
+            with self.subTest(flags=flags):
+                base = self.tmp / f"wb{flags[-1].strip('-')}"
+                base.mkdir()
+                out = self.tmp / f"rep-{base.name}.json"
+                driver = (
+                    f"import sys; sys.path.insert(0, {str(TOOLS_DIR)!r})\n"
+                    "import test_unit as tu, test_kube_state_metrics as m\n"
+                    f"rc = m.main(['--kubeconfig', '/nonexistent/kc', '--report-out', {str(out)!r},\n"
+                    "             '--startup-timeout', '5', '--sync-timeout', '5', '--converge-timeout', '5'],\n"
+                    f"            tu.FakeDeps(tu.FakeApi(), {str(base)!r}))\n"
+                    "sys.exit(rc)\n"
+                )
+                r, w = os.pipe()
+                os.close(r)  # the reader is gone: every stderr write gets EPIPE
+                try:
+                    cp = subprocess.run([sys.executable, *flags, "-c", driver], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=w, timeout=120, check=False,
+                                        env={**os.environ, "TMPDIR": str(self.tmp)})
+                finally:
+                    os.close(w)
+                self.assertEqual(cp.returncode, 0)  # NOT 120 (CPython's failed exit-time stderr flush)
+                rep = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(rep["verdict"], "prep-pass")
+
+    # -- P1-5: binary acquisition is cancellable; only seal + registration is deferred ----
+
+    def test_r6_p1_5_signal_during_acquisition_cancels_promptly(self) -> None:
+        self.assertTrue(_k_r6_p1_5_acquisition_cancellable(mod))
+
+    def test_r6_p1_5_signal_during_seal_is_deferred_and_fd_never_leaks(self) -> None:
+        self.assertTrue(_k_r6_p1_5_seal_deferred_no_leak(mod))
+
+    def test_r6_p1_5_real_deps_registers_the_memfd_before_raising(self) -> None:
+        self.assertTrue(_k_r6_p1_5_real_deps_registers(mod))
+
+
 # ---------------------------------------------------------------------------
 # Mutation checks: every mutant of the harness must be caught
 # ---------------------------------------------------------------------------
+
+
+class StaleMutationAnchor(RuntimeError):
+    """A mutant's anchor no longer matches the harness source exactly once (never counts as a kill)."""
 
 
 def load_variant(name: str, replacements: tuple[tuple[str, str], ...] = ()) -> types.ModuleType:
@@ -2890,7 +2972,7 @@ def load_variant(name: str, replacements: tuple[tuple[str, str], ...] = ()) -> t
     for old, new in replacements:
         count = src.count(old)
         if count != 1:
-            raise RuntimeError(f"mutation anchor {old!r} occurs {count} times")
+            raise StaleMutationAnchor(f"mutation anchor {old!r} occurs {count} times")
         src = src.replace(old, new)
     module = types.ModuleType(name)
     module.__file__ = str(MOD_PATH)
@@ -2900,6 +2982,7 @@ def load_variant(name: str, replacements: tuple[tuple[str, str], ...] = ()) -> t
     except BaseException:
         sys.modules.pop(name, None)
         raise
+    module._rk_variant_src = src  # type: ignore[attr-defined]  # killers that must re-import it
     return module
 
 
@@ -4288,8 +4371,8 @@ def _k_r4_p1_5_memfd_sealed_against_rewrite(m: types.ModuleType) -> bool:
     pf = m.materialize_pinned_kubeconfig(PLAIN_INFO)
     try:
         want = os.pread(pf.fd, 1 << 20, 0)
-        need = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
-        seals = fcntl.fcntl(pf.fd, fcntl.F_GET_SEALS)
+        need = _SEALS_NEED
+        seals = fcntl.fcntl(pf.fd, _F_GET_SEALS)
         refused = _rewrites_refused(pf.fd, pf.proc_path(), len(want))
         pf.verify()
         return (seals & need == need and refused and os.pread(pf.fd, 1 << 20, 0) == want
@@ -4805,8 +4888,8 @@ def _k_r5_p1_6_seal_checks_digest(m: types.ModuleType) -> bool:
             pass
         exe = _seal_fake(m, binp)
         try:
-            need = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
-            return (fcntl.fcntl(exe.fd, fcntl.F_GET_SEALS) & need == need
+            need = _SEALS_NEED
+            return (fcntl.fcntl(exe.fd, _F_GET_SEALS) & need == need
                     and _rewrites_refused(exe.fd, exe.proc_path(), exe.size)
                     and os.readlink(exe.proc_path()).startswith("/memfd:" + m.KSM_EXEC_MEMFD_NAME))
         finally:
@@ -5062,7 +5145,10 @@ def _k_r5_p1_9_retraction_before_diagnostics(m: types.ModuleType) -> bool:
             real_fsync(fd)
 
         broken = _BrokenStderr(out)
+        # Keep stderr broken for EVERY diagnostic (no R6 /dev/null swap) so each write records
+        # what the report showed at that moment: the strictest ordering check.
         with mock.patch.object(os, "replace", replace), mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(m, "_neutralize_stderr", lambda: None), \
                 contextlib.redirect_stderr(broken):  # type: ignore[type-var]
             try:
                 rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
@@ -5143,6 +5229,318 @@ def _k_r5_p2_sigterm_after_workdir_creation(m: types.ModuleType) -> bool:
             and list(base.iterdir()) == [] and rm.get("removed") is True and rm.get("note") != "never created"
             and str(rm.get("path", "")).startswith(str(base))
         )
+
+
+# Astra R6 P1-1..P1-5 killers
+
+_R6_SEAL_ATTRS = ("F_ADD_SEALS", "F_GET_SEALS", "F_SEAL_SEAL", "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_WRITE")
+
+
+@contextlib.contextmanager
+def _fcntl_like_py312() -> Any:
+    """Temporarily strip the seal constants CPython 3.12's `fcntl` does not export."""
+    saved = {a: getattr(fcntl, a) for a in _R6_SEAL_ATTRS if hasattr(fcntl, a)}
+    for a in saved:
+        delattr(fcntl, a)
+    try:
+        yield
+    finally:
+        for a, v in saved.items():
+            setattr(fcntl, a, v)
+
+
+def _k_r6_p1_1_seals_without_fcntl_constants(m: types.ModuleType) -> bool:
+    """Re-import `m`'s source with no fcntl seal constants (CPython 3.12): both memfds still seal + verify."""
+    src = getattr(m, "_rk_variant_src", None) or MOD_PATH.read_text(encoding="utf-8")
+    name = f"ksm_r6_py312_{id(m)}"
+    with _fcntl_like_py312():
+        if hasattr(fcntl, "F_ADD_SEALS"):
+            return False
+        variant = types.ModuleType(name)
+        variant.__file__ = str(MOD_PATH)
+        sys.modules[name] = variant
+        try:
+            exec(compile(src, str(MOD_PATH), "exec"), variant.__dict__)  # noqa: S102 - our own source
+            pf = variant.materialize_pinned_kubeconfig(PLAIN_INFO)
+            try:
+                pf.verify()
+                kc_ok = fcntl.fcntl(pf.fd, 1034) & _SEALS_NEED == _SEALS_NEED
+            finally:
+                pf.close()
+            with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+                binp, sha = _r6_fake_bin(pathlib.Path(d))
+                exe = variant.seal_verified_executable(binp, sha)
+                try:
+                    exe.verify()
+                    exe_ok = fcntl.fcntl(exe.fd, 1034) & _SEALS_NEED == _SEALS_NEED
+                finally:
+                    exe.close()
+        except (AttributeError, OSError, variant.__dict__.get("GateError", RuntimeError)):
+            return False  # what CPython 3.12 hit: missing fcntl constant / sealing refused
+        finally:
+            sys.modules.pop(name, None)
+    return kc_ok and exe_ok
+
+
+def _r6_ns_api(child_uid: str) -> tuple["FakeApi", dict[str, Any]]:
+    api = FakeApi()
+    ns_obj = api._put(("namespaces", None, "ksm-ns"), {"metadata": {"name": "ksm-ns"}})
+    api._put(("configmaps", "ksm-ns", "cm"), {"metadata": {"name": "cm", "uid": child_uid}})
+    return api, ns_obj
+
+
+def _k_r6_p1_2_delete_phase_uid_replaced_preserves_ns(m: types.ModuleType) -> bool:
+    """Delete phase sees `uid_replaced`: the namespace is preserved BEFORE untracking, so teardown never cascades."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        api, ns_obj = _r6_ns_api("foreign-uid")  # another client recreated our ConfigMap
+        st = m.RunState(api=api, owned=False)
+        st.created = [m.CreatedObject("namespaces", "ksm-ns", None, ns_obj["metadata"]["uid"]),
+                      m.CreatedObject("configmaps", "cm", "ksm-ns", "our-uid")]
+        deps = FakeDeps(api, d, harness=m)
+        m._delete(api, deps, fast_cfg(owned=False), st, m.SeedObject("configmaps", "cm", "ksm-ns", {}))
+        untracked = [c.resource for c in st.created] == ["namespaces"]
+        preserved = "ksm-ns" in st.preserved_namespaces
+        out = m.teardown(fast_cfg(owned=False), deps, st)
+        steps = {s["name"]: s for s in out["steps"]}
+        return (
+            untracked and preserved and not out["ok"]
+            and steps["delete namespaces/ksm-ns"].get("preserved") is True
+            and ("configmaps", "ksm-ns", "cm") in api.store and ("namespaces", None, "ksm-ns") in api.store
+            and ("DELETE", "/api/v1/namespaces/ksm-ns") not in api.calls
+        )
+
+
+def _k_r6_p1_2_unconfirmed_child_preserves_ns(m: types.ModuleType) -> bool:
+    """Teardown cannot confirm a namespaced child's deletion (409 forever / transport error): no namespace DELETE."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        results = []
+        for mode in ("409", "error"):
+            api, ns_obj = _r6_ns_api("our-uid")
+            if mode == "409":
+                api.delete_409_same_uid_count = {"configmaps": 10 ** 6}
+            else:
+                def hook(method: str, path: str, _b: Any, _a: Any) -> None:
+                    if method == "DELETE" and "/configmaps/" in path:
+                        raise ConnectionResetError("injected: delete outcome unknown")
+                api.on_before_request = hook
+            st = m.RunState(api=api, owned=False)
+            st.created = [m.CreatedObject("namespaces", "ksm-ns", None, ns_obj["metadata"]["uid"]),
+                          m.CreatedObject("configmaps", "cm", "ksm-ns", "our-uid")]
+            out = m.teardown(fast_cfg(owned=False), FakeDeps(api, d, harness=m), st)
+            steps = {s["name"]: s for s in out["steps"]}
+            results.append(
+                not out["ok"] and steps["delete configmaps/cm"]["ok"] is False
+                and steps["delete namespaces/ksm-ns"].get("preserved") is True
+                and ("namespaces", None, "ksm-ns") in api.store
+                and ("DELETE", "/api/v1/namespaces/ksm-ns") not in api.calls
+                and out.get("preserved_namespaces", [{}])[0].get("namespace") == "ksm-ns"
+            )
+        return all(results)
+
+
+class _R6MalformedChildApi:
+    """FakeApi whose GET of the namespaced child answers a malformed metadata.uid (ownership unknown)."""
+
+    def __init__(self, inner: "FakeApi") -> None:
+        self.inner = inner
+        self.calls = inner.calls
+
+    def request(self, method: str, path: str, body: Any = None, **kw: Any) -> tuple[int, Any]:
+        if method == "GET" and path.endswith("/configmaps/cm"):
+            self.inner.calls.append((method, path))
+            return 200, {"metadata": {"name": "cm", "uid": 12345}}
+        if method == "DELETE" and path.endswith("/configmaps/cm"):
+            self.inner.calls.append((method, path))
+            return 200, {}
+        return self.inner.request(method, path, body, **kw)
+
+
+def _k_r6_p1_2_malformed_child_uid_preserves_ns(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        inner, ns_obj = _r6_ns_api("our-uid")
+        api = _R6MalformedChildApi(inner)
+        st = m.RunState(api=api, owned=False)
+        st.created = [m.CreatedObject("namespaces", "ksm-ns", None, ns_obj["metadata"]["uid"]),
+                      m.CreatedObject("configmaps", "cm", "ksm-ns", "our-uid")]
+        out = m.teardown(fast_cfg(owned=False), FakeDeps(inner, d, harness=m), st)
+        steps = {s["name"]: s for s in out["steps"]}
+        return (
+            not out["ok"] and steps["delete configmaps/cm"].get("protocol_error") is True
+            and steps["delete namespaces/ksm-ns"].get("preserved") is True
+            and ("namespaces", None, "ksm-ns") in inner.store
+            and ("DELETE", "/api/v1/namespaces/ksm-ns") not in inner.calls
+        )
+
+
+_R6_SECRET = "supersecret"
+_R6_LEAKY_LINES = (
+    f"    server:https://user:{_R6_SECRET}@host\n",              # missing space after `server:`
+    f"    server: https://h\n    token: a: {_R6_SECRET}\n",       # nested value
+    f"    server: https://h\n    token: 'x' {_R6_SECRET}\n",      # text after a quoted scalar
+    f"    server: [https://user:{_R6_SECRET}@host]\n",           # flow collection
+    f"    server: https://h\n    {_R6_SECRET} : x\n",            # whitespace before ':'
+    f"    server: https://h\n    &{_R6_SECRET}: x\n",            # unsupported mapping key
+    f"    server: https://h\n    {_R6_SECRET}: a\n    {_R6_SECRET}: b\n",  # duplicate key
+)
+
+
+def _k_r6_p1_3_yaml_errors_never_echo_text(m: types.ModuleType) -> bool:
+    for cluster in _R6_LEAKY_LINES:
+        try:
+            m.parse_kubeconfig_text(kc_doc(cluster=cluster), pathlib.Path("."))
+            return False
+        except m.GateError as exc:
+            if _R6_SECRET in str(exc) or "user:" in str(exc) or "kubeconfig line" not in str(exc):
+                return False
+    return True
+
+
+def _k_r6_p1_3_cli_never_leaks(m: types.ModuleType) -> bool:
+    """`server:https://user:supersecret@host`: the CLI's stderr and JSON report never carry the secret."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        kc = pathlib.Path(d) / "kubeconfig"
+        kc.write_text(kc_doc(cluster=f"    server:https://user:{_R6_SECRET}@host\n"), encoding="utf-8")
+        out = pathlib.Path(d) / "rep.json"
+
+        class D(FakeDeps):
+            def connect(self, kubeconfig: pathlib.Path, workdir: Any, cfg: Any) -> Any:
+                return m.RealDeps.connect(self, kubeconfig, workdir, cfg)  # type: ignore[arg-type]
+
+        err = io.StringIO()
+        with _noop_sigterm(), contextlib.redirect_stderr(err):
+            rc = m.main(["--kubeconfig", str(kc), "--report-out", str(out), "--startup-timeout", "5",
+                         "--sync-timeout", "5", "--converge-timeout", "5"], D(FakeApi(), d, harness=m))
+        text = out.read_text(encoding="utf-8")
+        rep = json.loads(text)
+        return (
+            rc != 0 and rep["verdict"] == "error" and "kubeconfig line" in err.getvalue()
+            and _R6_SECRET not in err.getvalue() and _R6_SECRET not in text
+        )
+
+
+def _k_r6_p1_4_broken_stderr_neutralized(m: types.ModuleType) -> bool:
+    """After an EPIPE in `log()`, the stuck bytes flush harmlessly (fd -> /dev/null) and sys.stderr is swapped."""
+    r, w = os.pipe()
+    os.close(r)
+    broken = io.TextIOWrapper(io.BufferedWriter(io.FileIO(w, "w", closefd=True)), encoding="utf-8")
+    replacement: Any = None
+    try:
+        with contextlib.redirect_stderr(broken):
+            m.log("diagnostic that hits a closed pipe")
+            replacement = sys.stderr
+            m.log("second line: must not raise either")
+        try:
+            broken.flush()  # what CPython's exit-time flush does: must now succeed
+            flushed = True
+        except OSError:
+            flushed = False
+        return flushed and replacement is not broken and replacement is not None
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            broken.close()
+        if replacement is not None and replacement is not broken:
+            with contextlib.suppress(OSError, ValueError):
+                replacement.close()
+
+
+def _exec_memfds() -> int:
+    n = 0
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            if os.readlink(f"/proc/self/fd/{fd}").startswith("/memfd:" + mod.KSM_EXEC_MEMFD_NAME):
+                n += 1
+    return n
+
+
+def _k_r6_p1_5_acquisition_cancellable(m: types.ModuleType) -> bool:
+    """SIGTERM while the binary is being acquired raises THERE (not after the pull / copy / hash)."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        base = pathlib.Path(d) / "wb"
+        base.mkdir()
+        progress: list[str] = []
+
+        class D(FakeDeps):
+            def ensure_ksm_binary(self, cfg: Any, versions: Any, workdir: Any, **kw: Any) -> Any:
+                progress.append("pull started")
+                os.kill(os.getpid(), signal.SIGTERM)
+                progress.append("pull continued after SIGTERM")  # a deferred signal lets this run
+                return super().ensure_ksm_binary(cfg, versions, workdir, **kw)
+
+        rc, rep = _run_main(m, d, D(FakeApi(), str(base), harness=m))
+        return (
+            progress == ["pull started"] and rep is not None and rc == 128 + signal.SIGTERM
+            and rep.get("interrupted") is True and rep["interrupted_signals"][0]["during"] == "run"
+            and list(base.iterdir()) == []
+        )
+
+
+def _r6_fake_bin(tmp: pathlib.Path) -> tuple[pathlib.Path, str]:
+    binp = tmp / "kube-state-metrics"
+    binp.write_bytes(b"#!/bin/true\n")
+    return binp, hashlib.sha256(binp.read_bytes()).hexdigest()
+
+
+@contextlib.contextmanager
+def _sigterm_inside_seal(m: types.ModuleType) -> Any:
+    """SIGTERM delivered right after the exec memfd exists (mid seal step)."""
+    real = m._sealed_memfd
+
+    def sealed_memfd(name: str, data: bytes, **kw: Any) -> int:
+        fd = real(name, data, **kw)
+        if name == m.KSM_EXEC_MEMFD_NAME:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return fd
+
+    with mock.patch.object(m, "_sealed_memfd", sealed_memfd):
+        yield
+
+
+def _k_r6_p1_5_seal_deferred_no_leak(m: types.ModuleType) -> bool:
+    """SIGTERM mid-seal: deferred to the end of the step; registered FD survives, unregistered one is closed."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        binp, sha = _r6_fake_bin(pathlib.Path(d))
+        before = _exec_memfds()
+        got: list[str] = []
+        registered: list[Any] = []
+        for hook in (None, registered.append):
+            with m._install_signal_handlers(), _sigterm_inside_seal(m):
+                try:
+                    with m._cancellable():
+                        m.seal_verified_executable(binp, sha, on_sealed=hook)
+                        got.append("returned")
+                except m.InterruptedBySignal:
+                    got.append("raised")
+            got.append(f"memfds+{_exec_memfds() - before}")
+        ok_reg = len(registered) == 1 and isinstance(registered[0], m.SealedExecutable) and registered[0].fd >= 0
+        for s in registered:
+            s.close()
+        return got == ["raised", "memfds+0", "raised", "memfds+1"] and ok_reg and _exec_memfds() == before
+
+
+def _k_r6_p1_5_real_deps_registers(m: types.ModuleType) -> bool:
+    """RealDeps: SIGTERM mid-seal -> the memfd is in teardown state (via on_sealed) before the signal is raised."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        binp, sha = _r6_fake_bin(tmp)
+        plat = m.host_platform()
+        pin = {**PIN, "platforms": {plat: {"binary_sha256": sha}}}
+        cfg = fast_cfg(owned=False, ksm_bin=str(binp), cache_dir=str(tmp / "cache"), offline=True)
+        wd = tmp / "wd"
+        wd.mkdir()
+        st = m.RunState()
+        raised = False
+        before = _exec_memfds()
+        with m._install_signal_handlers(), _sigterm_inside_seal(m):
+            try:
+                with m._cancellable():
+                    m.RealDeps().ensure_ksm_binary(cfg, {**VERSIONS, "kube-state-metrics": pin}, wd,
+                                                   on_sealed=lambda s: setattr(st, "ksm_executable", s))
+            except m.InterruptedBySignal:
+                raised = True
+        held = isinstance(st.ksm_executable, m.SealedExecutable) and _exec_memfds() == before + 1
+        if isinstance(st.ksm_executable, m.SealedMemfd):
+            st.ksm_executable.close()
+        return raised and held and _exec_memfds() == before
 
 
 MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleType], bool]], ...] = (
@@ -5626,7 +6024,7 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("                cp = subprocess.run([binary.proc_path(), *args],", "                cp = subprocess.run([binary.source, *args],"),),
      _k_r5_p1_6_real_deps_seal_and_self_report),
     ("R5 P1-6e: RealDeps hands out the unsealed path",
-     (("        sealed = seal_verified_executable(path, info[\"sha256\"])\n        return sealed, {**info, \"exec\": sealed.describe()}",
+     (("        sealed = seal_verified_executable(path, info[\"sha256\"], on_sealed=on_sealed)\n        return sealed, {**info, \"exec\": sealed.describe()}",
        "        return path, {**info, \"exec\": str(path)}"),),
      _k_r5_p1_6_real_deps_seal_and_self_report),
     ("R5 P1-6f: exec memfd not closed by teardown",
@@ -5662,7 +6060,7 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        "        failure: ReportPublicationError | None = None\n"),),
      _k_r5_p1_9_retraction_before_diagnostics),
     ("R5 P1-9b: diagnostic stderr write can raise",
-     (("    try:\n        print(f\"[{NODE_ID}] {msg}\", file=sys.stderr, flush=True)\n    except (OSError, ValueError, AttributeError):\n        pass",
+     (("    try:\n        print(f\"[{NODE_ID}] {msg}\", file=sys.stderr, flush=True)\n    except (OSError, ValueError, AttributeError):\n        _neutralize_stderr()",
        "    print(f\"[{NODE_ID}] {msg}\", file=sys.stderr, flush=True)"),),
      _k_r5_p1_9_retraction_before_diagnostics),
     ("R5 P1-10a: parent of a newly created report dir not fsynced",
@@ -5675,6 +6073,62 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("    with _defer_signals():\n        state.workdir_pin = deps.make_workdir(cfg)",
        "    if True:\n        state.workdir_pin = deps.make_workdir(cfg)"),),
      _k_r5_p2_sigterm_after_workdir_creation),
+    ("R6 P1-1a: F_ADD_SEALS without a 3.12 fallback",
+     (("_F_ADD_SEALS = getattr(fcntl, \"F_ADD_SEALS\", 1033)", "_F_ADD_SEALS = fcntl.F_ADD_SEALS"),),
+     _k_r6_p1_1_seals_without_fcntl_constants),
+    ("R6 P1-1b: F_GET_SEALS without a 3.12 fallback",
+     (("_F_GET_SEALS = getattr(fcntl, \"F_GET_SEALS\", 1034)", "_F_GET_SEALS = fcntl.F_GET_SEALS"),),
+     _k_r6_p1_1_seals_without_fcntl_constants),
+    ("R6 P1-1c: sealing refused when fcntl lacks F_ADD_SEALS",
+     (("    if memfd_create is None:\n", "    if memfd_create is None or not hasattr(fcntl, \"F_ADD_SEALS\"):\n"),),
+     _k_r6_p1_1_seals_without_fcntl_constants),
+    ("R6 P1-2a: delete phase untracks a replaced UID without preserving the namespace",
+     (("    if rec.namespace is not None and res.get(\"confirmed\") == \"uid_replaced\":\n        # Another client",
+       "    if False:\n        # Another client"),),
+     _k_r6_p1_2_delete_phase_uid_replaced_preserves_ns),
+    ("R6 P1-2b: teardown deletes the namespace after an unconfirmed child delete",
+     (("            elif rec.namespace is not None and not res.get(\"ok\"):", "            elif False:"),),
+     _k_r6_p1_2_unconfirmed_child_preserves_ns),
+    ("R6 P1-2c: malformed child UID does not preserve the namespace",
+     (("            elif rec.namespace is not None and not res.get(\"ok\"):",
+       "            elif rec.namespace is not None and not res.get(\"ok\") and not res.get(\"protocol_error\"):"),),
+     _k_r6_p1_2_malformed_child_uid_preserves_ns),
+    ("R6 P1-3a: `not a key: value` error echoes the raw line",
+     (("raise _yaml_error(lineno, \"not a `key: value` line\")",
+       "raise _yaml_error(lineno, f\"not a `key: value` line: {body!r}\")"),),
+     _k_r6_p1_3_cli_never_leaks),
+    ("R6 P1-3b: nested-value error echoes the scalar",
+     (("raise _yaml_error(lineno, \"unsupported nested value\")",
+       "raise _yaml_error(lineno, f\"unsupported nested value {plain!r}\")"),),
+     _k_r6_p1_3_yaml_errors_never_echo_text),
+    ("R6 P1-3c: duplicate-key error echoes the key",
+     (("raise _yaml_error(tok.lineno, \"duplicate mapping key\")",
+       "raise _yaml_error(tok.lineno, f\"duplicate key {key!r}\")"),),
+     _k_r6_p1_3_yaml_errors_never_echo_text),
+    ("R6 P1-4a: broken stderr left in place (exit-time flush fails -> 120)",
+     (("        _neutralize_stderr()\n", "        pass\n"),),
+     _k_r6_p1_4_broken_stderr_neutralized),
+    ("R6 P1-4b: broken stderr fd not redirected to /dev/null",
+     (("            os.dup2(devnull, fd)\n", "            pass\n"),),
+     _k_r6_p1_4_broken_stderr_neutralized),
+    ("R6 P1-4c: sys.stderr not swapped after a broken write",
+     (("        sys.stderr = open(os.devnull, \"w\", encoding=\"utf-8\")", "        open(os.devnull, \"w\", encoding=\"utf-8\").close()"),),
+     _k_r6_p1_4_broken_stderr_neutralized),
+    ("R6 P1-5a: binary acquisition deferred again",
+     (("        binary, ksm_info = deps.ensure_ksm_binary(\n",
+       "        with _defer_signals():\n          binary, ksm_info = deps.ensure_ksm_binary(\n"),),
+     _k_r6_p1_5_acquisition_cancellable),
+    ("R6 P1-5b: exec memfd creation + registration not deferred",
+     (("        with _defer_signals():\n            fd = _sealed_memfd(KSM_EXEC_MEMFD_NAME",
+       "        if True:\n            fd = _sealed_memfd(KSM_EXEC_MEMFD_NAME"),),
+     _k_r6_p1_5_seal_deferred_no_leak),
+    ("R6 P1-5c: unregistered exec memfd leaked on cancellation",
+     (("        if fd >= 0 and not registered:\n            os.close(fd)\n", "        if False:\n            pass\n"),),
+     _k_r6_p1_5_seal_deferred_no_leak),
+    ("R6 P1-5d: RealDeps never registers the memfd before the deferred signal",
+     (("        sealed = seal_verified_executable(path, info[\"sha256\"], on_sealed=on_sealed)",
+       "        sealed = seal_verified_executable(path, info[\"sha256\"])"),),
+     _k_r6_p1_5_real_deps_registers),
 )
 
 
@@ -5696,11 +6150,17 @@ class MutationChecks(unittest.TestCase):
             with self.subTest(mutant=name):
                 mname = f"ksm_mutant_{i}"
                 try:
-                    mutant = load_variant(mname, repl)
                     try:
-                        killed = not killer(mutant)
-                    except Exception:  # noqa: BLE001 - a crash also counts as detection
+                        mutant = load_variant(mname, repl)
+                    except StaleMutationAnchor:
+                        raise
+                    except Exception:  # noqa: BLE001 - mutant cannot even import here (e.g. CPython 3.12 fcntl)
                         killed = True
+                    else:
+                        try:
+                            killed = not killer(mutant)
+                        except Exception:  # noqa: BLE001 - a crash also counts as detection
+                            killed = True
                 finally:
                     sys.modules.pop(mname, None)
                 if not killed:

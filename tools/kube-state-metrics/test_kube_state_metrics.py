@@ -184,6 +184,10 @@ KSM_KUBECONFIG_MEMFD_NAME = "rk-ksm-kubeconfig"
 # Anonymous sealed exec memfd holding the verified stock KSM binary (both launches exec it).
 KSM_EXEC_MEMFD_NAME = "rk-ksm-bin"
 _MFD_EXEC = 0x10
+# `fcntl.F_ADD_SEALS` / `F_GET_SEALS` / `F_SEAL_*` only exist on CPython >= 3.13: fall back to the
+# stable Linux ABI values (F_LINUX_SPECIFIC_BASE 1024 + 9 / + 10) so 3.12 seals exactly the same way.
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _MEMFD_REQUIRED_SEALS = (
     getattr(fcntl, "F_SEAL_WRITE", 0x8) | getattr(fcntl, "F_SEAL_SHRINK", 0x2)
     | getattr(fcntl, "F_SEAL_GROW", 0x4) | getattr(fcntl, "F_SEAL_SEAL", 0x1)
@@ -293,6 +297,34 @@ def log(msg: str) -> None:
     try:
         print(f"[{NODE_ID}] {msg}", file=sys.stderr, flush=True)
     except (OSError, ValueError, AttributeError):
+        _neutralize_stderr()
+
+
+def _neutralize_stderr() -> None:
+    """Point a broken stderr at /dev/null so CPython's exit-time flush cannot turn exit 0 into 120.
+
+    The failed write leaves its bytes in the stream's buffer; `dup2(/dev/null, fd)` lets that
+    final flush succeed harmlessly, and `sys.stderr` is swapped for a /dev/null stream.
+    """
+    broken = sys.stderr
+    try:
+        fd = broken.fileno()
+    except (OSError, ValueError, AttributeError):
+        fd = -1
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        if fd >= 0:
+            os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull)
+    try:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - lives until exit
+    except OSError:
         pass
 
 
@@ -1535,6 +1567,11 @@ class _YamlTok:
 
 
 def _yaml_error(lineno: int, msg: str) -> GateError:
+    """Line number + a FIXED syntax category only: never the raw line / scalar / key text.
+
+    An offending line can carry credentials (`server:https://user:secret@host` with the space
+    after `:` missing), and this message reaches stderr and the JSON report.
+    """
     return GateError(
         f"kubeconfig line {lineno}: {msg}: only plain block-style YAML is accepted "
         "(no flow collections, anchors, aliases, tags, block scalars, tabs or duplicate keys)"
@@ -1557,7 +1594,7 @@ def _yaml_quoted(text: str, lineno: int) -> tuple[str, str]:
         if quote == '"' and ch == "\\":
             esc = text[i + 1:i + 2]
             if esc not in _YAML_DQ_ESCAPES:
-                raise _yaml_error(lineno, f"unsupported escape \\{esc} in a double-quoted scalar")
+                raise _yaml_error(lineno, "unsupported escape in a double-quoted scalar")
             out.append(_YAML_DQ_ESCAPES[esc])
             i += 2
             continue
@@ -1571,7 +1608,7 @@ def _yaml_quoted(text: str, lineno: int) -> tuple[str, str]:
 def _yaml_trailing(rest: str, lineno: int) -> None:
     stripped = rest.strip(" ")
     if stripped and not (stripped.startswith("#") and (rest[:1] == " " or not rest)):
-        raise _yaml_error(lineno, f"unexpected text after a quoted scalar: {rest!r}")
+        raise _yaml_error(lineno, "unexpected text after a quoted scalar")
 
 
 def _yaml_scalar(text: str, lineno: int) -> Any:
@@ -1585,10 +1622,9 @@ def _yaml_scalar(text: str, lineno: int) -> Any:
     if plain in _YAML_EMPTY_FLOW:
         return type(_YAML_EMPTY_FLOW[plain])()
     if plain[:1] in _YAML_PLAIN_FORBIDDEN_START:
-        raise _yaml_error(lineno, f"unsupported YAML syntax {plain[:1]!r} (flow collection, anchor, alias, tag or "
-                                  "block scalar)")
+        raise _yaml_error(lineno, "unsupported YAML syntax (flow collection, anchor, alias, tag or block scalar)")
     if plain.startswith("- ") or plain == "-" or ": " in plain or plain.endswith(":"):
-        raise _yaml_error(lineno, f"unsupported nested value {plain!r}")
+        raise _yaml_error(lineno, "unsupported nested value")
     if plain in _YAML_NULL_PLAIN:
         return None
     return plain
@@ -1629,18 +1665,18 @@ def _yaml_tokens(text: str) -> list[_YamlTok]:
             m = re.match(r"([^:#]*?):(?: |$)", body)
             if m is None:
                 if not toks or not toks[-1].seq or toks[-1].lineno != lineno:
-                    raise _yaml_error(lineno, f"not a `key: value` line: {body!r}")
+                    raise _yaml_error(lineno, "not a `key: value` line")
                 toks[-1].value, toks[-1].has_value = _yaml_scalar(body, lineno), True
                 continue
             key = m.group(1)
             if key != key.rstrip(" "):
                 # YAML drops the trailing spaces (`as : admin` IS the key `as`): refuse instead of
                 # letting `as ` / `token ` slip past the duplicate, denylist and allowlist checks.
-                raise _yaml_error(lineno, f"whitespace before ':' in mapping key {key!r}")
+                raise _yaml_error(lineno, "whitespace before ':' in a mapping key")
             if not key or key[:1] in _YAML_PLAIN_FORBIDDEN_START or key == "<<" or key.startswith("- "):
-                raise _yaml_error(lineno, f"unsupported mapping key {key!r}")
+                raise _yaml_error(lineno, "unsupported mapping key")
             if key in _YAML_NULL_PLAIN:
-                raise _yaml_error(lineno, f"null mapping key {key!r}")
+                raise _yaml_error(lineno, "null mapping key")
             rest = body[m.end():]
         rest = rest.lstrip(" ")
         tok = _YamlTok(lineno, col, False, key=key)
@@ -1668,7 +1704,7 @@ def _yaml_parse_map(toks: list[_YamlTok], i: int, col: int) -> tuple[dict[str, A
         tok = toks[i]
         key = tok.key or ""
         if key in out:
-            raise _yaml_error(tok.lineno, f"duplicate key {key!r}")
+            raise _yaml_error(tok.lineno, "duplicate mapping key")
         if tok.has_value:
             out[key] = tok.value
             i += 1
@@ -1994,7 +2030,7 @@ class SealedMemfd:
         """Fail closed unless the FD is still the fully sealed memfd holding exactly the staged bytes."""
         try:
             st = os.fstat(self.fd)
-            seals = fcntl.fcntl(self.fd, getattr(fcntl, "F_GET_SEALS", 1034))
+            seals = fcntl.fcntl(self.fd, _F_GET_SEALS)
             data = os.pread(self.fd, self.size + 1, 0)
         except OSError as exc:
             raise GateError(f"{self.WHAT} FD {self.fd} is unusable: {exc}") from exc
@@ -2048,8 +2084,8 @@ class SealedExecutable(SealedMemfd):
 def _sealed_memfd(name: str, data: bytes, *, executable: bool = False) -> int:
     """`memfd_create(MFD_CLOEXEC|MFD_ALLOW_SEALING[|MFD_EXEC])` holding `data`, sealed; returns the FD."""
     memfd_create = getattr(os, "memfd_create", None)
-    if memfd_create is None or not hasattr(fcntl, "F_ADD_SEALS"):
-        raise GateError(f"sealing {name} needs Linux memfd_create + F_ADD_SEALS")
+    if memfd_create is None:
+        raise GateError(f"sealing {name} needs Linux memfd_create")
     flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
     if executable:
         try:
@@ -2067,7 +2103,7 @@ def _sealed_memfd(name: str, data: bytes, *, executable: bool = False) -> int:
         os.lseek(fd, 0, os.SEEK_SET)
         if executable:
             os.fchmod(fd, 0o500)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _MEMFD_REQUIRED_SEALS)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _MEMFD_REQUIRED_SEALS)
     except BaseException:
         os.close(fd)
         raise
@@ -2086,7 +2122,12 @@ def seal_kubeconfig_bytes(data: bytes) -> SealedKubeconfig:
     return sealed
 
 
-def seal_verified_executable(path: pathlib.Path, expected_sha256: str) -> SealedExecutable:
+def seal_verified_executable(
+    path: pathlib.Path,
+    expected_sha256: str,
+    *,
+    on_sealed: Callable[[SealedExecutable], None] | None = None,
+) -> SealedExecutable:
     """Load the run-owned binary copy into a sealed exec memfd and verify THOSE bytes against the pin.
 
     The digest is computed over exactly the bytes written into the memfd (and
@@ -2116,12 +2157,21 @@ def seal_verified_executable(path: pathlib.Path, expected_sha256: str) -> Sealed
     got = hashlib.sha256(data).hexdigest()
     if got != expected_sha256:
         raise GateError(f"{path}: sha256 {got} != pinned {expected_sha256} (refusing to seal it for execution)")
-    fd = _sealed_memfd(KSM_EXEC_MEMFD_NAME, data, executable=True)
+    # Reading + hashing above stay cancellable; ONLY the memfd creation and its hand-off to the
+    # caller's teardown state (`on_sealed`) are deferred, so a signal can never orphan the FD.
+    fd = -1
+    registered = False
     try:
-        sealed = SealedExecutable(fd, len(data), got, source=str(path))
-        sealed.verify()
+        with _defer_signals():
+            fd = _sealed_memfd(KSM_EXEC_MEMFD_NAME, data, executable=True)
+            sealed = SealedExecutable(fd, len(data), got, source=str(path))
+            sealed.verify()
+            if on_sealed is not None:
+                on_sealed(sealed)
+                registered = True
     except BaseException:
-        os.close(fd)
+        if fd >= 0 and not registered:
+            os.close(fd)
         raise
     return sealed
 
@@ -3404,8 +3454,14 @@ class RealDeps:
         cfg: GateConfig,
         versions: dict[str, Any],
         workdir: pathlib.Path,
+        *,
+        on_sealed: Callable[[SealedExecutable], None] | None = None,
     ) -> tuple[SealedExecutable, dict[str, Any]]:
-        """The pinned binary, verified AND sealed in an exec memfd (every later exec goes through it)."""
+        """The pinned binary, verified AND sealed in an exec memfd (every later exec goes through it).
+
+        Pull / copy / hashing stay cancellable; `on_sealed` registers the memfd for teardown
+        inside the deferred seal step.
+        """
         cache = pathlib.Path(cfg.cache_dir) if cfg.cache_dir else default_cache_dir()
         path, info = acquire_ksm_binary(
             versions,
@@ -3416,7 +3472,7 @@ class RealDeps:
             fetcher=self.fetcher,
             run_dir=workdir / "bin",
         )
-        sealed = seal_verified_executable(path, info["sha256"])
+        sealed = seal_verified_executable(path, info["sha256"], on_sealed=on_sealed)
         return sealed, {**info, "exec": sealed.describe()}
 
     def ksm_self_report(self, binary: SealedExecutable) -> dict[str, Any]:
@@ -4073,6 +4129,9 @@ def _delete(api: Any, deps: Any, cfg: GateConfig, state: RunState, obj: SeedObje
     if not res.get("ok"):
         detail = res.get("error") or f"HTTP {res.get('status')}"
         raise VerificationError(f"delete {obj.resource}/{obj.name}: {detail}")
+    if rec.namespace is not None and res.get("confirmed") == "uid_replaced":
+        # Another client recreated it: deleting the namespace later would cascade onto THEIR object.
+        _preserve_namespace(state, rec.namespace, f"{rec.resource}/{rec.name}: foreign object (UID replaced)")
     state.created.remove(rec)
 
 
@@ -4099,9 +4158,12 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         state.workdir = state.workdir_pin.path if isinstance(state.workdir_pin, PinnedWorkdir) else state.workdir_pin
 
     with _Phase(report, deps, "kube-state-metrics binary") as ph:
-        with _defer_signals():
-            binary, ksm_info = deps.ensure_ksm_binary(cfg, versions, state.workdir)
-            state.ksm_executable = binary  # sealed exec memfd: closed by teardown
+        # Registry pull / copy / hashing stay cancellable; the sealed exec memfd is registered for
+        # teardown (closed there) inside the one deferred seal step.
+        binary, ksm_info = deps.ensure_ksm_binary(
+            cfg, versions, state.workdir, on_sealed=lambda sealed: setattr(state, "ksm_executable", sealed)
+        )
+        state.ksm_executable = binary
         selfrep = deps.ksm_self_report(binary)
         first = selfrep["version_text"].strip().splitlines()[:1]
         ksm_info["version_line"] = first[0] if first else ""
@@ -4398,6 +4460,11 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
             if rec.namespace is not None and res.get("confirmed") == "uid_replaced":
                 # A foreign object now sits at our name inside the run namespace.
                 _preserve_namespace(state, rec.namespace, f"{rec.resource}/{rec.name}: foreign object (UID replaced)")
+            elif rec.namespace is not None and not res.get("ok"):
+                # Deletion of OUR UID unconfirmed (timeout, malformed live UID, error): whatever sits at
+                # that name is of unknown ownership, so the namespace must not cascade onto it.
+                _preserve_namespace(state, rec.namespace,
+                                    f"{rec.resource}/{rec.name}: ownership unconfirmed (delete not confirmed)")
     elif state.created and state.owned:
         out["steps"].append({"name": "delete seeded objects", "ok": True,
                              "note": "owned server: objects go away with its data dir"})
