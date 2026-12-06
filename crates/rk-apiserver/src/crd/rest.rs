@@ -691,6 +691,77 @@ fn validate_scale(c: &CrRef, s: &Scale) -> ApiResult<()> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cr_merge_update_fields(
+    r: &CrRef,
+    sub: &str,
+    new: Value,
+    nmeta: ObjectMeta,
+    old: &Value,
+    ometa: &ObjectMeta,
+    tracking: Tracking<'_>,
+    now: rk_api_meta::Time,
+) -> ApiResult<(Value, ObjectMeta)> {
+    let (mut obj, mut meta) = if sub == "status" {
+        let mut o = old.clone();
+        put_status(&mut o, new.get("status").cloned());
+        let mut m = ometa.clone();
+        m.managed_fields.clone_from(&nmeta.managed_fields);
+        m.resource_version.clone_from(&nmeta.resource_version);
+        (o, m)
+    } else {
+        let mut o = new;
+        if r.ver.status {
+            put_status(&mut o, old.get("status").cloned());
+        }
+        let mut m = nmeta;
+        m.generation = ometa.generation;
+        if spec_view(&o, r.ver.status) != spec_view(old, r.ver.status) {
+            m.generation = ometa.generation.saturating_add(1);
+        }
+        (o, m)
+    };
+    // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
+    if meta.uid.is_empty() {
+        meta.uid.clone_from(&ometa.uid);
+    }
+    meta.creation_timestamp = ometa.creation_timestamp;
+    meta.deletion_timestamp = ometa.deletion_timestamp;
+    if meta.deletion_grace_period_seconds.is_none() {
+        meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
+    }
+    meta.self_link.clear();
+    match tracking {
+        Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
+        Tracking::Applied => {}
+        Tracking::Update(manager) => {
+            set_meta(&mut obj, &meta)?;
+            let o = r.ssa();
+            let live = CrLive {
+                obj: old,
+                managed: &ometa.managed_fields,
+                uid: &ometa.uid,
+            };
+            match cr_track(
+                &r.target(&o),
+                Some(&live),
+                &obj,
+                &meta.managed_fields,
+                manager,
+                sub,
+                now,
+            ) {
+                Some(m) => meta.managed_fields = m,
+                None if meta.managed_fields.is_empty() => {
+                    meta.managed_fields.clone_from(&ometa.managed_fields);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok((obj, meta))
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -1235,23 +1306,6 @@ where
         Ok(())
     }
 
-    /// Full admission of a custom resource `/scale` write (mutating then
-    /// validating), used by SSA `cr_apply_scale`.
-    async fn cr_admit_scale(
-        &self,
-        r: &CrRef,
-        ns: &str,
-        name: &str,
-        old: &Scale,
-        new: &Scale,
-        w: CrWrite<'_>,
-    ) -> ApiResult<Scale> {
-        let scale = self.cr_admit_scale_mutate(r, ns, name, old, new, w).await?;
-        self.cr_admit_scale_validate(r, ns, name, old, &scale, w)
-            .await?;
-        Ok(scale)
-    }
-
     // -----------------------------------------------------------------------
     // Replies
     // -----------------------------------------------------------------------
@@ -1653,18 +1707,35 @@ where
             identity: Some(c.req.identity),
         };
         let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
+            .cr_update_with(r, c.ns, c.name(), obj, meta, c.info.subresource, w, true)
             .await?;
         self.cr_object_reply(c, r, n, 200, &out, warnings)
     }
 
-    /// PUT on the main resource, `/status` or (internally) `/scale`:
-    /// mutating admission on the submitted object, the strategy (status /
-    /// spec reset, generation), validation, validating admission, then the
-    /// fenced write (`/status` and `/scale` splice into the stored object).
-    /// `/scale` writes were admitted on their `Scale` objects already.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Non-PUT update on the main resource, `/status`, or `/scale` (PATCH /
+    /// SSA / `/scale` commit / internal tests): single pinned attempt returning
+    /// `storage_race` to the caller's outer retry loop.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_update(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        self.cr_update_with(r, ns, name, new, nmeta, sub, w, false)
+            .await
+    }
+
+    /// Shared `GuaranteedUpdate` loop for CR main and `/status` PUTs
+    /// (`is_put = true`, upstream `registry/generic/registry/store.go:709-860`,
+    /// `storage/etcd3/store.go:510, 617`) and single-attempt non-PUT callers
+    /// (`is_put = false`).
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_with(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1673,6 +1744,7 @@ where
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
+        is_put: bool,
     ) -> ApiResult<Value> {
         ensure_ns(&r.crd, ns, &mut nmeta)?;
         if nmeta.name != name {
@@ -1681,93 +1753,103 @@ where
                 nmeta.name
             )));
         }
-        let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            return Err(cr_unconditional_update_invalid(r, name));
-        };
+        if !is_put {
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            return self
+                .cr_update_attempt(r, ns, name, new, nmeta, sub, w, Some(want), false)
+                .await?
+                .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
+        for _ in 0..MAX_RETRIES {
+            if let Some(out) = self
+                .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
+                .await?
+            {
+                return Ok(out);
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
+    /// conflict during a client PUT (`is_put = true`) so the caller retries
+    /// from the original input against the winning stored object
+    /// (`etcd3/store.go:617`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn cr_update_attempt(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        mut new: Value,
+        mut nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+        pre_want: Option<Revision>,
+        is_put: bool,
+    ) -> ApiResult<Option<Value>> {
         let key = r.key(ns, name);
         let entry = self
             .cr_entry(r, &key, name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
-        if entry.mod_rev != want {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        if let Some(want) = pre_want {
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
         }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
+        if is_put && !nmeta.uid.is_empty() && nmeta.uid != ometa.uid {
+            return Err(ApiError::update_precondition_uid(
+                r.gr(),
+                name,
+                &key,
+                &nmeta.uid,
+                &ometa.uid,
+            ));
+        }
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
             name,
             sub,
         };
-        let (mut new, mut nmeta) = (new, nmeta);
         if sub != "scale" {
             self.cr_admit_mutate(r, &a, &mut new, &mut nmeta, Some((&old, &ometa)), w)
                 .await?;
+        }
+        if is_put {
+            // Upstream `registry/generic/registry/store.go:730-809`:
+            // RV check runs AFTER mutating admission on client PUT.
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
+        }
+        if sub != "scale" {
             nmeta.resource_version = rv_string(entry.mod_rev);
         }
-        let now = self.now();
-        let (mut obj, mut meta) = if sub == "status" {
-            let mut o = old.clone();
-            put_status(&mut o, new.get("status").cloned());
-            let mut m = ometa.clone();
-            m.managed_fields.clone_from(&nmeta.managed_fields);
-            m.resource_version.clone_from(&nmeta.resource_version);
-            (o, m)
-        } else {
-            let mut o = new;
-            if r.ver.status {
-                put_status(&mut o, old.get("status").cloned());
-            }
-            let mut m = nmeta;
-            m.generation = ometa.generation;
-            if spec_view(&o, r.ver.status) != spec_view(&old, r.ver.status) {
-                m.generation = ometa.generation.saturating_add(1);
-            }
-            (o, m)
-        };
-        // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
-        if meta.uid.is_empty() {
-            meta.uid.clone_from(&ometa.uid);
-        }
-        meta.creation_timestamp = ometa.creation_timestamp;
-        meta.deletion_timestamp = ometa.deletion_timestamp;
-        if meta.deletion_grace_period_seconds.is_none() {
-            meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
-        }
-        meta.self_link.clear();
-        match w.tracking {
-            Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
-            Tracking::Applied => {}
-            Tracking::Update(manager) => {
-                set_meta(&mut obj, &meta)?;
-                let o = r.ssa();
-                let live = CrLive {
-                    obj: &old,
-                    managed: &ometa.managed_fields,
-                    uid: &ometa.uid,
-                };
-                match cr_track(
-                    &r.target(&o),
-                    Some(&live),
-                    &obj,
-                    &meta.managed_fields,
-                    manager,
-                    sub,
-                    now,
-                ) {
-                    Some(m) => meta.managed_fields = m,
-                    None if meta.managed_fields.is_empty() => {
-                        meta.managed_fields.clone_from(&ometa.managed_fields);
-                    }
-                    None => {}
-                }
-            }
-        }
+        let (mut obj, meta) =
+            cr_merge_update_fields(r, sub, new, nmeta, &old, &ometa, w.tracking, self.now())?;
         set_meta(&mut obj, &meta)?;
         validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)))?;
-        if sub != "scale" {
+        if sub == "scale" {
+            // Upstream `store.go:825` (parent CRD schema validation) ->
+            // `store.go:849` (`toScaleUpdateValidation`,
+            // `customresource/etcd.go:230-241`): project `Scale` from the
+            // updated CR AFTER parent schema validation, then run validating
+            // admission.
+            let new_scale = scale_of(r, &obj, false)?;
+            let old_scale = scale_of(r, &old, false)?;
+            self.cr_admit_scale_validate(r, ns, name, &old_scale, &new_scale, w)
+                .await?;
+        } else {
             self.cr_admit_validate(r, &a, &obj, &meta, Some((&old, &ometa)), w)
                 .await?;
         }
@@ -1782,14 +1864,18 @@ where
                     .await?
                     .is_none()
             {
-                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+                return if is_put {
+                    Ok(None)
+                } else {
+                    Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+                };
             }
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         if w.dry_run {
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         let enc = match sub {
             "status" => Encode::Splice {
@@ -1805,7 +1891,7 @@ where
             _ => Encode::Full(&obj),
         };
         if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
-            return Ok(old);
+            return Ok(Some(old));
         }
         let Some(put) = self
             .cr_put(
@@ -1819,13 +1905,17 @@ where
             )
             .await?
         else {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            return if is_put {
+                Ok(None)
+            } else {
+                Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+            };
         };
         if let Some(o) = put.obj {
             obj = o;
         }
         set_rv(&mut obj, &rv_string(put.rev));
-        Ok(obj)
+        Ok(Some(obj))
     }
 
     // -----------------------------------------------------------------------
@@ -2104,7 +2194,6 @@ where
                 Some(b) => b,
                 None => self.cr_fetch(r, c.ns, c.name()).await?,
             };
-            let rv = rv_string(entry.mod_rev);
             let ometa = stored_meta(&obj)?;
             if !scale.metadata.uid.is_empty() && scale.metadata.uid != ometa.uid {
                 return Err(ApiError::conflict(
@@ -2129,13 +2218,11 @@ where
                 }
             }
             let old = scale_of(r, &obj, false)?;
-            let mut proposed = scale.clone();
-            proposed.status = old.status.clone();
-            if proposed.metadata.resource_version.is_empty() {
-                proposed.metadata.resource_version.clone_from(&rv);
-            }
+            // Upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`:
+            // pass the submitted `Scale` unchanged to mutating admission
+            // (never copy the parent's `status.replicas` or RV in beforehand).
             let admitted = self
-                .cr_admit_scale_mutate(r, c.ns, c.name(), &old, &proposed, w)
+                .cr_admit_scale_mutate(r, c.ns, c.name(), &old, scale, w)
                 .await?;
             validate_scale(r, &admitted)?;
             if !admitted.metadata.uid.is_empty() && admitted.metadata.uid != ometa.uid {
@@ -2157,13 +2244,13 @@ where
             if !admitted.metadata.resource_version.is_empty() && !post_pinned {
                 return Err(cr_unconditional_update_invalid(r, c.name()));
             }
-            self.cr_admit_scale_validate(r, c.ns, c.name(), &old, &admitted, w)
-                .await?;
             set_path(
                 &mut obj,
                 &paths.spec_replicas_path,
                 Value::from(admitted.spec.replicas),
             );
+            // `cr_update` runs parent CRD schema validation (`422`, `store.go:825`)
+            // BEFORE `cr_admit_scale_validate` (`store.go:849`, projected `Scale`).
             let meta = stored_meta(&obj)?;
             match self
                 .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
@@ -2237,7 +2324,7 @@ where
                 .resource_version
                 .clone_from(&rv_string(entry.mod_rev));
             let scale = &self
-                .cr_admit_scale(r, c.ns, name, &live, &proposed, w)
+                .cr_admit_scale_mutate(r, c.ns, name, &live, &proposed, w)
                 .await?;
             validate_scale(r, scale)?;
             let post_pinned = check_apply_rv(

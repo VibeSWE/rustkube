@@ -1615,7 +1615,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             };
             let old = decode_stored::<K>(&entry)?;
-            let (attempt, want, scale_for_validate) = self
+            let (attempt, want) = self
                 .build_update_candidate(
                     ns,
                     name,
@@ -1628,13 +1628,6 @@ impl<S: KvStore> ApiPipeline<S> {
                     is_put,
                 )
                 .await?;
-            if let Some(ref admitted_scale) = scale_for_validate {
-                // Upstream `apps/deployment/storage/storage.go:356` +
-                // `store.go:849`: `Scale` validating admission runs AFTER the
-                // RV conflict check.
-                self.admit_scale_validate(&old, admitted_scale, ns, name, w)
-                    .await?;
-            }
             // When `is_put` is true (or `mode == UpdateMode::Scale`), mutating
             // admission already ran once above before the RV check.
             let (mut new, plan) = match self
@@ -1722,7 +1715,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
-    ) -> ApiResult<(K, Option<Revision>, Option<rk_api_autoscaling::Scale>)> {
+    ) -> ApiResult<(K, Option<Revision>)> {
         match input {
             UpdateInput::Object(obj) => {
                 if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
@@ -1767,7 +1760,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                     want
                 };
-                Ok((attempt, want, None))
+                Ok((attempt, want))
             }
             UpdateInput::Scale(scale) => {
                 if is_put {
@@ -1799,7 +1792,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     .clone_from(&admitted.metadata.resource_version);
                 self.track_incoming_update(old, &mut attempt, mode, w);
                 let want = check_update_rv(&mut attempt, name, mod_rev)?;
-                Ok((attempt, want, Some(admitted)))
+                Ok((attempt, want))
             }
         }
     }
@@ -1880,7 +1873,16 @@ impl<S: KvStore> ApiPipeline<S> {
         if let Some(svc) = old.service().filter(|_| finalizing) {
             plan = self.release_plan(svc).await?;
         }
-        if mode != UpdateMode::Scale {
+        if mode == UpdateMode::Scale {
+            // Upstream `apps/deployment/storage/storage.go:356` (and RS/STS/RC)
+            // + `registry/generic/registry/store.go:849`: `toScaleUpdateValidation`
+            // projects `Scale` from the updated parent AFTER parent validation,
+            // so validating webhooks see the parent's live `status.selector`
+            // and `status.replicas` even when the client omitted `status`.
+            let new_scale = crate::subresource::scale_of(&new)?;
+            self.admit_scale_validate(old, &new_scale, ns, name, w)
+                .await?;
+        } else {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
         Ok((new, plan))

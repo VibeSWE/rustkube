@@ -390,7 +390,7 @@ impl<S: KvStore> ApiPipeline<S> {
             if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
                 return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
             }
-            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            let admitted = self.admit_scale_mutate(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
@@ -480,21 +480,6 @@ impl<S: KvStore> ApiPipeline<S> {
             Box::pin(self.hooks_validate(&req, Some(&v), Some(&old), None)).await?;
         }
         Ok(())
-    }
-
-    /// Full admission of a `/scale` write (mutating then validating), used by
-    /// SSA `apply_scale`.
-    async fn admit_scale<K: ApiKind>(
-        &self,
-        obj: &K,
-        scale: &Scale,
-        ns: &str,
-        name: &str,
-        w: &WriteOpts<'_>,
-    ) -> ApiResult<Scale> {
-        let out = self.admit_scale_mutate(obj, scale, ns, name, w).await?;
-        self.admit_scale_validate(obj, &out, ns, name, w).await?;
-        Ok(out)
     }
 
     /// POST `pods/{name}/binding`.

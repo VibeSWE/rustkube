@@ -50,7 +50,7 @@ use rk_apiserver::{
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SignedCertificate, SystemClock};
 use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
-use rk_store_api::KvStore;
+use rk_store_api::{ExpectRev, KvStore, Revision, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp};
 use rk_wire::{DecodeOptions, Method};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -2888,6 +2888,800 @@ async fn r4_p1_3_rbac_escalation_returns_403_before_stale_rv_conflict() {
     )
     .await;
     assert_eq!(r.code, 403, "{}", r.body);
+}
+
+/// R5 P1 #1 (upstream `registry/generic/registry/store.go:721-809`,
+/// `storage/etcd3/store.go:510, 617`): CR main and `/status` PUTs follow
+/// `GuaranteedUpdate`: UID precondition -> mutating admission -> RV check ->
+/// schema validation -> validating admission -> CAS, retrying from original
+/// client input on CAS conflict and re-running mutating admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_p1_1_cr_main_and_status_put_admission_before_rv_and_cas_retry() {
+    let p = pki();
+    let api_slot: Arc<OnceLock<Arc<ApiPipeline<MvccCacher>>>> = Arc::new(OnceLock::new());
+    let race_spec: Arc<Mutex<Option<(String, u64, Bytes)>>> = Arc::new(Mutex::new(None));
+    let api_slot_h = Arc::clone(&api_slot);
+    let race_spec_h = Arc::clone(&race_spec);
+
+    let mock = serve(
+        &p,
+        Arc::new(move |path, review| match path {
+            "/deny-cr" => ok(deny(review, 403, "cr mutating webhook denied")),
+            "/deny-cr-val" => ok(deny(review, 403, "cr validating webhook denied")),
+            "/cas-cr-main" => {
+                let old_gate = review["request"]["oldObject"]["spec"]["gate"]
+                    .as_str()
+                    .unwrap_or("");
+                if old_gate == "closed" {
+                    return ok(deny(review, 403, "cr main closed by concurrent controller"));
+                }
+                let next = race_spec_h.lock().unwrap().take();
+                if let Some((key, rev, winner)) = next {
+                    let api_ref = Arc::clone(api_slot_h.get().unwrap());
+                    tokio::task::block_in_place(move || {
+                        tokio::runtime::Handle::current().block_on(async move {
+                            let out = api_ref
+                                .store()
+                                .txn(TxnRequest {
+                                    key: Bytes::from(key),
+                                    expect: ExpectRev::Exact(Revision(rev)),
+                                    op: WriteOp::Put {
+                                        value: winner,
+                                        ttl_secs: None,
+                                        rv_offset: None,
+                                    },
+                                    return_flags: TxnReturnFlags::default(),
+                                })
+                                .await
+                                .unwrap();
+                            assert!(matches!(out, TxnOutcome::Committed { .. }));
+                        });
+                    });
+                }
+                ok(allow(review))
+            }
+            "/cas-cr-status" => {
+                let old_gate = review["request"]["oldObject"]["status"]["gate"]
+                    .as_str()
+                    .unwrap_or("");
+                if old_gate == "closed" {
+                    return ok(deny(
+                        review,
+                        403,
+                        "cr status closed by concurrent controller",
+                    ));
+                }
+                let next = race_spec_h.lock().unwrap().take();
+                if let Some((key, rev, winner)) = next {
+                    let api_ref = Arc::clone(api_slot_h.get().unwrap());
+                    tokio::task::block_in_place(move || {
+                        tokio::runtime::Handle::current().block_on(async move {
+                            let out = api_ref
+                                .store()
+                                .txn(TxnRequest {
+                                    key: Bytes::from(key),
+                                    expect: ExpectRev::Exact(Revision(rev)),
+                                    op: WriteOp::Put {
+                                        value: winner,
+                                        ttl_secs: None,
+                                        rv_offset: None,
+                                    },
+                                    return_flags: TxnReturnFlags::default(),
+                                })
+                                .await
+                                .unwrap();
+                            assert!(matches!(out, TxnOutcome::Committed { .. }));
+                        });
+                    });
+                }
+                ok(allow(review))
+            }
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    let _ = api_slot.set(Arc::clone(&api));
+
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.r5.example.com"},
+        "spec": {
+            "group": "r5.example.com",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "subresources": {"status": {}},
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {"gate": {"type": "string"}}},
+                    "status": {"type": "object", "properties": {"gate": {"type": "string"}}}
+                }}}
+            }]
+        }
+    });
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd
+        )
+        .await
+        .code,
+        201
+    );
+    let base = "/apis/r5.example.com/v1/namespaces/default/widgets";
+    let w_url = format!("{base}/w1");
+    let st_url = format!("{base}/w1/status");
+    let created = req(
+        &api,
+        Method::Post,
+        base,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default"},
+            "spec": {"gate": "open"}
+        }),
+    )
+    .await;
+    assert_eq!(created.code, 201, "{}", created.body);
+    let st_rv = created.body["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let updated_st = req(
+        &api,
+        Method::Put,
+        &st_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "resourceVersion": st_rv},
+            "status": {"gate": "open"}
+        }),
+    )
+    .await;
+    assert_eq!(updated_st.code, 200, "{}", updated_st.body);
+
+    let cr_rules = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": ["r5.example.com"],
+        "apiVersions": ["v1"],
+        "resources": ["widgets", "widgets/status"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "deny-cr",
+        vec![webhook(
+            "deny-cr.example.com",
+            url_client(&mock, "/deny-cr", &ca_b64(&p)),
+            &json!({"rules": cr_rules}),
+        )],
+    )])
+    .unwrap();
+    api.set_validating_webhook_configurations(&[validating(
+        "deny-cr-val",
+        vec![webhook(
+            "deny-cr-val.example.com",
+            url_client(&mock, "/deny-cr-val", &ca_b64(&p)),
+            &json!({"rules": cr_rules}),
+        )],
+    )])
+    .unwrap();
+
+    // 1. Stale RV on CR main PUT -> 403 (1 mutating call, 0 validating calls).
+    let r = req(
+        &api,
+        Method::Put,
+        &w_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "resourceVersion": "12345"},
+            "spec": {"gate": "try"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "stale-RV CR main PUT with denying mutating webhook must return 403: {}",
+        r.body
+    );
+    assert_eq!(mock.count("/deny-cr"), 1);
+    assert_eq!(mock.count("/deny-cr-val"), 0);
+
+    // 2. Stale RV on CR /status PUT -> 403 (1 mutating call, 0 validating calls).
+    let r = req(
+        &api,
+        Method::Put,
+        &st_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "resourceVersion": "12345"},
+            "status": {"gate": "try"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "stale-RV CR /status PUT with denying mutating webhook must return 403: {}",
+        r.body
+    );
+    assert_eq!(mock.count("/deny-cr"), 2);
+    assert_eq!(mock.count("/deny-cr-val"), 0);
+
+    // 3. Wrong UID + stale RV on CR main PUT -> 409 BEFORE mutating webhook runs.
+    let r = req(
+        &api,
+        Method::Put,
+        &w_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {
+                "name": "w1", "namespace": "default",
+                "uid": "11111111-1111-1111-1111-111111111111",
+                "resourceVersion": "12345"
+            },
+            "spec": {"gate": "try"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 409,
+        "CR UID precondition must precede mutating admission: {}",
+        r.body
+    );
+    assert_eq!(mock.count("/deny-cr"), 2);
+
+    // 4. Stale RV + allowing mutating webhook + denying validating -> 409 (1 mutating, 0 validating).
+    api.set_mutating_webhook_configurations(&[mutating(
+        "allow-cr",
+        vec![webhook(
+            "allow-cr.example.com",
+            url_client(&mock, "/allow-cr", &ca_b64(&p)),
+            &json!({"rules": cr_rules}),
+        )],
+    )])
+    .unwrap();
+    let r = req(
+        &api,
+        Method::Put,
+        &w_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "resourceVersion": "12345"},
+            "spec": {"gate": "try"}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 409, "{}", r.body);
+    assert_eq!(mock.count("/allow-cr"), 1);
+    assert_eq!(mock.count("/deny-cr-val"), 0);
+
+    // 5. Deterministic CAS race on CR main PUT: attempt 1 allowed against gate=open,
+    //    controller writes gate=closed before CAS, retry calls webhook #2 -> 403 after 2 calls.
+    api.set_validating_webhook_configurations(&[]).unwrap();
+    api.set_mutating_webhook_configurations(&[]).unwrap();
+    let live = req(&api, Method::Get, &w_url, &Value::Null).await;
+    let live_uid = live.body["metadata"]["uid"].as_str().unwrap().to_owned();
+    let live_rev: u64 = live.body["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cr_key = "/registry/crds/r5.example.com/widgets/default/w1";
+    let raw_live = api
+        .store()
+        .get(cr_key.as_bytes(), None)
+        .await
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let mut main_closed: Value = serde_json::from_slice(&raw_live).unwrap();
+    main_closed["spec"]["gate"] = json!("closed");
+    let main_closed_bytes = Bytes::from(serde_json::to_vec(&main_closed).unwrap());
+
+    *race_spec.lock().unwrap() = Some((cr_key.to_owned(), live_rev, main_closed_bytes));
+    api.set_mutating_webhook_configurations(&[mutating(
+        "cas-cr-main",
+        vec![webhook(
+            "cas-cr-main.example.com",
+            url_client(&mock, "/cas-cr-main", &ca_b64(&p)),
+            &json!({"rules": cr_rules}),
+        )],
+    )])
+    .unwrap();
+    let r = req(
+        &api,
+        Method::Put,
+        &w_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "uid": live_uid, "resourceVersion": live_rev.to_string()},
+            "spec": {"gate": "client-write"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "CR main PUT CAS conflict must retry and return webhook 403: {}",
+        r.body
+    );
+    assert_eq!(
+        mock.count("/cas-cr-main"),
+        2,
+        "CR main PUT must call mutating webhook twice on CAS conflict"
+    );
+
+    // 6. Deterministic CAS race on CR /status PUT -> 403 after 2 calls.
+    let live2 = req(&api, Method::Get, &w_url, &Value::Null).await;
+    let live2_rev: u64 = live2.body["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let raw_live2 = api
+        .store()
+        .get(cr_key.as_bytes(), None)
+        .await
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let mut status_closed: Value = serde_json::from_slice(&raw_live2).unwrap();
+    status_closed["status"]["gate"] = json!("closed");
+    let status_closed_bytes = Bytes::from(serde_json::to_vec(&status_closed).unwrap());
+
+    *race_spec.lock().unwrap() = Some((cr_key.to_owned(), live2_rev, status_closed_bytes));
+    api.set_mutating_webhook_configurations(&[mutating(
+        "cas-cr-status",
+        vec![webhook(
+            "cas-cr-status.example.com",
+            url_client(&mock, "/cas-cr-status", &ca_b64(&p)),
+            &json!({"rules": cr_rules}),
+        )],
+    )])
+    .unwrap();
+    let r = req(
+        &api,
+        Method::Put,
+        &st_url,
+        &json!({
+            "apiVersion": "r5.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w1", "namespace": "default", "resourceVersion": live2_rev.to_string()},
+            "status": {"gate": "client-status"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "CR /status PUT CAS conflict must retry and return webhook 403: {}",
+        r.body
+    );
+    assert_eq!(
+        mock.count("/cas-cr-status"),
+        2,
+        "CR /status PUT must call mutating webhook twice on CAS conflict"
+    );
+}
+
+/// R5 P1 #2 (upstream `apps/deployment/storage/storage.go:356` and RS/STS/RC):
+/// built-in `/scale` validating admission receives the `Scale` projected from
+/// the updated parent (carrying the real `status.selector` and `status.replicas`),
+/// even when the client omitted `status` in the submitted PUT body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_p1_2_builtin_scale_validating_webhook_sees_projected_parent_status() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/require-selector" => {
+                let sel = review["request"]["object"]["status"]["selector"]
+                    .as_str()
+                    .unwrap_or("");
+                if sel.starts_with("app=") {
+                    ok(allow(review))
+                } else {
+                    ok(deny(
+                        review,
+                        403,
+                        &format!("expected projected status.selector, got {sel:?}"),
+                    ))
+                }
+            }
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apps/v1/namespaces/default/deployments",
+            &deployment("d-proj")
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apps/v1/namespaces/default/replicasets",
+            &json!({
+                "apiVersion": "apps/v1", "kind": "ReplicaSet",
+                "metadata": {"name": "rs-proj", "namespace": "default"},
+                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "rs-proj"}},
+                         "template": {"metadata": {"labels": {"app": "rs-proj"}},
+                                      "spec": {"containers": [{"name": "c", "image": "busybox"}]}}}
+            })
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apps/v1/namespaces/default/statefulsets",
+            &json!({
+                "apiVersion": "apps/v1", "kind": "StatefulSet",
+                "metadata": {"name": "sts-proj", "namespace": "default"},
+                "spec": {"replicas": 1, "serviceName": "svc",
+                         "selector": {"matchLabels": {"app": "sts-proj"}},
+                         "template": {"metadata": {"labels": {"app": "sts-proj"}},
+                                      "spec": {"containers": [{"name": "c", "image": "busybox"}]}}}
+            })
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/api/v1/namespaces/default/replicationcontrollers",
+            &json!({
+                "apiVersion": "v1", "kind": "ReplicationController",
+                "metadata": {"name": "rc-proj", "namespace": "default"},
+                "spec": {"replicas": 1, "selector": {"app": "rc-proj"},
+                         "template": {"metadata": {"labels": {"app": "rc-proj"}},
+                                      "spec": {"containers": [{"name": "c", "image": "busybox"}]}}}
+            })
+        )
+        .await
+        .code,
+        201
+    );
+
+    let rules = json!([
+        {"operations": ["UPDATE"], "apiGroups": ["apps"], "apiVersions": ["v1"],
+         "resources": ["deployments/scale", "replicasets/scale", "statefulsets/scale"]},
+        {"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"],
+         "resources": ["replicationcontrollers/scale"]}
+    ]);
+    api.set_validating_webhook_configurations(&[validating(
+        "require-selector",
+        vec![webhook(
+            "require-selector.example.com",
+            url_client(&mock, "/require-selector", &ca_b64(&p)),
+            &json!({"rules": rules}),
+        )],
+    )])
+    .unwrap();
+
+    let targets = [
+        (
+            "d-proj",
+            "/apis/apps/v1/namespaces/default/deployments/d-proj/scale",
+        ),
+        (
+            "rs-proj",
+            "/apis/apps/v1/namespaces/default/replicasets/rs-proj/scale",
+        ),
+        (
+            "sts-proj",
+            "/apis/apps/v1/namespaces/default/statefulsets/sts-proj/scale",
+        ),
+        (
+            "rc-proj",
+            "/api/v1/namespaces/default/replicationcontrollers/rc-proj/scale",
+        ),
+    ];
+    for (idx, (name, url)) in targets.into_iter().enumerate() {
+        // Submit Scale with `status` completely omitted.
+        let r = req(
+            &api,
+            Method::Put,
+            url,
+            &json!({
+                "apiVersion": "autoscaling/v1", "kind": "Scale",
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {"replicas": 3}
+            }),
+        )
+        .await;
+        assert_eq!(
+            r.code, 200,
+            "{url}: validating webhook must see projected status.selector from updated parent: {}",
+            r.body
+        );
+        assert_eq!(r.body["spec"]["replicas"], 3);
+        assert_eq!(mock.count("/require-selector"), idx + 1);
+    }
+}
+
+/// R5 P1 #3 (upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`):
+/// CR `/scale` mutating admission must receive the submitted `Scale` unchanged
+/// (without copying the parent's `status.replicas` into the submitted object).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_p1_3_cr_scale_mutating_webhook_receives_submitted_scale_unchanged() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/check-submitted" => {
+                let sub_status_reps = review["request"]["object"]["status"]["replicas"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let old_status_reps = review["request"]["oldObject"]["status"]["replicas"]
+                    .as_i64()
+                    .unwrap_or(0);
+                if sub_status_reps != 0 {
+                    ok(deny(
+                        review,
+                        403,
+                        &format!(
+                            "submitted Scale status.replicas must stay 0, got {sub_status_reps}"
+                        ),
+                    ))
+                } else if old_status_reps != 7 {
+                    ok(deny(
+                        review,
+                        403,
+                        &format!("oldObject status.replicas must be 7, got {old_status_reps}"),
+                    ))
+                } else {
+                    ok(allow(review))
+                }
+            }
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.r5mut.example.com"},
+        "spec": {
+            "group": "r5mut.example.com",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "subresources": {
+                    "status": {},
+                    "scale": {
+                        "specReplicasPath": ".spec.replicas",
+                        "statusReplicasPath": ".status.replicas"
+                    }
+                },
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {"replicas": {"type": "integer"}}},
+                    "status": {"type": "object", "properties": {"replicas": {"type": "integer"}}}
+                }}}
+            }]
+        }
+    });
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd
+        )
+        .await
+        .code,
+        201
+    );
+    let base = "/apis/r5mut.example.com/v1/namespaces/default/widgets";
+    let c = req(
+        &api,
+        Method::Post,
+        base,
+        &json!({
+            "apiVersion": "r5mut.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w-mut", "namespace": "default"},
+            "spec": {"replicas": 1}
+        }),
+    )
+    .await;
+    assert_eq!(c.code, 201, "{}", c.body);
+    let rv = c.body["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let st = req(
+        &api,
+        Method::Put,
+        &format!("{base}/w-mut/status"),
+        &json!({
+            "apiVersion": "r5mut.example.com/v1", "kind": "Widget",
+            "metadata": {"name": "w-mut", "namespace": "default", "resourceVersion": rv},
+            "status": {"replicas": 7}
+        }),
+    )
+    .await;
+    assert_eq!(st.code, 200, "{}", st.body);
+
+    let rule = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": ["r5mut.example.com"],
+        "apiVersions": ["v1"],
+        "resources": ["widgets/scale"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "check-submitted",
+        vec![webhook(
+            "check-submitted.example.com",
+            url_client(&mock, "/check-submitted", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    // Submit Scale with `status` omitted; mutating webhook must see status.replicas == 0.
+    let r = req(
+        &api,
+        Method::Put,
+        &format!("{base}/w-mut/scale"),
+        &json!({
+            "apiVersion": "autoscaling/v1", "kind": "Scale",
+            "metadata": {"name": "w-mut", "namespace": "default"},
+            "spec": {"replicas": 3}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 200,
+        "CR /scale mutating webhook must see submitted Scale unchanged: {}",
+        r.body
+    );
+    assert_eq!(r.body["spec"]["replicas"], 3);
+    assert_eq!(r.body["status"]["replicas"], 7);
+    assert_eq!(mock.count("/check-submitted"), 1);
+}
+
+/// R5 P1 #4 (upstream `registry/generic/registry/store.go:825-850`):
+/// CR `/scale` parent CRD schema validation (`422`) must run BEFORE validating
+/// admission, so `replicas: 6` against schema `maximum: 5` returns `422` with
+/// 0 validating webhook calls, while schema-valid `replicas: 4` reaches the
+/// validating webhook (`403`, 1 call).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_p1_4_cr_scale_parent_schema_validation_precedes_validating_webhook() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/deny-scale-val" => ok(deny(review, 403, "validating webhook denied scale")),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.r5max.example.com"},
+        "spec": {
+            "group": "r5max.example.com",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "subresources": {"scale": {
+                    "specReplicasPath": ".spec.replicas",
+                    "statusReplicasPath": ".status.replicas"
+                }},
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {
+                        "replicas": {"type": "integer", "maximum": 5}
+                    }},
+                    "status": {"type": "object", "properties": {"replicas": {"type": "integer"}}}
+                }}}
+            }]
+        }
+    });
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd
+        )
+        .await
+        .code,
+        201
+    );
+    let base = "/apis/r5max.example.com/v1/namespaces/default/widgets";
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            base,
+            &json!({
+                "apiVersion": "r5max.example.com/v1", "kind": "Widget",
+                "metadata": {"name": "w-max", "namespace": "default"},
+                "spec": {"replicas": 1}
+            })
+        )
+        .await
+        .code,
+        201
+    );
+
+    let rule = json!([{
+        "operations": ["UPDATE"],
+        "apiGroups": ["r5max.example.com"],
+        "apiVersions": ["v1"],
+        "resources": ["widgets/scale"]
+    }]);
+    api.set_validating_webhook_configurations(&[validating(
+        "deny-scale-val",
+        vec![webhook(
+            "deny-scale-val.example.com",
+            url_client(&mock, "/deny-scale-val", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    // 1. replicas=6 violates CRD schema maximum=5 -> 422 with 0 validating webhook calls.
+    let r = req(
+        &api,
+        Method::Put,
+        &format!("{base}/w-max/scale"),
+        &json!({
+            "apiVersion": "autoscaling/v1", "kind": "Scale",
+            "metadata": {"name": "w-max", "namespace": "default"},
+            "spec": {"replicas": 6}
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 422,
+        "CR /scale schema violation must return 422 before validating webhook: {}",
+        r.body
+    );
+    assert_eq!(
+        mock.count("/deny-scale-val"),
+        0,
+        "validating webhook must NOT run when parent CRD schema rejects /scale"
+    );
+
+    // 2. replicas=4 passes CRD schema -> reaches validating webhook -> 403 with 1 call.
+    let r = req(
+        &api,
+        Method::Put,
+        &format!("{base}/w-max/scale"),
+        &json!({
+            "apiVersion": "autoscaling/v1", "kind": "Scale",
+            "metadata": {"name": "w-max", "namespace": "default"},
+            "spec": {"replicas": 4}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 403, "{}", r.body);
+    assert_eq!(mock.count("/deny-scale-val"), 1);
 }
 
 fn deployment(name: &str) -> Value {
