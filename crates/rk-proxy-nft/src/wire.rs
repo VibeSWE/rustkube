@@ -7,7 +7,9 @@
 //! * `nlmsghdr` and `nlattr` headers use host byte order (`to_ne_bytes`).
 //! * `nfgenmsg.res_id` and `NFTA_*` scalar attributes use big-endian (`to_be_bytes`).
 //! * Every batch is framed by `NFNL_MSG_BATCH_BEGIN` .. `NFNL_MSG_BATCH_END`
-//!   with `NLM_F_ACK` on `BATCH_END` (ADR-023 `BATCH_END`-only ACK).
+//!   (without `NLM_F_ACK` on `BATCH_END`, matching `libnftnl`) and confirmed by
+//!   a trailing `NFT_MSG_GETGEN` fence datagram so commit confirmation works
+//!   identically on Linux `< 6.10` and `>= 6.10`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1505,16 +1507,18 @@ impl NftBatch {
         Ok(self)
     }
 
-    /// Finalizes the batch by appending `NFNL_MSG_BATCH_END` with `NLM_F_ACK`
-    /// (ADR-023 `BATCH_END`-only ACK).
+    /// Finalizes the batch by appending `NFNL_MSG_BATCH_END` (`NLM_F_REQUEST`).
+    ///
+    /// `NLM_F_ACK` is intentionally omitted on `NFNL_MSG_BATCH_END` (matching
+    /// `libnftnl`'s `nftnl_batch_end`): Linux kernels `< 6.10` ignore `NLM_F_ACK`
+    /// on `BATCH_END` and never emit a zero-errno ACK on success, whereas kernels
+    /// `>= 6.10` emit one when requested. Omitting it makes kernel behavior uniform
+    /// across all kernel versions; callers confirm completion via a trailing
+    /// `NFT_MSG_GETGEN` fence datagram (and [`parse_batch_commit_reply`] still
+    /// drains any `NLMSG_ERROR(0)` ACK cleanly if one arrives).
     pub fn finalize(mut self) -> Result<FinalizedBatch, NftError> {
         let end_seq = next_seq();
-        let start = push_nlmsghdr(
-            &mut self.buf,
-            NFNL_MSG_BATCH_END,
-            NLM_F_REQUEST | NLM_F_ACK,
-            end_seq,
-        );
+        let start = push_nlmsghdr(&mut self.buf, NFNL_MSG_BATCH_END, NLM_F_REQUEST, end_seq);
         push_nfgenmsg(&mut self.buf, AF_UNSPEC, NFNL_SUBSYS_NFTABLES);
         finalize_nlmsg_at(&mut self.buf, start)?;
         Ok(FinalizedBatch {
@@ -1651,9 +1655,14 @@ pub enum TableOwnerProbe {
 /// `expected_table`'s presence and `NFTA_TABLE_USERDATA` into `out`; returns
 /// `Ok(true)` on `NLMSG_DONE`. Enforces `NLM_F_DUMP_INTR` (`EAGAIN`) and a
 /// negative `NLMSG_DONE` status like the chain / set dumps.
+///
+/// R5 P1-4: only frames carrying BOTH `seq` and (when `Some`) the socket's
+/// own port ID `expected_pid` are interpreted; a matching-sequence frame
+/// from another port (including its `NLMSG_DONE`) is skipped.
 pub fn parse_table_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut TableOwnerProbe,
 ) -> Result<bool, NftError> {
@@ -1663,7 +1672,7 @@ pub fn parse_table_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1683,7 +1692,11 @@ pub fn parse_table_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1786,10 +1799,12 @@ fn check_dump_done_status(payload: &[u8], ctx: &str) -> Result<(), NftError> {
 /// entries belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_chain_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<(String, bool)>,
 ) -> Result<bool, NftError> {
@@ -1798,7 +1813,7 @@ pub fn parse_chain_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1818,7 +1833,11 @@ pub fn parse_chain_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1885,10 +1904,12 @@ pub fn parse_chain_dump_datagram(
 /// belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_set_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<String>,
 ) -> Result<bool, NftError> {
@@ -1897,7 +1918,7 @@ pub fn parse_set_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1917,7 +1938,11 @@ pub fn parse_set_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1984,6 +2009,21 @@ pub fn parse_set_dump_datagram(
     Ok(false)
 }
 
+/// Sequence and port-ID correlation bounds for a committed batch confirmed by a
+/// trailing `NFT_MSG_GETGEN` fence datagram.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BatchReplyFilter {
+    /// Sequence number of `NFNL_MSG_BATCH_BEGIN`.
+    pub begin_seq: u32,
+    /// Sequence number of `NFNL_MSG_BATCH_END`.
+    pub end_seq: u32,
+    /// Sequence number of the trailing `NFT_MSG_GETGEN` fence request.
+    pub gen_seq: u32,
+    /// Optional expected netlink port ID (`nlmsg_pid`). When `Some(pid)`, frames
+    /// carrying a different `nlmsg_pid` are ignored.
+    pub expected_pid: Option<u32>,
+}
+
 /// Outcome of scanning one netlink reply datagram during batch commit.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BatchAckOutcome {
@@ -2012,6 +2052,164 @@ fn parse_nlmsg_error_code(payload: &[u8], ctx: &str) -> Result<i32, NftError> {
         ));
     };
     Ok(i32::from_ne_bytes([e0, e1, e2, e3]))
+}
+
+fn parse_newgen_genid(payload: &[u8], ctx: &str) -> Result<u32, NftError> {
+    let Some(attrs) = payload.get(4..) else {
+        return Err(NftError::new(
+            NftErrorKind::Protocol,
+            ctx,
+            "truncated nfgenmsg",
+        ));
+    };
+    let mut genid: Option<u32> = None;
+    for item in nla_iter(attrs) {
+        let (kind, val) = item?;
+        if kind & NLA_TYPE_MASK == NFTA_GEN_ID {
+            let b4 = <[u8; 4]>::try_from(val).map_err(|err| {
+                NftError::new(
+                    NftErrorKind::Protocol,
+                    ctx,
+                    format!("NFTA_GEN_ID attribute is not 4 bytes: {err}"),
+                )
+            })?;
+            genid = Some(u32::from_be_bytes(b4));
+        }
+    }
+    genid.ok_or_else(|| {
+        NftError::new(
+            NftErrorKind::Protocol,
+            ctx,
+            "NFT_MSG_NEWGEN missing NFTA_GEN_ID attribute",
+        )
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn build_batch_op_error(
+    msg_seq: u32,
+    errno: i32,
+    begin_seq: u32,
+    end_seq: u32,
+    labels: &[(u32, String)],
+) -> NftError {
+    let pos_errno = errno.saturating_abs();
+    let io_err = std::io::Error::from_raw_os_error(pos_errno);
+    let label = if msg_seq == begin_seq {
+        "BATCH_BEGIN"
+    } else if msg_seq == end_seq {
+        "BATCH_END"
+    } else {
+        labels
+            .iter()
+            .find(|(s, _)| *s == msg_seq)
+            .map_or("unknown", |(_, l)| l.as_str())
+    };
+    NftError::kernel(
+        pos_errno,
+        format!("nft batch op `{label}` (seq={msg_seq})"),
+        format!("kernel error {errno}: {io_err}"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn build_getgen_fence_error(msg_seq: u32, errno: i32) -> NftError {
+    let pos_errno = errno.saturating_abs();
+    let io_err = std::io::Error::from_raw_os_error(pos_errno);
+    NftError::new(
+        NftErrorKind::AmbiguousCommit,
+        format!("nft batch fence GETGEN (seq={msg_seq})"),
+        format!("kernel error {errno}: {io_err}"),
+    )
+}
+
+/// Parses one netlink reply datagram for an `NFNL_MSG_BATCH_BEGIN..END` batch
+/// confirmed by a trailing `NFT_MSG_GETGEN` fence (`filter.gen_seq`).
+///
+/// * Filters frames by `filter.expected_pid` (when `Some`) and correlates batch
+///   `NLMSG_ERROR` messages against `[filter.begin_seq..=filter.end_seq]`
+///   (wrapping-safe) and the fence reply against `filter.gen_seq`.
+/// * Captures the first non-zero batch `NLMSG_ERROR` into `first_err` with its
+///   operation label (`BATCH_BEGIN`, inner op label, or `BATCH_END`).
+/// * Absorbs zero-errno `NLMSG_ERROR` ACKs (such as Linux `>= 6.10` `BATCH_END`
+///   ACKs or inner ACKs) without terminating early so the trailing `NFT_MSG_NEWGEN`
+///   is always drained and never desynchronizes the socket.
+/// * Returns `Ok(true)` once the fence reply for `filter.gen_seq` (`NFT_MSG_NEWGEN`
+///   or a NON-ZERO `NLMSG_ERROR`) has been observed, and `Ok(false)` while still
+///   awaiting it; a zero-errno `NLMSG_ERROR` for `filter.gen_seq` never completes it.
+pub fn parse_batch_commit_reply(
+    buf: &[u8],
+    filter: BatchReplyFilter,
+    labels: &[(u32, String)],
+    first_err: &mut Option<NftError>,
+) -> Result<bool, NftError> {
+    const CTX: &str = "nft batch reply";
+    let mut offset = 0usize;
+    let mut saw_fence = false;
+    while offset < buf.len() {
+        let Some(rest) = buf.get(offset..) else {
+            break;
+        };
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, p0, p1, p2, p3]) =
+            rest.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "truncated nlmsg header",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "malformed nlmsg length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
+        let msg_pid = u32::from_ne_bytes([p0, p1, p2, p3]);
+        if filter.expected_pid.is_none_or(|pid| msg_pid == pid) {
+            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
+            if msg_seq == filter.gen_seq {
+                if msg_type == nft_msg_type(NFT_MSG_NEWGEN) {
+                    let _genid = parse_newgen_genid(payload, CTX)?;
+                    saw_fence = true;
+                } else if msg_type == NLMSG_ERROR {
+                    // R2: the fence `NFT_MSG_GETGEN` carries no `NLM_F_ACK`, so ONLY
+                    // `NFT_MSG_NEWGEN` or a FAILING `NLMSG_ERROR` answers it. A zero-errno
+                    // `NLMSG_ERROR` for `gen_seq` is absorbed and never completes the
+                    // commit ahead of a batch error or the real `NFT_MSG_NEWGEN`.
+                    let errno = parse_nlmsg_error_code(payload, CTX)?;
+                    if errno != 0 {
+                        saw_fence = true;
+                        if first_err.is_none() {
+                            *first_err = Some(build_getgen_fence_error(msg_seq, errno));
+                        }
+                    }
+                }
+            } else if msg_type == NLMSG_ERROR {
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
+                if seq_in_range(msg_seq, filter.begin_seq, filter.end_seq)
+                    && errno != 0
+                    && first_err.is_none()
+                {
+                    *first_err = Some(build_batch_op_error(
+                        msg_seq,
+                        errno,
+                        filter.begin_seq,
+                        filter.end_seq,
+                        labels,
+                    ));
+                }
+            }
+        }
+        offset = offset.saturating_add(align4(nl_len));
+    }
+    Ok(saw_fence)
 }
 
 /// Parses one datagram of `NLMSG_ERROR` replies for a committed [`NftBatch`].
@@ -2055,22 +2253,8 @@ pub fn parse_batch_ack(
             let errno = parse_nlmsg_error_code(payload, "nft batch ack")?;
             if seq_in_range(msg_seq, begin_seq, end_seq) {
                 if errno != 0 && first_err.is_none() {
-                    let pos_errno = errno.saturating_abs();
-                    let io_err = std::io::Error::from_raw_os_error(pos_errno);
-                    let label = if msg_seq == begin_seq {
-                        "BATCH_BEGIN"
-                    } else if msg_seq == end_seq {
-                        "BATCH_END"
-                    } else {
-                        labels
-                            .iter()
-                            .find(|(s, _)| *s == msg_seq)
-                            .map_or("unknown", |(_, l)| l.as_str())
-                    };
-                    *first_err = Some(NftError::kernel(
-                        pos_errno,
-                        format!("nft batch op `{label}` (seq={msg_seq})"),
-                        format!("kernel error {errno}: {io_err}"),
+                    *first_err = Some(build_batch_op_error(
+                        msg_seq, errno, begin_seq, end_seq, labels,
                     ));
                 }
                 if msg_seq == end_seq {
@@ -2091,17 +2275,31 @@ pub fn parse_batch_ack(
 
 /// Parses an `NFT_MSG_NEWGEN` reply datagram for `seq`, extracting `NFTA_GEN_ID`.
 pub fn parse_genid_reply(buf: &[u8], seq: u32) -> Result<Option<u32>, NftError> {
+    parse_genid_reply_for_pid(buf, seq, None)
+}
+
+/// Parses an `NFT_MSG_NEWGEN` reply datagram for `(seq, expected_pid)`,
+/// extracting `NFTA_GEN_ID`.
+///
+/// When `expected_pid` is `Some(pid)`, frames carrying a different `nlmsg_pid`
+/// are skipped.
+pub fn parse_genid_reply_for_pid(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+) -> Result<Option<u32>, NftError> {
+    const CTX: &str = "GETGEN reply";
     let mut offset = 0usize;
     while offset < buf.len() {
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, p0, p1, p2, p3]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
                 NftErrorKind::Protocol,
-                "GETGEN reply",
+                CTX,
                 "truncated nlmsg header",
             ));
         };
@@ -2109,53 +2307,31 @@ pub fn parse_genid_reply(buf: &[u8], seq: u32) -> Result<Option<u32>, NftError> 
         if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
             return Err(NftError::new(
                 NftErrorKind::Protocol,
-                "GETGEN reply",
+                CTX,
                 "malformed nlmsg length",
             ));
         }
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes([p0, p1, p2, p3]);
+        if expected_pid.is_none_or(|pid| msg_pid == pid) && msg_seq == seq {
             let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
             if msg_type == NLMSG_ERROR {
-                let errno = parse_nlmsg_error_code(payload, "GETGEN reply")?;
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
                 if errno != 0 {
                     let pos = errno.saturating_abs();
                     let io_err = std::io::Error::from_raw_os_error(pos);
                     if pos == ERRNO_EINVAL {
                         return Err(NftError::new(
                             NftErrorKind::Unsupported,
-                            "GETGEN reply",
+                            CTX,
                             format!("{errno}: {io_err} (nf_tables netlink subsystem unavailable)"),
                         ));
                     }
-                    return Err(NftError::kernel(
-                        pos,
-                        "GETGEN reply",
-                        format!("{errno}: {io_err}"),
-                    ));
+                    return Err(NftError::kernel(pos, CTX, format!("{errno}: {io_err}")));
                 }
             } else if msg_type == nft_msg_type(NFT_MSG_NEWGEN) {
-                let Some(attrs) = payload.get(4..) else {
-                    return Err(NftError::new(
-                        NftErrorKind::Protocol,
-                        "GETGEN reply",
-                        "truncated nfgenmsg",
-                    ));
-                };
-                for item in nla_iter(attrs) {
-                    let (kind, val) = item?;
-                    if kind & NLA_TYPE_MASK == NFTA_GEN_ID {
-                        let b4 = <[u8; 4]>::try_from(val).map_err(|err| {
-                            NftError::new(
-                                NftErrorKind::Protocol,
-                                "GETGEN reply",
-                                format!("NFTA_GEN_ID attribute is not 4 bytes: {err}"),
-                            )
-                        })?;
-                        return Ok(Some(u32::from_be_bytes(b4)));
-                    }
-                }
+                return Ok(Some(parse_newgen_genid(payload, CTX)?));
             }
         }
         offset = offset.saturating_add(align4(nl_len));

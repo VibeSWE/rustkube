@@ -11,8 +11,9 @@
 //!   `ts-*` tables, `-100`/`100` NAT hooks, `0x00ff_0000` fwmarks, and
 //!   `100.64.0.0/10` CGNAT range).
 //! * **Pure-Rust `AF_NETLINK` `NETLINK_NETFILTER` batch codec** with
-//!   `NFNL_MSG_BATCH_BEGIN..END`, `BATCH_END`-only `NLM_F_ACK`, prompt abort
-//!   detection + `MSG_DONTWAIT` drain, and generation-ID conflict retry.
+//!   `NFNL_MSG_BATCH_BEGIN..END`, trailing `NFT_MSG_GETGEN` commit-fence
+//!   verification (uniform across Linux `< 6.10` and `>= 6.10`), and
+//!   generation-ID conflict retry.
 //! * **Dual-stack IPv4/IPv6 incremental programming** via [`ProxyNftApplier`]
 //!   with automatic `resync_full` recovery if the kernel reports `ENOENT`/`EEXIST`.
 
@@ -49,7 +50,7 @@ pub use applier::{
 pub use backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, FakeBatchRecord, FakeChainState, FakeNftBackend,
     FakeNftState, FakeSetState, FakeTableState, NFNETLINK_RECV_TIMEOUT, NetlinkNftBackend,
-    NftBackend, TableInventory,
+    NftBackend, RouteSocketOpener, TableInventory,
 };
 pub use conntrack::{
     ConntrackCleaner, CtEntry, CtTuple, FakeConntrackCleaner, IPCTNL_MSG_CT_DELETE,
@@ -80,9 +81,9 @@ pub use transaction::{
     split_transaction_into_batches,
 };
 pub use wire::{
-    BaseChainHook, BatchAckOutcome, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, DecodedFrameHeader,
-    FinalizedBatch, MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NF_ACCEPT, NF_DROP,
-    NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
+    BaseChainHook, BatchAckOutcome, BatchReplyFilter, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+    DecodedFrameHeader, FinalizedBatch, MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NF_ACCEPT,
+    NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
     NFNL_BATCH_END_LEN, NFNL_BATCH_GENID, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END,
     NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFT_MSG_DELCHAIN,
     NFT_MSG_DELRULE, NFT_MSG_DELSET, NFT_MSG_DELSETELEM, NFT_MSG_DELTABLE, NFT_MSG_GETCHAIN,
@@ -93,6 +94,7 @@ pub use wire::{
     RTN_LOCAL, SetElem, SetElemData, SetSpec, TableOwnerProbe, align4, decode_batch_headers,
     encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
     encode_gettable_dump_request, encode_ifname16, nft_msg_type, nla_iter, parse_batch_ack,
-    parse_chain_dump_datagram, parse_genid_reply, parse_set_dump_datagram,
-    parse_table_dump_datagram, validate_ifname, validate_nft_name,
+    parse_batch_commit_reply, parse_chain_dump_datagram, parse_genid_reply,
+    parse_genid_reply_for_pid, parse_set_dump_datagram, parse_table_dump_datagram, validate_ifname,
+    validate_nft_name,
 };
