@@ -895,14 +895,31 @@ pub struct NetlinkConntrackCleaner {
 
 impl NetlinkConntrackCleaner {
     /// Opens and binds a `NETLINK_NETFILTER` raw socket for `ctnetlink` queries & deletes.
+    ///
+    /// Binds to the CALLING THREAD's network namespace; a cleaner meant to
+    /// follow a [`crate::NetlinkNftBackend`] should come from
+    /// [`crate::NftBackend::default_conntrack_cleaner`], which verifies that.
     pub fn open() -> Result<Self, NftError> {
-        let sock = rustix::net::socket_with(
+        Self::open_via(Self::new_socket)
+    }
+
+    /// Creates the raw (unbound) `NETLINK_NETFILTER` socket [`Self::open`] uses.
+    pub(crate) fn new_socket() -> Result<OwnedFd, NftError> {
+        rustix::net::socket_with(
             AddressFamily::NETLINK,
             SocketType::RAW,
             SocketFlags::CLOEXEC,
             Some(rustix::net::netlink::NETFILTER),
         )
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open ctnetlink socket"))?;
+        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open ctnetlink socket"))
+    }
+
+    /// R5 P1-1: like [`Self::open`], but the socket comes from `create`
+    /// (e.g. a `socket()` call bracketed by network-namespace checks).
+    pub(crate) fn open_via(
+        create: impl FnOnce() -> Result<OwnedFd, NftError>,
+    ) -> Result<Self, NftError> {
+        let sock = create()?;
 
         sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
             |e| NftError::from_os_errno(e, NftErrorKind::Io, "set ctnetlink SO_RCVTIMEO"),

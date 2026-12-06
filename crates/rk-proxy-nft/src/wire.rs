@@ -1655,9 +1655,14 @@ pub enum TableOwnerProbe {
 /// `expected_table`'s presence and `NFTA_TABLE_USERDATA` into `out`; returns
 /// `Ok(true)` on `NLMSG_DONE`. Enforces `NLM_F_DUMP_INTR` (`EAGAIN`) and a
 /// negative `NLMSG_DONE` status like the chain / set dumps.
+///
+/// R5 P1-4: only frames carrying BOTH `seq` and (when `Some`) the socket's
+/// own port ID `expected_pid` are interpreted; a matching-sequence frame
+/// from another port (including its `NLMSG_DONE`) is skipped.
 pub fn parse_table_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut TableOwnerProbe,
 ) -> Result<bool, NftError> {
@@ -1667,7 +1672,7 @@ pub fn parse_table_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1687,7 +1692,11 @@ pub fn parse_table_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1790,10 +1799,12 @@ fn check_dump_done_status(payload: &[u8], ctx: &str) -> Result<(), NftError> {
 /// entries belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_chain_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<(String, bool)>,
 ) -> Result<bool, NftError> {
@@ -1802,7 +1813,7 @@ pub fn parse_chain_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1822,7 +1833,11 @@ pub fn parse_chain_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1889,10 +1904,12 @@ pub fn parse_chain_dump_datagram(
 /// belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_set_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<String>,
 ) -> Result<bool, NftError> {
@@ -1901,7 +1918,7 @@ pub fn parse_set_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1921,7 +1938,11 @@ pub fn parse_set_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,

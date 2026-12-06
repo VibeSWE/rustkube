@@ -16,7 +16,8 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use crate::conntrack::{ConntrackCleaner, NetlinkConntrackCleaner};
 pub use crate::error::CommitStats;
 use crate::error::{
-    ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT, ERRNO_ERESTART, NftError, NftErrorKind,
+    ERRNO_EACCES, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL, ERRNO_ENOENT,
+    ERRNO_EOPNOTSUPP, ERRNO_EPERM, ERRNO_ERESTART, NftError, NftErrorKind,
 };
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
@@ -100,11 +101,14 @@ pub(crate) mod io_fault {
     type Hook = Box<dyn FnMut(IoSite<'_>) -> Option<rustix::io::Errno>>;
     type ReopenHook = Box<dyn FnMut() -> Option<(OwnedFd, Option<u32>)>>;
     type NetnsHook = Box<dyn FnMut() -> Option<NetnsId>>;
+    type CtSocketHook = Box<dyn FnMut() -> Option<OwnedFd>>;
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static REOPEN: RefCell<Option<ReopenHook>> = const { RefCell::new(None) };
         static NETNS: RefCell<Option<NetnsHook>> = const { RefCell::new(None) };
+        static NETNS_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
+        static CT_SOCKET: RefCell<Option<CtSocketHook>> = const { RefCell::new(None) };
         static REPLY_CAP: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
@@ -130,6 +134,20 @@ pub(crate) mod io_fault {
         NETNS.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
 
+    /// R5 P1-1: replaces the `/proc/thread-self/ns/net` path the current
+    /// thread reads (e.g. with a nonexistent path, to prove an unreadable
+    /// thread identity fails closed instead of falling back elsewhere).
+    pub(crate) fn set_netns_path(path: Option<String>) {
+        NETNS_PATH.with(|p| *p.borrow_mut() = path);
+    }
+
+    /// R5 P1-1: supplies the default conntrack cleaner's socket for the
+    /// current thread (`None` from the hook fails its creation). Without a
+    /// hook a real `NETLINK_NETFILTER` socket is opened.
+    pub(crate) fn install_ct_socket(hook: impl FnMut() -> Option<OwnedFd> + 'static) {
+        CT_SOCKET.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
     /// Overrides the per-datagram reply cap (`MAX_REPLY_DATAGRAM_BYTES`) for
     /// the current thread, so over-cap datagrams fit a test socketpair.
     pub(crate) fn set_reply_cap(cap: Option<usize>) {
@@ -141,6 +159,8 @@ pub(crate) mod io_fault {
         HOOK.with(|h| *h.borrow_mut() = None);
         REOPEN.with(|h| *h.borrow_mut() = None);
         NETNS.with(|h| *h.borrow_mut() = None);
+        NETNS_PATH.with(|p| *p.borrow_mut() = None);
+        CT_SOCKET.with(|h| *h.borrow_mut() = None);
         REPLY_CAP.with(|c| c.set(None));
     }
 
@@ -155,6 +175,15 @@ pub(crate) mod io_fault {
     /// `Some(hooked identity)` when a netns hook is installed, else `None`.
     pub(super) fn netns() -> Option<Option<NetnsId>> {
         NETNS.with(|h| h.borrow_mut().as_mut().map(|hook| hook.as_mut()()))
+    }
+
+    pub(super) fn netns_path() -> Option<String> {
+        NETNS_PATH.with(|p| p.borrow().clone())
+    }
+
+    /// `Some(hook result)` when a conntrack-socket hook is installed.
+    pub(super) fn ct_socket() -> Option<Option<OwnedFd>> {
+        CT_SOCKET.with(|h| h.borrow_mut().as_mut().map(|hook| hook.as_mut()()))
     }
 
     pub(super) fn reply_cap() -> Option<usize> {
@@ -282,13 +311,21 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 /// Preferred socket send/receive buffer size (`2 MiB`) requested on `NETLINK_NETFILTER`.
 const PREFERRED_NETLINK_BUF_BYTES: usize = 2 * 1024 * 1024;
 
+/// R5 P1-1: the ONLY source of a thread's network-namespace identity.
+///
+/// `/proc/self/ns/net` is deliberately never consulted: it names the
+/// thread-group LEADER's namespace, which differs from the calling thread's
+/// after a `setns(CLONE_NEWNET)` on a worker thread. Without
+/// `/proc/thread-self` the identity is unreadable and every check fails closed.
+const THREAD_NETNS_PATH: &str = "/proc/thread-self/ns/net";
+
 /// R4 P1-3: identity `(st_dev, st_ino)` of a network namespace, read from
-/// the calling thread's `/proc/thread-self/ns/net` (`/proc/self/ns/net` on
-/// kernels without `/proc/thread-self`).
+/// the calling thread's `/proc/thread-self/ns/net` (R5 P1-1: no fallback).
 ///
 /// `socket()` binds a netlink socket to the CALLING THREAD's namespace, so
-/// [`NetlinkNftBackend`] records this at [`NetlinkNftBackend::open`] and
-/// refuses any replacement socket opened from a thread in another namespace.
+/// [`NetlinkNftBackend`] pins its namespace at [`NetlinkNftBackend::open`]
+/// ([`NetnsPin`]) and refuses any socket created while the creating thread is
+/// in another one.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NetnsId {
     dev: u64,
@@ -299,7 +336,8 @@ impl NetnsId {
     const CTX: &'static str = "NetlinkNftBackend: network namespace identity";
 
     /// Reads the calling thread's network-namespace identity; fails closed
-    /// (never guesses) when neither `/proc` path is readable.
+    /// (never guesses, never falls back to `/proc/self`) when
+    /// `/proc/thread-self/ns/net` is unreadable.
     fn current() -> Result<Self, NftError> {
         #[cfg(test)]
         if let Some(hooked) = io_fault::netns() {
@@ -311,38 +349,146 @@ impl NetnsId {
                 )
             });
         }
-        Self::read_proc()
+        let path = Self::thread_netns_path();
+        std::fs::metadata(&path)
+            .map(|md| Self::from_metadata(&md))
+            .map_err(|err| Self::unreadable(&path, &err))
     }
 
-    fn read_proc() -> Result<Self, NftError> {
-        use std::os::unix::fs::MetadataExt as _;
-        let mut last_err = None;
-        for path in ["/proc/thread-self/ns/net", "/proc/self/ns/net"] {
-            match std::fs::metadata(path) {
-                Ok(md) => {
-                    return Ok(Self {
-                        dev: md.dev(),
-                        ino: md.ino(),
-                    });
-                }
-                Err(err) => last_err = Some(err),
-            }
+    /// [`THREAD_NETNS_PATH`] (test builds may override it per thread).
+    fn thread_netns_path() -> String {
+        #[cfg(test)]
+        if let Some(path) = io_fault::netns_path() {
+            return path;
         }
-        Err(NftError::new(
+        THREAD_NETNS_PATH.to_owned()
+    }
+
+    fn from_metadata(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unreadable(path: &str, err: &std::io::Error) -> NftError {
+        NftError::new(
             NftErrorKind::Io,
             Self::CTX,
             format!(
-                "cannot read network namespace identity from /proc/thread-self/ns/net or /proc/self/ns/net: {}",
-                last_err.map_or_else(String::new, |e| e.to_string())
+                "cannot read the calling thread's network namespace identity from {path}: {err} \
+                 (failing closed; the thread-group leader's namespace is never substituted)"
+            ),
+        )
+    }
+}
+
+/// R5 P1-2: a LIVE kernel reference to the network namespace a
+/// [`NetlinkNftBackend`] was opened in, held for the backend's whole lifetime.
+///
+/// A bare `(st_dev, st_ino)` is not a stable identity: once every socket in
+/// the original namespace is closed (e.g. after retirement) the namespace
+/// can be destroyed and its `nsfs` inode number reused by a NEW namespace.
+/// Holding an open descriptor on `/proc/thread-self/ns/net` keeps the
+/// original namespace alive, so its `(st_dev, st_ino)` — read from the
+/// pinned descriptor itself (`fstat`) — cannot be reassigned while the
+/// backend exists. (`rustix` exposes no safe `SO_NETNS_COOKIE` getter and
+/// this crate is `#![forbid(unsafe_code)]`.)
+#[derive(Debug)]
+pub(crate) struct NetnsPin {
+    /// Owned descriptor on the namespace's `nsfs` inode (never read; held
+    /// only to pin the namespace).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held only so its open descriptor keeps the namespace alive"
+        )
+    )]
+    handle: std::fs::File,
+    /// `fstat(handle)` identity taken when pinned.
+    id: NetnsId,
+}
+
+impl NetnsPin {
+    /// Pins the calling thread's network namespace (fails closed when
+    /// `/proc/thread-self/ns/net` cannot be opened or `fstat`ed).
+    fn pin_current() -> Result<Self, NftError> {
+        let path = NetnsId::thread_netns_path();
+        let handle = std::fs::File::open(&path).map_err(|err| NetnsId::unreadable(&path, &err))?;
+        let md = handle
+            .metadata()
+            .map_err(|err| NetnsId::unreadable(&path, &err))?;
+        let id = NetnsId::from_metadata(&md);
+        // R5 P1-1: the pinned handle must be the namespace the calling
+        // thread is in RIGHT NOW (re-sampled by path after opening).
+        let now = NetnsId::current()?;
+        if now != id {
+            return Err(NftError::new(
+                NftErrorKind::Io,
+                NetnsId::CTX,
+                format!(
+                    "calling thread's network namespace {now:?} changed while pinning {id:?}; \
+                     refusing to open the backend"
+                ),
+            ));
+        }
+        Ok(Self { handle, id })
+    }
+
+    /// `fstat` identity of the pinned descriptor (unchanged for the
+    /// backend's lifetime because the descriptor keeps the namespace alive).
+    #[cfg(test)]
+    fn handle_identity(&self) -> std::io::Result<NetnsId> {
+        self.handle.metadata().map(|md| NetnsId::from_metadata(&md))
+    }
+
+    /// R5 P1-1: fails unless the calling thread is in the pinned namespace
+    /// right now (`when` names the sample point; an unreadable identity fails).
+    fn verify_current(&self, ctx: &str, when: &str) -> Result<(), NftError> {
+        let current = NetnsId::current()
+            .map_err(|err| NftError::new(err.kind(), ctx.to_owned(), err.detail().to_owned()))?;
+        if current == self.id {
+            return Ok(());
+        }
+        Err(NftError::new(
+            NftErrorKind::Io,
+            ctx.to_owned(),
+            format!(
+                "calling thread's network namespace {current:?} ({when}) differs from the pinned \
+                 namespace {:?} the backend was opened in; refusing to redirect netfilter \
+                 operations",
+                self.id
             ),
         ))
+    }
+
+    /// R5 P1-1: runs `create` (one `socket()` call) bracketed by two samples
+    /// of the calling thread's namespace — immediately BEFORE and immediately
+    /// AFTER — both of which must equal the pinned namespace. A socket created
+    /// across a namespace switch is dropped (closed) before it is returned,
+    /// so no request is ever sent on it.
+    fn create_bracketed<T>(
+        &self,
+        ctx: &str,
+        create: impl FnOnce() -> Result<T, NftError>,
+    ) -> Result<T, NftError> {
+        self.verify_current(ctx, "before socket creation")?;
+        let created = create()?;
+        // `created` is dropped (closed, unused) on mismatch.
+        self.verify_current(ctx, "after socket creation")?;
+        Ok(created)
     }
 }
 
 /// R4 P1-2: whether `dgram` carries the terminator of the dump
-/// `(local_pid, seq)` — its `NLMSG_DONE`, or a non-zero-errno `NLMSG_ERROR`
-/// (a dump that never started). Scans every frame of the datagram and stops
-/// at the first malformed one (nothing after it can be trusted).
+/// `(local_pid, seq)` — its `NLMSG_DONE`, or an `NLMSG_ERROR` whose errno
+/// proves the dump never started ([`dump_error_ends_dump`]). Scans every
+/// frame of the datagram and stops at the first malformed one (nothing after
+/// it can be trusted).
 fn dump_terminator_seen(dgram: &[u8], seq: u32, local_pid: Option<u32>) -> bool {
     let mut offset = 0usize;
     while let Some(rest) = dgram.get(offset..) {
@@ -367,7 +513,7 @@ fn dump_terminator_seen(dgram: &[u8], seq: u32, local_pid: Option<u32>) -> bool 
                     .get(NLMSG_HDRLEN..nl_len)
                     .and_then(<[u8]>::first_chunk::<4>)
                     .map(|&b| i32::from_ne_bytes(b));
-                if errno.is_some_and(|e| e != 0) {
+                if errno.is_some_and(dump_error_ends_dump) {
                     return true;
                 }
             }
@@ -375,6 +521,24 @@ fn dump_terminator_seen(dgram: &[u8], seq: u32, local_pid: Option<u32>) -> bool 
         offset = offset.saturating_add(align4(nl_len));
     }
     false
+}
+
+/// R5 P1-3: whether a correlated dump `NLMSG_ERROR(errno)` proves that NO
+/// kernel dump is left running for the socket.
+///
+/// Linux `__netlink_dump_start()` sets `cb_running` BEFORE the first
+/// `netlink_dump()`, which can fail with `-ENOBUFS` (receive buffer full, skb
+/// allocation failure) while leaving `cb_running` set; that error still
+/// reaches user space as an `NLMSG_ERROR`, and a later dump on the same socket
+/// then fails with `EBUSY`. Only errnos returned before dump startup (request
+/// validation, permission, lookup) are accepted as terminators; every other
+/// errno (`ENOBUFS`, `EAGAIN`, `EINTR`, `ENOMEM`, `EBUSY`, unknown ...) requires
+/// the dump's correlated `NLMSG_DONE`, or the socket is retired.
+const fn dump_error_ends_dump(errno: i32) -> bool {
+    matches!(
+        errno.saturating_neg(),
+        ERRNO_ENOENT | ERRNO_EINVAL | ERRNO_EPERM | ERRNO_EACCES | ERRNO_EOPNOTSUPP
+    )
 }
 
 /// Real Linux `AF_NETLINK` `NETLINK_NETFILTER` transactional `nf_tables` backend.
@@ -391,9 +555,11 @@ fn dump_terminator_seen(dgram: &[u8], seq: u32, local_pid: Option<u32>) -> bool 
 /// (hard drain `recv` error, EOF, or [`MAX_ABORT_DRAIN_READS`] exhausted) is
 /// retired — closed, never reused — and the next call reopens a fresh one.
 ///
-/// R4 P1-3: a replacement socket is kept only when the reopening thread is
-/// still in the network namespace [`Self::open`] ran in; otherwise it is
-/// closed unused and the backend stays retired (fails closed).
+/// R4 P1-3 / R5 P1-1 / R5 P1-2: the namespace [`Self::open`] ran in is
+/// pinned for the backend's lifetime ([`NetnsPin`]); every socket (initial,
+/// replacement, default conntrack cleaner) is kept only when the creating
+/// thread is in that namespace both immediately before and immediately after
+/// `socket()`; otherwise it is closed unused and the call fails closed.
 pub struct NetlinkNftBackend {
     /// `None` once the socket was retired (reopened lazily by the next call).
     sock: Mutex<Option<NlSock>>,
@@ -403,8 +569,9 @@ pub struct NetlinkNftBackend {
     /// (derived from its `SO_SNDBUF`); re-derived under the `sock` mutex
     /// whenever a replacement socket is opened.
     max_datagram_bytes: AtomicUsize,
-    /// R4 P1-3: network namespace the original socket was opened in.
-    netns: NetnsId,
+    /// R4 P1-3 / R5 P1-2: live, pinned reference to the network namespace
+    /// the original socket was opened in.
+    netns: NetnsPin,
 }
 
 /// One bound `NETLINK_NETFILTER` socket plus its per-use retirement mark.
@@ -455,12 +622,16 @@ impl NetlinkNftBackend {
     /// `MSG_PEEK | MSG_TRUNC` sizing (`recv_whole_datagram`), so an `NLMSG_ERROR`
     /// header is never truncated away regardless of the echoed request size.
     ///
-    /// R4 P1-3: the calling thread's network-namespace identity is recorded
-    /// (failing closed when `/proc` cannot report it), so a later reopen of
-    /// a retired socket can never silently move to another namespace.
+    /// R4 P1-3 / R5 P1-1 / R5 P1-2: the calling thread's network namespace is
+    /// pinned by an open descriptor on `/proc/thread-self/ns/net` (failing
+    /// closed when it cannot be read; `/proc/self/ns/net` is never used), and
+    /// the socket is created between two matching samples of it, so neither
+    /// this socket nor a later replacement can silently land in another
+    /// namespace.
     pub fn open() -> Result<Self, NftError> {
-        let netns = NetnsId::current()?;
-        let (sock, local_pid, max_datagram_bytes) = Self::open_socket()?;
+        let netns = NetnsPin::pin_current()?;
+        let (sock, local_pid, max_datagram_bytes) =
+            Self::open_socket(&netns, "NetlinkNftBackend::open")?;
         Ok(Self {
             sock: Mutex::new(Some(NlSock::new(sock, local_pid))),
             use_genid_guard: true,
@@ -481,16 +652,19 @@ impl NetlinkNftBackend {
         }
     }
 
-    /// Opens, tunes and binds one `NETLINK_NETFILTER` socket; returns it with
-    /// its port ID and the derived `max_datagram_bytes`.
-    fn open_socket() -> Result<(OwnedFd, Option<u32>, usize), NftError> {
-        let sock = rustix::net::socket_with(
-            AddressFamily::NETLINK,
-            SocketType::RAW,
-            SocketFlags::CLOEXEC,
-            Some(rustix::net::netlink::NETFILTER),
-        )
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open NETLINK_NETFILTER"))?;
+    /// Opens, tunes and binds one `NETLINK_NETFILTER` socket in the pinned
+    /// namespace (R5 P1-1: `socket()` bracketed by [`NetnsPin`] checks);
+    /// returns it with its port ID and the derived `max_datagram_bytes`.
+    fn open_socket(netns: &NetnsPin, ctx: &str) -> Result<(OwnedFd, Option<u32>, usize), NftError> {
+        let sock = netns.create_bracketed(ctx, || {
+            rustix::net::socket_with(
+                AddressFamily::NETLINK,
+                SocketType::RAW,
+                SocketFlags::CLOEXEC,
+                Some(rustix::net::netlink::NETFILTER),
+            )
+            .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open NETLINK_NETFILTER"))
+        })?;
 
         sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
             |e| NftError::from_os_errno(e, NftErrorKind::Io, "set NETLINK_NETFILTER SO_RCVTIMEO"),
@@ -515,63 +689,48 @@ impl NetlinkNftBackend {
         Ok((sock, local_pid, max_datagram_bytes))
     }
 
-    /// Replaces a retired socket with a freshly bound one (new port ID);
-    /// returns it with its own effective send limit (R4 P2).
+    /// Replaces a retired socket with a freshly bound one (new port ID) in
+    /// the pinned namespace (R5 P1-1: `socket()` bracketed by namespace
+    /// checks); returns it with its own effective send limit (R4 P2).
     #[cold]
     #[inline(never)]
-    fn reopen_socket() -> Result<(NlSock, usize), NftError> {
+    fn reopen_socket(&self, ctx: &str) -> Result<(NlSock, usize), NftError> {
         #[cfg(test)]
         {
-            io_fault::reopen()
+            self.netns
+                .create_bracketed(ctx, || {
+                    io_fault::reopen().ok_or_else(|| {
+                        NftError::new(
+                            NftErrorKind::Io,
+                            "reopen NETLINK_NETFILTER",
+                            "test build: reopen refused",
+                        )
+                    })
+                })
                 .map(|(fd, pid)| {
                     let limit = Self::send_limit_for(&fd);
                     (NlSock::new(fd, pid), limit)
                 })
-                .ok_or_else(|| {
-                    NftError::new(
-                        NftErrorKind::Io,
-                        "reopen NETLINK_NETFILTER",
-                        "test build: reopen refused",
-                    )
-                })
         }
         #[cfg(not(test))]
         {
-            Self::open_socket().map(|(fd, pid, limit)| (NlSock::new(fd, pid), limit))
+            Self::open_socket(&self.netns, ctx)
+                .map(|(fd, pid, limit)| (NlSock::new(fd, pid), limit))
         }
     }
 
-    /// R4 P1-3: fails unless the calling thread is still in the network
-    /// namespace [`Self::open`] recorded (an unreadable identity fails too).
-    fn verify_netns(&self, ctx: &str) -> Result<(), NftError> {
-        let current = NetnsId::current()
-            .map_err(|err| NftError::new(err.kind(), ctx.to_owned(), err.detail().to_owned()))?;
-        if current == self.netns {
-            return Ok(());
-        }
-        Err(NftError::new(
-            NftErrorKind::Io,
-            ctx.to_owned(),
-            format!(
-                "calling thread's network namespace {current:?} differs from the namespace \
-                 {:?} the backend was opened in; refusing to redirect nf_tables operations",
-                self.netns
-            ),
-        ))
-    }
-
-    /// Reopens a retired socket, keeping it only when the calling thread is
-    /// still in the original network namespace (R4 P1-3; a mismatched
-    /// replacement is closed before ANY request is sent on it and the
-    /// backend stays retired), and adopts its send limit (R4 P2).
+    /// Reopens a retired socket, keeping it only when the calling thread was
+    /// in the pinned network namespace immediately before AND after
+    /// `socket()` (R4 P1-3 / R5 P1-1; a mismatched replacement is closed
+    /// before ANY request is sent on it and the backend stays retired), and
+    /// adopts its send limit (R4 P2).
     #[cold]
     #[inline(never)]
     fn reopen_checked(&self) -> Result<NlSock, NftError> {
         const CTX: &str = "NetlinkNftBackend: reopen retired socket";
-        let (sock, limit) =
-            Self::reopen_socket().map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))?;
-        // `sock` is dropped (closed, unused) on mismatch.
-        self.verify_netns(CTX)?;
+        let (sock, limit) = self
+            .reopen_socket(CTX)
+            .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))?;
         // Caller holds the `sock` mutex, so the new limit is published
         // together with the socket that it belongs to.
         self.max_datagram_bytes.store(limit, Ordering::Release);
@@ -832,9 +991,13 @@ impl NetlinkNftBackend {
     /// Linux `af_netlink.c` keeps `cb_running` set when a dump step hits
     /// `ENOBUFS`, and an `EAGAIN` read never resumes it, so the next dump
     /// would fail with `EBUSY`. Recovery therefore also requires observing
-    /// the dump's own correlated terminator (`NLMSG_DONE`, or a non-zero
-    /// `NLMSG_ERROR`, for `(local_pid, seq)`), before or during the drain;
+    /// the dump's own correlated terminator (`NLMSG_DONE`, or an
+    /// `NLMSG_ERROR` whose errno proves the dump never started — R5 P1-3:
+    /// NOT `ENOBUFS` — for `(local_pid, seq)`), before or during the drain;
     /// reaching `EAGAIN` without it RETIRES the socket.
+    ///
+    /// R5 P1-4: `parse` receives the socket's port ID, so a matching-sequence
+    /// frame from another port can never complete (or fail) the dump.
     ///
     /// R4 P1-1: an error returned from a retired socket is never
     /// `Kernel { ENOENT }` (it becomes [`NftErrorKind::Io`]), so no caller
@@ -898,8 +1061,8 @@ impl NetlinkNftBackend {
             sock.retire();
             return Self::retired_dump_error(
                 &err,
-                "dump terminator (NLMSG_DONE / NLMSG_ERROR) never observed; kernel dump may \
-                 still be running",
+                "dump terminator (NLMSG_DONE, or a pre-start NLMSG_ERROR) never observed; \
+                 kernel dump may still be running",
             );
         }
         err
@@ -936,7 +1099,7 @@ impl NetlinkNftBackend {
             seq,
             "NFT_MSG_GETCHAIN send",
             "NFT_MSG_GETCHAIN recv",
-            |dgram| parse_chain_dump_datagram(dgram, seq, table, &mut chains),
+            |dgram| parse_chain_dump_datagram(dgram, seq, sock.local_pid, table, &mut chains),
         ) {
             Ok(()) => Ok(chains),
             // R4 P1-1: `ENOENT` means "no such table" only on a socket that
@@ -973,7 +1136,7 @@ impl NetlinkNftBackend {
             seq,
             "NFT_MSG_GETTABLE send",
             "NFT_MSG_GETTABLE recv",
-            |dgram| parse_table_dump_datagram(dgram, seq, table, &mut probe),
+            |dgram| parse_table_dump_datagram(dgram, seq, sock.local_pid, table, &mut probe),
         )?;
         Ok(probe)
     }
@@ -987,7 +1150,7 @@ impl NetlinkNftBackend {
             seq,
             "NFT_MSG_GETSET send",
             "NFT_MSG_GETSET recv",
-            |dgram| parse_set_dump_datagram(dgram, seq, table, &mut sets),
+            |dgram| parse_set_dump_datagram(dgram, seq, sock.local_pid, table, &mut sets),
         ) {
             Ok(()) => Ok(sets),
             // R4 P1-1: see `dump_table_chains_locked`.
@@ -1352,29 +1515,49 @@ impl NetlinkNftBackend {
     }
 }
 
+impl NetlinkNftBackend {
+    /// Creates the default conntrack cleaner's raw socket (test builds may
+    /// substitute it via [`io_fault`]).
+    fn conntrack_socket() -> Result<OwnedFd, NftError> {
+        #[cfg(test)]
+        if let Some(hooked) = io_fault::ct_socket() {
+            return hooked.ok_or_else(|| {
+                NftError::new(
+                    NftErrorKind::Io,
+                    "open ctnetlink socket",
+                    "test build: conntrack socket refused",
+                )
+            });
+        }
+        NetlinkConntrackCleaner::new_socket()
+    }
+}
+
 impl NftBackend for NetlinkNftBackend {
     fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
         if txn.is_empty() {
             return Ok(CommitStats::default());
         }
-        // Verify the pre-packed atomic batch fits in ONE single netlink datagram before
-        // touching the socket — NEVER repack or split an atomic batch across datagrams!
-        let probe = txn.encode(self.use_genid_guard.then_some(0))?;
-        if probe.wire.len() > self.max_datagram_bytes() {
-            return Err(NftError::new(
-                NftErrorKind::InvalidInput,
-                "NetlinkNftBackend::apply_transaction",
-                format!(
-                    "atomic batch wire size {} exceeds max_datagram_bytes {}",
-                    probe.wire.len(),
-                    self.max_datagram_bytes()
-                ),
-            ));
-        }
-
+        let probe_len = txn.encode(self.use_genid_guard.then_some(0))?.wire.len();
         let (elements_added, elements_removed) = txn.element_counts();
-        let (wire_bytes, retries) =
-            self.with_sock(|sock| self.commit_single_with_retry_locked(sock, txn, false))?;
+        let (wire_bytes, retries) = self.with_sock(|sock| {
+            // Verify the pre-packed atomic batch fits in ONE single netlink datagram
+            // before sending anything (GETGEN included) — NEVER repack or split an atomic
+            // batch across datagrams! R5 P2: checked under the socket mutex AFTER any
+            // reopen, against the limit of the socket that will carry the batch, so a
+            // retired socket's stale (smaller) limit never blocks its replacement.
+            let limit = self.max_datagram_bytes();
+            if probe_len > limit {
+                return Err(NftError::new(
+                    NftErrorKind::InvalidInput,
+                    "NetlinkNftBackend::apply_transaction",
+                    format!(
+                        "atomic batch wire size {probe_len} exceeds max_datagram_bytes {limit}"
+                    ),
+                ));
+            }
+            self.commit_single_with_retry_locked(sock, txn, false)
+        })?;
         Ok(CommitStats {
             ops: txn.len(),
             elements_added,
@@ -1449,9 +1632,15 @@ impl NftBackend for NetlinkNftBackend {
     }
 
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
-        // R4 P1-3: conntrack must target the same namespace as nf_tables.
-        self.verify_netns("NetlinkNftBackend: open default conntrack cleaner")?;
-        Ok(Some(Box::new(NetlinkConntrackCleaner::open()?)))
+        // R4 P1-3 / R5 P1-1: conntrack must target the same (pinned)
+        // namespace as nf_tables; its `socket()` is bracketed like ours.
+        const CTX: &str = "NetlinkNftBackend: open default conntrack cleaner";
+        let cleaner = NetlinkConntrackCleaner::open_via(|| {
+            self.netns
+                .create_bracketed(CTX, Self::conntrack_socket)
+                .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
+        })?;
+        Ok(Some(Box::new(cleaner)))
     }
 }
 
@@ -2238,7 +2427,6 @@ fn get_table_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ERRNO_EINVAL;
     use crate::transaction::split_transaction_into_batches;
     use crate::wire::{
         AF_UNSPEC, NFPROTO_INET, NFT_MSG_GETGEN, NFT_MSG_NEWCHAIN, NFT_MSG_NEWGEN, NFT_MSG_NEWSET,
@@ -2290,6 +2478,11 @@ mod tests {
         NetnsId::current().expect("read /proc/thread-self/ns/net")
     }
 
+    /// Pins the test thread's real network namespace (no hook installed).
+    fn test_pin() -> NetnsPin {
+        NetnsPin::pin_current().expect("pin /proc/thread-self/ns/net")
+    }
+
     fn simple_table_txn(name: &str) -> NftTransaction {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::AddTable {
@@ -2314,7 +2507,7 @@ mod tests {
             use_genid_guard: false,
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(max_dgram),
-            netns: test_netns(),
+            netns: test_pin(),
         };
 
         // Build a transaction whose total encoded wire size exceeds `max_dgram` (4 KiB).
@@ -2469,7 +2662,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             let t = std::thread::spawn(move || {
                 // Reply to NFT_MSG_GETCHAIN.
@@ -2525,7 +2718,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             let t = std::thread::spawn(move || {
                 let seq_ch = read_seq(&server_fd);
@@ -2560,7 +2753,7 @@ mod tests {
                 use_genid_guard: true,
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             let t = std::thread::spawn(move || {
                 let seq = read_seq(&server_fd);
@@ -2602,7 +2795,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             (backend, server_fd)
         }
@@ -2679,7 +2872,7 @@ mod tests {
             use_genid_guard: false,
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-            netns: test_netns(),
+            netns: test_pin(),
         };
 
         let server = std::thread::spawn(move || {
@@ -2739,7 +2932,7 @@ mod tests {
             use_genid_guard: false,
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-            netns: test_netns(),
+            netns: test_pin(),
         };
 
         let server = std::thread::spawn(move || {
@@ -2802,7 +2995,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
 
             let server = std::thread::spawn(move || {
@@ -2869,7 +3062,7 @@ mod tests {
             use_genid_guard: true,
             max_genid_retries: 2,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-            netns: test_netns(),
+            netns: test_pin(),
         };
 
         let server = std::thread::spawn(move || {
@@ -2949,7 +3142,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             let start = Instant::now();
             let err = backend
@@ -2979,7 +3172,7 @@ mod tests {
                 use_genid_guard: false,
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-                netns: test_netns(),
+                netns: test_pin(),
             };
             let server = std::thread::spawn(move || {
                 let mut buf = vec![0u8; 4096];
@@ -3035,7 +3228,7 @@ mod tests {
             use_genid_guard: guard,
             max_genid_retries: retries,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
-            netns: test_netns(),
+            netns: test_pin(),
         };
         (backend, server_fd)
     }
@@ -4192,5 +4385,451 @@ mod tests {
             Err(rustix::io::Errno::AGAIN),
             "nothing may be sent for an over-limit batch"
         );
+    }
+
+    // ---- Astra R4 -> R5: thread netns pin, ENOBUFS dump error, port ID, stale limit ----
+
+    /// Overwrites a frame's `nlmsg_pid`.
+    fn r5_with_pid(mut frame: Vec<u8>, pid: u32) -> Vec<u8> {
+        if let Some(b) = frame.get_mut(12..16) {
+            b.copy_from_slice(&pid.to_ne_bytes());
+        }
+        frame
+    }
+
+    fn r5_newtable(seq: u32, pid: u32, name: &str, userdata: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let s = push_nlmsghdr(&mut out, nft_msg_type(NFT_MSG_NEWTABLE), 0x2, seq);
+        push_nfgenmsg(&mut out, NFPROTO_INET, 0);
+        push_nla_str(&mut out, 1, name).expect("name");
+        push_nla(&mut out, NFTA_TABLE_USERDATA, userdata).expect("udata");
+        finalize_nlmsg_at(&mut out, s).expect("fin");
+        r5_with_pid(out, pid)
+    }
+
+    fn r5_newset(seq: u32, pid: u32, name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let s = push_nlmsghdr(&mut out, nft_msg_type(NFT_MSG_NEWSET), 0x2, seq);
+        push_nfgenmsg(&mut out, NFPROTO_INET, 0);
+        push_nla_str(&mut out, 1, "rustkube_proxy").expect("tbl");
+        push_nla_str(&mut out, 2, name).expect("name");
+        finalize_nlmsg_at(&mut out, s).expect("fin");
+        r5_with_pid(out, pid)
+    }
+
+    /// A backend whose socket is already retired (the next call reopens).
+    fn r5_retired_backend() -> NetlinkNftBackend {
+        let (backend, server_fd) = r2_backend(None, false, 0);
+        *backend.sock.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        drop(server_fd);
+        backend
+    }
+
+    /// R5 P1-1 (a): an unreadable `/proc/thread-self/ns/net` fails closed
+    /// everywhere — identity, pin, reopen, conntrack cleaner — and is NEVER
+    /// replaced by `/proc/self/ns/net` (which is readable here, so any
+    /// fallback would have "succeeded"). No socket is even created.
+    #[test]
+    fn r5_p1_1_unreadable_thread_netns_fails_closed_without_self_fallback() {
+        const MISSING: &str = "/nonexistent/rk-r5/thread-self/ns/net";
+        assert!(
+            std::fs::metadata("/proc/self/ns/net").is_ok(),
+            "precondition: the leader's namespace is readable"
+        );
+        let backend = r5_retired_backend();
+        let reopens = std::rc::Rc::new(Cell::new(0usize));
+        let cts = std::rc::Rc::new(Cell::new(0usize));
+        let (r, c) = (reopens.clone(), cts.clone());
+        io_fault::set_netns_path(Some(MISSING.to_owned()));
+        io_fault::install_reopen(move || {
+            r.set(r.get() + 1);
+            None
+        });
+        io_fault::install_ct_socket(move || {
+            c.set(c.get() + 1);
+            None
+        });
+        let ident = NetnsId::current();
+        let pin = NetnsPin::pin_current();
+        let genid = backend.get_genid();
+        let conntrack = backend.default_conntrack_cleaner().map(|c| c.is_some());
+        io_fault::clear();
+
+        for err in [
+            ident.expect_err("identity"),
+            pin.expect_err("pin"),
+            genid.expect_err("reopen"),
+            conntrack.expect_err("conntrack"),
+        ] {
+            assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+            assert!(err.to_string().contains(MISSING), "{err}");
+            assert!(!err.to_string().contains("/proc/self/"), "{err}");
+        }
+        assert_eq!(reopens.get(), 0, "no replacement socket may be created");
+        assert_eq!(cts.get(), 0, "no conntrack socket may be created");
+        assert!(r4_is_retired(&backend));
+    }
+
+    /// R5 P1-1 (b): the creating thread's namespace is sampled immediately
+    /// before AND after `socket()`; a switch across creation (either sample
+    /// mismatching) fails closed, and a socket already created is CLOSED
+    /// without any request — for the reopen and the conntrack cleaner alike.
+    #[test]
+    fn r5_p1_1_netns_switch_across_socket_creation_fails_closed() {
+        let original = test_netns();
+        let other = NetnsId {
+            dev: original.dev,
+            ino: original.ino ^ 1,
+        };
+        let backend = r5_retired_backend();
+
+        // [before, after] samples; only `[original, original]` may succeed.
+        for (before, after) in [(original, other), (other, original)] {
+            // Fresh `[before, after]` sample sequence for each creation.
+            let bracket = move || {
+                let samples = Cell::new(0usize);
+                io_fault::install_netns(move || {
+                    let n = samples.get();
+                    samples.set(n + 1);
+                    Some(if n == 0 { before } else { after })
+                });
+            };
+            let (client, server) = r4_socketpair();
+            let created = std::rc::Rc::new(Cell::new(false));
+            let flag = created.clone();
+            let mut fresh = Some(client);
+            io_fault::install_reopen(move || {
+                flag.set(true);
+                fresh.take().map(|fd| (fd, Some(8383)))
+            });
+            let (ct_client, ct_server) = r4_socketpair();
+            let ct_created = std::rc::Rc::new(Cell::new(false));
+            let ct_flag = ct_created.clone();
+            let mut ct_fresh = Some(ct_client);
+            io_fault::install_ct_socket(move || {
+                ct_flag.set(true);
+                ct_fresh.take()
+            });
+            bracket();
+            let res = backend.get_genid();
+            bracket();
+            let conntrack = backend.default_conntrack_cleaner().map(|c| c.is_some());
+            // Created sockets were dropped by the failing call itself: the
+            // peers see EOF while the hooks (and nothing else) are still live.
+            let (peer, ct_peer) = if before == original {
+                (
+                    r4_next_request_type(&server),
+                    r4_next_request_type(&ct_server),
+                )
+            } else {
+                (None, None)
+            };
+            io_fault::clear();
+
+            let when = if before == original {
+                "after"
+            } else {
+                "before"
+            };
+            let err = res.expect_err("namespace switch across reopen");
+            assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+            assert!(err.context().contains("reopen"), "{err}");
+            assert!(
+                err.detail().contains(&format!("({when} socket creation)")),
+                "{err}"
+            );
+            let err = conntrack.expect_err("namespace switch across conntrack socket");
+            assert!(err.context().contains("conntrack"), "{err}");
+            assert!(
+                err.detail().contains(&format!("({when} socket creation)")),
+                "{err}"
+            );
+            assert_eq!(created.get(), before == original);
+            assert_eq!(ct_created.get(), before == original);
+            assert_eq!(peer, None, "replacement socket closed without any request");
+            assert_eq!(ct_peer, None, "conntrack socket closed without any request");
+            assert!(r4_is_retired(&backend), "backend must stay retired");
+        }
+
+        // Both samples in the pinned namespace: the replacement serves the call.
+        let (client, server) = r4_socketpair();
+        let mut fresh = Some(client);
+        io_fault::install_reopen(move || fresh.take().map(|fd| (fd, Some(8484))));
+        io_fault::install_netns(move || Some(original));
+        let server = std::thread::spawn(move || {
+            let g = r4_req_seq(&server);
+            r4_send(&server, &build_newgen_with_pid(g, 8484, 79));
+            server
+        });
+        let genid = backend.get_genid();
+        io_fault::clear();
+        let _server = server.join().expect("server");
+        assert_eq!(genid.expect("same-netns reopen"), 79);
+        assert!(!r4_is_retired(&backend));
+    }
+
+    /// R5 P1-2 (c): the backend holds ONE live descriptor on its namespace
+    /// for its whole lifetime — across repeated retirement and reopen it is
+    /// never closed or replaced, and `fstat` on it keeps reporting the
+    /// pinned identity (so that identity cannot be reassigned to a new
+    /// namespace while the backend exists).
+    #[test]
+    fn r5_p1_2_pinned_netns_handle_lives_across_retirement_and_reopen() {
+        use std::os::fd::AsRawFd as _;
+
+        let (backend, server_fd) = r2_backend(Some(8585), false, 0);
+        let pinned = backend.netns.id;
+        let raw = backend.netns.handle.as_raw_fd();
+        assert_eq!(pinned, test_netns());
+        assert_eq!(backend.netns.handle_identity().expect("fstat pin"), pinned);
+        drop(server_fd);
+
+        for (round, genid) in [(0u32, 90u32), (1, 91)] {
+            // Retire the live socket (its fd is closed).
+            *backend.sock.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            assert_eq!(backend.netns.handle.as_raw_fd(), raw, "round {round}");
+            assert_eq!(backend.netns.handle_identity().expect("fstat"), pinned);
+
+            let (client, server) = r4_socketpair();
+            let mut fresh = Some(client);
+            io_fault::install_reopen(move || fresh.take().map(|fd| (fd, Some(8585))));
+            let server = std::thread::spawn(move || {
+                let g = r4_req_seq(&server);
+                r4_send(&server, &build_newgen_with_pid(g, 8585, genid));
+                server
+            });
+            let got = backend.get_genid();
+            io_fault::clear();
+            let _server = server.join().expect("server");
+            assert_eq!(got.expect("reopen in the pinned namespace"), genid);
+            assert_eq!(backend.netns.id, pinned, "never re-pinned");
+            assert_eq!(
+                backend.netns.handle.as_raw_fd(),
+                raw,
+                "same live descriptor"
+            );
+            assert_eq!(backend.netns.handle_identity().expect("fstat"), pinned);
+        }
+    }
+
+    /// R5 P1-3: a correlated `NLMSG_ERROR(-ENOBUFS)` (Linux leaves
+    /// `cb_running` set) followed by `EAGAIN` with NO `NLMSG_DONE` retires the
+    /// socket and sends nothing more; a pre-start `ENOENT` (drain fine) keeps
+    /// the socket in service.
+    #[test]
+    fn r5_p1_3_enobufs_dump_error_requires_done_or_retires() {
+        let enobufs = rustix::io::Errno::NOBUFS.raw_os_error();
+
+        // GETTABLE probe and GETCHAIN inventory (retry budget 1: no retry).
+        for inventory in [false, true] {
+            let (backend, server_fd) = r2_backend(Some(7070), false, 1);
+            let server = std::thread::spawn(move || {
+                let seq = r4_req_seq(&server_fd);
+                r4_send(&server_fd, &build_nlmsg_err_with_pid(seq, 7070, -enobufs));
+                r4_next_request_type(&server_fd)
+            });
+            let err = if inventory {
+                backend
+                    .list_table_objects("rustkube_proxy")
+                    .expect_err("ENOBUFS dump")
+            } else {
+                backend
+                    .probe_table_owner("rustkube_proxy")
+                    .expect_err("ENOBUFS dump")
+            };
+            assert_eq!(err.kind(), NftErrorKind::Kernel { errno: enobufs }, "{err}");
+            assert!(err.detail().contains("terminator"), "{err}");
+            assert!(err.detail().contains("retired"), "{err}");
+            assert!(
+                r4_is_retired(&backend),
+                "ENOBUFS without NLMSG_DONE must retire"
+            );
+            assert_eq!(
+                server.join().expect("server"),
+                None,
+                "no request may follow on the retired socket (inventory={inventory})"
+            );
+        }
+
+        // ENOBUFS error, then the dump's own NLMSG_DONE is queued: kept.
+        {
+            let (backend, server_fd) = r2_backend(Some(7171), false, 0);
+            let server = std::thread::spawn(move || {
+                let seq = r4_req_seq(&server_fd);
+                let mut dgram = build_nlmsg_err_with_pid(seq, 7171, -enobufs);
+                dgram.extend_from_slice(&r5_with_pid(r4_done(seq), 7171));
+                r4_send(&server_fd, &dgram);
+                let g = r4_req_seq(&server_fd);
+                r4_send(&server_fd, &build_newgen_with_pid(g, 7171, 46));
+                server_fd
+            });
+            let err = backend
+                .probe_table_owner("rustkube_proxy")
+                .expect_err("ENOBUFS dump");
+            assert!(!err.detail().contains("retired"), "{err}");
+            assert_eq!(backend.get_genid().expect("reused socket"), 46);
+            let _server_fd = server.join().expect("server");
+        }
+
+        // Pre-start ENOENT, drain reaches EAGAIN: socket stays in service.
+        {
+            let (backend, server_fd) = r2_backend(Some(7272), false, 0);
+            let server = std::thread::spawn(move || {
+                let seq = r4_req_seq(&server_fd);
+                r4_send(
+                    &server_fd,
+                    &build_nlmsg_err_with_pid(seq, 7272, -ERRNO_ENOENT),
+                );
+                let g = r4_req_seq(&server_fd);
+                r4_send(&server_fd, &build_newgen_with_pid(g, 7272, 47));
+                server_fd
+            });
+            let err = backend
+                .probe_table_owner("rustkube_proxy")
+                .expect_err("ENOENT dump");
+            assert_eq!(
+                err.kind(),
+                NftErrorKind::Kernel {
+                    errno: ERRNO_ENOENT
+                }
+            );
+            assert!(!r4_is_retired(&backend));
+            assert_recv_queue_empty(&backend);
+            assert_eq!(backend.get_genid().expect("reused socket"), 47);
+            let _server_fd = server.join().expect("server");
+        }
+
+        // Unit level: only pre-start errnos terminate a dump.
+        for errno in [
+            ERRNO_ENOENT,
+            ERRNO_EINVAL,
+            ERRNO_EPERM,
+            ERRNO_EACCES,
+            ERRNO_EOPNOTSUPP,
+        ] {
+            assert!(
+                dump_terminator_seen(&build_nlmsg_err_with_pid(5, 1, -errno), 5, Some(1)),
+                "{errno}"
+            );
+        }
+        for errno in [
+            enobufs,
+            ERRNO_EAGAIN,
+            ERRNO_EBUSY,
+            rustix::io::Errno::INTR.raw_os_error(),
+            rustix::io::Errno::NOMEM.raw_os_error(),
+        ] {
+            assert!(
+                !dump_terminator_seen(&build_nlmsg_err_with_pid(5, 1, -errno), 5, Some(1)),
+                "{errno} must not end a dump"
+            );
+        }
+    }
+
+    /// R5 P1-4: a matching-sequence `NLMSG_DONE` from ANOTHER port ID that
+    /// arrives before the real records is ignored by live GETTABLE /
+    /// GETCHAIN / GETSET dumps: the probe still reports `Present`, the
+    /// inventory is complete, and the real `NLMSG_DONE` is consumed.
+    #[test]
+    fn r5_p1_4_wrong_port_done_does_not_complete_live_dumps() {
+        const MINE: u32 = 6060;
+        const THEIRS: u32 = 6061;
+
+        let (backend, server_fd) = r2_backend(Some(MINE), false, 0);
+        let server = std::thread::spawn(move || {
+            let seq = r4_req_seq(&server_fd);
+            r4_send(&server_fd, &r5_with_pid(r4_done(seq), THEIRS));
+            r4_send(
+                &server_fd,
+                &build_nlmsg_err_with_pid(seq, THEIRS, -ERRNO_ENOENT),
+            );
+            r4_send(&server_fd, &r5_newtable(seq, MINE, "rustkube_proxy", b"mk"));
+            r4_send(&server_fd, &r5_with_pid(r4_done(seq), MINE));
+
+            let seq = r4_req_seq(&server_fd);
+            let mut dgram = r5_with_pid(r4_done(seq), THEIRS);
+            dgram.extend_from_slice(&r5_with_pid(r4_newchain(seq, 0, "ghost"), THEIRS));
+            r4_send(&server_fd, &dgram);
+            r4_send(
+                &server_fd,
+                &r5_with_pid(r4_newchain(seq, 0, "c_real"), MINE),
+            );
+            r4_send(&server_fd, &r5_with_pid(r4_done(seq), MINE));
+
+            let seq = r4_req_seq(&server_fd);
+            r4_send(&server_fd, &r5_with_pid(r4_done(seq), THEIRS));
+            r4_send(&server_fd, &r5_newset(seq, MINE, "s_real"));
+            r4_send(&server_fd, &r5_with_pid(r4_done(seq), MINE));
+            server_fd
+        });
+        let probe = backend.probe_table_owner("rustkube_proxy");
+        let inventory = backend.list_table_objects("rustkube_proxy");
+        let _server_fd = server.join().expect("server");
+        assert_eq!(
+            probe.expect("probe"),
+            TableOwnerProbe::Present {
+                userdata: Some(b"mk".to_vec())
+            }
+        );
+        let inventory = inventory.expect("inventory");
+        assert_eq!(inventory.regular_chains, vec!["c_real".to_owned()]);
+        assert_eq!(inventory.sets, vec!["s_real".to_owned()]);
+        assert!(!r4_is_retired(&backend));
+        assert_recv_queue_empty(&backend);
+    }
+
+    /// R5 P2: the batch-size preflight runs AFTER the reopen, against the
+    /// replacement socket's limit: a retired small-limit socket never blocks
+    /// a larger batch that fits the larger-limit replacement.
+    #[test]
+    fn r5_p2_preflight_uses_replacement_socket_limit() {
+        let backend = r5_retired_backend();
+        backend.max_datagram_bytes.store(4096, Ordering::Release);
+
+        let (client, server) = r4_socketpair();
+        sockopt::set_socket_send_buffer_size(&client, 1024 * 1024).expect("grow SO_SNDBUF");
+        let expected = NetlinkNftBackend::send_limit_for(&client);
+
+        let mut txn = simple_table_txn("t_sndbuf_big");
+        let elems = (0u32..400)
+            .map(|i| SetElem {
+                key: i.to_ne_bytes().to_vec(),
+                data: SetElemData::Value(vec![10, 244, 1, 2, 0x1f, 0x90, 0, 0]),
+            })
+            .collect();
+        txn.push(NftOp::AddSetElems {
+            family: NFPROTO_INET,
+            table: "t_sndbuf_big".to_owned(),
+            set: "ep".to_owned(),
+            elems,
+        });
+        let wire = txn.encode(None).expect("encode").wire.len();
+        assert!(
+            wire > 4096 && wire <= expected,
+            "wire {wire} vs limit {expected}"
+        );
+
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1024 * 1024];
+            let batch = recv_datagram_headers(&server, &mut buf).expect("batch datagram");
+            assert_eq!(
+                batch.first().map(|h| h.msg_type),
+                Some(NFNL_MSG_BATCH_BEGIN)
+            );
+            let fence = recv_datagram_headers(&server, &mut buf).expect("fence");
+            let g = fence.first().expect("fence header").seq;
+            r4_send(&server, &build_newgen_with_pid(g, 0, 52));
+            server
+        });
+        let mut fresh = Some(client);
+        io_fault::install_reopen(move || fresh.take().map(|fd| (fd, None)));
+        let res = backend.apply_transaction(&txn);
+        io_fault::clear();
+        let _server = server.join().expect("server");
+        let stats = res.expect("larger batch commits on the larger-limit replacement");
+        assert_eq!(stats.wire_bytes, wire);
+        assert_eq!(backend.max_datagram_bytes(), expected);
+        assert!(!r4_is_retired(&backend));
+        assert_recv_queue_empty(&backend);
     }
 }

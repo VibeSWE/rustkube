@@ -4466,8 +4466,9 @@ fn r6_p2_6_foreign_non_utf8_chain_and_set_names_skipped_in_dump_parsers() {
     finish_msg(&mut chain_buf, sd);
 
     let mut parsed_chains = Vec::new();
-    let done = parse_chain_dump_datagram(&chain_buf, seq, RUSTKUBE_TABLE, &mut parsed_chains)
-        .expect("foreign non-UTF-8 chain names must be skipped without error");
+    let done =
+        parse_chain_dump_datagram(&chain_buf, seq, Some(0), RUSTKUBE_TABLE, &mut parsed_chains)
+            .expect("foreign non-UTF-8 chain names must be skipped without error");
     assert!(done);
     assert_eq!(
         parsed_chains,
@@ -4516,7 +4517,7 @@ fn r6_p2_6_foreign_non_utf8_chain_and_set_names_skipped_in_dump_parsers() {
     finish_msg(&mut set_buf, td);
 
     let mut parsed_sets = Vec::new();
-    let done_s = parse_set_dump_datagram(&set_buf, seq, RUSTKUBE_TABLE, &mut parsed_sets)
+    let done_s = parse_set_dump_datagram(&set_buf, seq, Some(0), RUSTKUBE_TABLE, &mut parsed_sets)
         .expect("foreign non-UTF-8 set names must be skipped without error");
     assert!(done_s);
     assert_eq!(parsed_sets, vec!["svc_vmap_v4".to_owned()]);
@@ -4529,8 +4530,9 @@ fn r6_p2_6_foreign_non_utf8_chain_and_set_names_skipped_in_dump_parsers() {
     push_raw_nla(&mut bad_owned, NFTA_CHAIN_NAME_ATTR, b"\xff\xfe\0");
     finish_msg(&mut bad_owned, b1);
     let mut bad_out = Vec::new();
-    let err_owned = parse_chain_dump_datagram(&bad_owned, seq, RUSTKUBE_TABLE, &mut bad_out)
-        .expect_err("non-UTF-8 chain name in our OWN table must still fail closed");
+    let err_owned =
+        parse_chain_dump_datagram(&bad_owned, seq, Some(0), RUSTKUBE_TABLE, &mut bad_out)
+            .expect_err("non-UTF-8 chain name in our OWN table must still fail closed");
     assert_eq!(err_owned.kind(), NftErrorKind::Protocol);
 }
 
@@ -12727,9 +12729,110 @@ mod r4_p1_3_table_owner {
             ("absent", TableOwnerProbe::Absent),
         ] {
             let mut p = TableOwnerProbe::Absent;
-            assert!(parse_table_dump_datagram(&dgram, seq, t, &mut p).unwrap());
+            assert!(parse_table_dump_datagram(&dgram, seq, Some(0), t, &mut p).unwrap());
             assert_eq!(p, want, "{t}");
         }
+    }
+
+    /// R5 P1-4: a matching-sequence `NLMSG_DONE` / data / `NLMSG_ERROR`
+    /// from ANOTHER port ID is ignored by all three dump parsers: it can
+    /// neither complete the dump nor change or fail its result.
+    #[test]
+    fn r5_p1_4_dump_parsers_ignore_matching_seq_wrong_port_frames() {
+        use rk_proxy_nft::{
+            NFT_MSG_NEWCHAIN, NFT_MSG_NEWSET, parse_chain_dump_datagram, parse_set_dump_datagram,
+        };
+
+        fn with_pid(mut frame: Vec<u8>, pid: u32) -> Vec<u8> {
+            frame[12..16].copy_from_slice(&pid.to_ne_bytes());
+            frame
+        }
+        fn nlmsg_err(seq: u32, errno: i32) -> Vec<u8> {
+            let mut body = errno.to_ne_bytes().to_vec();
+            body.extend_from_slice(&[0u8; 16]);
+            nlmsg(2, 0, seq, &body)
+        }
+        let (seq, mine, theirs) = (91u32, 4242u32, 4243u32);
+        let done = |pid| with_pid(nlmsg(3, 0x2, seq, &0i32.to_ne_bytes()), pid);
+
+        // GETTABLE: wrong-port DONE (and wrong-port ENOENT) BEFORE the real
+        // record and the real DONE.
+        let mut first = done(theirs);
+        first.extend(with_pid(nlmsg_err(seq, -2), theirs));
+        first.extend(with_pid(newtable(seq, "ghost", Some(b"x")), theirs));
+        let mut p = TableOwnerProbe::Absent;
+        assert!(
+            !parse_table_dump_datagram(&first, seq, Some(mine), "mine", &mut p).unwrap(),
+            "a wrong-port DONE must not complete the dump"
+        );
+        assert_eq!(p, TableOwnerProbe::Absent);
+        let mut second = with_pid(newtable(seq, "mine", Some(b"ours")), mine);
+        second.extend(done(mine));
+        assert!(parse_table_dump_datagram(&second, seq, Some(mine), "mine", &mut p).unwrap());
+        assert_eq!(
+            p,
+            TableOwnerProbe::Present {
+                userdata: Some(b"ours".to_vec())
+            }
+        );
+        let mut ghost = TableOwnerProbe::Absent;
+        assert!(!parse_table_dump_datagram(&first, seq, Some(mine), "ghost", &mut ghost).unwrap());
+        assert_eq!(ghost, TableOwnerProbe::Absent, "wrong-port record ignored");
+
+        // GETCHAIN / GETSET: wrong-port DONE first, then the real dump.
+        let chain = |pid, name: &str| {
+            let mut body = vec![NFPROTO_INET, 0, 0, 0];
+            body.extend(nla(1, b"rustkube_proxy\0"));
+            let mut n = name.as_bytes().to_vec();
+            n.push(0);
+            body.extend(nla(3, &n));
+            with_pid(nlmsg(nft_msg_type(NFT_MSG_NEWCHAIN), 0x2, seq, &body), pid)
+        };
+        let set = |pid, name: &str| {
+            let mut body = vec![NFPROTO_INET, 0, 0, 0];
+            body.extend(nla(1, b"rustkube_proxy\0"));
+            let mut n = name.as_bytes().to_vec();
+            n.push(0);
+            body.extend(nla(2, &n));
+            with_pid(nlmsg(nft_msg_type(NFT_MSG_NEWSET), 0x2, seq, &body), pid)
+        };
+        let mut chains = Vec::new();
+        let mut d1 = done(theirs);
+        d1.extend(chain(theirs, "ghost"));
+        assert!(
+            !parse_chain_dump_datagram(&d1, seq, Some(mine), "rustkube_proxy", &mut chains)
+                .unwrap()
+        );
+        let mut d2 = chain(mine, "real");
+        d2.extend(done(mine));
+        assert!(
+            parse_chain_dump_datagram(&d2, seq, Some(mine), "rustkube_proxy", &mut chains).unwrap()
+        );
+        assert_eq!(chains, vec![("real".to_owned(), false)]);
+        assert!(
+            parse_chain_dump_datagram(
+                &with_pid(nlmsg_err(seq, -2), theirs),
+                seq,
+                Some(mine),
+                "rustkube_proxy",
+                &mut chains
+            )
+            .is_ok(),
+            "a wrong-port NLMSG_ERROR must not fail the dump"
+        );
+
+        let mut sets = Vec::new();
+        let mut d1 = done(theirs);
+        d1.extend(set(theirs, "ghost"));
+        assert!(
+            !parse_set_dump_datagram(&d1, seq, Some(mine), "rustkube_proxy", &mut sets).unwrap()
+        );
+        let mut d2 = set(mine, "real");
+        d2.extend(done(mine));
+        assert!(
+            parse_set_dump_datagram(&d2, seq, Some(mine), "rustkube_proxy", &mut sets).unwrap()
+        );
+        assert_eq!(sets, vec!["real".to_owned()]);
     }
 
     /// A fresh table is created exclusively with this instance's unique
