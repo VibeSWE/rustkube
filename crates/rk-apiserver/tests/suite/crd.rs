@@ -955,3 +955,106 @@ fn r2_cr_decode_errors_are_framed_like_upstream() {
         "{s}"
     );
 }
+
+/// A2-P2-HTTP R3 CR findings:
+/// - P1: `HEAD W/a` -> 200; collection `PUT W {}` -> 400 `name must be provided`;
+/// - P1: `PUT W/a` with wrong `kind` and stale nonzero `resourceVersion` -> 409
+///   Conflict before kind validation (`store.go:807`);
+/// - P2: cluster-wide `PUT` on a namespaced installed CR -> plain-text `404 page not found\n`;
+/// - P1: `application/yaml` responses & request bodies on CRs.
+#[test]
+fn r3_cr_verb_dispatch_stale_rv_409_cluster_put_404_and_yaml() {
+    let a = api();
+    create_crd(&a);
+    let (code, created) = json_of(call(&a, Method::Post, WIDGETS, &widget("a", 1)));
+    assert_eq!(code, 201, "{created}");
+    let rv: u64 = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stale_rv = (rv + 999).to_string();
+
+    // P1: HEAD W/a -> 200 (CR dispatches by Kubernetes verb `get`, not go-restful).
+    let head_reply = call_raw(
+        &a,
+        Method::Head,
+        &format!("{WIDGETS}/a"),
+        &[],
+        "",
+        "application/json",
+    )
+    .into_response()
+    .unwrap();
+    assert_eq!(head_reply.code, 200);
+
+    // P1: collection PUT W {} -> 400 `name must be provided` (`namer.go:63`).
+    let (code, s) = json_of(call(&a, Method::Put, WIDGETS, &json!({})));
+    assert_eq!(code, 400, "{s}");
+    assert_eq!(s["message"], "name must be provided", "{s}");
+
+    // P1: stale resourceVersion -> 409 Conflict BEFORE kind validation (`store.go:807`).
+    let (code, s) = json_of(call(
+        &a,
+        Method::Put,
+        &format!("{WIDGETS}/a"),
+        &json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Gadget",
+            "metadata": { "name": "a", "resourceVersion": stale_rv }
+        }),
+    ));
+    assert_eq!(code, 409, "{s}");
+    assert_eq!(s["reason"], "Conflict", "{s}");
+
+    // P2: installed CR's cluster-wide PUT gets plain-text `404 page not found\n`.
+    let cw = call_raw(
+        &a,
+        Method::Put,
+        "/apis/example.com/v1/widgets",
+        b"{}",
+        "application/json",
+        "application/json",
+    )
+    .into_response()
+    .unwrap();
+    assert_eq!(cw.code, 404);
+    assert_eq!(cw.content_type, "text/plain; charset=utf-8");
+    assert_eq!(cw.body, b"404 page not found\n");
+
+    // P1: YAML GET / POST on CRs.
+    let yaml_get = call_raw(
+        &a,
+        Method::Get,
+        &format!("{WIDGETS}/a"),
+        &[],
+        "",
+        "application/yaml",
+    )
+    .into_response()
+    .unwrap();
+    assert_eq!(yaml_get.code, 200);
+    assert_eq!(yaml_get.content_type, "application/yaml");
+    let text = core::str::from_utf8(&yaml_get.body).unwrap();
+    assert!(text.contains("apiVersion: example.com/v1\n"), "{text}");
+    assert!(text.contains("kind: Widget\n"), "{text}");
+    assert!(text.contains("  name: a\n"), "{text}");
+
+    let yaml_post = call_raw(
+        &a,
+        Method::Post,
+        WIDGETS,
+        b"apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: yaml-w\nspec:\n  size: 3\n",
+        "application/yaml",
+        "application/yaml",
+    )
+    .into_response()
+    .unwrap();
+    assert_eq!(
+        yaml_post.code,
+        201,
+        "{}",
+        String::from_utf8_lossy(&yaml_post.body)
+    );
+    assert_eq!(yaml_post.content_type, "application/yaml");
+}

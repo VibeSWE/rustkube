@@ -524,16 +524,42 @@ impl CrSelectors {
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
+const CR_SERVED: ServedFormats = ServedFormats::JSON_ONLY.with(WireFormat::Yaml);
+
 fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: ServedFormats::JSON_ONLY,
+            served: CR_SERVED,
             endpoint,
             tables: true,
         },
     )
     .map_err(|e| ApiError::wire(&e))
+}
+
+fn encode_cr_value(v: &Value, format: WireFormat, pretty: bool) -> ApiResult<Vec<u8>> {
+    if format == WireFormat::Yaml {
+        return Ok(crate::yaml::value_to_yaml(v));
+    }
+    json(v, pretty)
+}
+
+fn decode_cr_req(
+    r: &CrRef,
+    req: &RestRequest<'_>,
+    fv: rk_wire::FieldValidation,
+) -> ApiResult<(Value, Vec<String>)> {
+    let format =
+        rk_wire::negotiate_input(req.content_type, CR_SERVED).map_err(|e| ApiError::wire(&e))?;
+    if format == WireFormat::Yaml {
+        let mut yaml_warnings = Vec::new();
+        let json_bytes = crate::yaml::yaml_to_json(req.body, fv, &mut yaml_warnings)?;
+        let (obj, mut warnings) = decode_request(&r.crd, &r.ver, &json_bytes, fv)?;
+        yaml_warnings.append(&mut warnings);
+        return Ok((obj, yaml_warnings));
+    }
+    decode_request(&r.crd, &r.ver, req.body, fv)
 }
 
 fn json(v: &Value, pretty: bool) -> ApiResult<Vec<u8>> {
@@ -707,19 +733,25 @@ where
             "scale" => c.ver.scale.is_some(),
             _ => false,
         };
-        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+        // Upstream `customresource_handler.go:226,273-281`: a scope mismatch
+        // (cluster-scoped CR with a namespace, or namespaced CR without a
+        // namespace outside `possiblyAcrossAllNamespacesVerbs = {list, watch}`)
+        // delegates to the `NonGoRestfulMux` plain-text `404 page not found`.
+        let across_all_ns = matches!(info.verb, Verb::List | Verb::Watch);
         let scope_ok = if c.crd.namespaced {
-            collection || !info.namespace.is_empty()
+            across_all_ns || !info.namespace.is_empty()
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok {
+        if !scope_ok {
+            return Ok(crate::rest::page_not_found());
+        }
+        if !sub_ok {
             return Err(ApiError::route_not_found());
         }
         let verb = info.verb;
         let not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
             _ => false,
         };
         if not_allowed {
@@ -749,6 +781,10 @@ where
                 label_selector: &label_selector,
             },
         )?;
+        // Upstream `customresource_handler.go:372` dispatches custom resources
+        // by Kubernetes request verb (`HEAD W/a` -> verb `get` -> 200;
+        // collection `PUT W` -> verb `update` -> `namer.go:63` 400
+        // `name must be provided`), without go-restful's built-in method rules.
         if !info.name.is_empty() && !matches!(verb, Verb::List | Verb::Watch) {
             if let Some(err) = ApiError::invalid_name_param(&info.name) {
                 return Err(err);
@@ -787,8 +823,14 @@ where
     async fn cr_dispatch(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let ns = c.ns;
         match (c.verb, c.info.subresource) {
-            // Collection PUT: the generic route `405` (see `resource_kind`).
-            (Verb::Update, _) if c.name().is_empty() => Err(ApiError::method_not_allowed()),
+            // Upstream `customresource_handler.go:372` + `handlers/namer.go:63`:
+            // named verbs (`update`, `patch`, `delete`, subresource `get`)
+            // without a path name return 400 `name must be provided`.
+            (Verb::Update | Verb::Patch | Verb::Delete, _) | (Verb::Get, "status" | "scale")
+                if c.name().is_empty() =>
+            {
+                Err(ApiError::bad_request("name must be provided"))
+            }
             (Verb::Get, "" | "status") => {
                 let n = negotiate(c.req.accept, EndpointKind::Get)?;
                 Self::validate_table_opts(c, n)?;
@@ -819,6 +861,7 @@ where
     // -----------------------------------------------------------------------
 
     async fn cr_entry(&self, r: &CrRef, key: &str, name: &str) -> ApiResult<Option<KvEntry>> {
+        ApiError::validate_storage_key(key)?;
         self.fetch(key)
             .await
             .map_err(|e| ApiError::store(r.gr(), name, &e))
@@ -1250,7 +1293,7 @@ where
     ) -> ApiResult<RestReply> {
         let pretty = c.pretty(n);
         let body = match n.target {
-            Target::Object => json(obj, pretty)?,
+            Target::Object => encode_cr_value(obj, n.format, pretty)?,
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let meta = TableListMeta {
@@ -1258,11 +1301,13 @@ where
                     ..TableListMeta::default()
                 };
                 let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                json(&partial(obj, n.meta_version.api_version()), pretty)?
-            }
+            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => encode_cr_value(
+                &partial(obj, n.meta_version.api_version()),
+                n.format,
+                pretty,
+            )?,
         };
         Ok(RestReply::Response(RestResponse {
             code,
@@ -1314,12 +1359,12 @@ where
                 l.insert("kind".into(), Value::from(r.crd.names.list_kind.clone()));
                 l.insert("metadata".into(), list_meta_json(meta));
                 l.insert("items".into(), Value::Array(items));
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 let mav = n.meta_version.api_version();
@@ -1331,7 +1376,7 @@ where
                     "items".into(),
                     Value::Array(items.iter().map(|o| partial(o, mav)).collect()),
                 );
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1356,6 +1401,7 @@ where
         validate_list_params(p)?;
         let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
         let prefix = r.collection(ns);
+        ApiError::validate_storage_key(&prefix)?;
         let (at, mut start_after) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let mut items = Vec::new();
@@ -1495,7 +1541,7 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_request(&r.crd, &r.ver, c.req.body, fv)?;
+        let (obj, mut warnings) = decode_cr_req(r, c.req, fv)?;
         let meta = meta_of(&obj, fv, &mut warnings)?;
         validate_request_kind(&obj, &r.crd, &meta.name)?;
         let w = CrWrite {
@@ -1618,14 +1664,8 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_request(&r.crd, &r.ver, c.req.body, fv)?;
+        let (obj, mut warnings) = decode_cr_req(r, c.req, fv)?;
         let meta = meta_of(&obj, fv, &mut warnings)?;
-        // Validation runs after the URL-name and resourceVersion checks
-        // `cr_update` performs first (upstream `update.go` `checkName`, then
-        // `store.Update`'s unconditional-update `422`).
-        if meta.name == c.name() && !meta.resource_version.is_empty() {
-            validate_request_kind(&obj, &r.crd, &meta.name)?;
-        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
@@ -1670,6 +1710,11 @@ where
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
         if entry.mod_rev != want {
             return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
+        // Upstream `store.go:807-827`: optimistic-lock conflict (`409`) runs
+        // before `BeforeUpdate` / kind validation (`422`).
+        if sub != "scale" {
+            validate_request_kind(&new, &r.crd, name)?;
         }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
@@ -2643,7 +2688,7 @@ fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResu
     Ok(RestReply::Response(RestResponse {
         code,
         content_type: n.content_type(),
-        body: encode_msg(s, WireFormat::Json, c.pretty(n))?,
+        body: encode_msg(s, n.format, c.pretty(n))?,
         resource_version: s.metadata.resource_version.clone(),
         ..RestResponse::default()
     }))

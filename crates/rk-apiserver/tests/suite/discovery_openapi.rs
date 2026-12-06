@@ -1537,6 +1537,22 @@ fn http_repeated_list_header_lines_combine() {
             )
             .await;
             assert_eq!(c, 200, "h2={h2}");
+            // `/openapi/v3` index serves 200 `text/plain; charset=utf-8`
+            // regardless of repeated `Accept` headers (`aggregator.go:257`).
+            let (c, h_v3, _) = send_raw(
+                addr,
+                h2,
+                "GET",
+                "/openapi/v3",
+                &[("accept", "text/html"), ("accept", "application/json")],
+            )
+            .await;
+            assert_eq!(c, 200, "h2={h2}");
+            assert_eq!(
+                h_v3.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "h2={h2}"
+            );
             assert_eq!(h["content-type"], "application/json");
             // The second Accept-Encoding line enables gzip.
             let (c, h, _) = send_raw(
@@ -1694,11 +1710,13 @@ fn openapi_v3_group_versions_serve_gnostic_protobuf() {
     let proto_prop = bytes_of(named(bytes_of(cp, 31)[0], 1, "protocol").unwrap(), 1)[0];
     assert_eq!(str_of(bytes_of(proto_prop, 33)[0], 3), "TCP");
     assert!(str_of(proto_prop, 34).contains("TCP"));
-    // The index is JSON only.
-    for accept in [V3_PB, "application/json;q=0, */*;q=1", "text/html"] {
-        assert_eq!(get(&api, "/openapi/v3", accept, "").code, 406, "{accept}");
+    // Upstream `/openapi/v3` index (`aggregator.go:257-268`) serves 200
+    // `text/plain; charset=utf-8` regardless of `Accept`.
+    for accept in [V3_PB, "application/json;q=0, */*;q=1", "text/html", "*/*"] {
+        let r = get(&api, "/openapi/v3", accept, "");
+        assert_eq!(r.code, 200, "{accept}");
+        assert_eq!(r.content_type, "text/plain; charset=utf-8", "{accept}");
     }
-    assert_eq!(get(&api, "/openapi/v3", "*/*", "").code, 200);
 }
 
 /// P1-2 / P2-17: built-in schemas carry upstream's explicit `required`
@@ -2166,6 +2184,14 @@ fn root_discovery_honours_exclusions_and_skips_unusable_clauses() {
     for (target, kind) in [("/api", "APIVersions"), ("/apis", "APIGroupList")] {
         let r = get(&api, target, "application/json;q=0, */*", "");
         assert_eq!(r.code, 200, "{target}");
+        assert_eq!(r.content_type, "application/yaml", "{target}");
+        let r = get(
+            &api,
+            target,
+            "application/json;q=0, application/yaml;q=0, */*",
+            "",
+        );
+        assert_eq!(r.code, 200, "{target}");
         assert_eq!(
             r.content_type, "application/vnd.kubernetes.protobuf",
             "{target}"
@@ -2204,7 +2230,7 @@ fn root_discovery_honours_exclusions_and_skips_unusable_clauses() {
 #[test]
 fn empty_accept_members_are_ignored() {
     let api = api();
-    for target in ["/openapi/v3", "/openapi/v2", "/openapi/v3/apis/apps/v1"] {
+    for target in ["/openapi/v2", "/openapi/v3/apis/apps/v1"] {
         assert_eq!(get(&api, target, "text/html,", "").code, 406, "{target}");
         assert_eq!(
             get(&api, target, ", text/html ,,", "").code,
@@ -2424,7 +2450,6 @@ fn quoted_accept_parameters_split_nothing() {
     let api = api();
     let quoted = r#"text/html;note="a, application/json, b""#;
     for target in [
-        "/openapi/v3",
         "/openapi/v2",
         "/openapi/v3/apis/apps/v1",
         "/apis",
@@ -2437,6 +2462,8 @@ fn quoted_accept_parameters_split_nothing() {
             "{target}"
         );
     }
+    // `/openapi/v3` index serves 200 regardless of `Accept` (`aggregator.go:257`).
+    assert_eq!(get(&api, "/openapi/v3", quoted, "").code, 200);
 }
 
 /// R4 P2-3: a matching legacy discovery clause containing quoted semicolons

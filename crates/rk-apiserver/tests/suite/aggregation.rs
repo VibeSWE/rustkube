@@ -1740,9 +1740,10 @@ async fn percent_encoded_paths_cannot_bypass_a_takeover() {
         // stopped by the pipeline's local-storage guard.
         assert_eq!(v["message"], "service unavailable", "{path}: {v}");
     }
-    // Paths the local router refuses are refused (upstream's unmatched-route
-    // `404`, EK15), never served.
-    let (code, _) = rig
+    // Upstream `kube-aggregator/pkg/apiserver/apiserver.go:578` matches
+    // the decoded group-version prefix `/apis/scheduling.k8s.io/v1/` and
+    // reaches the unavailable APIService proxy (`503 service unavailable`).
+    let (code, v) = rig
         .call(
             "admin",
             "GET",
@@ -1750,7 +1751,8 @@ async fn percent_encoded_paths_cannot_bypass_a_takeover() {
             &Value::Null,
         )
         .await;
-    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["message"], "service unavailable", "{v}");
 }
 
 /// P1-4: a takeover persisted before the server started is routed from the

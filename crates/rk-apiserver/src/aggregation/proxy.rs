@@ -331,6 +331,36 @@ pub fn request_attrs(method: &str, path: &str, query: Option<&str>) -> RequestAt
     })
 }
 
+/// Go `url.PathUnescape` for aggregation prefix matching and attribute
+/// derivation (`kube-aggregator/pkg/apiserver/apiserver.go:577-578`): decodes
+/// `%XX` escapes (including `%2F` -> `/`), rejecting malformed escapes, NUL
+/// bytes, or invalid UTF-8.
+pub(crate) fn unescape_path_for_prefix<'a>(raw: &'a str, out: &'a mut Vec<u8>) -> Option<&'a str> {
+    if !raw.contains('%') {
+        return (!raw.as_bytes().contains(&0)).then_some(raw);
+    }
+    out.clear();
+    out.reserve(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let byte = if c == b'%' {
+            let h = char::from(*b.get(i + 1)?).to_digit(16)?;
+            let l = char::from(*b.get(i + 2)?).to_digit(16)?;
+            i += 3;
+            u8::try_from((h << 4) | l).ok()?
+        } else {
+            i += 1;
+            c
+        };
+        if byte == 0 {
+            return None;
+        }
+        out.push(byte);
+    }
+    core::str::from_utf8(out).ok()
+}
+
 /// [`request_attrs`] of a raw request target (`/path?query`), via the
 /// exact [`rk_wire::parse_request_allow_dots`] router +
 /// [`crate::auth::request_target_from_http_method`] derivation of local
@@ -341,8 +371,17 @@ pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
     let m = rk_wire::Method::parse(method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = UrlScratch::new();
+    let mut unescaped_buf = Vec::new();
     let info = match rk_wire::parse_request_allow_dots(m, no_frag, &mut scratch) {
         Ok(i) => i,
+        Err(e) if e.kind() == rk_wire::WireErrorKind::UnroutablePath => {
+            let (raw_path, raw_q) = no_frag
+                .split_once('?')
+                .map_or((no_frag, None), |(p, q)| (p, Some(q)));
+            let decoded = unescape_path_for_prefix(raw_path, &mut unescaped_buf)
+                .ok_or_else(|| ApiError::wire(&e))?;
+            return attrs_from_decoded_path(method, m, decoded, raw_q);
+        }
         Err(_) => {
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();

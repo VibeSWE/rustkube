@@ -75,7 +75,21 @@ fn review_error(kind: &str, err: &ReviewError) -> ApiError {
             for e in errs {
                 let fp = FieldPath::new(&e.field);
                 let fe = match e.kind {
-                    FieldErrorKind::Invalid => MetaFieldError::invalid(&fp, "", &e.detail),
+                    FieldErrorKind::Invalid => {
+                        // Upstream `ValidateSelfSubjectAccessReviewSpec` /
+                        // `ValidateSubjectAccessReviewSpec` passes
+                        // `spec.NonResourceAttributes` (nil -> `null`) as the
+                        // invalid value when both attribute blocks are omitted.
+                        let bad = if e.field == "spec"
+                            && e.detail
+                                == "exactly one of nonResourceAttributes or resourceAttributes must be specified"
+                        {
+                            rk_api_meta::validation::BadValue::Null
+                        } else {
+                            rk_api_meta::validation::BadValue::from("")
+                        };
+                        MetaFieldError::invalid(&fp, bad, &e.detail)
+                    }
                     FieldErrorKind::Required => MetaFieldError::required(&fp, &e.detail),
                     FieldErrorKind::Forbidden => MetaFieldError::forbidden(&fp, &e.detail),
                 };
@@ -416,9 +430,13 @@ where
                         },
                     )
                     .await?;
+                // Upstream `pkg/registry/authorization/selfsubjectaccessreview/rest.go:69`:
+                // passes `authorizationapi.Kind(selfSAR.Kind)` where internal
+                // conversion cleared `TypeMeta.Kind` to `""` (so `details.kind`
+                // is omitted).
                 let mut out =
                     self_subject_access_review(&AuthzBridge(&*self.authz), req.identity, r)
-                        .map_err(|e| review_error("SelfSubjectAccessReview", &e))?;
+                        .map_err(|e| review_error("", &e))?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
@@ -467,7 +485,7 @@ where
                     )
                     .await?;
                 let mut out = subject_access_review(&AuthzBridge(&*self.authz), r)
-                    .map_err(|e| review_error("SubjectAccessReview", &e))?;
+                    .map_err(|e| review_error("", &e))?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }
@@ -491,7 +509,7 @@ where
                     )
                     .await?;
                 let mut out = local_subject_access_review(&AuthzBridge(&*self.authz), ns, r)
-                    .map_err(|e| review_error("LocalSubjectAccessReview", &e))?;
+                    .map_err(|e| review_error("", &e))?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warn)
             }

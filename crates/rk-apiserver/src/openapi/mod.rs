@@ -1324,15 +1324,16 @@ pub fn serve_v3(
         .unwrap_or("")
         .trim_matches('/');
     if key.is_empty() {
-        // The index is JSON only.
-        if httpcache::negotiate(req.accept, &V3_OFFERS[..1]).is_none() {
-            return Err(not_acceptable(MIME_JSON));
-        }
+        // Upstream `specProxier.handleDiscovery`
+        // (`kube-aggregator/pkg/controllers/openapiv3/aggregator/aggregator.go:257-268`)
+        // calls `http.ServeContent(w, r, "/openapi/v3", ...)` without `Accept`
+        // negotiation; `http.DetectContentType` on the JSON index yields
+        // `text/plain; charset=utf-8`.
         let d = docs(snap)?;
         return Ok(httpcache::serve(
             &d.v3_index,
             req,
-            serve_opts(MIME_JSON, None),
+            serve_opts("text/plain; charset=utf-8", None),
         ));
     }
     let d = docs(snap)?;

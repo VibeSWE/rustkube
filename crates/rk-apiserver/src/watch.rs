@@ -1444,6 +1444,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
+        ApiError::validate_storage_key(&prefix)?;
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
 

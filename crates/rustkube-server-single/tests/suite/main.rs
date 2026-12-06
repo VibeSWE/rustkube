@@ -9149,10 +9149,29 @@ async fn a2_r2_shipped_names_routes_and_accept() {
     let (code, body) = req("POST", "/apis", &[]).await;
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("\"APIGroupList\""), "{body}");
-    for method in ["POST", "HEAD", "DELETE"] {
+    for method in ["POST", "HEAD"] {
         let (code, body) = req(method, "/metrics", &[]).await;
         assert_eq!(code, 200, "{method} /metrics: {body}");
     }
+    // Upstream `EnableProfiling: true` default in v1.37.3 installs
+    // `MetricsWithReset` (`component-base/metrics/http.go:80`):
+    // `DELETE /metrics` resets the registry and returns `metrics reset\n`.
+    let (code, body) = req("DELETE", "/metrics", &[]).await;
+    assert_eq!((code, body.as_str()), (200, "metrics reset\n"));
+    // `/openapi/v3` index serves 200 regardless of `Accept` (`aggregator.go:257`).
+    let (code, body) = req("GET", "/openapi/v3", &[("accept", "text/html")]).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"paths\""), "{body}");
+    // `Accept: application/yaml` serves YAML for both objects and 404 Status.
+    let (code, body) = req(
+        "GET",
+        "/api/v1/namespaces/default/configmaps/missing-yaml",
+        &[("accept", "application/yaml")],
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
+    assert!(body.contains("kind: Status\n"), "{body}");
+    assert!(body.contains("reason: NotFound\n"), "{body}");
     let (code, body) = req("PUT", cms, &[("content-type", "application/json")]).await;
     assert_eq!(code, 405, "{body}");
     assert!(
@@ -9175,6 +9194,105 @@ async fn a2_r2_shipped_names_routes_and_accept() {
     )
     .await;
     assert_eq!(code, 200, "{body}");
+
+    // Shipped-server CR reachability (served-surface PR #7 `.with_crds()`):
+    // CRD install -> group discovery -> CR create -> HEAD 200, collection
+    // PUT 400, stale-RV PUT 409 before kind check, cluster-wide PUT 404,
+    // and YAML GET.
+    let send = |method: &'static str, path: &'static str, hdrs: &[(&str, &str)], body: &str| {
+        let mut raw =
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        for (k, v) in hdrs {
+            raw.push_str(k);
+            raw.push_str(": ");
+            raw.push_str(v);
+            raw.push_str("\r\n");
+        }
+        if !body.is_empty() {
+            raw.push_str("Content-Length: ");
+            raw.push_str(&body.len().to_string());
+            raw.push_str("\r\n");
+        }
+        raw.push_str("\r\n");
+        raw.push_str(body);
+        let ca_pem = ca_pem.clone();
+        async move {
+            raw_tls_exchange_bytes(
+                addr,
+                &ca_pem,
+                admin,
+                raw.as_bytes(),
+                Duration::from_secs(10),
+                true,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let crd = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"widgets.example.com"},"spec":{"group":"example.com","names":{"plural":"widgets","singular":"widget","kind":"Widget"},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}}"#;
+    let (code, resp) = send(
+        "POST",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        &[("Content-Type", "application/json")],
+        crd,
+    )
+    .await;
+    assert_eq!(code, 201, "create CRD: {resp}");
+    let (code, body) = req("GET", "/apis/example.com/v1", &[]).await;
+    assert_eq!(code, 200, "CR discovery: {body}");
+    assert!(body.contains("\"widgets\""), "{body}");
+    let cr = r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"a"}}"#;
+    let (code, resp) = send(
+        "POST",
+        "/apis/example.com/v1/namespaces/default/widgets",
+        &[("Content-Type", "application/json")],
+        cr,
+    )
+    .await;
+    assert_eq!(code, 201, "create CR: {resp}");
+    let (code, body) = req(
+        "HEAD",
+        "/apis/example.com/v1/namespaces/default/widgets/a",
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200, "HEAD CR: {body}");
+    let (code, resp) = send(
+        "PUT",
+        "/apis/example.com/v1/namespaces/default/widgets",
+        &[("Content-Type", "application/json")],
+        "{}",
+    )
+    .await;
+    assert_eq!(code, 400, "collection PUT CR: {resp}");
+    assert!(resp.contains("name must be provided"), "{resp}");
+    let stale = r#"{"apiVersion":"example.com/v1","kind":"Gadget","metadata":{"name":"a","resourceVersion":"1"}}"#;
+    let (code, resp) = send(
+        "PUT",
+        "/apis/example.com/v1/namespaces/default/widgets/a",
+        &[("Content-Type", "application/json")],
+        stale,
+    )
+    .await;
+    assert_eq!(code, 409, "stale RV PUT CR: {resp}");
+    assert!(resp.contains("the object has been modified"), "{resp}");
+    let (code, resp) = send(
+        "PUT",
+        "/apis/example.com/v1/widgets",
+        &[("Content-Type", "application/json")],
+        "{}",
+    )
+    .await;
+    assert_eq!(code, 404, "cluster-wide PUT CR: {resp}");
+    assert!(resp.ends_with("\r\n\r\n404 page not found\n"), "{resp}");
+    let (code, body) = req(
+        "GET",
+        "/apis/example.com/v1/namespaces/default/widgets/a",
+        &[("accept", "application/yaml")],
+    )
+    .await;
+    assert_eq!(code, 200, "YAML GET CR: {body}");
+    assert!(body.contains("kind: Widget\n"), "{body}");
 
     handle.shutdown().await.unwrap();
 }

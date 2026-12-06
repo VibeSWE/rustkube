@@ -76,6 +76,7 @@ pub mod subresource;
 pub(crate) mod table;
 pub mod watch;
 pub mod webhook;
+pub(crate) mod yaml;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{

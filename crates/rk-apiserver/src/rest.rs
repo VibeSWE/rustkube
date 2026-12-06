@@ -46,8 +46,8 @@ use crate::ssa::{
 };
 use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
 
-/// Served wire formats (JSON + protobuf).
-pub const SERVED: ServedFormats = ServedFormats::DEFAULT;
+/// Served wire formats (JSON + YAML + protobuf).
+pub const SERVED: ServedFormats = ServedFormats::DEFAULT.with(WireFormat::Yaml);
 
 /// One transport-neutral request.
 #[derive(Clone, Copy, Debug)]
@@ -224,6 +224,11 @@ pub(crate) fn encode_msg<M: Message>(
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
+    let wire_fmt = if format == WireFormat::Yaml {
+        WireFormat::Json
+    } else {
+        format
+    };
     let mut out = Vec::with_capacity(256);
     SCRATCH
         .with(|cell| {
@@ -231,11 +236,20 @@ pub(crate) fn encode_msg<M: Message>(
             // Re-entrant use (never expected) falls back to a fresh buffer.
             let mut guard = cell.try_borrow_mut();
             let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-            let r = rk_wire::encode(m, format, pretty, &mut out, tmp);
+            let r = rk_wire::encode(
+                m,
+                wire_fmt,
+                pretty && format != WireFormat::Yaml,
+                &mut out,
+                tmp,
+            );
             tmp.reset();
             r
         })
         .map_err(|e| ApiError::wire(&e))?;
+    if format == WireFormat::Yaml {
+        return crate::yaml::json_to_yaml(&out);
+    }
     Ok(out)
 }
 
@@ -272,7 +286,10 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
 /// including `isPrettyPrint`: [`rk_wire::url::pretty_print`]).
 pub fn error_response_pretty(accept: &str, err: &ApiError, pretty: bool) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
-    let (format, ct) = if matches!(n.format, WireFormat::Protobuf | WireFormat::Json) {
+    let (format, ct) = if matches!(
+        n.format,
+        WireFormat::Protobuf | WireFormat::Json | WireFormat::Yaml
+    ) {
         (n.format, n.content_type())
     } else {
         (WireFormat::Json, "application/json")
@@ -346,73 +363,6 @@ fn go_restful_accept(accept: &str, routed_verb: Verb, subresource: &str) -> ApiR
     Err(ApiError::not_acceptable_route(&available))
 }
 
-/// Stands in for a `.` / `..` path segment so the router can place it
-/// ([`dot_name_target`]); it never reaches a handler as a name.
-const DOT_NAME_PLACEHOLDER: &str = "rk~dot~name";
-
-/// `target` with its single `.` / `..` segment (also percent-encoded) replaced
-/// by [`DOT_NAME_PLACEHOLDER`], plus that segment's decoded value. `None`
-/// when the path has no such segment, more than one, or another reason to be
-/// unroutable (which then still holds for the rewritten target).
-#[cold]
-#[inline(never)]
-fn dot_name_target(target: &str) -> Option<(String, &'static str)> {
-    let (path, query) = target
-        .split_once('?')
-        .map_or((target, None), |(p, q)| (p, Some(q)));
-    let body = path.strip_prefix('/')?;
-    let mut out = String::with_capacity(target.len() + DOT_NAME_PLACEHOLDER.len());
-    let mut dot = None;
-    for seg in body.split('/') {
-        out.push('/');
-        let d = match seg.to_ascii_lowercase().replace("%2e", ".").as_str() {
-            "." => Some("."),
-            ".." => Some(".."),
-            _ => None,
-        };
-        match d {
-            Some(d) if dot.is_none() => {
-                dot = Some(d);
-                out.push_str(DOT_NAME_PLACEHOLDER);
-            }
-            Some(_) => return None,
-            None => out.push_str(seg),
-        }
-    }
-    if let Some(q) = query {
-        out.push('?');
-        out.push_str(q);
-    }
-    Some((out, dot?))
-}
-
-/// Routes a [`dot_name_target`] rewrite: `Some` only when the dot segment is
-/// the object name of a resource request (its name restored to `dot`). A dot
-/// namespace, resource or subresource stays unroutable.
-#[cold]
-#[inline(never)]
-fn route_dot_name<'a>(
-    method: Method,
-    target: &'a str,
-    dot: &'static str,
-    scratch: &'a mut UrlScratch,
-) -> Option<RequestInfo<'a>> {
-    let mut info = rk_wire::parse_request(method, target, scratch).ok()?;
-    // `/api/v1/namespaces/{name}` carries its name as the namespace too.
-    let ns_is_name = info.resource == "namespaces" && info.namespace == DOT_NAME_PLACEHOLDER;
-    let placed = info.kind == RequestKind::Resource
-        && info.name == DOT_NAME_PLACEHOLDER
-        && (ns_is_name || info.namespace != DOT_NAME_PLACEHOLDER)
-        && ![info.resource, info.subresource].contains(&DOT_NAME_PLACEHOLDER);
-    placed.then(|| {
-        info.name = std::borrow::Cow::Borrowed(dot);
-        if ns_is_name {
-            info.namespace = dot;
-        }
-        info
-    })
-}
-
 /// Upstream's storage `KeyFunc` name check (`content.IsPathSegmentName`,
 /// `staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:281-306`,
 /// `staging/src/k8s.io/apimachinery/pkg/api/validate/content/path.go:37-62`):
@@ -422,7 +372,10 @@ fn route_dot_name<'a>(
 /// another object fails the earlier URL name check
 /// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/update.go`
 /// `checkName`) instead.
-fn check_path_segment_name(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<()> {
+pub(crate) fn check_path_segment_name(
+    info: &RequestInfo<'_>,
+    req: &RestRequest<'_>,
+) -> ApiResult<()> {
     let name: &str = &info.name;
     // Only the routes `ApiPipeline::resource_kind` serves reach a store key; a
     // verb a subresource does not register stays its `405`.
@@ -502,7 +455,7 @@ fn is_route_not_found(e: &ApiError) -> bool {
 /// Go `http.NotFound`: `404 page not found` as `text/plain`.
 #[cold]
 #[inline(never)]
-fn page_not_found() -> RestReply {
+pub(crate) fn page_not_found() -> RestReply {
     RestReply::Response(RestResponse {
         code: 404,
         content_type: "text/plain; charset=utf-8",
@@ -593,8 +546,14 @@ pub(crate) fn decode_body<M: Message>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let m = rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
-        .map_err(|e| ApiError::wire(&e))?;
+    let m = if format == WireFormat::Yaml {
+        let json_bytes = crate::yaml::yaml_to_json(req.body, q.field_validation, &mut warnings)?;
+        rk_wire::decode::<M>(&json_bytes, WireFormat::Json, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    } else {
+        rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    };
     Ok((m, warnings))
 }
 
@@ -696,22 +655,346 @@ pub(crate) fn type_meta_mismatch_for(
 /// The serializers' `apiVersion` / `kind` peek, `json.Unmarshal` into
 /// `struct{ APIVersion, Kind string }` (`SimpleMetaFactory.Interpret`,
 /// `staging/src/k8s.io/apimachinery/pkg/runtime/serializer/json/meta.go:45-60`):
-/// the pair, or Go's error text (syntax errors keep RK's JSON wording).
+/// the pair, or Go `encoding/json` syntax / type error text.
 pub(crate) fn peek_type_meta(body: &[u8]) -> Result<(String, String), String> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Err("unexpected end of JSON input".to_owned());
     }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        let opts = DecodeOptions::with_validation(rk_wire::FieldValidation::Ignore);
-        let mut ignored = Vec::new();
-        return Err(
-            match rk_wire::decode_json::<TypeMeta>(body, &opts, &mut ignored) {
-                Err(e) => ApiError::wire(&e).message().to_owned(),
-                Ok(_) => "invalid JSON".to_owned(),
-            },
-        );
+        return Err(go_json_syntax_error(body));
     };
     peek_type_meta_of(&v)
+}
+
+/// Formats a byte like Go's `strconv.QuoteRune(rune(b))` for `encoding/json`
+/// `SyntaxError` messages.
+#[cold]
+#[inline(never)]
+fn go_quote_byte(b: u8) -> String {
+    match b {
+        b'\'' => "'\\''".to_owned(),
+        b'\\' => "'\\\\'".to_owned(),
+        b'\n' => "'\\n'".to_owned(),
+        b'\r' => "'\\r'".to_owned(),
+        b'\t' => "'\\t'".to_owned(),
+        0x20..=0x7E => format!("'{}'", char::from(b)),
+        _ => format!("'\\x{b:02x}'"),
+    }
+}
+
+/// Go `encoding/json/scanner.go` syntax-error wording on an already-known
+/// invalid JSON byte slice (cold path).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn go_json_syntax_error(body: &[u8]) -> String {
+    #[derive(Clone, Copy)]
+    enum Container {
+        Object,
+        Array,
+    }
+    #[derive(Clone, Copy)]
+    enum State {
+        BeginValue,
+        BeginValueOrEmpty,
+        BeginObjectKey,
+        BeginObjectKeyAfterComma,
+        AfterObjectKey,
+        AfterValue,
+        AfterTopLevel,
+    }
+
+    let mut stack: Vec<Container> = Vec::new();
+    let mut state = State::BeginValue;
+    let mut i = 0;
+
+    let skip_ws = |b: &[u8], idx: &mut usize| {
+        while let Some(&c) = b.get(*idx) {
+            if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                *idx += 1;
+            } else {
+                break;
+            }
+        }
+    };
+
+    let scan_string = |b: &[u8], idx: &mut usize| -> Result<(), String> {
+        *idx += 1; // opening '"'
+        while let Some(&c) = b.get(*idx) {
+            if c == b'"' {
+                *idx += 1;
+                return Ok(());
+            }
+            if c < 0x20 {
+                return Err(format!(
+                    "invalid character {} in string literal",
+                    go_quote_byte(c)
+                ));
+            }
+            if c == b'\\' {
+                *idx += 1;
+                let Some(&esc) = b.get(*idx) else {
+                    return Err("unexpected end of JSON input".to_owned());
+                };
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *idx += 1,
+                    b'u' => {
+                        *idx += 1;
+                        for _ in 0..4 {
+                            let Some(&h) = b.get(*idx) else {
+                                return Err("unexpected end of JSON input".to_owned());
+                            };
+                            if !h.is_ascii_hexdigit() {
+                                return Err(format!(
+                                    "invalid character {} in \\u hexadecimal character escape",
+                                    go_quote_byte(h)
+                                ));
+                            }
+                            *idx += 1;
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid character {} in string escape code",
+                            go_quote_byte(esc)
+                        ));
+                    }
+                }
+            } else {
+                *idx += 1;
+            }
+        }
+        Err("unexpected end of JSON input".to_owned())
+    };
+
+    loop {
+        skip_ws(body, &mut i);
+        let Some(&c) = body.get(i) else {
+            return "unexpected end of JSON input".to_owned();
+        };
+        match state {
+            State::BeginObjectKey => {
+                if c == b'}' {
+                    i += 1;
+                    stack.pop();
+                    state = if stack.is_empty() {
+                        State::AfterTopLevel
+                    } else {
+                        State::AfterValue
+                    };
+                    continue;
+                }
+                if c != b'"' {
+                    return format!(
+                        "invalid character {} looking for beginning of object key string",
+                        go_quote_byte(c)
+                    );
+                }
+                if let Err(msg) = scan_string(body, &mut i) {
+                    return msg;
+                }
+                state = State::AfterObjectKey;
+            }
+            State::BeginObjectKeyAfterComma => {
+                if c != b'"' {
+                    return format!(
+                        "invalid character {} looking for beginning of object key string",
+                        go_quote_byte(c)
+                    );
+                }
+                if let Err(msg) = scan_string(body, &mut i) {
+                    return msg;
+                }
+                state = State::AfterObjectKey;
+            }
+            State::AfterObjectKey => {
+                if c != b':' {
+                    return format!("invalid character {} after object key", go_quote_byte(c));
+                }
+                i += 1;
+                state = State::BeginValue;
+            }
+            State::BeginValueOrEmpty => {
+                if c == b']' {
+                    i += 1;
+                    stack.pop();
+                    state = if stack.is_empty() {
+                        State::AfterTopLevel
+                    } else {
+                        State::AfterValue
+                    };
+                    continue;
+                }
+                state = State::BeginValue;
+            }
+            State::BeginValue => match c {
+                b'{' => {
+                    i += 1;
+                    stack.push(Container::Object);
+                    state = State::BeginObjectKey;
+                }
+                b'[' => {
+                    i += 1;
+                    stack.push(Container::Array);
+                    state = State::BeginValueOrEmpty;
+                }
+                b'"' => {
+                    if let Err(msg) = scan_string(body, &mut i) {
+                        return msg;
+                    }
+                    state = if stack.is_empty() {
+                        State::AfterTopLevel
+                    } else {
+                        State::AfterValue
+                    };
+                }
+                b't' | b'f' | b'n' => {
+                    let lit: &[u8] = match c {
+                        b't' => b"true",
+                        b'f' => b"false",
+                        _ => b"null",
+                    };
+                    let lit_name = core::str::from_utf8(lit).unwrap_or("");
+                    for &want in lit {
+                        let Some(&got) = body.get(i) else {
+                            return "unexpected end of JSON input".to_owned();
+                        };
+                        if got != want {
+                            return format!(
+                                "invalid character {} in literal {lit_name} (expecting {})",
+                                go_quote_byte(got),
+                                go_quote_byte(want)
+                            );
+                        }
+                        i += 1;
+                    }
+                    state = if stack.is_empty() {
+                        State::AfterTopLevel
+                    } else {
+                        State::AfterValue
+                    };
+                }
+                b'-' | b'0'..=b'9' => {
+                    if c == b'-' {
+                        i += 1;
+                        let Some(&d) = body.get(i) else {
+                            return "unexpected end of JSON input".to_owned();
+                        };
+                        if !d.is_ascii_digit() {
+                            return format!(
+                                "invalid character {} in numeric literal",
+                                go_quote_byte(d)
+                            );
+                        }
+                    }
+                    if body.get(i) == Some(&b'0') {
+                        i += 1;
+                    } else {
+                        while body.get(i).is_some_and(u8::is_ascii_digit) {
+                            i += 1;
+                        }
+                    }
+                    if body.get(i) == Some(&b'.') {
+                        i += 1;
+                        let Some(&d) = body.get(i) else {
+                            return "unexpected end of JSON input".to_owned();
+                        };
+                        if !d.is_ascii_digit() {
+                            return format!(
+                                "invalid character {} after decimal point in numeric literal",
+                                go_quote_byte(d)
+                            );
+                        }
+                        while body.get(i).is_some_and(u8::is_ascii_digit) {
+                            i += 1;
+                        }
+                    }
+                    if body.get(i).is_some_and(|&b| b == b'e' || b == b'E') {
+                        i += 1;
+                        if body.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+                            i += 1;
+                        }
+                        let Some(&d) = body.get(i) else {
+                            return "unexpected end of JSON input".to_owned();
+                        };
+                        if !d.is_ascii_digit() {
+                            return format!(
+                                "invalid character {} in exponent of numeric literal",
+                                go_quote_byte(d)
+                            );
+                        }
+                        while body.get(i).is_some_and(u8::is_ascii_digit) {
+                            i += 1;
+                        }
+                    }
+                    state = if stack.is_empty() {
+                        State::AfterTopLevel
+                    } else {
+                        State::AfterValue
+                    };
+                }
+                _ => {
+                    return format!(
+                        "invalid character {} looking for beginning of value",
+                        go_quote_byte(c)
+                    );
+                }
+            },
+            State::AfterValue => match stack.last().copied() {
+                Some(Container::Object) => match c {
+                    b',' => {
+                        i += 1;
+                        state = State::BeginObjectKeyAfterComma;
+                    }
+                    b'}' => {
+                        i += 1;
+                        stack.pop();
+                        state = if stack.is_empty() {
+                            State::AfterTopLevel
+                        } else {
+                            State::AfterValue
+                        };
+                    }
+                    _ => {
+                        return format!(
+                            "invalid character {} after object key:value pair",
+                            go_quote_byte(c)
+                        );
+                    }
+                },
+                Some(Container::Array) => match c {
+                    b',' => {
+                        i += 1;
+                        state = State::BeginValue;
+                    }
+                    b']' => {
+                        i += 1;
+                        stack.pop();
+                        state = if stack.is_empty() {
+                            State::AfterTopLevel
+                        } else {
+                            State::AfterValue
+                        };
+                    }
+                    _ => {
+                        return format!(
+                            "invalid character {} after array element",
+                            go_quote_byte(c)
+                        );
+                    }
+                },
+                None => {
+                    state = State::AfterTopLevel;
+                }
+            },
+            State::AfterTopLevel => {
+                return format!(
+                    "invalid character {} after top-level value",
+                    go_quote_byte(c)
+                );
+            }
+        }
+    }
 }
 
 /// [`peek_type_meta`] of an already parsed JSON body.
@@ -1430,10 +1713,16 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
-    // A collection PUT targets an existing (GET-only) collection path, so it
-    // is go-restful's `405`, not an unmatched `404` (see `resource_kind`).
-    let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection)
-        || (info.verb == Verb::Update && info.name.is_empty());
+    // On a namespaced resource, the all-namespaces collection path
+    // (`/api/v1/<resource>`) is a registered go-restful route (`GET`-only,
+    // `installer.go:593-597`), so any method on that collection path matches
+    // the route and unrouted methods (POST, PUT, PATCH, DELETE, OPTIONS, HEAD)
+    // yield go-restful's generic `405` rather than `404`.
+    // `List` and `Watch` may carry `info.name` extracted from
+    // `fieldSelector=metadata.name=<v>` (`RequestInfoFactory.NewRequestInfo`),
+    // so they are collection paths even when `info.name` is non-empty.
+    let collection = (matches!(info.verb, Verb::List | Verb::Watch) || info.name.is_empty())
+        && info.subresource.is_empty();
     let scope_ok = if def.namespaced {
         collection || !info.namespace.is_empty()
     } else {
@@ -2034,6 +2323,9 @@ where
     ) -> ApiResult<RestReply> {
         self.authorize_path(info, raw_method, req)?;
         read_only(info, req)?;
+        if go_restful_get_only(info) {
+            go_restful_accept(req.accept, Verb::Get, "")?;
+        }
         let snap = self.catalog.snapshot();
         let root = match (info.api_prefix, info.api_group, info.api_version) {
             ("api", _, "") => Some(Root::Api),
@@ -2127,17 +2419,6 @@ where
         // named `GET ?watch=` keeps verb `get`, named `Namespace` requests carry
         // `namespace = <name>`, and selector-bearing verbs forward raw selectors.
         let verb = info.verb;
-        let method_not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => def.namespaced && info.namespace.is_empty(),
-            _ => false,
-        };
-        if method_not_allowed {
-            return Err(ApiError::method_not_supported(
-                crate::error::gr(def.group, def.resource),
-                verb.as_str(),
-            ));
-        }
         let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
         let (field_selector, label_selector) = crate::auth::extract_request_selectors(
             info.path,
@@ -2161,7 +2442,17 @@ where
                 label_selector: &label_selector,
             },
         )?;
+        // go-restful route selection order (`jsr311.go:90-155`):
+        // 1. HTTP method (`405` generic, `details: {}`),
+        // 2. `Content-Type` / `Consumes` on PATCH (`415`),
+        // 3. `Accept` / `Produces` (`406`, `details: {}`).
         head_not_routed(req, info)?;
+        if !builtin_method_allowed(def, verb, info) {
+            return Err(ApiError::method_not_allowed());
+        }
+        if verb == Verb::Patch {
+            patch_kind(req.content_type)?;
+        }
         go_restful_accept(req.accept, verb, info.subresource)?;
         check_path_segment_name(info, req)?;
         // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
@@ -2297,7 +2588,7 @@ where
             (Verb::DeleteCollection, "") => {
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
             }
-            (verb, _) => Err(ApiError::method_not_supported(qr::<K>(), verb.as_str())),
+            (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
@@ -2465,7 +2756,11 @@ where
                     rk_wire::encode_partial_json(obj, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                if n.format == WireFormat::Yaml {
+                    crate::yaml::json_to_yaml(&out)?
+                } else {
+                    out
+                }
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -2519,7 +2814,11 @@ where
                     rk_wire::encode_partial_list_json(&list, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                if n.format == WireFormat::Yaml {
+                    crate::yaml::json_to_yaml(&out)?
+                } else {
+                    out
+                }
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -3020,6 +3319,30 @@ pub(crate) fn head_not_routed(req: &RestRequest<'_>, info: &RequestInfo<'_>) -> 
         return Err(ApiError::method_not_allowed());
     }
     Ok(())
+}
+
+/// Whether go-restful registers a route for `(verb, info)` on `def`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:520-598`).
+/// Unregistered methods on a matched path yield go-restful's generic `405`
+/// (`details: {}`), checked before `Consumes` (`415`) and `Produces` (`406`)
+/// (`go-restful/v3/jsr311.go:90-155`).
+fn builtin_method_allowed(def: &ResourceDef, verb: Verb, info: &RequestInfo<'_>) -> bool {
+    let has_name = !info.name.is_empty();
+    let has_ns = !def.namespaced || !info.namespace.is_empty();
+    match (verb, info.subresource) {
+        // `List` and `Watch` carry `info.name` when `?fieldSelector=metadata.name=<v>`
+        // is set (`RequestInfoFactory.NewRequestInfo`); they are always routed
+        // as collection/watch endpoints.
+        (Verb::List | Verb::Watch, "") => true,
+        (Verb::DeleteCollection, "") => has_ns,
+        (Verb::Create, "") => !has_name && has_ns,
+        (Verb::Create, "token") => def.id == ResourceId::ServiceAccounts && has_name,
+        (Verb::Get | Verb::Patch, "" | "status" | "approval" | "scale")
+        | (Verb::Update, "" | "status" | "finalize" | "approval" | "scale")
+        | (Verb::Create, "binding" | "eviction")
+        | (Verb::Delete, "") => has_name,
+        _ => false,
+    }
 }
 
 /// Parses a non-empty decimal `u64` resourceVersion (upstream

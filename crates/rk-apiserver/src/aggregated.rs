@@ -96,8 +96,9 @@ fn negotiate_legacy(accept: &str) -> ApiResult<Negotiated> {
 type Candidate = (&'static str, &'static str, bool);
 
 /// Every root discovery representation, in server preference order.
-const CANDIDATES: [Candidate; 4] = [
+const CANDIDATES: [Candidate; 5] = [
     ("application", "json", false),
+    ("application", "yaml", false),
     ("application", "vnd.kubernetes.protobuf", false),
     ("application", "json", true),
     ("application", "vnd.kubernetes.protobuf", true),
@@ -182,10 +183,10 @@ fn usable(c: &httpcache::AcceptClause<'_>, cand: Candidate) -> Option<RootChoice
         }
     }
     let n = negotiate_legacy(&text).ok()?;
-    let want = if subtype == "json" {
-        WireFormat::Json
-    } else {
-        WireFormat::Protobuf
+    let want = match subtype {
+        "json" => WireFormat::Json,
+        "yaml" => WireFormat::Yaml,
+        _ => WireFormat::Protobuf,
     };
     (n.format == want).then_some(RootChoice::Legacy(n))
 }
@@ -632,12 +633,10 @@ mod tests {
     /// An explicit `q=0` exclusion is never revived by a wildcard.
     #[test]
     fn explicit_exclusions_are_honoured() {
+        assert_eq!(legacy_format("application/json;q=0, */*"), WireFormat::Yaml);
+        assert_eq!(legacy_format("*/*, application/json;q=0"), WireFormat::Yaml);
         assert_eq!(
-            legacy_format("application/json;q=0, */*"),
-            WireFormat::Protobuf
-        );
-        assert_eq!(
-            legacy_format("*/*, application/json;q=0"),
+            legacy_format("application/json;q=0, application/yaml;q=0, */*"),
             WireFormat::Protobuf
         );
         assert_eq!(

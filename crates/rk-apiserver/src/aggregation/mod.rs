@@ -1223,9 +1223,22 @@ where
         path: &str,
         floor: u64,
     ) -> Result<Option<Arc<Route>>, RoutesNotLoaded> {
+        // Upstream `kube-aggregator/pkg/apiserver/apiserver.go:577-578`
+        // registers `/apis/<g>/<v>` and `/apis/<g>/<v>/` on `NonGoRestfulMux`,
+        // which matches against Go's percent-decoded `req.URL.Path` (including
+        // `%2F` -> `/`), so `/apis/<g>/v1%2F<resource>` reaches the proxy
+        // (and returns `503` when the APIService is unavailable) rather than
+        // falling through to a local `404`.
         let mut buf = Vec::new();
-        let Ok(decoded) = rk_wire::url::decode_path(path, &mut buf) else {
-            return Ok(None);
+        let decoded = match rk_wire::url::decode_path(path, &mut buf) {
+            Ok(p) => p,
+            Err(e) if e.kind() == rk_wire::WireErrorKind::UnroutablePath => {
+                let Some(p) = proxy::unescape_path_for_prefix(path, &mut buf) else {
+                    return Ok(None);
+                };
+                p
+            }
+            Err(_) => return Ok(None),
         };
         let Some((g, v)) = split_group_version(decoded) else {
             return Ok(None);

@@ -150,7 +150,8 @@ impl ApiError {
         ))
     }
 
-    /// Failed `preconditions.uid` (DELETE / PUT).
+    /// Failed `preconditions.uid` (DELETE / PUT;
+    /// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`).
     #[cold]
     #[inline(never)]
     #[must_use]
@@ -159,7 +160,7 @@ impl ApiError {
             GroupResource::new(group, kind),
             name,
             &format!(
-                "Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+                "the UID in the precondition ({want}) does not match the UID in record ({have}). The object might have been deleted and then recreated"
             ),
         ))
     }

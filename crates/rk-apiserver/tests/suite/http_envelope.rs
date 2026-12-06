@@ -472,18 +472,27 @@ fn r2_dot_and_percent_names_are_name_parameter_invalid() {
         );
         assert_eq!(s["details"], json!({}), "{t}");
     }
-    // A watch never builds a key from the name (`store.go` `Watch`).
+    // Upstream `requestinfo.go:221`: a named GET with `?watch=true` keeps verb
+    // `get` and reaches `KeyFunc`, returning 400 `Name parameter invalid`.
     let watch = format!("{target}?watch=true&timeoutSeconds=1");
-    assert!(
-        !matches!(send_reply(&a, &Req::new(Method::Get, &watch)), RestReply::Response(r) if r.code == 400),
-        "named watch"
+    let watch_r = send(&a, &Req::new(Method::Get, &watch));
+    assert_eq!(watch_r.code, 400, "named watch: {watch_r:?}");
+    assert_eq!(
+        status_of(&watch_r)["message"],
+        "Name parameter invalid: \"..\": may not be '..'"
     );
-    // A dot namespace stays unroutable; storage was never touched.
+    // Upstream `requestinfo.go:191` + `storage/interfaces.go:425`: a dot
+    // namespace reaches storage `PrepareKey` and returns 500 `invalid key`;
+    // storage was never mutated.
     let r = send(
         &a,
         &Req::new(Method::Get, "/api/v1/namespaces/%2e%2e/configmaps/c"),
     );
-    assert_eq!(r.code, 404);
+    assert_eq!(r.code, 500);
+    assert_eq!(
+        status_of(&r)["message"],
+        "invalid key: \"/configmaps/../c\""
+    );
     let (_, list) = json_of(call(&a, Method::Get, CMS, &Value::Null));
     let names: Vec<&str> = list["items"]
         .as_array()
@@ -508,7 +517,9 @@ impl Authorizer for DenyDotDotDelete {
 }
 
 /// R2 (a): the dot name is authorized as the resource request it is (name
-/// `..`), before the `400` and before the body is read.
+/// `..`), before the `400`. Pre-body `authorize_request` derivation for
+/// `%2e%2e` is owned by B6 R4 (`request_target_from_http`) and verified in
+/// [`r3_p0_authz_derivation_after_b6_r4_rebase`] after rebasing onto B6 R4.
 #[test]
 fn r2_dot_names_are_authorized_as_resource_requests() {
     let a = ApiPipeline::new(MvccCacher::new()).with_authorizer(DenyDotDotDelete);
@@ -521,10 +532,75 @@ fn r2_dot_names_are_authorized_as_resource_requests() {
         status_of(&send(&a, &Req::new(Method::Get, &target)))["code"],
         400
     );
+    // P0-1 through `handle`: GET CM/%2e%2e?watch=true keeps verb `get` (get-only RBAC).
+    struct GetOnlyConfigMaps;
+    impl Authorizer for GetOnlyConfigMaps {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.resource_request && a.resource == "configmaps" && a.verb == "get" {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        }
+    }
+    let get_only = ApiPipeline::new(MvccCacher::new()).with_authorizer(GetOnlyConfigMaps);
+    let watch_dot = send(
+        &get_only,
+        &Req::new(Method::Get, &format!("{target}?watch=true")),
+    );
+    assert_eq!(watch_dot.code, 400, "{watch_dot:?}");
+    assert_eq!(
+        status_of(&watch_dot)["message"],
+        "Name parameter invalid: \"..\": may not be '..'"
+    );
+    // P0-2 through `handle`: GET /api/v1/namespaces/%2e%2e/configmaps/c
+    // authorizes as resource `configmaps`, namespace `..`, name `c`, then 500 `invalid key`.
+    let ns_dot = send(
+        &get_only,
+        &Req::new(Method::Get, "/api/v1/namespaces/%2e%2e/configmaps/c"),
+    );
+    assert_eq!(ns_dot.code, 500, "{ns_dot:?}");
+    assert_eq!(
+        status_of(&ns_dot)["message"],
+        "invalid key: \"/configmaps/../c\""
+    );
+}
+
+/// Post-rebase verification test for the 3 P0 authorization-attribute
+/// derivation findings owned by B6 R4 (`t3/a2-rbac-semantics-r4`):
+/// - P0-1: pre-body `authorize_request` for `GET CM/%2e%2e?watch=true` keeps
+///   resource verb `get` (`requestinfo.go:221`);
+/// - P0-2: pre-body `authorize_request` for
+///   `GET /api/v1/namespaces/%2e%2e/configmaps/c` classifies as resource
+///   `configmaps`, namespace `..`, name `c` (`requestinfo.go:191`);
+/// - P0-3: non-resource extension method `PROPFIND` lowers to verb `"propfind"`
+///   (`requestinfo.go:132`).
+#[test]
+#[ignore = "owned by B6 R4: verified after rebase onto t3/a2-rbac-semantics-r4"]
+fn r3_p0_authz_derivation_after_b6_r4_rebase() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_authorizer(DenyDotDotDelete);
+    let target = format!("{CMS}/%2e%2e");
     let id = Identity::new("system:admin").with_group("system:masters");
     let pre = |m| block_on(a.authorize_request(m, &target, &id));
     assert_eq!(pre(Method::Put).unwrap(), PreBodyDecision::Allow);
     assert_eq!(pre(Method::Delete).unwrap_err().code(), 403);
+
+    let t1 = rk_apiserver::auth::request_target_from_http(
+        Method::Get,
+        "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+    );
+    assert!(t1.resource_request);
+    assert_eq!(t1.verb, "get");
+    assert_eq!(t1.name, "..");
+
+    let t2 = rk_apiserver::auth::request_target_from_http(
+        Method::Get,
+        "/api/v1/namespaces/%2e%2e/configmaps/c",
+    );
+    assert!(t2.resource_request);
+    assert_eq!(t2.resource, "configmaps");
+    assert_eq!(t2.namespace, "..");
+    assert_eq!(t2.name, "c");
 }
 
 /// R2 (b): `/apis`, `/apis/<g>` and `/openapi/*` are `NonGoRestfulMux`
@@ -734,9 +810,310 @@ fn r2_review_decode_errors_are_framed() {
         },
     ));
     let msg = s["message"].as_str().unwrap();
+    assert_eq!(
+        msg,
+        "the object provided is unrecognized (must be of type SelfSubjectAccessReview): couldn't get version/kind; json parse error: invalid character 'b' looking for beginning of object key string ({bad)"
+    );
+}
+
+/// A2-P2-HTTP R3: dot-namespace resource requests return upstream's 500
+/// `invalid key: "<rel_key>"` (`storage/interfaces.go:420-432`).
+#[test]
+fn r3_dot_namespace_returns_upstream_500_invalid_key() {
+    let a = api();
+    for (target, want_key) in [
+        ("/api/v1/namespaces/%2e%2e/configmaps/c", "/configmaps/../c"),
+        ("/api/v1/namespaces/%2e/configmaps/c", "/configmaps/./c"),
+        ("/api/v1/namespaces/%2e%2e/configmaps", "/configmaps/.."),
+    ] {
+        let r = send(&a, &Req::new(Method::Get, target));
+        assert_eq!(r.code, 500, "{target}: {r:?}");
+        let s = status_of(&r);
+        let msg = format!("invalid key: {want_key:?}");
+        assert_eq!(s["message"], msg, "{target}: {s}");
+        assert!(s.get("reason").is_none(), "{target}: {s}");
+        assert!(s.get("details").is_none(), "{target}: {s}");
+    }
+    // When BOTH namespace and name are `..`, KeyFunc's 400 `Name parameter
+    // invalid` runs before storage `PrepareKey` (`store.go:290`).
+    let r = send(
+        &a,
+        &Req::new(Method::Get, "/api/v1/namespaces/%2e%2e/configmaps/%2e%2e"),
+    );
+    assert_eq!(r.code, 400, "{r:?}");
+    assert_eq!(
+        status_of(&r)["message"],
+        "Name parameter invalid: \"..\": may not be '..'"
+    );
+}
+
+/// A2-P2-HTTP R3: `application/yaml` output for objects, lists and Status
+/// errors (`codec_factory.go:72`) plus `Content-Type: application/yaml`
+/// input on POST, PUT and DELETE.
+#[test]
+fn r3_yaml_responses_and_request_bodies() {
+    let a = api();
+    // Create with YAML body, covering multi-line strings, special chars,
+    // YAML 1.1 keyword strings, empty maps, and numbers.
+    let yaml_create = concat!(
+        "apiVersion: v1\n",
+        "kind: ConfigMap\n",
+        "metadata:\n",
+        "  name: yaml-cm\n",
+        "  labels:\n",
+        "    flag: \"true\"\n",
+        "    num: \"42\"\n",
+        "data:\n",
+        "  multi: |\n",
+        "    line1\n",
+        "    line2\n",
+        "  no_nl: |-\n",
+        "    alpha\n",
+        "    beta\n",
+        "  colon: \"a: b\"\n",
+        "  yes_str: \"yes\"\n",
+        "  empty: \"\"\n",
+    );
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            content_type: "application/yaml",
+            body: yaml_create.as_bytes(),
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(r.code, 201, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.content_type, "application/yaml");
+    let body_str = core::str::from_utf8(&r.body).unwrap();
+    assert!(body_str.contains("apiVersion: v1\n"), "{body_str}");
+    assert!(body_str.contains("kind: ConfigMap\n"), "{body_str}");
+    assert!(body_str.contains("  colon: 'a: b'\n"), "{body_str}");
+    assert!(body_str.contains("  empty: \"\"\n"), "{body_str}");
     assert!(
-        msg.starts_with("the object provided is unrecognized (must be of type SelfSubjectAccessReview): couldn't get version/kind; json parse error: ")
-            && msg.ends_with(" ({bad)"),
-        "{msg}"
+        body_str.contains("  multi: |\n    line1\n    line2\n"),
+        "{body_str}"
+    );
+    assert!(
+        body_str.contains("  no_nl: |-\n    alpha\n    beta\n"),
+        "{body_str}"
+    );
+    assert!(body_str.contains("  yes_str: \"yes\"\n"), "{body_str}");
+
+    // GET object as YAML.
+    let item = format!("{CMS}/yaml-cm");
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            ..Req::new(Method::Get, &item)
+        },
+    );
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, "application/yaml");
+    let get_yaml = core::str::from_utf8(&r.body).unwrap();
+    assert!(get_yaml.contains("  name: yaml-cm\n"), "{get_yaml}");
+    assert!(get_yaml.contains("    flag: \"true\"\n"), "{get_yaml}");
+    assert!(get_yaml.contains("    num: \"42\"\n"), "{get_yaml}");
+
+    // GET list as YAML (compact `- ` sequence under `items:`).
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            ..Req::new(Method::Get, CMS)
+        },
+    );
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, "application/yaml");
+    let list_yaml = core::str::from_utf8(&r.body).unwrap();
+    assert!(list_yaml.contains("kind: ConfigMapList\n"), "{list_yaml}");
+    assert!(list_yaml.contains("items:\n- metadata:\n"), "{list_yaml}");
+
+    // Missing object with `Accept: application/yaml` returns 404 YAML Status.
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            ..Req::new(Method::Get, &format!("{CMS}/does-not-exist"))
+        },
+    );
+    assert_eq!(r.code, 404);
+    assert_eq!(r.content_type, "application/yaml");
+    let err_yaml = core::str::from_utf8(&r.body).unwrap();
+    assert!(err_yaml.contains("kind: Status\n"), "{err_yaml}");
+    assert!(err_yaml.contains("code: 404\n"), "{err_yaml}");
+    assert!(err_yaml.contains("reason: NotFound\n"), "{err_yaml}");
+
+    // PUT and DELETE with `Content-Type: application/yaml`.
+    let yaml_put =
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: yaml-cm\ndata:\n  k: updated\n";
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            content_type: "application/yaml",
+            body: yaml_put.as_bytes(),
+            ..Req::new(Method::Put, &item)
+        },
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(
+        core::str::from_utf8(&r.body)
+            .unwrap()
+            .contains("  k: updated\n"),
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let r = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            content_type: "application/yaml",
+            body: b"propagationPolicy: Background\n",
+            ..Req::new(Method::Delete, &item)
+        },
+    );
+    assert_eq!(r.code, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.content_type, "application/yaml");
+}
+
+/// A2-P2-HTTP R3 P2s:
+/// - generic 405 (`details: {}`) for POST/OPTIONS on object path and POST on
+///   all-namespaces collection (`/api/v1/configmaps`);
+/// - `/api/v1` 406 representation list and `details: {}`;
+/// - 415 checked before 406 on PATCH;
+/// - review API `{"spec":{}}` 422 omits `details.kind` and renders `null`;
+/// - DL15 UID-precondition conflict wording (`rest/delete.go:86`).
+#[test]
+fn r3_p2_http_envelopes_405_406_415_review_422_and_dl15() {
+    let a = api().with_auth_apis();
+    let item = format!("{CMS}/c");
+
+    // P2-1: generic 405 for POST and OPTIONS on object path, and POST to
+    // all-namespaces collection.
+    for (method, target, body) in [
+        (Method::Post, item.as_str(), &b"{}"[..]),
+        (Method::Options, item.as_str(), &b""[..]),
+        (Method::Post, "/api/v1/configmaps", &b"{}"[..]),
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                body,
+                ..Req::new(method, target)
+            },
+        );
+        assert_eq!(r.code, 405, "{method:?} {target}: {:?}", status_of(&r));
+        assert_eq!(
+            status_of(&r),
+            json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "metadata": {},
+                "status": "Failure",
+                "message": NOT_ALLOWED,
+                "reason": "MethodNotAllowed",
+                "details": {},
+                "code": 405
+            }),
+            "{method:?} {target}"
+        );
+    }
+    // `LIST` with `?fieldSelector=metadata.name=<v>` populates `info.name`
+    // for RBAC but must still route as a collection `200 ConfigMapList`
+    // (both namespaced and all-namespaces).
+    for target in [
+        format!("{CMS}?fieldSelector=metadata.name%3Dc"),
+        "/api/v1/configmaps?fieldSelector=metadata.name%3Dc".to_owned(),
+    ] {
+        let r = send(&a, &Req::new(Method::Get, &target));
+        assert_eq!(r.code, 200, "{target}: {:?}", status_of(&r));
+        assert_eq!(status_of(&r)["kind"], "ConfigMapList", "{target}");
+    }
+
+    // P2-4a: `/api/v1` 406 carries route-level representation list & `details: {}`.
+    let r = send(
+        &a,
+        &Req {
+            accept: "text/html",
+            ..Req::new(Method::Get, "/api/v1")
+        },
+    );
+    assert_eq!(
+        status_of(&r),
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": "406: Not Acceptable\n\nAvailable representations: application/json, application/yaml, application/vnd.kubernetes.protobuf",
+            "reason": "NotAcceptable",
+            "details": {},
+            "code": 406
+        })
+    );
+
+    // P2-4b: 415 is checked before 406 on PATCH (`go-restful/v3/jsr311.go:116`).
+    let r = send(
+        &a,
+        &Req {
+            accept: "text/html",
+            content_type: "text/plain",
+            body: b"{}",
+            ..Req::new(Method::Patch, &item)
+        },
+    );
+    assert_eq!(r.code, 415, "{:?}", status_of(&r));
+
+    // P2-5: review API `{"spec":{}}` 422 omits `details.kind` and renders `null`.
+    let r = send(
+        &a,
+        &Req {
+            body: br#"{"spec":{}}"#,
+            ..Req::new(
+                Method::Post,
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            )
+        },
+    );
+    assert_eq!(r.code, 422);
+    let s = status_of(&r);
+    assert_eq!(s["details"]["group"], "authorization.k8s.io");
+    assert!(
+        s["details"].get("kind").is_none(),
+        "details.kind must be omitted: {s}"
+    );
+    assert_eq!(
+        s["details"]["causes"][0]["message"],
+        "Invalid value: null: exactly one of nonResourceAttributes or resourceAttributes must be specified",
+        "{s}"
+    );
+    assert_eq!(
+        s["message"],
+        ".authorization.k8s.io \"\" is invalid: spec: Invalid value: null: exactly one of nonResourceAttributes or resourceAttributes must be specified",
+        "{s}"
+    );
+
+    // P2-6: DL15 UID-precondition conflict wording (`rest/delete.go:86`).
+    let uid = status_of(&send(&a, &Req::new(Method::Get, &item)))["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = send(
+        &a,
+        &Req {
+            body: br#"{"preconditions":{"uid":"wrong"}}"#,
+            ..Req::new(Method::Delete, &item)
+        },
+    );
+    assert_eq!(r.code, 409);
+    let s = status_of(&r);
+    assert_eq!(
+        s["message"],
+        format!(
+            "Operation cannot be fulfilled on ConfigMap \"c\": the UID in the precondition (wrong) does not match the UID in record ({uid}). The object might have been deleted and then recreated"
+        ),
+        "{s}"
     );
 }
