@@ -173,11 +173,37 @@ pub struct VolumeRecord {
     /// published (e.g., lost create acknowledgement or failed owner commit on
     /// a `Retain` PV, which recovery must preserve when a live PV `GET`
     /// returns `404`). Cleared when `pv_uid` is committed.
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    ///
+    /// Always serialized (explicit `publishAttempted: false` included):
+    /// only an explicit `false` proves the PV was never published. A record
+    /// without the field was written by a release that could publish a PV
+    /// without recording it (R2 published `Retain` PVs and could leave the
+    /// record `uncommitted` when the owner commit failed), so an absent field
+    /// decodes conservatively as `true` (possibly published: a `404` then
+    /// preserves the backing directory). [`StateStore::load`] normalizes it
+    /// back to `false` for records that are not `uncommitted`, where it has
+    /// no meaning.
+    #[serde(default = "legacy_publish_attempted")]
     pub publish_attempted: bool,
 }
 
+/// Decoded value of an absent [`VolumeRecord::publish_attempted`]: a legacy
+/// record cannot prove its PV was never published.
+const fn legacy_publish_attempted() -> bool {
+    true
+}
+
 impl VolumeRecord {
+    /// Restores the `publish_attempted ⇒ uncommitted` invariant on a decoded
+    /// record: the conservative legacy default only matters while the record
+    /// is still `uncommitted` (an established, adopted or retained volume is
+    /// never `publish_attempted`).
+    fn normalize_loaded(&mut self) {
+        if !self.uncommitted {
+            self.publish_attempted = false;
+        }
+    }
+
     /// Whether this record proves the driver created its directory (a
     /// `Creating` intent without an identity never authorizes deletion).
     #[must_use]
@@ -1038,6 +1064,9 @@ impl StateStore {
             &mut loaded.volumes,
             &mut loaded.corrupt,
         )?;
+        for (_, rec) in &mut loaded.volumes {
+            rec.normalize_loaded();
+        }
         Self::load_dir(
             self.snapshots_fd.as_fd(),
             &self.snapshots,
@@ -1219,6 +1248,58 @@ mod tests {
         } else {
             assert!(res.is_err(), "{res:?}");
         }
+    }
+
+    /// Astra R3 P1-1: only an explicit `publishAttempted: false` proves an
+    /// uncommitted volume was never published. A legacy (R2) uncommitted
+    /// record without the field loads as possibly-published; legacy records
+    /// that are not uncommitted normalize back to `false`; and every record
+    /// persists the field explicitly.
+    #[test]
+    fn absent_publish_attempted_decodes_conservatively_for_uncommitted_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        let mut fresh = rec("pvc-fresh");
+        fresh.uncommitted = true;
+        fresh.claim_uid = Some("c".into());
+        store.put_volume(&fresh).unwrap();
+        let json = std::fs::read_to_string(tmp.path().join("volumes/pvc-fresh.json")).unwrap();
+        assert!(json.contains("\"publishAttempted\": false"), "{json}");
+
+        let legacy = |id: &str, uncommitted: bool| {
+            let mut r = rec(id);
+            r.uncommitted = uncommitted;
+            let mut v = serde_json::to_value(&r).unwrap();
+            assert!(
+                v.as_object_mut()
+                    .unwrap()
+                    .remove("publishAttempted")
+                    .is_some()
+            );
+            std::fs::write(
+                tmp.path().join(format!("volumes/{id}.json")),
+                serde_json::to_vec_pretty(&v).unwrap(),
+            )
+            .unwrap();
+        };
+        legacy("pvc-legacy-uncommitted", true);
+        legacy("pvc-legacy-committed", false);
+
+        let loaded = store.load().unwrap();
+        let get = |id: &str| {
+            loaded
+                .volumes
+                .iter()
+                .find(|(_, r)| r.id == id)
+                .map(|(_, r)| r.clone())
+                .unwrap()
+        };
+        let lu = get("pvc-legacy-uncommitted");
+        assert!(lu.uncommitted && lu.publish_attempted);
+        let lc = get("pvc-legacy-committed");
+        assert!(!lc.uncommitted && !lc.publish_attempted);
+        let f = get("pvc-fresh");
+        assert!(f.uncommitted && !f.publish_attempted);
     }
 
     #[test]

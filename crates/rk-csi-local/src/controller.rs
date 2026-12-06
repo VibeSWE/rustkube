@@ -69,6 +69,16 @@ pub(crate) fn capability_error(cap: &VolumeCapability) -> Option<String> {
     }
 }
 
+/// Why `cap` cannot be served by `local.csi.rustkube.io` (`None` =
+/// supported): the exact check `CreateVolume`, `NodeStageVolume` and
+/// `NodePublishVolume` apply, exposed so a provisioner can re-validate a
+/// live `StorageClass` (e.g. `mountOptions` added while a volume was being
+/// allocated) before publishing a PV that could never be staged.
+#[must_use]
+pub fn volume_capability_error(cap: &VolumeCapability) -> Option<String> {
+    capability_error(cap)
+}
+
 fn check_caps(caps: &[VolumeCapability]) -> Result<(), Status> {
     if caps.is_empty() {
         return Err(error::invalid("volume_capabilities are required"));

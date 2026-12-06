@@ -509,52 +509,98 @@ enum NodeOwnership {
     NotExclusive,
 }
 
-enum TermNodes<'a> {
+/// How one `nodeSelectorTerm` relates to `node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermOwnership {
+    /// The term can match no node (empty, contradictory, or unsatisfiable).
     Empty,
-    Only(BTreeSet<&'a str>),
-    Unbounded { excluded: BTreeSet<&'a str> },
+    /// A single key positively pins the term to exactly `[node]`.
+    Exclusive,
+    /// The term can never match `node`.
+    Excludes,
+    /// The term may match `node` and possibly other nodes.
+    Shared,
 }
 
-fn term_nodes(term: &NodeSelectorTerm) -> TermNodes<'_> {
-    if term.match_expressions.is_empty() && term.match_fields.is_empty() {
-        return TermNodes::Empty;
+/// Constraints collected for one node-identifying key. Every constraint stays
+/// attached to its own key: a `NotIn` on one key never narrows an `In` set on
+/// another (an absent label satisfies `NotIn` on any node that does not carry
+/// it, exactly as the scheduler's `MatchNodeSelectorTerms` evaluates it).
+#[derive(Default)]
+struct KeyConstraint<'a> {
+    allowed: Option<BTreeSet<&'a str>>,
+    excluded: BTreeSet<&'a str>,
+}
+
+impl<'a> KeyConstraint<'a> {
+    fn add_in(&mut self, values: &'a [String]) {
+        let vals: BTreeSet<&str> = values.iter().map(String::as_str).collect();
+        match &mut self.allowed {
+            Some(cur) => cur.retain(|v| vals.contains(v)),
+            None => self.allowed = Some(vals),
+        }
     }
-    let mut allowed: Option<BTreeSet<&str>> = None;
-    let mut excluded: BTreeSet<&str> = BTreeSet::new();
+
+    fn add_not_in(&mut self, values: &'a [String]) {
+        self.excluded.extend(values.iter().map(String::as_str));
+    }
+
+    /// The node names this key alone admits (`None`: unbounded).
+    fn admitted(&self) -> Option<BTreeSet<&'a str>> {
+        self.allowed.as_ref().map(|set| {
+            set.iter()
+                .copied()
+                .filter(|v| !self.excluded.contains(v))
+                .collect()
+        })
+    }
+}
+
+/// Key ids for the per-key constraint map: (`is_field`, key).
+const KEY_HOSTNAME: (bool, &str) = (false, LABEL_HOSTNAME);
+const KEY_TOPOLOGY: (bool, &str) = (false, TOPOLOGY_KEY);
+const KEY_NODE_NAME: (bool, &str) = (true, "metadata.name");
+
+/// Classifies `term` against `node`. Only `kubernetes.io/hostname`,
+/// [`TOPOLOGY_KEY`] (label values are node names) and the `metadata.name`
+/// field identify nodes; any other requirement can only narrow the term and
+/// is ignored (never widening the inferred node set). Exclusive ownership is
+/// proven only when a *single* key positively pins the term to `[node]`.
+fn term_ownership(term: &NodeSelectorTerm, node: &str) -> TermOwnership {
+    if term.match_expressions.is_empty() && term.match_fields.is_empty() {
+        return TermOwnership::Empty;
+    }
+    let mut keys: BTreeMap<(bool, &str), KeyConstraint<'_>> = BTreeMap::new();
     let mut absent_keys: BTreeSet<&str> = BTreeSet::new();
     let mut present_keys: BTreeSet<&str> = BTreeSet::new();
 
     for req in &term.match_expressions {
-        if req.key != LABEL_HOSTNAME && req.key != TOPOLOGY_KEY {
+        let id = if req.key == LABEL_HOSTNAME {
+            KEY_HOSTNAME
+        } else if req.key == TOPOLOGY_KEY {
+            KEY_TOPOLOGY
+        } else {
             continue;
-        }
+        };
         match req.operator.as_str() {
             "In" => {
                 if req.values.is_empty() {
-                    return TermNodes::Empty;
+                    return TermOwnership::Empty;
                 }
                 present_keys.insert(req.key.as_str());
-                let vals: BTreeSet<&str> = req.values.iter().map(String::as_str).collect();
-                match &mut allowed {
-                    Some(cur) => cur.retain(|v| vals.contains(v)),
-                    None => allowed = Some(vals),
-                }
+                keys.entry(id).or_default().add_in(&req.values);
             }
-            "NotIn" => {
-                for v in &req.values {
-                    excluded.insert(v.as_str());
-                }
-            }
+            "NotIn" => keys.entry(id).or_default().add_not_in(&req.values),
             "Exists" | "Gt" | "Lt" => {
                 present_keys.insert(req.key.as_str());
             }
             "DoesNotExist" => {
                 if req.key == LABEL_HOSTNAME {
-                    return TermNodes::Empty;
+                    return TermOwnership::Empty;
                 }
                 absent_keys.insert(req.key.as_str());
             }
-            _ => return TermNodes::Empty,
+            _ => return TermOwnership::Empty,
         }
     }
 
@@ -564,46 +610,52 @@ fn term_nodes(term: &NodeSelectorTerm) -> TermNodes<'_> {
             // keys evaluate as missing (`None`).
             match req.operator.as_str() {
                 "NotIn" | "DoesNotExist" => continue,
-                _ => return TermNodes::Empty,
+                _ => return TermOwnership::Empty,
             }
         }
         match req.operator.as_str() {
             "In" => {
                 if req.values.is_empty() {
-                    return TermNodes::Empty;
+                    return TermOwnership::Empty;
                 }
-                let vals: BTreeSet<&str> = req.values.iter().map(String::as_str).collect();
-                match &mut allowed {
-                    Some(cur) => cur.retain(|v| vals.contains(v)),
-                    None => allowed = Some(vals),
-                }
+                keys.entry(KEY_NODE_NAME).or_default().add_in(&req.values);
             }
-            "NotIn" => {
-                for v in &req.values {
-                    excluded.insert(v.as_str());
-                }
-            }
+            "NotIn" => keys
+                .entry(KEY_NODE_NAME)
+                .or_default()
+                .add_not_in(&req.values),
             "Exists" | "Gt" | "Lt" => {}
-            _ => return TermNodes::Empty,
+            _ => return TermOwnership::Empty,
         }
     }
 
     if present_keys.iter().any(|k| absent_keys.contains(k)) {
-        return TermNodes::Empty;
+        return TermOwnership::Empty;
     }
 
-    match allowed {
-        Some(mut set) => {
-            for ex in &excluded {
-                set.remove(ex);
-            }
+    let mut pins_local = false;
+    let mut excludes_local = false;
+    for (id, c) in &keys {
+        if let Some(set) = c.admitted() {
             if set.is_empty() {
-                TermNodes::Empty
-            } else {
-                TermNodes::Only(set)
+                return TermOwnership::Empty;
             }
+            let admits_local = set.contains(node);
+            excludes_local |= !admits_local;
+            pins_local |= admits_local && set.len() == 1;
+        } else if *id != KEY_TOPOLOGY && c.excluded.contains(node) {
+            // `NotIn` alone only excludes `node` for keys every node is
+            // guaranteed to carry (`metadata.name`, and the kubelet-set
+            // hostname label); an absent topology label satisfies it.
+            excludes_local = true;
         }
-        None => TermNodes::Unbounded { excluded },
+    }
+    if excludes_local {
+        TermOwnership::Excludes
+    } else if pins_local {
+        TermOwnership::Exclusive
+    } else {
+        TermOwnership::Shared
     }
 }
 
@@ -617,27 +669,25 @@ fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
     let Some(terms) = terms.filter(|t| !t.is_empty()) else {
         return NodeOwnership::NotExclusive;
     };
-    let mut union: BTreeSet<&str> = BTreeSet::new();
-    let mut has_unbounded = false;
     let mut any_non_empty = false;
     let mut all_exclude_node = true;
+    let mut all_exclusive = true;
 
     for term in terms {
-        match term_nodes(term) {
-            TermNodes::Empty => {}
-            TermNodes::Only(set) => {
+        match term_ownership(term, node) {
+            TermOwnership::Empty => {}
+            TermOwnership::Exclusive => {
                 any_non_empty = true;
-                if set.contains(node) {
-                    all_exclude_node = false;
-                }
-                union.extend(set);
+                all_exclude_node = false;
             }
-            TermNodes::Unbounded { excluded } => {
+            TermOwnership::Excludes => {
                 any_non_empty = true;
-                has_unbounded = true;
-                if !excluded.contains(node) {
-                    all_exclude_node = false;
-                }
+                all_exclusive = false;
+            }
+            TermOwnership::Shared => {
+                any_non_empty = true;
+                all_exclude_node = false;
+                all_exclusive = false;
             }
         }
     }
@@ -648,7 +698,7 @@ fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
     if all_exclude_node {
         return NodeOwnership::OtherNode;
     }
-    if !has_unbounded && union.len() == 1 && union.contains(node) {
+    if all_exclusive {
         NodeOwnership::ExclusiveLocal
     } else {
         NodeOwnership::NotExclusive
@@ -722,6 +772,57 @@ pub fn decide_volume(pv: &PersistentVolume, node: &str) -> VolumeDecision {
         };
     }
     VolumeDecision::Delete(csi.volume_handle.clone())
+}
+
+/// Whether the provisioning-relevant fields of two `StorageClass` versions
+/// agree (`provisioner`, `parameters`, `reclaimPolicy`, `mountOptions`,
+/// `volumeBindingMode`, `allowVolumeExpansion`, `allowedTopologies`), with
+/// API defaults applied so an absent value equals its default.
+fn class_provisioning_matches(a: &StorageClass, b: &StorageClass) -> bool {
+    fn params(c: &StorageClass) -> Option<&BTreeMap<String, String>> {
+        c.parameters.as_ref().filter(|p| !p.is_empty())
+    }
+    fn reclaim(c: &StorageClass) -> &str {
+        c.reclaim_policy.as_deref().unwrap_or("Delete")
+    }
+    fn binding(c: &StorageClass) -> &str {
+        c.volume_binding_mode.as_deref().unwrap_or("Immediate")
+    }
+    a.provisioner == b.provisioner
+        && params(a) == params(b)
+        && reclaim(a) == reclaim(b)
+        && a.mount_options == b.mount_options
+        && binding(a) == binding(b)
+        && a.allow_volume_expansion.unwrap_or(false) == b.allow_volume_expansion.unwrap_or(false)
+        && a.allowed_topologies == b.allowed_topologies
+}
+
+/// Why the live `StorageClass` must not be used to publish the PV of the
+/// volume `name` just allocated from `cached` (`None` = safe): it changed in
+/// a provisioning-relevant way, or the request it yields for `live_pvc` is
+/// rejected by the driver's own capability validation (e.g. unsupported
+/// `mountOptions`, which would fail at `NodeStageVolume`).
+fn live_class_drift(
+    cached: &StorageClass,
+    live: &StorageClass,
+    live_pvc: &PersistentVolumeClaim,
+    name: &str,
+) -> Option<String> {
+    if !class_provisioning_matches(cached, live) {
+        return Some(format!(
+            "StorageClass {:?} changed while volume {name} was being provisioned; \
+             rolled back to retry against the updated class",
+            live.metadata.name
+        ));
+    }
+    let req = match create_volume_request(name, live_pvc, live) {
+        Ok(req) => req,
+        Err(why) => return Some(why),
+    };
+    req.volume_capabilities
+        .iter()
+        .find_map(rk_csi_local::volume_capability_error)
+        .map(|why| format!("StorageClass {:?}: {why}", live.metadata.name))
 }
 
 /// The node's `CSINode` with the built-in driver listed (no topology keys:
@@ -1085,10 +1186,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                                 .await;
                         }
                     }
+                } else {
+                    // Possibly-published volume behind a mismatched PV: the
+                    // data is preserved, and a deadline armed by an earlier
+                    // transient lookup error must not stay expired (every
+                    // `sleep_until` would wake immediately and re-GET).
+                    self.retries.succeeded(u_key);
                 }
             }
             Err(e) if e.is_not_found() => {
-                if !rec.publish_attempted {
+                if rec.publish_attempted {
+                    // `404` for a possibly-published volume: preserve the data
+                    // and disarm any expired retry deadline (see above).
+                    self.retries.succeeded(u_key);
+                } else {
                     match self.cleanup_uncommitted(&rec.id, claim_uid, false).await {
                         Ok(_) => self.retries.succeeded(u_key),
                         Err(msg) => {
@@ -1511,6 +1622,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             {
                 self.retries.succeeded(key);
             }
+            return None;
+        }
+        // The PV is built from the live class: a provisioning-relevant edit
+        // made while `CreateVolume` was in flight (e.g. `mountOptions` added,
+        // `reclaimPolicy` / `parameters` changed) must never be published
+        // unverified. Roll the unpublished volume back and retry (with
+        // backoff) against the updated class.
+        if let Some(why) = live_class_drift(class, &live_class, &live_pvc, name) {
+            self.rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(&live_pvc))
+                .await;
+            self.warn(key, claim_ref(&live_pvc), "ProvisioningFailed", why)
+                .await;
             return None;
         }
         Some((live_pvc, live_class))
@@ -3887,5 +4010,371 @@ mod tests {
                 .flatten()
                 .any(|d| d.name == DRIVER_NAME && d.node_id == "n1")
         );
+    }
+
+    fn node_req(key: &str, op: &str, values: &[&str]) -> NodeSelectorRequirement {
+        NodeSelectorRequirement {
+            key: key.to_owned(),
+            operator: op.to_owned(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+
+    fn pv_with_terms(terms: Vec<NodeSelectorTerm>) -> PersistentVolume {
+        let mut pv = our_pv("Released", "Delete", "pvc-1");
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(terms),
+            })),
+        }));
+        pv
+    }
+
+    /// Astra R3 P1-2: constraints stay attached to their own key. For
+    /// `hostname In [n1, n2]` + `topology.local.csi.rustkube.io/node NotIn
+    /// [n2]`, a node without the topology label satisfies the `NotIn`, so the
+    /// scheduler matches BOTH n1 and n2: reclaim must never infer
+    /// `ExclusiveLocal(n1)` (nor `OtherNode` on n2).
+    #[test]
+    fn node_ownership_never_intersects_not_in_across_keys() {
+        let astra = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![
+                node_req(LABEL_HOSTNAME, "In", &["n1", "n2"]),
+                node_req(TOPOLOGY_KEY, "NotIn", &["n2"]),
+            ],
+            match_fields: Vec::new(),
+        }]);
+        assert_eq!(pv_node_ownership(&astra, "n1"), NodeOwnership::NotExclusive);
+        assert_eq!(pv_node_ownership(&astra, "n2"), NodeOwnership::NotExclusive);
+        assert_eq!(
+            decide_volume(&astra, "n1"),
+            VolumeDecision::Forged("pvc-1".to_owned()),
+            "multi-node PV must never be reclaimed as exclusively local"
+        );
+        let mut astra_retain = astra.clone();
+        astra_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        astra_retain.metadata.deletion_timestamp = Some(now());
+        astra_retain.metadata.finalizers = vec![PV_DELETION_FINALIZER.to_owned()];
+        assert_eq!(decide_volume(&astra_retain, "n1"), VolumeDecision::Skip);
+
+        // `matchFields metadata.name NotIn [n2]` likewise never narrows the
+        // hostname set: n1 is not exclusive; n2 is excluded (every node has
+        // a name).
+        let field_not_in = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![node_req(LABEL_HOSTNAME, "In", &["n1", "n2"])],
+            match_fields: vec![node_req("metadata.name", "NotIn", &["n2"])],
+        }]);
+        assert_eq!(
+            pv_node_ownership(&field_not_in, "n1"),
+            NodeOwnership::NotExclusive
+        );
+        assert_eq!(
+            pv_node_ownership(&field_not_in, "n2"),
+            NodeOwnership::OtherNode
+        );
+
+        // A `NotIn` on the SAME key still narrows that key's `In` set.
+        let same_key = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![
+                node_req(LABEL_HOSTNAME, "In", &["n1", "n2"]),
+                node_req(LABEL_HOSTNAME, "NotIn", &["n2"]),
+            ],
+            match_fields: Vec::new(),
+        }]);
+        assert_eq!(
+            pv_node_ownership(&same_key, "n1"),
+            NodeOwnership::ExclusiveLocal
+        );
+        assert_eq!(pv_node_ownership(&same_key, "n2"), NodeOwnership::OtherNode);
+
+        // A single key pinning exactly `[node]` proves exclusivity even when
+        // another key admits more nodes.
+        let pinned = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![
+                node_req(LABEL_HOSTNAME, "In", &["n1", "n2"]),
+                node_req(TOPOLOGY_KEY, "In", &["n1"]),
+            ],
+            match_fields: Vec::new(),
+        }]);
+        assert_eq!(
+            pv_node_ownership(&pinned, "n1"),
+            NodeOwnership::ExclusiveLocal
+        );
+
+        // A topology-label `NotIn` alone never excludes `node` (absent label).
+        let topo_not_in = pv_with_terms(vec![NodeSelectorTerm {
+            match_expressions: vec![node_req(TOPOLOGY_KEY, "NotIn", &["n1"])],
+            match_fields: Vec::new(),
+        }]);
+        assert_eq!(
+            pv_node_ownership(&topo_not_in, "n1"),
+            NodeOwnership::NotExclusive
+        );
+
+        // The provisioner's own PVs (`hostname In [n1]`) stay exclusive.
+        let own = our_pv("Released", "Delete", "pvc-1");
+        assert_eq!(pv_node_ownership(&own, "n1"), NodeOwnership::ExclusiveLocal);
+        assert_eq!(pv_node_ownership(&own, "n2"), NodeOwnership::OtherNode);
+    }
+
+    fn claim_named(name: &str, uid: &str) -> PersistentVolumeClaim {
+        let mut c = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        c.metadata.name = name.to_owned();
+        c.metadata.uid = uid.to_owned();
+        c
+    }
+
+    /// Astra R3 P1-1: an uncommitted record written by R2 (no
+    /// `publishAttempted` field) may belong to a published `Retain` PV whose
+    /// owner commit failed, so a `404` on upgrade recovery preserves its
+    /// backing directory; a record carrying an explicit `publishAttempted:
+    /// false` (R4+) is proven unpublished and rolls back cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_record_without_publish_attempted_survives_404_explicit_false_rolls_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, p) = mock_provisioner(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        let legacy_claim = claim_named("legacy", "1e9a0000-0000-0000-0000-000000000001");
+        let fresh_claim = claim_named("fresh", "1e9a0000-0000-0000-0000-000000000002");
+        let legacy_vol = volume_name_for(&legacy_claim).expect("vol name");
+        let fresh_vol = volume_name_for(&fresh_claim).expect("vol name");
+        for (claim, vol) in [(&legacy_claim, &legacy_vol), (&fresh_claim, &fresh_vol)] {
+            let req = create_volume_request(vol, claim, &sc).expect("req");
+            p.driver
+                .create_volume(&req)
+                .expect("create uncommitted vol");
+        }
+        let legacy_path = p.driver.volume(&legacy_vol).expect("legacy rec").path;
+        let fresh_path = p.driver.volume(&fresh_vol).expect("fresh rec").path;
+        std::fs::write(legacy_path.join("precious.txt"), b"r2-retain").expect("write");
+        drop(p);
+
+        let state_vols = tmp.path().join("csi-local/state/volumes");
+        let fresh_json =
+            std::fs::read_to_string(state_vols.join(format!("{fresh_vol}.json"))).expect("read");
+        assert!(
+            fresh_json.contains("\"publishAttempted\": false"),
+            "R4+ records must persist an explicit publishAttempted=false: {fresh_json}"
+        );
+        // Rewrite the legacy record exactly as R2 persisted it: uncommitted,
+        // no `pvUid`, and no `publishAttempted` field at all.
+        let legacy_file = state_vols.join(format!("{legacy_vol}.json"));
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&legacy_file).expect("read")).expect("json");
+        let obj = doc.as_object_mut().expect("object");
+        assert!(obj.remove("publishAttempted").is_some());
+        assert_eq!(obj.get("uncommitted"), Some(&serde_json::Value::Bool(true)));
+        std::fs::write(
+            &legacy_file,
+            serde_json::to_vec_pretty(&doc).expect("encode"),
+        )
+        .expect("write legacy record");
+
+        // Upgrade restart: no PV exists for either record (GET -> 404).
+        let mut p = Provisioner {
+            client,
+            ctx: RequestContext::new(provisioner_identity()),
+            driver: test_driver(&tmp),
+            node: "n1".to_owned(),
+            retries: Retries::default(),
+            csi_node_next_check: None,
+        };
+        let legacy_rec = p.driver.volume(&legacy_vol).expect("legacy reloaded");
+        assert!(legacy_rec.uncommitted && legacy_rec.publish_attempted);
+        let fresh_rec = p.driver.volume(&fresh_vol).expect("fresh reloaded");
+        assert!(fresh_rec.uncommitted && !fresh_rec.publish_attempted);
+
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        assert_eq!(
+            std::fs::read(legacy_path.join("precious.txt")).expect("legacy data survives"),
+            b"r2-retain"
+        );
+        assert!(p.driver.volume(&legacy_vol).is_some());
+        assert!(
+            p.driver.volume(&fresh_vol).is_none(),
+            "explicit publishAttempted=false record must roll back on 404"
+        );
+        assert!(
+            !fresh_path.exists(),
+            "unpublished backing directory removed"
+        );
+        assert!(
+            p.retries.next_due().is_none(),
+            "preserved legacy volume must not arm a retry deadline"
+        );
+    }
+
+    /// Astra R3 P1-5: a transient PV lookup error arms a retry deadline;
+    /// when the next lookup returns `404` (or a mismatched PV) for a
+    /// `publish_attempted` record, the data is preserved AND the expired
+    /// deadline is cleared, so `sleep_until(next_due)` cannot wake
+    /// immediately forever and hammer the API server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preserved_uncommitted_volume_clears_retry_deadline() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = mock_provisioner(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        let req = create_volume_request(&vol_name, &claim, &sc).expect("req");
+        p.driver.create_volume(&req).expect("create vol");
+        p.driver
+            .mark_volume_publish_attempted(&vol_name, &claim.metadata.uid)
+            .expect("mark publish attempted");
+        let data = p.driver.volume(&vol_name).expect("rec").path;
+        std::fs::write(data.join("precious.txt"), b"keep").expect("write");
+        let u_key = format!("uncommitted/{vol_name}");
+        let pv_path = format!("/api/v1/persistentvolumes/{vol_name}");
+
+        // 1. Transient lookup error: backoff deadline armed.
+        client.inject_error(pv_path.clone(), ClientError::timeout("transient"));
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        assert!(p.retries.due.contains_key(&u_key));
+        // Let the deadline expire.
+        p.retries
+            .due
+            .insert(u_key.clone(), (tokio::time::Instant::now(), RETRY_INITIAL));
+
+        // 2. Next lookup returns 404: data preserved, deadline cleared.
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        assert!(p.driver.volume(&vol_name).is_some());
+        assert_eq!(
+            std::fs::read(data.join("precious.txt")).expect("data"),
+            b"keep"
+        );
+        assert!(
+            p.retries.next_due().is_none(),
+            "404-preserved volume must not leave an expired retry deadline"
+        );
+
+        // 3. Transient error again, then a mismatched PV (other claim UID).
+        client.inject_error(pv_path, ClientError::timeout("transient"));
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        assert!(p.retries.due.contains_key(&u_key));
+        p.retries
+            .due
+            .insert(u_key.clone(), (tokio::time::Instant::now(), RETRY_INITIAL));
+        let other = claim_named("other", "0e0e0000-0000-0000-0000-00000000000f");
+        let mut mismatched = build_pv(
+            &other,
+            &sc,
+            &Volume {
+                volume_id: vol_name.clone(),
+                ..Volume::default()
+            },
+            DRIVER_NAME,
+            "n1",
+        );
+        mismatched.metadata.uid = "pv-other-claim".to_owned();
+        client
+            .create_typed(&p.ctx, &Kube::new(mismatched), &CreateOptions::default())
+            .await
+            .expect("seed mismatched pv");
+        p.reconcile_uncommitted(&mut BTreeSet::new()).await;
+        let rec = p.driver.volume(&vol_name).expect("preserved");
+        assert!(rec.pv_uid.is_none());
+        assert_eq!(
+            std::fs::read(data.join("precious.txt")).expect("data"),
+            b"keep"
+        );
+        assert!(
+            p.retries.next_due().is_none(),
+            "mismatched-PV-preserved volume must not leave an expired retry deadline"
+        );
+    }
+
+    /// Astra R3 P1-4: the PV is built from the live `StorageClass`, so an
+    /// edit made during allocation (here: `mountOptions` added, which
+    /// `local.csi.rustkube.io` cannot honour at staging; and a
+    /// `reclaimPolicy` change) is re-validated: no PV is published, the
+    /// unpublished volume is rolled back, and the claim retries with backoff
+    /// against the updated class.
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_storage_class_edit_during_allocation_rolls_back_without_publishing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = hook_provisioner(&tmp, false);
+        let mut cached = class("imm", DRIVER_NAME, false);
+        cached.mount_options.clear();
+        let mut live = cached.clone();
+        live.mount_options = vec!["noatime".to_owned()];
+        client
+            .create_typed(&p.ctx, &Kube::new(live.clone()), &CreateOptions::default())
+            .await
+            .expect("seed live sc with mountOptions");
+        let claim = pvc("imm", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        client
+            .create_typed(&p.ctx, &Kube::new(claim.clone()), &CreateOptions::default())
+            .await
+            .expect("seed pvc");
+        let key = format!("pvc/{}/{}", claim.metadata.namespace, claim.metadata.name);
+        let pv_absent = |client: HookClient, ctx: RequestContext| {
+            let vol_name = vol_name.clone();
+            async move {
+                client
+                    .get_typed::<PvObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        &vol_name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .is_err()
+            }
+        };
+
+        // Case 1: `mountOptions` added to the live class mid-allocation.
+        Box::pin(p.provision(&claim, &cached, DRIVER_NAME, &vol_name)).await;
+        assert!(
+            pv_absent(client.clone(), p.ctx.clone()).await,
+            "PV with unsupported mountOptions must NOT be published"
+        );
+        assert!(
+            p.driver.volume(&vol_name).is_none(),
+            "unpublished allocation must be rolled back"
+        );
+        assert!(!p.retries.ready(&key), "drift must retry with backoff");
+        assert!(live_class_drift(&cached, &live, &claim, &vol_name).is_some());
+        // Even if the cache caught up, the driver's own capability check
+        // rejects the class rather than publishing an unmountable PV.
+        assert!(
+            live_class_drift(&live, &live, &claim, &vol_name)
+                .is_some_and(|why| why.contains("mount_flags")),
+        );
+
+        // Case 2: `reclaimPolicy` changed mid-allocation (Retain -> Delete).
+        p.retries.succeeded(&key);
+        let mut live2 = cached.clone();
+        live2.reclaim_policy = Some("Delete".to_owned());
+        live2.metadata.resource_version.clear();
+        client
+            .update_typed(&p.ctx, &Kube::new(live2.clone()), &UpdateOptions::default())
+            .await
+            .expect("update live sc reclaim policy");
+        Box::pin(p.provision(&claim, &cached, DRIVER_NAME, &vol_name)).await;
+        assert!(pv_absent(client.clone(), p.ctx.clone()).await);
+        assert!(p.driver.volume(&vol_name).is_none());
+
+        // Retry against the updated class publishes a PV carrying it.
+        p.retries.succeeded(&key);
+        Box::pin(p.provision(&claim, &live2, DRIVER_NAME, &vol_name)).await;
+        let pv = client
+            .get_typed::<PvObj>(
+                &p.ctx,
+                NamespaceScope::Cluster,
+                &vol_name,
+                &GetOptions::default(),
+            )
+            .await
+            .expect("PV published against the updated class")
+            .0;
+        assert_eq!(pv.spec.persistent_volume_reclaim_policy, "Delete");
+        assert!(pv.spec.mount_options.is_empty());
+        let rec = p.driver.volume(&vol_name).expect("committed volume");
+        assert!(!rec.uncommitted && rec.pv_uid.as_deref() == Some(pv.metadata.uid.as_str()));
+        assert!(p.retries.ready(&key));
     }
 }
