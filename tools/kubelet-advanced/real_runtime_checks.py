@@ -477,6 +477,34 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
                 )
 
 
+def verify_composefs_overlay_opts(merged_opts: list[str]) -> str:
+    """Verify overlayfs mount options reference the EROFS metadata + objects data-only layer.
+
+    Accepts both legacy `lowerdir=.../erofs::.../objects` and Linux 6.8+ new
+    mount API `lowerdir+=.../erofs` + `datadir+=.../objects` alongside
+    `metacopy=on` and `redirect_dir=on`.
+    """
+    check("nodev" in merged_opts, f"overlay mount missing nodev: {merged_opts}")
+    check("metacopy=on" in merged_opts, f"overlay mount missing metacopy=on: {merged_opts}")
+    check("redirect_dir=on" in merged_opts, f"overlay mount missing redirect_dir=on: {merged_opts}")
+
+    legacy_lower = next((o for o in merged_opts if o.startswith("lowerdir=")), "")
+    if "::" in legacy_lower and "erofs" in legacy_lower and "objects" in legacy_lower:
+        return legacy_lower
+
+    lower_plus = [o for o in merged_opts if o.startswith("lowerdir+=")]
+    data_plus = [o for o in merged_opts if o.startswith("datadir+=")]
+    erofs_opt = next((o for o in lower_plus if "erofs" in o), "")
+    objects_opt = next((o for o in data_plus if "objects" in o), "")
+    if erofs_opt and objects_opt:
+        return f"{erofs_opt},{objects_opt}"
+
+    raise CheckFailed(
+        "overlay lowerdir/datadir options do not reference erofs metadata + objects data-only layer: "
+        f"{merged_opts!r}"
+    )
+
+
 def check_composefs_erofs_rootfs(ctx: Any) -> dict[str, Any]:
     """Verify ComposeFS/EROFS read-only image mount, writable upper, and clean teardown."""
     ns = _ctx_ns(ctx)
@@ -536,20 +564,7 @@ def check_composefs_erofs_rootfs(ctx: Any) -> dict[str, Any]:
             merged_fstype == "overlay",
             f"expected fstype=overlay at {merged_mp}, got {merged_fstype!r}",
         )
-        check("nodev" in merged_opts, f"overlay mount {merged_mp} missing nodev: {merged_opts}")
-        check(
-            "metacopy=on" in merged_opts,
-            f"overlay mount {merged_mp} missing metacopy=on: {merged_opts}",
-        )
-        check(
-            "redirect_dir=on" in merged_opts,
-            f"overlay mount {merged_mp} missing redirect_dir=on: {merged_opts}",
-        )
-        lower_opt = next((o for o in merged_opts if o.startswith("lowerdir=")), "")
-        check(
-            "::" in lower_opt and "erofs" in lower_opt and "objects" in lower_opt,
-            f"overlay lowerdir does not reference erofs::objects data-only layer: {lower_opt!r}",
-        )
+        lower_opt = verify_composefs_overlay_opts(merged_opts)
 
         # Read-only EROFS check: writing directly into the EROFS mount must fail with EROFS.
         try:

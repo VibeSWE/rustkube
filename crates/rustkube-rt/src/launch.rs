@@ -1115,6 +1115,49 @@ const PIN_DIR: rustix::fs::OFlags = rustix::fs::OFlags::PATH
     .union(rustix::fs::OFlags::DIRECTORY)
     .union(rustix::fs::OFlags::CLOEXEC);
 
+/// Scoped `setfsuid`/`setfsgid` guard for creating mountpoints inside an
+/// idmapped rootfs or volume before `setns(CLONE_NEWUSER)`.
+///
+/// On an idmapped mount mapping container `0 -> host_start` (e.g. `65536`),
+/// host UID `0` is unmapped in the target user namespace, so `mkdirat`/`openat(O_CREAT)`
+/// with `fsuid=0` fails with `EOVERFLOW`. Switching `fsuid`/`fsgid` to
+/// `host_start` maps cleanly to on-disk `0:0` through `mnt_idmap`, and
+/// re-raising the saved effective capabilities (which Linux's `LSM_SETID_FS`
+/// clears on the `0 -> non-zero` fsuid transition while keeping them in
+/// `cap_permitted`) preserves `CAP_DAC_OVERRIDE` for read-only parent dirs.
+struct MappedFsIdGuard {
+    prev_uid: u32,
+    prev_gid: u32,
+    saved_caps: Option<CapabilitySets>,
+}
+
+impl MappedFsIdGuard {
+    fn enter(userns: Option<crate::api::UserNsMapping>) -> Option<Self> {
+        let m = userns?;
+        let saved_caps = rustix::thread::capabilities(None).ok();
+        let prev_uid = sys::set_fsuid(m.host_start);
+        let prev_gid = sys::set_fsgid(m.host_start);
+        if let Some(caps) = saved_caps {
+            let _ = rustix::thread::set_capabilities(None, caps);
+        }
+        Some(Self {
+            prev_uid,
+            prev_gid,
+            saved_caps,
+        })
+    }
+}
+
+impl Drop for MappedFsIdGuard {
+    fn drop(&mut self) {
+        let _ = sys::set_fsgid(self.prev_gid);
+        let _ = sys::set_fsuid(self.prev_uid);
+        if let Some(caps) = self.saved_caps {
+            let _ = rustix::thread::set_capabilities(None, caps);
+        }
+    }
+}
+
 /// P1-1: creates (if missing) and pins the directory `name` **directly
 /// beneath the pinned rootfs fd**, refusing symlinks: `mkdirat` never
 /// follows an existing entry, and the pin is an `openat2(RESOLVE_BENEATH |
@@ -1128,8 +1171,18 @@ const PIN_DIR: rustix::fs::OFlags = rustix::fs::OFlags::PATH
 /// `name` is not one plain component, is a symlink or not a directory,
 /// resolves to the rootfs root itself, or creation fails.
 pub fn pin_rootfs_dir(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
-    pin_rootfs_dir_opt(rootfs, name)?
-        .ok_or_else(|| bad(&format!("rootfs /{name}: cannot be created")))
+    pin_rootfs_dir_for(rootfs, name, None)
+}
+
+fn pin_rootfs_dir_for(
+    rootfs: BorrowedFd<'_>,
+    name: &str,
+    userns: Option<crate::api::UserNsMapping>,
+) -> io::Result<OwnedFd> {
+    match pin_rootfs_dir_inner(rootfs, name, userns, false)? {
+        Some(fd) => Ok(fd),
+        None => Err(bad(&format!("rootfs /{name}: cannot be created"))),
+    }
 }
 
 /// [`pin_rootfs_dir`] for an optional mountpoint: `Ok(None)` when `name` is
@@ -1140,16 +1193,33 @@ pub fn pin_rootfs_dir(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd>
 /// # Errors
 /// As [`pin_rootfs_dir`], except for a failed `mkdirat` of a missing entry.
 pub fn pin_rootfs_dir_opt(rootfs: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>> {
+    pin_rootfs_dir_inner(rootfs, name, None, true)
+}
+
+fn pin_rootfs_dir_inner(
+    rootfs: BorrowedFd<'_>,
+    name: &str,
+    userns: Option<crate::api::UserNsMapping>,
+    optional: bool,
+) -> io::Result<Option<OwnedFd>> {
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
         return Err(bad("rootfs mountpoint must be one plain component"));
     }
-    match rustix::fs::mkdirat(rootfs, name, rustix::fs::Mode::from_raw_mode(0o755)) {
+    let mk_res = {
+        let _guard = MappedFsIdGuard::enter(userns);
+        rustix::fs::mkdirat(rootfs, name, rustix::fs::Mode::from_raw_mode(0o755))
+    };
+    match mk_res {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => {
             // Nothing there and nothing creatable: only an optional
             // mountpoint may be skipped (a dangling symlink is EEXIST).
             return match rustix::fs::statat(rootfs, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(rustix::io::Errno::NOENT) if optional => Ok(None),
+                Err(rustix::io::Errno::NOENT) => Err(io::Error::new(
+                    io::Error::from(e).kind(),
+                    format!("rootfs /{name}: cannot be created: {e}"),
+                )),
                 _ => Err(io::Error::new(
                     io::Error::from(e).kind(),
                     format!("rootfs /{name}: mkdirat: {e}"),
@@ -1209,7 +1279,7 @@ fn mount_on(
 /// `f_type`), so no image-controlled path is ever walked.
 fn setup_dev(rootfs: BorrowedFd<'_>, userns: Option<crate::api::UserNsMapping>) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
-    let target = step("pin /dev", pin_rootfs_dir(rootfs, "dev"))?;
+    let target = step("pin /dev", pin_rootfs_dir_for(rootfs, "dev", userns))?;
     let dev_opts = match userns {
         Some(u) => std::ffi::CString::new(format!(
             "mode=755,size=65536k,uid={},gid={}",
@@ -1547,6 +1617,15 @@ pub fn open_mount_target(
     dst: &Path,
     want_dir: bool,
 ) -> io::Result<OwnedFd> {
+    open_mount_target_for(rootfs, dst, want_dir, None)
+}
+
+fn open_mount_target_for(
+    rootfs: BorrowedFd<'_>,
+    dst: &Path,
+    want_dir: bool,
+    userns: Option<crate::api::UserNsMapping>,
+) -> io::Result<OwnedFd> {
     use rustix::fs::{FileType, Mode, OFlags};
     let comps = dest_components(dst)?;
     let rel = comps.join("/");
@@ -1562,7 +1641,11 @@ pub fn open_mount_target(
                 parent = match rk_mount::open_in_root(rootfs, &prefix, dir_flags) {
                     Ok(fd) => fd,
                     Err(e) if e.errno() == Some(rk_mount::Errno::NOENT) => {
-                        match rustix::fs::mkdirat(&parent, *c, Mode::from_raw_mode(0o755)) {
+                        let mk_res = {
+                            let _guard = MappedFsIdGuard::enter(userns);
+                            rustix::fs::mkdirat(&parent, *c, Mode::from_raw_mode(0o755))
+                        };
+                        match mk_res {
                             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                             Err(e) => return Err(step_err("mkdirat mount parent", &e.into())),
                         }
@@ -1573,21 +1656,29 @@ pub fn open_mount_target(
                 };
             }
             if want_dir {
-                match rustix::fs::mkdirat(&parent, *last, Mode::from_raw_mode(0o755)) {
+                let mk_res = {
+                    let _guard = MappedFsIdGuard::enter(userns);
+                    rustix::fs::mkdirat(&parent, *last, Mode::from_raw_mode(0o755))
+                };
+                match mk_res {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                     Err(e) => return Err(step_err("mkdirat mount target", &e.into())),
                 }
             } else {
-                match rustix::fs::openat(
-                    &parent,
-                    *last,
-                    OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::WRONLY
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o644),
-                ) {
+                let create_res = {
+                    let _guard = MappedFsIdGuard::enter(userns);
+                    rustix::fs::openat(
+                        &parent,
+                        *last,
+                        OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::WRONLY
+                            | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o644),
+                    )
+                };
+                match create_res {
                     Ok(_) | Err(rustix::io::Errno::EXIST) => {}
                     Err(e) => return Err(step_err("create mount target file", &e.into())),
                 }
@@ -1687,16 +1778,22 @@ struct StagedMount {
 
 /// Clones `source` into a detached private mount and installs `MOUNT_ATTR_IDMAP`
 /// (+ `extra_attr_set`) targeting `userns_fd` before it is ever attached.
+/// When `recursive` is true (container rootfs), submounts are cloned and
+/// idmapped recursively (`AT_RECURSIVE`), matching `mount_bind_recursive`.
 fn clone_idmapped_tree(
     source: BorrowedFd<'_>,
     userns_fd: BorrowedFd<'_>,
     extra_attr_set: u64,
+    recursive: bool,
     what: &str,
 ) -> io::Result<OwnedFd> {
     use rustix::mount::OpenTreeFlags;
-    let flags = OpenTreeFlags::AT_EMPTY_PATH
+    let mut flags = OpenTreeFlags::AT_EMPTY_PATH
         | OpenTreeFlags::OPEN_TREE_CLONE
         | OpenTreeFlags::OPEN_TREE_CLOEXEC;
+    if recursive {
+        flags |= OpenTreeFlags::AT_RECURSIVE;
+    }
     let tree = rustix::mount::open_tree(source, "", flags).map_err(|e| {
         io::Error::new(
             io::Error::from(e).kind(),
@@ -1713,7 +1810,12 @@ fn clone_idmapped_tree(
             format!("{what}: make detached tree private: {e}"),
         )
     })?;
-    sys::mount_setattr_idmap(tree.as_fd(), userns_fd, extra_attr_set).map_err(|e| {
+    let idmap_res = if recursive {
+        sys::mount_setattr_idmap_recursive(tree.as_fd(), userns_fd, extra_attr_set)
+    } else {
+        sys::mount_setattr_idmap(tree.as_fd(), userns_fd, extra_attr_set)
+    };
+    idmap_res.map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
@@ -1754,7 +1856,7 @@ fn prepare_bind_mounts(
                     m.source_root.display(),
                     m.container_path.display()
                 );
-                StagedTree::Idmapped(clone_idmapped_tree(fd.as_fd(), ufd, attrs, &what)?)
+                StagedTree::Idmapped(clone_idmapped_tree(fd.as_fd(), ufd, attrs, false, &what)?)
             }
             None => {
                 let tree =
@@ -1781,6 +1883,7 @@ fn apply_bind_mounts(
     rootfs: BorrowedFd<'_>,
     mounts: &[LaunchMount],
     staged: &mut [Option<StagedMount>],
+    userns: Option<crate::api::UserNsMapping>,
 ) -> io::Result<Vec<AppliedMount>> {
     use rustix::fs::OFlags;
     if mounts.is_empty() {
@@ -1800,7 +1903,7 @@ fn apply_bind_mounts(
         };
         let target = step(
             "open mount target",
-            open_mount_target(rootfs, &m.container_path, src.is_dir),
+            open_mount_target_for(rootfs, &m.container_path, src.is_dir, userns),
         )?;
         let (fd, mount_id) = match src.tree {
             StagedTree::Plain(tree) => {
@@ -2109,7 +2212,10 @@ fn setup_rootfs(
         rustix::fs::open(root, PIN_DIR, Mode::empty()),
     )?;
     harden_rootfs_nodev(&rootfd, mountinfo)?;
-    let proc_target = step("pin /proc", pin_rootfs_dir(rootfd.as_fd(), "proc"))?;
+    let proc_target = step(
+        "pin /proc",
+        pin_rootfs_dir_for(rootfd.as_fd(), "proc", spec.userns),
+    )?;
     step(
         "mount /proc",
         mount_on(
@@ -2125,7 +2231,10 @@ fn setup_rootfs(
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
     setup_dev(rootfd.as_fd(), spec.userns)?;
-    if let Some(sys) = step("pin /sys", pin_rootfs_dir_opt(rootfd.as_fd(), "sys"))? {
+    if let Some(sys) = step(
+        "pin /sys",
+        pin_rootfs_dir_inner(rootfd.as_fd(), "sys", spec.userns, true),
+    )? {
         let _ = mount_on(
             &sys,
             "sysfs",
@@ -2134,7 +2243,7 @@ fn setup_rootfs(
             None,
         );
     }
-    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged)?;
+    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged, spec.userns)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
@@ -2198,6 +2307,7 @@ fn build_mounts(
                     src.as_fd(),
                     ufd,
                     sys::MOUNT_ATTR_NODEV,
+                    true,
                     &what,
                 )?)
             }

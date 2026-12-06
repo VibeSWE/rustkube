@@ -1349,13 +1349,21 @@ fn ephemeral_target_pid_namespace() {
     });
     let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
     assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
-    let log = std::fs::read_to_string(s.dir.join("debugger.log")).unwrap();
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("TARGET_SEEN") || t.contains("TARGET_MISSING"))
+        }),
+        "timed out waiting for debugger log at {dbg_log:?}"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
     assert!(
         log.contains("TARGET_SEEN"),
         "debugger did not join target PID namespace: {log}"
     );
     assert!(
-        !log.contains("SELF_PID=1\n") && !log.contains("SELF_PID=1 "),
+        log.contains("SELF_PID=") && !log.contains("SELF_PID=1\n") && !log.contains("SELF_PID=1 "),
         "debugger ran as PID 1 in its own PID namespace instead of target's: {log}"
     );
 
@@ -1453,13 +1461,14 @@ fn userns_idmapped_rootfs_and_volume() {
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         sp.mounts = vec![vol_mount(&vol, "", "/work", false)];
     });
+    let app_log = c.container_status(app).unwrap().log_path;
     assert!(
         wait_until(Duration::from_secs(15), || {
-            std::fs::read_to_string(s.dir.join("app.log")).is_ok_and(|t| t.contains("READY"))
+            std::fs::read_to_string(&app_log).is_ok_and(|t| t.contains("READY"))
         }),
-        "timed out waiting for userns probe ready"
+        "timed out waiting for userns probe ready at {app_log:?}"
     );
-    let log = std::fs::read_to_string(s.dir.join("app.log")).unwrap();
+    let log = std::fs::read_to_string(&app_log).unwrap();
     assert!(log.contains("0 65536 65536"), "uid/gid map mismatch: {log}");
     assert!(
         log.contains("SEED=0:0"),

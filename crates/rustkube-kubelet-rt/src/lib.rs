@@ -54,7 +54,6 @@
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -1074,10 +1073,7 @@ fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
 }
 
 fn is_mount_point(p: &Path) -> bool {
-    match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
-        (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
-        _ => false,
-    }
+    composefs::is_mount_point(p)
 }
 
 /// Rejects an image without layers: an empty rootfs would make
@@ -1381,7 +1377,10 @@ impl Inner {
                     userns_pin.as_deref(),
                 ) {
                     Ok(composefs::ComposeFsOutcome::Mounted { .. }) => {
-                        ensure_rootfs_nodev(&merged)?;
+                        if let Err(e) = ensure_rootfs_nodev(&merged) {
+                            self.release_rootfs(id).ok();
+                            return Err(e);
+                        }
                     }
                     Ok(composefs::ComposeFsOutcome::Unavailable(reason)) => {
                         if self.rootfs_backend == RootfsBackend::ComposeFs {
@@ -1406,7 +1405,10 @@ impl Inner {
                     ROOTFS_OVERLAY_FLAGS,
                 )
                 .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
-                ensure_rootfs_nodev(&merged)?;
+                if let Err(e) = ensure_rootfs_nodev(&merged) {
+                    self.release_rootfs(id).ok();
+                    return Err(e);
+                }
             }
         }
         merged.into_os_string().into_string().map_err(|p| {

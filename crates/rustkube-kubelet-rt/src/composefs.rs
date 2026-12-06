@@ -1260,11 +1260,24 @@ pub fn is_feature_unavailable(err: rustix::io::Errno) -> bool {
     )
 }
 
-fn is_mount_point(p: &Path) -> bool {
-    match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
-        (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
-        _ => false,
-    }
+/// Returns `true` when `p` is an active mountpoint — including a
+/// same-filesystem bind mount (such as idmapped `rw`, `objects-idmap`, or
+/// `lowers/*`) whose `st_dev` equals its parent's `st_dev`.
+pub(crate) fn is_mount_point(p: &Path) -> bool {
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    let Some(name) = p.file_name() else {
+        return false;
+    };
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(parent_fd) = rustix::fs::open(parent, flags, Mode::empty()) else {
+        return false;
+    };
+    let Ok(child_fd) = rustix::fs::openat(&parent_fd, name, flags, Mode::empty()) else {
+        return false;
+    };
+    rk_mount::is_mount_root(&parent_fd, &child_fd).unwrap_or(false)
 }
 
 /// Verifies `erofs_dir` is mounted as read-only EROFS (`EROFS_SUPER_MAGIC_V1`
@@ -1592,11 +1605,15 @@ pub fn mount_rootfs(
         }
         return Err(io::Error::new(io::Error::from(errno).kind(), msg));
     }
+    rollback.push(merged);
 
-    std::fs::write(
+    if let Err(e) = std::fs::write(
         container_dir.join(ROOTFS_BACKEND_MARKER),
         BACKEND_LABEL_COMPOSEFS,
-    )?;
+    ) {
+        rollback_mounts(&rollback);
+        return Err(e);
+    }
     Ok(ComposeFsOutcome::Mounted { image_path })
 }
 
@@ -1665,10 +1682,14 @@ pub fn mount_overlay_rootfs(
         io::Error::other(e.to_string())
     })?;
     let _merged = mounted.disarm();
-    std::fs::write(
+    rollback.push(merged);
+    if let Err(e) = std::fs::write(
         container_dir.join(ROOTFS_BACKEND_MARKER),
         BACKEND_LABEL_OVERLAY,
-    )?;
+    ) {
+        rollback_mounts(&rollback);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1709,20 +1730,31 @@ impl MountTable for RealMountTable {
 /// # Errors
 /// Returns the first unmount or removal error.
 pub fn release_rootfs_with(container_dir: &Path, mounts: &mut impl MountTable) -> io::Result<()> {
+    let unmount_all = |p: &Path, mounts: &mut dyn MountTable| -> io::Result<()> {
+        for _ in 0..8 {
+            if !mounts.is_mounted(p) {
+                return Ok(());
+            }
+            mounts.unmount(p)?;
+        }
+        if mounts.is_mounted(p) {
+            return Err(io::Error::other(format!(
+                "mount point {} remained mounted after repeated unmount attempts",
+                p.display()
+            )));
+        }
+        Ok(())
+    };
     for rel in ["merged", "erofs", "objects-idmap", "rw"] {
         let p = container_dir.join(rel);
-        if mounts.is_mounted(&p) {
-            mounts.unmount(&p)?;
-        }
+        unmount_all(&p, mounts)?;
     }
     let lowers = container_dir.join("lowers");
     if let Ok(rd) = std::fs::read_dir(&lowers) {
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            if mounts.is_mounted(&p) {
-                mounts.unmount(&p)?;
-            }
+            unmount_all(&p, mounts)?;
         }
     }
     let gone = |r: io::Result<()>| match r {
@@ -2033,6 +2065,66 @@ mod tests {
 
         // Idempotent when already removed.
         release_rootfs_with(&cdir, &mut fm).expect("idempotent release");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn release_rootfs_unmounts_idmapped_rw_objects_and_lowers_after_merged() {
+        struct FakeMounts {
+            mounted: std::collections::HashSet<PathBuf>,
+            unmounted: Vec<PathBuf>,
+        }
+        impl MountTable for FakeMounts {
+            fn is_mounted(&self, path: &Path) -> bool {
+                self.mounted.contains(path)
+            }
+            fn unmount(&mut self, path: &Path) -> io::Result<()> {
+                self.mounted.remove(path);
+                self.unmounted.push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let root = scratch("release-idmap");
+        let cdir = root.join("ctr-userns");
+        for sub in [
+            "merged",
+            "erofs",
+            "objects-idmap",
+            "rw/upper",
+            "rw/work",
+            "lowers/0",
+            "lowers/1",
+        ] {
+            std::fs::create_dir_all(cdir.join(sub)).unwrap();
+        }
+        let mut fm = FakeMounts {
+            mounted: [
+                cdir.join("merged"),
+                cdir.join("erofs"),
+                cdir.join("objects-idmap"),
+                cdir.join("rw"),
+                cdir.join("lowers/0"),
+                cdir.join("lowers/1"),
+            ]
+            .into_iter()
+            .collect(),
+            unmounted: Vec::new(),
+        };
+        release_rootfs_with(&cdir, &mut fm).expect("release idmapped rootfs");
+        assert_eq!(
+            fm.unmounted,
+            vec![
+                cdir.join("merged"),
+                cdir.join("erofs"),
+                cdir.join("objects-idmap"),
+                cdir.join("rw"),
+                cdir.join("lowers/0"),
+                cdir.join("lowers/1"),
+            ]
+        );
+        assert!(fm.mounted.is_empty());
+        assert!(!cdir.exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }

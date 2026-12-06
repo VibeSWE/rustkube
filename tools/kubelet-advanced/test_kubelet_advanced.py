@@ -52,6 +52,8 @@ import json
 import os
 import pathlib
 import queue
+import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -1438,12 +1440,88 @@ def compute_verdict(
     return ("PREFLIGHT-PASS" if ok else "PREFLIGHT-FAIL"), False, counts
 
 
-def evaluate_teardown(server_a_exit: int | None, server_b_exit: int | None) -> dict[str, Any]:
+def unescape_proc_mount_path(raw: str) -> str:
+    """Decode octal escape sequences (e.g. `\\040`) in `/proc/mounts` fields."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def mounts_beneath(
+    root: pathlib.Path,
+    proc_mounts_path: pathlib.Path = pathlib.Path("/proc/mounts"),
+) -> list[str]:
+    """Return mount points in `proc_mounts_path` at or beneath `root` (component-wise).
+
+    Fails closed (returns a sentinel diagnostic string) if `proc_mounts_path`
+    cannot be read, so callers never run `shutil.rmtree` blindly over a tree
+    with unverified mounts.
+    """
+    roots: list[pathlib.Path] = [root]
+    try:
+        resolved = root.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    except OSError:
+        pass
+    try:
+        text = proc_mounts_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return [f"<unreadable {proc_mounts_path}: {e}>"]
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        mp = unescape_proc_mount_path(parts[1])
+        mp_path = pathlib.Path(mp)
+        if any(mp_path == r or mp_path.is_relative_to(r) for r in roots):
+            if mp not in seen:
+                seen.add(mp)
+                found.append(mp)
+    return found
+
+
+def safe_cleanup_work_dir(
+    work: pathlib.Path,
+    *,
+    proc_mounts_path: pathlib.Path = pathlib.Path("/proc/mounts"),
+    rmtree_fn: Callable[[pathlib.Path], None] | None = None,
+) -> list[str]:
+    """Remove `work` ONLY if no mounts remain beneath it; never crash on EBUSY.
+
+    Returns a list of teardown error strings (empty on clean removal). When any
+    mount survives beneath `work`, `shutil.rmtree` is skipped and the directory
+    tree is preserved for inspection.
+    """
+    if not work.exists():
+        return []
+    surviving = mounts_beneath(work, proc_mounts_path=proc_mounts_path)
+    if surviving:
+        msg = f"surviving mounts beneath {work}; preserved directory tree: {surviving!r}"
+        log(f"teardown error: {msg}")
+        return [msg]
+    rm = rmtree_fn if rmtree_fn is not None else shutil.rmtree
+    try:
+        rm(work)
+    except OSError as e:
+        msg = f"failed to remove work dir {work} ({e}); preserved directory tree"
+        log(f"teardown error: {msg}")
+        return [msg]
+    return []
+
+
+def evaluate_teardown(
+    server_a_exit: int | None,
+    server_b_exit: int | None,
+    extra_errors: list[str] | None = None,
+) -> dict[str, Any]:
     errors: list[str] = []
     if server_a_exit != 0:
         errors.append(f"server-a exited with {server_a_exit!r} (expected 0)")
     if server_b_exit != 0:
         errors.append(f"server-b exited with {server_b_exit!r} (expected 0)")
+    if extra_errors:
+        errors.extend(extra_errors)
     return {
         "server_a_exit": server_a_exit,
         "server_b_exit": server_b_exit,
@@ -1494,8 +1572,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     why = args.real_skip_reason or "needs real containers (fake runtime)"
 
-    with tempfile.TemporaryDirectory(prefix="rk-kubelet-advanced-", dir=args.work_dir or None) as td:
-        work = pathlib.Path(td)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="rk-kubelet-advanced-", dir=args.work_dir or None))
+    cleaned_up = False
+    try:
         a = Cluster(args, work, "a", [])
         state_a: dict[str, Any] = {"has_real_userns_check": "userns/id-mapped-pod" in real_plugins}
         try:
@@ -1544,7 +1623,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             rc_b = b.stop()
             report["server_b_exit"] = rc_b
 
-        teardown = evaluate_teardown(report["server_a_exit"], report["server_b_exit"])
+        captured_logs = {cl.log_path.name: cl.tail(60) for cl in (a, b)}
+        cleanup_errors = safe_cleanup_work_dir(work)
+        cleaned_up = True
+
+        teardown = evaluate_teardown(
+            report["server_a_exit"],
+            report["server_b_exit"],
+            extra_errors=cleanup_errors,
+        )
+        if cleanup_errors:
+            teardown["preserved_work_dir"] = str(work)
         report["teardown"] = teardown
         status, release_pass, counts = compute_verdict(args.mode, report["checks"], table, teardown)
         report["summary"] = counts
@@ -1552,8 +1641,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         report["release_pass"] = release_pass
 
         if status not in ("PASS", "PREFLIGHT-PASS"):
-            for cl in (a, b):
-                report.setdefault("server_logs", {})[cl.log_path.name] = cl.tail(60)
+            report["server_logs"] = captured_logs
+    finally:
+        if not cleaned_up:
+            safe_cleanup_work_dir(work)
 
     return report
 

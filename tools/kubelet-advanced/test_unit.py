@@ -477,5 +477,115 @@ class TestRunShAcquisitionAndTeardown(unittest.TestCase):
             self.assertFalse(cg_closed.exists(), "teardown must succeed even with closed stderr")
 
 
+class TestWorkDirTeardownAndComposeFsOpts(unittest.TestCase):
+    def test_safe_cleanup_work_dir_preserves_tree_when_mounts_survive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            work = root / "rk-work"
+            rw = work / "data-a" / "kubelet-rt" / "containers" / "c1" / "rw"
+            rw.mkdir(parents=True)
+            sentinel = rw / "keep.txt"
+            sentinel.write_text("mounted", encoding="utf-8")
+
+            # Synthetic /proc/mounts with a mount under `work` AND a sibling
+            # prefix (`rk-work-other`) that must NOT match `work`.
+            sibling = root / "rk-work-other" / "mnt"
+            proc_mounts = root / "proc_mounts"
+            proc_mounts.write_text(
+                f"tmpfs {sibling} tmpfs rw 0 0\n"
+                f"/dev/sda1 {rw} ext4 rw,relatime,idmapped 0 0\n",
+                encoding="utf-8",
+            )
+
+            rmtree_called: list[pathlib.Path] = []
+            errs = mod.safe_cleanup_work_dir(
+                work,
+                proc_mounts_path=proc_mounts,
+                rmtree_fn=lambda p: rmtree_called.append(p),
+            )
+            self.assertEqual(rmtree_called, [], "shutil.rmtree must not run while mounts survive")
+            self.assertEqual(len(errs), 1)
+            self.assertIn(str(rw), errs[0])
+            self.assertNotIn(str(sibling), errs[0])
+            self.assertTrue(sentinel.exists(), "tree must be preserved when mounts remain")
+
+            # Teardown error flips verdict to FAIL / PREFLIGHT-FAIL.
+            table = mod.build_check_table(real_plugins={})
+            all_passed = [{"name": s.name, "status": "passed"} for s in table]
+            td_state = mod.evaluate_teardown(0, 0, extra_errors=errs)
+            self.assertFalse(td_state["ok"])
+            status, release_pass, _ = mod.compute_verdict("real", all_passed, table, td_state)
+            self.assertEqual(status, "FAIL")
+            self.assertFalse(release_pass)
+
+    def test_safe_cleanup_work_dir_removes_clean_tree_and_catches_ebusy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proc_mounts = root / "proc_mounts"
+            sibling = root / "rk-work-sibling" / "rw"
+            proc_mounts.write_text(f"/dev/sda1 {sibling} ext4 rw 0 0\n", encoding="utf-8")
+
+            # 1) Clean tree (only sibling mounted) is removed cleanly.
+            work_clean = root / "rk-work"
+            (work_clean / "sub").mkdir(parents=True)
+            errs = mod.safe_cleanup_work_dir(work_clean, proc_mounts_path=proc_mounts)
+            self.assertEqual(errs, [])
+            self.assertFalse(work_clean.exists())
+
+            # 2) EBUSY from rmtree is caught and reported rather than crashing.
+            work_busy = root / "rk-work-busy"
+            work_busy.mkdir()
+
+            def raise_ebusy(_p: pathlib.Path) -> None:
+                raise OSError(16, "Device or resource busy", str(work_busy))
+
+            busy_errs = mod.safe_cleanup_work_dir(
+                work_busy,
+                proc_mounts_path=proc_mounts,
+                rmtree_fn=raise_ebusy,
+            )
+            self.assertEqual(len(busy_errs), 1)
+            self.assertIn("Device or resource busy", busy_errs[0])
+            self.assertTrue(work_busy.exists())
+
+    def test_composefs_overlay_opts_accepts_linux_6_8_plus_and_legacy(self) -> None:
+        import real_runtime_checks  # type: ignore[import-not-found]
+
+        linux_6_19 = [
+            "rw",
+            "seclabel",
+            "nodev",
+            "relatime",
+            "lowerdir+=/var/tmp/x/state/containers/c0/erofs",
+            "datadir+=/var/tmp/x/state/objects",
+            "upperdir=/var/tmp/x/state/containers/c0/upper",
+            "workdir=/var/tmp/x/state/containers/c0/work",
+            "redirect_dir=on",
+            "uuid=on",
+            "metacopy=on",
+        ]
+        summary_new = real_runtime_checks.verify_composefs_overlay_opts(linux_6_19)
+        self.assertIn("lowerdir+=", summary_new)
+        self.assertIn("datadir+=", summary_new)
+
+        legacy = [
+            "rw",
+            "nodev",
+            "lowerdir=/var/tmp/x/containers/c0/erofs::/var/tmp/x/objects",
+            "redirect_dir=on",
+            "metacopy=on",
+        ]
+        summary_legacy = real_runtime_checks.verify_composefs_overlay_opts(legacy)
+        self.assertIn("::", summary_legacy)
+
+        for bad_opts in (
+            ["rw", "nodev", "lowerdir+=/var/tmp/x/erofs", "redirect_dir=on", "metacopy=on"],
+            ["rw", "nodev", "lowerdir=/var/tmp/x/layer0", "redirect_dir=on", "metacopy=on"],
+            ["rw", "lowerdir+=/var/tmp/x/erofs", "datadir+=/var/tmp/x/objects", "redirect_dir=on", "metacopy=on"],
+        ):
+            with self.assertRaises(real_runtime_checks.CheckFailed):
+                real_runtime_checks.verify_composefs_overlay_opts(bad_opts)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,35 @@ fn copy_busybox(dst: &Path) -> bool {
     false
 }
 
+/// Verifies `/proc/mounts` options for a ComposeFS/EROFS overlay mount.
+///
+/// Accepts both legacy `lowerdir=.../erofs::.../objects` and Linux 6.8+ new
+/// mount API `lowerdir+=.../erofs,datadir+=.../objects` alongside
+/// `metacopy=on` and `redirect_dir=on`.
+fn has_composefs_overlay_opts(merged_line: &str) -> bool {
+    let Some(opts_field) = merged_line.split_whitespace().nth(3) else {
+        return false;
+    };
+    let opts: Vec<&str> = opts_field.split(',').collect();
+    let has_metacopy = opts.contains(&"metacopy=on");
+    let has_redirect = opts.contains(&"redirect_dir=on");
+    if !(has_metacopy && has_redirect) {
+        return false;
+    }
+    let has_legacy_lower = opts.iter().any(|o| {
+        o.strip_prefix("lowerdir=")
+            .is_some_and(|v| v.contains("::") && v.contains("erofs") && v.contains("objects"))
+    });
+    let has_new_api_lower = opts.iter().any(|o| {
+        o.strip_prefix("lowerdir+=")
+            .is_some_and(|v| v.contains("erofs"))
+    }) && opts.iter().any(|o| {
+        o.strip_prefix("datadir+=")
+            .is_some_and(|v| v.contains("objects"))
+    });
+    has_legacy_lower || has_new_api_lower
+}
+
 fn verify_composefs_mounts(cdir: &Path, merged: &Path, merged_str: &str) {
     let erofs_dir = cdir.join("erofs");
     assert_eq!(
@@ -116,11 +145,31 @@ fn verify_composefs_mounts(cdir: &Path, merged: &Path, merged_str: &str) {
         .find(|l| l.split_whitespace().nth(1) == Some(merged_str))
         .expect("merged mount in /proc/mounts");
     assert!(
-        merged_line.contains("::")
-            && merged_line.contains("metacopy=on")
-            && merged_line.contains("redirect_dir=on"),
+        has_composefs_overlay_opts(merged_line),
         "merged overlay missing composefs options: {merged_line}"
     );
+}
+
+#[test]
+fn composefs_overlay_opts_accepts_linux_6_8_plus_and_legacy_formats() {
+    let linux_6_19 = "none /var/tmp/x/containers/kcfs-0/merged overlay \
+        rw,seclabel,nodev,relatime,lowerdir+=/var/tmp/x/containers/kcfs-0/erofs,\
+        datadir+=/var/tmp/x/objects,upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work,\
+        redirect_dir=on,uuid=on,metacopy=on 0 0";
+    assert!(has_composefs_overlay_opts(linux_6_19));
+
+    let legacy = "overlay /var/tmp/x/containers/kcfs-0/merged overlay \
+        rw,nodev,relatime,lowerdir=/var/tmp/x/containers/kcfs-0/erofs::/var/tmp/x/objects,\
+        upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work,redirect_dir=on,metacopy=on 0 0";
+    assert!(has_composefs_overlay_opts(legacy));
+
+    let plain_overlay = "overlay /var/tmp/x/merged overlay \
+        rw,nodev,lowerdir=/var/tmp/x/layer0,upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work 0 0";
+    assert!(!has_composefs_overlay_opts(plain_overlay));
+
+    let missing_datadir = "none /var/tmp/x/merged overlay \
+        rw,nodev,lowerdir+=/var/tmp/x/erofs,redirect_dir=on,metacopy=on 0 0";
+    assert!(!has_composefs_overlay_opts(missing_datadir));
 }
 
 #[test]

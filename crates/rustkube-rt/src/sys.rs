@@ -189,6 +189,8 @@ pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
 pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 /// `AT_EMPTY_PATH` (`include/uapi/linux/fcntl.h`).
 const AT_EMPTY_PATH: i32 = 0x1000;
+/// `AT_RECURSIVE` (`include/uapi/linux/fcntl.h`).
+const AT_RECURSIVE: i32 = 0x8000;
 
 /// Linux `SYS_mount_setattr` (442 on both `x86_64` and `aarch64` per
 /// `include/uapi/asm-generic/unistd.h` and `arch/x86/entry/syscalls/syscall_64.tbl`).
@@ -213,6 +215,30 @@ const _: () = assert!(std::mem::size_of::<MountAttrRaw>() == 32);
 
 unsafe extern "C" {
     fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+    fn setfsuid(fsuid: u32) -> core::ffi::c_int;
+    fn setfsgid(fsgid: u32) -> core::ffi::c_int;
+}
+
+/// Sets the calling thread's filesystem UID (`setfsuid(2)`), returning the
+/// previous filesystem UID. Pass `u32::MAX` to query without changing.
+#[must_use]
+pub fn set_fsuid(uid: u32) -> u32 {
+    // SAFETY: `setfsuid(2)` takes a plain integer UID and never dereferences
+    // memory; returning the previous `fsuid` as a `c_int` preserves its 32-bit
+    // bit pattern on Linux.
+    let prev = unsafe { setfsuid(uid) };
+    u32::from_ne_bytes(prev.to_ne_bytes())
+}
+
+/// Sets the calling thread's filesystem GID (`setfsgid(2)`), returning the
+/// previous filesystem GID. Pass `u32::MAX` to query without changing.
+#[must_use]
+pub fn set_fsgid(gid: u32) -> u32 {
+    // SAFETY: `setfsgid(2)` takes a plain integer GID and never dereferences
+    // memory; returning the previous `fsgid` as a `c_int` preserves its 32-bit
+    // bit pattern on Linux.
+    let prev = unsafe { setfsgid(gid) };
+    u32::from_ne_bytes(prev.to_ne_bytes())
 }
 
 /// Applies `mount_setattr(mount_fd, "", AT_EMPTY_PATH, &attr, 32)` with
@@ -228,6 +254,31 @@ pub fn mount_setattr_idmap<M: AsFd, U: AsFd>(
     mount_fd: M,
     userns_fd: U,
     extra_set: u64,
+) -> io::Result<()> {
+    mount_setattr_idmap_flags(mount_fd, userns_fd, extra_set, AT_EMPTY_PATH)
+}
+
+/// Like [`mount_setattr_idmap`], passing `AT_EMPTY_PATH | AT_RECURSIVE` so
+/// every submount in a recursively cloned detached rootfs tree receives the
+/// same ID mapping and attribute bits.
+///
+/// # Errors
+/// As [`mount_setattr_idmap`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn mount_setattr_idmap_recursive<M: AsFd, U: AsFd>(
+    mount_fd: M,
+    userns_fd: U,
+    extra_set: u64,
+) -> io::Result<()> {
+    mount_setattr_idmap_flags(mount_fd, userns_fd, extra_set, AT_EMPTY_PATH | AT_RECURSIVE)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn mount_setattr_idmap_flags<M: AsFd, U: AsFd>(
+    mount_fd: M,
+    userns_fd: U,
+    extra_set: u64,
+    at_flags: i32,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let mfd = mount_fd.as_fd().as_raw_fd();
@@ -251,7 +302,7 @@ pub fn mount_setattr_idmap<M: AsFd, U: AsFd>(
                 SYS_MOUNT_SETATTR,
                 mfd,
                 empty.as_ptr(),
-                AT_EMPTY_PATH,
+                at_flags,
                 std::ptr::from_ref(&attr),
                 std::mem::size_of::<MountAttrRaw>(),
             )
@@ -290,5 +341,13 @@ mod tests {
         let f = std::fs::File::open("/dev/null").unwrap();
         let e = mount_setattr_idmap(&f, &f, 0).unwrap_err();
         assert!(e.raw_os_error().is_some(), "expected OS errno, got {e}");
+    }
+
+    #[test]
+    fn set_fsuid_and_fsgid_query_current_ids_without_changing() {
+        let uid = set_fsuid(u32::MAX);
+        let gid = set_fsgid(u32::MAX);
+        assert_eq!(uid, rustix::process::geteuid().as_raw());
+        assert_eq!(gid, rustix::process::getegid().as_raw());
     }
 }

@@ -447,7 +447,7 @@ pub fn wait_exit(c: &mut Client, id: ContainerId, timeout: Duration) -> Event {
 fn umount_tree(dir: &Path) {
     if let Ok(rd) = fs::read_dir(dir) {
         for pod in rd.flatten() {
-            for ns in ["net", "ipc", "uts"] {
+            for ns in ["net", "ipc", "uts", rustkube_rt::userns::USERNS_PIN_NAME] {
                 let _ = rustix::mount::unmount(
                     pod.path().join(ns),
                     rustix::mount::UnmountFlags::DETACH,
