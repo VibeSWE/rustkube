@@ -12,14 +12,21 @@
 //! * the runtime (the `SO_PEERCRED` peer of its socket) shares the
 //!   kubelet's mount namespace (equal `/proc/<pid>/ns/mnt` identity), or
 //! * the mount containing the staging root is `shared:<group>` in the
-//!   kubelet's namespace **and** the runtime's namespace holds, at the same
-//!   mount point, the mount containing the staging root as a peer
-//!   (`shared:<group>`) or slave (`master:<group>`) of that group.
+//!   kubelet's namespace **and** the mount containing the same absolute
+//!   staging-root pathname in the runtime's namespace is a peer
+//!   (`shared:<group>`) or slave (`master:<group>`) of that group on the
+//!   same filesystem (`mountinfo` field 3) that resolves the pathname to
+//!   the same directory of it: filesystem root (field 4) joined with the
+//!   path below the mount point is equal on both sides. A peer that
+//!   bind-mounts another subdirectory of the shared filesystem at that
+//!   mount point therefore fails, however equal the mount point and group.
 //!
 //! Anything else (no peer PID, unreadable `/proc`, a private staging mount,
 //! no receiving mount) is [`StagingVisibility::Unproven`] and the backend
-//! refuses the mount (fail closed). The `/proc` reads go through the
-//! injectable [`MountNamespaceProbe`] seam.
+//! refuses the mount (fail closed). After staging, [`verify_staged_entry`]
+//! additionally stats the staged entry through the runtime's own filesystem
+//! view (`/proc/<pid>/root`) and requires the pinned `(st_dev, st_ino)`.
+//! The `/proc` reads go through the injectable [`MountNamespaceProbe`] seam.
 
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -38,6 +45,9 @@ pub enum StagingVisibility {
     Propagated {
         /// The `shared:` peer group of the staging root's mount.
         group: u64,
+        /// The runtime process whose view was checked
+        /// ([`verify_staged_entry`] re-checks each staged entry in it).
+        pid: u32,
     },
     /// Visibility cannot be proven (the reason): staging is refused.
     Unproven(String),
@@ -64,6 +74,19 @@ pub trait MountNamespaceProbe: Send + Sync + core::fmt::Debug {
     /// # Errors
     /// The `/proc` read failing.
     fn mountinfo(&self, pid: Option<u32>) -> io::Result<String>;
+
+    /// `(st_dev, st_ino)` of the absolute `path` as process `pid` resolves
+    /// it in its own mount namespace and root (`/proc/<pid>/root<path>`,
+    /// the last component not followed). The default cannot inspect
+    /// another process (`Unsupported`).
+    ///
+    /// # Errors
+    /// The lookup failing; `PermissionDenied` / `Unsupported` mean the
+    /// peer's view cannot be inspected at all.
+    fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
+        let _unused = (pid, path);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// [`MountNamespaceProbe`] over the real `/proc`.
@@ -86,11 +109,24 @@ impl MountNamespaceProbe for ProcMountNamespaceProbe {
     fn mountinfo(&self, pid: Option<u32>) -> io::Result<String> {
         std::fs::read_to_string(proc_path(pid, "mountinfo"))
     }
+
+    fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
+        let rel = path
+            .strip_prefix("/")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let m = std::fs::symlink_metadata(proc_path(Some(pid), "root").join(rel))?;
+        Ok((m.dev(), m.ino()))
+    }
 }
 
 /// One `mountinfo` line (the fields this module needs).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MountInfo {
+    /// `major:minor` of the mounted filesystem (field 3).
+    pub dev: String,
+    /// Directory of that filesystem mounted here (field 4, octal escapes
+    /// decoded): `/` for a whole filesystem, a subdirectory for a bind.
+    pub root: PathBuf,
     /// Mount point (octal escapes decoded).
     pub mount_point: PathBuf,
     /// `shared:<group>`: this mount propagates to its peer group.
@@ -126,9 +162,13 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            let mount_point = fields.nth(4)?;
+            let dev = fields.nth(2)?;
+            let root = fields.next()?;
+            let mount_point = fields.next()?;
             let _options = fields.next()?;
             let mut info = MountInfo {
+                dev: dev.to_owned(),
+                root: PathBuf::from(unescape(root)),
                 mount_point: PathBuf::from(unescape(mount_point)),
                 ..MountInfo::default()
             };
@@ -154,6 +194,14 @@ pub fn containing_mount<'a>(mounts: &'a [MountInfo], path: &Path) -> Option<&'a 
         .filter(|(_, m)| path.starts_with(&m.mount_point))
         .max_by_key(|(i, m)| (m.mount_point.components().count(), *i))
         .map(|(_, m)| m)
+}
+
+/// Where `path` (beneath `m`'s mount point) lives on `m`'s filesystem:
+/// `(major:minor, root joined with the path below the mount point)`.
+/// `None` when `path` is not beneath the mount point.
+fn fs_location<'a>(m: &'a MountInfo, path: &Path) -> Option<(&'a str, PathBuf)> {
+    let below = path.strip_prefix(&m.mount_point).ok()?;
+    Some((m.dev.as_str(), m.root.join(below)))
 }
 
 /// Whether mounts staged beneath `staging_root` by this process are
@@ -196,16 +244,62 @@ pub fn staging_visibility(
             staging_root.display()
         ));
     };
+    // The same absolute pathname must name the same directory of the same
+    // filesystem on both sides (Astra R4 P1: a peer of the group may
+    // bind-mount another subdirectory of it at the same mount point).
+    let ours_at = fs_location(mine, staging_root);
     let receives = containing_mount(&theirs, staging_root).is_some_and(|m| {
-        m.mount_point == mine.mount_point && (m.shared == Some(group) || m.master == Some(group))
+        (m.shared == Some(group) || m.master == Some(group))
+            && ours_at.is_some()
+            && fs_location(m, staging_root) == ours_at
     });
     if receives {
-        StagingVisibility::Propagated { group }
+        StagingVisibility::Propagated { group, pid }
     } else {
         unproven(format!(
-            "the CRI runtime (pid {pid}) runs in another mount namespace that does not receive propagation from {} (shared:{group})",
-            mine.mount_point.display()
+            "the CRI runtime (pid {pid}) runs in another mount namespace that does not receive propagation from {} (shared:{group}) at the same filesystem location {}",
+            mine.mount_point.display(),
+            staging_root.display()
         ))
+    }
+}
+
+/// Proves that the staged entry `staged` (an absolute path) resolves, in
+/// the filesystem view of the CRI runtime process `pid`
+/// ([`MountNamespaceProbe::stat_in_root`]), to the pinned inode `pinned`
+/// (`(st_dev, st_ino)`). A view that cannot be inspected at all
+/// (`PermissionDenied` / `Unsupported`) leaves the `mountinfo` proof of
+/// [`staging_visibility`] standing; any other failure or another inode
+/// fails closed.
+///
+/// # Errors
+/// Why the runtime is not proven to see the pinned inode at `staged`.
+pub fn verify_staged_entry(
+    probe: &dyn MountNamespaceProbe,
+    pid: u32,
+    staged: &Path,
+    pinned: (u64, u64),
+) -> Result<(), String> {
+    match probe.stat_in_root(pid, staged) {
+        Ok(id) if id == pinned => Ok(()),
+        Ok((dev, ino)) => Err(format!(
+            "the CRI runtime (pid {pid}) resolves {} to another inode (st_dev {dev}, st_ino {ino}) than the pinned volume root (st_dev {}, st_ino {})",
+            staged.display(),
+            pinned.0,
+            pinned.1
+        )),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "the CRI runtime (pid {pid}) cannot resolve {}: {e}",
+            staged.display()
+        )),
     }
 }
 
@@ -289,7 +383,7 @@ mod tests {
         };
         assert_eq!(
             staging_visibility(&slave, Some(42), root),
-            StagingVisibility::Propagated { group: 12 }
+            StagingVisibility::Propagated { group: 12, pid: 42 }
         );
 
         let unpropagated = Fake {
@@ -319,6 +413,124 @@ mod tests {
         assert!(
             matches!(&v, StagingVisibility::Unproven(why) if why.contains("not shared")),
             "{v:?}"
+        );
+    }
+
+    #[test]
+    fn parses_the_filesystem_and_its_mounted_root() {
+        let m = parse_mountinfo("41 40 0:25 /sub\\040dir /run rw master:12 - tmpfs tmpfs rw\n");
+        let run = m.first().expect("one mount");
+        assert_eq!(run.dev, "0:25");
+        assert_eq!(run.root, Path::new("/sub dir"));
+        assert_eq!(run.mount_point, Path::new("/run"));
+        assert_eq!((run.shared, run.master), (None, Some(12)));
+    }
+
+    /// Astra R4 P1: a runtime namespace holding, at the same mount point
+    /// and in the same peer group, a bind of **another** directory of the
+    /// shared filesystem (or another filesystem) resolves the identical
+    /// pathname elsewhere: not visible. The same directory reached through
+    /// a differently-rooted bind is.
+    #[test]
+    fn a_peer_mount_of_another_directory_is_not_visible() {
+        let root = Path::new("/run/rustkube/cri-staging");
+        let base = Fake {
+            own: (4, 1),
+            peer: (4, 2),
+            own_info: OWN,
+            peer_info: "",
+        };
+        let not_visible = |peer_info: &'static str| {
+            let v = staging_visibility(&Fake { peer_info, ..base }, Some(42), root);
+            assert!(
+                matches!(&v, StagingVisibility::Unproven(why) if why.contains("same filesystem location")),
+                "{peer_info}: {v:?}"
+            );
+        };
+        // Subdirectory bind of the shared tmpfs at `/run`, as a slave and
+        // as a peer of the same group.
+        not_visible(
+            "40 39 0:21 / / rw - ext4 /dev/sda1 rw\n41 40 0:25 /other /run rw master:12 - tmpfs tmpfs rw\n",
+        );
+        not_visible(
+            "40 39 0:21 / / rw - ext4 /dev/sda1 rw\n41 40 0:25 /other /run rw shared:12 - tmpfs tmpfs rw\n",
+        );
+        // Same root, another filesystem.
+        not_visible(
+            "40 39 0:21 / / rw - ext4 /dev/sda1 rw\n41 40 0:99 / /run rw master:12 - tmpfs tmpfs rw\n",
+        );
+        // A bind of `/rustkube` mounted at `/run`: `/run/rustkube/...`
+        // resolves to `/rustkube/rustkube/...` of the filesystem.
+        not_visible("41 40 0:25 /rustkube /run rw master:12 - tmpfs tmpfs rw\n");
+
+        // The kubelet sees the filesystem's `/rustkube` at `/run/rustkube`
+        // and the runtime the whole filesystem at `/run`: the same
+        // directory under the same pathname.
+        let translated = Fake {
+            own_info: "22 1 0:21 / / rw shared:1 - ext4 /dev/sda1 rw\n\
+                       30 22 0:25 /rustkube /run/rustkube rw shared:12 - tmpfs tmpfs rw\n",
+            peer_info: "41 40 0:25 / /run rw master:12 - tmpfs tmpfs rw\n",
+            ..base
+        };
+        assert_eq!(
+            staging_visibility(&translated, Some(42), root),
+            StagingVisibility::Propagated { group: 12, pid: 42 }
+        );
+    }
+
+    #[derive(Debug)]
+    struct StatFake(Result<(u64, u64), io::ErrorKind>);
+
+    impl MountNamespaceProbe for StatFake {
+        fn mount_ns(&self, _: Option<u32>) -> io::Result<MountNsId> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn mountinfo(&self, _: Option<u32>) -> io::Result<String> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
+            assert_eq!((pid, path), (42, Path::new("/run/s/0")));
+            self.0.map_err(io::Error::from)
+        }
+    }
+
+    /// Astra R4 P1: the staged entry must resolve to the pinned inode in
+    /// the runtime's own filesystem view; an uninspectable view keeps the
+    /// `mountinfo` proof, anything else fails closed.
+    #[test]
+    fn staged_entry_must_be_the_pinned_inode_in_the_runtime_view() {
+        let staged = Path::new("/run/s/0");
+        let check = |r| verify_staged_entry(&StatFake(r), 42, staged, (7, 9));
+        assert_eq!(check(Ok((7, 9))), Ok(()));
+        let other = check(Ok((7, 10))).expect_err("another inode");
+        assert!(other.contains("another inode"), "{other}");
+        assert!(check(Err(io::ErrorKind::NotFound)).is_err(), "not seen");
+        assert_eq!(check(Err(io::ErrorKind::PermissionDenied)), Ok(()));
+        assert_eq!(check(Err(io::ErrorKind::Unsupported)), Ok(()));
+        // The default probe cannot inspect a peer.
+        let default = Fake {
+            own: (1, 1),
+            peer: (1, 1),
+            own_info: "",
+            peer_info: "",
+        };
+        assert_eq!(verify_staged_entry(&default, 42, staged, (7, 9)), Ok(()));
+    }
+
+    #[test]
+    fn proc_probe_stats_through_the_process_root() {
+        let dir = std::env::temp_dir();
+        let want = std::fs::symlink_metadata(&dir).expect("temp dir");
+        let got = ProcMountNamespaceProbe
+            .stat_in_root(std::process::id(), &dir)
+            .expect("own root");
+        assert_eq!(got, (want.dev(), want.ino()));
+        assert!(
+            ProcMountNamespaceProbe
+                .stat_in_root(std::process::id(), Path::new("relative"))
+                .is_err()
         );
     }
 }

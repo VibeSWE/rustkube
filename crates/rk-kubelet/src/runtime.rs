@@ -372,6 +372,15 @@ impl Mount {
         self.verify_host_path()
     }
 
+    /// `(st_dev, st_ino)` of the pinned volume root ([`Self::root`]), the
+    /// identity a staged or handed-over path must resolve to in any mount
+    /// namespace. `None` when unpinned or the `fstat` fails.
+    #[must_use]
+    pub fn pinned_id(&self) -> Option<(u64, u64)> {
+        let st = rk_mount::rustix::fs::fstat(self.root.as_ref()?).ok()?;
+        Some((st.st_dev, st.st_ino))
+    }
+
     /// Publishes the **pinned** volume root (never a path lookup) as entry
     /// `name` of the verified kubelet-private directory `dir`: a fresh
     /// mount point (a directory, or an empty file for a file volume) is
@@ -1027,7 +1036,8 @@ pub struct RegistryAuth {
     pub password: String,
     /// Base64 `username:password` (Docker config `auth`).
     pub auth: String,
-    /// Registry the credential is for (empty = the image's registry).
+    /// Registry the credential is for, as a URL whose host is its
+    /// `host[:port]` (`https://ghcr.io`; empty = the image's registry).
     pub server_address: String,
     /// OAuth2 identity (refresh) token.
     pub identity_token: String,

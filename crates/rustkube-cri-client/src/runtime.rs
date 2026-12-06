@@ -113,7 +113,10 @@
 //! Visibility: a staged mount exists in the kubelet's mount namespace. It
 //! is only handed over when [`crate::visibility::staging_visibility`]
 //! proves the runtime (the socket's `SO_PEERCRED` peer) shares that
-//! namespace or receives propagation from the staging root's mount.
+//! namespace or receives propagation from the staging root's mount at the
+//! same filesystem location, and (in another namespace) each staged entry
+//! resolves to the pinned inode through the runtime's own filesystem view
+//! ([`crate::visibility::verify_staged_entry`]).
 //!
 //! A mount that can be neither handed over nor (visibly) staged (e.g. no
 //! `CAP_SYS_ADMIN` to stage) is rejected with [`ErrorKind::Volume`] before
@@ -1413,7 +1416,10 @@ impl CriPodRuntime {
     /// Stages mount `idx` of `cfg` (see the module docs) in the container's
     /// staging directory `dir` (opened on first use) and proves the staged
     /// path is itself a private path naming the pinned inode — refused up
-    /// front when the staged mount is not proven visible to the runtime.
+    /// front when the staged mount is not proven visible to the runtime,
+    /// and afterwards when the runtime in another mount namespace resolves
+    /// the staged path to another inode
+    /// ([`crate::visibility::verify_staged_entry`]).
     fn stage_mount(
         &self,
         cfg: &ContainerConfig,
@@ -1442,6 +1448,29 @@ impl CriPodRuntime {
             ..m.clone()
         };
         staged.verify_private_host_path(&self.cfg.staging_root)?;
+        // Astra R4 P1: the runtime itself must resolve the staged pathname
+        // to the pinned inode (its own root and mount namespace).
+        if let StagingVisibility::Propagated { pid, .. } = visibility {
+            let not_visible = |why: String| {
+                kerr(
+                    ErrorKind::Volume,
+                    format!(
+                        "a mount staged under {} would not be visible to the CRI runtime: {why}",
+                        self.cfg.staging_root.display()
+                    ),
+                )
+            };
+            let pinned = staged.pinned_id().ok_or_else(|| {
+                not_visible("the pinned volume root cannot be identified".to_owned())
+            })?;
+            crate::visibility::verify_staged_entry(
+                self.probe.as_ref(),
+                *pid,
+                &staged.host_path,
+                pinned,
+            )
+            .map_err(not_visible)?;
+        }
         Ok(staged)
     }
 

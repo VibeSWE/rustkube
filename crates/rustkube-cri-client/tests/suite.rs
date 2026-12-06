@@ -2637,6 +2637,8 @@ async fn host_path_volumes_never_take_the_direct_path() {
         created_mount(&srv, n),
         volume_dir(logs.path(), "u", "managed")
     );
+    // Detach any staged mount before the mock goes (privileged runs).
+    rt.remove_sandbox("u").await.expect("remove sandbox");
     srv.stop().await;
 }
 
@@ -2740,10 +2742,12 @@ async fn staging_cleanup_is_scoped_to_the_backend_owner() {
 }
 
 /// A CRI runtime in another mount namespace (pid given) with either no
-/// propagation from the staging root's mount or a slave of it.
+/// propagation from the staging root's mount or a slave of it; with
+/// `elsewhere` its own view resolves every staged path to another inode.
 #[derive(Debug)]
 struct OtherMountNamespace {
     propagated: bool,
+    elsewhere: bool,
 }
 
 impl MountNamespaceProbe for OtherMountNamespace {
@@ -2758,6 +2762,14 @@ impl MountNamespaceProbe for OtherMountNamespace {
             (false, _) => "22 1 0:21 / / rw - ext4 /dev/sda1 rw\n",
         }
         .to_owned())
+    }
+
+    fn stat_in_root(&self, _pid: u32, _path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+        if self.elsewhere {
+            Ok((0, 0))
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 }
 
@@ -2779,7 +2791,10 @@ async fn staged_mounts_require_proven_runtime_visibility() {
     };
     let hidden = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
         .expect("connect")
-        .with_mount_namespace_probe(Arc::new(OtherMountNamespace { propagated: false }));
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
+            propagated: false,
+            elsewhere: false,
+        }));
     hidden
         .create_sandbox(&sandbox("u", hidden.handler()))
         .await
@@ -2802,7 +2817,10 @@ async fn staged_mounts_require_proven_runtime_visibility() {
 
     let shared = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
         .expect("connect")
-        .with_mount_namespace_probe(Arc::new(OtherMountNamespace { propagated: true }));
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
+            propagated: true,
+            elsewhere: false,
+        }));
     shared
         .create_sandbox(&sandbox("w", shared.handler()))
         .await
@@ -2815,6 +2833,46 @@ async fn staged_mounts_require_proven_runtime_visibility() {
             assert!(e.detail().contains("cannot stage"), "{e}");
         }
     }
+
+    // Astra R4 P1: propagation proven by `mountinfo`, but the runtime's own
+    // view resolves the staged pathname to another inode: refused.
+    let elsewhere = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
+            propagated: true,
+            elsewhere: true,
+        }));
+    elsewhere
+        .create_sandbox(&sandbox("x", elsewhere.handler()))
+        .await
+        .expect("sandbox");
+    let before = srv.mock.count("CreateContainer");
+    let c = hostpath("x");
+    let e = elsewhere
+        .create_container(&c)
+        .await
+        .expect_err("another inode in the runtime's view");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    if has_cap_sys_admin() {
+        assert!(e.detail().contains("another inode"), "{e}");
+    } else {
+        assert!(e.detail().contains("cannot stage"), "{e}");
+    }
+    assert_eq!(
+        srv.mock.count("CreateContainer"),
+        before,
+        "refused before create"
+    );
+    assert!(
+        !std::fs::read_dir(elsewhere.staging_dir("x", Some(&c.id)).expect("dir"))
+            .is_ok_and(|mut d| d.next().is_some()),
+        "nothing left staged"
+    );
+    elsewhere.remove_sandbox("x").await.expect("remove sandbox");
+
+    // Detach any staged mount before the mock goes (privileged runs).
+    shared.remove_sandbox("w").await.expect("remove sandbox");
+    hidden.remove_sandbox("u").await.expect("remove sandbox");
     srv.stop().await;
 }
 
