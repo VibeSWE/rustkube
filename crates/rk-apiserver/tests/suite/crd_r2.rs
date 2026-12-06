@@ -144,6 +144,39 @@ fn apply_create_of_a_custom_resource_requires_create_permission() {
     assert_eq!(b["spec"]["color"], "green");
 }
 
+/// P1-4: CR server-side apply's secondary `create` check forwards `api_version`
+/// (`patch.go:214-225`), so version-sensitive policies allow the create.
+#[test]
+fn apply_create_of_a_custom_resource_forwards_api_version() {
+    struct VersionedCreateAuthz;
+    impl Authorizer for VersionedCreateAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "creator" && a.resource == "widgets" && a.verb == "create" {
+                return if a.api_version == "v1" {
+                    Decision::Allow
+                } else {
+                    Decision::Deny(format!("expected apiVersion=v1, got {:?}", a.api_version))
+                };
+            }
+            Decision::Allow
+        }
+    }
+    let api = api().with_authorizer(VersionedCreateAuthz);
+    create_crd(&api);
+    let creator = Identity::new("creator");
+    let w = widget("w-ver", 1);
+    let (code, b) = apply_as(
+        &api,
+        &creator,
+        &format!("{WIDGETS}/w-ver?fieldManager=c"),
+        &w,
+    );
+    assert_eq!(
+        code, 201,
+        "CR SSA secondary create check must forward apiVersion: {b}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // P0-2: admission of every custom resource write
 // ---------------------------------------------------------------------------

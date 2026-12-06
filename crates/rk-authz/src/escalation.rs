@@ -198,6 +198,21 @@ fn only_mutating_gc_fields<T: HasMeta>(old: &T, new: &T) -> bool {
     copy == *old
 }
 
+/// Upstream `rbacregistry.IsOnlyMutatingGCFields` for [`RoleBinding`].
+#[must_use]
+pub fn is_only_mutating_gc_fields_role_binding(old: &RoleBinding, new: &RoleBinding) -> bool {
+    only_mutating_gc_fields(old, new)
+}
+
+/// Upstream `rbacregistry.IsOnlyMutatingGCFields` for [`ClusterRoleBinding`].
+#[must_use]
+pub fn is_only_mutating_gc_fields_cluster_role_binding(
+    old: &ClusterRoleBinding,
+    new: &ClusterRoleBinding,
+) -> bool {
+    only_mutating_gc_fields(old, new)
+}
+
 fn stored_rules(rules: Option<&[PolicyRule]>) -> Vec<Rule> {
     rules_from_policy(rules.unwrap_or_default())
 }
