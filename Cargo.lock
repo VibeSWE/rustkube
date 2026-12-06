@@ -2490,6 +2490,7 @@ dependencies = [
  "rk-raft-store",
  "rk-scheduler",
  "rk-store-api",
+ "rk-volume-binding",
  "rk-volume-manager",
  "rk-wal",
  "rk-wire",
