@@ -574,6 +574,12 @@ impl HaRaftStore {
         self.shared.fence().is_err()
     }
 
+    /// The replica's local applied MVCC cache (serializable point-in-time view).
+    #[must_use]
+    pub fn mvcc(&self) -> MvccCacher {
+        self.shared.mvcc()
+    }
+
     /// A consistent view of the replica (blocks for one event-loop turn).
     pub fn status(&self) -> core::result::Result<HaStatus, StoreError> {
         let shot = OneShot::new();

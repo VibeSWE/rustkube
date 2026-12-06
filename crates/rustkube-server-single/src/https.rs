@@ -35,6 +35,7 @@ use rk_apiserver::{
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
+use rk_raft_store::ha::{HaRaftStore, Role};
 use rk_store_api::KvStore;
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -90,6 +91,7 @@ struct Shared<S: KvStore> {
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    ha_store: Option<Arc<HaRaftStore>>,
     metrics_only: bool,
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -317,6 +319,7 @@ pub(crate) fn serve_https<S>(
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    ha_store: Option<Arc<HaRaftStore>>,
     metrics_only: bool,
 ) -> Result<HttpsHandle, ServerError>
 where
@@ -333,6 +336,7 @@ where
         audit,
         rbac_authoritative,
         rbac_syncer_healthy,
+        ha_store,
         metrics_only,
         stop: stop_rx,
     });
@@ -677,6 +681,90 @@ fn handle_metrics(
     (resp, 200, String::new())
 }
 
+async fn handle_raft_status(
+    ha: &Arc<HaRaftStore>,
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    method: Method,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    if method != Method::Get {
+        let msg = "only GET is allowed on /raft/status".to_owned();
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(
+                405,
+                "MethodNotAllowed",
+                msg.clone(),
+            )),
+        ));
+        return (resp, 405, msg);
+    }
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: false,
+        api_group: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path: "/raft/status",
+    };
+    if let Decision::Deny(reason) = authz.authorize(&attrs) {
+        let msg = if reason.is_empty() {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\"",
+                identity.username
+            )
+        } else {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\": {reason}",
+                identity.username
+            )
+        };
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
+        ));
+        return (resp, 403, msg);
+    }
+    let store = Arc::clone(ha);
+    let sampled = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || store.status()),
+    )
+    .await;
+    let st = match sampled {
+        Ok(Ok(Ok(st))) => Some(st),
+        _ => None,
+    };
+    let (commit, applied) = ha.raft_indices();
+    let role = st.as_ref().map_or("unknown", |s| match s.role {
+        Role::Follower => "follower",
+        Role::PreCandidate => "pre-candidate",
+        Role::Candidate => "candidate",
+        Role::Leader => "leader",
+    });
+    let payload = serde_json::json!({
+        "id": ha.id(),
+        "role": role,
+        "term": st.as_ref().map_or_else(|| ha.term_hint(), |s| s.term),
+        "leader": st.as_ref().map_or_else(|| ha.leader_hint(), |s| s.leader),
+        "commit": st.as_ref().map_or(commit, |s| s.commit),
+        "applied": st.as_ref().map_or(applied, |s| s.applied),
+        "revision": ha.current_revision().get(),
+        "poisoned": st.as_ref().is_some_and(|s| s.poisoned) || ha.is_closed(),
+    });
+    let resp = full(RestResponse {
+        code: 200,
+        content_type: "application/json",
+        body: payload.to_string().into_bytes(),
+        ..RestResponse::default()
+    });
+    (resp, 200, String::new())
+}
+
 fn handle_readyz_not_ready(
     authz: &dyn Authorizer,
     identity: &Identity,
@@ -844,6 +932,24 @@ where
             reason,
         };
     }
+    if decoded_path == "/raft/status" && !shared.metrics_only {
+        if let Some(ha) = &shared.ha_store {
+            let (response, status_code, reason) = Box::pin(handle_raft_status(
+                ha,
+                &*shared.authz,
+                &identity,
+                method,
+                &accept,
+            ))
+            .await;
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+    }
     if shared.metrics_only && !is_health_path(decoded_path) {
         let err = ApiError::route_not_found();
         let code = err.code();
@@ -880,6 +986,22 @@ where
                 decoded_path,
                 &accept,
                 "rbac-syncer failed: RBAC snapshot refresh degraded",
+            );
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+        if shared.ha_store.as_ref().is_some_and(|h| h.is_closed()) {
+            let (response, status_code, reason) = handle_readyz_not_ready(
+                &*shared.authz,
+                &identity,
+                method,
+                decoded_path,
+                &accept,
+                "raft-ha failed: replica closed or poisoned",
             );
             return HandleOutcome {
                 response,

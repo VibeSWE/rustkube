@@ -283,14 +283,29 @@ fn resolve_addr(raw: &str) -> Result<SocketAddr, ServerError> {
 
 // ---------------------------------------------------------------------------------- PKI
 
-/// Mints a fresh peer CA plus one `clientAuth + serverAuth` leaf per voter into `out`
-/// (`ca.der` `0644`, `node-<id>.cert.der` `0644`, `node-<id>.key.der` `0600`). The CA
-/// private key is never written: adding a voter later means re-running this command
-/// for the whole cluster. Refuses to overwrite an existing `ca.der`.
+/// Mints a fresh Raft peer CA plus one `clientAuth + serverAuth` leaf per voter
+/// (`ca.der` `0644`, `node-<id>.cert.der` `0644`, `node-<id>.key.der` `0600`) **and**
+/// the shared Kubernetes cluster PKI (`ca.crt`/`ca.key`, `apiserver.crt`/`apiserver.key`,
+/// `admin.crt`/`admin.key`, `sa.key`) into `out`. Refuses to overwrite an existing
+/// `ca.der` or `ca.crt`.
 ///
 /// # Errors
 /// [`crate::ErrorKind::Pki`] / [`crate::ErrorKind::Io`] on failure.
 pub fn write_ha_pki(out: &Path, voters: &[NodeId], dns_suffix: &str) -> Result<(), ServerError> {
+    write_ha_pki_with_sans(out, voters, dns_suffix, &[])
+}
+
+/// Same as [`write_ha_pki`], adding `extra_sans` (DNS names or IP addresses) to
+/// the shared `apiserver.crt` serving certificate.
+///
+/// # Errors
+/// [`crate::ErrorKind::Pki`] / [`crate::ErrorKind::Io`] on failure.
+pub fn write_ha_pki_with_sans(
+    out: &Path,
+    voters: &[NodeId],
+    dns_suffix: &str,
+    extra_sans: &[String],
+) -> Result<(), ServerError> {
     if voters.is_empty() || voters.len() > MAX_VOTERS || voters.contains(&0) {
         return Err(err_config(format!(
             "ha-pki needs 1..={MAX_VOTERS} non-zero voter ids"
@@ -307,6 +322,7 @@ pub fn write_ha_pki(out: &Path, voters: &[NodeId], dns_suffix: &str) -> Result<(
             ca_path.display()
         )));
     }
+    crate::pki::write_shared_cluster_pki(out, extra_sans)?;
     let cfg = CaBootstrapConfig {
         common_name: "rustkube-raft-ca".to_owned(),
         ..CaBootstrapConfig::default()
@@ -454,6 +470,15 @@ impl core::fmt::Debug for HaVoter {
             .field("client_addr", &self.client_addr)
             .finish_non_exhaustive()
     }
+}
+
+/// Opens a durable [`HaRaftStore`] replica (reused by both `--ha-voter` and HA
+/// control-plane mode).
+pub(crate) fn open_ha_replica_store(
+    cfg: &HaVoterConfig,
+    stalls: &Arc<AtomicU64>,
+) -> Result<(HaRaftStore, SocketAddr), ServerError> {
+    open_replica(cfg, stalls).map(|o| (o.store, o.raft_addr))
 }
 
 struct Opened {

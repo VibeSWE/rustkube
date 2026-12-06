@@ -31,19 +31,20 @@ use rk_client_api::{
     NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
 };
 use rk_informer::ShutdownSignal;
+#[cfg(test)]
 use rk_raft_store::RaftStore;
-use rk_store_api::{KvStore as _, WatchCursor as _};
+use rk_store_api::{KvStore, WatchCursor as _};
 use tokio::task::JoinSet;
 
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
     MIGRATION_V4_CONTROLLER_MANAGER, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER,
-    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_bootstrap_rbac_migration_marker, read_rbac_migration_marker, strip_node_scoped_resources,
-    strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
-    write_rbac_migration_marker,
+    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings_for_mode,
+    bootstrap_cluster_roles, bootstrap_identity, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
+    read_rbac_migration_marker, strip_node_scoped_resources, strip_r1_bootstrap_role_grants,
+    write_bootstrap_marker, write_bootstrap_rbac_migration_marker, write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -807,18 +808,20 @@ async fn try_reconcile_pending_kubernetes_slice<C: RkClient>(
 /// recreates the `IPv4` `default/kubernetes` slice over `client` once deletion
 /// finishes, while preserving any foreign-managed slice untouched if one
 /// replaced it in the meantime.
-pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
-    store: RaftStore,
+pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
+    store: S,
     client: C,
     pending: PendingKubernetesSlice,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Send + Sync + 'static,
+    S: KvStore + 'static,
+    S::Watch: 'static,
 {
     let ctx = RequestContext::new(bootstrap_identity());
     let desired = kubernetes_endpoint_slice(pending.endpoint_ip, pending.apiserver_port);
     let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
-    let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
+    let mut watch: Option<<S as KvStore>::Watch> = None;
 
     loop {
         if shutdown.is_triggered() {
@@ -902,10 +905,10 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
-pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient>(
+pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_bootstrap_rbac_migration_marker(store).await?;
@@ -1004,10 +1007,10 @@ pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient>(
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
-pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
+pub(crate) async fn migrate_controller_manager_rbac<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_rbac_migration_marker(store).await?;
@@ -1353,15 +1356,16 @@ async fn migrate_v3_system_node_role<C: RkClient>(
 /// # Errors
 /// [`ServerError`] if any bootstrap API call, marker write, or config validation fails.
 #[allow(clippy::too_many_lines)]
-pub async fn bootstrap_cluster<C>(
+pub async fn bootstrap_cluster<C, S>(
     client: &C,
-    store: &RaftStore,
+    store: &S,
     config: &ServerConfig,
     apiserver_port: u16,
     plan: BootstrapPlan,
 ) -> Result<(), ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
+    S: KvStore,
 {
     bootstrap_cluster_with_outcome(client, store, config, apiserver_port, plan)
         .await
@@ -1369,15 +1373,16 @@ where
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn bootstrap_cluster_with_outcome<C>(
+pub(crate) async fn bootstrap_cluster_with_outcome<C, S>(
     client: &C,
-    store: &RaftStore,
+    store: &S,
     config: &ServerConfig,
     apiserver_port: u16,
     plan: BootstrapPlan,
 ) -> Result<BootstrapOutcome, ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
+    S: KvStore,
 {
     let ctx = RequestContext::new(bootstrap_identity());
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
@@ -1493,10 +1498,10 @@ where
     // pre-marker upgrade, reconcile only the `system:node` subject if the binding
     // exists so deleted bootstrap bindings are never resurrected).
     let mut wave3 = JoinSet::new();
-    for crb in bootstrap_cluster_role_bindings(&config.node_name) {
+    for crb in bootstrap_cluster_role_bindings_for_mode(&config.node_name, config.disable_agent) {
         let c = client.clone();
         let ctx = ctx.clone();
-        if crb.metadata.name == "system:node" {
+        if crb.metadata.name == "system:node" && !config.disable_agent {
             wave3.spawn(async move {
                 reconcile_system_node_binding(&c, &ctx, crb, needs_full_bootstrap).await
             });

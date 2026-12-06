@@ -243,12 +243,24 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
         (WireFormat::Json, "application/json")
     };
     let body = encode_msg(err.status(), format, false).unwrap_or_default();
+    let mut headers = vec![("Cache-Control", "no-cache, private".to_owned())];
+    if let Some(secs) = err
+        .status()
+        .details
+        .as_ref()
+        .map(|d| d.retry_after_seconds)
+        .filter(|&s| s > 0)
+    {
+        headers.push(("Retry-After", secs.to_string()));
+    } else if err.code() == 503 {
+        headers.push(("Retry-After", "1".to_owned()));
+    }
     RestResponse {
         code: err.code(),
         content_type: ct,
         body,
         is_status: true,
-        headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+        headers,
         ..RestResponse::default()
     }
 }

@@ -33,10 +33,11 @@ use rk_informer::ShutdownSignal;
 use rk_proxy::rk_proxy_nft::{
     NftBackend, NftError, OwnedTeardown, ProxyNftApplier, TableOwnership,
 };
+use rk_store_api::KvStore;
 
+use crate::audit::AuditingLoopback;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
-use crate::server::SingleNodeLoopback;
 
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
@@ -89,13 +90,17 @@ impl Addons {
     /// # Errors
     /// [`ServerError`] if a component fails to start, the proxy exits or
     /// times out before its initial sync, or `cancel` fires.
-    pub(crate) async fn start(
+    pub(crate) async fn start<S>(
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         root_ca_pem: &str,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
-    ) -> Result<Self, ServerError> {
+    ) -> Result<Self, ServerError>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let mut addons = Self::none();
         if config.enable_controllers {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
@@ -104,7 +109,10 @@ impl Addons {
             )?));
         }
         #[cfg(target_os = "linux")]
-        if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
+        if !config.disable_agent
+            && config.enable_proxy
+            && matches!(config.runtime, RuntimeMode::Rt { .. })
+        {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 // Best effort: the startup error is the one worth reporting.
                 let _teardown = Box::pin(addons.stop()).await;
@@ -117,13 +125,17 @@ impl Addons {
     }
 
     #[cfg(target_os = "linux")]
-    async fn start_proxy(
+    async fn start_proxy<S>(
         &mut self,
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
-    ) -> Result<(), ServerError> {
+    ) -> Result<(), ServerError>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let proxy_cfg = ProxyControllerConfig::for_node(&config.node_name);
         // Before any netlink write: a second live instance in this netns
         // (or any process holding the lock) makes startup fail here, never

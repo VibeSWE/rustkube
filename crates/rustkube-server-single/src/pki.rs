@@ -393,14 +393,33 @@ impl ClusterPki {
     /// [`InitLockGuard`] for `config.data_dir`.
     pub(crate) fn load_or_bootstrap_locked(config: &ServerConfig) -> Result<Self, ServerError> {
         let dir = config.pki_dir();
+        let shared_pki = config.pki_dir.is_some();
         ensure_private_dir(&dir)?;
+        // When using an explicit shared `--pki-dir`, serialize any lazy CA / SA /
+        // admin bootstrap under `<pki-dir>/.init.lock` so concurrent voters on one
+        // host never race while initializing shared material.
+        let _shared_lock = if shared_pki {
+            Some(acquire_init_lock(&dir)?)
+        } else {
+            None
+        };
         let clock = SystemClock;
 
         let ca = load_or_bootstrap_ca(config, clock)?;
 
         let (dns_sans, ip_sans) = apiserver_sans(config);
-        let (apiserver_cert_der, apiserver_key_pkcs8_der) =
-            load_or_issue_apiserver(&dir, &ca, &dns_sans, &ip_sans, clock)?;
+        let (apiserver_cert_der, apiserver_key_pkcs8_der) = if shared_pki {
+            load_shared_or_issue_local_apiserver(
+                &dir,
+                &config.data_dir.join("pki"),
+                &ca,
+                &dns_sans,
+                &ip_sans,
+                clock,
+            )?
+        } else {
+            load_or_issue_apiserver(&dir, &ca, &dns_sans, &ip_sans, clock)?
+        };
 
         let (admin_cert_pem, admin_key_pem) = load_or_issue_admin(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
@@ -778,12 +797,53 @@ fn verify_ecdsa_key_matches_cert(key_der: &[u8], subject_public_key: &[u8]) -> b
     kp.public_key().as_ref() == subject_public_key
 }
 
+/// Mints shared cluster PKI material (`ca.{crt,key}`, `admin.{crt,key}`,
+/// `sa.key`, and `apiserver.{crt,key}` with default SANs plus `extra_sans`) into
+/// `dir` for multi-voter HA control planes (`ha-pki`). Refuses to overwrite an
+/// existing `ca.crt`.
+pub(crate) fn write_shared_cluster_pki(
+    dir: &Path,
+    extra_sans: &[String],
+) -> Result<(), ServerError> {
+    ensure_private_dir(dir)?;
+    let ca_cert_path = dir.join("ca.crt");
+    if path_entry_exists(&ca_cert_path)? {
+        return Err(err_pki(format!(
+            "{} already exists; refusing to replace an existing cluster CA",
+            ca_cert_path.display()
+        )));
+    }
+    let clock = SystemClock;
+    let ca = ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+        .map_err(|e| err_pki(format!("generate cluster CA: {e}")))?;
+    let cfg = ServerConfig::new(dir);
+    let (mut dns_sans, mut ip_sans) = apiserver_sans(&cfg);
+    for san in extra_sans {
+        let stripped = san.trim().trim_start_matches('[').trim_end_matches(']');
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            if !ip_sans.contains(&ip) {
+                ip_sans.push(ip);
+            }
+        } else if !dns_sans.iter().any(|d| d == stripped) {
+            dns_sans.push(stripped.to_owned());
+        }
+    }
+    let _ = load_or_issue_apiserver(dir, &ca, &dns_sans, &ip_sans, clock)?;
+    let _ = load_or_issue_admin(dir, &ca, clock)?;
+    let _ = load_or_create_sa_key(dir)?;
+    Ok(())
+}
+
 fn verify_server_cert_against_ca(
     leaf_der: &[u8],
     key_der: &[u8],
     ca: &ClusterCa,
     required_dns: &[String],
     required_ips: &[IpAddr],
+    allow_superset: bool,
     clock: SystemClock,
 ) -> bool {
     let Ok(parsed) = parse_certificate(leaf_der) else {
@@ -800,15 +860,24 @@ fn verify_server_cert_against_ca(
         return false;
     }
 
-    // Verify exact required DNS and IP SAN sets (regenerate if advertised host/IPs changed).
+    // Verify required DNS and IP SAN sets (exact match for per-node single-node
+    // PKI so stale advertised hosts are pruned; superset match for shared HA PKI).
     let got_dns: BTreeSet<&str> = parsed.dns_names.iter().map(String::as_str).collect();
     let want_dns: BTreeSet<&str> = required_dns.iter().map(String::as_str).collect();
-    if got_dns != want_dns {
+    if allow_superset {
+        if !want_dns.is_subset(&got_dns) {
+            return false;
+        }
+    } else if got_dns != want_dns {
         return false;
     }
     let got_ips: BTreeSet<IpAddr> = parsed.ip_addresses.iter().copied().collect();
     let want_ips: BTreeSet<IpAddr> = required_ips.iter().copied().collect();
-    if got_ips != want_ips {
+    if allow_superset {
+        if !want_ips.is_subset(&got_ips) {
+            return false;
+        }
+    } else if got_ips != want_ips {
         return false;
     }
 
@@ -833,6 +902,46 @@ fn verify_server_cert_against_ca(
             None,
         )
         .is_ok()
+}
+
+/// Shared `--pki-dir` serving cert resolution: reuses `shared_dir/apiserver.{crt,key}`
+/// read-only when its SANs already cover `(dns_sans, ip_sans)`; otherwise issues (or
+/// reloads) a per-node serving cert under `local_dir` signed by the shared `ca` so
+/// concurrent HA voters never overwrite each other's serving certificates.
+fn load_shared_or_issue_local_apiserver(
+    shared_dir: &Path,
+    local_dir: &Path,
+    ca: &ClusterCa,
+    dns_sans: &[String],
+    ip_sans: &[IpAddr],
+    clock: SystemClock,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ServerError> {
+    let cert_path = shared_dir.join("apiserver.crt");
+    let key_path = shared_dir.join("apiserver.key");
+    if path_entry_exists(&cert_path)? && path_entry_exists(&key_path)? {
+        validate_secret_file(&key_path)?;
+        validate_public_file(&cert_path)?;
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        if let (Ok(certs), Ok(key_der)) = (
+            decode_pem_all(&cert_pem, "CERTIFICATE"),
+            decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+        ) {
+            if let Some(leaf) = certs.into_iter().next() {
+                if verify_server_cert_against_ca(
+                    &leaf, &key_der, ca, dns_sans, ip_sans, true, clock,
+                ) {
+                    return Ok((leaf, key_der));
+                }
+            }
+        }
+    }
+    ensure_private_dir(local_dir)?;
+    load_or_issue_apiserver(local_dir, ca, dns_sans, ip_sans, clock)
 }
 
 fn load_or_issue_apiserver(
@@ -866,7 +975,9 @@ fn load_or_issue_apiserver(
             decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
         ) {
             if let Some(leaf) = certs.into_iter().next() {
-                if verify_server_cert_against_ca(&leaf, &key_der, ca, dns_sans, ip_sans, clock) {
+                if verify_server_cert_against_ca(
+                    &leaf, &key_der, ca, dns_sans, ip_sans, false, clock,
+                ) {
                     return Ok((leaf, key_der));
                 }
             }

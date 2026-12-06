@@ -10,6 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
+mod ha_server;
 mod ha_voter;
 
 use std::collections::BTreeMap;

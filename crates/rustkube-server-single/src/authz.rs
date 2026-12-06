@@ -35,11 +35,11 @@ use rk_authz::{
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
-use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
 use crate::node_graph::{NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS};
+use crate::store::ControlPlaneStore;
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -183,7 +183,10 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
 ///
 /// # Errors
 /// [`ServerError`] on storage write failure.
-pub async fn write_bootstrap_marker(store: &RaftStore, payload: &[u8]) -> Result<(), ServerError> {
+pub async fn write_bootstrap_marker<S: KvStore>(
+    store: &S,
+    payload: &[u8],
+) -> Result<(), ServerError> {
     let outcome = store
         .txn(TxnRequest::put(KEY_BOOTSTRAP_MARKER, payload.to_vec()))
         .await
@@ -216,7 +219,9 @@ pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
+pub async fn read_rbac_migration_marker<S: KvStore>(
+    store: &S,
+) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_RBAC_MIGRATION_MARKER, None)
         .await
@@ -228,8 +233,8 @@ pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn write_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn write_rbac_migration_marker<S: KvStore>(
+    store: &S,
     payload: &[u8],
 ) -> Result<(), ServerError> {
     match store
@@ -258,8 +263,8 @@ pub const MIGRATION_V1_BOOTSTRAP_ROLE_NARROW: &[u8] = b"v1-narrow-endpoints-prio
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_bootstrap_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn read_bootstrap_rbac_migration_marker<S: KvStore>(
+    store: &S,
 ) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER, None)
@@ -272,8 +277,8 @@ pub async fn read_bootstrap_rbac_migration_marker(
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn write_bootstrap_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn write_bootstrap_rbac_migration_marker<S: KvStore>(
+    store: &S,
     payload: &[u8],
 ) -> Result<(), ServerError> {
     match store
@@ -1005,16 +1010,31 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
 /// plus the dedicated least-privilege internal controller bindings.
 #[must_use]
 pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBinding> {
+    bootstrap_cluster_role_bindings_for_mode(node_name, false)
+}
+
+/// Same as [`bootstrap_cluster_role_bindings`], omitting the local-node
+/// `system:node:<node_name>` subject when `disable_agent` is `true` (control-plane-only
+/// mode with no local kubelet).
+#[must_use]
+pub fn bootstrap_cluster_role_bindings_for_mode(
+    node_name: &str,
+    disable_agent: bool,
+) -> Vec<ClusterRoleBinding> {
     let node_user = format!("{NODE_USER_PREFIX}{node_name}");
     let mut bindings = rbac_bootstrap::cluster_role_bindings();
     for b in &mut bindings {
         if b.metadata.name == "system:node" {
-            b.subjects = vec![Subject {
-                kind: "User".to_owned(),
-                api_group: "rbac.authorization.k8s.io".to_owned(),
-                name: node_user.clone(),
-                namespace: String::new(),
-            }];
+            b.subjects = if disable_agent {
+                Vec::new()
+            } else {
+                vec![Subject {
+                    kind: "User".to_owned(),
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    name: node_user.clone(),
+                    namespace: String::new(),
+                }]
+            };
         }
     }
     bindings.push(node_controller_cluster_role_binding());
@@ -1154,8 +1174,16 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 /// parity with the live graph is therefore by construction: Secrets,
 /// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
 /// node-side CSI Secrets and ServiceAccounts (`get` and `token`).
-fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) -> NodeGraph {
-    let snap = store.mvcc().snapshot();
+fn snapshot_graph<S: ControlPlaneStore>(
+    store: &S,
+    node: &str,
+    namespace: &str,
+    all_ns: bool,
+) -> NodeGraph
+where
+    S::Watch: 'static,
+{
+    let snap = store.mvcc_snapshot();
     let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
     let ns_prefix;
@@ -1200,13 +1228,19 @@ fn snapshot_graph(store: &RaftStore, node: &str, namespace: &str, all_ns: bool) 
 /// the request is decided by [`snapshot_graph`] over one store snapshot, so
 /// deleting or re-binding a Pod revokes its node's access at the very next
 /// request and a freshly bound Pod's kubelet never sees a spurious `403`.
-struct GraphNodeAuthorizer {
+struct GraphNodeAuthorizer<S: ControlPlaneStore>
+where
+    S::Watch: 'static,
+{
     node: NodeAuthorizer,
     feed: Arc<NodeGraphFeed>,
-    store: RaftStore,
+    store: S,
 }
 
-impl GraphNodeAuthorizer {
+impl<S: ControlPlaneStore> GraphNodeAuthorizer<S>
+where
+    S::Watch: 'static,
+{
     fn evaluate(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
         let res = if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
             let Target::Resource(r) = attrs.request.target else {
@@ -1244,7 +1278,10 @@ impl GraphNodeAuthorizer {
     }
 }
 
-impl RbacTraitAuthorizer for GraphNodeAuthorizer {
+impl<S: ControlPlaneStore> RbacTraitAuthorizer for GraphNodeAuthorizer<S>
+where
+    S::Watch: 'static,
+{
     fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
         if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
             return self.evaluate(attrs).decision;
@@ -1415,12 +1452,13 @@ impl From<StoreError> for SnapshotLoadError {
     }
 }
 
-async fn list_prefix_at<T>(
-    store: &RaftStore,
+async fn list_prefix_at<S, T>(
+    store: &S,
     prefix: &[u8],
     at: Revision,
 ) -> Result<Vec<T>, SnapshotLoadError>
 where
+    S: KvStore,
     T: rk_api_meta::schema::Message + Default,
 {
     let mut out = Vec::new();
@@ -1455,8 +1493,8 @@ where
 /// # Errors
 /// [`ServerError`] on storage or protobuf decode failure (an incomplete snapshot
 /// is never returned).
-pub async fn load_rbac_snapshot_from_store(
-    store: &RaftStore,
+pub async fn load_rbac_snapshot_from_store<S: KvStore>(
+    store: &S,
 ) -> Result<(RbacObjectCache, Revision), ServerError> {
     let mut last_err: Option<StoreError> = None;
     for _ in 0..SNAPSHOT_MAX_RETRIES {
@@ -1465,11 +1503,12 @@ pub async fn load_rbac_snapshot_from_store(
             .await
             .map_err(|e| err_storage(format!("RBAC read_index: {e}")))?;
         let pass = async {
-            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
-            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
-                .await?;
-            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
-            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            let crs = list_prefix_at::<S, ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs =
+                list_prefix_at::<S, ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                    .await?;
+            let roles = list_prefix_at::<S, Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<S, RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
             Ok::<_, SnapshotLoadError>((crs, crbs, roles, rbs))
         }
         .await;
@@ -1520,8 +1559,8 @@ pub async fn load_rbac_snapshot_from_store(
 ///
 /// # Errors
 /// [`ServerError`] on storage or protobuf decode failure.
-pub async fn load_rbac_from_store_consistent(
-    store: &RaftStore,
+pub async fn load_rbac_from_store_consistent<S: KvStore>(
+    store: &S,
 ) -> Result<(RbacObjectCache, BootstrapPlan), ServerError> {
     match load_rbac_consistent_inner(store, false).await? {
         StartupRbac::Loaded(cache, plan) => Ok((cache, plan)),
@@ -1551,12 +1590,12 @@ pub enum StartupRbac {
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn load_rbac_for_startup(store: &RaftStore) -> Result<StartupRbac, ServerError> {
+pub async fn load_rbac_for_startup<S: KvStore>(store: &S) -> Result<StartupRbac, ServerError> {
     load_rbac_consistent_inner(store, true).await
 }
 
-async fn count_prefix_at(
-    store: &RaftStore,
+async fn count_prefix_at<S: KvStore>(
+    store: &S,
     prefix: &[u8],
     at: Revision,
 ) -> Result<usize, StoreError> {
@@ -1573,7 +1612,7 @@ async fn count_prefix_at(
     }
 }
 
-async fn raw_plan_at(store: &RaftStore, at: Revision) -> Result<BootstrapPlan, StoreError> {
+async fn raw_plan_at<S: KvStore>(store: &S, at: Revision) -> Result<BootstrapPlan, StoreError> {
     let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(at)).await?;
     let mut persisted = 0;
     for prefix in [
@@ -1588,8 +1627,8 @@ async fn raw_plan_at(store: &RaftStore, at: Revision) -> Result<BootstrapPlan, S
     Ok(BootstrapPlan::decide(marker, persisted))
 }
 
-async fn load_rbac_consistent_inner(
-    store: &RaftStore,
+async fn load_rbac_consistent_inner<S: KvStore>(
+    store: &S,
     tolerate_decode: bool,
 ) -> Result<StartupRbac, ServerError> {
     let mut last_err: Option<StoreError> = None;
@@ -1600,11 +1639,12 @@ async fn load_rbac_consistent_inner(
             .map_err(|e| err_storage(format!("RBAC initial read_index: {e}")))?;
         let pass = async {
             let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(rev)).await?;
-            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
-            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
-                .await?;
-            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
-            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            let crs = list_prefix_at::<S, ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs =
+                list_prefix_at::<S, ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                    .await?;
+            let roles = list_prefix_at::<S, Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<S, RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
             Ok::<_, SnapshotLoadError>((marker_entry, crs, crbs, roles, rbs))
         }
         .await;
@@ -1781,12 +1821,16 @@ pub struct AuthorizerSet {
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
-pub fn build_authorizer(
-    store: RaftStore,
+pub fn build_authorizer<S>(
+    store: S,
     local_node_name: String,
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
-) -> Result<AuthorizerSet, ServerError> {
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     build_authorizer_with(
         store,
         local_node_name,
@@ -1808,13 +1852,17 @@ pub fn build_authorizer(
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
-pub fn build_authorizer_with(
-    store: RaftStore,
+pub fn build_authorizer_with<S>(
+    store: S,
     local_node_name: String,
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
     agent_join: bool,
-) -> Result<AuthorizerSet, ServerError> {
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();

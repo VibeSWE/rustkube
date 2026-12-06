@@ -926,6 +926,12 @@ impl<W: WatchCursor> EncryptedWatch<W> {
         self.pending.is_some()
     }
 
+    /// Borrows the raw (ciphertext) cursor.
+    #[must_use]
+    pub fn inner(&self) -> &W {
+        &self.inner
+    }
+
     /// The raw (ciphertext) cursor. A retained, not yet delivered event is dropped.
     pub fn into_inner(self) -> W {
         self.inner
