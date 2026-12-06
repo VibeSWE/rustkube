@@ -650,6 +650,12 @@ impl FakeServer {
             decode_generic,
             true,
         );
+        reg(
+            "storage.k8s.io",
+            "volumeattributesclasses",
+            decode_generic,
+            false,
+        );
         reg("", "events", decode_box::<Event>, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {

@@ -845,6 +845,128 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
     assert!(off.metadata().finalizers.is_empty());
 }
 
+/// `DefaultStorageClass`: assigns the cluster default StorageClass to a PVC
+/// omitting `spec.storageClassName` (`None`) on Create, while preserving
+/// explicit `Some("")` opt-out, explicit class names, beta annotations, and
+/// `Update`.
+#[test]
+fn default_storage_class_resolves_omitted_and_preserves_empty_opt_out() {
+    use rk_admission::plugins::default_storage_class::PLUGIN_NAME;
+    assert_eq!(BuiltinPlugin::DefaultStorageClass.as_str(), PLUGIN_NAME);
+    assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::DefaultStorageClass));
+
+    let chain =
+        AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::DefaultStorageClass));
+    let mut state = FakeClusterState::with_defaults();
+    state.set_default_storage_class(Some("standard"));
+
+    let pvc_attrs = |op| {
+        AdmissionAttributes::new(
+            GroupVersionResource::core_v1("persistentvolumeclaims"),
+            op,
+            Identity::apiserver(),
+        )
+        .with_namespace("default")
+        .with_name("c")
+    };
+
+    // Omitted storageClassName (None) acquires default class on Create.
+    let mut omitted = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut omitted,
+            None,
+            &state,
+        )
+        .expect("admit omitted");
+    assert_eq!(
+        omitted.as_pvc().unwrap().spec.storage_class_name.as_deref(),
+        Some("standard")
+    );
+
+    // Explicit Some("") opt-out MUST NOT be overwritten.
+    let mut opt_out_pvc = PersistentVolumeClaim::default();
+    opt_out_pvc.spec.storage_class_name = Some(String::new());
+    let mut opt_out = AdmissionObject::persistent_volume_claim(opt_out_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut opt_out,
+            None,
+            &state,
+        )
+        .expect("admit opt-out");
+    assert_eq!(
+        opt_out.as_pvc().unwrap().spec.storage_class_name.as_deref(),
+        Some("")
+    );
+
+    // Explicit class name is untouched.
+    let mut explicit_pvc = PersistentVolumeClaim::default();
+    explicit_pvc.spec.storage_class_name = Some("fast".to_owned());
+    let mut explicit = AdmissionObject::persistent_volume_claim(explicit_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut explicit,
+            None,
+            &state,
+        )
+        .expect("admit explicit");
+    assert_eq!(
+        explicit
+            .as_pvc()
+            .unwrap()
+            .spec
+            .storage_class_name
+            .as_deref(),
+        Some("fast")
+    );
+
+    // Beta annotation suppresses default assignment (even when empty).
+    let mut beta_pvc = PersistentVolumeClaim::default();
+    beta_pvc.metadata.annotations = Some(BTreeMap::from([(
+        "volume.beta.kubernetes.io/storage-class".to_owned(),
+        String::new(),
+    )]));
+    let mut beta = AdmissionObject::persistent_volume_claim(beta_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut beta,
+            None,
+            &state,
+        )
+        .expect("admit beta");
+    assert_eq!(beta.as_pvc().unwrap().spec.storage_class_name, None);
+
+    // Update leaves None untouched.
+    let mut upd = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Update),
+            &mut upd,
+            None,
+            &state,
+        )
+        .expect("admit update");
+    assert_eq!(upd.as_pvc().unwrap().spec.storage_class_name, None);
+
+    // No default class configured -> remains None.
+    let empty_state = FakeClusterState::with_defaults();
+    let mut no_default = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut no_default,
+            None,
+            &empty_state,
+        )
+        .expect("admit no default");
+    assert_eq!(no_default.as_pvc().unwrap().spec.storage_class_name, None);
+}
+
 // ============================================================================
 // 5. Priority
 // ============================================================================

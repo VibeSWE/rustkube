@@ -687,24 +687,38 @@ impl VolumeBinder {
         (true, true)
     }
 
-    /// A provisioner registered as a `CSIDriver` must also be installed on
-    /// the node (`CSINode.spec.drivers[]`) with every topology key it
-    /// reports present in the node labels.
+    /// `CSIDriver.spec.preventPodSchedulingIfMissing` (default `false`).
+    fn prevent_pod_scheduling_if_missing(&self, driver: &str) -> bool {
+        self.csi_drivers
+            .get(driver)
+            .and_then(|d| d.spec.prevent_pod_scheduling_if_missing)
+            .unwrap_or(false)
+    }
+
+    /// Checks `CSINode` registration / topology keys for a CSI provisioner:
+    /// when the driver is present on `CSINode`, every topology key it reports
+    /// must exist in `node.labels`; when it is missing from `CSINode`, the
+    /// node is rejected iff `CSIDriver.spec.preventPodSchedulingIfMissing` is
+    /// `true` (matching upstream `nodevolumelimits/csi.go` and
+    /// `volumebinding`).
     fn csi_driver_on_node(&self, driver: &str, node: NodeView<'_>) -> bool {
         if !self.csi_drivers.contains_key(driver) {
             return true;
         }
-        self.csi_nodes
+        let node_driver = self
+            .csi_nodes
             .get(node.name)
             .and_then(|n| n.spec.drivers.as_deref())
-            .and_then(|ds| ds.iter().find(|d| d.name == driver))
-            .is_some_and(|d| {
-                d.topology_keys
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|k| node.labels.contains_key(k))
-            })
+            .and_then(|ds| ds.iter().find(|d| d.name == driver));
+        match node_driver {
+            Some(d) => d
+                .topology_keys
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .all(|k| node.labels.contains_key(k)),
+            None => !self.prevent_pod_scheduling_if_missing(driver),
+        }
     }
 
     /// `hasEnoughCapacity` (only for drivers with `storageCapacity: true`).
@@ -861,18 +875,14 @@ impl VolumeBinder {
         out
     }
 
-    /// `NodeVolumeLimits` (CSI): `false` when adding the pod's new unique CSI
-    /// volumes (with `vols`, the claims' static / dynamic plan on this node)
-    /// would exceed a driver's `CSINode` `allocatable.count`.
+    /// `NodeVolumeLimits` (CSI, upstream `nodevolumelimits/csi.go`): checks
+    /// `CSIDriver.spec.preventPodSchedulingIfMissing` before numeric limits
+    /// for every CSI driver the pod uses (bound claims, static bindings,
+    /// dynamic WFFC provisions and inline CSI volumes), rejecting a node
+    /// missing the driver when `preventPodSchedulingIfMissing == true`, and
+    /// otherwise enforcing `CSINode.spec.drivers[].allocatable.count`.
     #[must_use]
     pub fn volume_limits_ok(&self, pod: &Pod, node: NodeView<'_>, vols: &PodVolumes) -> bool {
-        let Some(drivers) = self
-            .csi_nodes
-            .get(node.name)
-            .and_then(|n| n.spec.drivers.as_deref())
-        else {
-            return true;
-        };
         let mut mine = PodRefs::of(pod);
         mine.planned = self.planned_volumes(&pod.metadata.namespace, vols);
         let mut new_vols = BTreeSet::new();
@@ -880,19 +890,39 @@ impl VolumeBinder {
         if new_vols.is_empty() {
             return true;
         }
-        let attached = self.node_volumes(node.name, &pod.metadata.uid);
-        drivers.iter().all(|d| {
-            let Some(limit) = d.allocatable.as_deref().and_then(|a| a.count) else {
-                return true;
+        let drivers = self
+            .csi_nodes
+            .get(node.name)
+            .and_then(|n| n.spec.drivers.as_deref())
+            .unwrap_or_default();
+        let mut checked_drivers: BTreeSet<&str> = BTreeSet::new();
+        let mut attached: Option<BTreeSet<LimitSlot>> = None;
+        for (driver, _) in &new_vols {
+            if !checked_drivers.insert(driver.as_str()) {
+                continue;
+            }
+            let Some(node_driver) = drivers.iter().find(|d| d.name == *driver) else {
+                if self.prevent_pod_scheduling_if_missing(driver) {
+                    return false;
+                }
+                continue;
+            };
+            let Some(limit) = node_driver.allocatable.as_deref().and_then(|a| a.count) else {
+                continue;
             };
             let limit = usize::try_from(limit).unwrap_or(0);
-            let have = attached.iter().filter(|(drv, _)| *drv == d.name).count();
+            let attached =
+                attached.get_or_insert_with(|| self.node_volumes(node.name, &pod.metadata.uid));
+            let have = attached.iter().filter(|(drv, _)| drv == driver).count();
             let add = new_vols
                 .iter()
-                .filter(|v| v.0 == d.name && !attached.contains(*v))
+                .filter(|v| v.0 == *driver && !attached.contains(*v))
                 .count();
-            add == 0 || have + add <= limit
-        })
+            if add > 0 && have + add > limit {
+                return false;
+            }
+        }
+        true
     }
 
     /// Score (`VolumeBinding` static-binding utilization, `0..=100`): the

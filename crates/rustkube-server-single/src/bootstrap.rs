@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use rk_api_meta::{IntOrString, ObjectMeta};
-use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
+use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, Subject};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
@@ -23,10 +23,11 @@ use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V5_CONTROLLER_MANAGER,
-    ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V3_CONTROLLER_MANAGER,
+    MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V5_CONTROLLER_MANAGER, ROLE_BOOTSTRAP,
+    ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
+    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
     controller_manager_cluster_role_r1, controller_manager_cluster_role_v4,
     narrow_r1_service_account_rules, rbac_syncer_identity, read_rbac_migration_marker,
     strip_node_scoped_resources, write_bootstrap_marker, write_rbac_migration_marker,
@@ -531,6 +532,30 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
+/// Selects the exact earlier default rule sets eligible for in-place upgrade
+/// strictly from the persisted RBAC migration marker:
+///
+/// * `None` (pre-v3 store): untouched R1 default only.
+/// * `MIGRATION_V3_CONTROLLER_MANAGER`: untouched R1 default (upgraded from
+///   R1 without rewriting) or untouched v4 default (bootstrapped fresh at v3).
+/// * `MIGRATION_V4_CONTROLLER_MANAGER`: untouched v4 default **only** (never
+///   R1 — R1 rules under a v4 marker are a deliberate administrator edit and
+///   must be preserved).
+/// * Any other marker: none (preserve untouched).
+fn eligible_predecessor_rules(marker: Option<&[u8]>) -> Vec<Option<Vec<PolicyRule>>> {
+    match marker {
+        None => vec![controller_manager_cluster_role_r1().rules],
+        Some(m) if m == MIGRATION_V3_CONTROLLER_MANAGER => vec![
+            controller_manager_cluster_role_r1().rules,
+            controller_manager_cluster_role_v4().rules,
+        ],
+        Some(m) if m == MIGRATION_V4_CONTROLLER_MANAGER => {
+            vec![controller_manager_cluster_role_v4().rules]
+        }
+        Some(_) => Vec::new(),
+    }
+}
+
 pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -544,7 +569,8 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     if !created_by_full_bootstrap {
         // Only a store that never recorded any migration was never granted.
         let granted_before = marker.is_some();
-        migrate_controller_manager_role(client, ctx, !granted_before).await?;
+        let eligible = eligible_predecessor_rules(marker.as_deref());
+        migrate_controller_manager_role(client, ctx, !granted_before, &eligible).await?;
         if !granted_before {
             let binding = controller_manager_cluster_role_binding();
             let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
@@ -581,12 +607,9 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     create_if_absent: bool,
+    eligible_predecessors: &[Option<Vec<PolicyRule>>],
 ) -> Result<RoleMigration, ServerError> {
     let desired = controller_manager_cluster_role();
-    let earlier = [
-        controller_manager_cluster_role_r1().rules,
-        controller_manager_cluster_role_v4().rules,
-    ];
     let name = desired.metadata.name.clone();
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let existing = match client
@@ -621,7 +644,9 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
         if existing.0.rules == desired.rules && existing.0.aggregation_rule.is_none() {
             return Ok(RoleMigration::AlreadyCurrent);
         }
-        if !earlier.contains(&existing.0.rules) || existing.0.aggregation_rule.is_some() {
+        if !eligible_predecessors.contains(&existing.0.rules)
+            || existing.0.aggregation_rule.is_some()
+        {
             return Ok(RoleMigration::PreservedCustom);
         }
         if existing.0.metadata.resource_version.is_empty() {

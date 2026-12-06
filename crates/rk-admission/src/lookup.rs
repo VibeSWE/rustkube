@@ -225,6 +225,11 @@ pub trait ClusterStateLookup: Send + Sync {
         None
     }
 
+    /// Returns the name of the cluster's effective default `StorageClass`, if one exists.
+    fn default_storage_class(&self) -> Option<String> {
+        None
+    }
+
     /// Returns `true` if the `CSIDriver` named `driver_name` declares a
     /// `spec.tokenRequests` entry for `audience`.
     fn csi_driver_has_token_audience(&self, _driver_name: &str, _audience: &str) -> bool {
@@ -256,6 +261,7 @@ pub struct FakeClusterState {
     nodes: BTreeMap<String, Node>,
     csi_driver_token_audiences: BTreeMap<String, BTreeSet<String>>,
     authorized_node_token_audiences: BTreeSet<(String, String, String, String)>,
+    default_storage_class: Option<String>,
 }
 
 impl FakeClusterState {
@@ -384,6 +390,12 @@ impl FakeClusterState {
         self
     }
 
+    /// Sets (or clears) the effective default `StorageClass` name.
+    pub fn set_default_storage_class(&mut self, name: Option<impl Into<String>>) -> &mut Self {
+        self.default_storage_class = name.map(Into::into);
+        self
+    }
+
     /// Authorizes `node_name` to request ServiceAccount tokens for `(namespace, sa_name, audience)`.
     pub fn authorize_node_token_audience(
         &mut self,
@@ -440,6 +452,10 @@ impl ClusterStateLookup for FakeClusterState {
 
     fn get_node(&self, name: &str) -> Option<Node> {
         self.nodes.get(name).cloned()
+    }
+
+    fn default_storage_class(&self) -> Option<String> {
+        self.default_storage_class.clone()
     }
 
     fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> bool {

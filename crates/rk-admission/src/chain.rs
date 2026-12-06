@@ -12,7 +12,8 @@
 //!   6. `TaintNodesByCondition` (add `not-ready:NoSchedule` taint to new Nodes)
 //!   7. `Priority` (resolve `priorityClassName` / default class on Create; preserve on Update)
 //!   8. `DefaultTolerationSeconds` (inject 300s `not-ready` / `unreachable` tolerations)
-//!   9. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
+//!   9. `DefaultStorageClass` (assign default `StorageClass` to PVCs omitting `storageClassName`)
+//!  10. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
 //!      `kubernetes.io/pv-protection` finalizers on PVC / PV Create)
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
@@ -26,8 +27,9 @@ use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
-    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
+    default_storage_class, default_toleration_seconds, limit_ranger, namespace_lifecycle,
+    node_restriction, priority, service_account, storage_object_in_use_protection,
+    taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -53,6 +55,8 @@ pub enum BuiltinPlugin {
     /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
     /// Opt-in: not part of [`AdmissionConfig::all`].
     StorageObjectInUseProtection = 8,
+    /// `DefaultStorageClass` (default `StorageClass` assignment on PVC Create).
+    DefaultStorageClass = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -72,6 +76,7 @@ impl BuiltinPlugin {
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
             Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+            Self::DefaultStorageClass => default_storage_class::PLUGIN_NAME,
         }
     }
 
@@ -106,8 +111,10 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
-/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
-const PHASE1_MASK: u16 = 0x00FF;
+/// The default built-in plugins [`AdmissionConfig::all`] enables (all Phase-1
+/// plugins plus `DefaultStorageClass`; `StorageObjectInUseProtection` stays
+/// opt-in so controller-less servers never deadlock PVC/PV deletion).
+const PHASE1_MASK: u16 = 0x00FF | (1u16 << 9);
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -293,6 +300,10 @@ impl AdmissionChain {
                 self.config.default_not_ready_toleration_seconds,
                 self.config.default_unreachable_toleration_seconds,
             );
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::DefaultStorageClass) {
+            default_storage_class::mutate(attrs, obj, state);
         }
 
         if self

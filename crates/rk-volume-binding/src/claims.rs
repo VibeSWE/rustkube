@@ -7,8 +7,9 @@ use rk_api_meta::{ObjectMeta, Quantity};
 use rk_api_storage::StorageClass;
 
 use crate::consts::{
-    ANN_BETA_STORAGE_CLASS, ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER,
-    BINDING_WAIT_FOR_FIRST_CONSUMER, RESOURCE_STORAGE, VOLUME_MODE_FILESYSTEM,
+    ANN_BETA_IS_DEFAULT_STORAGE_CLASS, ANN_BETA_STORAGE_CLASS, ANN_BIND_COMPLETED,
+    ANN_BOUND_BY_CONTROLLER, ANN_IS_DEFAULT_STORAGE_CLASS, BINDING_WAIT_FOR_FIRST_CONSUMER,
+    RESOURCE_STORAGE, VOLUME_MODE_FILESYSTEM,
 };
 
 /// Annotation value, if present.
@@ -54,6 +55,49 @@ pub fn claim_class(pvc: &PersistentVolumeClaim) -> &str {
         return c;
     }
     pvc.spec.storage_class_name.as_deref().unwrap_or("")
+}
+
+/// `true` when `pvc` omitted both `spec.storageClassName` (`None`) and the
+/// legacy `volume.beta.kubernetes.io/storage-class` annotation, making it
+/// eligible for default `StorageClass` assignment (on creation or
+/// retroactively). Explicit `Some("")` opt-out returns `false`.
+#[must_use]
+pub fn claim_needs_default_storage_class(pvc: &PersistentVolumeClaim) -> bool {
+    pvc.spec.storage_class_name.is_none() && !has_annotation(&pvc.metadata, ANN_BETA_STORAGE_CLASS)
+}
+
+/// `storageutil.IsDefaultAnnotation`: `true` when `sc` carries
+/// `storageclass.kubernetes.io/is-default-class: "true"` or its beta twin.
+#[must_use]
+pub fn is_default_storage_class(sc: &StorageClass) -> bool {
+    annotation(&sc.metadata, ANN_IS_DEFAULT_STORAGE_CLASS) == Some("true")
+        || annotation(&sc.metadata, ANN_BETA_IS_DEFAULT_STORAGE_CLASS) == Some("true")
+}
+
+/// `getEffectiveDefaultStorageClass` (upstream Kubernetes v1.37): of the
+/// classes marked default, the most recently created one (ties broken by the
+/// lexicographically smallest name).
+#[must_use]
+pub fn effective_default_storage_class<'a>(
+    classes: impl IntoIterator<Item = &'a StorageClass>,
+) -> Option<&'a StorageClass> {
+    let mut best: Option<&'a StorageClass> = None;
+    for sc in classes
+        .into_iter()
+        .filter(|sc| is_default_storage_class(sc))
+    {
+        let newer = best.is_none_or(|b| {
+            let (t, bt) = (
+                sc.metadata.creation_timestamp.unix_seconds(),
+                b.metadata.creation_timestamp.unix_seconds(),
+            );
+            t > bt || (t == bt && sc.metadata.name < b.metadata.name)
+        });
+        if newer {
+            best = Some(sc);
+        }
+    }
+    best
 }
 
 /// `GetPersistentVolumeClass`: the beta annotation wins, then

@@ -20,6 +20,13 @@ pub const ANN_DYNAMICALLY_PROVISIONED: &str = "pv.kubernetes.io/provisioned-by";
 /// `volume.beta.kubernetes.io/storage-class`: legacy class annotation that
 /// takes precedence over `storageClassName`.
 pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-class";
+/// `storageclass.kubernetes.io/is-default-class`: marks a `StorageClass` as
+/// the cluster default when set to `"true"`.
+pub const ANN_IS_DEFAULT_STORAGE_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
+/// `storageclass.beta.kubernetes.io/is-default-class`: legacy twin of
+/// [`ANN_IS_DEFAULT_STORAGE_CLASS`].
+pub const ANN_BETA_IS_DEFAULT_STORAGE_CLASS: &str =
+    "storageclass.beta.kubernetes.io/is-default-class";
 
 /// PVC protection finalizer.
 pub const PVC_PROTECTION_FINALIZER: &str = "kubernetes.io/pvc-protection";

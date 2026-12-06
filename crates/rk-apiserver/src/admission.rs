@@ -27,6 +27,7 @@ use rk_api_authentication::TokenRequest;
 use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
 use rk_api_meta::ObjectMeta;
 use rk_api_scheduling::PriorityClass;
+use rk_api_storage::StorageClass;
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
 use rk_store_api::KvStore;
@@ -104,6 +105,7 @@ pub(crate) struct Snapshot {
     node: Option<Box<Node>>,
     limit_ranges: Vec<LimitRange>,
     priority_classes: Option<Vec<PriorityClassInfo>>,
+    default_storage_class: Option<String>,
 }
 
 fn pc_info(pc: &PriorityClass) -> PriorityClassInfo {
@@ -174,6 +176,10 @@ impl ClusterStateLookup for Snapshot {
             .filter(|n| n.metadata.name == name)
             .map(|n| (**n).clone())
     }
+
+    fn default_storage_class(&self) -> Option<String> {
+        self.default_storage_class.clone()
+    }
 }
 
 fn subresource(sub: &str) -> Option<Subresource> {
@@ -210,6 +216,11 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         if pod.is_some() || obj.as_pvc().is_some() {
             snap.limit_ranges = self.list_all::<LimitRange>(ns).await?;
+        }
+        if obj.as_pvc().is_some() {
+            let scs = self.list_all::<StorageClass>("").await?;
+            snap.default_storage_class =
+                crate::table::effective_default_storage_class(&scs).map(str::to_owned);
         }
         if let Some(tr) = obj.as_token_request() {
             if let Some(bound) = tr.spec.bound_object_ref.as_deref() {

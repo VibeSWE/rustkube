@@ -585,14 +585,15 @@ const CONTROLLER_MANAGER_SUBRESOURCES_V4: &[(&str, &str)] = &[
     ("apps", "replicasets/status"),
 ];
 
-/// `storage.k8s.io` resources the storage controllers watch (not in the
-/// garbage collector's registry): StorageClasses (PV binder), CSIDrivers,
-/// CSINodes and VolumeAttachments (attach-detach).
+/// Cluster-scoped `storage.k8s.io` resources the storage and GC controllers
+/// watch: StorageClasses (PV binder), CSIDrivers, CSINodes, VolumeAttachments
+/// (attach-detach) and VolumeAttributesClasses.
 pub const CONTROLLER_MANAGER_STORAGE_READS: &[&str] = &[
     "csidrivers",
     "csinodes",
     "storageclasses",
     "volumeattachments",
+    "volumeattributesclasses",
 ];
 
 /// `storage.k8s.io` resources the attach-detach controller deletes
@@ -625,9 +626,110 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   `volumeattachments` create ([`CONTROLLER_MANAGER_CREATES`]) and delete
 ///   ([`CONTROLLER_MANAGER_STORAGE_DELETES`]); PV / PVC / Node status are in
 ///   [`CONTROLLER_MANAGER_SUBRESOURCES`].
+/// Frozen pre-storage `BUILTIN_RESOURCES` snapshot used solely by
+/// [`controller_manager_cluster_role_v4`] so expanding
+/// [`rk_controller_manager::registry::BUILTIN_RESOURCES`] never alters the
+/// historical v4 role that existing clusters match during v5 migration.
+const BUILTIN_RESOURCES_V4: &[(&str, &str, &str, &str, bool)] = &[
+    ("", "v1", "pods", "Pod", true),
+    ("", "v1", "configmaps", "ConfigMap", true),
+    ("", "v1", "secrets", "Secret", true),
+    ("", "v1", "services", "Service", true),
+    ("", "v1", "serviceaccounts", "ServiceAccount", true),
+    ("", "v1", "endpoints", "Endpoints", true),
+    ("", "v1", "events", "Event", true),
+    (
+        "",
+        "v1",
+        "persistentvolumeclaims",
+        "PersistentVolumeClaim",
+        true,
+    ),
+    ("", "v1", "podtemplates", "PodTemplate", true),
+    (
+        "",
+        "v1",
+        "replicationcontrollers",
+        "ReplicationController",
+        true,
+    ),
+    ("", "v1", "resourcequotas", "ResourceQuota", true),
+    ("", "v1", "limitranges", "LimitRange", true),
+    ("", "v1", "namespaces", "Namespace", false),
+    ("", "v1", "nodes", "Node", false),
+    ("", "v1", "persistentvolumes", "PersistentVolume", false),
+    ("apps", "v1", "deployments", "Deployment", true),
+    ("apps", "v1", "replicasets", "ReplicaSet", true),
+    ("apps", "v1", "statefulsets", "StatefulSet", true),
+    ("apps", "v1", "daemonsets", "DaemonSet", true),
+    (
+        "apps",
+        "v1",
+        "controllerrevisions",
+        "ControllerRevision",
+        true,
+    ),
+    ("batch", "v1", "jobs", "Job", true),
+    ("batch", "v1", "cronjobs", "CronJob", true),
+    (
+        "autoscaling",
+        "v2",
+        "horizontalpodautoscalers",
+        "HorizontalPodAutoscaler",
+        true,
+    ),
+    ("coordination.k8s.io", "v1", "leases", "Lease", true),
+    (
+        "discovery.k8s.io",
+        "v1",
+        "endpointslices",
+        "EndpointSlice",
+        true,
+    ),
+    ("events.k8s.io", "v1", "events", "Event", true),
+    ("networking.k8s.io", "v1", "ingresses", "Ingress", true),
+    (
+        "networking.k8s.io",
+        "v1",
+        "networkpolicies",
+        "NetworkPolicy",
+        true,
+    ),
+    (
+        "policy",
+        "v1",
+        "poddisruptionbudgets",
+        "PodDisruptionBudget",
+        true,
+    ),
+    ("rbac.authorization.k8s.io", "v1", "roles", "Role", true),
+    (
+        "rbac.authorization.k8s.io",
+        "v1",
+        "rolebindings",
+        "RoleBinding",
+        true,
+    ),
+    (
+        "rbac.authorization.k8s.io",
+        "v1",
+        "clusterroles",
+        "ClusterRole",
+        false,
+    ),
+    (
+        "rbac.authorization.k8s.io",
+        "v1",
+        "clusterrolebindings",
+        "ClusterRoleBinding",
+        false,
+    ),
+];
+
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
     derive_controller_manager_cluster_role(
+        rk_controller_manager::registry::BUILTIN_RESOURCES,
         CONTROLLER_MANAGER_CREATES,
         CONTROLLER_MANAGER_SUBRESOURCES,
         true,
@@ -637,13 +739,15 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
 /// The **exact** `ClusterRole/system:rk-controller-manager` every server
 /// from the least-privilege rewrite up to the one that started the storage
 /// controllers created (migration marker
-/// [`MIGRATION_V4_CONTROLLER_MANAGER`]): the current role without the
-/// storage grants. Kept only so the one-time v5 migration can recognise an
-/// untouched v4 role (rules equal **exactly**) and replace it in place; any
-/// other rule set is an administrator's decision and is preserved.
+/// [`MIGRATION_V4_CONTROLLER_MANAGER`]): the pre-storage role derived from
+/// [`BUILTIN_RESOURCES_V4`]. Kept completely independent of the current
+/// registry so the one-time v5 migration recognises an untouched v4 role
+/// (rules equal **exactly**) and replaces it in place; any other rule set is
+/// an administrator's decision and is preserved.
 #[must_use]
 pub fn controller_manager_cluster_role_v4() -> ClusterRole {
     derive_controller_manager_cluster_role(
+        BUILTIN_RESOURCES_V4,
         CONTROLLER_MANAGER_CREATES_V4,
         CONTROLLER_MANAGER_SUBRESOURCES_V4,
         false,
@@ -651,23 +755,31 @@ pub fn controller_manager_cluster_role_v4() -> ClusterRole {
 }
 
 fn derive_controller_manager_cluster_role(
+    builtin_resources: &[(&str, &str, &str, &str, bool)],
     creates_list: &[(&str, &str)],
     subresources: &[(&str, &str)],
     storage: bool,
 ) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
+    const STORAGE: &str = "storage.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
     let mut rbac_cluster = Vec::new();
-    for &(group, _version, resource, _kind, namespaced) in
-        rk_controller_manager::registry::BUILTIN_RESOURCES
-    {
+    for &(group, _version, resource, _kind, namespaced) in builtin_resources {
         if group == RBAC {
             if namespaced {
                 rbac_ns.push(resource);
             } else {
                 rbac_cluster.push(resource);
             }
+            continue;
+        }
+        // Cluster-scoped `storage.k8s.io` resources stay read-only except for
+        // `volumeattachments` create/delete, granted explicitly below.
+        // Namespaced `storage.k8s.io` resources (e.g. `csistoragecapacities`)
+        // flow through `by_group` so Namespace cleanup (`deletecollection`)
+        // and GC can remove them cleanly.
+        if group == STORAGE && !namespaced {
             continue;
         }
         let e = by_group.entry(group).or_default();
@@ -2019,13 +2131,32 @@ mod tests {
                 );
             }
         }
-        for r in ["csidrivers", "csinodes", "storageclasses"] {
+        for r in [
+            "csidrivers",
+            "csinodes",
+            "storageclasses",
+            "volumeattributesclasses",
+        ] {
             for verb in ["create", "delete"] {
                 assert!(
                     !role_allows(&role, "storage.k8s.io", r, verb),
                     "unexpected {verb} {r}"
                 );
             }
+        }
+        for verb in [
+            "get",
+            "list",
+            "watch",
+            "delete",
+            "deletecollection",
+            "patch",
+            "update",
+        ] {
+            assert!(
+                role_allows(&role, "storage.k8s.io", "csistoragecapacities", verb),
+                "missing {verb} csistoragecapacities"
+            );
         }
     }
 
@@ -2069,6 +2200,12 @@ mod tests {
             "storage.k8s.io",
             "storageclasses",
             "list"
+        ));
+        assert!(!role_allows(
+            &v4,
+            "storage.k8s.io",
+            "csistoragecapacities",
+            "deletecollection"
         ));
         assert!(!role_allows(&v4, "", "persistentvolumes/status", "update"));
         assert!(role_allows(&v4, "apps", "replicasets/status", "update"));

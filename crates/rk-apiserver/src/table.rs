@@ -786,7 +786,7 @@ fn is_default_storage_class(sc: &StorageClass) -> bool {
 
 /// `getEffectiveDefaultStorageClass`: of the classes carrying the default
 /// annotation, the most recently created one (ties: the smallest name).
-fn effective_default_storage_class(items: &[StorageClass]) -> Option<&str> {
+pub(crate) fn effective_default_storage_class(items: &[StorageClass]) -> Option<&str> {
     let mut best: Option<&StorageClass> = None;
     for sc in items.iter().filter(|sc| is_default_storage_class(sc)) {
         let newer = best.is_none_or(|b| {

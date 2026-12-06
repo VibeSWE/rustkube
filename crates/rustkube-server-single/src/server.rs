@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rk_admission::AdmissionChain;
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
@@ -355,7 +355,7 @@ impl SingleNodeServer {
             }
         };
         let pipeline = Arc::new(
-            new_pipeline(&store, audited_authz)
+            new_pipeline(&store, audited_authz, config.enable_controllers)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer)),
         );
@@ -373,6 +373,7 @@ impl SingleNodeServer {
         let bootstrap_pipeline = Arc::new(new_pipeline(
             &store,
             AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+            config.enable_controllers,
         ));
         bootstrap_pipeline.mark_not_ready();
         let bootstrap_loopback =
@@ -1424,11 +1425,16 @@ fn parse_bootstrap_tokens(
 fn new_pipeline(
     store: &RaftStore,
     authz: impl rk_apiserver::Authorizer + 'static,
+    enable_storage_protection: bool,
 ) -> ApiPipeline<RaftStore> {
+    let mut admission = AdmissionConfig::all();
+    if enable_storage_protection {
+        admission = admission.with_plugin(BuiltinPlugin::StorageObjectInUseProtection, true);
+    }
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,
-            admission: Some(AdmissionChain::default()),
+            admission: Some(AdmissionChain::with_config(admission)),
         })
         .with_authorizer(authz)
 }

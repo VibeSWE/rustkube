@@ -34,7 +34,7 @@ use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
-    ProcSelfMountInfo, VolumeManager, VolumeManagerConfig, VolumeSpec,
+    ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig, VolumeSpec,
 };
 
 /// How long one publish / unpublish waits before the kubelet retries.
@@ -136,6 +136,7 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         mount_flags: v.mount_options.clone(),
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
+        publish_context: v.publish_context.clone(),
         ..CsiVolumeSpec::default()
     })
 }
@@ -361,6 +362,15 @@ impl CsiVolumeHost for NodeCsi {
             self.known().remove(pod_uid);
         }
         self.sweep(pod_uid)
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = self.manager.csi_volumes_in_use().into_iter().collect();
+        let drv = self.driver.name();
+        for p in self.driver.publication_records() {
+            out.insert(UniqueVolumeName::csi(drv, &p.volume_id).as_str().to_owned());
+        }
+        out.into_iter().collect()
     }
 }
 
@@ -657,5 +667,112 @@ mod tests {
             .expect_err("unavailable");
         assert!(e.detail().contains("storage root unusable"), "{e}");
         host.unpublish("uid").expect("nothing to tear down");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn external_csi_receives_publish_context_and_tracks_volumes_in_use_through_unstage() {
+        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "ctx.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts");
+        let reg_dir = plugins_registry_dir(&kubelet);
+
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        driver.require_publish_context("devicePath", "/dev/nvme1n1");
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => {
+                drop(std::fs::remove_dir(path));
+            }
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&reg_dir.join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+
+        let unique = format!("kubernetes.io/csi/{EXT}^ctx-vol-1");
+        let mut publish_context = BTreeMap::new();
+        publish_context.insert("devicePath".to_owned(), "/dev/nvme1n1".to_owned());
+        let plan = vec![VolumePlan {
+            name: "ext".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-ctx".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "ctx-vol-1".to_owned(),
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                publish_context,
+                ..CsiVolume::default()
+            })),
+        }];
+
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        assert!(mgr.volumes_in_use().is_empty());
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-ctx", &plan))
+            .await
+            .expect("setup with required attachmentMetadata publish_context");
+
+        let stages = driver.stage_requests();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(
+            stages
+                .first()
+                .expect("stage request")
+                .publish_context
+                .get("devicePath")
+                .map(String::as_str),
+            Some("/dev/nvme1n1"),
+            "NodeStageVolume received attachmentMetadata in publish_context"
+        );
+        let pubs = driver.publish_requests();
+        assert_eq!(pubs.len(), 1);
+        assert_eq!(
+            pubs.first()
+                .expect("publish request")
+                .publish_context
+                .get("devicePath")
+                .map(String::as_str),
+            Some("/dev/nvme1n1"),
+            "NodePublishVolume received attachmentMetadata in publish_context"
+        );
+        assert_eq!(mgr.volumes_in_use(), vec![unique.clone()]);
+
+        // Delay NodeUnstageVolume: volumes_in_use MUST keep the volume through
+        // unpublish AND unstage until teardown finishes.
+        driver.inject(
+            "NodeUnstageVolume",
+            Fault::Delay(Duration::from_millis(400)),
+        );
+        let m = Arc::clone(&mgr);
+        let teardown = tokio::task::spawn_blocking(move || m.teardown("uid-ctx"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            mgr.volumes_in_use(),
+            vec![unique],
+            "volume stays in volumes_in_use while unstage is still in flight"
+        );
+        teardown.await.expect("join").expect("teardown");
+        assert!(
+            mgr.volumes_in_use().is_empty(),
+            "volume leaves volumes_in_use once unpublish + unstage complete"
+        );
+        csi.shutdown();
     }
 }

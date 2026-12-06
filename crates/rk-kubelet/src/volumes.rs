@@ -31,7 +31,10 @@ use rk_projected::{
     SecretData, SecretProjection, ServiceAccountTokenProjection,
 };
 
-use crate::api::{ConfigMapObj, PvObj, PvcObj, SecretObj, TokenRequestObj, Typed, time_to_system};
+use crate::api::{
+    ConfigMapObj, CsiDriverObj, PvObj, PvcObj, SecretObj, TokenRequestObj, Typed,
+    VolumeAttachmentObj, time_to_system,
+};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{Mount, VolumeHandle};
@@ -86,6 +89,9 @@ pub struct CsiVolume {
     pub access_modes: Vec<String>,
     /// PV `spec.mountOptions`.
     pub mount_options: Vec<String>,
+    /// `VolumeAttachment.status.attachmentMetadata` passed as CSI
+    /// `publish_context` into `NodeStageVolume` and `NodePublishVolume`.
+    pub publish_context: BTreeMap<String, String>,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -119,6 +125,12 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the pod's volume directory is kept and the
     /// teardown retried.
     fn unpublish(&self, pod_uid: &str) -> Result<()>;
+    /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`)
+    /// currently mounted, staged, or being torn down on this node, to publish
+    /// in `Node.status.volumesInUse`.
+    fn volumes_in_use(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// One planned volume.
@@ -170,6 +182,12 @@ pub trait VolumeManager: Send + Sync + 'static {
         _content: &[u8],
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
         Ok(None)
+    }
+    /// Unique volume names (`kubernetes.io/csi/<driver>^<handle>`) currently
+    /// active (mounted, staged, or mid-teardown) on this node, published in
+    /// `Node.status.volumesInUse`.
+    fn volumes_in_use(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -236,12 +254,15 @@ fn claim_names(pod: &v1::Pod) -> BTreeSet<String> {
         .collect()
 }
 
-/// PVC → bound PV → `spec.csi`.
+/// PVC → bound PV → `spec.csi` (+ `VolumeAttachment.status.attachmentMetadata`
+/// when `CSIDriver.spec.attachRequired` is true, default true when unset or
+/// missing).
 async fn resolve_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     ns: &str,
     claim: &str,
+    node_name: &str,
 ) -> Result<ClaimSource> {
     let pvc = match client
         .get_typed::<PvcObj>(
@@ -284,7 +305,80 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
-    Ok(claim_source(&pv_name, &pv))
+    let csi = match claim_source(&pv_name, &pv) {
+        ClaimSource::Csi(c) => c,
+        other => return Ok(other),
+    };
+    resolve_csi_attachment(client, ctx, csi, node_name).await
+}
+
+/// Checks `CSIDriver.spec.attachRequired` (default `true` when unset or
+/// missing) and, when true, waits for the matching `VolumeAttachment`
+/// (`status.attached == true`) and copies `status.attachmentMetadata` into
+/// `csi.publish_context`.
+async fn resolve_csi_attachment<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    mut csi: CsiVolume,
+    node_name: &str,
+) -> Result<ClaimSource> {
+    let driver = match client
+        .get_typed::<CsiDriverObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            &csi.driver,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(d) => Some(d.0),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(Error::api("get csidriver", e)),
+    };
+    if !rk_volume_binding::attach_required(driver.as_ref()) {
+        return Ok(ClaimSource::Csi(csi));
+    }
+    if node_name.is_empty() {
+        return Ok(ClaimSource::Pending(format!(
+            "persistentvolume {} ({}): pod has no nodeName yet for VolumeAttachment lookup",
+            csi.pv_name, csi.driver
+        )));
+    }
+    let va_name =
+        rk_volume_binding::volume_attachment_name(&csi.volume_handle, &csi.driver, node_name);
+    let va = match client
+        .get_typed::<VolumeAttachmentObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            &va_name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(va) => va,
+        Err(e) if e.is_not_found() => {
+            return Ok(ClaimSource::Pending(format!(
+                "volumeattachment {va_name} for persistentvolume {} not found yet",
+                csi.pv_name
+            )));
+        }
+        Err(e) => return Err(Error::api("get volumeattachment", e)),
+    };
+    if !va.0.status.attached {
+        let detail =
+            va.0.status
+                .attach_error
+                .as_deref()
+                .map_or_else(String::new, |err| format!(": {}", err.message));
+        return Ok(ClaimSource::Pending(format!(
+            "volumeattachment {va_name} for persistentvolume {} is not attached yet{detail}",
+            csi.pv_name
+        )));
+    }
+    if let Some(meta) = va.0.status.attachment_metadata {
+        csi.publish_context = meta;
+    }
+    Ok(ClaimSource::Csi(csi))
 }
 
 /// Why the PVC `ns/claim` cannot be used yet (`None`: it is `Bound` to a
@@ -367,6 +461,7 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             volume_attributes: csi.volume_attributes.clone().unwrap_or_default(),
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
+            publish_context: BTreeMap::new(),
         }),
         None => ClaimSource::Unsupported(format!(
             "persistentvolume {pv_name} is not a CSI volume (only CSI PVs are supported)"
@@ -536,7 +631,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         }
     }
     for claim in claim_names(pod) {
-        let resolved = resolve_claim(client, ctx, ns, &claim).await?;
+        let resolved = resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name).await?;
         out.claims.insert(claim, resolved);
     }
     let sa = if pod.spec.service_account_name.is_empty() {
@@ -1618,6 +1713,12 @@ impl VolumeManager for HostVolumeManager {
             host.unpublish(pod_uid)?;
         }
         self.teardown_counted(pod_uid).map(|_| ())
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        self.csi
+            .as_ref()
+            .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
     }
 
     /// Pod UIDs with a volume directory. Only a missing pods directory is

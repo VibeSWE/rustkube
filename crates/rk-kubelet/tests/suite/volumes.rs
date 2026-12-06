@@ -718,3 +718,171 @@ fn pod_file_write_never_follows_planted_symlinks_and_keeps_unchanged_inode() {
     assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[tokio::test]
+async fn csi_claim_waits_for_volume_attachment_and_forwards_attachment_metadata() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus,
+    };
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+    let driver = "attacher.csi.example.com";
+    let handle = "vol-meta-1";
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.namespace = "default".to_owned();
+    pvc.metadata.name = "data".to_owned();
+    pvc.spec.volume_name = "pv-1".to_owned();
+    let mut pvc = api.create(&pvc).expect("create pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = api.force_update_status(&pvc).expect("bind pvc");
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-1".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv).expect("create pv");
+
+    let mut p = pod("app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+
+    // Missing CSIDriver defaults attachRequired=true: missing VolumeAttachment => Pending.
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch missing va");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // VolumeAttachment present but attached=false => still Pending.
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, "n1");
+    let va = VolumeAttachment {
+        metadata: rk_api_meta::ObjectMeta {
+            name: va_name,
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: VolumeAttachmentSpec {
+            attacher: driver.to_owned(),
+            node_name: "n1".to_owned(),
+            source: VolumeAttachmentSource {
+                persistent_volume_name: Some("pv-1".to_owned()),
+                inline_volume_spec: None,
+            },
+        },
+        status: VolumeAttachmentStatus::default(),
+        ..VolumeAttachment::default()
+    };
+    let mut va = api.create(&va).expect("create va");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch unattached va");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Once external attacher marks attached=true with attachmentMetadata,
+    // kubelet resolves the CSI volume with publish_context populated.
+    va.status.attached = true;
+    va.status.attachment_metadata = Some(BTreeMap::from([
+        ("devicePath".to_owned(), "/dev/vdb".to_owned()),
+        ("lun".to_owned(), "7".to_owned()),
+    ]));
+    api.force_update_status(&va).expect("attach va");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch attached va");
+    let csi = match src.claims.get("data") {
+        Some(ClaimSource::Csi(csi)) => Some(csi),
+        _ => None,
+    }
+    .expect("Csi with publish_context");
+    assert_eq!(
+        csi.publish_context.get("devicePath").map(String::as_str),
+        Some("/dev/vdb")
+    );
+    assert_eq!(
+        csi.publish_context.get("lun").map(String::as_str),
+        Some("7")
+    );
+
+    // CSIDriver with attachRequired=false bypasses VolumeAttachment lookup.
+    let no_attach_driver = "local.csi.example.com";
+    api.create(&CSIDriver {
+        metadata: rk_api_meta::ObjectMeta {
+            name: no_attach_driver.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    })
+    .expect("create csidriver");
+    let mut pv2 = v1::PersistentVolume::default();
+    pv2.metadata.name = "pv-2".to_owned();
+    pv2.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    let mut pvc2 = v1::PersistentVolumeClaim::default();
+    pvc2.metadata.namespace = "default".to_owned();
+    pvc2.metadata.name = "local-data".to_owned();
+    pvc2.spec.volume_name = "pv-2".to_owned();
+    let mut pvc2 = api.create(&pvc2).expect("create pvc2");
+    pvc2.status.phase = "Bound".to_owned();
+    let pvc2 = api.force_update_status(&pvc2).expect("bind pvc2");
+    pv2.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "local-data".to_owned(),
+        uid: pvc2.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv2.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: no_attach_driver.to_owned(),
+        volume_handle: "local-h".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv2).expect("create pv2");
+    let mut p2 = pod("local-app", vec![container("c")]);
+    p2.spec.node_name = "n1".to_owned();
+    p2.spec.volumes = vec![vol(
+        "local",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "local-data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    let src2 = fetch_volume_sources(&api, &ctx, &p2, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch no-attach csi");
+    assert!(matches!(
+        src2.claims.get("local-data"),
+        Some(ClaimSource::Csi(c)) if c.publish_context.is_empty()
+    ));
+}

@@ -19,11 +19,13 @@ rk-api-authentication.workspace = true
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
+rk-api-storage.workspace = true
 rk-client-api.workspace = true
 rk-cni.workspace = true
 rk-informer.workspace = true
 rk-mount.workspace = true
 rk-projected.workspace = true
+rk-volume-binding.workspace = true
 rk-wire.workspace = true
 rustkube-oci.workspace = true
 # HTTPS probes (upstream skips certificate verification) and gRPC health probes.

@@ -233,6 +233,11 @@ def volumes_attached(node: dict[str, Any] | None) -> list[str]:
     return [str(v.get("name")) for v in (((node or {}).get("status") or {}).get("volumesAttached") or [])]
 
 
+def node_dropped_attached_volume(node: dict[str, Any] | None, unique: str) -> bool:
+    """Requires a live Node GET (never passes when the Node disappeared)."""
+    return node is not None and unique not in volumes_attached(node)
+
+
 def wait_until(desc: str, timeout_s: float, fn: Callable[[], Any], interval_s: float = 0.25,
                clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Any:
     """Polls `fn` until it returns a truthy value (returned); on timeout
@@ -320,6 +325,9 @@ class Kubectl:
 
     def create(self, *objs: dict[str, Any]) -> None:
         self.ok("create", "-f", "-", stdin=json.dumps(as_list(*objs)))
+
+    def create_json(self, obj: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(self.ok("create", "-f", "-", "-o", "json", stdin=json.dumps(obj)))
 
     def get(self, kind: str, name: str, namespaced: bool = False) -> dict[str, Any] | None:
         """The object as JSON, `None` when it does not exist."""
@@ -423,10 +431,16 @@ class Gate:
         return self.k.get("pv", name)
 
     def immediate(self) -> dict[str, Any]:
-        self.k.create(
-            storage_class("rk-gate-immediate", "Immediate"),
-            local_pv("rk-gate-pv-imm", "rk-gate-immediate", "1Gi", "/tmp/rk-gate-pv-imm"),
-            pvc("rk-gate-pvc-imm", "rk-gate-immediate", "1Gi"),
+        self.k.create(storage_class("rk-gate-immediate", "Immediate"))
+        created_pv = self.k.create_json(local_pv("rk-gate-pv-imm", "rk-gate-immediate", "1Gi", "/tmp/rk-gate-pv-imm"))
+        created_pvc = self.k.create_json(pvc("rk-gate-pvc-imm", "rk-gate-immediate", "1Gi"))
+        check(
+            PV_PROTECTION in finalizers(created_pv),
+            f"pv-protection missing from PV CREATE response: {finalizers(created_pv)!r}",
+        )
+        check(
+            PVC_PROTECTION in finalizers(created_pvc),
+            f"pvc-protection missing from PVC CREATE response: {finalizers(created_pvc)!r}",
         )
         c = self.wait("pvc rk-gate-pvc-imm Bound", lambda: (x := self.claim("rk-gate-pvc-imm")) and phase(x) == "Bound" and x)
         v = self.wait("pv rk-gate-pv-imm Bound", lambda: (x := self.volume("rk-gate-pv-imm")) and phase(x) == "Bound" and x)
@@ -436,11 +450,12 @@ class Gate:
             (ref.get("namespace"), ref.get("name"), ref.get("uid")) == (NAMESPACE, "rk-gate-pvc-imm", c["metadata"]["uid"]),
             f"PV claimRef {ref!r} does not name the claim's UID {c['metadata']['uid']}",
         )
-        c = self.wait("pvc-protection finalizer on rk-gate-pvc-imm", lambda: (x := self.claim("rk-gate-pvc-imm")) and PVC_PROTECTION in finalizers(x) and x)
-        v = self.wait("pv-protection finalizer on rk-gate-pv-imm", lambda: (x := self.volume("rk-gate-pv-imm")) and PV_PROTECTION in finalizers(x) and x)
+        check(PVC_PROTECTION in finalizers(c), f"pvc-protection dropped from rk-gate-pvc-imm: {finalizers(c)!r}")
+        check(PV_PROTECTION in finalizers(v), f"pv-protection dropped from rk-gate-pv-imm: {finalizers(v)!r}")
         return {
             "pvc_phase": phase(c), "pv_phase": phase(v), "volume_name": c["spec"]["volumeName"],
             "claim_ref_uid_matches": True, "pvc_finalizers": finalizers(c), "pv_finalizers": finalizers(v),
+            "pvc_create_finalizers": finalizers(created_pvc), "pv_create_finalizers": finalizers(created_pv),
             "pvc_capacity": (c.get("status") or {}).get("capacity"),
         }  # fmt: skip
 
@@ -542,7 +557,10 @@ class Gate:
         node = self.wait(f"node volumesAttached lists {unique}", lambda: (x := self.k.get("node", NODE_NAME)) and unique in volumes_attached(x) and x)
         self.k.ok("delete", "pod", "rk-gate-csi-consumer", "-n", NAMESPACE, "--wait=true", "--timeout=60s")
         self.wait(f"volumeattachment {va_name} deleted (detach)", lambda: self.k.get("volumeattachment", va_name) is None)
-        self.wait(f"node volumesAttached drops {unique}", lambda: unique not in volumes_attached(self.k.get("node", NODE_NAME)))
+        self.wait(
+            f"node volumesAttached drops {unique}",
+            lambda: node_dropped_attached_volume(self.k.get("node", NODE_NAME), unique),
+        )
         return {
             "volume_attachment": va_name, "attacher": spec.get("attacher"), "node": spec.get("nodeName"),
             "persistent_volume": (spec.get("source") or {}).get("persistentVolumeName"),
@@ -595,6 +613,14 @@ def run_gate(args: argparse.Namespace) -> int:
     check(client_version == KUBECTL_VERSION, f"kubectl client {client_version!r} is not the pinned {KUBECTL_VERSION}")
     report["kubectl_version"] = client_version
     rc = 1
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise GateError(f"interrupted by signal {signum}")
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        prev_handlers[sig] = signal.getsignal(sig)
+        signal.signal(sig, _on_signal)
     try:
         server.start()
         report["server_argv"] = server.argv[1:]
@@ -621,6 +647,8 @@ def run_gate(args: argparse.Namespace) -> int:
         log(f"FAIL: {e}")
         log("server log tail:\n" + server.tail())
     finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
         exit_code = server.stop()
         report["server_exit_code"] = exit_code
         if rc == 0 and exit_code != 0:
@@ -701,6 +729,9 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(annotations(obj)[ANN_SELECTED_NODE], "n")
         self.assertTrue(is_terminating(obj))
         self.assertEqual(volumes_attached(obj), ["a"])
+        self.assertFalse(node_dropped_attached_volume(None, "a"))
+        self.assertFalse(node_dropped_attached_volume(obj, "a"))
+        self.assertTrue(node_dropped_attached_volume(obj, "b"))
         for empty in (None, {}):
             self.assertEqual((finalizers(empty), phase(empty), annotations(empty), is_terminating(empty), volumes_attached(empty)),
                              ([], "", {}, False, []))

@@ -8,14 +8,10 @@
 //! defaults (`SELinuxMountReadWriteOncePod`, `MutableCSINodeAllocatableCount`
 //! and `CSIServiceAccountTokenSecrets` GA, `VolumeLimitScaling` beta-on,
 //! `CSIVolumeHealth` alpha-off).
-//!
-//! One upstream rule is not ported: `spec.source.inlineVolumeSpec` of a
-//! VolumeAttachment is not run through `ValidatePersistentVolumeSpec`
-//! (`rk_api_core` has no PersistentVolume spec validator yet).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rk_api_core::core_v1::TopologySelectorTerm;
+use rk_api_core::core_v1::{PersistentVolumeSpec, TopologySelectorTerm};
 use rk_api_meta::Quantity;
 use rk_api_meta::generated::meta_v1::LabelSelector;
 
@@ -34,6 +30,13 @@ const MAX_VOLUME_ERROR_MESSAGE_SIZE: usize = 1024;
 const CSI_NODE_ID_MAX_LENGTH: usize = 256;
 const MAX_STORAGE_HEALTH_CONDITIONS: usize = 16;
 const CSI_DRIVER_NAME_MAX_LENGTH: usize = 63;
+const MAX_TOPOLOGY_VALIDATION_ERRORS: usize = 256;
+const SUPPORTED_ACCESS_MODES: &[&str] = &[
+    "ReadWriteOnce",
+    "ReadOnlyMany",
+    "ReadWriteMany",
+    "ReadWriteOncePod",
+];
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
@@ -179,22 +182,31 @@ fn validate_topology_selector_term(
 }
 
 /// `validateAllowedTopologies`: every term valid and no two terms equal.
-/// Upstream pre-sizes its "seen" slice with one `nil` map per term, so a
-/// term without expressions is reported as a duplicate of each of them.
+/// Uses a deduplicated `BTreeSet` and bounds error accumulation to prevent
+/// quadratic memory/CPU blowups on adversarial inputs (e.g. hundreds of
+/// repeated empty terms).
 fn validate_allowed_topologies(terms: &[TopologySelectorTerm], path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
-    let mut seen: Vec<BTreeMap<String, BTreeSet<String>>> = vec![BTreeMap::new(); terms.len()];
+    let mut seen: BTreeSet<BTreeMap<String, BTreeSet<String>>> = BTreeSet::new();
     for (i, term) in terms.iter().enumerate() {
         let ip = path.index(i);
         let (expr_map, term_errs) = validate_topology_selector_term(term, &ip);
-        errs.append(term_errs);
-        for _ in seen.iter().filter(|t| **t == expr_map) {
-            errs.push(FieldError::duplicate(
-                &ip.child("matchLabelExpressions"),
-                "",
-            ));
+        for e in term_errs {
+            if errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS {
+                errs.push(e);
+            }
         }
-        seen.push(expr_map);
+        if expr_map.is_empty() || !seen.insert(expr_map) {
+            if errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS {
+                errs.push(FieldError::duplicate(
+                    &ip.child("matchLabelExpressions"),
+                    "",
+                ));
+            }
+        }
+        if errs.len() >= MAX_TOPOLOGY_VALIDATION_ERRORS {
+            break;
+        }
     }
     errs
 }
@@ -282,6 +294,49 @@ pub fn validate_storage_class_update(new: &StorageClass, old: &StorageClass) -> 
 // VolumeAttachment.
 // ---------------------------------------------------------------------------
 
+/// Validates `VolumeAttachment.spec.source.inlineVolumeSpec`: requires
+/// supported `accessModes` and a valid CSI volume source (`csi.driver` +
+/// `csi.volumeHandle`).
+fn validate_inline_volume_spec(spec: &PersistentVolumeSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let modes_path = path.child("accessModes");
+    if spec.access_modes.is_empty() {
+        errs.push(FieldError::required(
+            &modes_path,
+            "must specify at least one access mode",
+        ));
+    } else {
+        for (i, mode) in spec.access_modes.iter().enumerate() {
+            if !SUPPORTED_ACCESS_MODES.contains(&mode.as_str()) {
+                errs.push(FieldError::not_supported(
+                    &modes_path.index(i),
+                    mode,
+                    SUPPORTED_ACCESS_MODES,
+                ));
+            }
+        }
+    }
+    let csi_path = path.child("csi");
+    match spec.persistent_volume_source.csi.as_deref() {
+        None => {
+            errs.push(FieldError::required(
+                &csi_path,
+                "must specify a CSI volume source",
+            ));
+        }
+        Some(csi) => {
+            errs.append(validate_csi_driver_name(
+                &csi.driver,
+                &csi_path.child("driver"),
+            ));
+            if csi.volume_handle.is_empty() {
+                errs.push(FieldError::required(&csi_path.child("volumeHandle"), ""));
+            }
+        }
+    }
+    errs
+}
+
 /// `validateVolumeAttachmentSource`.
 fn validate_volume_attachment_source(src: &VolumeAttachmentSource, path: &FieldPath) -> ErrorList {
     const EXACTLY_ONE: &str =
@@ -297,7 +352,10 @@ fn validate_volume_attachment_source(src: &VolumeAttachmentSource, path: &FieldP
             "must specify non empty persistentVolumeName",
         )
         .into(),
-        _ => ErrorList::new(),
+        (Some(inline), None) => {
+            validate_inline_volume_spec(inline, &path.child("inlineVolumeSpec"))
+        }
+        (None, Some(_)) => ErrorList::new(),
     }
 }
 
@@ -882,6 +940,26 @@ mod tests {
     }
 
     #[test]
+    fn storage_class_repeated_empty_topologies_are_linear_and_bounded() {
+        let mut c = sc("many-empty");
+        c.allowed_topologies = vec![TopologySelectorTerm::default(); 1000];
+        let start = std::time::Instant::now();
+        let errs = validate_storage_class(&c);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "topology validation took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(!errs.is_empty(), "empty topology terms must be rejected");
+        assert!(
+            errs.len() <= MAX_TOPOLOGY_VALIDATION_ERRORS,
+            "error count {} exceeded bound {}",
+            errs.len(),
+            MAX_TOPOLOGY_VALIDATION_ERRORS
+        );
+    }
+
+    #[test]
     fn storage_class_update_keeps_fields_immutable() {
         let old = sc("fast");
         let mut new = old.clone();
@@ -945,6 +1023,34 @@ mod tests {
             [
                 "status.attachError.errorCode: Invalid value: -1: must be between 0 and 2147483647, inclusive"
             ]
+        );
+
+        // Empty inlineVolumeSpec must be rejected (requires accessModes + CSI source).
+        let mut empty_inline = va("inline-empty");
+        empty_inline.spec.source.persistent_volume_name = None;
+        empty_inline.spec.source.inline_volume_spec = Some(Box::default());
+        let errs = validate_volume_attachment(&empty_inline);
+        assert!(errs.contains(
+            FieldErrorType::Required,
+            "spec.source.inlineVolumeSpec.accessModes"
+        ));
+        assert!(errs.contains(FieldErrorType::Required, "spec.source.inlineVolumeSpec.csi"));
+
+        // Valid CSI inlineVolumeSpec passes validation.
+        let mut good_inline = va("inline-ok");
+        good_inline.spec.source.persistent_volume_name = None;
+        let mut pv_spec = PersistentVolumeSpec::default();
+        pv_spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv_spec.persistent_volume_source.csi =
+            Some(Box::new(rk_api_core::core_v1::CSIPersistentVolumeSource {
+                driver: "csi.example.com".to_owned(),
+                volume_handle: "vol-inline-1".to_owned(),
+                ..rk_api_core::core_v1::CSIPersistentVolumeSource::default()
+            }));
+        good_inline.spec.source.inline_volume_spec = Some(Box::new(pv_spec));
+        assert_eq!(
+            bodies(&validate_volume_attachment(&good_inline)),
+            Vec::<String>::new()
         );
     }
 

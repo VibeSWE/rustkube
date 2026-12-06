@@ -48,9 +48,10 @@ use rk_volume_binding::{
     BINDING_WAIT_FOR_FIRST_CONSUMER, CLAIM_BOUND, CLAIM_LOST, CLAIM_PENDING,
     NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
     VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
-    bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
-    find_best_match_for_claim, has_annotation, is_delay_binding_mode, is_volume_bound_to_claim,
-    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
+    bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_needs_default_storage_class,
+    claim_request_nanos, effective_default_storage_class, find_best_match_for_claim,
+    has_annotation, is_delay_binding_mode, is_volume_bound_to_claim, pv_capacity_nanos, pv_class,
+    remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
 use super::{ClassObj, PvObj, PvcObj};
@@ -235,11 +236,58 @@ where
         first_err.map_or(Ok(ReconcileAction::Done), Err)
     }
 
+    /// The cluster's effective default `StorageClass` name, if one exists.
+    fn default_class_name(&self) -> Option<String> {
+        let classes = self.classes.list_all();
+        effective_default_storage_class(classes.iter().map(|c| &c.0))
+            .map(|c| c.metadata.name.clone())
+    }
+
+    /// Retroactively assigns the cluster default `StorageClass` to an unbound
+    /// claim whose `spec.storageClassName` is `None` and which carries no
+    /// legacy `volume.beta.kubernetes.io/storage-class` annotation (upstream
+    /// `RetroactiveDefaultStorageClass`, GA). Explicit `Some("")` opt-out is
+    /// never modified.
+    async fn assign_default_storage_class(
+        &self,
+        pvc: &PersistentVolumeClaim,
+    ) -> Result<Option<PersistentVolumeClaim>, ControllerError> {
+        if !pvc.spec.volume_name.is_empty()
+            || pvc.metadata.deletion_timestamp.is_some()
+            || !claim_needs_default_storage_class(pvc)
+        {
+            return Ok(None);
+        }
+        let Some(default_name) = self.default_class_name() else {
+            return Ok(None);
+        };
+        let mut updated = pvc.clone();
+        updated.spec.storage_class_name = Some(default_name);
+        let written = self
+            .ctx
+            .sink
+            .update_typed(
+                &self.ctx.request,
+                &Kube::new(updated),
+                &UpdateOptions::default(),
+            )
+            .await?;
+        Ok(Some(written.0))
+    }
+
     /// `syncUnboundClaim`.
     async fn sync_unbound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
+        let owned;
+        let pvc = match self.assign_default_storage_class(pvc).await? {
+            Some(updated) => {
+                owned = updated;
+                &owned
+            }
+            None => pvc,
+        };
         if pvc.spec.volume_name.is_empty() {
             let (class, mode) = self.class_of(pvc);
             if mode == ClassMode::Unknown {

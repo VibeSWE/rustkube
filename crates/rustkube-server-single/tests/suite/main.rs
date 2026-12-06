@@ -7218,7 +7218,7 @@ async fn controllers_storage_v4_controller_manager_role_gains_storage_custom_rol
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
         MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
-        controller_manager_cluster_role_v4,
+        controller_manager_cluster_role_r1, controller_manager_cluster_role_v4,
     };
     let grants_attach = |rules: &Option<Vec<PolicyRule>>| {
         rules.iter().flatten().any(|r| {
@@ -7228,6 +7228,7 @@ async fn controllers_storage_v4_controller_manager_role_gains_storage_custom_rol
         })
     };
     let v4 = controller_manager_cluster_role_v4();
+    let r1 = controller_manager_cluster_role_r1();
     let current = controller_manager_cluster_role();
     assert!(!grants_attach(&v4.rules), "the frozen v4 role");
     assert!(grants_attach(&current.rules), "the current role");
@@ -7258,6 +7259,11 @@ async fn controllers_storage_v4_controller_manager_role_gains_storage_custom_rol
             Some(custom_rules.clone()),
             Some(custom_rules.clone()),
             "customised role",
+        ),
+        (
+            r1.rules.clone(),
+            r1.rules.clone(),
+            "deliberate R1 rules under v4 marker",
         ),
     ] {
         let dir = TempDir::new().unwrap();
