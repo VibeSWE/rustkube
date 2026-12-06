@@ -1237,11 +1237,15 @@ async fn run_event_recorder<S: WriteSink>(
             () = stop.cancelled() => return,
             maybe_ev = rx.recv() => {
                 let Some(rec) = maybe_ev else { return; };
-                if spam_filter.filter(&rec.event.0, clock.now_monotonic()) {
+                let req = rec.request.as_ref().unwrap_or(&request);
+                // Upstream `client-go/tools/record/events_cache.go:514-518`:
+                // aggregate and observe/count the event BEFORE checking the
+                // spam filter so suppressed observations still advance the
+                // cached count when tokens later refill.
+                let mut correlated = correlator.correlate(rec.event.0);
+                if spam_filter.filter(&correlated.event, clock.now_monotonic()) {
                     continue;
                 }
-                let req = rec.request.as_ref().unwrap_or(&request);
-                let mut correlated = correlator.correlate(rec.event.0);
                 let saved = if let Some(patch_bytes) = correlated.patch {
                     let ns = NamespaceScope::namespaced(correlated.event.metadata.namespace.clone());
                     let name = correlated.event.metadata.name.clone();
