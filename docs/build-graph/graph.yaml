@@ -2172,10 +2172,9 @@
   - rk-mvcc-cacher
   - rustkube-server-single
   soft_after: []
-  deliverable: Background periodic time- and retention-window MVCC compaction wired into rustkube-server-single so long-running control planes
-    keep bounded MVCC history and the 30-day shadow soak cannot OOM.
+  deliverable: Background periodic time- and retention-window MVCC compaction wired into both single-voter (`RaftStore`) and 3-voter HA (`HaRaftStore`) servers so long-running control planes keep bounded MVCC history and the 30-day shadow soak cannot OOM.
   exit_criteria:
-  - periodic compaction loop advances compact revision per configured interval and retention window without breaking active watch windows
+  - periodic compaction loop advances compact revision per configured interval and retention window on both single-voter and HA servers without breaking active watch windows
   - watches older than the compacted revision return HTTP 410 Gone with Kubernetes Status semantics
   - sustained write soak test confirms bounded MVCC history/memory growth
   effort: S
@@ -2192,17 +2191,19 @@
   depends_on:
   - rustkube-server-single
   - rk-raft-store-ha
+  - rk-mvcc-periodic-compaction
   - rk-crypto-kms
   - rk-crd
   - rk-controller-runtime
   - rk-controllers-core
   soft_after: []
-  deliverable: 3-voter HA RustKube control plane (`rustkube server --disable-agent`) wiring HaRaftStore, rk-crypto-kms encryption at rest,
+  deliverable: 3-voter HA RustKube control plane (`rustkube server --disable-agent`) wiring HaRaftStore, periodic MVCC compaction, rk-crypto-kms encryption at rest,
     ApiPipeline::with_crds(), Lease-fenced controllers/scheduler, and a repeatable 3-voter release gate.
   exit_criteria:
   - 3-voter `rustkube server --disable-agent` elects a leader, replicates writes with rk-crypto-kms at rest, and serves CRDs via with_crds()
   - scheduler and controllers fence leadership via coordination.k8s.io/v1 Leases with zero dual-leader writes
   - repeatable 3-voter release gate passes leader kill/failover with zero lost acknowledged writes
+  - 3-voter release test drives writes through HaRaftStore, observes the periodic compaction floor advance, and verifies an expired watch returns HTTP 410 Gone after leader failover
   effort: L
   dogfood: cloud-sandbox
   proposed_by:
@@ -2670,9 +2671,9 @@
   deliverable: Retain terminated-pod container logs on disk until pod GC and add NodeLogBackend disk fallback so pods/log serves completed
     and restarted container logs (~+89 conformance tests).
   exit_criteria:
-  - terminated pod container logs remain readable via kubelet /containerLogs and NodeLogBackend disk fallback until pod deletion/GC
-  - previous=true returns logs from the prior terminated container instance across restarts
-  - unit and integration tests cover terminated-pod log retention and disk fallback
+  - '`kubectl logs` through the shipped release API server (`pods/log`) returns logs from a completed pod until pod deletion/GC'
+  - '`kubectl logs --previous` through the shipped release API server returns logs from the prior terminated container instance across restarts'
+  - unit and integration tests cover terminated-pod log retention, kubelet `/containerLogs`, and confined `NodeLogBackend` disk fallback
   effort: M
   dogfood: cloud-sandbox
   proposed_by:
@@ -2716,10 +2717,10 @@
   - rk-api-groups-rest
   - rk-volume-manager
   soft_after: []
-  deliverable: Wire ClusterTrustBundle with projected clusterTrustBundle/podCertificate volumes, RuntimeClass admission, managed /etc/hosts
-    with hostAliases, hostNetwork and hostPath support in rustkube-rt, and accurate init-container status reporting.
+  deliverable: Wire ClusterTrustBundle trust-anchor projection (`clusterTrustBundle`), PodCertificateRequest-issued pod key/cert chain projection (`podCertificate`), RuntimeClass admission, managed /etc/hosts with hostAliases, hostNetwork and hostPath support in rustkube-rt, and accurate init-container status reporting.
   exit_criteria:
-  - ClusterTrustBundle objects project cleanly into pods via clusterTrustBundle and podCertificate volume sources
+  - '`clusterTrustBundle` projected volume sources mount trust-anchor PEM bundles from `ClusterTrustBundle` objects into pods'
+  - '`podCertificate` projected volume sources generate a pod private key and mount the certificate chain issued through `PodCertificateRequest` (with `MaxExpirationSeconds` and `UserAnnotations` handling), verified end-to-end with an mTLS test combining `clusterTrustBundle` and `podCertificate`'
   - RuntimeClass admission validates runtimeClassName and applies configured scheduling/overhead defaults
   - pods get managed /etc/hosts with hostAliases, rustkube-rt supports hostNetwork and hostPath, and PodStatus.initContainerStatuses reflects
     waiting/running/terminated transitions
