@@ -829,32 +829,8 @@ pub fn check_metadata_with_hot_crates(
                 check_workspace_dep(root_name, root_tier, dep_name, path, &mut violations);
             }
 
-            // Rule 6: opt-in backends stay out of every default build.
-            if is_opt_in_backend_crate(dep_name)
-                && dep_name != root_name
-                && root_tier != CrateTier::TestTooling
-            {
-                violations.push(Violation {
-                    rule: RuleId::OptInBackendLinkedByDefault,
-                    crate_name: root_name.to_owned(),
-                    message: format!(
-                        "opt-in backend `{dep_name}` must not be linked by default; gate the dependency of `{root_name}` behind a non-default Cargo feature"
-                    ),
-                    path: path.clone(),
-                });
-            }
-
-            // Rule 3: Tier-0 zero-async-runtime purity.
-            if root_tier == CrateTier::Tier0 && TIER0_BANNED_ASYNC_RUNTIMES.contains(&dep_name) {
-                violations.push(Violation {
-                    rule: RuleId::Tier0AsyncRuntime,
-                    crate_name: root_name.to_owned(),
-                    message: format!(
-                        "Tier-0 crate `{root_name}` must not depend on async runtime `{dep_name}`"
-                    ),
-                    path: path.clone(),
-                });
-            }
+            check_opt_in_backend_dep(root_name, root_tier, dep_name, path, &mut violations);
+            check_tier0_async_dep(root_name, root_tier, dep_name, path, &mut violations);
 
             // Rule 4: Storage isolation (`rk-store-*`, `rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`).
             if is_store_crate(dep_name) && !is_allowed_store_edge(root_name, dep_name) {
@@ -956,6 +932,49 @@ fn check_hot_crate_boundaries(
                 path: path.clone(),
             });
         }
+    }
+}
+
+/// Rule 6: opt-in backends stay out of every default build.
+fn check_opt_in_backend_dep(
+    root_name: &str,
+    root_tier: CrateTier,
+    dep_name: &str,
+    path: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    if is_opt_in_backend_crate(dep_name)
+        && dep_name != root_name
+        && root_tier != CrateTier::TestTooling
+    {
+        violations.push(Violation {
+            rule: RuleId::OptInBackendLinkedByDefault,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "opt-in backend `{dep_name}` must not be linked by default; gate the dependency of `{root_name}` behind a non-default Cargo feature"
+            ),
+            path: path.to_vec(),
+        });
+    }
+}
+
+/// Rule 3: Tier-0 zero-async-runtime purity.
+fn check_tier0_async_dep(
+    root_name: &str,
+    root_tier: CrateTier,
+    dep_name: &str,
+    path: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    if root_tier == CrateTier::Tier0 && TIER0_BANNED_ASYNC_RUNTIMES.contains(&dep_name) {
+        violations.push(Violation {
+            rule: RuleId::Tier0AsyncRuntime,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "Tier-0 crate `{root_name}` must not depend on async runtime `{dep_name}`"
+            ),
+            path: path.to_vec(),
+        });
     }
 }
 

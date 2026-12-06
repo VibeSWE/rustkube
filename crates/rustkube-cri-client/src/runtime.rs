@@ -1682,6 +1682,8 @@ impl CriPodRuntime {
             mounts,
             labels,
             log_path,
+            stdin: cfg.stdin,
+            stdin_once: cfg.stdin_once,
             tty: cfg.tty,
             linux: Some(LinuxContainerConfig {
                 resources: Some(linux_resources(&cfg.resources)),

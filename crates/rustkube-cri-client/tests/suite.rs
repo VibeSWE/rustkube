@@ -1018,6 +1018,8 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             pids_max: 64,
         },
         log_path: log_path.to_string_lossy().into_owned(),
+        stdin: false,
+        stdin_once: false,
         tty: false,
     }
 }
