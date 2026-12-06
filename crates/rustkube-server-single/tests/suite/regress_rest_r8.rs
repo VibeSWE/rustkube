@@ -730,7 +730,10 @@ async fn r8_controller_manager_apiservice_writes_are_gc_metadata_only() {
             &ctx,
             &CollectionRef::cluster(apiservices()),
             EncodedBody::new(ContentFormat::Json, serde_json::to_vec(&created).unwrap()),
-            &CreateOptions::default(),
+            &CreateOptions {
+                field_manager: "r8-admin".to_owned(),
+                ..CreateOptions::default()
+            },
         )
         .await
         .unwrap();
@@ -796,6 +799,65 @@ async fn r8_controller_manager_apiservice_writes_are_gc_metadata_only() {
             "{after}"
         );
     }
+
+    // (c) Astra R9 P1 #2: a change of ONLY `metadata.managedFields` (no
+    // spec / label change for the non-GC check to catch) is `403` by the
+    // GC-only writer's ownership guard, by `patch` and by `update`.
+    let fields = before["metadata"]["managedFields"].clone();
+    assert!(
+        fields.as_array().is_some_and(|f| !f.is_empty()),
+        "the admin create must have tracked managedFields: {before}"
+    );
+    for (what, managed) in [
+        ("managedFields reset", json!([])),
+        (
+            "managedFields overwrite",
+            json!([{
+                "manager": "mallory",
+                "operation": "Update",
+                "apiVersion": "apiregistration.k8s.io/v1",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:spec": {"f:service": {}}}
+            }]),
+        ),
+    ] {
+        let patch = json!({"metadata": {"managedFields": managed}});
+        let err = lb
+            .patch(
+                &cm_ctx,
+                &target,
+                PatchBody::merge_patch(serde_json::to_vec(&patch).unwrap()),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), Some(403), "patch {what}: {err}");
+    }
+    let mut reset = get_json(&admin, &target).await;
+    reset["metadata"]["managedFields"] = json!([]);
+    let err = lb
+        .update(
+            &cm_ctx,
+            &target,
+            EncodedBody::new(ContentFormat::Json, serde_json::to_vec(&reset).unwrap()),
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.status_code(),
+        Some(403),
+        "update managedFields reset: {err}"
+    );
+    let kept = get_json(&admin, &target).await;
+    assert_eq!(
+        kept["metadata"]["managedFields"], fields,
+        "stored managedFields must be unchanged: {kept}"
+    );
+    assert_eq!(
+        kept["metadata"]["resourceVersion"], before["metadata"]["resourceVersion"],
+        "no forbidden write may commit: {kept}"
+    );
 
     // (a) GC metadata removal by `update` and `patch` succeeds.
     let mut unfinalized = get_json(&admin, &target).await;

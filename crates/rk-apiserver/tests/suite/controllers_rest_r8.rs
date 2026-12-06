@@ -164,6 +164,64 @@ fn r8_p1_1_namespaced_custom_resource_create_is_fenced_on_its_namespace() {
     assert_eq!(r.code, 404, "no orphaned custom resource: {}", r.body);
 }
 
+/// Astra R9 P1 #1: the custom-resource twin of
+/// [`p1_6_a_namespace_appearing_after_the_pinned_read_is_never_admitted`].
+/// The namespace is absent when the CR create pins it, appears right after
+/// that read and is deleted again right after any SECOND read of it. CR
+/// admission must evaluate the pinned (absent) read (`404`) and never
+/// re-read the namespace, so the second hook stays armed and no `Widget`
+/// is written.
+#[test]
+fn r9_p1_1_custom_resource_admission_evaluates_the_pinned_namespace_read() {
+    let store = GetHookStore::default();
+    let cfg = AdmissionConfig::none().with_plugin(BuiltinPlugin::NamespaceLifecycle, true);
+    let api = ApiPipeline::new(store.clone())
+        .with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::with_config(cfg)),
+        })
+        .with_crds();
+    create_crd(&api);
+    let side = Arc::new(ApiPipeline::new(store.inner.clone()));
+    let ns_key = registry::NAMESPACES.key("", "race");
+    let (side2, store2, key2) = (Arc::clone(&side), store.clone(), ns_key.clone());
+    store.arm(ns_key, move || {
+        // A concurrent client creates the namespace right after the CR
+        // create's pinned (absent) read ...
+        let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "race"}});
+        let r = send_json(&*side2, Method::Post, "/api/v1/namespaces", &ns);
+        assert_eq!(r.code, 201, "{}", r.body);
+        // ... and it is finalized + deleted right after any later read.
+        let inner = store2.inner.clone();
+        let del = key2.clone();
+        store2.arm(key2, move || {
+            inner
+                .txn_sync(TxnRequest::delete(del.into_bytes(), None))
+                .unwrap();
+        });
+    });
+    let widgets = "/apis/example.com/v1/namespaces/race/widgets";
+    let r = send_json(&api, Method::Post, widgets, &widget("orphan", 1));
+    assert_eq!(r.code, 404, "{}", r.body);
+    assert_eq!(r.body["details"]["kind"], "namespaces", "{}", r.body);
+    assert!(
+        store.armed(),
+        "CR admission must evaluate the pinned read, never re-read the namespace"
+    );
+    let r = send(&*side, Method::Get, "/api/v1/namespaces/race", b"", "");
+    assert_eq!(
+        r.code, 200,
+        "the namespace appeared after the pin: {}",
+        r.body
+    );
+    let r = send(&api, Method::Get, &format!("{widgets}/orphan"), b"", "");
+    assert_eq!(
+        r.code, 404,
+        "no custom resource admitted unseen: {}",
+        r.body
+    );
+}
+
 // ---------------------------------------------------------------------------
 // [P1-7] GC-only RBAC writer: no new blocking, no managedFields edits
 // ---------------------------------------------------------------------------
