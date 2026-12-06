@@ -69,8 +69,12 @@ pub enum ClusterIpFamilies {
     /// Single-stack IPv4 cluster (default, matching [`DEFAULT_SERVICE_CIDR`]).
     #[default]
     SingleV4,
+    /// Single-stack IPv6 cluster.
+    SingleV6,
     /// Dual-stack cluster with IPv4 primary and IPv6 secondary.
     DualV4V6,
+    /// Dual-stack cluster with IPv6 primary and IPv4 secondary.
+    DualV6V4,
 }
 
 impl ClusterIpFamilies {
@@ -79,13 +83,14 @@ impl ClusterIpFamilies {
     pub const fn default_family(self) -> &'static str {
         match self {
             Self::SingleV4 | Self::DualV4V6 => "IPv4",
+            Self::SingleV6 | Self::DualV6V4 => "IPv6",
         }
     }
 
     /// Whether the cluster is configured for dual-stack Services.
     #[must_use]
     pub const fn is_dual_stack(self) -> bool {
-        matches!(self, Self::DualV4V6)
+        matches!(self, Self::DualV4V6 | Self::DualV6V4)
     }
 
     /// Whether `family` (`"IPv4"` / `"IPv6"`) is configured on this cluster.
@@ -93,13 +98,18 @@ impl ClusterIpFamilies {
     pub fn contains(self, family: &str) -> bool {
         match self {
             Self::SingleV4 => family == "IPv4",
-            Self::DualV4V6 => matches!(family, "IPv4" | "IPv6"),
+            Self::SingleV6 => family == "IPv6",
+            Self::DualV4V6 | Self::DualV6V4 => matches!(family, "IPv4" | "IPv6"),
         }
     }
 }
 
 /// Default `--service-cluster-ip-range` (`10.96.0.0/12`).
 pub const DEFAULT_SERVICE_CIDR: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 96, 0, 0), 12);
+/// Default IPv6 Service CIDR (`fd00::/112`) used when constructing a dual-stack
+/// or IPv6-only [`ServiceAllocConfig`] from [`ClusterIpFamilies`] alone.
+pub const DEFAULT_IPV6_SERVICE_CIDR: (Ipv6Addr, u8) =
+    (Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 112);
 /// Default `--service-node-port-range`.
 pub const NODE_PORT_RANGE: RangeInclusive<i32> = 30000..=32767;
 /// Shared-storage ClusterIP reservations (`<prefix><canonical ip>` → owner
@@ -111,6 +121,576 @@ pub const NODE_PORT_RESERVATIONS: &str = "/registry/ranges/servicenodeports/";
 /// concurrent reservation.
 pub(crate) const ALLOC_ATTEMPTS: usize = 8;
 
+/// An IPv4 or IPv6 Service ClusterIP CIDR block.
+///
+/// Upstream `pkg/registry/core/service/ipallocator/ipallocator.go:79-121,566-615`,
+/// `pkg/controlplane/apiserver/options/options.go:364-384` (`ServiceIPRange`),
+/// and `cmd/kube-apiserver/app/options/validation.go:36-84`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 network (`addr` has host bits zero, `prefix` in `0..=32`).
+    V4 {
+        /// Masked network address.
+        addr: Ipv4Addr,
+        /// Prefix length (`0..=32`).
+        prefix: u8,
+    },
+    /// IPv6 network (`addr` has host bits zero, `prefix` in `0..=128`).
+    V6 {
+        /// Masked network address.
+        addr: Ipv6Addr,
+        /// Prefix length (`0..=128`).
+        prefix: u8,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<IpCidr>() <= 24);
+
+impl IpCidr {
+    /// Constructs an IPv4 CIDR, rejecting prefix lengths `> 32` or non-zero host bits.
+    ///
+    /// # Errors
+    /// Returns a human-readable validation message on invalid prefix or host bits.
+    pub fn v4(addr: Ipv4Addr, prefix: u8) -> Result<Self, String> {
+        if prefix > 32 {
+            return Err(format!(
+                "invalid IPv4 CIDR {addr}/{prefix}: prefix must be 0..=32"
+            ));
+        }
+        let mask = if prefix == 0 {
+            0_u32
+        } else {
+            u32::MAX << (32 - u32::from(prefix))
+        };
+        let raw = u32::from(addr);
+        if raw & !mask != 0 {
+            return Err(format!(
+                "invalid CIDR \"{addr}/{prefix}\": host bits set (did you mean {}/{prefix}?)",
+                Ipv4Addr::from(raw & mask)
+            ));
+        }
+        Ok(Self::V4 { addr, prefix })
+    }
+
+    /// Constructs an IPv6 CIDR, rejecting prefix lengths `> 128` or non-zero host bits.
+    ///
+    /// # Errors
+    /// Returns a human-readable validation message on invalid prefix or host bits.
+    pub fn v6(addr: Ipv6Addr, prefix: u8) -> Result<Self, String> {
+        if prefix > 128 {
+            return Err(format!(
+                "invalid IPv6 CIDR {addr}/{prefix}: prefix must be 0..=128"
+            ));
+        }
+        let mask = if prefix == 0 {
+            0_u128
+        } else {
+            u128::MAX << (128 - u32::from(prefix))
+        };
+        let raw = u128::from(addr);
+        if raw & !mask != 0 {
+            return Err(format!(
+                "invalid CIDR \"{addr}/{prefix}\": host bits set (did you mean {}/{prefix}?)",
+                Ipv6Addr::from(raw & mask)
+            ));
+        }
+        Ok(Self::V6 { addr, prefix })
+    }
+
+    /// Default IPv4 Service CIDR (`10.96.0.0/12`).
+    #[must_use]
+    pub const fn default_v4() -> Self {
+        Self::V4 {
+            addr: DEFAULT_SERVICE_CIDR.0,
+            prefix: DEFAULT_SERVICE_CIDR.1,
+        }
+    }
+
+    /// Default IPv6 Service CIDR (`fd00::/112`).
+    #[must_use]
+    pub const fn default_v6() -> Self {
+        Self::V6 {
+            addr: DEFAULT_IPV6_SERVICE_CIDR.0,
+            prefix: DEFAULT_IPV6_SERVICE_CIDR.1,
+        }
+    }
+
+    /// `"IPv4"` or `"IPv6"`.
+    #[must_use]
+    pub const fn family(self) -> &'static str {
+        match self {
+            Self::V4 { .. } => "IPv4",
+            Self::V6 { .. } => "IPv6",
+        }
+    }
+
+    /// Whether this is an IPv4 CIDR.
+    #[must_use]
+    pub const fn is_ipv4(self) -> bool {
+        matches!(self, Self::V4 { .. })
+    }
+
+    /// Whether this is an IPv6 CIDR.
+    #[must_use]
+    pub const fn is_ipv6(self) -> bool {
+        matches!(self, Self::V6 { .. })
+    }
+
+    /// Number of host bits in this CIDR.
+    #[must_use]
+    pub const fn host_bits(self) -> u32 {
+        match self {
+            Self::V4 { prefix, .. } => 32 - prefix as u32,
+            Self::V6 { prefix, .. } => 128 - prefix as u32,
+        }
+    }
+
+    /// Total addresses in the CIDR (`2^host_bits`), capped at `u64::MAX`
+    /// (upstream `netutil.RangeSize`).
+    #[must_use]
+    pub const fn range_size_capped(self) -> u64 {
+        let hb = self.host_bits();
+        if hb >= 64 { u64::MAX } else { 1_u64 << hb }
+    }
+
+    /// The network (`.0` / `::0`) address of this CIDR (returned by upstream
+    /// dry-run `AllocateNext`, `ipallocator/ipallocator.go:241-245`).
+    #[must_use]
+    pub const fn network_ip(self) -> IpAddr {
+        match self {
+            Self::V4 { addr, .. } => IpAddr::V4(addr),
+            Self::V6 { addr, .. } => IpAddr::V6(addr),
+        }
+    }
+
+    /// First usable host address (`network + 1`, skipping `.0` / `::0`,
+    /// upstream `ipallocator/ipallocator.go:104-105`).
+    #[must_use]
+    pub fn first_host(self) -> IpAddr {
+        match self {
+            Self::V4 { addr, .. } => IpAddr::V4(Ipv4Addr::from(u32::from(addr).wrapping_add(1))),
+            Self::V6 { addr, .. } => IpAddr::V6(Ipv6Addr::from(u128::from(addr).wrapping_add(1))),
+        }
+    }
+
+    /// Inclusive `(first_usable, usable_count)` as `u128` / `u64` (upstream
+    /// `ipallocator/ipallocator.go:104-114,566-586`):
+    /// - IPv4 skips network `.0` and broadcast `.255` (`2^hb - 2`);
+    /// - IPv6 skips network `::0` and allows the all-ones address (`2^hb - 1`).
+    #[must_use]
+    pub fn usable_bounds(self) -> Option<(u128, u64)> {
+        match self {
+            Self::V4 { addr, prefix } => {
+                if prefix >= 31 {
+                    return None;
+                }
+                let count = (1_u64 << (32 - u32::from(prefix))) - 2;
+                let lo = u128::from(u32::from(addr)) + 1;
+                Some((lo, count))
+            }
+            Self::V6 { addr, prefix } => {
+                if prefix >= 128 {
+                    return None;
+                }
+                let hb = 128 - u32::from(prefix);
+                let count = if hb >= 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << hb) - 1
+                };
+                let lo = u128::from(addr) + 1;
+                Some((lo, count))
+            }
+        }
+    }
+
+    /// Whether `ip` is a usable address inside this CIDR (matches family,
+    /// excludes network address, and for IPv4 excludes broadcast).
+    #[must_use]
+    pub fn contains_usable(self, ip: IpAddr) -> bool {
+        let Some((lo, count)) = self.usable_bounds() else {
+            return false;
+        };
+        let hi = lo + u128::from(count - 1);
+        match (self, ip) {
+            (Self::V4 { .. }, IpAddr::V4(v4)) => {
+                let v = u128::from(u32::from(v4));
+                (lo..=hi).contains(&v)
+            }
+            (Self::V6 { .. }, IpAddr::V6(v6)) => {
+                let v = u128::from(v6);
+                (lo..=hi).contains(&v)
+            }
+            _ => false,
+        }
+    }
+
+    /// Upstream KEP-3070 static-band offset for this CIDR
+    /// (`pkg/registry/core/service/ipallocator/bitmap.go:356-380`).
+    #[must_use]
+    pub const fn range_offset(self) -> u32 {
+        calculate_ip_range_offset_bits(self.host_bits())
+    }
+
+    /// Upstream validation for a primary Service CIDR
+    /// (`pkg/controlplane/apiserver/options/options.go:364-384` `ServiceIPRange`
+    /// and `pkg/registry/core/service/ipallocator/ipallocator.go:89-91`).
+    ///
+    /// # Errors
+    /// Returns an error if an IPv6 prefix is `< 64` or if the CIDR holds fewer
+    /// than 8 addresses (`prefix > 29` for IPv4, `prefix > 125` for IPv6).
+    pub fn validate_primary(self) -> Result<(), String> {
+        if let Self::V6 { prefix, .. } = self {
+            if prefix < 64 {
+                return Err(format!(
+                    "shortest allowed prefix length for service CIDR is 64, got {prefix}"
+                ));
+            }
+        }
+        if self.range_size_capped() < 8 {
+            return Err("the service cluster IP range must be at least 8 IP addresses".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Upstream validation for a secondary Service CIDR
+    /// (`pkg/registry/core/service/ipallocator/ipallocator.go:89-95`).
+    ///
+    /// # Errors
+    /// Returns an error if an IPv6 prefix is `< 64` or the CIDR has no usable hosts.
+    pub fn validate_secondary(self) -> Result<(), String> {
+        if let Self::V6 { prefix, .. } = self {
+            if prefix < 64 {
+                return Err(format!(
+                    "shortest allowed prefix length for service CIDR is 64, got {prefix}"
+                ));
+            }
+        }
+        if self.usable_bounds().is_none() {
+            return Err(format!(
+                "secondary service CIDR {self} must contain at least one usable IP address"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::V4 { addr, prefix } => write!(f, "{addr}/{prefix}"),
+            Self::V6 { addr, prefix } => write!(f, "{addr}/{prefix}"),
+        }
+    }
+}
+
+impl core::str::FromStr for IpCidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let (ip_str, bits_str) = s
+            .split_once('/')
+            .ok_or_else(|| format!("invalid CIDR {s:?}: missing '/<prefix>'"))?;
+        let ip: IpAddr = ip_str
+            .parse()
+            .map_err(|e| format!("invalid CIDR {s:?}: {e}"))?;
+        let prefix: u8 = bits_str
+            .parse()
+            .map_err(|e| format!("invalid CIDR {s:?}: invalid prefix length: {e}"))?;
+        match ip {
+            IpAddr::V4(addr) => Self::v4(addr, prefix),
+            IpAddr::V6(addr) => Self::v6(addr, prefix),
+        }
+    }
+}
+
+/// Inclusive `--service-node-port-range` (upstream
+/// `staging/src/k8s.io/apimachinery/pkg/util/net/port_range.go:27-149`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodePortRange {
+    start: u16,
+    end: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<NodePortRange>() <= 4);
+
+impl Default for NodePortRange {
+    fn default() -> Self {
+        Self {
+            start: 30000,
+            end: 32767,
+        }
+    }
+}
+
+impl NodePortRange {
+    /// Constructs a validated inclusive NodePort range (`1 <= start <= end <= 65535`).
+    ///
+    /// # Errors
+    /// Returns an error if `start == 0` or `end < start`.
+    pub fn new(start: u16, end: u16) -> Result<Self, String> {
+        if start == 0 {
+            return Err("start port must be >= 1".to_owned());
+        }
+        if end < start {
+            return Err(format!(
+                "end port cannot be less than start port: {start}-{end}"
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Lower bound (inclusive).
+    #[must_use]
+    pub const fn start(self) -> u16 {
+        self.start
+    }
+
+    /// Upper bound (inclusive).
+    #[must_use]
+    pub const fn end(self) -> u16 {
+        self.end
+    }
+
+    /// Number of ports in the range.
+    #[must_use]
+    pub const fn len(self) -> u32 {
+        (self.end as u32) - (self.start as u32) + 1
+    }
+
+    /// Whether the range contains no ports (always `false` for valid ranges).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.end < self.start
+    }
+
+    /// Whether `port` lies inside `[start, end]`.
+    #[must_use]
+    pub fn contains(self, port: i32) -> bool {
+        (i32::from(self.start)..=i32::from(self.end)).contains(&port)
+    }
+
+    /// Inclusive `i32` range for `rk_api_core::validation::ServiceValidationOptions`.
+    #[must_use]
+    pub const fn as_range_inclusive(self) -> RangeInclusive<i32> {
+        (self.start as i32)..=(self.end as i32)
+    }
+}
+
+impl core::fmt::Display for NodePortRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}-{}", self.start, self.end)
+    }
+}
+
+/// Parses `"N"`, `"MIN-MAX"`, or `"MIN+OFFSET"` (inclusive at both ends),
+/// matching upstream `staging/src/k8s.io/apimachinery/pkg/util/net/port_range.go:49-124`.
+impl core::str::FromStr for NodePortRange {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("service node port range must not be empty".to_owned());
+        }
+        let has_hyphen = value.contains('-');
+        let has_plus = value.contains('+');
+        if has_hyphen && has_plus {
+            return Err(format!("unable to parse port range: {value}"));
+        }
+        let (low, high): (i64, i64) = if let Some((a, b)) = value.split_once('-') {
+            let low: i64 = a
+                .parse()
+                .map_err(|_err| format!("unable to parse port range: {value}"))?;
+            let high: i64 = b
+                .parse()
+                .map_err(|_err| format!("unable to parse port range: {value}"))?;
+            (low, high)
+        } else if let Some((a, b)) = value.split_once('+') {
+            let low: i64 = a
+                .parse()
+                .map_err(|_err| format!("unable to parse port range: {value}"))?;
+            let offset: i64 = b
+                .parse()
+                .map_err(|_err| format!("unable to parse port range: {value}"))?;
+            if offset < 0 {
+                return Err(format!("unable to parse port range: {value}"));
+            }
+            (low, low.saturating_add(offset))
+        } else {
+            let port: i64 = value
+                .parse()
+                .map_err(|_err| format!("unable to parse port range: {value}"))?;
+            (port, port)
+        };
+        if low < 1 || high < 1 {
+            return Err(format!("the port range must be >= 1: {value}"));
+        }
+        if low > 65535 || high > 65535 {
+            return Err(format!(
+                "the port range cannot be greater than 65535: {value}"
+            ));
+        }
+        if high < low {
+            return Err(format!("end port cannot be less than start port: {value}"));
+        }
+        let start =
+            u16::try_from(low).map_err(|_err| format!("unable to parse port range: {value}"))?;
+        let end =
+            u16::try_from(high).map_err(|_err| format!("unable to parse port range: {value}"))?;
+        Self::new(start, end)
+    }
+}
+
+/// Complete Service ClusterIP and NodePort allocator configuration
+/// (`--service-cluster-ip-range` and `--service-node-port-range`).
+///
+/// Upstream `cmd/kube-apiserver/app/options/options.go:50-59`,
+/// `completion.go:94-134`, and `validation.go:36-84`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceAllocConfig {
+    /// Primary Service ClusterIP CIDR (`--service-cluster-ip-range[0]`).
+    pub primary_cidr: IpCidr,
+    /// Optional secondary Service ClusterIP CIDR (`--service-cluster-ip-range[1]`),
+    /// of the opposite IP family from `primary_cidr`.
+    pub secondary_cidr: Option<IpCidr>,
+    /// Inclusive NodePort range (`--service-node-port-range`).
+    pub node_port_range: NodePortRange,
+}
+
+impl Default for ServiceAllocConfig {
+    fn default() -> Self {
+        Self {
+            primary_cidr: IpCidr::default_v4(),
+            secondary_cidr: None,
+            node_port_range: NodePortRange::default(),
+        }
+    }
+}
+
+impl ServiceAllocConfig {
+    /// Constructs a [`ServiceAllocConfig`] with default CIDRs for `families`.
+    #[must_use]
+    pub const fn from_families(families: ClusterIpFamilies) -> Self {
+        let (primary_cidr, secondary_cidr) = match families {
+            ClusterIpFamilies::SingleV4 => (IpCidr::default_v4(), None),
+            ClusterIpFamilies::SingleV6 => (IpCidr::default_v6(), None),
+            ClusterIpFamilies::DualV4V6 => (IpCidr::default_v4(), Some(IpCidr::default_v6())),
+            ClusterIpFamilies::DualV6V4 => (IpCidr::default_v6(), Some(IpCidr::default_v4())),
+        };
+        Self {
+            primary_cidr,
+            secondary_cidr,
+            node_port_range: NodePortRange {
+                start: 30000,
+                end: 32767,
+            },
+        }
+    }
+
+    /// Parses 1 or 2 comma-separated Service CIDRs following upstream
+    /// `cmd/kube-apiserver/app/options/completion.go:94-134` and
+    /// `validation.go:36-84`.
+    ///
+    /// # Errors
+    /// Returns an error if empty, > 2 entries, invalid CIDR syntax, invalid
+    /// CIDR size, or same-family pair.
+    pub fn parse_service_cidrs(raw: &str) -> Result<(IpCidr, Option<IpCidr>), String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(
+                "--service-cluster-ip-range must contain at least one valid cidr".to_owned(),
+            );
+        }
+        let parts: Vec<&str> = raw.split(',').collect();
+        if parts.len() > 2 {
+            return Err(
+                "--service-cluster-ip-range must not contain more than two entries".to_owned(),
+            );
+        }
+        let primary: IpCidr = parts[0]
+            .parse()
+            .map_err(|e| format!("service-cluster-ip-range[0]: {e}"))?;
+        primary.validate_primary()?;
+        let secondary = if let Some(sec_raw) = parts.get(1) {
+            let sec: IpCidr = sec_raw
+                .parse()
+                .map_err(|e| format!("service-cluster-ip-range[1]: {e}"))?;
+            if primary.is_ipv4() == sec.is_ipv4() {
+                return Err(
+                    "--service-cluster-ip-range[0] and --service-cluster-ip-range[1] must be of different IP family"
+                        .to_owned(),
+                );
+            }
+            sec.validate_secondary()?;
+            Some(sec)
+        } else {
+            None
+        };
+        Ok((primary, secondary))
+    }
+
+    /// Validates primary/secondary CIDRs and NodePort range.
+    ///
+    /// # Errors
+    /// Returns a human-readable validation message if any field is invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        self.primary_cidr.validate_primary()?;
+        if let Some(sec) = self.secondary_cidr {
+            if self.primary_cidr.is_ipv4() == sec.is_ipv4() {
+                return Err(
+                    "--service-cluster-ip-range[0] and --service-cluster-ip-range[1] must be of different IP family"
+                        .to_owned(),
+                );
+            }
+            sec.validate_secondary()?;
+        }
+        NodePortRange::new(self.node_port_range.start(), self.node_port_range.end())?;
+        Ok(())
+    }
+
+    /// Derived [`ClusterIpFamilies`] for this configuration.
+    #[must_use]
+    pub const fn ip_families(&self) -> ClusterIpFamilies {
+        match (self.primary_cidr, self.secondary_cidr) {
+            (IpCidr::V4 { .. }, None | Some(IpCidr::V4 { .. })) => ClusterIpFamilies::SingleV4,
+            (IpCidr::V6 { .. }, None | Some(IpCidr::V6 { .. })) => ClusterIpFamilies::SingleV6,
+            (IpCidr::V4 { .. }, Some(IpCidr::V6 { .. })) => ClusterIpFamilies::DualV4V6,
+            (IpCidr::V6 { .. }, Some(IpCidr::V4 { .. })) => ClusterIpFamilies::DualV6V4,
+        }
+    }
+
+    /// Returns the configured CIDR for `family` (`"IPv4"` / `"IPv6"`), if any.
+    #[must_use]
+    pub fn cidr_for_family(&self, family: &str) -> Option<IpCidr> {
+        if self.primary_cidr.family() == family {
+            return Some(self.primary_cidr);
+        }
+        self.secondary_cidr.filter(|c| c.family() == family)
+    }
+}
+
+/// Upstream `pkg/registry/core/service/ipallocator/bitmap.go:352-380`
+/// (`calculateRangeOffset`): static-band offset for a CIDR with `host_bits`
+/// host bits (`min(max(16, cidrSize / 16), 256)`, or `0` when `cidrSize <= 16`).
+#[must_use]
+pub const fn calculate_ip_range_offset_bits(host_bits: u32) -> u32 {
+    const MIN: u32 = 16;
+    const MAX: u32 = 256;
+    const STEP: u32 = 16;
+    // 2^12 / 16 = 256 == MAX.
+    if host_bits >= 12 {
+        return MAX;
+    }
+    let cidr_size: u32 = 1_u32 << host_bits;
+    if cidr_size <= MIN {
+        return 0;
+    }
+    let div = cidr_size / STEP;
+    if div < MIN { MIN } else { div }
+}
+
 /// Upstream `pkg/registry/core/service/ipallocator/bitmap.go:352-380`
 /// (`calculateRangeOffset`): static-band offset for an IPv4 Service CIDR of
 /// `prefix_len` bits (`min(max(16, cidrSize / 16), 256)`, or `0` when
@@ -118,18 +698,10 @@ pub(crate) const ALLOC_ATTEMPTS: usize = 8;
 /// reserved for static requests; dynamic allocations prefer `10.96.1.1+`).
 #[must_use]
 pub fn calculate_ip_range_offset(prefix_len: u8) -> u32 {
-    const MIN: u64 = 16;
-    const MAX: u64 = 256;
-    const STEP: u64 = 16;
     if prefix_len >= 32 {
         return 0;
     }
-    let cidr_size: u64 = 1_u64 << (32 - u32::from(prefix_len));
-    if cidr_size <= MIN {
-        return 0;
-    }
-    let offset = (cidr_size / STEP).clamp(MIN, MAX);
-    u32::try_from(offset).unwrap_or(256)
+    calculate_ip_range_offset_bits(32 - u32::from(prefix_len))
 }
 
 /// Upstream `pkg/registry/core/service/portallocator/allocator.go:263-285`
@@ -147,27 +719,6 @@ pub fn calculate_port_range_offset(range_size: u32) -> u32 {
         return 0;
     }
     (range_size / STEP).clamp(MIN, MAX)
-}
-
-fn cidr_bounds() -> (u32, u32) {
-    let (base, bits) = DEFAULT_SERVICE_CIDR;
-    let size = 1_u32 << (32 - u32::from(bits));
-    let lo = u32::from(base);
-    // Skip the network and broadcast addresses.
-    (lo + 1, lo + size - 2)
-}
-
-fn node_port_bounds() -> (u32, u32) {
-    (
-        u32::try_from(*NODE_PORT_RANGE.start()).unwrap_or(30000),
-        u32::try_from(*NODE_PORT_RANGE.end()).unwrap_or(32767),
-    )
-}
-
-fn in_range(ip: &str) -> Option<u32> {
-    let v = u32::from(ip.parse::<Ipv4Addr>().ok()?);
-    let (lo, hi) = cidr_bounds();
-    (lo..=hi).contains(&v).then_some(v)
 }
 
 /// Upstream `pkg/registry/core/service/strategy.go:320-325` and
@@ -234,21 +785,66 @@ impl AllocRng {
         z ^ (z >> 31)
     }
 
-    fn next_bounded(&mut self, bound: u32) -> u32 {
+    fn next_bounded_u64(&mut self, bound: u64) -> u64 {
         if bound <= 1 {
             return 0;
         }
-        u32::try_from(self.next_u64() % u64::from(bound)).unwrap_or(0)
+        self.next_u64() % bound
     }
 }
 
-/// Randomized two-band search over inclusive `[lo, hi]`: scans the upper
-/// dynamic band `[lo + offset, hi]` from a random starting point first,
-/// wrapping around, and falls back to the lower static-reserved band
-/// `[lo, lo + offset - 1]` only if the upper band is completely full.
+/// Randomized two-band search over `[lo, lo + count - 1]` (overflow-safe up to
+/// `count == u64::MAX`, covering IPv6 `/64` CIDRs as well as IPv4 CIDRs and
+/// NodePort ranges): scans the upper dynamic band `[lo + offset, lo + count - 1]`
+/// from a random starting point first, wrapping around, and falls back to the
+/// lower static-reserved band `[lo, lo + offset - 1]` only if the upper band is
+/// completely full.
 ///
-/// Matches upstream `pkg/registry/core/service/ipallocator/ipallocator.go:257-286`
+/// Matches upstream `pkg/registry/core/service/ipallocator/ipallocator.go:253-289`
 /// and `pkg/registry/core/service/allocator/bitmap.go:238-262`.
+fn find_free_u128_with_offset(
+    lo: u128,
+    count: u64,
+    offset: u32,
+    rng: &mut AllocRng,
+    is_used: impl Fn(u128) -> bool,
+) -> Option<u128> {
+    if count == 0 {
+        return None;
+    }
+    let offset = if u64::from(offset) < count {
+        u64::from(offset)
+    } else {
+        0
+    };
+    let upper_len = count - offset;
+    if upper_len > 0 {
+        let start = rng.next_bounded_u64(upper_len);
+        let base = lo + u128::from(offset);
+        let tail = upper_len - start;
+        for i in 0..upper_len {
+            let rel = if i < tail { start + i } else { i - tail };
+            let candidate = base + u128::from(rel);
+            if !is_used(candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if offset > 0 {
+        let start = rng.next_bounded_u64(offset);
+        let tail = offset - start;
+        for i in 0..offset {
+            let rel = if i < tail { start + i } else { i - tail };
+            let candidate = lo + u128::from(rel);
+            if !is_used(candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Randomized two-band search over inclusive `u32` range `[lo, hi]`.
 fn find_free_with_offset(
     lo: u32,
     hi: u32,
@@ -259,29 +855,11 @@ fn find_free_with_offset(
     if lo > hi {
         return None;
     }
-    let total = hi - lo + 1;
-    let offset = if offset < total { offset } else { 0 };
-    let upper_len = total - offset;
-    if upper_len > 0 {
-        let start = rng.next_bounded(upper_len);
-        let base = lo + offset;
-        for i in 0..upper_len {
-            let candidate = base + ((start + i) % upper_len);
-            if !is_used(candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    if offset > 0 {
-        let start = rng.next_bounded(offset);
-        for i in 0..offset {
-            let candidate = lo + ((start + i) % offset);
-            if !is_used(candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let count = u64::from(hi) - u64::from(lo) + 1;
+    let found = find_free_u128_with_offset(u128::from(lo), count, offset, rng, |c| {
+        u32::try_from(c).is_ok_and(&is_used)
+    })?;
+    u32::try_from(found).ok()
 }
 
 /// Addresses and ports held by live services.
@@ -301,33 +879,69 @@ impl InUse {
         }
     }
 
+    /// Removes `ip` from the in-use set (used for rollback on partial dual-stack
+    /// allocation failure, upstream `pkg/registry/core/service/storage/alloc.go:313-325`).
+    fn release_ip(&mut self, ip: IpAddr) {
+        match ip {
+            IpAddr::V4(a) => {
+                self.ips.remove(&u32::from(a));
+            }
+            IpAddr::V6(a) => {
+                self.ips6.remove(&a);
+            }
+        }
+    }
+
+    /// Records only the resources `s` actually holds for its `spec.type`
+    /// (upstream `pkg/registry/core/service/storage/alloc.go:773-786`: an
+    /// `ExternalName` or `ClusterIP` Service never holds NodePorts, and only
+    /// `LoadBalancer` + `externalTrafficPolicy: Local` holds `healthCheckNodePort`).
     fn add(&mut self, s: &Service) {
-        for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
-            if let Ok(a) = ip.parse::<IpAddr>() {
-                self.take_ip(a);
+        if needs_cluster_ip_alloc(s) {
+            for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
+                if let Ok(a) = ip.parse::<IpAddr>() {
+                    self.take_ip(a);
+                }
             }
         }
-        for p in &s.spec.ports {
-            if p.node_port > 0 {
-                self.ports.insert(p.node_port);
+        if svc_allows_node_ports(s) {
+            for p in &s.spec.ports {
+                if p.node_port > 0 {
+                    self.ports.insert(p.node_port);
+                }
             }
         }
-        if s.spec.health_check_node_port > 0 {
+        if needs_hc_port(s) && s.spec.health_check_node_port > 0 {
             self.ports.insert(s.spec.health_check_node_port);
         }
     }
 
-    fn next_ip(&mut self, rng: &mut AllocRng) -> Option<Ipv4Addr> {
-        let (lo, hi) = cidr_bounds();
-        let offset = calculate_ip_range_offset(DEFAULT_SERVICE_CIDR.1);
-        let v = find_free_with_offset(lo, hi, offset, rng, |cand| self.ips.contains(&cand))?;
-        self.ips.insert(v);
-        Some(Ipv4Addr::from(v))
+    fn next_ip_for_cidr(&mut self, cidr: IpCidr, rng: &mut AllocRng) -> Option<IpAddr> {
+        let (lo, count) = cidr.usable_bounds()?;
+        let offset = cidr.range_offset();
+        match cidr {
+            IpCidr::V4 { .. } => {
+                let v = find_free_u128_with_offset(lo, count, offset, rng, |cand| {
+                    u32::try_from(cand).is_ok_and(|ip| self.ips.contains(&ip))
+                })?;
+                let v4 = u32::try_from(v).ok()?;
+                self.ips.insert(v4);
+                Some(IpAddr::V4(Ipv4Addr::from(v4)))
+            }
+            IpCidr::V6 { .. } => {
+                let v = find_free_u128_with_offset(lo, count, offset, rng, |cand| {
+                    self.ips6.contains(&Ipv6Addr::from(cand))
+                })?;
+                let v6 = Ipv6Addr::from(v);
+                self.ips6.insert(v6);
+                Some(IpAddr::V6(v6))
+            }
+        }
     }
 
-    fn next_port(&mut self, rng: &mut AllocRng) -> Option<i32> {
-        let (lo, hi) = node_port_bounds();
-        let offset = calculate_port_range_offset(hi - lo + 1);
+    fn next_port(&mut self, range: NodePortRange, rng: &mut AllocRng) -> Option<i32> {
+        let (lo, hi) = (u32::from(range.start()), u32::from(range.end()));
+        let offset = calculate_port_range_offset(range.len());
         let v = find_free_with_offset(lo, hi, offset, rng, |cand| {
             i32::try_from(cand).is_ok_and(|p| self.ports.contains(&p))
         })?;
@@ -341,10 +955,12 @@ fn spec() -> FieldPath {
     FieldPath::new("spec")
 }
 
-/// Upstream `pkg/registry/core/service/storage/storage.go:251-326`
-/// (`defaultOnReadService`): normalizes a stored Service before update so
-/// `clusterIPs`, `ipFamilies`, and `ipFamilyPolicy` are always populated.
-fn default_on_read_service(svc: &mut Service, families: ClusterIpFamilies) {
+/// Upstream `pkg/registry/core/service/storage/storage.go:227-326`
+/// (`defaultOnRead` / `defaultOnReadService`): decorates a stored Service on
+/// read (`GET`, `LIST`, `WATCH`, `DELETE`) and before update (`beginUpdate`,
+/// `storage.go:378`) so `clusterIPs`, `ipFamilies`, and `ipFamilyPolicy` are
+/// always populated consistently with the cluster's configured IP families.
+pub(crate) fn default_on_read_service(svc: &mut Service, families: ClusterIpFamilies) {
     normalize_cluster_ips(svc, None);
     if svc_uses_cluster_ip_field(svc) && svc.spec.ip_families.is_empty() {
         let primary = families.default_family();
@@ -770,22 +1386,29 @@ fn port_key(p: i32) -> String {
     format!("{NODE_PORT_RESERVATIONS}{p}")
 }
 
-/// Every shared-storage reservation key held by `s` (every ClusterIP,
-/// NodePort and `healthCheckNodePort`).
+/// Every shared-storage reservation key actually held by `s` for its
+/// `spec.type` (upstream `pkg/registry/core/service/storage/alloc.go:773-786`):
+/// - ClusterIPs only when `needs_cluster_ip_alloc(s)` (non-`ExternalName`, non-headless);
+/// - NodePorts only when `svc_allows_node_ports(s)` (`NodePort` or `LoadBalancer`);
+/// - `healthCheckNodePort` only when `needs_hc_port(s)` (`LoadBalancer` + `Local`).
 #[must_use]
 pub fn reservation_keys(s: &Service) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
-        if let Some(k) = ip_key(ip) {
-            out.insert(k);
+    if needs_cluster_ip_alloc(s) {
+        for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
+            if let Some(k) = ip_key(ip) {
+                out.insert(k);
+            }
         }
     }
-    for p in &s.spec.ports {
-        if p.node_port > 0 {
-            out.insert(port_key(p.node_port));
+    if svc_allows_node_ports(s) {
+        for p in &s.spec.ports {
+            if p.node_port > 0 {
+                out.insert(port_key(p.node_port));
+            }
         }
     }
-    if s.spec.health_check_node_port > 0 {
+    if needs_hc_port(s) && s.spec.health_check_node_port > 0 {
         out.insert(port_key(s.spec.health_check_node_port));
     }
     out
@@ -1016,22 +1639,26 @@ fn cluster_ip_path(svc: &Service) -> FieldPath {
 /// an auto-filled port sharing an explicit NodePort never claims its path.
 fn explicit_paths(svc: &Service) -> BTreeMap<String, FieldPath> {
     let mut out = BTreeMap::new();
-    for (i, ip) in svc.spec.cluster_ips.iter().enumerate() {
-        if let Some(k) = ip_key(ip) {
-            out.entry(k)
-                .or_insert_with(|| spec().child("clusterIPs").index(i));
+    if needs_cluster_ip_alloc(svc) {
+        for (i, ip) in svc.spec.cluster_ips.iter().enumerate() {
+            if let Some(k) = ip_key(ip) {
+                out.entry(k)
+                    .or_insert_with(|| spec().child("clusterIPs").index(i));
+            }
+        }
+        if let Some(k) = ip_key(&svc.spec.cluster_ip) {
+            out.entry(k).or_insert_with(|| cluster_ip_path(svc));
         }
     }
-    if let Some(k) = ip_key(&svc.spec.cluster_ip) {
-        out.entry(k).or_insert_with(|| cluster_ip_path(svc));
-    }
-    for (i, p) in svc.spec.ports.iter().enumerate() {
-        if p.node_port > 0 {
-            out.entry(port_key(p.node_port))
-                .or_insert_with(|| spec().child("ports").index(i).child("nodePort"));
+    if svc_allows_node_ports(svc) {
+        for (i, p) in svc.spec.ports.iter().enumerate() {
+            if p.node_port > 0 {
+                out.entry(port_key(p.node_port))
+                    .or_insert_with(|| spec().child("ports").index(i).child("nodePort"));
+            }
         }
     }
-    if svc.spec.health_check_node_port > 0 {
+    if needs_hc_port(svc) && svc.spec.health_check_node_port > 0 {
         out.entry(port_key(svc.spec.health_check_node_port))
             .or_insert_with(|| spec().child("healthCheckNodePort"));
     }
@@ -1071,49 +1698,34 @@ fn range_full(what: &str) -> ApiError {
 }
 
 /// Picks (or verifies) every value of `svc` against `used` (no storage I/O).
+///
+/// Mirrors upstream `pkg/registry/core/service/storage/alloc.go:340-449`
+/// (`allocClusterIPs`/`allocIPs`), `:677-752` (`updateClusterIPs`),
+/// `:754-850` (`txnUpdateNodePorts`), `ipallocator/ipallocator.go:189-245`
+/// (dry-run IP allocation), and `portallocator/operation.go:110-158`
+/// (dry-run port allocation).
+#[allow(clippy::too_many_arguments)]
 fn choose(
     svc: &mut Service,
     old: Option<&Service>,
     primary_ip_path: &FieldPath,
+    cfg: &ServiceAllocConfig,
+    dry_run: bool,
     used: &mut InUse,
     rng: &mut AllocRng,
 ) -> ApiResult<()> {
     let mut errs = ErrorList::new();
-    let kept_ip = old.is_some_and(|o| o.spec.cluster_ip == svc.spec.cluster_ip);
-    let alloc_primary = old.is_none() || old.is_some_and(|o| o.spec.type_ == "ExternalName");
-    if needs_cluster_ip_alloc(svc) {
-        if svc.spec.cluster_ip.is_empty() {
-            if alloc_primary {
-                let ip = used.next_ip(rng).ok_or_else(|| range_full("serviceIP"))?;
-                let ip_str = ip.to_string();
-                svc.spec.cluster_ip = ip_str.clone();
-                if svc.spec.cluster_ips.is_empty() {
-                    svc.spec.cluster_ips.push(ip_str);
-                } else {
-                    svc.spec.cluster_ips[0] = ip_str;
-                }
-            }
-        } else if !kept_ip && alloc_primary {
-            match in_range(&svc.spec.cluster_ip) {
-                None => errs.push(FieldError::invalid(
-                    primary_ip_path,
-                    svc.spec.cluster_ip.as_str(),
-                    format!(
-                        "failed to allocate IP {}: provided IP is not in the valid range. The range of valid IPs is {}/{}",
-                        svc.spec.cluster_ip, DEFAULT_SERVICE_CIDR.0, DEFAULT_SERVICE_CIDR.1
-                    ),
-                )),
-                Some(v) if used.ips.contains(&v) => {
-                    errs.push(already_allocated_ip(primary_ip_path, &svc.spec.cluster_ip));
-                }
-                Some(v) => {
-                    used.ips.insert(v);
-                }
-            }
-        }
-        choose_secondary_ips(svc, old, used, &mut errs);
-    }
-    choose_ports(svc, old, used, rng, &mut errs)?;
+    choose_cluster_ips(
+        svc,
+        old,
+        primary_ip_path,
+        cfg,
+        dry_run,
+        used,
+        rng,
+        &mut errs,
+    )?;
+    choose_ports(svc, old, cfg, dry_run, used, rng, &mut errs)?;
     if errs.is_empty() {
         Ok(())
     } else {
@@ -1129,47 +1741,173 @@ fn already_allocated_ip(path: &FieldPath, ip: &str) -> FieldError {
     )
 }
 
-/// Secondary `clusterIPs` (dual-stack, e.g. an IPv6 `clusterIPs[1]`): every
-/// accepted address is unique across Services like the primary one.
-fn choose_secondary_ips(
-    svc: &Service,
+fn out_of_range_ip(path: &FieldPath, ip: &str, cidr: IpCidr) -> FieldError {
+    FieldError::invalid(
+        path,
+        ip,
+        format!(
+            "failed to allocate IP {ip}: provided IP is not in the valid range. The range of valid IPs is {cidr}"
+        ),
+    )
+}
+
+/// Per-family ClusterIP allocation with rollback on partial failure.
+///
+/// Upstream `pkg/registry/core/service/storage/alloc.go:340-449`
+/// (`allocClusterIPs`/`allocIPs`) and `:677-752` (`updateClusterIPs`).
+#[allow(clippy::too_many_arguments)]
+fn choose_cluster_ips(
+    svc: &mut Service,
     old: Option<&Service>,
+    primary_ip_path: &FieldPath,
+    cfg: &ServiceAllocConfig,
+    dry_run: bool,
     used: &mut InUse,
+    rng: &mut AllocRng,
     errs: &mut ErrorList,
-) {
-    let old_ips: BTreeSet<IpAddr> = old
-        .map(|o| {
-            o.spec
-                .cluster_ips
-                .iter()
-                .chain([&o.spec.cluster_ip])
-                .filter_map(|ip| ip.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    for (i, raw) in svc.spec.cluster_ips.iter().enumerate().skip(1) {
-        // Unparsable values are reported by validation.
-        let Ok(ip) = raw.parse::<IpAddr>() else {
+) -> ApiResult<()> {
+    if !needs_cluster_ip_alloc(svc)
+        || svc.spec.cluster_ips.first().map(String::as_str) == Some("None")
+    {
+        return Ok(());
+    }
+    if is_matching_prefer_dual_stack(svc, old) {
+        return Ok(());
+    }
+
+    // Determine which `(index, family)` slots require allocation on this write
+    // (upstream `alloc.go:362-368` on create / Case A, `alloc.go:706-751` on update).
+    let indices: Vec<usize> = match old {
+        None => (0..svc.spec.ip_families.len()).collect(),
+        Some(o) if o.spec.type_ == "ExternalName" => {
+            // Case A: ExternalName -> non-ExternalName allocates every family.
+            (0..svc.spec.ip_families.len()).collect()
+        }
+        Some(o)
+            if o.spec.cluster_ip == "None"
+                || o.spec.cluster_ips.first().map(String::as_str) == Some("None") =>
+        {
+            // Headless services never allocate ClusterIPs (immutability errors
+            // are reported by `ValidateServiceUpdate`).
+            return Ok(());
+        }
+        Some(o) if o.spec.ip_families.len() == 1 && svc.spec.ip_families.len() == 2 => {
+            // Case C: single-stack -> dual-stack upgrade allocates only the
+            // newly added secondary family (`alloc.go:724-741`).
+            vec![1]
+        }
+        Some(_) => {
+            // Case D (downgrade) or unchanged families: no new IP allocation;
+            // primary/secondary immutability is enforced by `ValidateServiceUpdate`.
+            return Ok(());
+        }
+    };
+
+    if indices.is_empty() {
+        return Ok(());
+    }
+
+    let mut assigned: Vec<(usize, String)> = Vec::with_capacity(indices.len());
+    let mut newly_allocated: Vec<IpAddr> = Vec::with_capacity(indices.len());
+    let mut fatal: Option<ApiError> = None;
+
+    for idx in indices {
+        let Some(family) = svc.spec.ip_families.get(idx).map(String::as_str) else {
             continue;
         };
-        if old_ips.contains(&ip) {
-            used.take_ip(ip);
+        let Some(cidr) = cfg.cidr_for_family(family) else {
             continue;
-        }
-        let path = spec().child("clusterIPs").index(i);
-        if ip.is_ipv4() && in_range(raw).is_none() {
-            errs.push(FieldError::invalid(
-                &path,
-                raw.as_str(),
-                format!(
-                    "failed to allocate IP {raw}: provided IP is not in the valid range. The range of valid IPs is {}/{}",
-                    DEFAULT_SERVICE_CIDR.0, DEFAULT_SERVICE_CIDR.1
-                ),
-            ));
-        } else if !used.take_ip(ip) {
-            errs.push(already_allocated_ip(&path, raw));
+        };
+        let raw = svc.spec.cluster_ips.get(idx).map_or("", String::as_str);
+        if raw.is_empty() {
+            if dry_run {
+                // Upstream `ipallocator/ipallocator.go:241-245`: dry-run skips
+                // occupancy search and returns the CIDR's base IP.
+                assigned.push((idx, cidr.network_ip().to_string()));
+            } else if let Some(ip) = used.next_ip_for_cidr(cidr, rng) {
+                newly_allocated.push(ip);
+                assigned.push((idx, ip.to_string()));
+            } else {
+                fatal = Some(range_full("serviceIP"));
+                break;
+            }
+        } else {
+            let path = if idx == 0 {
+                primary_ip_path.clone()
+            } else {
+                spec().child("clusterIPs").index(idx)
+            };
+            let Ok(ip) = raw.parse::<IpAddr>() else {
+                errs.push(out_of_range_ip(&path, raw, cidr));
+                continue;
+            };
+            if !cidr.contains_usable(ip) {
+                errs.push(out_of_range_ip(&path, raw, cidr));
+            } else if dry_run {
+                // Upstream `ipallocator/ipallocator.go:198-209`: dry-run accepts
+                // any in-range address without checking occupancy.
+                assigned.push((idx, raw.to_owned()));
+            } else if !used.take_ip(ip) {
+                errs.push(already_allocated_ip(&path, raw));
+            } else {
+                newly_allocated.push(ip);
+                assigned.push((idx, raw.to_owned()));
+            }
         }
     }
+
+    // Roll back any already-reserved IPs on partial failure (upstream
+    // `alloc.go:313-325,374-390`: never persist partial addresses across families).
+    if fatal.is_some() || !errs.is_empty() {
+        for ip in newly_allocated {
+            used.release_ip(ip);
+        }
+        return match fatal {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
+
+    if svc.spec.cluster_ips.len() < svc.spec.ip_families.len() {
+        svc.spec
+            .cluster_ips
+            .resize(svc.spec.ip_families.len(), String::new());
+    }
+    for (idx, ip) in assigned {
+        if let Some(slot) = svc.spec.cluster_ips.get_mut(idx) {
+            *slot = ip;
+        }
+    }
+    if let Some(primary) = svc.spec.cluster_ips.first() {
+        svc.spec.cluster_ip.clone_from(primary);
+    }
+    Ok(())
+}
+
+/// Picks a dummy in-range NodePort for `dryRun=All` without failing when the
+/// pool is full (upstream `portallocator/operation.go:132-158`).
+fn dry_run_next_port(
+    range: NodePortRange,
+    used: &InUse,
+    taken: &BTreeSet<i32>,
+    rng: &mut AllocRng,
+) -> i32 {
+    let mut scratch = InUse {
+        ips: BTreeSet::new(),
+        ips6: BTreeSet::new(),
+        ports: used.ports.union(taken).copied().collect(),
+    };
+    if let Some(p) = scratch.next_port(range, rng) {
+        return p;
+    }
+    // Pool is full: pick a port inside `range` not already used on this Service
+    // if possible, else `range.start()` (never fail dry-run with `ErrFull`).
+    for p in i32::from(range.start())..=i32::from(range.end()) {
+        if !taken.contains(&p) {
+            return p;
+        }
+    }
+    i32::from(range.start())
 }
 
 /// NodePorts and `healthCheckNodePort`. Every port the Service keeps from
@@ -1183,11 +1921,17 @@ fn choose_secondary_ips(
 fn choose_ports(
     svc: &mut Service,
     old: Option<&Service>,
+    cfg: &ServiceAllocConfig,
+    dry_run: bool,
     used: &mut InUse,
     rng: &mut AllocRng,
     errs: &mut ErrorList,
 ) -> ApiResult<()> {
+    let range = cfg.node_port_range;
+    // Only count ports `old` actually held for its `spec.type` (upstream
+    // `alloc.go:773-786`: an ExternalName or ClusterIP Service holds no NodePorts).
     let old_ports: BTreeSet<i32> = old
+        .filter(|o| svc_allows_node_ports(o))
         .map(|o| {
             o.spec
                 .ports
@@ -1198,22 +1942,26 @@ fn choose_ports(
         })
         .unwrap_or_default();
     let old_hc = old
+        .filter(|o| needs_hc_port(o))
         .map(|o| o.spec.health_check_node_port)
         .filter(|p| *p > 0);
-    let typed = matches!(svc.spec.type_.as_str(), "NodePort" | "LoadBalancer");
+    let typed = svc_allows_node_ports(svc);
     let (np, hcn) = (needs_node_ports(svc), needs_hc_port(svc));
     let hc = svc.spec.health_check_node_port;
+    let mut dry_taken = BTreeSet::new();
     // 1. Retained values.
     if typed {
         for p in &svc.spec.ports {
             if old_ports.contains(&p.node_port) {
                 used.ports.insert(p.node_port);
+                dry_taken.insert(p.node_port);
             }
         }
     }
     let hc_retained = hcn && hc != 0 && old_hc == Some(hc);
     if hc_retained {
         used.ports.insert(hc);
+        dry_taken.insert(hc);
     }
     // 2. New explicit values (range + uniqueness). Within one Service a
     // traffic `nodePort` is unique per `(protocol, nodePort)` (like
@@ -1228,7 +1976,8 @@ fn choose_ports(
                 protocols.insert(p.protocol.as_str());
                 if !shared {
                     let path = spec().child("ports").index(i).child("nodePort");
-                    check_explicit_port(errs, used, &path, p.node_port);
+                    check_explicit_port(errs, used, range, &path, p.node_port);
+                    dry_taken.insert(p.node_port);
                 }
             }
         }
@@ -1236,7 +1985,8 @@ fn choose_ports(
     if hcn && hc != 0 && !hc_retained {
         // An explicitly requested `healthCheckNodePort` is allocated from
         // the same NodePort pool (upstream `allocHealthCheckNodePort`).
-        check_explicit_port(errs, used, &spec().child("healthCheckNodePort"), hc);
+        check_explicit_port(errs, used, range, &spec().child("healthCheckNodePort"), hc);
+        dry_taken.insert(hc);
     }
     // 3. Automatic values. Ports sharing a service `port` number (e.g. TCP
     // and UDP 53) share one NodePort (upstream `svcPortToNodePort`) unless
@@ -1260,7 +2010,14 @@ fn choose_ports(
                     .filter(|&n| !assigned.contains(&(p.protocol.clone(), n)));
                 p.node_port = match shared {
                     Some(n) => n,
-                    None => used.next_port(rng).ok_or_else(|| range_full("nodePort"))?,
+                    None if dry_run => {
+                        let picked = dry_run_next_port(range, used, &dry_taken, rng);
+                        dry_taken.insert(picked);
+                        picked
+                    }
+                    None => used
+                        .next_port(range, rng)
+                        .ok_or_else(|| range_full("nodePort"))?,
                 };
                 by_port.entry(p.port).or_insert(p.node_port);
                 assigned.insert((p.protocol.clone(), p.node_port));
@@ -1268,22 +2025,32 @@ fn choose_ports(
         }
     }
     if hcn && hc == 0 {
-        svc.spec.health_check_node_port =
-            used.next_port(rng).ok_or_else(|| range_full("nodePort"))?;
+        svc.spec.health_check_node_port = if dry_run {
+            let picked = dry_run_next_port(range, used, &dry_taken, rng);
+            dry_taken.insert(picked);
+            picked
+        } else {
+            used.next_port(range, rng)
+                .ok_or_else(|| range_full("nodePort"))?
+        };
     }
     Ok(())
 }
 
 /// Range + uniqueness check of an explicitly requested NodePort.
-fn check_explicit_port(errs: &mut ErrorList, used: &mut InUse, path: &FieldPath, port: i32) {
-    if !NODE_PORT_RANGE.contains(&port) {
+fn check_explicit_port(
+    errs: &mut ErrorList,
+    used: &mut InUse,
+    range: NodePortRange,
+    path: &FieldPath,
+    port: i32,
+) {
+    if !range.contains(port) {
         errs.push(FieldError::invalid(
             path,
             i64::from(port),
             format!(
-                "provided port is not in the valid range. The range of valid ports is {}-{}",
-                NODE_PORT_RANGE.start(),
-                NODE_PORT_RANGE.end()
+                "provided port is not in the valid range. The range of valid ports is {range}",
             ),
         ));
     } else if !used.ports.insert(port) {
@@ -1314,9 +2081,10 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&Service>,
         reserve: Reserve,
     ) -> ApiResult<SvcPlan> {
+        let families = self.service_alloc.ip_families();
         let old_norm = old.map(|o| {
             let mut c = o.clone();
-            default_on_read_service(&mut c, self.service_ip_families);
+            default_on_read_service(&mut c, families);
             c
         });
         let old_ref = old_norm.as_ref();
@@ -1330,14 +2098,23 @@ impl<S: KvStore> ApiPipeline<S> {
         let explicit = explicit_paths(svc);
         let primary_ip_path = cluster_ip_path(svc);
         normalize_cluster_ips(svc, old_ref);
-        init_ip_family_fields(svc, old_ref, self.service_ip_families)?;
+        init_ip_family_fields(svc, old_ref, families)?;
+        let dry_run = reserve == Reserve::No;
         let (mut used, seen) = self.services_in_use(svc, &id).await?;
         let mut rng = AllocRng::from_system();
-        choose(svc, old_ref, &primary_ip_path, &mut used, &mut rng)?;
+        choose(
+            svc,
+            old_ref,
+            &primary_ip_path,
+            &self.service_alloc,
+            dry_run,
+            &mut used,
+            &mut rng,
+        )?;
         if let Some(o) = old_ref {
             drop_type_dependent_fields(svc, o);
         }
-        let old_keys = old.map(reservation_keys).unwrap_or_default();
+        let old_keys = old_ref.map(reservation_keys).unwrap_or_default();
         Ok(match reserve {
             Reserve::No => SvcPlan::default(),
             Reserve::Hold => {
@@ -1509,12 +2286,21 @@ mod tests {
 
     #[test]
     fn cidr_bounds_and_membership() {
-        let (lo, hi) = cidr_bounds();
-        assert_eq!(Ipv4Addr::from(lo), Ipv4Addr::new(10, 96, 0, 1));
-        assert_eq!(Ipv4Addr::from(hi), Ipv4Addr::new(10, 111, 255, 254));
-        assert!(in_range("10.100.0.7").is_some());
-        assert!(in_range("10.112.0.1").is_none());
-        assert!(in_range("bogus").is_none());
+        let v4 = IpCidr::default_v4();
+        let (lo, count) = v4.usable_bounds().unwrap();
+        let hi = lo + u128::from(count - 1);
+        assert_eq!(
+            Ipv4Addr::from(u32::try_from(lo).unwrap()),
+            Ipv4Addr::new(10, 96, 0, 1)
+        );
+        assert_eq!(
+            Ipv4Addr::from(u32::try_from(hi).unwrap()),
+            Ipv4Addr::new(10, 111, 255, 254)
+        );
+        assert!(v4.contains_usable("10.100.0.7".parse().unwrap()));
+        assert!(!v4.contains_usable("10.112.0.1".parse().unwrap()));
+        assert!(!v4.contains_usable("10.96.0.0".parse().unwrap()));
+        assert!(!v4.contains_usable("10.111.255.255".parse().unwrap()));
         // Upstream KEP-3070 offsets: 256 for /12, 86 for 30000-32767.
         assert_eq!(calculate_ip_range_offset(12), 256);
         assert_eq!(calculate_ip_range_offset(24), 16);
@@ -1525,18 +2311,42 @@ mod tests {
         assert_eq!(calculate_port_range_offset(10000), 128);
         let mut u = InUse::default();
         let mut rng = AllocRng::from_seed(42);
-        let ip1 = u.next_ip(&mut rng).unwrap();
-        let ip2 = u.next_ip(&mut rng).unwrap();
+        let IpAddr::V4(ip1) = u.next_ip_for_cidr(v4, &mut rng).unwrap() else {
+            panic!("expected v4");
+        };
+        let IpAddr::V4(ip2) = u.next_ip_for_cidr(v4, &mut rng).unwrap() else {
+            panic!("expected v4");
+        };
         assert_ne!(ip1, ip2);
         // Dynamic IPs prefer the upper band (>= 10.96.1.1).
-        assert!(u32::from(ip1) >= lo + 256);
-        assert!(u32::from(ip2) >= lo + 256);
-        let p1 = u.next_port(&mut rng).unwrap();
-        let p2 = u.next_port(&mut rng).unwrap();
+        assert!(u128::from(u32::from(ip1)) >= lo + 256);
+        assert!(u128::from(u32::from(ip2)) >= lo + 256);
+        let npr = NodePortRange::default();
+        let p1 = u.next_port(npr, &mut rng).unwrap();
+        let p2 = u.next_port(npr, &mut rng).unwrap();
         assert_ne!(p1, p2);
         // Dynamic NodePorts prefer the upper band (>= 30086).
         assert!((30086..=32767).contains(&p1));
         assert!((30086..=32767).contains(&p2));
+    }
+
+    #[test]
+    fn ipv6_cidr_bounds_and_allocation() {
+        // IPv6 CIDR skips ::0 and includes the all-ones broadcast address.
+        let v6: IpCidr = "fd00:10:100::/124".parse().unwrap();
+        assert!(!v6.contains_usable("fd00:10:100::".parse().unwrap()));
+        assert!(v6.contains_usable("fd00:10:100::1".parse().unwrap()));
+        assert!(v6.contains_usable("fd00:10:100::f".parse().unwrap()));
+        assert!(!v6.contains_usable("fd00:10:100::10".parse().unwrap()));
+        // IPv6 dynamic allocation uses the IPv6 CIDR (upper band for /112).
+        let mut u = InUse::default();
+        let mut rng = AllocRng::from_seed(42);
+        let v6_big = IpCidr::default_v6();
+        let IpAddr::V6(v6_1) = u.next_ip_for_cidr(v6_big, &mut rng).unwrap() else {
+            panic!("expected v6");
+        };
+        assert!(v6_big.contains_usable(IpAddr::V6(v6_1)));
+        assert!(u128::from(v6_1) >= u128::from(DEFAULT_IPV6_SERVICE_CIDR.0) + 1 + 256);
     }
 
     #[test]

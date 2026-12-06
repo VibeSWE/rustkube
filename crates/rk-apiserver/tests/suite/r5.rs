@@ -197,44 +197,59 @@ fn concurrent_pipelines_racing_on_one_value_are_mutually_exclusive() {
     assert_eq!(get(&a, "a").0, 404);
     assert_consistent(&a);
 
-    // Auto-allocated values: concurrent creates remain mutually exclusive.
-    let side = ApiPipeline::new(store.inner.clone());
-    store.hook(NODE_PORTS.to_owned(), move || {
-        let (c, o) = req(&side, Method::Post, SVCS, svc("y", "NodePort"));
+    // Auto-allocated values: force a deterministic upper-band collision using a
+    // 17-port NodePort range (offset 16 -> sole upper-band port `30016`): both
+    // concurrent creates pick `30016`, `y` wins in the hook, and `x` retries via
+    // `Commit::Raced` and falls back to the static band `30000..=30015`.
+    let race_alloc = rk_apiserver::alloc::ServiceAllocConfig {
+        primary_cidr: rk_apiserver::alloc::IpCidr::default_v4(),
+        secondary_cidr: None,
+        node_port_range: rk_apiserver::alloc::NodePortRange::new(30000, 30016).unwrap(),
+    };
+    let race_store = FaultStore::default();
+    let ra = ApiPipeline::new(race_store.clone()).with_service_alloc(race_alloc);
+    let rside = ApiPipeline::new(race_store.inner.clone()).with_service_alloc(race_alloc);
+    race_store.hook(NODE_PORTS.to_owned(), move || {
+        let (c, o) = req(&rside, Method::Post, SVCS, svc("y", "NodePort"));
         assert_eq!(c, 201, "{o}");
-        let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
-        assert!((30086..=32767).contains(&np), "{o}");
+        assert_eq!(o["spec"]["ports"][0]["nodePort"], 30016, "{o}");
     });
-    let (c, x) = req(&a, Method::Post, SVCS, svc("x", "NodePort"));
-    assert_eq!(store.hooks_left(), 0);
+    let (c, x) = req(&ra, Method::Post, SVCS, svc("x", "NodePort"));
+    assert_eq!(race_store.hooks_left(), 0);
     assert_eq!(c, 201, "{x}");
     let x_np = x["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
-    let (_, y) = get(&a, "y");
-    assert_ne!(x["spec"]["clusterIP"], y["spec"]["clusterIP"], "{x} vs {y}");
-    assert_ne!(
-        x_np,
-        y["spec"]["ports"][0]["nodePort"].as_i64().unwrap(),
-        "{x} vs {y}"
+    let (_, y) = get(&ra, "y");
+    assert_eq!(y["spec"]["ports"][0]["nodePort"], 30016, "{y}");
+    assert!(
+        (30000..=30015).contains(&x_np),
+        "raced auto-alloc must retry into lower fallback band: {x}"
     );
-    assert_consistent(&a);
+    assert_ne!(x["spec"]["clusterIP"], y["spec"]["clusterIP"], "{x} vs {y}");
+    assert_consistent(&ra);
 
     // Same Service: B's update commits first; A's (RV-conditional) update
     // fails with `409` and neither A's new port nor the old one leaks.
+    // Use distinct static-band ports (`30001` / `30002`, outside dynamic
+    // `30086..=32767` and `b`'s `30000`) so random allocations can never collide.
+    let (c, x_default) = req(&a, Method::Post, SVCS, svc("x", "NodePort"));
+    assert_eq!(c, 201, "{x_default}");
+    let x_np = x_default["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert!((30086..=32767).contains(&x_np), "{x_default}");
     let (_, cur) = get(&a, "x");
     let side = ApiPipeline::new(store.inner.clone());
     store.hook(NODE_PORTS.to_owned(), move || {
         let (_, mut o) = get(&side, "x");
-        o["spec"]["ports"][0]["nodePort"] = json!(30200);
+        o["spec"]["ports"][0]["nodePort"] = json!(30002);
         let (c, o) = req(&side, Method::Put, &format!("{SVCS}/x"), o);
         assert_eq!(c, 200, "{o}");
     });
     let mut upd = cur;
-    upd["spec"]["ports"][0]["nodePort"] = json!(30100);
+    upd["spec"]["ports"][0]["nodePort"] = json!(30001);
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/x"), upd);
     assert_eq!(store.hooks_left(), 0);
     assert_eq!(c, 409, "{o}");
-    assert!(!reserved(&a, &port(30100)) && !reserved(&a, &port(x_np)));
-    assert!(reserved(&a, &port(30200)));
+    assert!(!reserved(&a, &port(30001)) && !reserved(&a, &port(x_np)));
+    assert!(reserved(&a, &port(30002)));
     assert_consistent(&a);
 }
 

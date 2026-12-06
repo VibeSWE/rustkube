@@ -1556,6 +1556,428 @@ fn sn6_single_stack_cluster_rejects_require_dual_stack_and_unconfigured_family()
     assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4"]));
 }
 
+#[test]
+fn p1_1_legacy_service_without_cluster_ips_cannot_change_primary_ip() {
+    use rk_api_core::{Service, ServicePort, ServiceSpec};
+    use rk_api_meta::{IntOrString, ObjectMeta};
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api();
+    // Seed a legacy stored Service with scalar `clusterIP` and empty `clusterIPs`
+    // (as persisted before plural `clusterIPs` existed).
+    let legacy = Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "legacy-ip".to_owned(),
+            namespace: "ns".to_owned(),
+            uid: "uid-legacy-ip".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.0.7".to_owned(),
+            ports: vec![ServicePort {
+                port: 80,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    };
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&legacy, &mut raw).unwrap();
+    let key = rk_apiserver::registry::SERVICES.key("ns", "legacy-ip");
+    block_on(a.store().txn(TxnRequest::put(key.into_bytes(), raw))).unwrap();
+
+    // GET decorates the legacy object with plural `clusterIPs` and `ipFamilies`.
+    let (c, got) = req(&a, Method::Get, &format!("{SVCS}/legacy-ip"), Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(got["spec"]["clusterIP"], "10.96.0.7");
+    assert_eq!(got["spec"]["clusterIPs"], json!(["10.96.0.7"]));
+    assert_eq!(got["spec"]["ipFamilies"], json!(["IPv4"]));
+
+    // PUT attempting to change the immutable primary IP on the legacy stored
+    // Service (whose raw storage still lacks `clusterIPs`) must be rejected
+    // with 422 (upstream `beginUpdate` normalizes `old` before validation).
+    let mut bad = got.clone();
+    bad["spec"]["clusterIP"] = json!("192.0.2.7");
+    bad["spec"]["clusterIPs"] = json!(["192.0.2.7"]);
+    let (c, err) = req(&a, Method::Put, &format!("{SVCS}/legacy-ip"), bad);
+    assert_eq!(c, 422, "{err}");
+    assert!(msg(&err).contains("may not change once set"), "{err}");
+
+    // Stored Service still has its original ClusterIP, and typed JSON PATCH
+    // sees the read-defaulted legacy `clusterIPs`/`ipFamilies` before decode.
+    let (c, patched) = patch(
+        &a,
+        &format!("{SVCS}/legacy-ip"),
+        "application/json-patch+json",
+        r#"[{"op":"test","path":"/spec/clusterIPs/0","value":"10.96.0.7"},{"op":"test","path":"/spec/ipFamilies/0","value":"IPv4"},{"op":"add","path":"/metadata/labels","value":{"patched":"yes"}}]"#,
+    );
+    assert_eq!(c, 200, "{patched}");
+    assert_eq!(patched["metadata"]["labels"]["patched"], "yes");
+    assert_eq!(patched["spec"]["clusterIPs"], json!(["10.96.0.7"]));
+
+    // Stored Service still has its original ClusterIP.
+    let (c, after) = req(&a, Method::Get, &format!("{SVCS}/legacy-ip"), Value::Null);
+    assert_eq!(c, 200, "{after}");
+    assert_eq!(after["spec"]["clusterIP"], "10.96.0.7");
+    assert_eq!(after["spec"]["clusterIPs"], json!(["10.96.0.7"]));
+}
+
+#[test]
+fn p1_2_legacy_headless_service_decorated_on_get_list_and_watch() {
+    use std::collections::BTreeMap;
+
+    use rk_api_core::{Service, ServicePort, ServiceSpec};
+    use rk_api_meta::{IntOrString, ObjectMeta};
+    use rk_apiserver::watch::{WatchItem, WatchParams};
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api();
+    // Seed pre-upgrade headless Services stored without `ipFamilies` / `clusterIPs`.
+    let hl_sel = Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "hl-sel-old".to_owned(),
+            namespace: "ns".to_owned(),
+            uid: "uid-hl-sel".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "None".to_owned(),
+            selector: Some(BTreeMap::from([("app".to_owned(), "web".to_owned())])),
+            ports: vec![ServicePort {
+                port: 80,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    };
+    let hl_nosel = Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "hl-nosel-old".to_owned(),
+            namespace: "ns".to_owned(),
+            uid: "uid-hl-nosel".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "None".to_owned(),
+            ports: vec![ServicePort {
+                port: 80,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    };
+    for (name, body) in [("hl-sel-old", hl_sel), ("hl-nosel-old", hl_nosel)] {
+        let mut raw = Vec::new();
+        rk_wire::encode_protobuf(&body, &mut raw).unwrap();
+        let key = rk_apiserver::registry::SERVICES.key("ns", name);
+        block_on(a.store().txn(TxnRequest::put(key.into_bytes(), raw))).unwrap();
+    }
+
+    // 1. GET returns defaulted `ipFamilies` and `ipFamilyPolicy`.
+    let (c, got_sel) = req(&a, Method::Get, &format!("{SVCS}/hl-sel-old"), Value::Null);
+    assert_eq!(c, 200, "{got_sel}");
+    assert_eq!(got_sel["spec"]["ipFamilies"], json!(["IPv4"]));
+    assert_eq!(got_sel["spec"]["ipFamilyPolicy"], "SingleStack");
+    assert_eq!(got_sel["spec"]["clusterIPs"], json!(["None"]));
+
+    let (c, got_nosel) = req(
+        &a,
+        Method::Get,
+        &format!("{SVCS}/hl-nosel-old"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{got_nosel}");
+    assert_eq!(got_nosel["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+    assert_eq!(got_nosel["spec"]["ipFamilyPolicy"], "RequireDualStack");
+
+    // 2. LIST returns decorated items too.
+    let (c, list) = req(&a, Method::Get, SVCS, Value::Null);
+    assert_eq!(c, 200, "{list}");
+    let items = list["items"].as_array().unwrap();
+    let sel_item = items
+        .iter()
+        .find(|i| i["metadata"]["name"] == "hl-sel-old")
+        .unwrap();
+    assert_eq!(sel_item["spec"]["ipFamilies"], json!(["IPv4"]));
+    let nosel_item = items
+        .iter()
+        .find(|i| i["metadata"]["name"] == "hl-nosel-old")
+        .unwrap();
+    assert_eq!(nosel_item["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+
+    // 3. WATCH (WatchList initial snapshot) decorates every emitted Service.
+    let mut watch = block_on(a.watch::<rk_api_core::Service>(
+        "ns",
+        &WatchParams {
+            send_initial_events: Some(true),
+            allow_bookmarks: true,
+            ..WatchParams::default()
+        },
+    ))
+    .unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    while let Some(item) = watch.try_next() {
+        match item {
+            WatchItem::Added(s) => {
+                seen.insert(s.metadata.name.clone(), s.spec.ip_families.clone());
+            }
+            WatchItem::Bookmark {
+                initial_events_end: true,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(seen.get("hl-sel-old"), Some(&vec!["IPv4".to_owned()]));
+    assert_eq!(
+        seen.get("hl-nosel-old"),
+        Some(&vec!["IPv4".to_owned(), "IPv6".to_owned()])
+    );
+}
+
+#[test]
+fn p1_3_dual_stack_allocates_per_family_v6_primary_and_rolls_back_on_partial_failure() {
+    use rk_apiserver::alloc::{IpCidr, NodePortRange, SERVICE_IP_RESERVATIONS, ServiceAllocConfig};
+    use rk_store_api::KvStore as _;
+
+    let v4: IpCidr = "10.100.0.0/28".parse().unwrap();
+    let v6: IpCidr = "fd00:10:100::/124".parse().unwrap();
+    let a = ApiPipeline::new(MvccCacher::new()).with_service_alloc(ServiceAllocConfig {
+        primary_cidr: v4,
+        secondary_cidr: Some(v6),
+        node_port_range: NodePortRange::default(),
+    });
+
+    // 1. RequireDualStack with no addresses allocates BOTH IPv4 and IPv6 addresses.
+    let mut dual = svc("dual-auto", "ClusterIP");
+    dual["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    let (c, o) = req(&a, Method::Post, SVCS, dual);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+    let ips = o["spec"]["clusterIPs"].as_array().unwrap();
+    assert_eq!(ips.len(), 2, "must allocate one address per family: {o}");
+    let ip0: std::net::IpAddr = ips[0].as_str().unwrap().parse().unwrap();
+    let ip1: std::net::IpAddr = ips[1].as_str().unwrap().parse().unwrap();
+    assert!(v4.contains_usable(ip0), "primary must be in v4 CIDR: {ip0}");
+    assert!(
+        v6.contains_usable(ip1),
+        "secondary must be in v6 CIDR: {ip1}"
+    );
+    assert_eq!(o["spec"]["clusterIP"], ips[0]);
+
+    // 2. IPv6-primary single-stack request allocates from the IPv6 CIDR (not IPv4).
+    let mut v6_only = svc("v6-primary", "ClusterIP");
+    v6_only["spec"]["ipFamilies"] = json!(["IPv6"]);
+    let (c, o) = req(&a, Method::Post, SVCS, v6_only);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv6"]));
+    let v6_ip: std::net::IpAddr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(v6.contains_usable(v6_ip), "must use v6 allocator: {v6_ip}");
+    assert_eq!(o["spec"]["clusterIPs"], json!([v6_ip.to_string()]));
+
+    // 3. IPv6-primary dual-stack allocates [IPv6, IPv4].
+    let mut v6_dual = svc("v6-dual", "ClusterIP");
+    v6_dual["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    v6_dual["spec"]["ipFamilies"] = json!(["IPv6", "IPv4"]);
+    let (c, o) = req(&a, Method::Post, SVCS, v6_dual);
+    assert_eq!(c, 201, "{o}");
+    let ips = o["spec"]["clusterIPs"].as_array().unwrap();
+    assert_eq!(ips.len(), 2, "{o}");
+    assert!(v6.contains_usable(ips[0].as_str().unwrap().parse().unwrap()));
+    assert!(v4.contains_usable(ips[1].as_str().unwrap().parse().unwrap()));
+    assert_eq!(o["spec"]["clusterIP"], ips[0]);
+
+    // 4. Partial failure rolls back: valid IPv4 + out-of-range IPv6 fails 422
+    //    and leaves no IPv4 reservation behind.
+    let mut bad = svc("bad-partial", "ClusterIP");
+    bad["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    bad["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
+    bad["spec"]["clusterIP"] = json!("10.100.0.5");
+    bad["spec"]["clusterIPs"] = json!(["10.100.0.5", "2001:db8::99"]);
+    let (c, o) = req(&a, Method::Post, SVCS, bad);
+    assert_eq!(c, 422, "{o}");
+    let key = format!("{SERVICE_IP_RESERVATIONS}10.100.0.5");
+    assert!(
+        block_on(a.store().get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+
+    // 5. Partial failure when IPv6 range is exhausted rolls back the IPv4 auto-alloc.
+    let tiny = ApiPipeline::new(MvccCacher::new()).with_service_alloc(ServiceAllocConfig {
+        primary_cidr: v4,
+        secondary_cidr: Some("fd00:99::/127".parse().unwrap()), // 1 usable IP: fd00:99::1
+        node_port_range: NodePortRange::default(),
+    });
+    let mut first = svc("fill-v6", "ClusterIP");
+    first["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    let (c, first_out) = req(&tiny, Method::Post, SVCS, first);
+    assert_eq!(c, 201, "{first_out}");
+    assert_eq!(first_out["spec"]["clusterIPs"][1], "fd00:99::1");
+    let mut second = svc("exhaust-v6", "ClusterIP");
+    second["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    let (c, o) = req(&tiny, Method::Post, SVCS, second);
+    assert_eq!(c, 500, "{o}");
+    let page = block_on(
+        tiny.store()
+            .list_page(SERVICE_IP_RESERVATIONS.as_bytes(), None, 0, None),
+    )
+    .unwrap();
+    assert_eq!(
+        page.entries.len(),
+        2,
+        "failed dual-stack create must not leak an IPv4 reservation"
+    );
+
+    // 6. Upgrade SingleStack -> RequireDualStack allocates the secondary IPv6,
+    //    and downgrade back to SingleStack releases it.
+    let (c, s1) = req(&a, Method::Post, SVCS, svc("up-down", "ClusterIP"));
+    assert_eq!(c, 201, "{s1}");
+    assert_eq!(s1["spec"]["clusterIPs"].as_array().unwrap().len(), 1);
+    let mut up = s1.clone();
+    up["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    let (c, s2) = req(&a, Method::Put, &format!("{SVCS}/up-down"), up);
+    assert_eq!(c, 200, "{s2}");
+    let up_ips = s2["spec"]["clusterIPs"].as_array().unwrap();
+    assert_eq!(up_ips.len(), 2, "{s2}");
+    assert_eq!(up_ips[0], s1["spec"]["clusterIP"]);
+    let upgraded_v6 = up_ips[1].as_str().unwrap().to_owned();
+    assert!(v6.contains_usable(upgraded_v6.parse().unwrap()));
+    let mut down = s2.clone();
+    down["spec"]["ipFamilyPolicy"] = json!("SingleStack");
+    let (c, s3) = req(&a, Method::Put, &format!("{SVCS}/up-down"), down);
+    assert_eq!(c, 200, "{s3}");
+    assert_eq!(s3["spec"]["clusterIPs"], json!([s1["spec"]["clusterIP"]]));
+    let v6_key = format!("{SERVICE_IP_RESERVATIONS}{upgraded_v6}");
+    assert!(
+        block_on(a.store().get(v6_key.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+}
+
+#[test]
+fn p1_5_external_name_transition_does_not_reserve_unused_node_port() {
+    use rk_apiserver::alloc::NODE_PORT_RESERVATIONS;
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api();
+    let mut np = svc("ext-np", "NodePort");
+    np["spec"]["ports"][0]["nodePort"] = json!(31000);
+    let (c, created) = req(&a, Method::Post, SVCS, np);
+    assert_eq!(c, 201, "{created}");
+    assert_eq!(created["spec"]["ports"][0]["nodePort"], 31000);
+
+    // PUT as ExternalName while changing nodePort to 31001: field-drop keeps
+    // 31001 because it differs from 31000, but ExternalName must release 31000
+    // and reserve NOTHING (not 31001).
+    let mut ext = created;
+    ext["spec"]["type"] = json!("ExternalName");
+    ext["spec"]["externalName"] = json!("example.com");
+    ext["spec"]["ports"][0]["nodePort"] = json!(31001);
+    let (c, updated) = req(&a, Method::Put, &format!("{SVCS}/ext-np"), ext);
+    assert_eq!(c, 200, "{updated}");
+
+    let k31000 = format!("{NODE_PORT_RESERVATIONS}31000");
+    let k31001 = format!("{NODE_PORT_RESERVATIONS}31001");
+    assert!(
+        block_on(a.store().get(k31000.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+    assert!(
+        block_on(a.store().get(k31001.as_bytes(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+
+    // Startup repair must also not treat ExternalName's 31001 as held.
+    block_on(a.store().txn(TxnRequest::put(
+        k31001.as_bytes().to_vec(),
+        b"ns/stale-owner".to_vec(),
+    )))
+    .unwrap();
+    let reclaimed = block_on(a.reclaim_legacy_orphan_service_reservations()).unwrap();
+    assert_eq!(reclaimed, 1, "orphan 31001 must be reclaimed");
+
+    // Later NodePort Services can claim both 31001 and 31000.
+    let mut claim_31001 = svc("claim-31001", "NodePort");
+    claim_31001["spec"]["ports"][0]["nodePort"] = json!(31001);
+    let (c, o) = req(&a, Method::Post, SVCS, claim_31001);
+    assert_eq!(c, 201, "{o}");
+
+    let mut claim_31000 = svc("claim-31000", "NodePort");
+    claim_31000["spec"]["ports"][0]["nodePort"] = json!(31000);
+    let (c, o) = req(&a, Method::Post, SVCS, claim_31000);
+    assert_eq!(c, 201, "{o}");
+}
+
+#[test]
+fn p2_a_dry_run_matches_upstream_ip_and_port_allocator_semantics() {
+    use rk_apiserver::alloc::{IpCidr, NodePortRange, ServiceAllocConfig};
+
+    let a = api();
+    let mut held = svc("dns", "ClusterIP");
+    held["spec"]["clusterIP"] = json!("10.96.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, held);
+    assert_eq!(c, 201, "{o}");
+
+    // Dry-run requesting an already-allocated in-range IP succeeds (upstream
+    // `ipallocator/ipallocator.go:198-209` skips occupancy checks on dryRun).
+    let mut dry_same = svc("dry-same", "ClusterIP");
+    dry_same["spec"]["clusterIP"] = json!("10.96.0.10");
+    let (c, o) = req(&a, Method::Post, &format!("{SVCS}?dryRun=All"), dry_same);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["clusterIP"], "10.96.0.10");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{SVCS}/dry-same"), Value::Null).0,
+        404
+    );
+
+    // Dry-run requesting an out-of-range IP still fails 422.
+    let mut dry_oob = svc("dry-oob", "ClusterIP");
+    dry_oob["spec"]["clusterIP"] = json!("192.0.2.10");
+    let (c, o) = req(&a, Method::Post, &format!("{SVCS}?dryRun=All"), dry_oob);
+    assert_eq!(c, 422, "{o}");
+
+    // Dry-run auto-allocation succeeds even when the NodePort pool is full
+    // (upstream `portallocator/operation.go:132-158`).
+    let tiny = ApiPipeline::new(MvccCacher::new()).with_service_alloc(ServiceAllocConfig {
+        primary_cidr: IpCidr::default_v4(),
+        secondary_cidr: None,
+        node_port_range: NodePortRange::new(31000, 31000).unwrap(),
+    });
+    let (c, o) = req(&tiny, Method::Post, SVCS, svc("only-np", "NodePort"));
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ports"][0]["nodePort"], 31000);
+    let (c, o) = req(
+        &tiny,
+        Method::Post,
+        &format!("{SVCS}?dryRun=All"),
+        svc("dry-full-np", "NodePort"),
+    );
+    assert_eq!(c, 201, "{o}");
+}
+
 const PCS: &str = "/apis/scheduling.k8s.io/v1/priorityclasses";
 
 fn pc(name: &str, value: i64, global: bool) -> Value {

@@ -16,6 +16,8 @@ pub const DEFAULT_METRICS_BIND_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10260);
 /// Default `--service-cidr` (upstream `--service-cluster-ip-range`).
 pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
+/// Default `--service-node-port-range`.
+pub const DEFAULT_SERVICE_NODE_PORT_RANGE: &str = "30000-32767";
 /// Default `--pod-cidr` (`--cluster-cidr`).
 pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
 /// Default `--node-name`.
@@ -31,9 +33,8 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/rustkube/rt.sock";
 /// Default maximum wait for kubelet health and Node `Ready=True` during startup.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// The ClusterIP range `rk-apiserver`'s allocator serves
-/// ([`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]); `--service-cidr` must match
-/// it so `default/kubernetes` and auto-allocated Services agree.
+/// Default ClusterIP range (`10.96.0.0/12`, matching
+/// [`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]).
 pub const APISERVER_SERVICE_RANGE: Ipv4Cidr = Ipv4Cidr {
     addr: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.0,
     prefix: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.1,
@@ -250,8 +251,17 @@ pub struct ServerConfig {
     pub wal: WalTuning,
     /// Admin kubeconfig path (default `<data-dir>/admin.kubeconfig`).
     pub kubeconfig_out: Option<PathBuf>,
-    /// Service ClusterIP range (must lie inside [`APISERVER_SERVICE_RANGE`]).
+    /// Primary IPv4 Service ClusterIP range (`--service-cidr` /
+    /// `--service-cluster-ip-range`, validated per upstream
+    /// `pkg/controlplane/apiserver/options/options.go:364-384`).
     pub service_cidr: Ipv4Cidr,
+    /// Optional secondary IPv6 Service ClusterIP range for dual-stack
+    /// `--service-cidr <v4>,<v6>` (upstream
+    /// `cmd/kube-apiserver/app/options/validation.go:36-84`).
+    pub secondary_service_cidr: Option<rk_apiserver::alloc::IpCidr>,
+    /// Inclusive Service NodePort range (`--service-node-port-range`, default
+    /// `30000-32767`, upstream `cmd/kube-apiserver/app/options/options.go:127`).
+    pub service_node_port_range: rk_apiserver::alloc::NodePortRange,
     /// Pod network range assigned to the node (`spec.podCIDR`).
     pub pod_cidr: Ipv4Cidr,
     /// Cluster DNS IP (`kube-dns` Service ClusterIP) injected into `ClusterFirst`
@@ -411,6 +421,8 @@ impl ServerConfig {
                 addr: Ipv4Addr::new(10, 96, 0, 0),
                 prefix: 12,
             },
+            secondary_service_cidr: None,
+            service_node_port_range: rk_apiserver::alloc::NodePortRange::default(),
             pod_cidr: Ipv4Cidr {
                 addr: Ipv4Addr::new(10, 244, 0, 0),
                 prefix: 16,
@@ -497,6 +509,20 @@ impl ServerConfig {
         }
     }
 
+    /// Service ClusterIP / NodePort allocator configuration threaded into
+    /// `rk-apiserver`'s [`rk_apiserver::ApiPipeline`].
+    #[must_use]
+    pub fn service_alloc_config(&self) -> rk_apiserver::alloc::ServiceAllocConfig {
+        rk_apiserver::alloc::ServiceAllocConfig {
+            primary_cidr: rk_apiserver::alloc::IpCidr::V4 {
+                addr: self.service_cidr.addr,
+                prefix: self.service_cidr.prefix,
+            },
+            secondary_cidr: self.secondary_service_cidr,
+            node_port_range: self.service_node_port_range,
+        }
+    }
+
     /// The `kubernetes` Service ClusterIP (first host of the service CIDR).
     #[must_use]
     pub fn kubernetes_service_ip(&self) -> Ipv4Addr {
@@ -568,12 +594,12 @@ impl ServerConfig {
                 self.node_name
             )));
         }
-        if self.service_cidr != APISERVER_SERVICE_RANGE {
-            return Err(err_config(format!(
-                "--service-cidr {} must match the apiserver ClusterIP allocator range {APISERVER_SERVICE_RANGE}",
-                self.service_cidr
-            )));
-        }
+        // Validate primary/secondary Service ClusterIP CIDRs and NodePort range
+        // per upstream `cmd/kube-apiserver/app/options/options.go:123-129`,
+        // `validation.go:36-84`, and `pkg/controlplane/apiserver/options/options.go:364-384`.
+        self.service_alloc_config()
+            .validate()
+            .map_err(|e| err_config(format!("--service-cidr: {e}")))?;
         if self.startup_timeout.is_zero() {
             return Err(err_config("startup_timeout must be > 0"));
         }
@@ -583,9 +609,6 @@ impl ServerConfig {
                 "--cluster-domain {:?} is not a valid DNS domain",
                 self.cluster_domain
             )));
-        }
-        if self.service_cidr.prefix >= 31 {
-            return Err(err_config("--service-cidr must hold at least two hosts"));
         }
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
@@ -726,11 +749,21 @@ mod tests {
         c.node_name = "Bad_Node".into();
         assert!(c.validate().is_err());
         c.node_name = "n1".into();
+        // Upstream accepts arbitrary valid CIDRs with >= 8 addresses (e.g. /16, /28, /29).
         c.service_cidr = "192.168.0.0/16".parse().unwrap();
+        assert!(c.validate().is_ok());
+        c.service_cidr = "10.100.0.0/28".parse().unwrap();
+        assert!(c.validate().is_ok());
+        // Dual-stack v4,v6 is accepted; same-family v4,v4 is rejected.
+        c.secondary_service_cidr = Some("fd00:10:100::/112".parse().unwrap());
+        assert!(c.validate().is_ok());
+        c.secondary_service_cidr = Some("10.200.0.0/28".parse().unwrap());
         assert!(c.validate().is_err());
-        // Sub-range of 10.96.0.0/12 must also be rejected because rk-apiserver's
-        // allocator is fixed to 10.96.0.0/12.
-        c.service_cidr = "10.100.0.0/16".parse().unwrap();
+        c.secondary_service_cidr = Some("fd00::/48".parse().unwrap());
+        assert!(c.validate().is_err());
+        c.secondary_service_cidr = None;
+        // Smaller than /29 (< 8 addresses) is rejected per upstream ServiceIPRange.
+        c.service_cidr = "10.100.0.0/30".parse().unwrap();
         assert!(c.validate().is_err());
     }
 

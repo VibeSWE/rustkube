@@ -2180,18 +2180,18 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     handle.shutdown().await.unwrap();
 }
 
-/// [P2-5] `--service-cidr` must match `rk-apiserver`'s allocator range (`10.96.0.0/12`),
-/// and persisted `default/kubernetes` Service `clusterIP`, `port`, `targetPort`, and
-/// `protocol` are validated/reconciled on restart.
+/// [P2-5 / P1-4] `--service-cidr` validates upstream CIDR size rules (`>= 8`
+/// addresses), and persisted `default/kubernetes` Service `clusterIP`, `port`,
+/// `targetPort`, and `protocol` are validated/reconciled on restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p2_5_service_cidr_validation_and_persisted_kubernetes_service_check() {
     let dir = TempDir::new().unwrap();
     let mut bad_cfg = ServerConfig::for_tests(dir.path());
-    bad_cfg.service_cidr = "10.100.0.0/16".parse().unwrap();
+    bad_cfg.service_cidr = "10.100.0.0/30".parse().unwrap();
     assert_eq!(
         bad_cfg.validate().unwrap_err().kind(),
         ErrorKind::Config,
-        "unsupported sub-CIDR must be rejected at config validation"
+        "CIDR smaller than /29 (< 8 addresses) must be rejected at config validation"
     );
 
     let mut cfg1 = ServerConfig::for_tests(dir.path());
@@ -2264,6 +2264,141 @@ async fn p2_5_service_cidr_validation_and_persisted_kubernetes_service_check() {
         .await
         .expect_err("persisted default/kubernetes Service with wrong ClusterIP must fail closed");
     assert_eq!(err.kind(), ErrorKind::Bootstrap);
+}
+
+/// [P1-4] Shipped server accepts custom Service CIDRs (`/28`, dual-stack `v4,v6`)
+/// and `--service-node-port-range`, threads them into the API pipeline, and
+/// serves both explicit and auto-allocated Services in those ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_4_configured_service_cidr_node_port_range_and_dual_stack_end_to_end() {
+    use rk_api_core::{Service, ServicePort, ServiceSpec};
+    use rk_api_meta::{IntOrString, ObjectMeta};
+    use rustkube_server_single::cli::{Command, parse_args};
+
+    let dir = TempDir::new().unwrap();
+    let Command::RunSingleNode(mut cfg) = parse_args([
+        "server",
+        "--single-node",
+        "--ephemeral",
+        "--fake-runtime",
+        "--no-controllers",
+        "--no-proxy",
+        "--bind-addr",
+        "127.0.0.1:0",
+        "--metrics-bind-addr",
+        "127.0.0.1:0",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--service-cidr",
+        "10.100.0.0/28,fd00:10:100::/112",
+        "--service-node-port-range",
+        "31000-31031",
+    ])
+    .unwrap() else {
+        panic!("expected RunSingleNode");
+    };
+    cfg.startup_timeout = Duration::from_secs(5);
+
+    let handle = SingleNodeServer::start(*cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    // `default/kubernetes` gets first host of `10.100.0.0/28` (`10.100.0.1`).
+    let k8s_svc = remote
+        .get_typed::<SvcObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k8s_svc.0.spec.cluster_ip, "10.100.0.1");
+
+    // Explicit ClusterIP 10.100.0.5 and NodePort 31001 succeed.
+    let explicit = SvcObj(Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "p1-4-np".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "NodePort".to_owned(),
+            cluster_ip: "10.100.0.5".to_owned(),
+            ports: vec![ServicePort {
+                port: 80,
+                node_port: 31001,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    });
+    let created = remote
+        .create_typed(&ctx, &explicit, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created.0.spec.cluster_ip, "10.100.0.5");
+    assert_eq!(created.0.spec.ports[0].node_port, 31001);
+
+    // Dual-stack `RequireDualStack` allocates both IPv4 (`10.100.0.0/28`) and IPv6 (`fd00:10:100::/112`).
+    let dual = SvcObj(Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "p1-4-dual".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            ip_family_policy: Some("RequireDualStack".to_owned()),
+            ports: vec![ServicePort {
+                port: 80,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    });
+    let dual_out = remote
+        .create_typed(&ctx, &dual, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(dual_out.0.spec.ip_families, vec!["IPv4", "IPv6"]);
+    assert_eq!(dual_out.0.spec.cluster_ips.len(), 2);
+    let v4_cidr: rk_apiserver::alloc::IpCidr = "10.100.0.0/28".parse().unwrap();
+    let v6_cidr: rk_apiserver::alloc::IpCidr = "fd00:10:100::/112".parse().unwrap();
+    assert!(v4_cidr.contains_usable(dual_out.0.spec.cluster_ips[0].parse().unwrap()));
+    assert!(v6_cidr.contains_usable(dual_out.0.spec.cluster_ips[1].parse().unwrap()));
+
+    // Out-of-range NodePort (30001 outside 31000-31031) is rejected with 422.
+    let mut bad_np = explicit.clone();
+    bad_np.0.metadata.name = "p1-4-bad-np".to_owned();
+    bad_np.0.spec.cluster_ip.clear();
+    bad_np.0.spec.ports[0].node_port = 30001;
+    let err = remote
+        .create_typed(&ctx, &bad_np, &CreateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().map(|s| s.code), Some(422), "{err}");
+
+    // Out-of-range ClusterIP (10.96.0.5 outside 10.100.0.0/28) is rejected with 422.
+    let mut bad_ip = explicit;
+    bad_ip.0.metadata.name = "p1-4-bad-ip".to_owned();
+    bad_ip.0.spec.cluster_ip = "10.96.0.5".to_owned();
+    bad_ip.0.spec.ports[0].node_port = 31002;
+    let err = remote
+        .create_typed(&ctx, &bad_ip, &CreateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().map(|s| s.code), Some(422), "{err}");
+
+    handle.shutdown().await.unwrap();
 }
 
 /// [P2-6] Restarting with a different `--node-name` reconciles
