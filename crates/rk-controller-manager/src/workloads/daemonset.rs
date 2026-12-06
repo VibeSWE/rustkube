@@ -64,8 +64,34 @@ use crate::workloads::history::{
 };
 use crate::workloads::timer::DeadlineTimer;
 
-/// `pod-template-generation` pod label.
+/// `pod-template-generation` pod label (only set when
+/// [`DEPRECATED_TEMPLATE_GENERATION_ANNOTATION`] is present on the DaemonSet;
+/// `pkg/controller/daemon/util/daemonset_util.go:35,115`).
 pub const POD_TEMPLATE_GENERATION_LABEL: &str = "pod-template-generation";
+/// `deprecated.daemonset.template.generation` DaemonSet annotation
+/// (`k8s.io/api/apps/v1/types.go:30`).
+pub const DEPRECATED_TEMPLATE_GENERATION_ANNOTATION: &str =
+    "deprecated.daemonset.template.generation";
+
+/// Upstream `util.GetTemplateGeneration`
+/// (`pkg/controller/daemon/util/daemonset_util.go:35-45`): parses the
+/// deprecated generation annotation if present; returns `None` when absent or
+/// unparseable.
+#[must_use]
+pub fn template_generation(ds: &DaemonSet) -> Option<i64> {
+    ds.metadata
+        .annotations
+        .as_ref()?
+        .get(DEPRECATED_TEMPLATE_GENERATION_ANNOTATION)?
+        .parse::<i64>()
+        .ok()
+}
+
+/// Upstream `podutil.IsPodTerminal`: `Succeeded` or `Failed`.
+#[must_use]
+fn is_pod_terminal(pod: &Pod) -> bool {
+    pod.status.phase == phase::SUCCEEDED || pod.status.phase == phase::FAILED
+}
 /// Upstream DaemonSet `BurstReplicas`.
 pub const DS_BURST_REPLICAS: usize = 250;
 /// `RollingUpdate` strategy.
@@ -572,10 +598,16 @@ where
 
     /// Claimed pods grouped by TARGET node (oldest first): bound pods by
     /// `spec.nodeName`, scheduler-pending pods by their node-name affinity
-    /// (upstream `getNodesToDaemonPods`); pods with neither are skipped.
+    /// (upstream `getNodesToDaemonPods`,
+    /// `pkg/controller/daemon/daemon_controller.go:802`); pods with neither or
+    /// terminal pods carrying a `deletionTimestamp` are skipped, while a
+    /// non-terminal (e.g. `Running`) pod with `deletionTimestamp` still counts.
     fn by_node(pods: &[Arc<PodObj>]) -> BTreeMap<String, Vec<Arc<PodObj>>> {
         let mut out: BTreeMap<String, Vec<Arc<PodObj>>> = BTreeMap::new();
         for p in pods {
+            if p.metadata.deletion_timestamp.is_some() && is_pod_terminal(p) {
+                continue;
+            }
             let Some(node) = target_node(p) else {
                 continue;
             };
@@ -776,15 +808,21 @@ where
             format!("{}-", ds.metadata.name),
             new_controller_ref(ds),
         );
-        let generation = ds.metadata.generation.to_string();
         let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
         labels.insert(CONTROLLER_REVISION_HASH_LABEL.to_owned(), hash.to_owned());
-        labels.insert(POD_TEMPLATE_GENERATION_LABEL.to_owned(), generation);
+        // Upstream `util.CreatePodTemplate` (`daemonset_util.go:35,115`): only
+        // attach `pod-template-generation` when the deprecated annotation is set.
+        if let Some(generation) = template_generation(ds) {
+            labels.insert(
+                POD_TEMPLATE_GENERATION_LABEL.to_owned(),
+                generation.to_string(),
+            );
+        }
         add_daemon_tolerations(&mut pod);
-        // Upstream: the default scheduler binds the pod; only the target
-        // node affinity is set (never `spec.nodeName`).
+        // Upstream `daemon_controller.go:1085-1093`: add the required node
+        // affinity for `node`, preserving any explicit `spec.nodeName` pin on
+        // the template.
         replace_node_name_affinity(&mut pod, node);
-        pod.spec.node_name.clear();
         match self
             .ctx
             .sink
@@ -869,11 +907,16 @@ where
             (0, 0, 0, 0, 0, 0);
         let mut wake: Option<Duration> = None;
         for node in nodes {
+            // Upstream `getNodesToDaemonPods` (`daemon_controller.go:802,1211`):
+            // a non-terminal (e.g. Running) pod with `deletionTimestamp` still
+            // counts until it reaches a terminal phase (`Succeeded` / `Failed`).
             let pods: Vec<&Arc<PodObj>> = by_node
                 .get(&node.metadata.name)
                 .map(|v| {
                     v.iter()
-                        .filter(|p| p.metadata.deletion_timestamp.is_none())
+                        .filter(|p| {
+                            !(p.metadata.deletion_timestamp.is_some() && is_pod_terminal(p))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();

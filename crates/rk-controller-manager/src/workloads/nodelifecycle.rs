@@ -87,6 +87,12 @@ pub const NODE_MONITOR_PERIOD: Duration = Duration::from_secs(5);
 pub const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
 /// `topology.kubernetes.io/region`.
 pub const REGION_LABEL: &str = "topology.kubernetes.io/region";
+/// Deprecated `failure-domain.beta.kubernetes.io/zone`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:40`).
+pub const LEGACY_ZONE_LABEL: &str = "failure-domain.beta.kubernetes.io/zone";
+/// Deprecated `failure-domain.beta.kubernetes.io/region`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:45`).
+pub const LEGACY_REGION_LABEL: &str = "failure-domain.beta.kubernetes.io/region";
 /// Namespace of the per-node heartbeat Leases.
 pub const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// Nodes with this label count in no zone (upstream
@@ -190,15 +196,31 @@ pub fn compute_zone_state(ready: usize, not_ready: usize, threshold: f64) -> Zon
     ZoneState::Normal
 }
 
-/// Upstream `getZoneKey`: `region:\0:zone`.
+/// Upstream `nodetopology.GetZoneKey`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:31-58`): checks the
+/// deprecated `failure-domain.beta.kubernetes.io/{zone,region}` labels first
+/// and falls back to `topology.kubernetes.io/{zone,region}`; returns `""`
+/// when both are empty, otherwise `region:\0:zone`.
 #[must_use]
 pub fn zone_key(node: &Node) -> String {
-    let region = node.metadata.label(REGION_LABEL).unwrap_or_default();
-    let zone = node.metadata.label(ZONE_LABEL).unwrap_or_default();
+    let zone = node
+        .metadata
+        .label(LEGACY_ZONE_LABEL)
+        .or_else(|| node.metadata.label(ZONE_LABEL))
+        .unwrap_or_default();
+    let region = node
+        .metadata
+        .label(LEGACY_REGION_LABEL)
+        .or_else(|| node.metadata.label(REGION_LABEL))
+        .unwrap_or_default();
+    if region.is_empty() && zone.is_empty() {
+        return String::new();
+    }
     format!("{region}:\u{0}:{zone}")
 }
 
-/// Upstream `ReducedQPSFunc` / `HealthyQPSFunc` per zone state.
+/// Upstream `ReducedQPSFunc` / `HealthyQPSFunc` per zone state
+/// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:1263-1274`).
 #[must_use]
 pub fn zone_eviction_rate(cfg: &NodeLifecycleConfig, state: ZoneState, zone_size: usize) -> f64 {
     match state {
@@ -838,36 +860,25 @@ where
     }
 
     /// `(state, size)` of `zone` plus whether every zone is fully disrupted.
-    fn zone_view(&self, zone: &str) -> (ZoneState, usize, bool) {
-        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
-        // Zone existence is tracked independently of health counting: a
-        // zone holding only excluded nodes keeps its token bucket.
-        let mut zones: HashSet<String> = HashSet::new();
-        for n in self.nodes.list_all() {
-            let key = zone_key(&n);
-            if n.metadata.label(EXCLUDE_DISRUPTION_LABEL).is_some() {
-                zones.insert(key);
-                continue;
-            }
-            let e = counts.entry(key.clone()).or_insert((0, 0));
-            zones.insert(key);
-            if node_condition(&n, "Ready").is_some_and(|c| c.status == "True") {
-                e.0 += 1;
-            } else {
-                e.1 += 1;
-            }
-        }
-        let thr = self.cfg.unhealthy_zone_threshold;
-        let all_full = !counts.is_empty()
-            && counts
-                .values()
-                .all(|(r, nr)| compute_zone_state(*r, *nr, thr) == ZoneState::FullDisruption);
+    ///
+    /// Upstream (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:748`)
+    /// computes zone state from the conditions the health pass just returned,
+    /// not from a stale informer snapshot: `current` overrides the informer's
+    /// entry for `current.metadata.name`, preventing a same-pass eviction race
+    /// when a lone (or last healthy) node just transitioned to `Unknown`.
+    fn zone_view(&self, current: &Node, zone: &str) -> (ZoneState, usize, bool) {
+        let cached = self.nodes.list_all();
+        let (state, size, all_full, zones) = compute_zone_view(
+            cached.iter().map(|n| &n.0),
+            current,
+            zone,
+            self.cfg.unhealthy_zone_threshold,
+        );
         self.limiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|z, _| zones.contains(z));
-        let (r, nr) = counts.get(zone).copied().unwrap_or((0, 0));
-        (compute_zone_state(r, nr, thr), r + nr, all_full)
+        (state, size, all_full)
     }
 
     /// Takes a zone token or returns how long until one is free.
@@ -932,10 +943,24 @@ where
             TAINT_NOT_READY
         };
         let zone = zone_key(node);
-        let (state, size, all_full) = self.zone_view(&zone);
+        let (state, size, all_full) = self.zone_view(node, &zone);
         if all_full {
-            // Control-plane disruption mode: stop evicting everywhere.
+            // Control-plane disruption mode (`node_lifecycle_controller.go:1090`):
+            // stop evicting everywhere and strip NoExecute taints on this node
+            // (plus wake any peer nodes still carrying them).
             taints.retain(|t| !is_ne(t, TAINT_NOT_READY) && !is_ne(t, TAINT_UNREACHABLE));
+            for peer in self.nodes.list_all() {
+                if peer.metadata.name != node.metadata.name
+                    && peer
+                        .spec
+                        .taints
+                        .iter()
+                        .any(|t| is_ne(t, TAINT_NOT_READY) || is_ne(t, TAINT_UNREACHABLE))
+                {
+                    self.timer
+                        .schedule_after(ObjectKey::cluster(&peer.metadata.name), Duration::ZERO);
+                }
+            }
             return TaintStep::RetryAfter(NODE_MONITOR_PERIOD);
         }
         if taints.iter().any(|t| is_ne(t, want)) {
@@ -1092,6 +1117,60 @@ where
     ) -> Result<ReconcileAction, ControllerError> {
         self.sync(&key).await
     }
+}
+
+/// Pure zone-state aggregation matching upstream
+/// `pkg/controller/nodelifecycle/node_lifecycle_controller.go:748`: `current`
+/// overrides any stale informer entry with the same name so a node that just
+/// transitioned to `Unknown` in `health_pass` is counted with its fresh
+/// conditions in the very same reconcile pass.
+fn compute_zone_view<'a>(
+    cached: impl IntoIterator<Item = &'a Node>,
+    current: &Node,
+    zone: &str,
+    threshold: f64,
+) -> (ZoneState, usize, bool, HashSet<String>) {
+    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    // Zone existence is tracked independently of health counting: a
+    // zone holding only excluded nodes keeps its token bucket.
+    let mut zones: HashSet<String> = HashSet::new();
+    let mut seen_current = false;
+    let mut record = |n: &Node| {
+        let key = zone_key(n);
+        if n.metadata.label(EXCLUDE_DISRUPTION_LABEL).is_some() {
+            zones.insert(key);
+            return;
+        }
+        let e = counts.entry(key.clone()).or_insert((0, 0));
+        zones.insert(key);
+        if node_condition(n, "Ready").is_some_and(|c| c.status == "True") {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+    };
+    for n in cached {
+        if n.metadata.name == current.metadata.name {
+            seen_current = true;
+            record(current);
+        } else {
+            record(n);
+        }
+    }
+    if !seen_current {
+        record(current);
+    }
+    let all_full = !counts.is_empty()
+        && counts
+            .values()
+            .all(|(r, nr)| compute_zone_state(*r, *nr, threshold) == ZoneState::FullDisruption);
+    let (r, nr) = counts.get(zone).copied().unwrap_or((0, 0));
+    (
+        compute_zone_state(r, nr, threshold),
+        r + nr,
+        all_full,
+        zones,
+    )
 }
 
 #[cfg(test)]
@@ -1305,5 +1384,58 @@ mod tests {
             desired_no_schedule(&node),
             vec![TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE]
         );
+    }
+
+    /// Astra R1 P0-3: `zone_key` matches upstream `nodetopology.GetZoneKey`
+    /// (`component-helpers/node/topology/helpers.go:31-58`).
+    #[test]
+    fn p0_3_zone_key_supports_legacy_beta_labels_and_empty() {
+        let mut unlabeled = Node::default();
+        assert_eq!(zone_key(&unlabeled), "");
+        unlabeled.metadata.labels =
+            Some([(LEGACY_ZONE_LABEL.to_owned(), "zone-a".to_owned())].into());
+        assert_eq!(zone_key(&unlabeled), ":\u{0}:zone-a");
+        // Legacy beta label takes precedence over topology label, matching upstream :40.
+        let mut both = Node::default();
+        both.metadata.labels = Some(
+            [
+                (LEGACY_REGION_LABEL.to_owned(), "beta-reg".to_owned()),
+                (REGION_LABEL.to_owned(), "topo-reg".to_owned()),
+                (LEGACY_ZONE_LABEL.to_owned(), "beta-z".to_owned()),
+                (ZONE_LABEL.to_owned(), "topo-z".to_owned()),
+            ]
+            .into(),
+        );
+        assert_eq!(zone_key(&both), "beta-reg:\u{0}:beta-z");
+        let mut topo_only = Node::default();
+        topo_only.metadata.labels = Some(
+            [
+                (REGION_LABEL.to_owned(), "us-east-1".to_owned()),
+                (ZONE_LABEL.to_owned(), "us-east-1a".to_owned()),
+            ]
+            .into(),
+        );
+        assert_eq!(zone_key(&topo_only), "us-east-1:\u{0}:us-east-1a");
+    }
+
+    /// Astra R1 P0-2: when a lone node transitions from `Ready=True` to
+    /// `Ready=Unknown` in `health_pass`, `compute_zone_view` MUST use the
+    /// fresh `current` node rather than the stale `Ready=True` informer entry
+    /// so the zone enters `FullDisruption` in the very same pass.
+    #[test]
+    fn p0_2_zone_view_uses_fresh_health_pass_node_over_stale_informer() {
+        let mut stale = Node::default();
+        stale.metadata.name = "lone".to_owned();
+        stale.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..rk_api_core::NodeCondition::default()
+        }];
+        let mut fresh = stale.clone();
+        fresh.status.conditions[0].status = "Unknown".to_owned();
+        let (state, size, all_full, _) = compute_zone_view([&stale], &fresh, "", 0.55);
+        assert_eq!(state, ZoneState::FullDisruption);
+        assert_eq!(size, 1);
+        assert!(all_full);
     }
 }

@@ -57,7 +57,7 @@ use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, Statefu
 use rk_api_batch::Job;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, Pod, ReplicationController, Secret, Service, ServiceAccount,
+    ConfigMap, Namespace, Node, Pod, ReplicationController, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
@@ -94,7 +94,7 @@ use crate::storage::{
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
     PvcObj, PvcProtectionController,
 };
-use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
@@ -251,8 +251,14 @@ pub struct ControllerManagerConfig {
     pub namespace_requeue: Duration,
     /// Wall/monotonic clock injected into every controller.
     pub clock: RuntimeClock,
-    /// Request identity for every API call.
+    /// Default request identity for shared informers and controllers without an
+    /// explicit entry in [`Self::controller_requests`].
     pub request: RequestContext,
+    /// Optional per-controller request identities (upstream
+    /// `--use-service-account-credentials` model, `controller_policy.go`),
+    /// scoping each controller's direct reads, writes and events to its own
+    /// least-privilege RBAC role.
+    pub controller_requests: BTreeMap<ControllerName, RequestContext>,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
     /// Upper bound on draining a controller once its leadership term is lost
@@ -288,6 +294,7 @@ impl Default for ControllerManagerConfig {
             namespace_requeue: DEFAULT_CONTENT_REQUEUE,
             clock: RuntimeClock::System,
             request: RequestContext::new(Identity::kube_controller_manager()),
+            controller_requests: BTreeMap::new(),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
@@ -529,6 +536,16 @@ impl ControllerManagerConfig {
         self.controllers.contains(&name)
             && (name != ControllerName::RootCaPublisher || self.root_ca_pem.is_some())
     }
+
+    /// Returns the request identity configured for `name`, falling back to
+    /// [`Self::request`].
+    #[must_use]
+    pub fn request_for(&self, name: ControllerName) -> RequestContext {
+        self.controller_requests
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| self.request.clone())
+    }
 }
 
 type RunFuture = Pin<Box<dyn Future<Output = Result<ControllerStats, ControllerError>> + Send>>;
@@ -725,7 +742,7 @@ impl WorkloadInformers {
                 .map(|()| {
                     f.informer_with(
                         InformerConfig::default()
-                            .with_request_context(cfg.request.clone())
+                            .with_request_context(cfg.request_for(ControllerName::NodeLifecycle))
                             .with_scope(NamespaceScope::namespaced(
                                 NODE_LEASE_NAMESPACE.to_owned(),
                             )),
@@ -923,6 +940,7 @@ where
             .filter(|n| cfg.is_enabled(*n))
         {
             let config = controller_config(name, w);
+            let ctrl_ctx = ctx.clone().with_request(cfg.request_for(name));
             let e = match name {
                 ControllerName::ReplicaSet => {
                     // Expectations run on the manager's clock, so their expiry
@@ -932,15 +950,14 @@ where
                         DEFAULT_EXPECTATIONS_TIMEOUT,
                         cfg.clock.clone(),
                     )?;
-                    let r =
-                        ReplicaSetController::new(ctx.clone(), &inf.rss, &inf.pods, expectations);
+                    let r = ReplicaSetController::new(ctrl_ctx, &inf.rss, &inf.pods, expectations);
                     let reset = r.term_reset_hook();
                     let mut e = entry(name, r.into_controller(config, &inf.rss, &inf.pods)?);
                     e.pre_term = Some(Arc::new(reset));
                     e
                 }
                 ControllerName::Deployment => {
-                    let r = DeploymentController::new(ctx.clone(), &inf.deps, &inf.rss, &inf.pods);
+                    let r = DeploymentController::new(ctrl_ctx, &inf.deps, &inf.rss, &inf.pods);
                     entry(
                         name,
                         r.into_controller(config, &inf.deps, &inf.rss, &inf.pods)?,
@@ -948,7 +965,7 @@ where
                 }
                 ControllerName::EndpointSlice => {
                     let r = EndpointSliceController::new(
-                        ctx.clone(),
+                        ctrl_ctx,
                         &inf.svcs,
                         &inf.pods,
                         &inf.nodes,
@@ -961,21 +978,21 @@ where
                     )
                 }
                 ControllerName::Namespace => {
-                    let r = NamespaceController::new(ctx.clone(), &inf.nss, cfg.registry.clone())
+                    let r = NamespaceController::new(ctrl_ctx, &inf.nss, cfg.registry.clone())
                         .with_requeue(cfg.namespace_requeue);
                     entry(name, r.into_controller(config, &inf.nss)?)
                 }
                 ControllerName::ServiceAccount => {
-                    let r = ServiceAccountController::new(ctx.clone(), &inf.nss, &inf.sas);
+                    let r = ServiceAccountController::new(ctrl_ctx, &inf.nss, &inf.sas);
                     entry(name, r.into_controller(config, &inf.nss, &inf.sas)?)
                 }
                 ControllerName::RootCaPublisher => {
                     let pem = cfg.root_ca_pem.clone().unwrap_or_default();
-                    let r = RootCaPublisher::new(ctx.clone(), &inf.nss, &inf.cms, pem);
+                    let r = RootCaPublisher::new(ctrl_ctx, &inf.nss, &inf.cms, pem);
                     entry(name, r.into_controller(config, &inf.nss, &inf.cms)?)
                 }
                 ControllerName::GarbageCollector => {
-                    let gc = GarbageCollector::new(ctx.clone(), cfg.registry.clone());
+                    let gc = GarbageCollector::new(ctrl_ctx, cfg.registry.clone());
                     let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
                     let mut typed = Vec::new();
@@ -1001,8 +1018,10 @@ where
                 | ControllerName::StatefulSet
                 | ControllerName::Job
                 | ControllerName::Disruption
-                | ControllerName::NodeLifecycle => build_workload(name, &ctx, config, inf, cfg)?,
-                storage => build_storage(storage, &ctx, config, inf, cfg)?,
+                | ControllerName::NodeLifecycle => {
+                    build_workload(name, &ctrl_ctx, config, inf, cfg)?
+                }
+                storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
             out.push(e);
         }
@@ -1148,7 +1167,7 @@ where
 async fn run_event_recorder<S: WriteSink>(
     sink: S,
     request: RequestContext,
-    mut rx: tokio::sync::mpsc::Receiver<Kube<Event>>,
+    mut rx: tokio::sync::mpsc::Receiver<RecordedEvent>,
     mut stop: ShutdownSignal,
 ) {
     let opts = CreateOptions::default();
@@ -1157,11 +1176,12 @@ async fn run_event_recorder<S: WriteSink>(
             biased;
             () = stop.cancelled() => return,
             maybe_ev = rx.recv() => {
-                let Some(ev) = maybe_ev else { return; };
+                let Some(rec) = maybe_ev else { return; };
+                let req = rec.request.as_ref().unwrap_or(&request);
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => return,
-                    res = sink.create_typed(&request, &ev, &opts) => {
+                    res = sink.create_typed(req, &rec.event, &opts) => {
                         drop(res);
                     }
                 }

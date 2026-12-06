@@ -167,10 +167,24 @@ pub type RegisterHook = Arc<HookFn>;
 /// The hook callable itself.
 pub type HookFn = dyn Fn(&ResourceInfo) + Send + Sync;
 
+/// Dynamic discovery lookup `(apiVersion, kind) -> Option<ResourceInfo>` used
+/// as a RESTMapper fallback for custom resources served by the API server's
+/// live discovery catalog (`pkg/controller/disruption/disruption.go:383`).
+pub type KindLookup = Arc<dyn Fn(&str, &str) -> Option<ResourceInfo> + Send + Sync>;
+
+/// Dynamic discovery subresource lookup checking whether a `GroupVersionResource`
+/// advertises the `/scale` subresource
+/// (`pkg/controller/disruption/disruption.go:411-432`).
+pub type ScaleLookup = Arc<dyn Fn(&GroupVersionResource) -> Option<bool> + Send + Sync>;
+
 #[derive(Default)]
 struct RegistryState {
     resources: Vec<ResourceInfo>,
     discovery_error: Option<String>,
+    /// Optional live discovery fallback for `(apiVersion, kind)` resolution.
+    discovery: Option<KindLookup>,
+    /// Optional live discovery check for `/scale` subresource advertisement.
+    scale_lookup: Option<ScaleLookup>,
     /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
     /// installation, which removes its `id` when dropped.
     hooks: Vec<(u64, Weak<HookFn>)>,
@@ -346,16 +360,59 @@ impl ResourceRegistry {
             .collect()
     }
 
-    /// Resolves `(apiVersion, kind)` (RESTMapper equivalent).
+    /// Attaches a live discovery fallback for `(apiVersion, kind)` resolution
+    /// (e.g. backed by `rk_apiserver::ApiCatalog` so newly established CRDs
+    /// resolve in the Disruption controller without restarting the manager).
+    #[must_use]
+    pub fn with_discovery(self, lookup: KindLookup) -> Self {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .discovery = Some(lookup);
+        self
+    }
+
+    /// Attaches a live discovery check reporting whether a `GroupVersionResource`
+    /// serves the `/scale` subresource.
+    #[must_use]
+    pub fn with_scale_lookup(self, lookup: ScaleLookup) -> Self {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scale_lookup = Some(lookup);
+        self
+    }
+
+    /// Resolves `(apiVersion, kind)` (RESTMapper equivalent), consulting the
+    /// static resource list first and then any attached live discovery lookup.
     #[must_use]
     pub fn lookup_kind(&self, api_version: &str, kind: &str) -> Option<ResourceInfo> {
-        self.state
+        let discovery = {
+            let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(found) = st
+                .resources
+                .iter()
+                .find(|r| r.kind == kind && r.gvr.api_version() == api_version)
+                .cloned()
+            {
+                return Some(found);
+            }
+            st.discovery.clone()
+        };
+        discovery.and_then(|f| f(api_version, kind))
+    }
+
+    /// Reports whether `gvr` advertises a `/scale` subresource in live
+    /// discovery (`None` when no scale lookup is attached).
+    #[must_use]
+    pub fn implements_scale(&self, gvr: &GroupVersionResource) -> Option<bool> {
+        let lookup = self
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .resources
-            .iter()
-            .find(|r| r.kind == kind && r.gvr.api_version() == api_version)
-            .cloned()
+            .scale_lookup
+            .clone();
+        lookup.and_then(|f| f(gvr))
     }
 }
 
