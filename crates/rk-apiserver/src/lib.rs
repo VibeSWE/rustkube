@@ -52,6 +52,7 @@ pub mod alloc;
 pub mod auth;
 mod auth_review;
 pub mod catalog;
+pub mod compaction;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
@@ -87,6 +88,11 @@ pub use auth::{
 pub use catalog::{
     ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
     VersionInfo,
+};
+pub use compaction::{
+    CompactionConfig, CompactionEvent, CompactionMetrics, CompactionObserver, CompactionStats,
+    CompactionTracker, DEFAULT_COMPACTION_INTERVAL, DEFAULT_COMPACTION_RETENTION,
+    MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};

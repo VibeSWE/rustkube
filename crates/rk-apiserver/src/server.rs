@@ -67,6 +67,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::auth::{AnonymousAuthenticator, Authenticator, Credentials, ImpersonationRequest};
+use crate::compaction::{CompactionConfig, run_compaction_loop};
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
@@ -276,6 +277,7 @@ pub struct ApiServer<S: KvStore> {
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
     body_read_timeout: Duration,
+    compaction: Option<CompactionConfig>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -285,6 +287,7 @@ impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
             .field("node_proxy", &self.node_proxy.is_some())
             .field("bookmark_interval", &self.bookmark_interval)
             .field("body_read_timeout", &self.body_read_timeout)
+            .field("compaction", &self.compaction)
             .finish_non_exhaustive()
     }
 }
@@ -338,6 +341,7 @@ where
             bookmark_interval: BOOKMARK_INTERVAL,
             observer: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            compaction: None,
         }
     }
 
@@ -403,6 +407,14 @@ where
         self
     }
 
+    /// Enables periodic time-based MVCC compaction over the server's store for
+    /// the lifetime of this [`ApiServer`].
+    #[must_use]
+    pub const fn with_compaction(mut self, cfg: CompactionConfig) -> Self {
+        self.compaction = Some(cfg);
+        self
+    }
+
     /// Binds `addr` and serves. With the aggregation layer, the stored
     /// `APIService` routes are published before the listener accepts (a
     /// failure is retried before the first request is routed).
@@ -435,6 +447,23 @@ where
             drop(tokio::spawn(
                 Arc::clone(&self.pipeline).run_aggregation_controller(shared.stop.clone()),
             ));
+        }
+        if let Some(cfg) = self.compaction.filter(|c| c.is_enabled()) {
+            let pipeline = Arc::clone(&self.pipeline);
+            let mut stop = shared.stop.clone();
+            drop(tokio::spawn(async move {
+                let stop_fut = async move {
+                    let _stopped = stop.wait_for(Option::is_some).await;
+                };
+                let _stats = Box::pin(run_compaction_loop(
+                    pipeline.store(),
+                    cfg,
+                    None,
+                    None,
+                    stop_fut,
+                ))
+                .await;
+            }));
         }
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
         let task = tokio::spawn(accept_loop(

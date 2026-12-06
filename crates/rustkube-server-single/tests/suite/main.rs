@@ -10,6 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
 mod admission_n4_w5;
+mod compaction;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

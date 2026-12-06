@@ -4,6 +4,7 @@
 //! audit, cluster bootstrap, in-process controllers, `rk-scheduler`, and
 //! `rk-kubelet` over `AuditingLoopback`.
 
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rk_admission::AdmissionChain;
-use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
+use rk_apiserver::{
+    ApiPipeline, ChainAuthenticator, CompactionConfig, CompactionEvent, CompactionMetrics,
+    CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig,
+};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
@@ -208,6 +212,7 @@ pub struct ServerHandle {
     pipeline: Arc<ApiPipeline<RaftStore>>,
     loopback: SingleNodeLoopback,
     audit: Arc<AuditSink>,
+    compaction_metrics: Arc<CompactionMetrics>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
     bootstrap_gate: BootstrapPhaseGate,
@@ -638,6 +643,7 @@ impl SingleNodeServer {
         let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
         let (node_init_tx, node_init_rx) = oneshot::channel();
         let bg_shutdown = ShutdownController::new();
+        let compaction_metrics = Arc::new(CompactionMetrics::new());
         let mut bg_tasks = vec![tokio::spawn(run_rbac_syncer_with_source(
             store.clone(),
             rbac_source,
@@ -651,6 +657,14 @@ impl SingleNodeServer {
             node_graph,
             bg_shutdown.signal(),
         )));
+        if config.compaction.is_enabled() {
+            bg_tasks.push(spawn_compactor(
+                store.clone(),
+                config.compaction,
+                Arc::clone(&compaction_metrics),
+                bg_shutdown.signal(),
+            ));
+        }
         if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
             let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
             bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
@@ -739,6 +753,7 @@ impl SingleNodeServer {
                 pipeline,
                 loopback,
                 audit,
+                compaction_metrics,
                 rbac_syncer_healthy,
                 bootstrap_reconciled,
                 bootstrap_gate,
@@ -878,6 +893,7 @@ impl SingleNodeServer {
             pipeline,
             loopback,
             audit,
+            compaction_metrics,
             rbac_syncer_healthy,
             bootstrap_reconciled,
             bootstrap_gate,
@@ -982,6 +998,12 @@ impl ServerHandle {
     #[must_use]
     pub fn store(&self) -> &RaftStore {
         &self.store
+    }
+
+    /// Live cumulative counters for the periodic MVCC compactor task.
+    #[must_use]
+    pub fn compaction_stats(&self) -> CompactionStats {
+        self.compaction_metrics.snapshot()
     }
 
     /// Health flag controlled by the live RBAC snapshot syncer (`false` degrades `/readyz` to `503`).
@@ -1160,6 +1182,60 @@ async fn cleanup_bg_and_listeners(
         let _joined = t.await;
     }
     cleanup_listeners(api_https, metrics_https, store).await;
+}
+
+/// Spawns the periodic time-based MVCC compactor over `store`, recording
+/// latency into `etcd_request_duration_seconds{operation="compact"}` and
+/// logging completed/failed runs to stderr.
+fn spawn_compactor(
+    store: RaftStore,
+    config: CompactionConfig,
+    metrics: Arc<CompactionMetrics>,
+    mut shutdown: ShutdownSignal,
+) -> JoinHandle<()> {
+    let compactor = PeriodicCompactor::new(store, config)
+        .with_metrics(metrics)
+        .with_observer(|event| match event {
+            CompactionEvent::Compacted {
+                target,
+                floor,
+                duration,
+            } => {
+                rk_metrics::global().etcd().observe_request(
+                    rk_metrics::EtcdOp::Compact,
+                    "",
+                    "",
+                    *duration,
+                );
+                let mut stderr = io::stderr().lock();
+                let _ignored = writeln!(
+                    stderr,
+                    "info: mvcc compaction completed: target={target} floor={floor} elapsed_ms={}",
+                    duration.as_millis()
+                );
+            }
+            CompactionEvent::Failed {
+                target,
+                error,
+                duration,
+            } => {
+                rk_metrics::global().etcd().observe_request(
+                    rk_metrics::EtcdOp::Compact,
+                    "",
+                    "",
+                    *duration,
+                );
+                let mut stderr = io::stderr().lock();
+                let _ignored = writeln!(
+                    stderr,
+                    "warning: mvcc compaction failed: target={target} err={error} elapsed_ms={}",
+                    duration.as_millis()
+                );
+            }
+        });
+    tokio::spawn(async move {
+        let _stats = Box::pin(compactor.run_until(shutdown.cancelled())).await;
+    })
 }
 
 /// Spawns the node-lifecycle controller, reporting its initial

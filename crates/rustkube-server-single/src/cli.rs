@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::config::{
     AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode,
@@ -63,6 +64,8 @@ Options:
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
+  --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -182,9 +185,66 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
+        "--compaction-interval" => {
+            state.cfg.compaction.interval = parse_duration(flag, &value)?;
+        }
+        "--compaction-retention" => {
+            state.cfg.compaction.retention = parse_duration(flag, &value)?;
+        }
         other => return Err(err_config(format!("unrecognized flag {other:?}"))),
     }
     Ok(())
+}
+
+/// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
+/// `<digits><unit>` segments with units `ms`, `s`, `m`, `h` (e.g. `5m`, `300s`,
+/// `1m30s`, `1h`, `500ms`).
+fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
+    let bad = || {
+        err_config(format!(
+            "invalid {flag} {raw:?} (expected e.g. `5m`, `300s`, `300`, `1h`, `500ms`, or `0`)"
+        ))
+    };
+    if raw.is_empty() {
+        return Err(bad());
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let Ok(secs) = raw.parse::<u64>() else {
+            return Err(bad());
+        };
+        return Ok(Duration::from_secs(secs));
+    }
+    let mut rest = raw;
+    let mut total = Duration::ZERO;
+    while !rest.is_empty() {
+        let digit_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_end == 0 {
+            return Err(bad());
+        }
+        let (Some(num_str), Some(after_num)) = (rest.get(..digit_end), rest.get(digit_end..))
+        else {
+            return Err(bad());
+        };
+        let Ok(value) = num_str.parse::<u64>() else {
+            return Err(bad());
+        };
+        let (seg, next) = if let Some(r) = after_num.strip_prefix("ms") {
+            (Duration::from_millis(value), r)
+        } else if let Some(r) = after_num.strip_prefix('s') {
+            (Duration::from_secs(value), r)
+        } else if let Some(r) = after_num.strip_prefix('m') {
+            let secs = value.checked_mul(60).ok_or_else(bad)?;
+            (Duration::from_secs(secs), r)
+        } else if let Some(r) = after_num.strip_prefix('h') {
+            let secs = value.checked_mul(3600).ok_or_else(bad)?;
+            (Duration::from_secs(secs), r)
+        } else {
+            return Err(bad());
+        };
+        total = total.checked_add(seg).ok_or_else(bad)?;
+        rest = next;
+    }
+    Ok(total)
 }
 
 /// A boolean switch: bare `--flag` (or `--flag=true`) enables it and
@@ -702,5 +762,79 @@ mod tests {
         assert!(bare_cfg.anonymous_auth);
 
         assert!(parse(&["--anonymous-auth=maybe"]).is_err());
+    }
+
+    #[test]
+    fn compaction_flags_default_parse_disable_and_reject_invalid() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+
+        // Defaults: 5m interval and 5m retention.
+        let Command::RunSingleNode(def) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(def.compaction.interval, Duration::from_secs(300));
+        assert_eq!(def.compaction.retention, Duration::from_secs(300));
+        assert!(def.compaction.is_enabled());
+
+        // Custom durations (units, bare seconds, compound, ms).
+        let Command::RunSingleNode(custom) = parse(&[
+            "--compaction-interval",
+            "1m30s",
+            "--compaction-retention=600",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(custom.compaction.interval, Duration::from_secs(90));
+        assert_eq!(custom.compaction.retention, Duration::from_secs(600));
+        assert!(custom.compaction.is_enabled());
+
+        let Command::RunSingleNode(hours_ms) = parse(&[
+            "--compaction-interval=500ms",
+            "--compaction-retention",
+            "2h",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(hours_ms.compaction.interval, Duration::from_millis(500));
+        assert_eq!(hours_ms.compaction.retention, Duration::from_secs(7200));
+
+        // `0` / `0s` / `0m` disables periodic compaction.
+        for zero in ["0", "0s", "0m", "0ms"] {
+            let Command::RunSingleNode(off) = parse(&["--compaction-interval", zero]).unwrap()
+            else {
+                panic!("expected RunSingleNode");
+            };
+            assert!(!off.compaction.is_enabled(), "zero={zero}");
+            assert_eq!(off.compaction.interval, Duration::ZERO);
+        }
+
+        // Invalid values are rejected with clear config errors.
+        for bad in [
+            &["--compaction-interval", ""][..],
+            &["--compaction-interval", "-5m"],
+            &["--compaction-interval", "+5m"],
+            &["--compaction-interval", "abc"],
+            &["--compaction-interval", "5min"],
+            &["--compaction-interval", "5.5m"],
+            &["--compaction-interval", "5m30"],
+            &["--compaction-interval", "5d"],
+            &["--compaction-interval", "99999999999999999999h"],
+            &["--compaction-interval", "10000h"],
+            &["--compaction-retention", ""],
+            &["--compaction-retention", "-1s"],
+            &["--compaction-retention", "notaduration"],
+            &["--compaction-retention", "10000h"],
+        ] {
+            assert!(
+                parse(bad).is_err(),
+                "expected error for invalid compaction flag {bad:?}"
+            );
+        }
     }
 }

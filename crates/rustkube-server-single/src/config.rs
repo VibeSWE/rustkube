@@ -31,6 +31,10 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/rustkube/rt.sock";
 /// Default maximum wait for kubelet health and Node `Ready=True` during startup.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default `--compaction-interval` (upstream `kube-apiserver` default: `5m`).
+pub const DEFAULT_COMPACTION_INTERVAL: Duration = rk_apiserver::DEFAULT_COMPACTION_INTERVAL;
+/// Default `--compaction-retention` (upstream `etcd` / `kube-apiserver` retention: `5m`).
+pub const DEFAULT_COMPACTION_RETENTION: Duration = rk_apiserver::DEFAULT_COMPACTION_RETENTION;
 /// The ClusterIP range `rk-apiserver`'s allocator serves
 /// ([`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]); `--service-cidr` must match
 /// it so `default/kubernetes` and auto-allocated Services agree.
@@ -324,6 +328,11 @@ pub struct ServerConfig {
     /// `status.daemonEndpoints.kubeletEndpoint`. Upstream's fixed port is
     /// `10250`.
     pub kubelet_port: u16,
+    /// Periodic time-based MVCC history compaction policy
+    /// (`--compaction-interval`, `--compaction-retention`). Defaults to `5m`
+    /// interval and `5m` retention; setting `interval = 0` disables periodic
+    /// compaction.
+    pub compaction: rk_apiserver::CompactionConfig,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -436,6 +445,7 @@ impl ServerConfig {
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
+            compaction: rk_apiserver::CompactionConfig::default(),
         }
     }
 
@@ -623,6 +633,16 @@ impl ServerConfig {
                 "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
             ));
         }
+        if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-interval exceeds maximum supported duration (365d)",
+            ));
+        }
+        if self.compaction.retention > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-retention exceeds maximum supported duration (365d)",
+            ));
+        }
         Ok(())
     }
 }
@@ -731,6 +751,14 @@ mod tests {
         // Sub-range of 10.96.0.0/12 must also be rejected because rk-apiserver's
         // allocator is fixed to 10.96.0.0/12.
         c.service_cidr = "10.100.0.0/16".parse().unwrap();
+        assert!(c.validate().is_err());
+        c.service_cidr = APISERVER_SERVICE_RANGE;
+        c.compaction.interval = Duration::ZERO;
+        assert!(c.validate().is_ok());
+        c.compaction.interval = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
+        assert!(c.validate().is_err());
+        c.compaction = rk_apiserver::CompactionConfig::default();
+        c.compaction.retention = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
         assert!(c.validate().is_err());
     }
 
