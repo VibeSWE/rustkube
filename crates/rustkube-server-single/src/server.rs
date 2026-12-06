@@ -44,7 +44,7 @@ use crate::bootstrap::{
 };
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
-    RbacSnapshotPublisher, RbacSnapshotSource, node_has_not_ready_taint, node_is_ready,
+    RbacSnapshotPublisher, RbacSnapshotSource, TaintOwner, node_has_not_ready_taint, node_is_ready,
     run_default_sa_controller, run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
@@ -1125,9 +1125,22 @@ fn spawn_node_controller(
         config.node_name.clone(),
         config.pod_cidr,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
+        node_taint_owner(config),
         Some(node_init_tx),
         bg_signal.clone(),
     ))
+}
+
+/// [`TaintOwner::NodeLifecycle`] exactly when the in-process controller
+/// manager runs its NodeLifecycle controller.
+pub(crate) fn node_taint_owner(config: &ServerConfig) -> TaintOwner {
+    if config.enable_controllers
+        && CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::NodeLifecycle)
+    {
+        TaintOwner::NodeLifecycle
+    } else {
+        TaintOwner::Server
+    }
 }
 
 /// Spawns the long-running default-ServiceAccount controller (retries internally).

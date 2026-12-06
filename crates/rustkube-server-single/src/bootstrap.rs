@@ -37,13 +37,14 @@ use tokio::task::JoinSet;
 
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
-    MIGRATION_V4_CONTROLLER_MANAGER, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER,
-    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_bootstrap_rbac_migration_marker, read_rbac_migration_marker, strip_node_scoped_resources,
-    strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
-    write_rbac_migration_marker,
+    MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V5_WORKLOAD_CONTROLLERS, ROLE_BOOTSTRAP,
+    ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
+    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    controller_manager_cluster_role_r1, controller_manager_cluster_role_v4,
+    narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
+    read_rbac_migration_marker, strip_node_scoped_resources, strip_r1_bootstrap_role_grants,
+    write_bootstrap_marker, write_bootstrap_rbac_migration_marker, write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -972,26 +973,32 @@ pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient>(
     write_bootstrap_rbac_migration_marker(store, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW).await
 }
 
-/// One-time, idempotent `v4-controller-manager` RBAC migration.
+/// One-time, idempotent `v5-workload-controllers` RBAC migration.
 ///
 /// A cluster first bootstrapped by an older server (marker `"v2-complete"`)
 /// never ran the full Waves 2-3 again. Unless
-/// [`MIGRATION_V4_CONTROLLER_MANAGER`] is already recorded:
+/// [`MIGRATION_V5_WORKLOAD_CONTROLLERS`] is already recorded:
 ///
 /// * **no migration marker** (pre-`12500f7` store) — the full grant below;
+/// * [`MIGRATION_V4_CONTROLLER_MANAGER`]: only an **exact** frozen v4 role
+///   ([`controller_manager_cluster_role_v4`]) is upgraded in place to the
+///   role covering the DaemonSet / StatefulSet / Disruption /
+///   NodeLifecycle controllers; an R1 role in a v4 store is an
+///   administrator's choice and stays;
 /// * **any older marker** (e.g. [`crate::authz::MIGRATION_V3_CONTROLLER_MANAGER`], written
 ///   by `12500f7` *without* the R1 upgrade): the role and binding were
 ///   already granted once, so an absent one is an administrator's deletion
-///   and is **never** recreated — only an exact R1 role still present is
-///   upgraded in place (R1 -> `12500f7` -> current upgrades);
+///   and is **never** recreated — only an exact R1 or v4 role still present
+///   is upgraded in place (R1 -> `12500f7` -> current upgrades);
 ///
 /// the full grant:
 ///
 /// * `ClusterRole/system:rk-controller-manager` is created if absent; if it
 ///   is **exactly** the `127db85` R1 default
 ///   ([`controller_manager_cluster_role_r1`]: broad create grants, no
-///   namespace-cleanup grants) its rules are replaced in place by the
-///   least-privilege [`controller_manager_cluster_role`] with the observed
+///   namespace-cleanup grants) or the frozen v4 default, its rules are
+///   replaced in place by the least-privilege
+///   [`controller_manager_cluster_role`] with the observed
 ///   `resourceVersion` as precondition (409 ⇒ re-read and re-decide); any
 ///   other rule set is an administrator's and is left untouched
 ///   ([`migrate_controller_manager_role`]);
@@ -1011,20 +1018,21 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_rbac_migration_marker(store).await?;
-    if marker.as_deref() == Some(MIGRATION_V4_CONTROLLER_MANAGER) {
+    if marker.as_deref() == Some(MIGRATION_V5_WORKLOAD_CONTROLLERS) {
         return Ok(());
     }
     if !created_by_full_bootstrap {
         // Only a store that never recorded any migration was never granted.
         let granted_before = marker.is_some();
-        migrate_controller_manager_role(client, ctx, !granted_before).await?;
+        let past_v4 = marker.as_deref() == Some(MIGRATION_V4_CONTROLLER_MANAGER);
+        migrate_controller_manager_role(client, ctx, !granted_before, !past_v4).await?;
         if !granted_before {
             let binding = controller_manager_cluster_role_binding();
             let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
             create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
         }
     }
-    write_rbac_migration_marker(store, MIGRATION_V4_CONTROLLER_MANAGER).await
+    write_rbac_migration_marker(store, MIGRATION_V5_WORKLOAD_CONTROLLERS).await
 }
 
 /// What [`migrate_controller_manager_role`] did.
@@ -1034,6 +1042,9 @@ pub(crate) enum RoleMigration {
     Created,
     /// The exact R1 default was replaced in place (`resourceVersion`-guarded).
     UpgradedFromR1,
+    /// The exact frozen v4 default was replaced in place
+    /// (`resourceVersion`-guarded).
+    UpgradedFromV4,
     /// Already the current least-privilege rules.
     AlreadyCurrent,
     /// Administrator-modified: preserved untouched.
@@ -1045,7 +1056,9 @@ pub(crate) enum RoleMigration {
 
 /// Creates (only when `create_if_absent`) or upgrades
 /// `ClusterRole/system:rk-controller-manager` (see
-/// [`migrate_controller_manager_rbac`]).
+/// [`migrate_controller_manager_rbac`]): an exact frozen v4 role always, an
+/// exact R1 role only when `upgrade_r1` (a store not yet past
+/// [`MIGRATION_V4_CONTROLLER_MANAGER`]).
 ///
 /// # Errors
 /// [`ServerError`] on API failure or a role that kept changing under us.
@@ -1053,9 +1066,11 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     create_if_absent: bool,
+    upgrade_r1: bool,
 ) -> Result<RoleMigration, ServerError> {
     let desired = controller_manager_cluster_role();
     let r1 = controller_manager_cluster_role_r1();
+    let v4 = controller_manager_cluster_role_v4();
     let name = desired.metadata.name.clone();
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let existing = match client
@@ -1090,26 +1105,35 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
         if existing.0.rules == desired.rules && existing.0.aggregation_rule.is_none() {
             return Ok(RoleMigration::AlreadyCurrent);
         }
-        if existing.0.rules != r1.rules || existing.0.aggregation_rule.is_some() {
+        let upgraded_from = if existing.0.aggregation_rule.is_some() {
+            None
+        } else if existing.0.rules == v4.rules {
+            Some(RoleMigration::UpgradedFromV4)
+        } else if upgrade_r1 && existing.0.rules == r1.rules {
+            Some(RoleMigration::UpgradedFromR1)
+        } else {
+            None
+        };
+        let Some(upgraded_from) = upgraded_from else {
             return Ok(RoleMigration::PreservedCustom);
-        }
+        };
         if existing.0.metadata.resource_version.is_empty() {
             return Err(err_bootstrap(format!(
-                "ClusterRole/{name} has no resourceVersion to guard the R1 migration"
+                "ClusterRole/{name} has no resourceVersion to guard the migration"
             )));
         }
         // The observed `resourceVersion` stays in `metadata`: the update is a
-        // compare-and-swap against exactly the R1 object we just inspected.
+        // compare-and-swap against exactly the R1 / v4 object we just inspected.
         let mut upgraded = existing;
         upgraded.0.rules.clone_from(&desired.rules);
         match client
             .update_typed(ctx, &upgraded, &UpdateOptions::default())
             .await
         {
-            Ok(_) => return Ok(RoleMigration::UpgradedFromR1),
+            Ok(_) => return Ok(upgraded_from),
             Err(e) if e.is_conflict() || e.is_not_found() => {}
             Err(e) => {
-                return Err(err_bootstrap(format!("migrate R1 ClusterRole/{name}: {e}")));
+                return Err(err_bootstrap(format!("migrate ClusterRole/{name}: {e}")));
             }
         }
     }
