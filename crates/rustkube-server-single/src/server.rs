@@ -512,7 +512,10 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
-        let authn_chain = match pki.authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens) {
+        let authn_chain = match pki
+            .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
+            .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
+        {
             Ok(c) => c,
             Err(e) => {
                 shutdown_store(store).await;

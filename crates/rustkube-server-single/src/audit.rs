@@ -33,8 +33,9 @@ use crate::error::{ServerError, err_io};
 use crate::pki::create_dir_all_durable;
 
 /// Authorization decision captured in an [`AuditRecord`], kept distinct from
-/// the final HTTP outcome (`status_code`, e.g. admission `403`/`422` after
-/// authz `Allow`, or pre-authz `401`/`405`/`413` with `NotEvaluated`).
+/// the final HTTP outcome (`status_code`, e.g. admission `403`/`422` or
+/// oversized-body `413` after authz `Allow`, or pre-authz `401`/`405` with
+/// `NotEvaluated`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum AuditDecision {
@@ -42,7 +43,7 @@ pub enum AuditDecision {
     Allow = 0,
     /// Authorization denied the request (`403 Forbidden`).
     Deny = 1,
-    /// Request terminated before authorization ran (e.g. `401`, `405`, `413`, `400`).
+    /// Request terminated before authorization ran (e.g. `401`, `405`, `400`).
     NotEvaluated = 2,
 }
 
@@ -68,7 +69,7 @@ pub struct AuditRecord {
     pub seq: u64,
     /// Unix timestamp in milliseconds when the request completed.
     pub timestamp_unix_ms: u64,
-    /// Authenticated caller username (or `"system:anonymous"` on `401`).
+    /// Authenticated caller username (empty on `401` / pre-authn failure).
     pub username: String,
     /// Authenticated caller groups.
     pub groups: Vec<String>,

@@ -469,8 +469,10 @@ impl ClusterPki {
     }
 
     /// Builds the full [`AuthenticatorChain`]:
-    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token, with
-    /// **anonymous authentication disabled** (401 Unauthorized).
+    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token,
+    /// **anonymous denied by default** (`.with_allow_anonymous(false)`).
+    /// Callers such as `SingleNodeServer` opt in explicitly via
+    /// [`AuthenticatorChain::with_allow_anonymous`].
     ///
     /// # Errors
     /// [`ServerError`] if authenticator initialization fails.

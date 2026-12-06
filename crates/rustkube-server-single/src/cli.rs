@@ -71,6 +71,7 @@ Options:
                                regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
+  --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
   -h, --help                   Show this help message
   -V, --version                Show version
 ";
@@ -245,15 +246,9 @@ where
                     ServerConfig::new(DEFAULT_DATA_DIR).storage
                 };
             }
-            "--no-metrics" => {
-                no_metrics = switch()?;
-            }
-            "--no-controllers" => {
-                state.cfg.enable_controllers = !switch()?;
-            }
-            "--no-proxy" => {
-                state.cfg.enable_proxy = !switch()?;
-            }
+            "--no-metrics" => no_metrics = switch()?,
+            "--no-controllers" => state.cfg.enable_controllers = !switch()?,
+            "--no-proxy" => state.cfg.enable_proxy = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {
@@ -264,6 +259,7 @@ where
                 };
             }
             "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
+            "--anonymous-auth" => state.cfg.anonymous_auth = switch()?,
             "--no-local-csi" => state.cfg.local_csi = !switch()?,
             "--enable-agent-join" => {
                 if switch()? {
@@ -661,5 +657,42 @@ mod tests {
     fn rejects_missing_single_node_flag() {
         let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
         assert!(err.message().contains("--single-node"));
+    }
+
+    #[test]
+    fn anonymous_auth_flag_defaults_true_and_toggles() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(default_cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            default_cfg.anonymous_auth,
+            "--anonymous-auth must default to true (matching upstream kube-apiserver)"
+        );
+
+        let Command::RunSingleNode(off_cfg) = parse(&["--anonymous-auth=false"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!off_cfg.anonymous_auth);
+
+        let Command::RunSingleNode(on_cfg) =
+            parse(&["--anonymous-auth=false", "--anonymous-auth=true"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(on_cfg.anonymous_auth);
+
+        let Command::RunSingleNode(bare_cfg) =
+            parse(&["--anonymous-auth=false", "--anonymous-auth"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(bare_cfg.anonymous_auth);
+
+        assert!(parse(&["--anonymous-auth=maybe"]).is_err());
     }
 }

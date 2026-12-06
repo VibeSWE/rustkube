@@ -2,8 +2,8 @@
 //!
 //! Wires `rk-apiserver` (backed by durable `rk-raft-store` or ephemeral
 //! in-memory storage), persistent ECDSA P-256 PKI + atomic `admin.kubeconfig`,
-//! full `AuthenticatorChain` (mTLS X.509 + SA JWT + bootstrap tokens, anonymous
-//! denied), live `rk-authz` RBAC + node-scoped `AuthorizerChain`, compiled-in
+//! full `AuthenticatorChain` (mTLS X.509 + SA JWT + bootstrap tokens +
+//! configurable `system:anonymous`), live `rk-authz` RBAC + node-scoped `AuthorizerChain`, compiled-in
 //! `rk-admission` plugins, complete request-outcome in-process audit sink,
 //! idempotent cluster bootstrap, `rk-scheduler`, and `rk-kubelet` inside one
 //! process over the authenticated `RkClient` `AuditingLoopback` transport.

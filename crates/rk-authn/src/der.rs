@@ -497,6 +497,8 @@ pub struct ParsedCertificate {
     pub subject_key_id: Option<Vec<u8>>,
     /// Raw public key bytes from `SubjectPublicKeyInfo`.
     pub subject_public_key: Vec<u8>,
+    /// Exact raw DER bytes of the `SubjectPublicKeyInfo` TLV (`SEQUENCE`).
+    pub subject_public_key_info_der: Vec<u8>,
     flags: CertFlags,
 }
 
@@ -583,13 +585,14 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     let issuer_body = tbs.expect_tag(TAG_SEQUENCE)?;
     let validity_body = tbs.expect_tag(TAG_SEQUENCE)?;
     let (subject_body, subject_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
-    let spki_body = tbs.expect_tag(TAG_SEQUENCE)?;
+    let (spki_body, spki_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
 
     let (issuer_cn, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
     let (subject_cn, subject_orgs, subject_uid) = parse_name(subject_body)?;
     let subject_der = subject_raw.to_vec();
     let (not_before_unix, not_after_unix) = parse_validity(validity_body)?;
     let subject_public_key = parse_spki_key_bytes(spki_body)?;
+    let subject_public_key_info_der = spki_raw.to_vec();
 
     // Optional issuerUniqueID [1], subjectUniqueID [2].
     if tbs.peek_tag() == Some(TAG_CTX_IMPLICIT_1) {
@@ -633,6 +636,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         ip_addresses,
         subject_key_id,
         subject_public_key,
+        subject_public_key_info_der,
         flags,
     })
 }

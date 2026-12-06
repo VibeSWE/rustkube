@@ -987,10 +987,158 @@ impl Call<'_, '_> {
     }
 }
 
+/// Outcome of pre-body request authorization ([`ApiPipeline::authorize_request`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreBodyDecision {
+    /// Request is authorized and may proceed to read the request body before
+    /// [`ApiPipeline::handle`].
+    Allow,
+    /// Request is an authorized public probe (`/healthz`, `/livez`, `/readyz`,
+    /// `/version`, and their subpaths) that never consumes a request body;
+    /// skip body collection completely and dispatch with an empty body.
+    SkipBody,
+}
+
+const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
+    matches!(info.kind, RequestKind::NonResource)
+        && matches!(
+            info.non_resource,
+            NonResourcePath::Healthz
+                | NonResourcePath::Livez
+                | NonResourcePath::Readyz
+                | NonResourcePath::Version
+        )
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
 {
+    /// Pre-authorizes `method` + `target` for `identity` before the HTTP
+    /// listener buffers the request body, using the exact same URL router,
+    /// named-watch classification, and scope resolution as [`Self::handle`].
+    ///
+    /// Returns [`PreBodyDecision::SkipBody`] for authorized public probe routes
+    /// (`/healthz`, `/livez`, `/readyz`, `/version`, and their subpaths) using
+    /// the percent-decoded router classification so percent-encoded probe paths
+    /// never block waiting for a request body.
+    pub async fn authorize_request(
+        &self,
+        method: Method,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreBodyDecision> {
+        self.ensure_rbac_fresh().await?;
+        let mut scratch = UrlScratch::new();
+        let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+        let mut path_only_fallback = false;
+        let info = match rk_wire::parse_request(method, target, &mut scratch) {
+            Ok(info) => info,
+            Err(e) => {
+                let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+                scratch.reset();
+                path_only_fallback = true;
+                match rk_wire::parse_request(method, raw_path, &mut scratch) {
+                    Ok(info) => info,
+                    Err(_) => return Err(ApiError::wire(&e)),
+                }
+            }
+        };
+        if !info.is_resource_request() {
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity,
+                    verb: info.verb.as_str(),
+                    resource_request: false,
+                    api_group: "",
+                    resource: "",
+                    subresource: "",
+                    namespace: "",
+                    name: "",
+                    path: info.path,
+                },
+            )?;
+            return Ok(if is_public_probe_route(&info) {
+                PreBodyDecision::SkipBody
+            } else {
+                PreBodyDecision::Allow
+            });
+        }
+
+        let mut qbuf = Vec::new();
+        let watch_info;
+        let info = match named_watch_info(&info, target, &mut qbuf)? {
+            Some(w) => {
+                watch_info = w;
+                &watch_info
+            }
+            None => &info,
+        };
+        let mut verb = info.verb;
+        if path_only_fallback
+            && info.subresource.is_empty()
+            && matches!(verb, Verb::Get | Verb::List)
+            && no_frag
+                .split_once('?')
+                .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
+        {
+            verb = Verb::Watch;
+        }
+        let namespaced = if let Some(ns) = matches!(
+            info.api_group,
+            "authentication.k8s.io" | "authorization.k8s.io"
+        )
+        .then(|| {
+            self.catalog
+                .snapshot()
+                .resource(info.api_group, info.api_version, info.resource)
+                .map(|r| r.namespaced)
+        })
+        .flatten()
+        {
+            ns
+        } else if let Some(def) = registry::lookup_opt(
+            info.api_group,
+            info.api_version,
+            info.resource,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+        ) {
+            def.namespaced
+        } else if self.serves_builtin_metrics_resource(
+            info.api_group,
+            info.api_version,
+            info.resource,
+        ) {
+            info.resource == "pods"
+        } else if let Some((crd, _)) = self.crds.as_ref().and_then(|st| {
+            st.registry
+                .load()
+                .resolve(info.api_group, info.api_version, info.resource)
+        }) {
+            crd.namespaced
+        } else {
+            !info.namespace.is_empty()
+        };
+
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: verb.as_str(),
+                resource_request: true,
+                api_group: info.api_group,
+                resource: info.resource,
+                subresource: info.subresource,
+                namespace: if namespaced { info.namespace } else { "" },
+                name: &info.name,
+                path: info.path,
+            },
+        )?;
+        Ok(PreBodyDecision::Allow)
+    }
+
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();

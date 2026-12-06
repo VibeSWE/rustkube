@@ -667,6 +667,89 @@ fn utf8_impersonation_header_values_are_accepted() {
     });
 }
 
+/// P1-2 / P2-2 hardening on `rk_apiserver::ApiServer`:
+/// - Non-UTF-8 and duplicate `Authorization` headers fail closed with `401`
+///   even when the configured `AuthenticatorChain` enables anonymous fallback.
+/// - Non-UTF-8 `Impersonate-*` headers do not mask a `401` authentication failure.
+#[test]
+fn authorization_header_malformed_and_duplicate_fail_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn send_raw(addr: SocketAddr, req: &[u8]) -> (u16, String) {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(req).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(T, tcp.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let code = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    rt().block_on(async {
+        let api = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let authn = ChainAuthenticator::new(
+            rk_authn::AuthenticatorChain::new().with_allow_anonymous(true),
+            Arc::clone(&api) as Arc<dyn rk_apiserver::BoundObjectSource>,
+        );
+        let srv = ApiServer::new(api)
+            .with_authenticator(authn)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Uncredentialed GET /version -> 200 (anonymous allowed).
+        let (ok_code, ok_text) = send_raw(
+            addr,
+            format!("GET /version HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(ok_code, 200, "{ok_text}");
+
+        // Non-UTF-8 Authorization header -> 401 (never dropped to None / anonymous).
+        let mut non_utf8_auth =
+            format!("GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
+        non_utf8_auth.extend_from_slice(b"\xff\xfe\r\nconnection: close\r\n\r\n");
+        let (code, text) = send_raw(addr, &non_utf8_auth).await;
+        assert_eq!(
+            code, 401,
+            "non-UTF-8 Authorization must return 401: {text}"
+        );
+
+        // Duplicate Authorization headers -> 401 (never picks first header silently).
+        let dup_auth = format!(
+            "GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer first\r\nauthorization: Bearer second\r\nconnection: close\r\n\r\n"
+        );
+        let (code, text) = send_raw(addr, dup_auth.as_bytes()).await;
+        assert_eq!(
+            code, 401,
+            "duplicate Authorization headers must return 401: {text}"
+        );
+
+        // Non-UTF-8 Impersonate-* + bad bearer -> 401 (never masks 401 with 400).
+        let mut imp_and_bad_auth = format!(
+            "GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer bad\r\nimpersonate-user: "
+        )
+        .into_bytes();
+        imp_and_bad_auth.extend_from_slice(b"\xff\xfe\r\nconnection: close\r\n\r\n");
+        let (code, text) = send_raw(addr, &imp_and_bad_auth).await;
+        assert_eq!(
+            code, 401,
+            "non-UTF-8 Impersonate-* must not mask 401: {text}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
 /// Token authenticator for live HTTP APF tests (`admin-token` -> `system:masters`
 /// exempt; `bob-token` -> regular authenticated user `bob`).
 struct ApfTestAuthn;

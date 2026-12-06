@@ -840,6 +840,23 @@ where
     resp
 }
 
+/// Extracts a single valid UTF-8 `Authorization` header value, or returns a
+/// fail-closed sentinel (`Some("\0")`) when a non-UTF-8 or duplicate
+/// `Authorization` header is present so presented malformed credentials never
+/// downgrade to anonymous authentication.
+#[must_use]
+pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String> {
+    let mut auth_headers = headers.get_all(http::header::AUTHORIZATION).iter();
+    match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(v), None) => match v.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => Some("\0".to_owned()),
+        },
+        (Some(_), Some(_)) => Some("\0".to_owned()),
+    }
+}
+
 // One linear request flow (authn → impersonation → proxies → APF → body →
 // pipeline); splitting it would only thread its locals through helpers.
 #[allow(clippy::too_many_lines)]
@@ -853,11 +870,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let authorization = req
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
     let mut imp_err: Option<ApiError> = None;
@@ -867,20 +880,17 @@ where
             continue;
         }
         // A malformed (non-UTF-8) `Impersonate-*` value must never be
-        // skipped: that would run the request as the original caller. Valid
-        // non-ASCII UTF-8 (`Renée`) is accepted like Go's string headers;
-        // `HeaderValue::to_str` would reject it.
+        // skipped: that would run the request as the original caller. Save
+        // the parse error in `imp_err` so it is returned after authentication
+        // succeeds (never masking a 401). Valid non-ASCII UTF-8 (`Renée`) is
+        // accepted like Go's string headers; `HeaderValue::to_str` would reject it.
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return (
-                build(
-                    error_response(
-                        meta.accept,
-                        &ApiError::bad_request(format!("invalid {name} header value")),
-                    ),
-                    meta.head,
-                ),
-                false,
-            );
+            if imp_err.is_none() {
+                imp_err = Some(ApiError::bad_request(format!(
+                    "invalid {name} header value"
+                )));
+            }
+            continue;
         };
         if let Err(e) = imp.add_header(name, v) {
             if imp_err.is_none() {

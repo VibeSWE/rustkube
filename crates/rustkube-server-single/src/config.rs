@@ -306,6 +306,15 @@ pub struct ServerConfig {
     pub local_csi: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
+    /// Enables anonymous requests to the secure API server port
+    /// (`--anonymous-auth`, default `true`, matching upstream
+    /// `kube-apiserver`). Requests without credentials authenticate as
+    /// `system:anonymous` in group `system:unauthenticated` and are subject to
+    /// RBAC (`system:public-info-viewer` grants `/healthz`, `/livez`,
+    /// `/readyz`, `/version`; API resources remain `403 Forbidden`). Requests
+    /// carrying invalid credentials (bad bearer token or invalid client
+    /// certificate) still fail closed with `401 Unauthorized`.
+    pub anonymous_auth: bool,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -416,6 +425,7 @@ impl ServerConfig {
             rt_pod_cgroup_root: None,
             local_csi: true,
             agent_join: None,
+            anonymous_auth: true,
         }
     }
 
