@@ -1576,6 +1576,44 @@ impl FakeRuntime {
         self.inner.exit(id, code, 0);
     }
 
+    /// Puts container `id` into the indeterminate
+    /// [`ContainerRunState::Unknown`] state (CRI `CONTAINER_UNKNOWN`, e.g. a
+    /// dead shim) with no exit record; `stop_container` leaves it there
+    /// until [`Self::resolve_unknown`].
+    pub fn set_unknown(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.state = ContainerRunState::Unknown;
+            c.info.exit = None;
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+        }
+    }
+
+    /// Resolves an [`ContainerRunState::Unknown`] container `id` to a
+    /// definite exit with `code`.
+    pub fn resolve_unknown(&self, id: &str, code: i32) {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Unknown {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal: 0,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
+
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -1694,6 +1732,7 @@ impl PodRuntime for FakeRuntime {
                     namespace: cfg.namespace.clone(),
                     ready: *ready_,
                     created_ns: *created,
+                    runtime_handler: cfg.runtime_handler.clone(),
                 })
                 .collect()))
         };
@@ -1790,6 +1829,11 @@ impl PodRuntime for FakeRuntime {
                 let Some(c) = st.containers.get(&id) else {
                     return Ok(());
                 };
+                if c.info.state == ContainerRunState::Unknown {
+                    let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
+                    RtInner::op(&mut st, op);
+                    return Ok(());
+                }
                 if c.info.state != ContainerRunState::Running {
                     return Ok(());
                 }

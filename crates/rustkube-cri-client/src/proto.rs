@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 pub mod runtime_service {
     /// `Version`.
     pub const VERSION: &str = "/runtime.v1.RuntimeService/Version";
+    /// `Status`.
+    pub const STATUS: &str = "/runtime.v1.RuntimeService/Status";
     /// `RunPodSandbox`.
     pub const RUN_POD_SANDBOX: &str = "/runtime.v1.RuntimeService/RunPodSandbox";
     /// `StopPodSandbox`.
@@ -55,6 +57,10 @@ pub mod image_service {
     pub const IMAGE_STATUS: &str = "/runtime.v1.ImageService/ImageStatus";
     /// `PullImage`.
     pub const PULL_IMAGE: &str = "/runtime.v1.ImageService/PullImage";
+    /// `ListImages`.
+    pub const LIST_IMAGES: &str = "/runtime.v1.ImageService/ListImages";
+    /// `RemoveImage`.
+    pub const REMOVE_IMAGE: &str = "/runtime.v1.ImageService/RemoveImage";
 }
 
 /// `VersionRequest`.
@@ -418,6 +424,13 @@ pub struct LinuxContainerSecurityContext {
     pub no_new_privs: bool,
     #[prost(message, optional, tag = "12")]
     pub run_as_group: Option<Int64Value>,
+    /// Paths masked inside the container (empty = none, which a runtime
+    /// with proc-mount support honours literally).
+    #[prost(string, repeated, tag = "13")]
+    pub masked_paths: Vec<String>,
+    /// Paths mounted read-only inside the container.
+    #[prost(string, repeated, tag = "14")]
+    pub readonly_paths: Vec<String>,
 }
 
 /// `LinuxContainerConfig`.
@@ -626,6 +639,8 @@ pub struct ContainerStatus {
     pub labels: BTreeMap<String, String>,
     #[prost(btree_map = "string, string", tag = "13")]
     pub annotations: BTreeMap<String, String>,
+    #[prost(message, repeated, tag = "14")]
+    pub mounts: Vec<Mount>,
     #[prost(string, tag = "15")]
     pub log_path: String,
     #[prost(string, tag = "17")]
@@ -813,4 +828,200 @@ pub struct PullImageRequest {
 pub struct PullImageResponse {
     #[prost(string, tag = "1")]
     pub image_ref: String,
+}
+
+/// `StatusRequest`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct StatusRequest {
+    #[prost(bool, tag = "1")]
+    pub verbose: bool,
+}
+
+/// `RuntimeCondition` (`RuntimeReady`, `NetworkReady`, ...).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RuntimeCondition {
+    #[prost(string, tag = "1")]
+    pub r#type: String,
+    #[prost(bool, tag = "2")]
+    pub status: bool,
+    #[prost(string, tag = "3")]
+    pub reason: String,
+    #[prost(string, tag = "4")]
+    pub message: String,
+}
+
+/// `RuntimeStatus`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RuntimeStatus {
+    #[prost(message, repeated, tag = "1")]
+    pub conditions: Vec<RuntimeCondition>,
+}
+
+/// `RuntimeHandlerFeatures`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RuntimeHandlerFeatures {
+    #[prost(bool, tag = "1")]
+    pub recursive_read_only_mounts: bool,
+    #[prost(bool, tag = "2")]
+    pub user_namespaces: bool,
+}
+
+/// `RuntimeHandler` (`name` empty = the default handler).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RuntimeHandler {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub features: Option<RuntimeHandlerFeatures>,
+}
+
+/// `RuntimeFeatures`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RuntimeFeatures {
+    #[prost(bool, tag = "1")]
+    pub supplemental_groups_policy: bool,
+    #[prost(bool, tag = "2")]
+    pub user_namespaces_host_network: bool,
+    #[prost(bool, tag = "3")]
+    pub mount_options: bool,
+}
+
+/// `StatusResponse`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StatusResponse {
+    #[prost(message, optional, tag = "1")]
+    pub status: Option<RuntimeStatus>,
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub info: BTreeMap<String, String>,
+    #[prost(message, repeated, tag = "3")]
+    pub runtime_handlers: Vec<RuntimeHandler>,
+    #[prost(message, optional, tag = "4")]
+    pub features: Option<RuntimeFeatures>,
+}
+
+/// `ImageFilter`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ImageFilter {
+    #[prost(message, optional, tag = "1")]
+    pub image: Option<ImageSpec>,
+}
+
+/// `ListImagesRequest`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ListImagesRequest {
+    #[prost(message, optional, tag = "1")]
+    pub filter: Option<ImageFilter>,
+}
+
+/// `ListImagesResponse`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ListImagesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub images: Vec<Image>,
+}
+
+/// `RemoveImageRequest`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RemoveImageRequest {
+    #[prost(message, optional, tag = "1")]
+    pub image: Option<ImageSpec>,
+}
+
+/// `RemoveImageResponse`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RemoveImageResponse {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<M: prost::Message + Default + PartialEq + core::fmt::Debug>(m: &M) -> Vec<u8> {
+        let bytes = m.encode_to_vec();
+        assert_eq!(&M::decode(bytes.as_slice()).expect("decode"), m);
+        bytes
+    }
+
+    #[test]
+    fn status_list_and_remove_image_messages_match_upstream_tags() {
+        assert_eq!(round_trip(&StatusRequest { verbose: true }), [0x08, 0x01]);
+        let resp = StatusResponse {
+            status: Some(RuntimeStatus {
+                conditions: vec![RuntimeCondition {
+                    r#type: "RuntimeReady".to_owned(),
+                    status: true,
+                    reason: String::new(),
+                    message: String::new(),
+                }],
+            }),
+            info: BTreeMap::from([("config".to_owned(), "{}".to_owned())]),
+            runtime_handlers: vec![RuntimeHandler {
+                name: "kata".to_owned(),
+                features: Some(RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: true,
+                    user_namespaces: false,
+                }),
+            }],
+            features: Some(RuntimeFeatures {
+                supplemental_groups_policy: true,
+                user_namespaces_host_network: false,
+                mount_options: true,
+            }),
+        };
+        let bytes = round_trip(&resp);
+        // status = 1 (len), runtime_handlers = 3 (len), features = 4 (len).
+        assert_eq!(bytes.first(), Some(&0x0a));
+        assert!(
+            bytes
+                .windows(6)
+                .any(|w| w == [0x1a, 0x0a, 0x0a, 0x04, b'k', b'a'])
+        );
+        assert!(bytes.ends_with(&[0x22, 0x04, 0x08, 0x01, 0x18, 0x01]));
+
+        let spec = ImageSpec {
+            image: "a".to_owned(),
+            ..ImageSpec::default()
+        };
+        let list = ListImagesRequest {
+            filter: Some(ImageFilter {
+                image: Some(spec.clone()),
+            }),
+        };
+        assert_eq!(
+            round_trip(&list),
+            [0x0a, 0x05, 0x0a, 0x03, 0x0a, 0x01, b'a']
+        );
+        let images = ListImagesResponse {
+            images: vec![Image {
+                id: "sha256:1".to_owned(),
+                repo_digests: vec!["r@sha256:2".to_owned()],
+                ..Image::default()
+            }],
+        };
+        round_trip(&images);
+        let rm = RemoveImageRequest { image: Some(spec) };
+        assert_eq!(round_trip(&rm), [0x0a, 0x03, 0x0a, 0x01, b'a']);
+        assert!(round_trip(&RemoveImageResponse {}).is_empty());
+    }
+
+    #[test]
+    fn masked_and_readonly_paths_use_tags_13_and_14() {
+        let sc = LinuxContainerSecurityContext {
+            masked_paths: vec!["/m".to_owned()],
+            readonly_paths: vec!["/r".to_owned()],
+            ..LinuxContainerSecurityContext::default()
+        };
+        assert_eq!(
+            round_trip(&sc),
+            [0x6a, 0x02, b'/', b'm', 0x72, 0x02, b'/', b'r']
+        );
+        let st = ContainerStatus {
+            mounts: vec![Mount {
+                host_path: "/h".to_owned(),
+                ..Mount::default()
+            }],
+            ..ContainerStatus::default()
+        };
+        // mounts = 14 (len): Mount.host_path = 2.
+        assert_eq!(round_trip(&st), [0x72, 0x04, 0x12, 0x02, b'/', b'h']);
+    }
 }

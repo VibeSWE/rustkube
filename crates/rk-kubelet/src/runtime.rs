@@ -38,7 +38,13 @@ pub struct SandboxConfig {
     /// Runtime handler of the pod's `RuntimeClass` (`spec.runtimeClassName`
     /// resolved through `node.k8s.io/v1` `RuntimeClass.handler`); empty for
     /// the node's default runtime. Routed by [`crate::router::RuntimeRouter`].
+    /// A backend MUST reject a handler it does not serve (fail closed),
+    /// never run the pod on its own default runtime instead.
     pub runtime_handler: String,
+    /// Any container of the pod (regular, init or ephemeral) is
+    /// `privileged` (upstream `HasPrivilegedContainer`): a CRI runtime needs
+    /// a privileged sandbox to host privileged containers.
+    pub privileged: bool,
 }
 
 /// Sandbox as listed by the runtime.
@@ -54,6 +60,11 @@ pub struct SandboxInfo {
     pub ready: bool,
     /// Creation time (ns since epoch).
     pub created_ns: u64,
+    /// `RuntimeClass` handler the sandbox was created for, as recorded by
+    /// its backend (handler provenance). Backends that serve only native
+    /// handlers and do not persist it report `""`; compare with
+    /// [`PodRuntime::runtime_handler_matches`], never with `==`.
+    pub runtime_handler: String,
 }
 
 /// Runtime container state.
@@ -65,6 +76,11 @@ pub enum ContainerRunState {
     Running,
     /// Exited.
     Exited,
+    /// The runtime cannot tell (CRI `CONTAINER_UNKNOWN`, e.g. its shim
+    /// died): indeterminate — it may still be running and it never counts
+    /// as succeeded. The kubelet stops it and waits for a definite state
+    /// before acting on it (upstream reports it as `waiting`).
+    Unknown,
 }
 
 /// Terminal status of a container.
@@ -108,7 +124,18 @@ impl ContainerInfo {
         self.state == ContainerRunState::Running
     }
 
-    /// `true` when exited with code 0.
+    /// `true` while it may be running: [`ContainerRunState::Running`] or
+    /// the indeterminate [`ContainerRunState::Unknown`] (teardown must stop
+    /// both).
+    #[must_use]
+    pub fn may_be_running(&self) -> bool {
+        matches!(
+            self.state,
+            ContainerRunState::Running | ContainerRunState::Unknown
+        )
+    }
+
+    /// `true` when exited with code 0 (never for [`ContainerRunState::Unknown`]).
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.state == ContainerRunState::Exited && self.exit.as_ref().is_some_and(|e| e.code == 0)
@@ -212,6 +239,62 @@ impl Mount {
             )
         })
     }
+
+    /// Proves that [`Self::host_path`] still names the pinned volume root:
+    /// the absolute path is resolved from `/` with `RESOLVE_NO_SYMLINKS |
+    /// RESOLVE_NO_MAGICLINKS` (a symlink anywhere on the walk fails) and the
+    /// result must have the pinned root's `(st_dev, st_ino)`.
+    ///
+    /// For out-of-process runtimes that only accept a host **path** (CRI
+    /// `Mount.host_path`): the kubelet runs this right before handing the
+    /// path over, so a volume path swapped for a symlink or replaced by
+    /// another inode after it was pinned is rejected instead of bound.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] for an unpinned root, a non-absolute /
+    /// non-UTF-8 path, a symlinked or missing path, or an identity mismatch.
+    pub fn verify_host_path(&self) -> Result<()> {
+        use rk_mount::rustix::fs::{OFlags, fstat};
+        let Some(root) = &self.root else {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("mount {:?}: volume root is not pinned", self.container_path),
+            ));
+        };
+        let Some(rel) = self.host_path.to_str().and_then(|p| p.strip_prefix('/')) else {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "mount {:?}: host path {:?} is not an absolute UTF-8 path",
+                    self.container_path, self.host_path
+                ),
+            ));
+        };
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "mount {:?}: host path {:?}: {what}: {e}",
+                    self.container_path, self.host_path
+                ),
+            )
+        };
+        let slash = std::fs::File::open("/").map_err(|e| vol_err("open /", &e))?;
+        let at_path = rk_mount::open_beneath_no_symlinks(&slash, rel, OFlags::PATH)
+            .map_err(|e| vol_err("not a symlink-free path", &e))?;
+        let now = fstat(&at_path).map_err(|e| vol_err("fstat", &e))?;
+        let pinned = fstat(root).map_err(|e| vol_err("fstat pinned root", &e))?;
+        if (now.st_dev, now.st_ino) != (pinned.st_dev, pinned.st_ino) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "mount {:?}: host path {:?} no longer names the pinned volume root (replaced since it was pinned)",
+                    self.container_path, self.host_path
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Process security settings (resolved from pod + container `securityContext`).
@@ -231,6 +314,9 @@ pub struct SecurityConfig {
     pub privileged: bool,
     /// Effective capability bitmask (`bit n = CAP_n`).
     pub capabilities: u64,
+    /// `securityContext.procMount: Unmasked`: no masked / read-only `/proc`
+    /// paths. `false` (`Default`) applies the upstream default lists.
+    pub unmasked_proc_mount: bool,
 }
 
 /// cgroup limits.
@@ -318,8 +404,13 @@ pub struct ContainerConfig {
     pub attempt: u32,
     /// Container id ([`container_id`]).
     pub id: String,
-    /// Image.
+    /// Image the kubelet authorized ([`ImageRef::image_id`] is the
+    /// digest-pinned identity a runtime with its own image store must
+    /// create the container from).
     pub image: ImageRef,
+    /// Effective `imagePullPolicy` (`Always` / `IfNotPresent` / `Never`;
+    /// empty = `IfNotPresent`) for runtimes that keep their own image store.
+    pub image_pull_policy: String,
     /// Full argv.
     pub argv: Vec<String>,
     /// Environment (ordered, deduplicated, last wins).
@@ -447,8 +538,34 @@ pub trait PodRuntime: Send + Sync + 'static {
             r
         }
     }
-    /// Lists sandboxes.
+    /// Lists sandboxes. Whole-node inventory (orphan sweep): an
+    /// implementation spanning several backends fails if any of them
+    /// cannot be listed.
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send;
+    /// `pod_uid`'s sandbox as observed by the backend that owns it, or —
+    /// when no owner is recorded — by the backend serving
+    /// `runtime_handler` only (pod-worker observation): an unrelated,
+    /// unavailable backend never fails it. Default: [`Self::list_sandboxes`].
+    fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
+        let list = self.list_sandboxes();
+        async move { Ok(list.await?.into_iter().find(|s| s.pod_uid == pod_uid)) }
+    }
+    /// `true` when a sandbox recorded with handler `recorded`
+    /// ([`SandboxInfo::runtime_handler`]) belongs to the runtime that serves
+    /// `requested` — required before a sandbox is adopted. Default: equal.
+    fn runtime_handler_matches(&self, recorded: &str, requested: &str) -> bool {
+        recorded == requested
+    }
+    /// Node `RuntimeReady`: the node's runtime answers. Default:
+    /// [`Self::list_sandboxes`] succeeds.
+    fn runtime_ready(&self) -> impl Future<Output = bool> + Send {
+        let list = self.list_sandboxes();
+        async move { list.await.is_ok() }
+    }
     /// Creates a container (id chosen by the kubelet).
     fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send;
     /// Starts a created container.

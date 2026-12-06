@@ -46,9 +46,9 @@ use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::lifecycle::{
-    backoff_key, container_argv, kubernetes_service_env, log_path, pod_grace, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
-    should_restart,
+    backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
+    pod_grace, probe_kill_grace, pull_backoff_key, pull_policy, resolve_env_with_service,
+    resource_limits, security_config, should_restart,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -70,6 +70,9 @@ pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
 
 /// Delay before re-showing `ImagePullBackOff` after a failed pull.
 const PULL_FAILURE_RESYNC: Duration = Duration::from_secs(1);
+/// Re-sync delay while a container is in the indeterminate
+/// [`ContainerRunState::Unknown`] state (stopped, waiting for a definite one).
+const UNKNOWN_STATE_RESYNC: Duration = Duration::from_secs(2);
 
 /// First retry delay after a failed bound-token refresh.
 pub(crate) const TOKEN_RETRY_INITIAL: Duration = Duration::from_secs(1);
@@ -189,6 +192,9 @@ struct PodState {
     sandbox_ready: bool,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
+    /// `RuntimeClass` handler resolved for the current sandbox (scopes
+    /// [`PodRuntime::pod_sandbox`] observation to its backend).
+    runtime_handler: Option<String>,
     pod_ips: Vec<String>,
     volumes: Option<PodVolumes>,
     /// Materialised per-pod `/etc/resolv.conf` `(host_path, pinned_handle)`.
@@ -596,16 +602,21 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// The runtime's view of this pod's sandbox.
+    /// The runtime's view of this pod's sandbox: scoped to the owning /
+    /// requested backend once the handler is resolved (an unrelated,
+    /// unavailable `RuntimeClass` backend never stalls this pod), else the
+    /// strict whole-node listing (teardown of a pod whose handler was never
+    /// resolved by this process must not miss any backend).
     async fn observe_sandbox(&self) -> Result<Option<SandboxInfo>> {
-        Ok(self
-            .sh
-            .deps
-            .runtime
-            .list_sandboxes()
-            .await?
-            .into_iter()
-            .find(|s| s.pod_uid == self.uid))
+        let rt = &self.sh.deps.runtime;
+        match &self.st.runtime_handler {
+            Some(h) => rt.pod_sandbox(&self.uid, h).await,
+            None => Ok(rt
+                .list_sandboxes()
+                .await?
+                .into_iter()
+                .find(|s| s.pod_uid == self.uid)),
+        }
     }
 
     /// Verifies a sandbox believed ready against the runtime: a stopped,
@@ -950,8 +961,36 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let pod = Arc::clone(&self.pod);
         let rt = Arc::clone(&self.sh.deps.runtime);
+        // The RuntimeClass handler is resolved BEFORE any existing sandbox
+        // is adopted: a sandbox (kubelet restart) is only adopted when its
+        // recorded handler belongs to the runtime the pod asks for now. An
+        // unresolvable class fails closed (the sandbox is kept, retried).
+        let runtime_handler = match self.runtime_handler().await {
+            Ok(h) => h,
+            Err(e) => {
+                let msg = format!("Failed to create pod sandbox: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                self.retry_sandbox();
+                return Ok(false);
+            }
+        };
+        self.st.runtime_handler = Some(runtime_handler.clone());
         let observed = self.observe_sandbox().await?;
-        let adopted = self.adoptable_ips(observed.as_ref()).await?;
+        let foreign = observed
+            .as_ref()
+            .filter(|s| !rt.runtime_handler_matches(&s.runtime_handler, &runtime_handler));
+        let adopted = if let Some(s) = foreign {
+            let msg = format!(
+                "Pod sandbox changed, it will be killed and re-created: sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
+                s.runtime_handler
+            );
+            self.record("", EventType::Normal, reason::SANDBOX_CHANGED, &msg)
+                .await;
+            None
+        } else {
+            self.adoptable_ips(observed.as_ref()).await?
+        };
         if adopted.is_none() {
             // CNI DEL of any leftover attachment state must succeed before
             // a new sandbox gets a fresh ADD.
@@ -960,16 +999,6 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let runtime_handler = match self.runtime_handler().await {
-                Ok(h) => h,
-                Err(e) => {
-                    let msg = format!("Failed to create pod sandbox: {}", e.detail());
-                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
-                        .await;
-                    self.retry_sandbox();
-                    return Ok(false);
-                }
-            };
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),
@@ -982,6 +1011,7 @@ impl<E: KubeletEnv> Worker<E> {
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
                 runtime_handler,
+                privileged: has_privileged_container(&pod),
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
@@ -1273,6 +1303,10 @@ impl<E: KubeletEnv> Worker<E> {
             if is_sidecar(c) {
                 let up = match cur {
                     Some(x) if x.is_running() => self.started(x, c),
+                    Some(x) if x.state == ContainerRunState::Unknown => {
+                        self.stop_unknown(x).await;
+                        false
+                    }
                     Some(x) => {
                         Box::pin(self.restart(c, x, true)).await? && c.startup_probe.is_none()
                     }
@@ -1309,6 +1343,12 @@ impl<E: KubeletEnv> Worker<E> {
                     return Ok(false);
                 }
                 Some(x) if x.succeeded() => {}
+                // Indeterminate (CRI `CONTAINER_UNKNOWN`): never a success;
+                // stopped, and the app containers wait for a definite exit.
+                Some(x) if x.state == ContainerRunState::Unknown => {
+                    self.stop_unknown(x).await;
+                    return Ok(false);
+                }
                 Some(x) if x.state == ContainerRunState::Exited => {
                     if !never || self.st.spec_changed.contains(&x.id) {
                         Box::pin(self.restart(c, x, true)).await?;
@@ -1338,6 +1378,7 @@ impl<E: KubeletEnv> Worker<E> {
         for c in app_containers(&pod) {
             match groups.get(&c.name).and_then(|g| g.current.as_ref()) {
                 Some(x) if x.is_running() => {}
+                Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
                     if self.wants_restart(&policy, x) {
                         Box::pin(self.restart(c, x, false)).await?;
@@ -1353,6 +1394,29 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         Ok(())
+    }
+
+    /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
+    /// state (upstream kills it before any restart, so two instances never
+    /// run): the next sync acts on the definite state the runtime reports.
+    async fn stop_unknown(&mut self, x: &ContainerInfo) {
+        self.sh.probes.stop(&x.id);
+        if let Err(e) = self
+            .sh
+            .deps
+            .runtime
+            .stop_container(&x.id, defaults::MIN_SIDECAR_GRACE)
+            .await
+        {
+            let msg = format!(
+                "failed to stop container {} in unknown state: {}",
+                x.name,
+                e.detail()
+            );
+            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+        }
+        self.set_wake(UNKNOWN_STATE_RESYNC);
     }
 
     /// Restarts an exited container subject to CrashLoopBackOff. `Ok(true)` if started.
@@ -1585,6 +1649,7 @@ impl<E: KubeletEnv> Worker<E> {
             attempt,
             id: container_id(&self.uid, &c.name, attempt),
             image: image.clone(),
+            image_pull_policy: pull_policy(c).to_owned(),
             argv,
             working_dir: if c.working_dir.is_empty() {
                 image.working_dir.clone()
@@ -2229,7 +2294,7 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
     let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
     let rt = &sh.deps.runtime;
     let list = rt.list_containers(Some(pod_uid)).await?;
-    for c in list.iter().filter(|c| c.is_running()) {
+    for c in list.iter().filter(|c| c.may_be_running()) {
         rt.stop_container_held(&c.id, defaults::MIN_SIDECAR_GRACE, hold())
             .await?;
         sh.probes.stop(&c.id);

@@ -731,7 +731,31 @@ pub fn security_config(
         no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
         privileged,
         capabilities: caps,
+        // `procMount` is container-level only (upstream
+        // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
+        unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
     })
+}
+
+/// Upstream `kubecontainer.HasPrivilegedContainer`: any regular, init or
+/// ephemeral container of `pod` sets `securityContext.privileged: true`
+/// (the CRI sandbox must then be privileged too).
+#[must_use]
+pub fn has_privileged_container(pod: &v1::Pod) -> bool {
+    let privileged =
+        |sc: Option<&v1::SecurityContext>| sc.and_then(|s| s.privileged).unwrap_or(false);
+    pod.spec
+        .containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .chain(&pod.spec.init_containers)
+        .any(|c| privileged(c.security_context.as_deref()))
+        || pod
+            .spec
+            .ephemeral_containers
+            .iter()
+            .any(|c| privileged(c.ephemeral_container_common.security_context.as_deref()))
 }
 
 /// cgroup limits from `resources.limits`.
@@ -987,6 +1011,42 @@ mod tests {
         assert_eq!(s.capabilities, cap_bit("NET_ADMIN").unwrap());
         assert_eq!(s.uid, 1000);
         assert!(s.no_new_privs && s.readonly_rootfs);
+    }
+
+    #[test]
+    fn proc_mount_and_privileged_pod_detection() {
+        let mut pod = v1::Pod::default();
+        let mut c = v1::Container::default();
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert!(!s.unmasked_proc_mount, "Default procMount keeps masking");
+        c.security_context = Some(Box::new(v1::SecurityContext {
+            proc_mount: Some("Unmasked".to_owned()),
+            ..v1::SecurityContext::default()
+        }));
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert!(s.unmasked_proc_mount);
+
+        assert!(!has_privileged_container(&pod));
+        pod.spec.containers = Some(vec![c.clone()]);
+        assert!(!has_privileged_container(&pod));
+        let privileged = Some(Box::new(v1::SecurityContext {
+            privileged: Some(true),
+            ..v1::SecurityContext::default()
+        }));
+        pod.spec.init_containers = vec![v1::Container {
+            security_context: privileged.clone(),
+            ..v1::Container::default()
+        }];
+        assert!(has_privileged_container(&pod), "init container");
+        pod.spec.init_containers.clear();
+        pod.spec.ephemeral_containers = vec![v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                security_context: privileged,
+                ..v1::EphemeralContainerCommon::default()
+            },
+            ..v1::EphemeralContainer::default()
+        }];
+        assert!(has_privileged_container(&pod), "ephemeral container");
     }
 
     fn image_with_user(user: &str) -> ImageRef {

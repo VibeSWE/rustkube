@@ -1,8 +1,11 @@
 //! Single integration-test binary for `rustkube-cri-client`: an in-process
 //! mock CRI v1 server (`runtime.v1.RuntimeService` + `runtime.v1.ImageService`
 //! served by `tonic` on a real Unix domain socket) driving the full pod
-//! lifecycle, `cri:<socket>` handler routing, deadline / error propagation and
-//! socket path validation.
+//! lifecycle, `cri:<socket>` handler routing, deadline / error propagation,
+//! socket path validation and the Astra R1 regressions (handler provenance on
+//! a shared socket, privileged sandboxes, pinned mount / image identity,
+//! default masked paths, `CONTAINER_UNKNOWN`, an unavailable alternate, and
+//! `Status` / `ListImages` / `RemoveImage`).
 
 #![allow(clippy::large_futures, clippy::too_many_lines, unreachable_pub)]
 
@@ -11,6 +14,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,23 +25,27 @@ use rk_kubelet::fake::FakeRuntime;
 use rk_kubelet::router::Backend;
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerRunState, ImageRef, Mount, PodRuntime, ResourceLimits, SandboxConfig,
-    SecurityConfig, container_id,
+    SecurityConfig, VolumeHandle, container_id, fnv1a64,
 };
 use rustkube_cri_client::proto::{
     AttachRequest, AttachResponse, Container, ContainerFilter, ContainerState, ContainerStatus,
     ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
     ImageStatusRequest, ImageStatusResponse, ListContainersRequest, ListContainersResponse,
-    ListPodSandboxRequest, ListPodSandboxResponse, NamespaceMode, PodIp, PodSandbox,
-    PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus, PodSandboxStatusRequest,
-    PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse, PullImageRequest,
-    PullImageResponse, RemoveContainerRequest, RemoveContainerResponse, RemovePodSandboxRequest,
-    RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest,
-    StartContainerResponse, StopContainerRequest, StopContainerResponse, StopPodSandboxRequest,
-    StopPodSandboxResponse, VersionRequest, VersionResponse, image_service, runtime_service,
+    ListImagesRequest, ListImagesResponse, ListPodSandboxRequest, ListPodSandboxResponse,
+    NamespaceMode, PodIp, PodSandbox, PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
+    PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
+    RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeFeatures, RuntimeHandler,
+    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
+    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse, image_service,
+    runtime_service,
 };
 use rustkube_cri_client::runtime::{
-    LABEL_CONTAINER_ID, LABEL_CONTAINER_NAME, LABEL_MANAGED, LABEL_POD_UID,
+    ANNOTATION_PRIVILEGED, DEFAULT_MASKED_PATHS, DEFAULT_READONLY_PATHS, LABEL_CONTAINER_ID,
+    LABEL_CONTAINER_NAME, LABEL_MANAGED, LABEL_POD_UID, LABEL_RUNTIME_HANDLER,
 };
 use rustkube_cri_client::{
     CriClient, CriEndpoint, CriPodRuntime, CriRuntimeConfig, CriTimeouts, HandlerSpec, cri_router,
@@ -100,7 +108,10 @@ struct MockState {
     sandboxes: BTreeMap<String, PodSandbox>,
     sandbox_ips: HashMap<String, String>,
     containers: BTreeMap<String, (Container, ContainerStatus)>,
-    images: BTreeMap<String, String>,
+    images: Vec<Image>,
+    /// What `PullImage` of a reference stores instead of the real content
+    /// (a registry serving other bytes than the kubelet authorized).
+    pull_serves: HashMap<String, Image>,
     calls: Vec<String>,
     faults: HashMap<String, VecDeque<Status>>,
     delays: HashMap<String, VecDeque<Duration>>,
@@ -124,6 +135,24 @@ fn not_found(what: &str, id: &str) -> Status {
 
 fn selected(labels: &BTreeMap<String, String>, sel: &BTreeMap<String, String>) -> bool {
     sel.iter().all(|(k, v)| labels.get(k) == Some(v))
+}
+
+/// `true` if `r` names `img` (id, tag or repo digest).
+fn names(img: &Image, r: &str) -> bool {
+    img.id == r || img.repo_tags.iter().any(|t| t == r) || img.repo_digests.iter().any(|d| d == r)
+}
+
+fn fake_digest(s: &str) -> String {
+    let h = fnv1a64(&[s.as_bytes()]);
+    format!("sha256:{h:016x}{h:016x}{h:016x}{h:016x}")
+}
+
+/// A canonical, pinned volume root at `dir` (as the kubelet hands it over).
+fn pinned_volume(dir: &Path) -> VolumeHandle {
+    std::fs::create_dir_all(dir).expect("volume dir");
+    VolumeHandle::new(OwnedFd::from(
+        std::fs::File::open(dir).expect("open volume"),
+    ))
 }
 
 #[allow(clippy::result_large_err, clippy::needless_pass_by_value)]
@@ -158,10 +187,85 @@ impl Mock {
             .push_back(d);
     }
 
-    fn add_image(&self, image: &str) {
-        self.st()
+    /// Stores image `tag` whose content is `digest_ref` (`repo@sha256:…`).
+    fn add_image(&self, tag: &str, digest_ref: &str) {
+        self.st().images.push(Image {
+            id: fake_digest(digest_ref),
+            repo_tags: vec![tag.to_owned()],
+            repo_digests: vec![digest_ref.to_owned()],
+            size: 1,
+            ..Image::default()
+        });
+    }
+
+    /// `PullImage` of `r` stores `img` (other content than requested).
+    fn serve_on_pull(&self, r: &str, img: Image) {
+        self.st().pull_serves.insert(r.to_owned(), img);
+    }
+
+    fn image(&self, r: &str) -> Option<Image> {
+        self.st().images.iter().find(|i| names(i, r)).cloned()
+    }
+
+    /// Forces a container's reported state (e.g. `CONTAINER_UNKNOWN`).
+    fn set_state(&self, cri_id: &str, state: ContainerState, exit_code: i32) {
+        let mut st = self.st();
+        if let Some((c, s)) = st.containers.get_mut(cri_id) {
+            c.state = state as i32;
+            s.state = state as i32;
+            s.exit_code = exit_code;
+        }
+    }
+
+    fn status(&self, r: StatusRequest) -> Result<StatusResponse, Status> {
+        let cond = |t: &str| RuntimeCondition {
+            r#type: t.to_owned(),
+            status: true,
+            reason: String::new(),
+            message: String::new(),
+        };
+        let handler = |n: &str| RuntimeHandler {
+            name: n.to_owned(),
+            features: Some(RuntimeHandlerFeatures {
+                recursive_read_only_mounts: true,
+                user_namespaces: n == "kata",
+            }),
+        };
+        Ok(StatusResponse {
+            status: Some(RuntimeStatus {
+                conditions: vec![cond("RuntimeReady"), cond("NetworkReady")],
+            }),
+            info: if r.verbose {
+                BTreeMap::from([("config".to_owned(), "{}".to_owned())])
+            } else {
+                BTreeMap::new()
+            },
+            runtime_handlers: vec![handler(""), handler("runc"), handler("kata")],
+            features: Some(RuntimeFeatures {
+                supplemental_groups_policy: true,
+                user_namespaces_host_network: false,
+                mount_options: false,
+            }),
+        })
+    }
+
+    fn list_images(&self, r: ListImagesRequest) -> Result<ListImagesResponse, Status> {
+        let want = r.filter.and_then(|f| f.image).map(|i| i.image);
+        let images = self
+            .st()
             .images
-            .insert(image.to_owned(), format!("sha256:{:064x}", image.len()));
+            .iter()
+            .filter(|i| want.as_deref().is_none_or(|w| names(i, w)))
+            .cloned()
+            .collect();
+        Ok(ListImagesResponse { images })
+    }
+
+    fn remove_image(&self, r: RemoveImageRequest) -> Result<RemoveImageResponse, Status> {
+        let name = r.image.unwrap_or_default().image;
+        // Absent images are success (upstream runtimes).
+        self.st().images.retain(|i| !names(i, &name));
+        Ok(RemoveImageResponse {})
     }
 
     fn next_id(st: &mut MockState, prefix: &str) -> String {
@@ -306,7 +410,7 @@ impl Mock {
             .clone()
             .ok_or_else(|| Status::invalid_argument("config is required"))?;
         let image = cfg.image.clone().unwrap_or_default();
-        if !st.images.contains_key(&image.image) {
+        if !st.images.iter().any(|i| names(i, &image.image)) {
             return Err(Status::not_found(format!(
                 "image {:?} not found",
                 image.image
@@ -332,6 +436,7 @@ impl Mock {
             created_at: now,
             image: Some(image),
             labels: cfg.labels.clone(),
+            mounts: cfg.mounts.clone(),
             log_path: cfg.log_path.clone(),
             ..ContainerStatus::default()
         };
@@ -456,28 +561,49 @@ impl Mock {
     }
 
     fn image_status(&self, r: ImageStatusRequest) -> Result<ImageStatusResponse, Status> {
-        let st = self.st();
         let name = r.image.unwrap_or_default().image;
-        let image = st.images.get(&name).map(|id| Image {
-            id: id.clone(),
-            repo_tags: vec![name.clone()],
-            ..Image::default()
-        });
         Ok(ImageStatusResponse {
-            image,
+            image: self.image(&name),
             info: BTreeMap::new(),
         })
     }
 
+    /// Stores the content of `r` (a tag or `repo@digest`) and returns its id
+    /// (`PullImageResponse.image_ref` == `Image.id`).
     fn pull_image(&self, r: PullImageRequest) -> Result<PullImageResponse, Status> {
         let name = r.image.clone().unwrap_or_default().image;
         if name.starts_with("private/") {
             return Err(Status::unauthenticated("pull access denied"));
         }
-        self.add_image(&name);
         let mut st = self.st();
+        let img = st.pull_serves.get(&name).cloned().unwrap_or_else(|| {
+            let repo = name.split_once('@').map_or(name.as_str(), |(r, _)| r);
+            let digest_ref = if name.contains('@') {
+                name.clone()
+            } else {
+                format!("{repo}@{}", fake_digest(&name))
+            };
+            Image {
+                id: fake_digest(&digest_ref),
+                repo_tags: if name.contains('@') {
+                    Vec::new()
+                } else {
+                    vec![name.clone()]
+                },
+                repo_digests: vec![digest_ref],
+                size: 1,
+                ..Image::default()
+            }
+        });
+        let image_ref = img.id.clone();
+        match st.images.iter_mut().find(|i| i.id == img.id) {
+            Some(have) => {
+                have.repo_tags.extend(img.repo_tags);
+                have.repo_digests.extend(img.repo_digests);
+            }
+            None => st.images.push(img),
+        }
         st.pull_requests.push(r);
-        let image_ref = st.images.get(&name).cloned().unwrap_or_default();
         Ok(PullImageResponse { image_ref })
     }
 }
@@ -589,6 +715,7 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
     let path = req.uri().path().to_owned();
     match path.as_str() {
         runtime_service::VERSION => unary(mock, &path, Call::Sync(Mock::version), req).await,
+        runtime_service::STATUS => unary(mock, &path, Call::Sync(Mock::status), req).await,
         runtime_service::RUN_POD_SANDBOX => {
             unary(mock, &path, Call::Sync(Mock::run_pod_sandbox), req).await
         }
@@ -636,6 +763,10 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
             unary(mock, &path, Call::Sync(Mock::image_status), req).await
         }
         image_service::PULL_IMAGE => unary(mock, &path, Call::Sync(Mock::pull_image), req).await,
+        image_service::LIST_IMAGES => unary(mock, &path, Call::Sync(Mock::list_images), req).await,
+        image_service::REMOVE_IMAGE => {
+            unary(mock, &path, Call::Sync(Mock::remove_image), req).await
+        }
         _ => Status::unimplemented(format!("unknown method {path}")).into_http(),
     }
 }
@@ -748,7 +879,17 @@ fn sandbox(uid: &str, handler: &str) -> SandboxConfig {
         host_network: false,
         share_pid: false,
         runtime_handler: handler.to_owned(),
+        privileged: false,
     }
+}
+
+/// The kubelet-authorized digest of the test image.
+const BUSYBOX_ID: &str = "docker.io/library/busybox@sha256:abc";
+const BUSYBOX_TAG: &str = "docker.io/library/busybox:1.36";
+
+/// The pinned volume directory of container `name` of pod `uid`.
+fn volume_dir(log_root: &Path, uid: &str, name: &str) -> PathBuf {
+    log_root.join(format!("vol-{uid}-{name}"))
 }
 
 fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
@@ -765,16 +906,17 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
         attempt: 0,
         id,
         image: ImageRef {
-            image: "docker.io/library/busybox:1.36".to_owned(),
-            image_id: "docker.io/library/busybox@sha256:abc".to_owned(),
+            image: BUSYBOX_TAG.to_owned(),
+            image_id: BUSYBOX_ID.to_owned(),
             ..ImageRef::default()
         },
+        image_pull_policy: "IfNotPresent".to_owned(),
         argv: vec!["sh".to_owned(), "-c".to_owned(), "sleep 3600".to_owned()],
         env: vec![("A".to_owned(), "1".to_owned())],
         working_dir: "/work".to_owned(),
         mounts: vec![Mount {
-            host_path: PathBuf::from("/var/lib/kubelet/pods/x/volumes/data"),
-            root: None,
+            host_path: volume_dir(log_root, uid, name),
+            root: Some(pinned_volume(&volume_dir(log_root, uid, name))),
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
@@ -788,6 +930,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             no_new_privs: true,
             privileged: false,
             capabilities: 1 << 10,
+            unmasked_proc_mount: false,
         },
         resources: ResourceLimits {
             memory_max: 64 << 20,
@@ -882,7 +1025,8 @@ async fn full_pod_lifecycle_over_a_unix_socket() {
     assert!(pull.auth.is_none(), "anonymous pull");
     assert_eq!(
         pull.image.map(|i| i.image).as_deref(),
-        Some("docker.io/library/busybox:1.36")
+        Some(BUSYBOX_ID),
+        "pulled by the kubelet-authorized digest, never the mutable tag"
     );
     let create = srv
         .mock
@@ -892,6 +1036,10 @@ async fn full_pod_lifecycle_over_a_unix_socket() {
         .cloned()
         .expect("create");
     let cc = create.config.expect("container config");
+    let pinned = srv.mock.image(BUSYBOX_ID).expect("pulled image");
+    let spec = cc.image.clone().expect("image spec");
+    assert_eq!(spec.image, pinned.id, "created from the verified image id");
+    assert_eq!(spec.user_specified_image, BUSYBOX_TAG);
     assert_eq!(cc.command, c.argv);
     assert!(cc.args.is_empty());
     assert_eq!(cc.working_dir, "/work");
@@ -910,6 +1058,10 @@ async fn full_pod_lifecycle_over_a_unix_socket() {
         (mount.container_path.as_str(), mount.readonly),
         ("/data", true)
     );
+    assert_eq!(
+        Path::new(&mount.host_path),
+        volume_dir(logs.path(), uid, "app")
+    );
     let lc = cc.linux.expect("linux");
     let res = lc.resources.expect("resources");
     assert_eq!(
@@ -921,6 +1073,12 @@ async fn full_pod_lifecycle_over_a_unix_socket() {
     assert_eq!(sec.run_as_group.map(|v| v.value), Some(2000));
     assert_eq!(sec.supplemental_groups, [3000]);
     assert!(sec.readonly_rootfs && sec.no_new_privs && !sec.privileged);
+    assert!(
+        DEFAULT_MASKED_PATHS
+            .iter()
+            .all(|p| sec.masked_paths.iter().any(|m| m == p))
+    );
+    assert_eq!(sec.readonly_paths, DEFAULT_READONLY_PATHS);
     let caps = sec.capabilities.expect("caps");
     assert_eq!(caps.drop_capabilities, ["ALL"]);
     assert_eq!(caps.add_capabilities, ["CAP_NET_BIND_SERVICE"]);
@@ -1114,7 +1272,7 @@ async fn host_network_and_shared_pid_map_to_cri_namespaces() {
         (NamespaceMode::Node as i32, NamespaceMode::Pod as i32)
     );
     // Containers inherit the sandbox namespaces (rebuilt from annotations).
-    srv.mock.add_image("docker.io/library/busybox:1.36");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
     let c = container("uid-h", "app", logs.path());
     rt.create_container(&c).await.expect("create");
     assert_eq!(
@@ -1304,6 +1462,7 @@ async fn deadlines_and_errors_propagate() {
     // Image pull failures surface; nothing is created.
     let mut c = container("u1", "app", logs.path());
     c.image.image = "private/app:1".to_owned();
+    c.image.image_id = "private/app@sha256:abc".to_owned();
     let e = rt.create_container(&c).await.expect_err("pull denied");
     assert!(e.detail().contains("Unauthenticated"), "{e}");
     assert_eq!(srv.mock.count("CreateContainer"), 0);
@@ -1457,4 +1616,555 @@ async fn socket_paths_are_strictly_validated() {
     assert_eq!(e.code(), Code::Unavailable, "{e}");
     assert!(e.detail().contains("symlink"), "{e}");
     srv.stop().await;
+}
+
+// ============================================================================
+// Astra R1 regressions
+// ============================================================================
+
+/// A backend serving `RuntimeClass` handler `name` on `srv`'s socket with
+/// remote handler `remote`.
+fn shared_backend(srv: &MockServer, name: &str, remote: &str, logs: &Path) -> CriPodRuntime {
+    let spec = HandlerSpec::parse(&format!("{name}={}#{remote}", srv.handler())).expect("spec");
+    CriPodRuntime::connect_named(spec.handler, spec.endpoint, runtime_config(logs))
+        .expect("connect")
+}
+
+fn uids(v: &[rk_kubelet::runtime::SandboxInfo]) -> Vec<&str> {
+    v.iter().map(|s| s.pod_uid.as_str()).collect()
+}
+
+/// Blocker 3: two handlers on ONE CRI socket never list, reuse, adopt or
+/// remove each other's sandboxes / containers — also after a restart and
+/// against a forged provenance label.
+#[tokio::test]
+async fn handlers_sharing_one_socket_never_claim_each_other() {
+    let mut srv = MockServer::start("shared").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let fast = shared_backend(&srv, "fast", "runc", logs.path());
+    let kata = shared_backend(&srv, "kata", "kata", logs.path());
+
+    fast.create_sandbox(&sandbox("p1", "fast"))
+        .await
+        .expect("p1");
+    kata.create_sandbox(&sandbox("p2", "kata"))
+        .await
+        .expect("p2");
+    assert_eq!(uids(&fast.list_sandboxes().await.expect("list")), ["p1"]);
+    assert_eq!(uids(&kata.list_sandboxes().await.expect("list")), ["p2"]);
+    assert!(kata.pod_sandbox("p1", "kata").await.expect("p1").is_none());
+    let p1 = fast
+        .pod_sandbox("p1", "fast")
+        .await
+        .expect("p1")
+        .expect("own");
+    assert_eq!(p1.runtime_handler, "fast");
+
+    // A pod moved to another handler gets its own sandbox (never the other
+    // handler's Ready one) with a fresh, unique attempt.
+    fast.create_sandbox(&sandbox("p3", "fast"))
+        .await
+        .expect("fast p3");
+    kata.create_sandbox(&sandbox("p3", "kata"))
+        .await
+        .expect("kata p3");
+    let runs: Vec<(String, u32, Option<String>)> = srv
+        .mock
+        .st()
+        .run_requests
+        .iter()
+        .filter_map(|r| {
+            let cfg = r.config.as_ref()?;
+            let meta = cfg.metadata.as_ref()?;
+            (meta.uid == "p3").then(|| {
+                (
+                    r.runtime_handler.clone(),
+                    meta.attempt,
+                    cfg.labels.get(LABEL_RUNTIME_HANDLER).cloned(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("runc".to_owned(), 0, Some("fast".to_owned())),
+            ("kata".to_owned(), 1, Some("kata".to_owned())),
+        ]
+    );
+
+    // Containers are scoped the same way.
+    let c = container("p1", "app", logs.path());
+    fast.create_container(&c).await.expect("create");
+    assert!(kata.list_containers(None).await.expect("list").is_empty());
+    assert!(
+        kata.list_containers(Some("p1"))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    kata.stop_container(&c.id, Duration::ZERO)
+        .await
+        .expect("not ours: no-op");
+    assert_eq!(srv.mock.count("StopContainer"), 0);
+
+    // A sandbox claiming the kata label but run by another remote handler is
+    // not kata's.
+    let client = CriClient::connect(srv.endpoint(), fast_timeouts()).expect("client");
+    let forged = rustkube_cri_client::proto::PodSandboxConfig {
+        labels: BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_RUNTIME_HANDLER.to_owned(), "kata".to_owned()),
+            (LABEL_POD_UID.to_owned(), "p9".to_owned()),
+        ]),
+        ..rustkube_cri_client::proto::PodSandboxConfig::default()
+    };
+    client
+        .run_pod_sandbox(forged, "runc")
+        .await
+        .expect("forged sandbox");
+
+    // Restart: fresh backends rediscover exactly their own pods.
+    let fast = shared_backend(&srv, "fast", "runc", logs.path());
+    let kata = shared_backend(&srv, "kata", "kata", logs.path());
+    assert_eq!(
+        uids(&fast.list_sandboxes().await.expect("list")),
+        ["p1", "p3"]
+    );
+    assert_eq!(
+        uids(&kata.list_sandboxes().await.expect("list")),
+        ["p2", "p3"]
+    );
+    assert!(kata.pod_sandbox("p9", "kata").await.expect("p9").is_none());
+    assert_eq!(
+        fast.list_containers(None)
+            .await
+            .expect("list")
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        [c.id.as_str()]
+    );
+    kata.remove_sandbox("p1").await.expect("not ours: no-op");
+    kata.remove_sandbox("p3").await.expect("kata p3");
+    let left: Vec<Option<String>> = srv
+        .mock
+        .st()
+        .sandboxes
+        .values()
+        .filter(|s| s.labels.get(LABEL_POD_UID).map(String::as_str) == Some("p3"))
+        .map(|s| s.labels.get(LABEL_RUNTIME_HANDLER).cloned())
+        .collect();
+    assert_eq!(left, [Some("fast".to_owned())], "fast's p3 survives");
+    assert_eq!(srv.mock.st().sandboxes.len(), 4);
+    srv.stop().await;
+}
+
+/// Blocker 9: a pod with a privileged container gets a privileged sandbox
+/// (containerd refuses a privileged container in an unprivileged one), and
+/// containers created later see it in `sandbox_config`.
+#[tokio::test]
+async fn privileged_pods_request_a_privileged_sandbox() {
+    let mut srv = MockServer::start("priv").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("plain", ""))
+        .await
+        .expect("plain");
+    let mut sb = sandbox("priv", "");
+    sb.privileged = true;
+    rt.create_sandbox(&sb).await.expect("privileged");
+    let privileged: Vec<bool> = srv
+        .mock
+        .st()
+        .run_requests
+        .iter()
+        .map(|r| {
+            r.config
+                .as_ref()
+                .and_then(|c| c.linux.as_ref())
+                .and_then(|l| l.security_context.as_ref())
+                .is_some_and(|s| s.privileged)
+        })
+        .collect();
+    assert_eq!(privileged, [false, true]);
+    let run = srv.mock.st().run_requests.get(1).cloned().expect("run");
+    assert_eq!(
+        run.config
+            .as_ref()
+            .and_then(|c| c.annotations.get(ANNOTATION_PRIVILEGED))
+            .map(String::as_str),
+        Some("true")
+    );
+
+    let mut c = container("priv", "app", logs.path());
+    c.security.privileged = true;
+    rt.create_container(&c).await.expect("privileged container");
+    let create = srv
+        .mock
+        .st()
+        .create_requests
+        .first()
+        .cloned()
+        .expect("create");
+    let sandbox_privileged = create
+        .sandbox_config
+        .and_then(|s| s.linux)
+        .and_then(|l| l.security_context)
+        .is_some_and(|s| s.privileged);
+    assert!(
+        sandbox_privileged,
+        "rebuilt sandbox config stays privileged"
+    );
+    let sec = create
+        .config
+        .and_then(|c| c.linux)
+        .and_then(|l| l.security_context)
+        .expect("security");
+    assert!(sec.privileged && sec.capabilities.is_none());
+    srv.stop().await;
+}
+
+/// Blocker 6: the image the runtime runs is the digest the kubelet
+/// authorized — a re-pointed tag or a registry serving other content is
+/// refused, and `Never` / `Always` are honored.
+#[tokio::test]
+async fn image_identity_and_pull_policy_are_pinned() {
+    const EVIL: &str = "docker.io/library/busybox@sha256:e7e7";
+    let mut srv = MockServer::start("image").await;
+    let logs = TempDir::new("logs");
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", "")).await.expect("sandbox");
+
+    // `Never` without a local copy: ErrImageNeverPull, nothing pulled.
+    let mut c = container("u", "app", logs.path());
+    c.image_pull_policy = "Never".to_owned();
+    let e = rt.create_container(&c).await.expect_err("absent");
+    assert_eq!(e.kind(), ErrorKind::ImageNeverPull, "{e}");
+    assert!(e.detail().contains("pull policy of Never"), "{e}");
+
+    // The tag now names other content: `Never` refuses it ...
+    srv.mock.add_image(BUSYBOX_TAG, EVIL);
+    let e = rt.create_container(&c).await.expect_err("re-pointed tag");
+    assert_eq!(e.kind(), ErrorKind::Image, "{e}");
+    assert!(
+        e.detail().contains("not the image the kubelet authorized"),
+        "{e}"
+    );
+    assert_eq!(srv.mock.count("PullImage"), 0);
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+
+    // ... a registry serving other bytes for the digest is refused ...
+    srv.mock.serve_on_pull(
+        BUSYBOX_ID,
+        Image {
+            id: fake_digest(EVIL),
+            repo_digests: vec![EVIL.to_owned()],
+            ..Image::default()
+        },
+    );
+    c.image_pull_policy = "IfNotPresent".to_owned();
+    let e = rt.create_container(&c).await.expect_err("wrong content");
+    assert_eq!(e.kind(), ErrorKind::Image, "{e}");
+    assert_eq!(srv.mock.count("PullImage"), 1);
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+
+    // ... and the authorized digest is pulled by digest, never by tag.
+    srv.mock.st().pull_serves.clear();
+    rt.create_container(&c).await.expect("authorized digest");
+    let pulled: Vec<String> = srv
+        .mock
+        .st()
+        .pull_requests
+        .iter()
+        .filter_map(|r| r.image.as_ref().map(|i| i.image.clone()))
+        .collect();
+    assert_eq!(pulled, [BUSYBOX_ID, BUSYBOX_ID]);
+    let good = srv.mock.image(BUSYBOX_ID).expect("authorized image");
+    assert_ne!(good.id, fake_digest(EVIL));
+    let create = srv
+        .mock
+        .st()
+        .create_requests
+        .first()
+        .cloned()
+        .expect("create");
+    assert_eq!(
+        create.config.and_then(|c| c.image).map(|i| i.image),
+        Some(good.id.clone())
+    );
+
+    // `Never` now finds it locally; `Always` pulls again although present.
+    let mut c2 = container("u", "never", logs.path());
+    c2.image_pull_policy = "Never".to_owned();
+    rt.create_container(&c2).await.expect("never, present");
+    assert_eq!(srv.mock.count("PullImage"), 2);
+    let mut c3 = container("u", "always", logs.path());
+    c3.image_pull_policy = "Always".to_owned();
+    rt.create_container(&c3).await.expect("always");
+    assert_eq!(srv.mock.count("PullImage"), 3);
+    srv.stop().await;
+}
+
+/// Blocker 4: the CRI mount source is the pinned volume — proven at create
+/// and again right before start; unpinned roots, symlinks and replaced
+/// directories are refused.
+#[tokio::test]
+async fn mounts_keep_the_pinned_volume_identity() {
+    let mut srv = MockServer::start("mounts").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", "")).await.expect("sandbox");
+    let expect_volume = |e: rk_kubelet::Error| {
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    };
+
+    // No pinned root.
+    let mut c = container("u", "unpinned", logs.path());
+    if let Some(m) = c.mounts.first_mut() {
+        m.root = None;
+    }
+    expect_volume(rt.create_container(&c).await.expect_err("unpinned"));
+
+    // Replaced by another directory after pinning.
+    let c = container("u", "swapped", logs.path());
+    let dir = volume_dir(logs.path(), "u", "swapped");
+    std::fs::rename(&dir, logs.path().join("swapped-old")).expect("rename");
+    std::fs::create_dir(&dir).expect("impostor");
+    expect_volume(rt.create_container(&c).await.expect_err("replaced"));
+
+    // Replaced by a symlink to the original.
+    let c = container("u", "linked", logs.path());
+    let dir = volume_dir(logs.path(), "u", "linked");
+    let moved = logs.path().join("linked-real");
+    std::fs::rename(&dir, &moved).expect("rename");
+    std::os::unix::fs::symlink(&moved, &dir).expect("symlink");
+    expect_volume(rt.create_container(&c).await.expect_err("symlink"));
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+
+    // Replaced between create and start: start refuses and removes it.
+    let c = container("u", "late", logs.path());
+    rt.create_container(&c).await.expect("create");
+    let dir = volume_dir(logs.path(), "u", "late");
+    std::fs::rename(&dir, logs.path().join("late-old")).expect("rename");
+    std::fs::create_dir(&dir).expect("impostor");
+    expect_volume(rt.start_container(&c.id).await.expect_err("replaced"));
+    assert_eq!(srv.mock.count("StartContainer"), 0);
+    assert_eq!(srv.mock.count("RemoveContainer"), 1);
+    assert!(
+        rt.list_containers(Some("u"))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // Intact: created and started.
+    let ok = container("u", "ok", logs.path());
+    rt.create_container(&ok).await.expect("create");
+    rt.start_container(&ok.id).await.expect("start");
+
+    // Kubelet restart between create and start: the pin is gone, so a
+    // container with mounts must be recreated rather than started blind.
+    let orphan = container("u", "orphan", logs.path());
+    rt.create_container(&orphan).await.expect("create");
+    let restarted =
+        CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    expect_volume(
+        restarted
+            .start_container(&orphan.id)
+            .await
+            .expect_err("unpinned"),
+    );
+    assert_eq!(srv.mock.count("StartContainer"), 1);
+    srv.stop().await;
+}
+
+/// Blocker 5: default masked / readonly `/proc` paths unless
+/// `procMount: Unmasked`.
+#[tokio::test]
+async fn unmasked_proc_mount_clears_the_default_masked_paths() {
+    let mut srv = MockServer::start("procmount").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", "")).await.expect("sandbox");
+    rt.create_container(&container("u", "default", logs.path()))
+        .await
+        .expect("default");
+    let mut c = container("u", "unmasked", logs.path());
+    c.security.unmasked_proc_mount = true;
+    rt.create_container(&c).await.expect("unmasked");
+    let paths: Vec<(usize, usize, bool)> = srv
+        .mock
+        .st()
+        .create_requests
+        .iter()
+        .filter_map(|r| r.config.as_ref()?.linux.as_ref()?.security_context.clone())
+        .map(|s| {
+            let all = DEFAULT_MASKED_PATHS
+                .iter()
+                .all(|p| s.masked_paths.iter().any(|m| m == p));
+            (s.masked_paths.len(), s.readonly_paths.len(), all)
+        })
+        .collect();
+    let (masked, readonly, all) = paths.first().copied().expect("default");
+    assert!(masked >= DEFAULT_MASKED_PATHS.len() && all);
+    assert_eq!(readonly, DEFAULT_READONLY_PATHS.len());
+    assert_eq!(paths.get(1).copied(), Some((0, 0, false)));
+    srv.stop().await;
+}
+
+/// Blocker 8: `CONTAINER_UNKNOWN` is neither a success nor an exit, and
+/// stopping the pod stops it.
+#[tokio::test]
+async fn unknown_containers_are_never_reported_as_succeeded() {
+    let mut srv = MockServer::start("unknown").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", "")).await.expect("sandbox");
+    let c = container("u", "init", logs.path());
+    rt.create_container(&c).await.expect("create");
+    rt.start_container(&c.id).await.expect("start");
+    let cri = srv.mock.st().containers.keys().next().cloned().expect("id");
+    srv.mock
+        .set_state(&cri, ContainerState::ContainerUnknown, 0);
+    let listed = rt.list_containers(Some("u")).await.expect("list");
+    let info = listed.first().expect("container");
+    assert_eq!(info.state, ContainerRunState::Unknown);
+    assert!(!info.succeeded() && !info.is_running() && info.may_be_running());
+    assert!(info.exit.is_none(), "no exit code for an unknown state");
+    rt.stop_sandbox("u", Duration::ZERO).await.expect("stop");
+    assert_eq!(srv.mock.count("StopContainer"), 1, "unknown is stopped");
+    srv.stop().await;
+}
+
+/// Blocker 10: `RuntimeService.Status`, `ImageService.ListImages` and
+/// `ImageService.RemoveImage` round-trip over the wire.
+#[tokio::test]
+async fn status_list_images_and_remove_image_round_trip() {
+    let mut srv = MockServer::start("rpcs").await;
+    let client = CriClient::connect(srv.endpoint(), fast_timeouts()).expect("client");
+
+    let s = client.status(true).await.expect("status");
+    let conds: Vec<(String, bool)> = s
+        .status
+        .as_ref()
+        .map(|st| {
+            st.conditions
+                .iter()
+                .map(|c| (c.r#type.clone(), c.status))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        conds,
+        [
+            ("RuntimeReady".to_owned(), true),
+            ("NetworkReady".to_owned(), true)
+        ]
+    );
+    assert_eq!(s.info.get("config").map(String::as_str), Some("{}"));
+    let handlers: Vec<(&str, bool)> = s
+        .runtime_handlers
+        .iter()
+        .map(|h| {
+            (
+                h.name.as_str(),
+                h.features.as_ref().is_some_and(|f| f.user_namespaces),
+            )
+        })
+        .collect();
+    assert_eq!(handlers, [("", false), ("runc", false), ("kata", true)]);
+    assert!(s.features.is_some_and(|f| f.supplemental_groups_policy));
+    assert!(client.status(false).await.expect("status").info.is_empty());
+    srv.mock.fail("Status", Status::unavailable("runtime down"));
+    assert!(client.status(false).await.is_err());
+
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    srv.mock.add_image(
+        "docker.io/library/alpine:3",
+        "docker.io/library/alpine@sha256:a1",
+    );
+    assert_eq!(client.list_images(None).await.expect("all").len(), 2);
+    let one = client.list_images(Some(BUSYBOX_TAG)).await.expect("filter");
+    assert_eq!(
+        one.iter()
+            .map(|i| i.repo_digests.clone())
+            .collect::<Vec<_>>(),
+        [vec![BUSYBOX_ID.to_owned()]]
+    );
+    client.remove_image(BUSYBOX_TAG).await.expect("remove");
+    client
+        .remove_image(BUSYBOX_TAG)
+        .await
+        .expect("absent: idempotent");
+    let left = client.list_images(None).await.expect("all");
+    assert_eq!(
+        left.iter().map(|i| i.repo_tags.clone()).collect::<Vec<_>>(),
+        [vec!["docker.io/library/alpine:3".to_owned()]]
+    );
+    for m in ["Status", "ListImages", "RemoveImage"] {
+        assert!(srv.mock.count(m) >= 1, "{m} reached the server");
+    }
+    srv.stop().await;
+}
+
+/// Blocker 7: an unavailable alternate CRI runtime neither stalls nor fails
+/// native pods (scoped observation, node readiness from the default) while
+/// the whole-node inventory stays strict.
+#[tokio::test]
+async fn native_pods_are_served_while_an_alternate_is_down() {
+    let mut srv = MockServer::start("down").await;
+    let logs = TempDir::new("logs");
+    let default = Arc::new(FakeRuntime::default());
+    let alt = srv.handler();
+    let router = cri_router(
+        Arc::clone(&default),
+        &["runc"],
+        &[alt.as_str()],
+        &runtime_config(logs.path()),
+    )
+    .expect("router");
+    router
+        .create_sandbox(&sandbox("native", ""))
+        .await
+        .expect("native");
+    router
+        .create_sandbox(&sandbox("remote", &alt))
+        .await
+        .expect("remote");
+    srv.stop().await;
+
+    let t0 = Instant::now();
+    assert!(
+        router.runtime_ready().await,
+        "node readiness: default runtime"
+    );
+    let native = router
+        .pod_sandbox("native", "")
+        .await
+        .expect("native pod observed")
+        .expect("present");
+    assert_eq!((native.pod_uid.as_str(), native.ready), ("native", true));
+    assert!(native.runtime_handler.is_empty());
+    router
+        .create_sandbox(&sandbox("native-2", "runc"))
+        .await
+        .expect("new native pod");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "native path never waits on the alternate"
+    );
+    assert!(router.runtime_handler_matches("", "runc"));
+    assert!(!router.runtime_handler_matches("", &alt));
+    assert!(router.pod_sandbox("remote", &alt).await.is_err());
+    assert!(
+        router.list_sandboxes().await.is_err(),
+        "whole-node inventory stays strict"
+    );
+    assert_eq!(default.sandbox_uids(), ["native", "native-2"]);
 }

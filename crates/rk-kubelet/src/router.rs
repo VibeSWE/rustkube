@@ -18,6 +18,14 @@
 //! every backend, lookups of an unknown owner probe each backend's listing,
 //! and idempotent teardown of an owner that no backend reports (`NotFound`
 //! is success) fans out to every backend.
+//!
+//! Availability: a pod worker observes its sandbox through
+//! [`PodRuntime::pod_sandbox`], which asks only the recorded owner (else the
+//! backend serving the requested handler), so an unavailable alternate
+//! never stalls pods of the default runtime; node `RuntimeReady`
+//! ([`PodRuntime::runtime_ready`]) follows the default runtime only. The
+//! whole-node inventory ([`PodRuntime::list_sandboxes`], orphan sweep) stays
+//! strict and fails while any backend cannot be listed.
 
 use core::future::Future;
 use std::collections::HashMap;
@@ -304,7 +312,14 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             // through `remove_sandbox`, which must reach the same backend.
             lock(&self.pods).insert(cfg.pod_uid.clone(), b);
             match b {
-                Backend::Default => Box::pin(self.default.create_sandbox(cfg)).await,
+                // Every default alias names the default runtime itself.
+                Backend::Default => {
+                    let native = SandboxConfig {
+                        runtime_handler: String::new(),
+                        ..cfg.clone()
+                    };
+                    Box::pin(self.default.create_sandbox(&native)).await
+                }
                 Backend::Alternate(i) => Box::pin(self.alt(i)?.create_sandbox(cfg)).await,
             }
         }
@@ -443,6 +458,63 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             }
             Ok(out)
         }
+    }
+
+    /// Asks only the recorded owner of `pod_uid`, else the backend serving
+    /// `runtime_handler` (else the default runtime for an unconfigured
+    /// one): never every backend, so an unavailable alternate cannot stall
+    /// the pods of another runtime. The reported
+    /// [`SandboxInfo::runtime_handler`] is the backend's own record, so a
+    /// sandbox held by another backend than the requested one never
+    /// matches ([`Self::runtime_handler_matches`]).
+    fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        runtime_handler: &str,
+    ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
+        async move {
+            let target = self
+                .pod_backend(pod_uid)
+                .or_else(|| self.resolve(runtime_handler))
+                .unwrap_or(Backend::Default);
+            let found = match target {
+                Backend::Default => {
+                    let mut s = Box::pin(self.default.pod_sandbox(pod_uid, "")).await?;
+                    // The default runtime records no (or only a native)
+                    // handler: report the empty default handler.
+                    if let Some(s) = &mut s {
+                        s.runtime_handler.clear();
+                    }
+                    s
+                }
+                Backend::Alternate(i) => {
+                    Box::pin(self.alt(i)?.pod_sandbox(pod_uid, runtime_handler)).await?
+                }
+            };
+            if found.is_some() {
+                lock(&self.pods).entry(pod_uid.to_owned()).or_insert(target);
+            }
+            Ok(found)
+        }
+    }
+
+    /// Both handlers are served by the same backend (every default alias is
+    /// the default runtime; an alternate decides for itself).
+    fn runtime_handler_matches(&self, recorded: &str, requested: &str) -> bool {
+        match (self.resolve(recorded), self.resolve(requested)) {
+            (Some(Backend::Default), Some(Backend::Default)) => true,
+            (Some(Backend::Alternate(a)), Some(Backend::Alternate(b))) if a == b => self
+                .alternates
+                .get(a)
+                .is_some_and(|(_, alt)| alt.runtime_handler_matches(recorded, requested)),
+            _ => false,
+        }
+    }
+
+    /// The node's default runtime only: an optional alternate being down
+    /// never turns the node `NotReady`.
+    fn runtime_ready(&self) -> impl Future<Output = bool> + Send {
+        self.default.runtime_ready()
     }
 
     fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send {
@@ -795,5 +867,60 @@ mod tests {
             dup.map(|_| ()).expect_err("empty").kind(),
             ErrorKind::Invalid
         );
+    }
+    #[tokio::test]
+    async fn pod_observation_is_owner_scoped_and_survives_a_down_alternate() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = Arc::new(FakeRuntime::default());
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+        alt.set_healthy(false);
+        // Native pods create and reconcile while the alternate is down.
+        r.create_sandbox(&sandbox("n", "")).await.expect("native");
+        let seen = r
+            .pod_sandbox("n", "")
+            .await
+            .expect("scoped")
+            .expect("found");
+        assert!(seen.ready);
+        assert!(r.runtime_handler_matches(&seen.runtime_handler, ""));
+        assert!(r.runtime_handler_matches(&seen.runtime_handler, "runc"));
+        assert!(!r.runtime_handler_matches(&seen.runtime_handler, "kata"));
+        assert!(r.runtime_ready().await, "the default runtime decides");
+        // The whole-node inventory stays strict.
+        assert!(r.list_sandboxes().await.is_err());
+        // Default aliases reach the default runtime as the native handler.
+        r.create_sandbox(&sandbox("a", "runc"))
+            .await
+            .expect("alias");
+        assert_eq!(
+            def.sandbox_config("a").map(|c| c.runtime_handler),
+            Some(String::new())
+        );
+
+        // A restarted router: the pod is found on its recorded owner only;
+        // a sandbox of another backend never matches the requested handler.
+        alt.set_healthy(true);
+        alt.create_sandbox(&sandbox("k", "kata"))
+            .await
+            .expect("kata");
+        let fresh: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+        let k = fresh
+            .pod_sandbox("k", "kata")
+            .await
+            .expect("ok")
+            .expect("k");
+        assert_eq!(k.runtime_handler, "kata");
+        assert!(fresh.runtime_handler_matches(&k.runtime_handler, "kata"));
+        assert!(!fresh.runtime_handler_matches(&k.runtime_handler, ""));
+        assert_eq!(fresh.pod_backend("k"), Some(Backend::Alternate(0)));
+        let n = fresh.pod_sandbox("n", "kata").await.expect("ok");
+        assert!(n.is_none(), "only the requested backend is asked");
+        assert!(!fresh.runtime_handler_matches("", "unconfigured"));
     }
 }

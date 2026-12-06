@@ -3,16 +3,36 @@
 //! Identity mapping (no side database, survives kubelet restarts): every
 //! sandbox / container this backend creates carries the upstream kubelet
 //! labels (`io.kubernetes.pod.{uid,name,namespace}`,
-//! `io.kubernetes.container.name`) plus [`LABEL_MANAGED`] and, on
-//! containers, [`LABEL_CONTAINER_ID`] holding the kubelet-chosen id
-//! (`rk_kubelet::runtime::container_id`). All lookups go through CRI label
-//! selectors restricted to [`LABEL_MANAGED`], so sandboxes owned by another
-//! client of the same runtime (e.g. K3s's own kubelet) are never listed,
-//! stopped or removed. Small id caches only save round trips.
+//! `io.kubernetes.container.name`) plus [`LABEL_MANAGED`],
+//! [`LABEL_RUNTIME_HANDLER`] (handler provenance: the `RuntimeClass` handler
+//! this backend serves) and, on containers, [`LABEL_CONTAINER_ID`] holding
+//! the kubelet-chosen id (`rk_kubelet::runtime::container_id`). All lookups
+//! go through CRI label selectors restricted to [`LABEL_MANAGED`] **and**
+//! this backend's [`LABEL_RUNTIME_HANDLER`]; sandboxes are additionally
+//! checked against the CRI-reported `runtime_handler`. So sandboxes owned by
+//! another client of the same runtime (e.g. K3s's own kubelet) — or by
+//! another handler entry on the same socket (`#runc` vs `#kata`) — are
+//! never listed, reused, stopped or removed. Small id caches only save
+//! round trips.
 //!
 //! Semantics:
-//! * `create_sandbox` is idempotent (a Ready sandbox of the pod is reused);
-//!   a retry after a failed one uses the next `attempt`.
+//! * `create_sandbox` is idempotent (a Ready sandbox of the pod *with this
+//!   handler's provenance* is reused); a retry after a failed one uses the
+//!   next `attempt` (numbered across every handler, so CRI sandbox names
+//!   never collide).
+//! * The sandbox is `privileged` when any container of the pod is
+//!   ([`SandboxConfig::privileged`]).
+//! * Containers are created from the image the kubelet authorized
+//!   ([`ContainerConfig::image`]`.image_id`, digest-pinned): the runtime's
+//!   image is looked up / pulled by that digest, verified against it
+//!   ([`image_matches`]) and the container is created by the runtime's
+//!   image id; `imagePullPolicy: Never` never pulls.
+//! * Whole-volume mounts are handed over as host paths only after
+//!   [`rk_kubelet::runtime::Mount::verify_host_path`] proved the symlink-free
+//!   path still names the pinned volume root; the proof is repeated right
+//!   before `StartContainer` (the runtime binds at start).
+//! * `CONTAINER_UNKNOWN` is reported as
+//!   [`ContainerRunState::Unknown`] (never a success).
 //! * The runtime owns pod networking ([`PodRuntime::sandbox_ips`] reports
 //!   `PodSandboxStatus.network`), so the kubelet never runs its own CNI for
 //!   these pods.
@@ -25,6 +45,10 @@
 //!   `Mount` only carries a host path, so the fd-pinned `subPath` contract
 //!   ([`rk_kubelet::runtime::Mount::open_source`]) cannot be forwarded
 //!   without a TOCTOU window.
+//! * Whole-volume host paths: between the last identity proof (right before
+//!   `StartContainer`) and the runtime's own bind, the runtime resolves the
+//!   path itself; the kubelet owns every path it hands over (no container
+//!   can write them), and a path found replaced is never started.
 //! * Image pulls through CRI are anonymous: pod `imagePullSecrets` are not
 //!   part of the [`PodRuntime`] container request.
 //! * No CRI event stream (`GetContainerEvents`): the kubelet relies on its
@@ -32,14 +56,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rk_kubelet::ErrorKind;
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, PodRuntime,
-    ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig,
+    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, Mount,
+    PodRuntime, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig,
 };
 use tokio::sync::mpsc;
 
@@ -48,7 +72,7 @@ use crate::endpoint::{CriEndpoint, EndpointError, HandlerSpec};
 use crate::error::CriError;
 use crate::proto::{
     AttachRequest, Capability, Container, ContainerFilter, ContainerMetadata, ContainerState,
-    ContainerStatus, CreateContainerRequest, ExecRequest, Int64Value, KeyValue,
+    ContainerStatus, CreateContainerRequest, ExecRequest, Image, ImageSpec, Int64Value, KeyValue,
     LinuxContainerConfig, LinuxContainerResources, LinuxContainerSecurityContext,
     LinuxPodSandboxConfig, LinuxSandboxSecurityContext, Mount as CriMount, NamespaceMode,
     NamespaceOption, PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata,
@@ -67,12 +91,49 @@ pub const LABEL_POD_NAMESPACE: &str = "io.kubernetes.pod.namespace";
 pub const LABEL_CONTAINER_NAME: &str = "io.kubernetes.container.name";
 /// Kubelet-chosen container id (`rk_kubelet::runtime::container_id`).
 pub const LABEL_CONTAINER_ID: &str = "io.rustkube.container-id";
+/// Handler provenance: the `RuntimeClass` handler of the backend that
+/// created the sandbox / container ([`CriPodRuntime::handler`]).
+pub const LABEL_RUNTIME_HANDLER: &str = "io.rustkube.runtime-handler";
+/// Sandbox annotation: the sandbox is privileged ([`SandboxConfig::privileged`]).
+pub const ANNOTATION_PRIVILEGED: &str = "io.rustkube.privileged";
 /// Sandbox annotation: `spec.hostNetwork` (`"true"` / `"false"`).
 pub const ANNOTATION_HOST_NETWORK: &str = "io.rustkube.host-network";
 /// Sandbox annotation: `spec.shareProcessNamespace`.
 pub const ANNOTATION_SHARE_PID: &str = "io.rustkube.share-pid";
 /// Sandbox annotation: the requested hostname.
 pub const ANNOTATION_HOSTNAME: &str = "io.rustkube.hostname";
+
+/// Upstream default masked paths for `procMount: Default`
+/// (`pkg/securitycontext` `defaultMaskedPaths`, Kubernetes v1.37, kept in
+/// sync with moby); [`default_masked_paths`] adds the node's per-CPU
+/// `thermal_throttle` directories like upstream.
+pub const DEFAULT_MASKED_PATHS: [&str; 12] = [
+    "/proc/asound",
+    "/proc/acpi",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+
+/// Upstream default read-only paths for `procMount: Default`
+/// (`pkg/securitycontext` `defaultReadonlyPaths`, Kubernetes v1.37).
+pub const DEFAULT_READONLY_PATHS: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// Largest CPU number considered for `thermal_throttle` masking.
+const MAX_CPUS: u32 = 8192;
 
 /// Bytes kept per exec output stream (upstream exec probes keep 10 KiB).
 pub const EXEC_OUTPUT_LIMIT: usize = 10 * 1024;
@@ -207,13 +268,67 @@ pub fn linux_resources(r: &ResourceLimits) -> LinuxContainerResources {
     }
 }
 
+/// CPU numbers of a sysfs CPU list (`0-3,8,10-11`); malformed entries and
+/// CPUs above an internal bound are skipped (upstream `cpuset.Parse`).
+#[must_use]
+pub fn parse_cpu_list(list: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in list.trim().split(',').filter(|p| !p.is_empty()) {
+        let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(lo), Ok(hi)) = (lo.trim().parse::<u32>(), hi.trim().parse::<u32>()) else {
+            continue;
+        };
+        out.extend(lo..=hi.min(MAX_CPUS));
+    }
+    out
+}
+
+/// Masked paths for `procMount: Default`: [`DEFAULT_MASKED_PATHS`] plus
+/// every existing `/sys/devices/system/cpu/cpu<N>/thermal_throttle` of the
+/// node's possible CPUs (upstream `defaultMaskedPaths`, computed once).
+#[must_use]
+pub fn default_masked_paths() -> &'static [String] {
+    static PATHS: OnceLock<Vec<String>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let mut v: Vec<String> = DEFAULT_MASKED_PATHS
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect();
+        let possible =
+            std::fs::read_to_string("/sys/devices/system/cpu/possible").unwrap_or_default();
+        for cpu in parse_cpu_list(&possible) {
+            let p = format!("/sys/devices/system/cpu/cpu{cpu}/thermal_throttle");
+            if Path::new(&p).exists() {
+                v.push(p);
+            }
+        }
+        v
+    })
+}
+
 /// CRI security context of a container in a sandbox with `ns` namespaces.
+///
+/// `procMount: Default` sends upstream's masked / read-only path lists
+/// ([`default_masked_paths`], [`DEFAULT_READONLY_PATHS`]); only `Unmasked`
+/// sends empty lists (a runtime with proc-mount support applies the
+/// client's lists verbatim, so omitting them would unmask `/proc`).
 #[must_use]
 pub fn security_context(s: &SecurityConfig, ns: NamespaceOption) -> LinuxContainerSecurityContext {
     let capabilities = (!s.privileged).then(|| Capability {
         add_capabilities: capability_names(s.capabilities),
         drop_capabilities: vec!["ALL".to_owned()],
     });
+    let (masked_paths, readonly_paths) = if s.unmasked_proc_mount {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            default_masked_paths().to_vec(),
+            DEFAULT_READONLY_PATHS
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
+        )
+    };
     LinuxContainerSecurityContext {
         capabilities,
         privileged: s.privileged,
@@ -227,6 +342,8 @@ pub fn security_context(s: &SecurityConfig, ns: NamespaceOption) -> LinuxContain
         readonly_rootfs: s.readonly_rootfs,
         supplemental_groups: s.groups.iter().map(|g| i64::from(*g)).collect(),
         no_new_privs: s.no_new_privs,
+        masked_paths,
+        readonly_paths,
     }
 }
 
@@ -277,12 +394,13 @@ pub fn container_info(c: &Container, st: &ContainerStatus) -> Option<ContainerIn
     let id = c.labels.get(LABEL_CONTAINER_ID)?;
     let pod_uid = c.labels.get(LABEL_POD_UID)?;
     let meta = st.metadata.as_ref().or(c.metadata.as_ref());
+    // `CONTAINER_UNKNOWN` stays indeterminate: its protobuf `exit_code`
+    // (default 0) is never reported as an exit, so it never "succeeds".
     let state = match st.state() {
         ContainerState::ContainerCreated => ContainerRunState::Created,
         ContainerState::ContainerRunning => ContainerRunState::Running,
-        ContainerState::ContainerExited | ContainerState::ContainerUnknown => {
-            ContainerRunState::Exited
-        }
+        ContainerState::ContainerExited => ContainerRunState::Exited,
+        ContainerState::ContainerUnknown => ContainerRunState::Unknown,
     };
     let exit = (state == ContainerRunState::Exited).then(|| {
         let signal = if (129..160).contains(&st.exit_code) {
@@ -324,14 +442,37 @@ pub fn exec_output(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
     v
 }
 
-fn managed_selector() -> BTreeMap<String, String> {
-    BTreeMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())])
+/// The digest of a digest-pinned reference (`repo@sha256:…` → `sha256:…`).
+fn ref_digest(r: &str) -> Option<&str> {
+    r.rsplit_once('@').map(|(_, d)| d).filter(|d| !d.is_empty())
 }
 
-fn pod_selector(pod_uid: &str) -> BTreeMap<String, String> {
-    let mut s = managed_selector();
-    s.insert(LABEL_POD_UID.to_owned(), pod_uid.to_owned());
-    s
+/// `true` when the runtime's `img` is the image the kubelet authorized
+/// (`authorized` = [`rk_kubelet::runtime::ImageRef::image_id`]): for a
+/// digest-pinned `repo@sha256:…` one of `img.repo_digests` must carry that
+/// digest; any other non-empty id must equal `img.id` or a repo digest.
+/// An empty `authorized` id (nothing resolved) matches.
+#[must_use]
+pub fn image_matches(img: &Image, authorized: &str) -> bool {
+    if authorized.is_empty() {
+        return true;
+    }
+    match ref_digest(authorized) {
+        Some(d) => img.repo_digests.iter().any(|r| ref_digest(r) == Some(d)),
+        None => img.id == authorized || img.repo_digests.iter().any(|r| r == authorized),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn digest_mismatch(cfg: &ContainerConfig, img: &Image) -> rk_kubelet::Error {
+    kerr(
+        ErrorKind::Image,
+        format!(
+            "image {:?} in the CRI runtime (id {}, digests {:?}) is not the image the kubelet authorized ({})",
+            cfg.image.image, img.id, img.repo_digests, cfg.image.image_id
+        ),
+    )
 }
 
 /// [`PodRuntime`] over one CRI v1 endpoint (see the module docs).
@@ -339,18 +480,33 @@ fn pod_selector(pod_uid: &str) -> BTreeMap<String, String> {
 pub struct CriPodRuntime {
     client: CriClient,
     cfg: CriRuntimeConfig,
+    /// `RuntimeClass` handler this backend serves (provenance label value).
+    handler: String,
     /// Kubelet container id → (CRI container id, pod UID).
     ids: Mutex<HashMap<String, (String, String)>>,
+    /// Kubelet container id → its pinned mounts, re-verified right before
+    /// `StartContainer` ([`Mount::verify_host_path`]).
+    pins: Mutex<HashMap<String, Vec<Mount>>>,
 }
 
 impl CriPodRuntime {
-    /// Wraps an existing client.
+    /// Wraps an existing client; the handler is the endpoint spec
+    /// (`cri:<socket>[#remote]`, the bare handler form).
     #[must_use]
     pub fn new(client: CriClient, cfg: CriRuntimeConfig) -> Self {
+        let handler = client.endpoint().to_string();
+        Self::named(handler, client, cfg)
+    }
+
+    /// Wraps an existing client serving `RuntimeClass` handler `handler`.
+    #[must_use]
+    pub fn named(handler: impl Into<String>, client: CriClient, cfg: CriRuntimeConfig) -> Self {
         Self {
             client,
             cfg,
+            handler: handler.into(),
             ids: Mutex::new(HashMap::new()),
+            pins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -364,21 +520,105 @@ impl CriPodRuntime {
         Ok(Self::new(client, cfg))
     }
 
+    /// [`Self::connect`] serving `RuntimeClass` handler `handler`.
+    ///
+    /// # Errors
+    /// [`EndpointError`] if the socket fails verification.
+    pub fn connect_named(
+        handler: impl Into<String>,
+        endpoint: CriEndpoint,
+        cfg: CriRuntimeConfig,
+    ) -> Result<Self, EndpointError> {
+        let client = CriClient::connect(endpoint, cfg.timeouts)?;
+        Ok(Self::named(handler, client, cfg))
+    }
+
     /// The CRI client (image / streaming calls not covered by [`PodRuntime`]).
     #[must_use]
     pub fn client(&self) -> &CriClient {
         &self.client
     }
 
-    /// Every managed sandbox of `pod_uid` (newest last).
+    /// The `RuntimeClass` handler this backend serves ([`LABEL_RUNTIME_HANDLER`]).
+    #[must_use]
+    pub fn handler(&self) -> &str {
+        &self.handler
+    }
+
+    /// Selects everything this backend created: [`LABEL_MANAGED`] and this
+    /// handler's [`LABEL_RUNTIME_HANDLER`].
+    fn managed_selector(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_RUNTIME_HANDLER.to_owned(), self.handler.clone()),
+        ])
+    }
+
+    fn pod_selector(&self, pod_uid: &str) -> BTreeMap<String, String> {
+        let mut s = self.managed_selector();
+        s.insert(LABEL_POD_UID.to_owned(), pod_uid.to_owned());
+        s
+    }
+
+    /// Handler provenance of a listed sandbox: our labels and — when both
+    /// sides name one — the CRI-reported `runtime_handler` equal to the
+    /// remote handler this backend requests.
+    fn owns_sandbox(&self, sb: &PodSandbox) -> bool {
+        let label = |k: &str| sb.labels.get(k).map(String::as_str);
+        let remote = self.client.endpoint().remote_handler();
+        label(LABEL_MANAGED) == Some("true")
+            && label(LABEL_RUNTIME_HANDLER) == Some(self.handler.as_str())
+            && (remote.is_empty() || sb.runtime_handler.is_empty() || sb.runtime_handler == remote)
+    }
+
+    /// Every sandbox of `pod_uid` this backend owns (newest last).
     async fn sandboxes_of(&self, pod_uid: &str) -> Result<Vec<PodSandbox>> {
         let filter = PodSandboxFilter {
-            label_selector: pod_selector(pod_uid),
+            label_selector: self.pod_selector(pod_uid),
             ..PodSandboxFilter::default()
         };
-        let mut v = self.client.list_pod_sandbox(Some(filter)).await?;
+        let mut v: Vec<PodSandbox> = self
+            .client
+            .list_pod_sandbox(Some(filter))
+            .await?
+            .into_iter()
+            .filter(|s| self.owns_sandbox(s))
+            .collect();
         v.sort_by_key(|s| s.created_at);
         Ok(v)
+    }
+
+    /// The next free sandbox `attempt` of `pod_uid` across every
+    /// rustkube-managed handler on this runtime (CRI sandbox names embed the
+    /// attempt and must stay unique per pod).
+    async fn next_attempt(&self, pod_uid: &str) -> Result<u32> {
+        let filter = PodSandboxFilter {
+            label_selector: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_POD_UID.to_owned(), pod_uid.to_owned()),
+            ]),
+            ..PodSandboxFilter::default()
+        };
+        Ok(self
+            .client
+            .list_pod_sandbox(Some(filter))
+            .await?
+            .iter()
+            .filter_map(|s| s.metadata.as_ref().map(|m| m.attempt))
+            .max()
+            .map_or(0, |a| a.saturating_add(1)))
+    }
+
+    fn sandbox_info(&self, pod_uid: String, sb: &PodSandbox) -> SandboxInfo {
+        let meta = sb.metadata.clone().unwrap_or_default();
+        SandboxInfo {
+            pod_uid,
+            name: meta.name,
+            namespace: meta.namespace,
+            ready: sb.state() == PodSandboxState::SandboxReady,
+            created_ns: ns_to_u64(sb.created_at),
+            runtime_handler: self.handler.clone(),
+        }
     }
 
     /// The newest Ready sandbox of `pod_uid`.
@@ -393,13 +633,14 @@ impl CriPodRuntime {
 
     /// Builds the `PodSandboxConfig` for `cfg` / `attempt`.
     fn sandbox_config(&self, cfg: &SandboxConfig, attempt: u32) -> PodSandboxConfig {
-        let mut labels = pod_selector(&cfg.pod_uid);
+        let mut labels = self.pod_selector(&cfg.pod_uid);
         labels.insert(LABEL_POD_NAME.to_owned(), cfg.name.clone());
         labels.insert(LABEL_POD_NAMESPACE.to_owned(), cfg.namespace.clone());
         let annotations = BTreeMap::from([
             (ANNOTATION_HOST_NETWORK.to_owned(), flag(cfg.host_network)),
             (ANNOTATION_SHARE_PID.to_owned(), flag(cfg.share_pid)),
             (ANNOTATION_HOSTNAME.to_owned(), cfg.hostname.clone()),
+            (ANNOTATION_PRIVILEGED.to_owned(), flag(cfg.privileged)),
         ]);
         PodSandboxConfig {
             metadata: Some(PodSandboxMetadata {
@@ -428,14 +669,16 @@ impl CriPodRuntime {
                 cgroup_parent: self.cfg.cgroup_parent.clone(),
                 security_context: Some(LinuxSandboxSecurityContext {
                     namespace_options: Some(namespace_options(cfg.host_network, cfg.share_pid)),
-                    privileged: false,
+                    // Upstream `HasPrivilegedContainer`: containerd refuses a
+                    // privileged container in an unprivileged sandbox.
+                    privileged: cfg.privileged,
                 }),
             }),
         }
     }
 
     /// Reconstructs the creation-time [`SandboxConfig`] of a listed sandbox.
-    fn sandbox_config_of(sb: &PodSandbox) -> SandboxConfig {
+    fn sandbox_config_of(&self, sb: &PodSandbox) -> SandboxConfig {
         let meta = sb.metadata.clone().unwrap_or_default();
         let ann = |k: &str| sb.annotations.get(k).map(String::as_str);
         SandboxConfig {
@@ -445,7 +688,8 @@ impl CriPodRuntime {
             hostname: ann(ANNOTATION_HOSTNAME).unwrap_or_default().to_owned(),
             host_network: ann(ANNOTATION_HOST_NETWORK) == Some("true"),
             share_pid: ann(ANNOTATION_SHARE_PID) == Some("true"),
-            runtime_handler: String::new(),
+            runtime_handler: self.handler.clone(),
+            privileged: ann(ANNOTATION_PRIVILEGED) == Some("true"),
         }
     }
 
@@ -454,7 +698,7 @@ impl CriPodRuntime {
         if let Some((c, _)) = lock(&self.ids).get(id).cloned() {
             return Ok(Some(c));
         }
-        let mut selector = managed_selector();
+        let mut selector = self.managed_selector();
         selector.insert(LABEL_CONTAINER_ID.to_owned(), id.to_owned());
         let filter = ContainerFilter {
             label_selector: selector,
@@ -481,15 +725,79 @@ impl CriPodRuntime {
             .ok_or_else(|| kerr(ErrorKind::NotFound, format!("container {id} not found")))
     }
 
-    /// Ensures `image` is present in the runtime's image store.
-    async fn ensure_image(&self, image: &str, sandbox: &PodSandboxConfig) -> Result<String> {
-        if let Some(img) = self.client.image_status(image).await? {
-            return Ok(img.id);
+    /// Resolves the runtime's copy of the image the kubelet authorized
+    /// ([`ContainerConfig::image`]) and returns its runtime image id (what
+    /// the container is created from).
+    ///
+    /// Lookup / pull go by the digest-pinned `image_id` (the mutable tag
+    /// only as a lookup fallback); every candidate must pass
+    /// [`image_matches`]. `Always` skips the lookup, `Never` never pulls.
+    ///
+    /// # Errors
+    /// [`ErrorKind::ImageNeverPull`] under `Never` without a local copy,
+    /// [`ErrorKind::Image`] for a digest mismatch, or the runtime's error.
+    async fn ensure_image(
+        &self,
+        cfg: &ContainerConfig,
+        sandbox: &PodSandboxConfig,
+    ) -> Result<String> {
+        let authorized = cfg.image.image_id.as_str();
+        let name = cfg.image.image.as_str();
+        let pinned = if ref_digest(authorized).is_some() {
+            authorized
+        } else {
+            ""
+        };
+        let pull_ref = [pinned, name, authorized]
+            .into_iter()
+            .find(|r| !r.is_empty())
+            .ok_or_else(|| {
+                kerr(
+                    ErrorKind::Config,
+                    format!("container {:?} has no image", cfg.name),
+                )
+            })?;
+        let policy = cfg.image_pull_policy.as_str();
+        if policy != "Always" {
+            let mut mismatch = None;
+            for r in [pinned, name] {
+                if r.is_empty() {
+                    continue;
+                }
+                if let Some(img) = self.client.image_status(r).await? {
+                    if image_matches(&img, authorized) {
+                        return Ok(img.id);
+                    }
+                    mismatch.get_or_insert(img);
+                }
+            }
+            if policy == "Never" {
+                return Err(match mismatch {
+                    Some(img) => digest_mismatch(cfg, &img),
+                    None => kerr(
+                        ErrorKind::ImageNeverPull,
+                        format!(
+                            "Container image {name:?} is not present with pull policy of Never"
+                        ),
+                    ),
+                });
+            }
         }
-        Ok(self
+        let image_ref = self
             .client
-            .pull_image(image, None, Some(sandbox.clone()))
-            .await?)
+            .pull_image(pull_ref, None, Some(sandbox.clone()))
+            .await?;
+        let Some(img) = self.client.image_status(&image_ref).await? else {
+            return Err(kerr(
+                ErrorKind::Image,
+                format!("pulled image {pull_ref:?} ({image_ref}) is not present in the runtime"),
+            ));
+        };
+        if !image_matches(&img, authorized) {
+            return Err(digest_mismatch(cfg, &img));
+        }
+        // `PullImageResponse.image_ref` and `Image.id` name the same image.
+        Ok(if img.id.is_empty() { image_ref } else { img.id })
     }
 
     /// Streaming URL for `kubectl exec` (`Exec`).
@@ -554,19 +862,22 @@ impl CriPodRuntime {
         Ok(self.client.port_forward(&sb.id, ports).await?)
     }
 
-    /// Builds the CRI `CreateContainerRequest` for `cfg` in sandbox `sb`.
+    /// Builds the CRI `CreateContainerRequest` for `cfg` in sandbox `sb`,
+    /// creating it from runtime image id `image_ref`.
     ///
     /// # Errors
     /// [`ErrorKind::Unsupported`] for a `subPath` mount,
-    /// [`ErrorKind::Config`] for a relative host path or a log path outside
-    /// the sandbox log directory.
+    /// [`ErrorKind::Volume`] for a mount whose host path no longer names
+    /// its pinned volume root ([`Mount::verify_host_path`]: unpinned,
+    /// symlinked, replaced), [`ErrorKind::Config`] for a relative host path
+    /// or a log path outside the sandbox log directory.
     pub fn container_request(
         &self,
         cfg: &ContainerConfig,
         sb: &PodSandbox,
         image_ref: &str,
     ) -> Result<CreateContainerRequest> {
-        let sandbox_cfg = Self::sandbox_config_of(sb);
+        let sandbox_cfg = self.sandbox_config_of(sb);
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
         let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
         let mut mounts = Vec::with_capacity(cfg.mounts.len());
@@ -586,6 +897,9 @@ impl CriPodRuntime {
                     format!("volume host path {:?} is not absolute", m.host_path),
                 ));
             }
+            // The CRI boundary carries a path, not the pinned fd: the path
+            // must still be the pinned root, reached without any symlink.
+            m.verify_host_path()?;
             mounts.push(CriMount {
                 container_path: m.container_path.clone(),
                 host_path: m.host_path.to_string_lossy().into_owned(),
@@ -611,7 +925,7 @@ impl CriPodRuntime {
                 .to_string_lossy()
                 .into_owned()
         };
-        let mut labels = pod_selector(&cfg.pod_uid);
+        let mut labels = self.pod_selector(&cfg.pod_uid);
         labels.insert(LABEL_POD_NAME.to_owned(), cfg.pod_name.clone());
         labels.insert(LABEL_POD_NAMESPACE.to_owned(), cfg.pod_namespace.clone());
         labels.insert(LABEL_CONTAINER_NAME.to_owned(), cfg.name.clone());
@@ -622,7 +936,13 @@ impl CriPodRuntime {
                 name: cfg.name.clone(),
                 attempt: cfg.attempt,
             }),
-            image: Some(crate::client::image_spec(image_ref)),
+            // Created from the verified runtime image id; the user's
+            // (mutable) reference is informational only.
+            image: Some(ImageSpec {
+                image: image_ref.to_owned(),
+                user_specified_image: cfg.image.image.clone(),
+                ..ImageSpec::default()
+            }),
             // The kubelet already resolved entrypoint/cmd + command/args.
             command: cfg.argv.clone(),
             args: Vec::new(),
@@ -653,6 +973,7 @@ impl CriPodRuntime {
     }
 
     async fn create_sandbox_impl(&self, cfg: &SandboxConfig) -> Result<()> {
+        // Only a Ready sandbox with THIS handler's provenance is reused.
         let existing = self.sandboxes_of(&cfg.pod_uid).await?;
         if existing
             .iter()
@@ -660,7 +981,7 @@ impl CriPodRuntime {
         {
             return Ok(());
         }
-        let attempt = u32::try_from(existing.len()).unwrap_or(u32::MAX);
+        let attempt = self.next_attempt(&cfg.pod_uid).await?;
         let config = self.sandbox_config(cfg, attempt);
         let remote = self.client.endpoint().remote_handler().to_owned();
         self.client.run_pod_sandbox(config, &remote).await?;
@@ -669,11 +990,15 @@ impl CriPodRuntime {
 
     async fn stop_sandbox_impl(&self, pod_uid: &str, grace: Duration) -> Result<()> {
         let filter = ContainerFilter {
-            label_selector: pod_selector(pod_uid),
+            label_selector: self.pod_selector(pod_uid),
             ..ContainerFilter::default()
         };
         for c in self.client.list_containers(Some(filter)).await? {
-            if c.state() == ContainerState::ContainerRunning {
+            // An unknown container may still run: stop it too.
+            if matches!(
+                c.state(),
+                ContainerState::ContainerRunning | ContainerState::ContainerUnknown
+            ) {
                 ok_if_gone(self.client.stop_container(&c.id, grace).await)?;
             }
         }
@@ -689,24 +1014,38 @@ impl CriPodRuntime {
             ok_if_gone(self.client.remove_pod_sandbox(&sb.id).await)?;
         }
         let filter = ContainerFilter {
-            label_selector: pod_selector(pod_uid),
+            label_selector: self.pod_selector(pod_uid),
             ..ContainerFilter::default()
         };
         // Containers whose sandbox vanished first (runtime crash).
         for c in self.client.list_containers(Some(filter)).await? {
             ok_if_gone(self.client.remove_container(&c.id).await)?;
         }
-        lock(&self.ids).retain(|_, (_, uid)| uid != pod_uid);
+        let mut ids = lock(&self.ids);
+        let gone: Vec<String> = ids
+            .iter()
+            .filter(|(_, (_, uid))| uid == pod_uid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        ids.retain(|_, (_, uid)| uid != pod_uid);
+        drop(ids);
+        let mut pins = lock(&self.pins);
+        for k in &gone {
+            pins.remove(k);
+        }
         Ok(())
     }
 
     async fn list_sandboxes_impl(&self) -> Result<Vec<SandboxInfo>> {
         let filter = PodSandboxFilter {
-            label_selector: managed_selector(),
+            label_selector: self.managed_selector(),
             ..PodSandboxFilter::default()
         };
         let mut by_uid: BTreeMap<String, PodSandbox> = BTreeMap::new();
         for sb in self.client.list_pod_sandbox(Some(filter)).await? {
+            if !self.owns_sandbox(&sb) {
+                continue;
+            }
             let Some(uid) = sb.labels.get(LABEL_POD_UID).cloned() else {
                 continue;
             };
@@ -721,17 +1060,18 @@ impl CriPodRuntime {
         }
         Ok(by_uid
             .into_iter()
-            .map(|(pod_uid, sb)| {
-                let meta = sb.metadata.clone().unwrap_or_default();
-                SandboxInfo {
-                    pod_uid,
-                    name: meta.name,
-                    namespace: meta.namespace,
-                    ready: sb.state() == PodSandboxState::SandboxReady,
-                    created_ns: ns_to_u64(sb.created_at),
-                }
-            })
+            .map(|(pod_uid, sb)| self.sandbox_info(pod_uid, &sb))
             .collect())
+    }
+
+    async fn pod_sandbox_impl(&self, pod_uid: &str) -> Result<Option<SandboxInfo>> {
+        let ready = |s: &PodSandbox| s.state() == PodSandboxState::SandboxReady;
+        Ok(self
+            .sandboxes_of(pod_uid)
+            .await?
+            .iter()
+            .max_by_key(|s| (ready(s), s.created_at))
+            .map(|sb| self.sandbox_info(pod_uid.to_owned(), sb)))
     }
 
     async fn create_container_impl(&self, cfg: &ContainerConfig) -> Result<()> {
@@ -741,18 +1081,47 @@ impl CriPodRuntime {
                 format!("no ready sandbox for pod {}", cfg.pod_uid),
             ));
         };
-        let image = if cfg.image.image.is_empty() {
-            cfg.image.image_id.as_str()
-        } else {
-            cfg.image.image.as_str()
-        };
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
-        let sandbox_config = self.sandbox_config(&Self::sandbox_config_of(&sb), attempt);
-        self.ensure_image(image, &sandbox_config).await?;
-        let req = self.container_request(cfg, &sb, image)?;
+        let sandbox_config = self.sandbox_config(&self.sandbox_config_of(&sb), attempt);
+        let image_id = self.ensure_image(cfg, &sandbox_config).await?;
+        let req = self.container_request(cfg, &sb, &image_id)?;
         let cri = self.client.create_container(req).await?;
         let entry = (cfg.id.clone(), (cri, cfg.pod_uid.clone()));
         lock(&self.ids).insert(entry.0, entry.1);
+        lock(&self.pins).insert(cfg.id.clone(), cfg.mounts.clone());
+        Ok(())
+    }
+
+    /// Re-proves every pinned mount of `id` right before the runtime binds
+    /// it (`StartContainer`); a replaced path removes the container.
+    /// Without a record (kubelet restart between create and start) a
+    /// container with mounts is refused: it must be recreated.
+    async fn start_container_impl(&self, id: &str) -> Result<()> {
+        let cri = self.require_cri_id(id).await?;
+        let pinned = lock(&self.pins).get(id).cloned();
+        match pinned {
+            Some(mounts) => {
+                if let Some(e) = mounts.iter().find_map(|m| m.verify_host_path().err()) {
+                    let _gone = self.client.remove_container(&cri).await.is_err();
+                    lock(&self.ids).remove(id);
+                    lock(&self.pins).remove(id);
+                    return Err(e);
+                }
+            }
+            None => {
+                let st = self.client.container_status(&cri).await?;
+                if !st.mounts.is_empty() {
+                    return Err(kerr(
+                        ErrorKind::Volume,
+                        format!(
+                            "container {id}: the pinned volume identity of its mounts was lost (kubelet restart before start); it must be recreated"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.client.start_container(&cri).await?;
+        lock(&self.pins).remove(id);
         Ok(())
     }
 
@@ -769,12 +1138,14 @@ impl CriPodRuntime {
         };
         ok_if_gone(self.client.remove_container(&cri).await)?;
         lock(&self.ids).remove(id);
+        lock(&self.pins).remove(id);
         Ok(())
     }
 
     async fn list_containers_impl(&self, pod_uid: Option<&str>) -> Result<Vec<ContainerInfo>> {
         let filter = ContainerFilter {
-            label_selector: pod_uid.map_or_else(managed_selector, pod_selector),
+            label_selector: pod_uid
+                .map_or_else(|| self.managed_selector(), |uid| self.pod_selector(uid)),
             ..ContainerFilter::default()
         };
         let listed = self.client.list_containers(Some(filter)).await?;
@@ -870,6 +1241,15 @@ impl PodRuntime for CriPodRuntime {
         Box::pin(self.list_sandboxes_impl())
     }
 
+    /// This backend's own sandbox of `pod_uid` (handler provenance checked).
+    fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> impl core::future::Future<Output = Result<Option<SandboxInfo>>> + Send {
+        Box::pin(self.pod_sandbox_impl(pod_uid))
+    }
+
     fn create_container(
         &self,
         cfg: &ContainerConfig,
@@ -878,10 +1258,7 @@ impl PodRuntime for CriPodRuntime {
     }
 
     fn start_container(&self, id: &str) -> impl core::future::Future<Output = Result<()>> + Send {
-        Box::pin(async move {
-            let cri = self.require_cri_id(id).await?;
-            Ok(self.client.start_container(&cri).await?)
-        })
+        Box::pin(self.start_container_impl(id))
     }
 
     fn stop_container(
@@ -945,7 +1322,7 @@ pub fn cri_router<D: PodRuntime>(
     }
     for entry in entries {
         let spec = HandlerSpec::parse(entry).map_err(|e| kerr(ErrorKind::Config, e.to_string()))?;
-        let rt = CriPodRuntime::connect(spec.endpoint, cfg.clone())
+        let rt = CriPodRuntime::connect_named(spec.handler.clone(), spec.endpoint, cfg.clone())
             .map_err(|e| kerr(ErrorKind::Config, e.to_string()))?;
         router = router.with_handler(&spec.handler, Arc::new(rt))?;
     }
@@ -988,6 +1365,81 @@ mod tests {
         let pod = namespace_options(false, false);
         assert_eq!(pod.network, NamespaceMode::Pod as i32);
         assert_eq!(pod.pid, NamespaceMode::Container as i32);
+    }
+
+    #[test]
+    fn proc_mount_default_masks_and_unmasked_clears() {
+        let ns = namespace_options(false, false);
+        let sc = security_context(&SecurityConfig::default(), ns.clone());
+        assert!(
+            sc.masked_paths.starts_with(
+                &DEFAULT_MASKED_PATHS
+                    .iter()
+                    .map(|p| (*p).to_owned())
+                    .collect::<Vec<_>>()
+            )
+        );
+        for p in [
+            "/proc/kcore",
+            "/proc/keys",
+            "/sys/firmware",
+            "/proc/interrupts",
+        ] {
+            assert!(sc.masked_paths.iter().any(|m| m == p), "{p} masked");
+        }
+        assert_eq!(sc.readonly_paths, DEFAULT_READONLY_PATHS);
+        assert!(sc.readonly_paths.iter().any(|r| r == "/proc/sys"));
+        let unmasked = security_context(
+            &SecurityConfig {
+                unmasked_proc_mount: true,
+                ..SecurityConfig::default()
+            },
+            ns,
+        );
+        assert!(unmasked.masked_paths.is_empty() && unmasked.readonly_paths.is_empty());
+        assert_eq!(parse_cpu_list("0-2,5,x,7-6\n"), [0, 1, 2, 5]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn unknown_container_state_is_never_a_success() {
+        let c = Container {
+            id: "c1".to_owned(),
+            labels: BTreeMap::from([
+                (LABEL_CONTAINER_ID.to_owned(), "k1-0".to_owned()),
+                (LABEL_POD_UID.to_owned(), "u".to_owned()),
+            ]),
+            ..Container::default()
+        };
+        let st = ContainerStatus {
+            state: ContainerState::ContainerUnknown as i32,
+            exit_code: 0,
+            ..ContainerStatus::default()
+        };
+        let info = container_info(&c, &st).expect("ours");
+        assert_eq!(info.state, ContainerRunState::Unknown);
+        assert!(info.exit.is_none());
+        assert!(!info.succeeded() && !info.is_running() && info.may_be_running());
+        let exited = ContainerStatus {
+            state: ContainerState::ContainerExited as i32,
+            ..st
+        };
+        assert!(container_info(&c, &exited).expect("ours").succeeded());
+    }
+
+    #[test]
+    fn image_identity_is_digest_pinned() {
+        let img = Image {
+            id: "sha256:cfg".to_owned(),
+            repo_digests: vec!["docker.io/library/busybox@sha256:aaa".to_owned()],
+            ..Image::default()
+        };
+        assert!(image_matches(&img, "docker.io/library/busybox@sha256:aaa"));
+        assert!(image_matches(&img, "busybox@sha256:aaa"), "digest identity");
+        assert!(!image_matches(&img, "docker.io/library/busybox@sha256:bbb"));
+        assert!(image_matches(&img, "sha256:cfg"));
+        assert!(!image_matches(&img, "sha256:other"));
+        assert!(image_matches(&img, ""));
     }
 
     #[test]

@@ -28,14 +28,16 @@ use crate::proto::{
     AttachRequest, AttachResponse, AuthConfig, Container, ContainerFilter, ContainerStatus,
     ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
-    ImageSpec, ImageStatusRequest, ImageStatusResponse, ListContainersRequest,
-    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandbox,
-    PodSandboxConfig, PodSandboxFilter, PodSandboxStatusRequest, PodSandboxStatusResponse,
-    PortForwardRequest, PortForwardResponse, PullImageRequest, PullImageResponse,
-    RemoveContainerRequest, RemoveContainerResponse, RemovePodSandboxRequest,
-    RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest,
-    StartContainerResponse, StopContainerRequest, StopContainerResponse, StopPodSandboxRequest,
-    StopPodSandboxResponse, VersionRequest, VersionResponse, image_service, runtime_service,
+    ImageFilter, ImageSpec, ImageStatusRequest, ImageStatusResponse, ListContainersRequest,
+    ListContainersResponse, ListImagesRequest, ListImagesResponse, ListPodSandboxRequest,
+    ListPodSandboxResponse, PodSandbox, PodSandboxConfig, PodSandboxFilter,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
+    PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
+    RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest, StartContainerResponse,
+    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse, image_service,
+    runtime_service,
 };
 
 /// CRI API version this client speaks.
@@ -201,6 +203,16 @@ impl CriClient {
             version: CRI_API_VERSION.to_owned(),
         };
         self.call(runtime_service::VERSION, req).await
+    }
+
+    /// `Status`: runtime conditions (`RuntimeReady`, `NetworkReady`), the
+    /// runtime handlers it serves and its features (`verbose` adds `info`).
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn status(&self, verbose: bool) -> Result<StatusResponse, CriError> {
+        self.call(runtime_service::STATUS, StatusRequest { verbose })
+            .await
     }
 
     /// `RunPodSandbox`: returns the sandbox id.
@@ -419,6 +431,34 @@ impl CriClient {
         };
         let resp: ImageStatusResponse = self.call(image_service::IMAGE_STATUS, req).await?;
         Ok(resp.image)
+    }
+
+    /// `ListImages`: every image, or only those matching `filter` (an image
+    /// reference or id) when given.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn list_images(&self, filter: Option<&str>) -> Result<Vec<Image>, CriError> {
+        let req = ListImagesRequest {
+            filter: filter.map(|f| ImageFilter {
+                image: Some(image_spec(f)),
+            }),
+        };
+        let resp: ListImagesResponse = self.call(image_service::LIST_IMAGES, req).await?;
+        Ok(resp.images)
+    }
+
+    /// `RemoveImage` (an image reference or id). Upstream runtimes treat an
+    /// absent image as success.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn remove_image(&self, image: &str) -> Result<(), CriError> {
+        let req = RemoveImageRequest {
+            image: Some(image_spec(image)),
+        };
+        let _: RemoveImageResponse = self.call(image_service::REMOVE_IMAGE, req).await?;
+        Ok(())
     }
 
     /// `PullImage` (bounded by [`CriTimeouts::pull`]): the image reference.
