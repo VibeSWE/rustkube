@@ -1133,7 +1133,11 @@ where
     /// on another such version's `/scale`; a version without `/scale` can
     /// neither match nor, through an exclusion, suppress enforcement). Returns the admitted `Scale` (its
     /// `spec.replicas` is what gets written).
-    async fn cr_admit_scale(
+    /// Mutating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`):
+    /// built-in mutating plugins then dynamic mutating hooks. Runs BEFORE the
+    /// RV comparison on client PUT.
+    async fn cr_admit_scale_mutate(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1160,11 +1164,11 @@ where
                 .await?;
             scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        let hooks = self.hooks.active().then(|| {
+        if self.hooks.active() {
             let mut req = cr_hook_request(self, r, &a, &opts);
-            // `Equivalent` candidates: only served versions exposing
-            // `/scale` (a rule or exclusion naming a version WITHOUT
-            // `/scale` can neither match nor suppress this request).
+            // `Equivalent` candidates: only served versions exposing `/scale`
+            // (a rule or exclusion naming a version WITHOUT `/scale` can
+            // neither match nor suppress this request).
             req.served_versions = r
                 .crd
                 .served_versions()
@@ -1174,29 +1178,77 @@ where
                 .collect();
             "Scale".clone_into(&mut req.kind);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
-            req
-        });
-        let ov = match &hooks {
-            Some(_) => Some(crate::subresource::scale_value(old)?),
-            None => None,
-        };
-        if let Some(req) = &hooks {
+            let ov = crate::subresource::scale_value(old)?;
             let mut v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_mutate(req, &mut v, ov.as_ref(), None)).await?;
+            Box::pin(self.hooks_mutate(&req, &mut v, Some(&ov), None)).await?;
             scale = crate::webhook::dispatch::from_value(&v).map_err(|e| {
                 ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
             })?;
         }
+        Ok(scale)
+    }
+
+    /// Validating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:230`):
+    /// static validating plugins then dynamic validating hooks. Runs AFTER the
+    /// RV comparison.
+    async fn cr_admit_scale_validate(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        old: &Scale,
+        scale: &Scale,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+        };
+        let old_ao = AdmissionObject::scale(old.clone());
+        let opts = w.opts(id);
         if self.static_admits() {
-            let ao = AdmissionObject::scale(scale);
+            let ao = AdmissionObject::scale(scale.clone());
             self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
                 .await?;
-            scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        if let Some(req) = &hooks {
-            let v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_validate(req, Some(&v), ov.as_ref(), None)).await?;
+        if self.hooks.active() {
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            req.served_versions = r
+                .crd
+                .served_versions()
+                .into_iter()
+                .filter(|v| v.scale.is_some())
+                .map(|v| v.name.clone())
+                .collect();
+            "Scale".clone_into(&mut req.kind);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            let ov = crate::subresource::scale_value(old)?;
+            let v = crate::subresource::scale_value(scale)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), Some(&ov), None)).await?;
         }
+        Ok(())
+    }
+
+    /// Full admission of a custom resource `/scale` write (mutating then
+    /// validating), used by SSA `cr_apply_scale`.
+    async fn cr_admit_scale(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        old: &Scale,
+        new: &Scale,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Scale> {
+        let scale = self.cr_admit_scale_mutate(r, ns, name, old, new, w).await?;
+        self.cr_admit_scale_validate(r, ns, name, old, &scale, w)
+            .await?;
         Ok(scale)
     }
 
@@ -2023,66 +2075,106 @@ where
 
     /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
     /// `base`, the object the scale was computed from, when given).
+    ///
+    /// For client PUT (`base.is_none()`), follows upstream
+    /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:188-368` +
+    /// `store.go:721-809` + `etcd3/store.go:617`: each attempt reads the
+    /// current CR, checks the UID precondition, runs `Scale` mutating admission
+    /// once, validates `Scale` and checks RV (`409` / explicit `"0"` `422`),
+    /// runs `Scale` validating admission, and commits with retry on CAS conflict.
     async fn cr_write_scale(
         &self,
         c: &Call<'_, '_>,
         r: &CrRef,
         scale: &Scale,
-        base: Option<(KvEntry, Value)>,
+        mut base: Option<(KvEntry, Value)>,
     ) -> ApiResult<Scale> {
-        validate_scale(r, scale)?;
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
-        let (entry, mut obj) = match base {
-            Some(b) => b,
-            None => self.cr_fetch(r, c.ns, c.name()).await?,
-        };
-        let rv = rv_string(entry.mod_rev);
-        let pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
+        let is_put = base.is_none();
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
         };
-        let old = scale_of(r, &obj, false)?;
-        let mut proposed = scale.clone();
-        proposed.status = old.status.clone();
-        if proposed.metadata.resource_version.is_empty() {
-            proposed.metadata.resource_version.clone_from(&rv);
+        let max_attempts = if is_put { MAX_RETRIES } else { 1 };
+        for _ in 0..max_attempts {
+            let (entry, mut obj) = match base.take() {
+                Some(b) => b,
+                None => self.cr_fetch(r, c.ns, c.name()).await?,
+            };
+            let rv = rv_string(entry.mod_rev);
+            let ometa = stored_meta(&obj)?;
+            if !scale.metadata.uid.is_empty() && scale.metadata.uid != ometa.uid {
+                return Err(ApiError::conflict(
+                    r.gr(),
+                    c.name(),
+                    &format!(
+                        "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                        scale.metadata.uid, ometa.uid
+                    ),
+                ));
+            }
+            if !is_put {
+                validate_scale(r, scale)?;
+                let pinned = check_apply_rv(
+                    r.gr(),
+                    c.name(),
+                    Some(&scale.metadata.resource_version),
+                    entry.mod_rev,
+                )?;
+                if !scale.metadata.resource_version.is_empty() && !pinned {
+                    return Err(cr_unconditional_update_invalid(r, c.name()));
+                }
+            }
+            let old = scale_of(r, &obj, false)?;
+            let mut proposed = scale.clone();
+            proposed.status = old.status.clone();
+            if proposed.metadata.resource_version.is_empty() {
+                proposed.metadata.resource_version.clone_from(&rv);
+            }
+            let admitted = self
+                .cr_admit_scale_mutate(r, c.ns, c.name(), &old, &proposed, w)
+                .await?;
+            validate_scale(r, &admitted)?;
+            if !admitted.metadata.uid.is_empty() && admitted.metadata.uid != ometa.uid {
+                return Err(ApiError::conflict(
+                    r.gr(),
+                    c.name(),
+                    &format!(
+                        "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                        admitted.metadata.uid, ometa.uid
+                    ),
+                ));
+            }
+            let post_pinned = check_apply_rv(
+                r.gr(),
+                c.name(),
+                Some(&admitted.metadata.resource_version),
+                entry.mod_rev,
+            )?;
+            if !admitted.metadata.resource_version.is_empty() && !post_pinned {
+                return Err(cr_unconditional_update_invalid(r, c.name()));
+            }
+            self.cr_admit_scale_validate(r, c.ns, c.name(), &old, &admitted, w)
+                .await?;
+            set_path(
+                &mut obj,
+                &paths.spec_replicas_path,
+                Value::from(admitted.spec.replicas),
+            );
+            let meta = stored_meta(&obj)?;
+            match self
+                .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
+                .await
+            {
+                Ok(out) => return scale_of(r, &out, false),
+                Err(e) if is_put && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
         }
-        let admitted = self
-            .cr_admit_scale(r, c.ns, c.name(), &old, &proposed, w)
-            .await?;
-        let scale = &admitted;
-        validate_scale(r, scale)?;
-        let post_pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !post_pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
-        set_path(
-            &mut obj,
-            &paths.spec_replicas_path,
-            Value::from(scale.spec.replicas),
-        );
-        let meta = stored_meta(&obj)?;
-        let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
-            .await?;
-        scale_of(r, &out, false)
+        Err(ApiError::conflict_modified(r.gr(), c.name()))
     }
 
     /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:

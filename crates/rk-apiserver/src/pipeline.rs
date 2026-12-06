@@ -161,6 +161,23 @@ impl UpdateMode {
     }
 }
 
+/// Original client payload passed into the per-attempt `GuaranteedUpdate` loop
+/// ([`ApiPipeline::update_locked`]): either the resource itself (main /
+/// `/status` / `/finalize` / `/approval`) or an `autoscaling/v1.Scale` payload
+/// transformed against the stored parent on every attempt.
+enum UpdateInput<'a, K> {
+    Object(&'a K),
+    Scale(&'a rk_api_autoscaling::Scale),
+}
+
+impl<K> Clone for UpdateInput<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for UpdateInput<'_, K> {}
+
 /// Result of a DELETE.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeleteOutcome<K> {
@@ -1482,42 +1499,69 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, obj, mode, w, is_put, alloc)).await
+        Box::pin(self.update_locked(ns, name, UpdateInput::Object(&obj), mode, w, is_put, alloc))
+            .await
     }
 
-    /// The `GuaranteedUpdate` loop of [`Self::update`] / [`Self::update_put`]
-    /// (holding the Service allocation lock `alloc`, if any).
+    /// Runs a `/scale` write through the shared `GuaranteedUpdate` loop
+    /// ([`Self::update_locked`]), matching upstream `ScaleREST.Update`
+    /// (`apps/deployment/storage/storage.go:321-482`,
+    /// `registry/generic/registry/store.go:721-809`, `etcd3/store.go:617`).
+    pub(crate) async fn update_scale_locked<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &rk_api_autoscaling::Scale,
+        w: &WriteOpts<'_>,
+        is_put: bool,
+    ) -> ApiResult<K> {
+        let (out, _, _) = Box::pin(self.update_locked(
+            ns,
+            name,
+            UpdateInput::Scale(scale),
+            UpdateMode::Scale,
+            w,
+            is_put,
+            None,
+        ))
+        .await?;
+        Ok(out)
+    }
+
+    /// The shared `GuaranteedUpdate` loop of [`Self::update`],
+    /// [`Self::update_put`], and [`Self::update_scale_locked`] (holding the
+    /// Service allocation lock `alloc`, if any).
     ///
-    /// `is_put` preserves the client-PUT distinction through both the storage
-    /// UID precondition (`etcd3/store.go:510`) and the absent-object branch
-    /// (`generic/registry/store.go:705-746`):
-    /// * When `is_put` is `true`, a non-empty `obj.meta().uid` is checked as a
-    ///   storage UID precondition (`409 Conflict`) **before** mutating
-    ///   admission, RV parsing, or create-on-update (comparing against `""` on
-    ///   an absent `AllowCreateOnUpdate` resource, and against `old.meta().uid`
-    ///   when the object exists). On an existing object (including a
-    ///   create-collision retry), mutating UPDATE admission runs against `old`
-    ///   BEFORE the RV comparison (`registry/generic/registry/store.go:721-809`,
-    ///   `endpoints/handlers/update.go:179`), so a denying mutating webhook
-    ///   returns `403` rather than `409`. When `uid` is empty on a missing
-    ///   `AllowCreateOnUpdate` resource (including `Service/status`), creation
-    ///   succeeds even with a numeric `resourceVersion`.
-    /// * When `is_put` is `false` (PATCH / SSA / internal writers), no client
-    ///   PUT UID precondition is enforced and a PATCH racing deletion retains
-    ///   its `resourceVersion` fence (`want.is_none()` required to create).
+    /// Upstream `k8s.io/apiserver@v0.37.3` (`registry/generic/registry/store.go:709-860`,
+    /// `storage/etcd3/store.go:510, 617`, `endpoints/handlers/update.go:162-190`,
+    /// `apps/deployment/storage/storage.go:321-482`,
+    /// `rbac/role/policybased/storage.go:85-98`):
+    /// * When `is_put` is `true` (main resource, `/status`, and `/scale` PUT):
+    ///   each storage attempt (1) reads the current object, (2) enforces a
+    ///   non-empty `metadata.uid` precondition (`409`) before admission or RV
+    ///   parsing, (3) builds the candidate from the original client input and
+    ///   runs mutating UPDATE admission once against `old`, (4) runs the RBAC
+    ///   escalation/bind check inside `UpdatedObject` on the admitted object,
+    ///   (5) compares `metadata.resourceVersion` (`409` / unconditional adopt),
+    ///   (6) runs validation and validating admission, and (7) commits via CAS,
+    ///   retrying from the original client input on any CAS conflict (`Commit::Changed`).
+    /// * When `is_put` is `false` (PATCH / SSA / internal writers): the pinned
+    ///   revision fence is checked first so a stale patch surfaces `409`
+    ///   `storage_race` to its outer retry loop without re-running admission.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn update_locked<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
-        obj: K,
+        input: UpdateInput<'_, K>,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
         mut alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
         let key = K::DEF.key(ns, name);
-        let allows_create = allows_create_on_update::<K>(mode);
+        let allows_create =
+            matches!(input, UpdateInput::Object(_)) && allows_create_on_update::<K>(mode);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
@@ -1525,6 +1569,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
+                let UpdateInput::Object(obj) = input else {
+                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                };
                 if !allows_create {
                     // Upstream `store.go:705-706` + `etcd3/store.go:1195`:
                     // `ignoreNotFound` is false, so missing objects return 404
@@ -1568,50 +1615,28 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             };
             let old = decode_stored::<K>(&entry)?;
-            if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
-                return Err(ApiError::update_precondition_uid(
-                    qr::<K>(),
+            let (attempt, want, scale_for_validate) = self
+                .build_update_candidate(
+                    ns,
                     name,
                     &entry_key,
-                    &obj.meta().uid,
-                    &old.meta().uid,
-                ));
-            }
-            let mut attempt = obj.clone();
-            let want = if is_put {
-                // Upstream `registry/generic/registry/store.go:721-809` +
-                // `endpoints/handlers/update.go:162-190` at v1.37.3:
-                // on a client PUT (including create-collision retries),
-                // `objInfo.UpdatedObject` runs field tracking and mutating
-                // UPDATE admission against `old` BEFORE `ObjectResourceVersion`
-                // and the RV conflict comparison (`409`), so a denying
-                // mutating webhook returns `403` instead of `409`.
-                self.track_incoming_update(&old, &mut attempt, mode, w);
-                if mode != UpdateMode::Scale {
-                    let a = Admit {
-                        op: AdmissionOperation::Update,
-                        ns,
-                        name,
-                        sub: mode.subresource(),
-                    };
-                    self.admit_mutate::<K>(&a, &mut attempt, Some(&old), w)
-                        .await?;
-                }
-                check_update_rv(&mut attempt, name, entry.mod_rev)?
-            } else {
-                // Non-PUT callers (PATCH / SSA / internal): check the pinned
-                // revision fence first so a stale patch retries against the
-                // latest object before re-running mutating admission.
-                let want = check_update_rv(&mut attempt, name, entry.mod_rev)?;
-                self.track_incoming_update(&old, &mut attempt, mode, w);
-                want
-            };
-            if mode == UpdateMode::Main {
-                self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
+                    entry.mod_rev,
+                    &old,
+                    input,
+                    mode,
+                    w,
+                    is_put,
+                )
+                .await?;
+            if let Some(ref admitted_scale) = scale_for_validate {
+                // Upstream `apps/deployment/storage/storage.go:356` +
+                // `store.go:849`: `Scale` validating admission runs AFTER the
+                // RV conflict check.
+                self.admit_scale_validate(&old, admitted_scale, ns, name, w)
                     .await?;
             }
-            // When `is_put` is true, mutating admission already ran once above
-            // before the RV check (`already_mutated = is_put`).
+            // When `is_put` is true (or `mode == UpdateMode::Scale`), mutating
+            // admission already ran once above before the RV check.
             let (mut new, plan) = match self
                 .prepare_update(ns, name, &old, attempt, mode, w, is_put)
                 .await
@@ -1620,9 +1645,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 // A Service allocation `422` (e.g. a requested NodePort
                 // "taken" by a replacement of this very Service, re-created
                 // since our read) is only reported against an unchanged
-                // object: a changed one is `409` (versioned PUT) / `404`
-                // (deleted), and an unconditional PUT retries against the
-                // fresh object.
+                // object: on a client PUT, retry against the fresh object so
+                // UID/admission/RV run on the winner; for non-PUT, report
+                // `409` (versioned) / `404` (deleted) or retry unconditional.
                 Err(e)
                     if K::DEF.id == ResourceId::Services
                         && mode == UpdateMode::Main
@@ -1634,6 +1659,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
                     match cur {
                         Some(c) if c.mod_rev == entry.mod_rev => return Err(e),
+                        _ if is_put => continue,
                         None if want.is_some() => {
                             return Err(ApiError::not_found(qr::<K>(), name).storage_race());
                         }
@@ -1657,11 +1683,15 @@ impl<S: KvStore> ApiPipeline<S> {
                     };
                     return Ok((out, false, warnings));
                 }
+                // Upstream `etcd3/store.go:617`: on a client PUT, any CAS
+                // conflict retries `GuaranteedUpdate` from the original client
+                // input against the winning object (re-running UID, mutating
+                // admission, RBAC, and RV check). Non-PUT callers (PATCH/SSA)
+                // return `storage_race` to their outer re-patch loop when pinned.
+                Commit::Changed if is_put => {}
                 Commit::Changed if want.is_some() => {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
-                // Unconditional: retry against the fresh object (a re-created
-                // Service is re-planned under its new uid).
                 Commit::Changed => {}
                 // The object is unchanged but an auto-allocated value or an
                 // old reservation raced: re-allocate (bounded).
@@ -1674,6 +1704,104 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Builds one `GuaranteedUpdate` attempt candidate against `old`:
+    /// enforces UID precondition (`etcd3/store.go:510`), runs `UpdatedObject`
+    /// (field tracking, mutating UPDATE admission, RBAC escalation/bind checks),
+    /// and validates `metadata.resourceVersion` (`store.go:721-809`).
+    #[allow(clippy::too_many_arguments)]
+    async fn build_update_candidate<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        entry_key: &str,
+        mod_rev: Revision,
+        old: &K,
+        input: UpdateInput<'_, K>,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+        is_put: bool,
+    ) -> ApiResult<(K, Option<Revision>, Option<rk_api_autoscaling::Scale>)> {
+        match input {
+            UpdateInput::Object(obj) => {
+                if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
+                    return Err(ApiError::update_precondition_uid(
+                        qr::<K>(),
+                        name,
+                        entry_key,
+                        &obj.meta().uid,
+                        &old.meta().uid,
+                    ));
+                }
+                let mut attempt = obj.clone();
+                let want = if is_put {
+                    // Upstream `store.go:721-809` + `update.go:162-190` +
+                    // `rbac/*/policybased/storage.go:85-98`:
+                    // `UpdatedObject` runs field tracking, mutating UPDATE
+                    // admission, and RBAC escalation/bind checks on the
+                    // admitted object BEFORE `ObjectResourceVersion` and the
+                    // RV conflict check (`409`).
+                    self.track_incoming_update(old, &mut attempt, mode, w);
+                    if mode != UpdateMode::Scale {
+                        let a = Admit {
+                            op: AdmissionOperation::Update,
+                            ns,
+                            name,
+                            sub: mode.subresource(),
+                        };
+                        self.admit_mutate::<K>(&a, &mut attempt, Some(old), w)
+                            .await?;
+                    }
+                    if mode == UpdateMode::Main {
+                        self.check_rbac_write::<K>(ns, name, Some(old), &attempt, w.identity)
+                            .await?;
+                    }
+                    check_update_rv(&mut attempt, name, mod_rev)?
+                } else {
+                    let want = check_update_rv(&mut attempt, name, mod_rev)?;
+                    self.track_incoming_update(old, &mut attempt, mode, w);
+                    if mode == UpdateMode::Main {
+                        self.check_rbac_write::<K>(ns, name, Some(old), &attempt, w.identity)
+                            .await?;
+                    }
+                    want
+                };
+                Ok((attempt, want, None))
+            }
+            UpdateInput::Scale(scale) => {
+                if is_put {
+                    crate::subresource::check_scale_uid(old, scale, name)?;
+                } else {
+                    // Non-PUT scale patch (`merge_scale_patch`): check the
+                    // pinned revision fence before mutating admission.
+                    let mut probe = old.clone();
+                    probe
+                        .meta_mut()
+                        .resource_version
+                        .clone_from(&scale.metadata.resource_version);
+                    check_update_rv(&mut probe, name, mod_rev)?;
+                }
+                // Upstream `apps/deployment/storage/storage.go:445-474`:
+                // `scaleUpdatedObjectInfo.UpdatedObject` runs `Scale` mutating
+                // admission, validates the mutated `Scale`, and transfers
+                // `spec.replicas` + `resourceVersion` onto a copy of `old`
+                // BEFORE `store.go:730-809` checks RV.
+                let admitted = self.admit_scale_mutate(old, scale, ns, name, w).await?;
+                crate::subresource::validate_scale_update(ns, name, old, &admitted)?;
+                let mut attempt = old.clone();
+                if !attempt.set_replicas(admitted.spec.replicas) {
+                    return Err(ApiError::route_not_found());
+                }
+                attempt
+                    .meta_mut()
+                    .resource_version
+                    .clone_from(&admitted.metadata.resource_version);
+                self.track_incoming_update(old, &mut attempt, mode, w);
+                let want = check_update_rv(&mut attempt, name, mod_rev)?;
+                Ok((attempt, want, Some(admitted)))
+            }
+        }
     }
 
     fn track_incoming_update<K: ApiKind>(

@@ -164,15 +164,21 @@ pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
     })
 }
 
-/// A `/scale` write's name must match the URL and its replicas must be
-/// non-negative.
-fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+/// A `/scale` write's `metadata.name` must match the URL
+/// (`endpoints/handlers/update.go:151`).
+pub(crate) fn check_scale_name(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.metadata.name != name {
         return Err(ApiError::bad_request(format!(
             "the name of the object ({}) does not match the name on the URL ({name})",
             scale.metadata.name
         )));
     }
+    Ok(())
+}
+
+/// A `/scale` write's `spec.replicas` must be non-negative
+/// (`apps/deployment/storage/storage.go:458`).
+fn check_scale_replicas(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.spec.replicas < 0 {
         let mut errs = ErrorList::new();
         errs.append(rk_api_meta::validation::validate_nonnegative_field(
@@ -184,10 +190,17 @@ fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
     Ok(())
 }
 
+/// A `/scale` write's name must match the URL and its replicas must be
+/// non-negative.
+fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+    check_scale_name(name, scale)?;
+    check_scale_replicas(name, scale)
+}
+
 /// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on an applied
 /// `Scale` (upstream `patcher.applyPatch`): a non-empty namespace other
 /// than the URL's is a `400`.
-fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
+pub(crate) fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
     let got = &scale.metadata.namespace;
     let want = if K::DEF.namespaced { ns } else { "" };
     if got.is_empty() || got == want || want.is_empty() {
@@ -198,8 +211,9 @@ fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
     ))
 }
 
-/// The `Scale`'s `metadata.uid` precondition against the parent.
-fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
+/// The `Scale`'s `metadata.uid` precondition against the parent
+/// (`apps/deployment/storage/storage.go:463`).
+pub(crate) fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
     let uid = &scale.metadata.uid;
     if uid.is_empty() || *uid == obj.meta().uid {
         return Ok(());
@@ -213,6 +227,19 @@ fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<
             obj.meta().uid
         ),
     ))
+}
+
+/// Post-mutation `Scale` validation and UID check
+/// (`apps/deployment/storage/storage.go:458-469`).
+pub(crate) fn validate_scale_update<K: ApiKind>(
+    ns: &str,
+    name: &str,
+    obj: &K,
+    scale: &Scale,
+) -> ApiResult<()> {
+    check_scale_namespace::<K>(ns, scale)?;
+    check_scale(name, scale)?;
+    check_scale_uid(obj, scale, name)
 }
 
 fn bind_conflict(name: &str, why: &str) -> ApiError {
@@ -295,7 +322,11 @@ impl<S: KvStore> ApiPipeline<S> {
         scale_of(&obj)
     }
 
-    /// PUT `/scale`: sets `spec.replicas` through the main update strategy.
+    /// PUT `/scale`: sets `spec.replicas` through the shared `GuaranteedUpdate`
+    /// loop (`apps/deployment/storage/storage.go:321-482`,
+    /// `registry/generic/registry/store.go:721-809`), running UID precondition,
+    /// `Scale` mutating admission, RV check, `Scale` validating admission, and
+    /// CAS write with retry on conflict.
     pub async fn update_scale<K: ApiKind>(
         &self,
         ns: &str,
@@ -304,26 +335,29 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<Scale> {
         check_scale_namespace::<K>(ns, scale)?;
-        check_scale(name, scale)?;
-        let rv = &scale.metadata.resource_version;
-        for _ in 0..MAX_RETRIES {
-            let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
-            check_scale_uid(&obj, scale, name)?;
-            let pinned =
-                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
-                    .map_err(ApiError::storage_race)?;
-            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(admitted.spec.replicas) {
-                return Err(ApiError::route_not_found());
-            }
-            obj.meta_mut().resource_version = rv_string(entry.mod_rev);
-            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
-                Ok((out, _)) => return scale_of(&out),
-                Err(e) if e.code() == 409 && !pinned => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Err(ApiError::conflict_modified(qr::<K>(), name))
+        check_scale_name(name, scale)?;
+        let out = self
+            .update_scale_locked::<K>(ns, name, scale, w, true)
+            .await?;
+        scale_of(&out)
+    }
+
+    /// PATCH `/scale` (non-PUT): pinned to the revision the patch was computed
+    /// from so a lost CAS race surfaces as `409` `storage_race` for the outer
+    /// patch retry loop.
+    pub(crate) async fn update_scale_patch<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        check_scale_namespace::<K>(ns, scale)?;
+        check_scale_name(name, scale)?;
+        let out = self
+            .update_scale_locked::<K>(ns, name, scale, w, false)
+            .await?;
+        scale_of(&out)
     }
 
     /// Server-side apply PATCH of `/scale` (`application/apply-patch+yaml`
@@ -371,16 +405,11 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(ApiError::conflict_modified(qr::<K>(), name))
     }
 
-    /// Admission of a `/scale` write on the `Scale` objects (sub-resource
-    /// `scale`) instead of the parent kind (`autoscaling/v1 Scale` of e.g.
-    /// `apps/v1 deployments/scale`), in upstream order: the built-in
-    /// mutating chain and plugins, then the dynamic mutating hooks, and only
-    /// then static validation and the dynamic validating hooks. Every phase
-    /// sees a typed [`AdmissionObject::Scale`]: static validation inspects
-    /// the exact post-mutation `Scale` (replicas and metadata) that will be
-    /// written. Returns the admitted `Scale` (its `spec.replicas` is what
-    /// gets written).
-    async fn admit_scale<K: ApiKind>(
+    /// Mutating admission phase of a `/scale` write (`autoscaling/v1 Scale`,
+    /// sub-resource `scale`), matching upstream `scaleUpdatedObjectInfo.UpdatedObject`
+    /// (`apps/deployment/storage/storage.go:445`): built-in mutating chain, then
+    /// dynamic mutating hooks. Runs BEFORE the RV comparison on client PUT.
+    pub(crate) async fn admit_scale_mutate<K: ApiKind>(
         &self,
         obj: &K,
         scale: &Scale,
@@ -403,35 +432,68 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await?;
             out = scale_of_admission(&ao)?;
         }
-        let hooks = self.hooks.active().then(|| {
+        if self.hooks.active() {
             let d = K::DEF;
             let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
-            req
-        });
-        let old = match &hooks {
-            Some(_) => Some(scale_value(&old_scale)?),
-            None => None,
-        };
-        if let Some(req) = &hooks {
+            let old = scale_value(&old_scale)?;
             let mut v = scale_value(&out)?;
-            Box::pin(self.hooks_mutate(req, &mut v, old.as_ref(), None)).await?;
+            Box::pin(self.hooks_mutate(&req, &mut v, Some(&old), None)).await?;
             out = crate::webhook::dispatch::from_value(&v).map_err(|e| {
                 ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
             })?;
         }
+        Ok(out)
+    }
+
+    /// Validating admission phase of a `/scale` write (`autoscaling/v1 Scale`,
+    /// sub-resource `scale`), matching upstream `toScaleUpdateValidation`
+    /// (`apps/deployment/storage/storage.go:356`): static validation plugins,
+    /// then dynamic validating hooks. Runs AFTER the RV check.
+    pub(crate) async fn admit_scale_validate<K: ApiKind>(
+        &self,
+        obj: &K,
+        scale: &Scale,
+        ns: &str,
+        name: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        let old_scale = scale_of(obj)?;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+        };
+        let old_ao = AdmissionObject::scale(old_scale.clone());
         if self.static_admits() {
-            // The post-mutation `Scale` (built-in chain, then every dynamic
-            // mutating hook): what static validation approves is written.
-            let ao = AdmissionObject::scale(out);
+            let ao = AdmissionObject::scale(scale.clone());
             self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
                 .await?;
-            out = scale_of_admission(&ao)?;
         }
-        if let Some(req) = &hooks {
-            let v = scale_value(&out)?;
-            Box::pin(self.hooks_validate(req, Some(&v), old.as_ref(), None)).await?;
+        if self.hooks.active() {
+            let d = K::DEF;
+            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            let old = scale_value(&old_scale)?;
+            let v = scale_value(scale)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), Some(&old), None)).await?;
         }
+        Ok(())
+    }
+
+    /// Full admission of a `/scale` write (mutating then validating), used by
+    /// SSA `apply_scale`.
+    async fn admit_scale<K: ApiKind>(
+        &self,
+        obj: &K,
+        scale: &Scale,
+        ns: &str,
+        name: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        let out = self.admit_scale_mutate(obj, scale, ns, name, w).await?;
+        self.admit_scale_validate(obj, &out, ns, name, w).await?;
         Ok(out)
     }
 

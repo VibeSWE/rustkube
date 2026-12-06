@@ -683,11 +683,14 @@ pub(crate) struct RacingCreateStore {
     inner: MvccCacher,
     target_key: Vec<u8>,
     winner_payload: Bytes,
-    /// Number of create collisions to inject (`usize::MAX` = always collide by
+    /// Number of collisions to inject (`usize::MAX` = always collide by
     /// alternating create/delete so retry bounding is exercised).
     remaining_collisions: AtomicUsize,
     attempts: AtomicUsize,
     always_ping_pong: bool,
+    /// When `true`, inject `winner_payload` on `ExpectRev::Exact(rev)` (an
+    /// existing-object CAS race) instead of `ExpectRev::Absent` (a create race).
+    on_exact: bool,
 }
 
 impl RacingCreateStore {
@@ -699,7 +702,48 @@ impl RacingCreateStore {
             remaining_collisions: AtomicUsize::new(1),
             attempts: AtomicUsize::new(0),
             always_ping_pong: false,
+            on_exact: false,
         }
+    }
+
+    /// Deterministic CAS race store: starts with `initial_payload` stored at
+    /// `target_key`, then on the first `ExpectRev::Exact(rev)` write for
+    /// `target_key`, atomically overwrites it with `concurrent_payload` so the
+    /// caller's CAS fails with `Conflict` and must retry against the winner.
+    pub(crate) async fn single_cas_race(
+        target_key: &str,
+        initial_payload: Bytes,
+        concurrent_payload: Bytes,
+    ) -> (Self, u64) {
+        let inner = MvccCacher::new();
+        let outcome = inner
+            .txn(TxnRequest {
+                key: Bytes::copy_from_slice(target_key.as_bytes()),
+                expect: ExpectRev::Absent,
+                op: WriteOp::Put {
+                    value: initial_payload,
+                    ttl_secs: None,
+                    rv_offset: None,
+                },
+                return_flags: TxnReturnFlags::default(),
+            })
+            .await
+            .unwrap();
+        let TxnOutcome::Committed { rev, .. } = outcome else {
+            panic!("seed initial_payload failed");
+        };
+        (
+            Self {
+                inner,
+                target_key: target_key.as_bytes().to_vec(),
+                winner_payload: concurrent_payload,
+                remaining_collisions: AtomicUsize::new(1),
+                attempts: AtomicUsize::new(0),
+                always_ping_pong: false,
+                on_exact: true,
+            },
+            rev.get(),
+        )
     }
 
     fn perpetual_collision(target_key: &str, winner_payload: Bytes) -> Self {
@@ -710,6 +754,7 @@ impl RacingCreateStore {
             remaining_collisions: AtomicUsize::new(usize::MAX),
             attempts: AtomicUsize::new(0),
             always_ping_pong: true,
+            on_exact: false,
         }
     }
 
@@ -757,7 +802,12 @@ impl RacingCreateStore {
             }
             return;
         }
-        if matches!(expect, ExpectRev::Absent) {
+        let matched = if self.on_exact {
+            matches!(expect, ExpectRev::Exact(_))
+        } else {
+            matches!(expect, ExpectRev::Absent)
+        };
+        if matched {
             let mut cur = self.remaining_collisions.load(Ordering::SeqCst);
             let mut triggered = false;
             while cur > 0 {
@@ -779,7 +829,7 @@ impl RacingCreateStore {
                     .inner
                     .txn(TxnRequest {
                         key: Bytes::copy_from_slice(key),
-                        expect: ExpectRev::Absent,
+                        expect,
                         op: WriteOp::Put {
                             value: self.winner_payload.clone(),
                             ttl_secs: None,
