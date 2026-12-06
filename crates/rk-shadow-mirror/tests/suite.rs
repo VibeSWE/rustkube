@@ -92,6 +92,25 @@ impl TestCluster {
         cluster
     }
 
+    async fn start_with_dual_stack_service_cidr(
+        v4: [u8; 4],
+        v4_prefix: u8,
+        v6: std::net::Ipv6Addr,
+        v6_prefix: u8,
+    ) -> Self {
+        let alloc = rk_apiserver::alloc::ServiceAllocConfig {
+            primary_cidr: rk_apiserver::alloc::IpCidr::v4(core::net::Ipv4Addr::from(v4), v4_prefix)
+                .expect("primary v4 cidr"),
+            secondary_cidr: Some(
+                rk_apiserver::alloc::IpCidr::v6(v6, v6_prefix).expect("secondary v6 cidr"),
+            ),
+            ..rk_apiserver::alloc::ServiceAllocConfig::default()
+        };
+        let cluster = Self::start_bare_with_alloc(Some(alloc), None).await;
+        let _ = create_ns(&cluster, "kube-system").await;
+        cluster
+    }
+
     /// [`Self::start`] with the `NamespaceLifecycle` admission plugin, like
     /// a real cluster: a create in a missing Namespace answers `404`.
     async fn start_with_namespace_lifecycle() -> Self {
@@ -131,6 +150,18 @@ impl TestCluster {
         service_cidr: Option<rk_apiserver::alloc::ServiceCidr>,
         admission: Option<rk_admission::AdmissionChain>,
     ) -> Self {
+        let alloc = service_cidr.map(|cidr| rk_apiserver::alloc::ServiceAllocConfig {
+            primary_cidr: cidr.to_ip_cidr(),
+            secondary_cidr: None,
+            ..rk_apiserver::alloc::ServiceAllocConfig::default()
+        });
+        Self::start_bare_with_alloc(alloc, admission).await
+    }
+
+    async fn start_bare_with_alloc(
+        service_alloc: Option<rk_apiserver::alloc::ServiceAllocConfig>,
+        admission: Option<rk_admission::AdmissionChain>,
+    ) -> Self {
         let mut pipeline = ApiPipeline::new(MvccCacher::new()).with_crds();
         if let Some(admission) = admission {
             pipeline = pipeline.with_config(rk_apiserver::PipelineConfig {
@@ -138,8 +169,8 @@ impl TestCluster {
                 admission: Some(admission),
             });
         }
-        if let Some(cidr) = service_cidr {
-            pipeline = pipeline.with_service_cidr(cidr);
+        if let Some(alloc) = service_alloc {
+            pipeline = pipeline.with_service_alloc(alloc);
         }
         let pipeline = Arc::new(pipeline);
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
@@ -13804,7 +13835,13 @@ async fn r19_f10_bootstrap_service_dual_stack_and_post_bootstrap_change_rejected
 
     // 10a: Dual-stack source `default/kubernetes` with same primary IPv4 + secondary IPv6.
     {
-        let source = TestCluster::start_with_service_cidr([10, 43, 0, 0], 16).await;
+        let source = TestCluster::start_with_dual_stack_service_cidr(
+            [10, 43, 0, 0],
+            16,
+            "fd00::".parse().expect("v6"),
+            112,
+        )
+        .await;
         let target = TestCluster::start_with_service_cidr([10, 43, 0, 0], 16).await;
         let proxy = SourceTripwireProxy::start(&source.url).await;
         let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
