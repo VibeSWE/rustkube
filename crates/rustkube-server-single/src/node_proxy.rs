@@ -320,11 +320,14 @@ impl KubeletAuthorizer for NodeSubresourceAuthz {
             verb: attrs.verb,
             resource_request: true,
             api_group: "",
+            api_version: "v1",
             resource: "nodes",
             subresource: attrs.subresource,
             namespace: "",
             name: attrs.node_name,
             path: "",
+            field_selector: "",
+            label_selector: "",
         }) == Decision::Allow
     }
 }

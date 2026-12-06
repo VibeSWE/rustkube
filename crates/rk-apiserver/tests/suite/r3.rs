@@ -428,26 +428,37 @@ impl Authorizer for WatchOnly {
 fn named_watch_with_invalid_options_is_bad_request() {
     let a = api().with_authorizer(WatchOnly);
     assert_eq!(req(&a, Method::Post, CMS, cm("a")).0, 201);
-    for q in [
-        "watch=true&timeoutSeconds=notanumber",
-        "watch=1&timeoutSeconds=notanumber",
-        "timeoutSeconds=notanumber&watch=true",
-        "watch=true&limit=x",
+    // Upstream single-object watches (`fieldSelector=metadata.name=a` on
+    // collection or legacy `/api/v1/watch/.../a`) reject invalid watch options.
+    for path in [
+        format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&timeoutSeconds=notanumber"),
+        format!("{CMS}?watch=1&fieldSelector=metadata.name%3Da&timeoutSeconds=notanumber"),
+        format!("{CMS}?timeoutSeconds=notanumber&watch=true&fieldSelector=metadata.name%3Da"),
+        format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&limit=x"),
+        "/api/v1/watch/namespaces/ns/configmaps/a?timeoutSeconds=notanumber".to_owned(),
     ] {
-        let reply = call(&a, Method::Get, &format!("{CMS}/a?{q}"), &Value::Null);
-        assert!(!matches!(reply, RestReply::Watch(_)), "{q}");
+        let reply = call(&a, Method::Get, &path, &Value::Null);
+        assert!(!matches!(reply, RestReply::Watch(_)), "{path}");
         let (c, o) = json_of(reply);
-        assert!(c == 400 || c == 422, "{q}: {c} {o}");
-        assert_eq!(o["kind"], "Status", "{q}");
+        assert!(c == 400 || c == 422, "{path}: {c} {o}");
+        assert_eq!(o["kind"], "Status", "{path}");
     }
-    // A valid named watch is still a watch (authorized as `watch`).
+    // A valid single-object watch is authorized as `watch`.
     let reply = call(
         &a,
         Method::Get,
-        &format!("{CMS}/a?watch=true&timeoutSeconds=5"),
+        &format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&timeoutSeconds=5"),
         &Value::Null,
     );
     assert!(matches!(reply, RestReply::Watch(_)));
+    // P0-1: a named GET carrying `?watch=true` keeps verb `get` (denied by WatchOnly).
+    let (c, _) = json_of(call(
+        &a,
+        Method::Get,
+        &format!("{CMS}/a?watch=true"),
+        &Value::Null,
+    ));
+    assert_eq!(c, 403);
 }
 
 // ---------------------------------------------------------------------------

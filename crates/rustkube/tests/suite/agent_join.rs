@@ -2156,7 +2156,7 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
         ))
         .await
         .unwrap_err();
-        assert_eq!(err.status_code(), Some(400), "{key}: {err}");
+        assert_eq!(err.status_code(), Some(403), "{key}: {err}");
     }
     Box::pin(create_csr_as(
         &admin,

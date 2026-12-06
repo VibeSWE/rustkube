@@ -365,6 +365,7 @@ impl<S: KvStore> ApiPipeline<S> {
         self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn snapshot(
         &self,
         ns: &str,
