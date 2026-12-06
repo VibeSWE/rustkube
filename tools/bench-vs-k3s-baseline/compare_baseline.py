@@ -62,16 +62,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import math
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 TOOL_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_MEASURE_PY = TOOL_DIR.parent / "baseline-harness" / "measure.py"
@@ -192,25 +195,32 @@ MEASURE_ARG_VALUE_FLAGS = frozenset({
     "--probe-url", "--probe-count", "--probe-timeout",
     "--rate-window", "--checkpoint-every",
 })
+MEASURE_ARG_URL_FLAGS = frozenset({"--metrics-url", "--probe-url"})
+MEASURE_ARG_LOCAL_URL_FLAGS = frozenset({"--metrics-url"})
 MEASURE_ARG_FORBIDDEN_GATE_FLAGS = frozenset({"--pod-count", "--node-name"})
 
-# Pod-count provenance (Astra R2 P1-1). An operator-typed `--pod-count` is never gate evidence.
+# Pod-count provenance (Astra R2 P1-1, R3 P1-2/P1-4). An operator-typed `--pod-count` is never gate evidence.
 CLI_OVERRIDE_POD_SOURCE = "cli_override"
 MERGED_POD_SOURCE = "merged_nodes"
-NODE_POD_SOURCES = frozenset({"kubectl_node_scoped", "metrics_kubelet_running_pods", "shim_process_count"})
+SHIM_PROCESS_COUNT_POD_SOURCE = "shim_process_count"
+NODE_POD_SOURCES = frozenset({"kubectl_node_scoped", "metrics_kubelet_running_pods", SHIM_PROCESS_COUNT_POD_SOURCE})
 # Sources whose node scope is chosen by measure.py `--node-name` (must be the measured host).
 NODE_NAME_SCOPED_POD_SOURCES = frozenset({"kubectl_node_scoped"})
 
-# Raw shim_accounting inputs `measure.merge_node_reports` sums (Astra R2 P1-2).
+# Raw shim_accounting inputs `measure.merge_node_reports` sums (Astra R2 P1-2, R3 P1-3).
 SHIM_RAW_COUNT_FIELDS = ("pod_count", "shim_process_count", "runtime_daemon_process_count")
 SHIM_RAW_BYTE_FIELDS = ("shim_total_pss_bytes", "shim_total_rss_bytes",
                         "runtime_daemon_pss_bytes", "runtime_daemon_rss_bytes")
-# shim_accounting byte field -> (by_role role, field) it must equal (measure.py keeps them in sync).
+# shim_accounting byte/count fields -> (by_role role, field) they must equal (measure.py keeps them in sync).
 SHIM_ROLE_MIRRORS = (
     ("shim_total_pss_bytes", "pod_shim", "pss_bytes"),
     ("shim_total_rss_bytes", "pod_shim", "rss_bytes"),
     ("runtime_daemon_pss_bytes", "runtime_daemon", "pss_bytes"),
     ("runtime_daemon_rss_bytes", "runtime_daemon", "rss_bytes"),
+)
+SHIM_COUNT_MIRRORS = (
+    ("shim_process_count", "pod_shim", "count"),
+    ("runtime_daemon_process_count", "runtime_daemon", "count"),
 )
 # measure.py: total_plumbing_excl_dns_pss_bytes = sum(by_role PSS) - dns - aux_system (Astra R2 P1-3).
 EXCLUDED_CORE_ROLES = frozenset({"dns", "aux_system"})
@@ -361,8 +371,8 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
 
 
 def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
-    """A `--pod-count` (`cli_override`) pod count is operator-typed, never measured: reject it on
-    any report, including per-node provenance carried through a merge (Astra R2 P1-1)."""
+    """Reject operator-typed (`cli_override`) or unverified pod counts on any report, and require
+    complete per-node pod-count provenance on every merged cluster report (R2 P1-1, R3 P1-4)."""
     summary = report.get("summary")
     shim = summary.get("shim_accounting") if isinstance(summary, dict) else None
     if not isinstance(shim, dict):
@@ -372,14 +382,57 @@ def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
     if src == CLI_OVERRIDE_POD_SOURCE:
         errors.append(f"{role}: shim_accounting.pod_count_source == cli_override "
                       "(operator-supplied --pod-count is not a measured pod count)")
-    per_node = shim.get("node_pod_count_sources")
-    if src == MERGED_POD_SOURCE and per_node is not None:
-        if not isinstance(per_node, list):
-            errors.append(f"{role}: shim_accounting.node_pod_count_sources is not a list")
-        else:
-            bad = [i for i, s in enumerate(per_node) if s == CLI_OVERRIDE_POD_SOURCE]
-            if bad:
-                errors.append(f"{role}: merged node(s) #{bad} used a cli_override pod count")
+    if report.get("mode") == "merged_cluster" or src == MERGED_POD_SOURCE:
+        if src != MERGED_POD_SOURCE:
+            if src != CLI_OVERRIDE_POD_SOURCE:
+                errors.append(f"{role}: merged report has shim_accounting.pod_count_source={src!r} "
+                              f"(expected {MERGED_POD_SOURCE!r})")
+            return errors
+        per_node = shim.get("node_pod_count_sources")
+        merged_nodes = report.get("merged_nodes")
+        if not isinstance(per_node, list) or not per_node:
+            errors.append(f"{role}: shim_accounting.node_pod_count_sources missing/empty "
+                          "(re-merge with the in-repo harness)")
+            return errors
+        if len(per_node) != EXPECTED_NODE_COUNT or (
+            isinstance(merged_nodes, list) and len(per_node) != len(merged_nodes)
+        ):
+            errors.append(f"{role}: shim_accounting.node_pod_count_sources has {len(per_node)} entries "
+                          f"(expected {EXPECTED_NODE_COUNT} verified measured node sources)")
+        bad = [i for i, s in enumerate(per_node) if s == CLI_OVERRIDE_POD_SOURCE]
+        if bad:
+            errors.append(f"{role}: merged node(s) #{bad} used a cli_override pod count")
+        bad_src = [i for i, s in enumerate(per_node) if s != CLI_OVERRIDE_POD_SOURCE and s not in NODE_POD_SOURCES]
+        if bad_src:
+            errors.append(f"{role}: merged node(s) #{bad_src} have non-measured pod_count_source "
+                          f"(allowed: {', '.join(sorted(NODE_POD_SOURCES))})")
+        if SHIM_PROCESS_COUNT_POD_SOURCE in per_node:
+            mem = summary.get("memory_process") if isinstance(summary.get("memory_process"), dict) else {}
+            sc, sp = count_at(shim, ("shim_process_count",))
+            rc, rp = count_at(mem, ("by_role", "pod_shim", "count"))
+            if sp is not None or rp is not None or not sc or not rc or sc != rc:
+                errors.append(f"{role}: merged report uses shim_process_count without matching positive shim counts")
+        per_names = shim.get("node_pod_count_node_names")
+        if not isinstance(per_names, list) or len(per_names) != len(per_node):
+            errors.append(f"{role}: shim_accounting.node_pod_count_node_names missing or length mismatch")
+            return errors
+        seen_scopes: Dict[str, int] = {}
+        for i, (s, scoped) in enumerate(zip(per_node, per_names)):
+            hn = merged_nodes[i] if isinstance(merged_nodes, list) and i < len(merged_nodes) else None
+            if s in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:
+                errors.append(f"{role}: merged node #{i} has {s} pod count without a recorded "
+                              "node_pod_count_node_names entry")
+            if scoped is not None:
+                if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):
+                    errors.append(f"{role}: merged node #{i} pod count scoped to a different node than "
+                                  "its merged host identity")
+                    continue
+                ck = _canonical_host_key(scoped)
+                if ck in seen_scopes:
+                    errors.append(f"{role}: merged node #{i} pod count node scope duplicates merged node "
+                                  f"#{seen_scopes[ck]} (peer pods would be double-counted)")
+                else:
+                    seen_scopes[ck] = i
     return errors
 
 
@@ -387,17 +440,45 @@ def node_count_of(report: Dict[str, Any]) -> Tuple[Optional[int], Optional[str]]
     return count_at(report, ("target", "node_count"))
 
 
+def _host_key(name: str) -> str:
+    return name.strip().rstrip(".").lower()
+
+
+def _is_ip_literal(host: str) -> bool:
+    return bool(host) and (":" in host or all(part.isdigit() for part in host.split(".")))
+
+
+def _canonical_host_key(name: str) -> str:
+    """Canonical node identity (case-insensitive, short DNS label; IP literals preserved)."""
+    k = _host_key(name)
+    if not k:
+        return ""
+    if _is_ip_literal(k):
+        return k
+    return k.split(".", 1)[0]
+
+
 def _valid_identity(name: Any) -> bool:
-    return isinstance(name, str) and bool(name) and name == name.strip() and "," not in name and name != "?"
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name == name.strip()
+        and "," not in name
+        and "=" not in name
+        and name != "?"
+        and not any(ch.isspace() or ord(ch) < 32 for ch in name)
+        and bool(_canonical_host_key(name))
+    )
 
 
 def distinct_node_identities(report: Dict[str, Any]) -> Tuple[int, Optional[str]]:
     """Distinct node identities backing a merged cluster report, corroborated three ways.
 
     `merged_nodes` (per-node `host.hostname`s recorded by measure.merge_node_reports) must be
-    non-empty unique identities, equal the comma-split merged `host.hostname`, and match
-    `target.node_count`. A single-node capture (any mode other than `merged_cluster`) counts as
-    at most one node no matter what `node_count` it claims.
+    non-empty canonically unique identities (case-insensitive short-label vs FQDN collision check),
+    equal the comma-split merged `host.hostname`, and match `target.node_count`. A single-node
+    capture (any mode other than `merged_cluster`) counts as at most one node no matter what
+    `node_count` it claims.
     """
     mode = report.get("mode")
     if mode != "merged_cluster":
@@ -407,7 +488,7 @@ def distinct_node_identities(report: Dict[str, Any]) -> Tuple[int, Optional[str]
         return 0, "merged_nodes missing"
     if not all(_valid_identity(n) for n in names):
         return 0, "merged_nodes contains an empty/invalid node identity"
-    distinct = len(set(names))
+    distinct = len({_canonical_host_key(n) for n in names})
     if distinct != len(names):
         return distinct, "merged_nodes contains duplicate node identities"
     host = report.get("host") or {}
@@ -420,16 +501,16 @@ def distinct_node_identities(report: Dict[str, Any]) -> Tuple[int, Optional[str]
     return distinct, None
 
 
-def _host_key(name: str) -> str:
-    return name.strip().rstrip(".").lower()
-
-
 def _same_node(node_name: str, hostname: str) -> bool:
     """Kubernetes node name == host.hostname (case-insensitive; FQDN vs its short label allowed)."""
     a, b = _host_key(node_name), _host_key(hostname)
     if not a or not b:
         return False
-    return a == b or a == b.split(".", 1)[0] or b == a.split(".", 1)[0]
+    if a == b:
+        return True
+    if _is_ip_literal(a) or _is_ip_literal(b):
+        return False
+    return a == b.split(".", 1)[0] or b == a.split(".", 1)[0]
 
 
 def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[str], Optional[str]]:
@@ -461,6 +542,20 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[
         if sp is None and (rp is not None or abs((sv or 0.0) - (rv or 0.0)) > 0.5):
             errors.append(f"{role}: shim_accounting.{field} disagrees with by_role.{brole}.{bfield} "
                           f"({rp or 'mismatch'})")
+    for field, brole, bfield in SHIM_COUNT_MIRRORS:
+        sv, sp = count_at(shim, (field,))
+        rv, rp = count_at(mem, ("by_role", brole, bfield))
+        if sp is None and (rp is not None or sv != rv):
+            errors.append(f"{role}: shim_accounting.{field} disagrees with by_role.{brole}.{bfield} "
+                          f"({rp or 'mismatch'})")
+    shim_pss, shim_pss_p = number_at(shim, ("shim_total_pss_bytes",))
+    shim_rss, shim_rss_p = number_at(shim, ("shim_total_rss_bytes",))
+    shim_cnt, shim_cnt_p = count_at(shim, ("shim_process_count",))
+    if shim_cnt_p is None and not shim_cnt and (
+        (shim_pss_p is None and (shim_pss or 0.0) > 0.0)
+        or (shim_rss_p is None and (shim_rss or 0.0) > 0.0)
+    ):
+        errors.append(f"{role}: shim_accounting positive shim PSS/RSS requires shim_process_count > 0")
     pods, pproblem = count_at(shim, ("pod_count",))
     if pproblem is None and pods:
         for field in ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes"):
@@ -471,6 +566,20 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[
     if src not in NODE_POD_SOURCES:
         errors.append(f"{role}: shim_accounting.pod_count_source={src!r} is not a measured node-local "
                       f"source ({', '.join(sorted(NODE_POD_SOURCES))})")
+    elif src == SHIM_PROCESS_COUNT_POD_SOURCE:
+        role_shim_cnt, role_shim_p = count_at(mem, ("by_role", "pod_shim", "count"))
+        if (
+            pproblem is not None
+            or shim_cnt_p is not None
+            or role_shim_p is not None
+            or not pods
+            or not shim_cnt
+            or not role_shim_cnt
+            or pods != shim_cnt
+            or shim_cnt != role_shim_cnt
+        ):
+            errors.append(f"{role}: shim_accounting.pod_count_source == 'shim_process_count' requires "
+                          "pod_count == shim_process_count == by_role.pod_shim.count > 0")
     host = node.get("host")
     hn = host.get("hostname") if isinstance(host, dict) else None
     if "pod_count_node_name" not in shim:
@@ -485,8 +594,9 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[
             errors.append(f"{role}: pod count scoped to a different node than the measured host "
                           "(pod_count_node_name != host.hostname)")
             return errors, None
-    key = _host_key(scoped if isinstance(scoped, str) else hn) if _valid_identity(hn) else None
-    return errors, (key.split(".", 1)[0] if key else None)
+    scope_host = scoped if isinstance(scoped, str) else hn
+    key = _canonical_host_key(scope_host) if _valid_identity(scope_host) else ""
+    return errors, (key or None)
 
 
 def validate_node_core_pss(node: Dict[str, Any], role: str) -> List[str]:
@@ -540,10 +650,12 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
         hn = host.get("hostname") if isinstance(host, dict) else None
         if not _valid_identity(hn):
             errors.append(f"{role}: host.hostname missing/invalid (a distinct node identity is required)")
-        elif hn in seen:
-            errors.append(f"{role}: duplicate node identity (same host.hostname as node report #{seen[hn]})")
         else:
-            seen[hn] = i
+            ck = _canonical_host_key(hn)
+            if ck in seen:
+                errors.append(f"{role}: duplicate node identity (same host.hostname as node report #{seen[ck]})")
+            else:
+                seen[ck] = i
         summary = node.get("summary")
         if not isinstance(summary, dict):
             continue
@@ -580,6 +692,40 @@ def merge_validated_nodes(nodes: Sequence[Any], min_samples: int) -> Tuple[Optio
         return None, [f"measure.merge_node_reports rejected node reports: {type(exc).__name__}: {str(exc)[:200]}"]
 
 
+def _local_host_identities() -> Set[str]:
+    out: Set[str] = set()
+    try:
+        hn = _host_key(socket.gethostname())
+    except OSError:
+        hn = ""
+    if hn:
+        out.add(hn)
+        short = _canonical_host_key(hn)
+        if short:
+            out.add(short)
+        try:
+            fqdn = _host_key(socket.getfqdn())
+        except OSError:
+            fqdn = ""
+        if fqdn and _canonical_host_key(fqdn) == short:
+            out.add(fqdn)
+    return out
+
+
+def _is_local_metrics_host(host: str) -> bool:
+    h = _host_key(host)
+    if not h:
+        return False
+    if h in measure._LOOPBACK_HOSTS:
+        return True
+    try:
+        if ipaddress.ip_address(h).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return h in _local_host_identities()
+
+
 def validate_measure_args(tokens: Sequence[str]) -> List[str]:
     """Reject every `--measure-arg` token outside the explicit tuning allowlist. Never echoes values."""
     errors: List[str] = []
@@ -589,6 +735,15 @@ def validate_measure_args(tokens: Sequence[str]) -> List[str]:
         if name in MEASURE_ARG_VALUE_FLAGS:
             if not has_value or not value:
                 errors.append(f"--measure-arg #{i} ({shown}) must use the single-token {shown}=VALUE form")
+            elif name in MEASURE_ARG_URL_FLAGS:
+                uerr = measure.validate_http_url(value)
+                if uerr is not None:
+                    errors.append(f"--measure-arg #{i} ({shown}) requires a valid http:// or https:// URL ({uerr})")
+                elif name in MEASURE_ARG_LOCAL_URL_FLAGS:
+                    host = urllib.parse.urlsplit(value).hostname or ""
+                    if not _is_local_metrics_host(host):
+                        errors.append(f"--measure-arg #{i} ({shown}) must target a local/verifiable host "
+                                      "(loopback or this host's hostname)")
         elif name in MEASURE_ARG_BOOL_FLAGS:
             if has_value:
                 errors.append(f"--measure-arg #{i} ({shown}) is a boolean flag and takes no value")
@@ -1085,23 +1240,87 @@ def kubectl_server_version(kubectl: str, kubeconfig: str) -> Tuple[Optional[Any]
     return obj, None
 
 
-def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path) -> Optional[str]:
+def resolve_local_node_name(kubectl: Optional[str], kubeconfig: Optional[str], *,
+                            local_hostname: Optional[str] = None,
+                            no_kubectl: bool = False) -> Optional[str]:
+    """Derive this host's verified Kubernetes node name matching socket.gethostname().
+
+    Prefers the exact Kubernetes Node metadata.name from `kubectl get nodes -o json` when one
+    matches this host via `_same_node`, never accepting any peer/remote node name. Falls back to
+    the local OS hostname when node listing is unavailable.
+    """
+    try:
+        hn = (local_hostname if local_hostname is not None else socket.gethostname()).strip()
+    except OSError:
+        return None
+    if not _valid_identity(hn):
+        return None
+    if kubectl and kubeconfig and not no_kubectl:
+        rc, out, _err = _run([kubectl, "--kubeconfig", kubeconfig, "get", "nodes", "-o", "json",
+                              "--request-timeout=15s"], timeout=30.0)
+        if rc == 0 and out.strip():
+            try:
+                doc = json.loads(out)
+            except json.JSONDecodeError:
+                doc = None
+            items = doc.get("items") if isinstance(doc, dict) else None
+            if isinstance(items, list):
+                matches: List[str] = []
+                for item in items:
+                    meta = item.get("metadata") if isinstance(item, dict) else None
+                    nname = meta.get("name") if isinstance(meta, dict) else None
+                    if _valid_identity(nname) and _same_node(nname, hn):
+                        matches.append(nname)
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    exact = [m for m in matches if _host_key(m) == _host_key(hn)]
+                    if len(exact) == 1:
+                        return exact[0]
+    return hn
+
+
+def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path, *,
+                     kubectl: Optional[str] = None,
+                     local_node_name: Optional[str] = None) -> Optional[str]:
     """Capture THIS node only (measure.py defaults: --node-role single, --cluster-nodes 1).
 
     The 3-node gate is satisfied only by merging this capture with the peers' per-node reports.
+    Internally derives and passes `--node-name <verified_local_host>` so a zero-shim node whose
+    metrics endpoint omits `kubelet_running_pods` still succeeds via node-scoped `kubectl`.
     """
     if validate_measure_args(args.measure_arg or []):
         return "--measure-arg rejected (not in the tuning allowlist); capture not run"
+    no_kubectl = "--no-kubectl" in (args.measure_arg or [])
+    try:
+        os_host = socket.gethostname().strip()
+    except OSError:
+        os_host = ""
+    if local_node_name is not None:
+        if not _valid_identity(local_node_name) or not _valid_identity(os_host) or not _same_node(
+            local_node_name, os_host
+        ):
+            return "verified local node name does not match this host's identity; capture not run"
+        verified_node_name = local_node_name
+    else:
+        verified_node_name = resolve_local_node_name(
+            kubectl, args.kubeconfig, local_hostname=os_host, no_kubectl=no_kubectl
+        )
+    if not verified_node_name:
+        return "cannot determine verified local node identity; capture not run"
     # Allowlisted tuning tokens first, harness-owned flags last (argparse: last one wins).
     cmd: List[str] = [sys.executable, str(args.measure_py), *(args.measure_arg or [])]
     cmd += [
         "--target", "rustkube",
         "--kubeconfig", args.kubeconfig,
+        "--node-name", verified_node_name,
         "--duration", args.duration,
         "--interval", args.interval,
         "--no-samples-file",
         "-o", str(out_path),
     ]
+    if kubectl:
+        cmd += ["--kubectl-bin", kubectl]
     timeout = max(60.0, measure.parse_duration(args.duration) + 600.0)
     rc, _out, _err = _run(cmd, timeout=timeout)
     if rc != 0:
@@ -1423,6 +1642,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     candidate: Any = None
     identity: Dict[str, Any] = verify_rustkube_identity(None)
     binary: Optional[Dict[str, Any]] = None
+    local_node_name: Optional[str] = None
     try:
         baseline = load_json(args.baseline_report, "--baseline-report")
     except InputError as exc:
@@ -1466,9 +1686,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             identity = verify_rustkube_identity(vobj)
         # Never benchmark something that is not a verified RustKube release binary.
         if not errors and identity.get("verified"):
+            local_node_name = resolve_local_node_name(
+                kubectl, args.kubeconfig, no_kubectl=("--no-kubectl" in (args.measure_arg or []))
+            )
             with tempfile.TemporaryDirectory(prefix="rk-bench-") as tmp:
                 out = pathlib.Path(tmp) / "rustkube-capture.json"
-                cerr = run_live_capture(args, out)
+                cerr = run_live_capture(args, out, kubectl=kubectl, local_node_name=local_node_name)
                 if cerr:
                     errors.append(cerr)
                 else:
@@ -1494,7 +1717,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     # Unmerged node hostnames (local capture + peers, e.g. after a per-node validation failure) are
     # redacted too.
-    report = redact(report, _hostnames(*nodes), secrets=_secret_tokens(args))
+    redact_names = list(_hostnames(*nodes))
+    if local_node_name and local_node_name not in redact_names:
+        redact_names.append(local_node_name)
+        redact_names.sort(key=len, reverse=True)
+    report = redact(report, redact_names, secrets=_secret_tokens(args))
     if args.report_out:
         write_report(pathlib.Path(args.report_out), report)
     if not args.quiet:

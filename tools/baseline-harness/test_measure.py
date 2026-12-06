@@ -2013,6 +2013,181 @@ kubelet_running_pods{node="node-3"} 22
             cg_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr024_cgroup_v2_coverage"][0]
             self.assertEqual(cg_chk["status"], "PASS")
 
+    def test_r3_p1_1_strict_http_url_validation_and_unverified_pod_source(self) -> None:
+        # Strict http/https scheme + valid non-empty host required everywhere in measure.py
+        for good in (
+            "http://127.0.0.1:6443/metrics",
+            "https://localhost:10250/metrics",
+            "http://[::1]:6443/metrics",
+            "https://user:pass@127.0.0.1:6443/healthz",
+        ):
+            self.assertIsNone(measure.validate_http_url(good), good)
+
+        bad_urls = (
+            "data:text/plain,kubelet_running_pods%2067",
+            "DATA:text/plain,kubelet_running_pods%2067",
+            "file:///etc/hosts",
+            "file://localhost/etc/hosts",
+            "ftp://127.0.0.1/metrics",
+            "http:///metrics",
+            "https:///metrics",
+            "http://",
+            "https://:6443/metrics",
+            "http://./metrics",
+            "http://../metrics",
+            "http://127.0.0.1:99999/metrics",
+            "http://127.0.0.1:0/metrics",
+            "http://127.0.0.1:abc/metrics",
+            "http://127.0.0.1:6443/metrics\r\nX-Test: 1",
+            " http://127.0.0.1:6443/metrics",
+            "",
+            "--merge",
+        )
+        for bad in bad_urls:
+            self.assertIsNotNone(measure.validate_http_url(bad), bad)
+
+        # scrape_metrics_endpoints must reject data:/file:/ftp:/hostless BEFORE urlopen
+        merged_m, statuses = measure.scrape_metrics_endpoints(
+            [
+                "data:text/plain,kubelet_running_pods%2067",
+                "file:///etc/hosts",
+                "ftp://127.0.0.1/metrics",
+                "http:///metrics",
+            ]
+        )
+        self.assertEqual(merged_m, {})
+        self.assertEqual(len(statuses), 4)
+        for st in statuses:
+            self.assertFalse(st["ok"], st)
+            self.assertIn("invalid_url:", st["error"] or "", st)
+
+        # run_synthetic_probe rejects non-http(s) URLs before urlopen
+        for bad in ("data:text/plain,ok", "file:///etc/hosts", "ftp://127.0.0.1/healthz", "http:///healthz"):
+            syn = measure.run_synthetic_probe(bad, count=1, timeout=0.2)
+            self.assertFalse(syn["available"], bad)
+            self.assertIn("invalid_url:", syn["reason"] or "", bad)
+
+        # _extract_local_running_pods rejects hostless / non-http(s) sources (even with a node label)
+        for src in ("data:text/plain,kubelet_running_pods%2067", "file:///tmp/fake.prom", "ftp://127.0.0.1/m", ""):
+            p_unlabeled = measure.parse_prometheus_text("kubelet_running_pods 67\n", source=src)
+            rm = measure.extract_raw_metrics(p_unlabeled, local_node_names=["node-1"])
+            self.assertIsNone(rm["running_pods_metric"], src)
+            self.assertEqual(rm["running_pods_metric_rejected_reason"], "unverified_metrics_endpoint", src)
+
+            p_labeled = measure.parse_prometheus_text('kubelet_running_pods{node="node-1"} 67\n', source=src)
+            rm_l = measure.extract_raw_metrics(p_labeled, local_node_names=["node-1"])
+            self.assertIsNone(rm_l["running_pods_metric"], src)
+
+        # CLI rejects invalid --metrics-url / --probe-url with exit code 2
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            old_stderr = sys.stderr
+            sys.stderr = devnull
+            try:
+                for argv in (
+                    ["--metrics-url", "data:text/plain,kubelet_running_pods%2067"],
+                    ["--metrics-url", "file:///etc/hosts"],
+                    ["--metrics-url", "http:///metrics"],
+                    ["--probe-url", "data:text/plain,ok"],
+                    ["--probe-url", "file:///etc/hosts"],
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        measure.main(argv)
+                    self.assertEqual(cm.exception.code, 2, argv)
+            finally:
+                sys.stderr = old_stderr
+
+    def test_r3_p1_3_positive_shim_pss_preserved_when_shim_count_zero(self) -> None:
+        # compute_shim_accounting must NOT zero out positive shim PSS even if shim_count == 0
+        mem_forged = {
+            "by_role": {
+                "pod_shim": {
+                    "count": 0,
+                    "pss_bytes": 250 * measure.MIB,
+                    "rss_bytes": 260 * measure.MIB,
+                    "private_dirty_bytes": 200 * measure.MIB,
+                },
+                "runtime_daemon": {
+                    "count": 1,
+                    "pss_bytes": 2 * measure.MIB,
+                    "rss_bytes": 2 * measure.MIB,
+                },
+            }
+        }
+        sh = measure.compute_shim_accounting("rustkube", mem_forged, None, None, 23)
+        self.assertEqual(sh["model"], "per_pod_shim")
+        self.assertAlmostEqual(sh["per_pod_shim_pss_bytes"], round(250 * measure.MIB / 23, 2), places=2)
+        self.assertAlmostEqual(sh["per_pod_shim_rss_bytes"], round(260 * measure.MIB / 23, 2), places=2)
+
+        # merge_node_reports must ALSO preserve positive shim PSS in the merged numerator
+        r1 = self._make_valid_rk_report("node-1")
+        r2 = self._make_valid_rk_report("node-2")
+        r3 = self._make_valid_rk_report("node-3")
+        r1["summary"]["shim_accounting"]["shim_process_count"] = 0
+        r1["summary"]["shim_accounting"]["shim_total_pss_bytes"] = 250 * measure.MIB
+        r1["summary"]["shim_accounting"]["shim_total_rss_bytes"] = 260 * measure.MIB
+        merged_rep = measure.merge_node_reports([r1, r2, r3])
+        msh = merged_rep["summary"]["shim_accounting"]
+        self.assertEqual(msh["model"], "per_pod_shim")
+        self.assertGreater(msh["per_pod_shim_pss_bytes"], 0.0)
+        self.assertAlmostEqual(
+            msh["per_pod_shim_pss_bytes"],
+            round(250 * measure.MIB / msh["pod_count"], 2),
+            places=2,
+        )
+
+        # Genuine zero-shim rustkube (0 count, 0 PSS, 0 RSS) remains zero_shim with 0.0 per-pod shim PSS
+        merged_clean = measure.merge_node_reports(
+            [self._make_valid_rk_report("node-1"), self._make_valid_rk_report("node-2"), self._make_valid_rk_report("node-3")]
+        )
+        self.assertEqual(merged_clean["summary"]["shim_accounting"]["model"], "zero_shim")
+        self.assertEqual(merged_clean["summary"]["shim_accounting"]["per_pod_shim_pss_bytes"], 0.0)
+
+    def test_r3_p1_6_kubectl_bin_and_node_scoped_pod_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fake_kubectl = root / "kubectl-custom"
+            fake_kubectl.write_text(
+                "#!/bin/sh\n"
+                "for arg in \"$@\"; do\n"
+                "  case \"$arg\" in\n"
+                "    version)\n"
+                "      echo '{\"serverVersion\":{\"gitVersion\":\"v1.37.3-rustkube\"}}'\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "    --field-selector=status.phase=Running,spec.nodeName=local-worker-a)\n"
+                "      echo '{\"items\":[{},{},{},{},{}]}'\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_kubectl, 0o755)
+            meta = measure.probe_kubectl_metadata(
+                kubeconfig=str(root / "kc"),
+                node_name="local-worker-a",
+                enabled=True,
+                timeout=5.0,
+                kubectl_bin=str(fake_kubectl),
+            )
+            self.assertTrue(meta["available"])
+            self.assertTrue(meta["node_scoped"])
+            self.assertEqual(meta["running_pods"], 5)
+            self.assertEqual(meta["running_pods_scope"], "node")
+            self.assertEqual(meta["server_version"], "v1.37.3-rustkube")
+
+            # Injection characters in node_name are rejected
+            bad_meta = measure.probe_kubectl_metadata(
+                kubeconfig=str(root / "kc"),
+                node_name="local-worker-a,status.phase=Failed",
+                enabled=True,
+                timeout=5.0,
+                kubectl_bin=str(fake_kubectl),
+            )
+            self.assertFalse(bad_meta["node_scoped"])
+            self.assertIsNone(bad_meta["running_pods"])
+
 
 if __name__ == "__main__":
     unittest.main()

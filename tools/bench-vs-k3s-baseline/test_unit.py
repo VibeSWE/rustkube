@@ -452,7 +452,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
-    ] + astra_r2_scenarios()
+    ] + astra_r2_scenarios() + astra_r3_scenarios()
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +638,213 @@ def astra_r2_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
             (NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[1])), rk_cluster()), "FAIL", None),
         ("r2_p1_4_k3s_two_nodes_labeled_3", lambda m: c(m, k3s_merged_with(NODE_NAMES[:2], node_count=3),
                                                        rk_cluster()), "FAIL", None),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 P1 repro fixtures & scenarios
+# ---------------------------------------------------------------------------
+
+
+def r3_shim_source_zero_shims() -> List[Dict[str, Any]]:
+    """Astra R3 P1-2 repro: zero-shim Node A claims 67 pods via pod_count_source='shim_process_count'."""
+    return r2_cli_override_pods(source="shim_process_count")
+
+
+def r3_shim_source_mismatch() -> List[Dict[str, Any]]:
+    """Node A has 10 real shims, pod_count_source='shim_process_count', but claims 67 pods."""
+    nodes = [rk_node(NODE_NAMES[0], shim_count=10, shim_pss_each=100 * KIB, pods=10),
+             rk_node(NODE_NAMES[1]), rk_node(NODE_NAMES[2])]
+    sh = nodes[0]["summary"]["shim_accounting"]
+    sh["pod_count_source"] = "shim_process_count"
+    sh["pod_count"] = 67
+    return nodes
+
+
+def r3_shim_source_zero_pods() -> List[Dict[str, Any]]:
+    """Node A claims pod_count=0 with shim_process_count=0 under pod_count_source='shim_process_count'."""
+    nodes = rk_nodes()
+    sh = nodes[0]["summary"]["shim_accounting"]
+    sh.update(pod_count=0, pod_count_source="shim_process_count",
+              per_pod_runtime_amortized_pss_bytes=None, per_pod_shim_pss_bytes=0.0)
+    return nodes
+
+
+def r3_shim_source_matching_positive() -> List[Dict[str, Any]]:
+    """Positive control: Node A has 23 shims == 23 pods with pod_count_source='shim_process_count'."""
+    nodes = [rk_node(NODE_NAMES[0], shim_count=23, shim_pss_each=100 * KIB, pods=23),
+             rk_node(NODE_NAMES[1]), rk_node(NODE_NAMES[2])]
+    nodes[0]["summary"]["shim_accounting"]["pod_count_source"] = "shim_process_count"
+    return nodes
+
+
+def r3_positive_shim_pss_zero_count() -> List[Dict[str, Any]]:
+    """Astra R3 P1-3 repro: Node A has 12 MiB shim PSS in BOTH by_role and shim_accounting, but 0 shim count."""
+    nodes = rk_nodes()
+    pss = 12 * MIB
+    mem = nodes[0]["summary"]["memory_process"]
+    mem["by_role"]["pod_shim"] = _role(0, pss, pss // 2, pss // 2, pss, pss // 2)
+    mem["total_plumbing_pss_bytes"] += pss
+    mem["total_plumbing_excl_dns_pss_bytes"] += pss
+    sh = nodes[0]["summary"]["shim_accounting"]
+    sh.update(shim_process_count=0, shim_total_pss_bytes=pss, shim_total_rss_bytes=pss,
+              per_pod_shim_pss_bytes=round(pss / 23, 2))
+    return nodes
+
+
+def r3_k3s_kubectl_scoped(node_names: List[Any], sources: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """Merged K3s baseline with explicit per-node sources and pod_count_node_names."""
+    base = k3s_cluster()
+    sh = base["summary"]["shim_accounting"]
+    sh["node_pod_count_sources"] = ["kubectl_node_scoped"] * 3 if sources is None else list(sources)
+    sh["node_pod_count_node_names"] = list(node_names)
+    return base
+
+
+def r3_live_passes_verified_node_name(mod: Any) -> Dict[str, Any]:
+    """Verify run_live_capture passes `--node-name <verified_local_host>` internally to measure.py."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        stub = root / "check_node_name.py"
+        stub.write_text(
+            "import pathlib, socket, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--node-name' not in args:\n"
+            "    sys.exit(41)\n"
+            "nn = args[args.index('--node-name') + 1]\n"
+            "if nn.strip().lower() != socket.gethostname().strip().lower():\n"
+            "    sys.exit(42)\n"
+            "out = args[args.index('-o') + 1]\n"
+            "pathlib.Path(out).write_text('{}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        ns = mod.build_parser().parse_args([
+            "--baseline-report", "b", "--bin-dir", str(root), "--kubeconfig", str(root / "kc"),
+            "--measure-py", str(stub), "--measure-arg=--no-kubectl",
+        ])
+        err = mod.run_live_capture(ns, root / "out.json")
+        return {"verdict": "PASS" if err is None else "FAIL", "errors": [] if err is None else [err]}
+
+
+def r3_live_rejects_foreign_local_node_name(mod: Any) -> Dict[str, Any]:
+    """run_live_capture refuses a local_node_name that does not match socket.gethostname()."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        stub = root / "ok_stub.py"
+        stub.write_text(
+            "import pathlib, sys\n"
+            "out = sys.argv[sys.argv.index('-o') + 1]\n"
+            "pathlib.Path(out).write_text('{}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        ns = mod.build_parser().parse_args([
+            "--baseline-report", "b", "--bin-dir", str(root), "--kubeconfig", str(root / "kc"),
+            "--measure-py", str(stub), "--measure-arg=--no-kubectl",
+        ])
+        err = mod.run_live_capture(ns, root / "out.json", local_node_name="definitely-foreign-peer-node-xyz")
+        return {"verdict": "FAIL" if err else "PASS", "errors": [err] if err else []}
+
+
+def _vn(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Direct pre-merge per-node validation result (independent of merged-report checks)."""
+    errs = mod.validate_node_reports(nodes, 1)
+    return {"verdict": "FAIL" if errs else "PASS", "errors": errs}
+
+
+def astra_r3_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def c(mod: Any, base: Any, cand: Any) -> Dict[str, Any]:
+        return mod.compare(base, cand, mod.verify_rustkube_identity(RK_VERSION))
+
+    def n(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return cli_report(mod, nodes=nodes)
+
+    pp, pss = "bench_per_pod_overhead", "bench_3node_pss_hard_gate"
+    return [
+        # --- R3 P1-1: strict http(s) + valid non-empty host on --metrics-url / --probe-url (+ local host) ---
+        ("r3_p1_1_metrics_url_data", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=data:text/plain,kubelet_running_pods%2067",)),
+         "EXIT2", None),
+        ("r3_p1_1_metrics_url_file", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=file:///etc/hosts",)), "EXIT2", None),
+        ("r3_p1_1_metrics_url_ftp", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=ftp://127.0.0.1/metrics",)), "EXIT2", None),
+        ("r3_p1_1_metrics_url_hostless", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=http:///metrics",)), "EXIT2", None),
+        ("r3_p1_1_metrics_url_remote_host", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--metrics-url=http://10.0.0.99:10250/metrics",)),
+         "EXIT2", None),
+        ("r3_p1_1_probe_url_data", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--probe-url=data:text/plain,ok",)), "EXIT2", None),
+        ("r3_p1_1_probe_url_file", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--probe-url=file:///etc/hosts",)), "EXIT2", None),
+        ("r3_p1_1_probe_url_valid_reaches_live", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--probe-url=https://127.0.0.1:6443/healthz",)), "FAIL", None),
+        # --- R3 P1-2: shim_process_count requires pod_count == shim_process_count == by_role.pod_shim.count > 0 ---
+        ("r3_p1_2_shim_source_zero_shims_67_pods", lambda m: n(m, r3_shim_source_zero_shims()), "FAIL", None),
+        ("r3_p1_2_shim_source_pod_count_mismatch", lambda m: n(m, r3_shim_source_mismatch()), "FAIL", None),
+        ("r3_p1_2_shim_source_zero_pods", lambda m: _vn(m, r3_shim_source_zero_pods()), "FAIL", None),
+        ("r3_p1_2_shim_source_matching_positive_ok", lambda m: n(m, r3_shim_source_matching_positive()),
+         "PASS", (pp, "PASS")),
+        # --- R3 P1-3: count mirrors (pod_shim + runtime_daemon) & positive shim PSS requires count > 0 ---
+        ("r3_p1_3_shim_count_disagrees_with_by_role", lambda m: n(m, r2_shim(0, "shim_process_count", 5)),
+         "FAIL", None),
+        ("r3_p1_3_runtime_count_disagrees_with_by_role", lambda m: n(m, r2_shim(
+            1, "runtime_daemon_process_count", 0)), "FAIL", None),
+        ("r3_p1_3_positive_shim_pss_zero_count", lambda m: n(m, r3_positive_shim_pss_zero_count()),
+         "FAIL", None),
+        # --- Pre-merge per-node validation checks (independent of merged-baseline R3 P1-4 checks) ---
+        ("r3_premerge_node_unknown_pod_source", lambda m: _vn(m, r2_scoped(1, None, None)), "FAIL", None),
+        ("r3_premerge_node_scoped_to_foreign", lambda m: _vn(
+            m, r2_scoped(1, "kubectl_node_scoped", "bench-node-z")), "FAIL", None),
+        ("r3_premerge_kubectl_without_name", lambda m: _vn(m, r2_scoped(0, "kubectl_node_scoped", None)),
+         "FAIL", None),
+        # --- R3 P1-4: merged K3s baseline node_pod_count_sources & node_pod_count_node_names required ---
+        ("r3_p1_4_baseline_missing_node_pod_sources", lambda m: c(
+            m, del_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources")),
+            rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_empty_node_pod_sources", lambda m: c(
+            m, set_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"), []),
+            rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_short_node_pod_sources", lambda m: c(
+            m, r3_k3s_kubectl_scoped([None, None], ["metrics_kubelet_running_pods"] * 2),
+            rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_unknown_node_pod_source", lambda m: c(
+            m, set_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"),
+                        ["metrics_kubelet_running_pods", "forged_source", "metrics_kubelet_running_pods"]),
+            rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_merged_wrong_top_source", lambda m: c(
+            m, set_path(k3s_cluster(), ("summary", "shim_accounting", "pod_count_source"),
+                        "metrics_kubelet_running_pods"), rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_missing_node_pod_names", lambda m: c(
+            m, del_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_node_names")),
+            rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_kubectl_scoped_null_name", lambda m: c(
+            m, r3_k3s_kubectl_scoped([NODE_NAMES[0], None, NODE_NAMES[2]]), rk_cluster()), "FAIL", None),
+        ("r3_p1_4_baseline_kubectl_scoped_peer_mismatch", lambda m: c(
+            m, r3_k3s_kubectl_scoped([NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[2]]), rk_cluster()),
+         "FAIL", None),
+        ("r3_p1_4_baseline_kubectl_scoped_foreign_host", lambda m: c(
+            m, r3_k3s_kubectl_scoped([NODE_NAMES[0], "foreign-node", NODE_NAMES[2]]), rk_cluster()),
+         "FAIL", None),
+        ("r3_p1_4_baseline_kubectl_scoped_valid_ok", lambda m: c(
+            m, r3_k3s_kubectl_scoped(list(NODE_NAMES)), rk_cluster()), "PASS", (pp, "PASS")),
+        ("r3_p1_4_baseline_shim_source_zero_shims", lambda m: c(
+            m, set_path(r3_k3s_kubectl_scoped([None, None, None], ["shim_process_count"] * 3),
+                        ("summary", "shim_accounting", "shim_process_count"), 0), rk_cluster()),
+         "FAIL", None),
+        # --- R3 P1-5: canonical hostname normalization (case + short vs FQDN) on BOTH sides ---
+        ("r3_p1_5_candidate_case_fqdn_collision", lambda m: c(
+            m, k3s_cluster(), merged_allow_dups(("worker-a", "WORKER-A", "worker-a.example"))),
+         "FAIL", (pss, "FAIL")),
+        ("r3_p1_5_baseline_case_fqdn_collision", lambda m: c(
+            m, k3s_merged_with(("worker-a", "WORKER-A", "worker-a.example")), rk_cluster()), "FAIL", None),
+        ("r3_p1_5_ipv4_distinct_nodes_ok", lambda m: c(
+            m, k3s_merged_with(("10.0.0.1", "10.0.0.2", "10.0.0.3")),
+            merged([rk_node(ip) for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")])),
+         "PASS", (pss, "PASS")),
+        # --- R3 P1-6: live capture passes verified local --node-name internally ---
+        ("r3_p1_6_live_passes_verified_node_name", r3_live_passes_verified_node_name, "PASS", None),
+        ("r3_p1_6_live_rejects_foreign_node_name", r3_live_rejects_foreign_local_node_name, "FAIL", None),
     ]
 
 
@@ -1177,9 +1384,9 @@ class AstraR1BlockerTests(unittest.TestCase):
         self.assertTrue(allowed <= harness, allowed - harness)
         owned = {"--merge", "--diff", "--diff-format", "--allow-duplicate-nodes", "--fail-on-budget",
                  "--allow-skips", "--target", "--node-role", "--cluster-nodes", "--pid", "--process-regex",
-                 "--cgroup-path", "--proc-root", "--cgroup-root", "--kubeconfig", "--duration", "--interval",
-                 "-o", "--output", "--samples-out", "--no-samples-file", "--compact", "-h", "--help",
-                 "--metrics-token", "--bpftool-bin"}
+                 "--cgroup-path", "--proc-root", "--cgroup-root", "--kubeconfig", "--kubectl-bin", "--duration",
+                 "--interval", "-o", "--output", "--samples-out", "--no-samples-file", "--compact", "-h",
+                 "--help", "--metrics-token", "--bpftool-bin"}
         self.assertTrue(owned <= harness, owned - harness)
         self.assertEqual(allowed & owned, set())
         parser = measure.build_arg_parser()
@@ -1198,8 +1405,9 @@ class AstraR1BlockerTests(unittest.TestCase):
                 self.assertNotIn("secret-value-123", errs[0])
 
     def test_p1_4_allowlisted_forms(self) -> None:
-        ok = ["--metrics-url=https://127.0.0.1:6443/metrics", "--metrics-token-file=/run/t", "--rate-window=2s", "--no-kubectl", "--insecure-skip-verify", "--probe-sched-yield",
-              "--metrics-url=--merge"]  # a value that merely looks like a flag stays a value (single token)
+        ok = ["--metrics-url=https://127.0.0.1:6443/metrics", "--metrics-token-file=/run/t", "--rate-window=2s",
+              "--no-kubectl", "--insecure-skip-verify", "--probe-sched-yield",
+              "--metrics-token-file=--merge"]  # a value that merely looks like a flag stays a value (single token)
         self.assertEqual(cb.validate_measure_args(ok), [])
         bad = ["--metrics-url", "--metrics-url=", "--no-kubectl=true", "--metrics-u=x", "--kube=/x", "--out=/x",
                "--clus=3", "-ox", "x.json", "", "--", "--target", "--node-role=cluster",
@@ -1352,6 +1560,355 @@ class AstraR2BlockerTests(unittest.TestCase):
         ok = run_compare(k3s_cluster(), rk_cluster())
         row = next(r for r in ok["parity"] if r["field"] == "distinct_node_identities")
         self.assertEqual((row["baseline_k3s"], row["rustkube"], row["status"]), (3, 3, "MATCH"))
+
+
+class AstraR3BlockerTests(unittest.TestCase):
+    """Targeted regression tests for all 6 Astra R3 P1 blockers."""
+
+    # --- R3 P1-1 ---------------------------------------------------------------------------
+    def test_p1_1_metrics_and_probe_urls_require_strict_http_and_local_host(self) -> None:
+        local_hn = socket.gethostname().strip()
+        ok_args = [
+            "--metrics-url=http://127.0.0.1:6443/metrics",
+            "--metrics-url=https://localhost:10250/metrics",
+            "--metrics-url=https://[::1]:6443/metrics",
+            "--probe-url=https://127.0.0.1:6443/healthz",
+            "--probe-url=https://api.cluster.local:6443/healthz",
+        ]
+        if local_hn and cb._valid_identity(local_hn):
+            ok_args.append(f"--metrics-url=https://{local_hn}:6443/metrics")
+        self.assertEqual(cb.validate_measure_args(ok_args), [])
+
+        bad_metrics = [
+            "--metrics-url=data:text/plain,kubelet_running_pods%2067",
+            "--metrics-url=DATA:text/plain,kubelet_running_pods%2067",
+            "--metrics-url=file:///tmp/fake-secret-metrics.prom",
+            "--metrics-url=ftp://127.0.0.1/metrics",
+            "--metrics-url=http:///metrics",
+            "--metrics-url=https://:6443/metrics",
+            "--metrics-url=http://10.0.0.99:10250/metrics",
+            "--metrics-url=http://peer-node-b:10250/metrics",
+            "--metrics-url=http://127.0.0.1@evil.example/metrics",
+            "--metrics-url=http://localhost.evil.example/metrics",
+            "--metrics-url=--merge",
+            "--probe-url=data:text/plain,ok",
+            "--probe-url=file:///etc/hosts",
+            "--probe-url=ftp://127.0.0.1/healthz",
+            "--probe-url=http:///healthz",
+        ]
+        for tok in bad_metrics:
+            errs = cb.validate_measure_args([tok])
+            self.assertEqual(len(errs), 1, tok)
+            self.assertNotIn("kubelet_running_pods", errs[0])
+            self.assertNotIn("fake-secret-metrics", errs[0])
+            self.assertNotIn("evil.example", errs[0])
+
+    # --- R3 P1-2 ---------------------------------------------------------------------------
+    def test_p1_2_shim_process_count_source_requires_matching_positive_shims(self) -> None:
+        # Zero-shim Node A claiming 67 pods via pod_count_source='shim_process_count' -> FAIL
+        forged = r3_shim_source_zero_shims()
+        errs = cb.validate_node_reports(forged, 1)
+        self.assertTrue(any("shim_process_count" in e and "#0" in e for e in errs), errs)
+        self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
+
+        # 10 real shims claiming 67 pods -> FAIL
+        mismatch = r3_shim_source_mismatch()
+        errs = cb.validate_node_reports(mismatch, 1)
+        self.assertTrue(any("shim_process_count" in e and "#0" in e for e in errs), errs)
+        self.assertEqual(cli_report(cb, nodes=mismatch)["verdict"], "FAIL")
+
+        # 0 pods with 0 shims under shim_process_count -> FAIL
+        zero_pods = r3_shim_source_zero_pods()
+        errs = cb.validate_node_reports(zero_pods, 1)
+        self.assertTrue(any("shim_process_count" in e and "#0" in e for e in errs), errs)
+
+        # Positive control: 23 shims == 23 pods -> PASS
+        good = r3_shim_source_matching_positive()
+        self.assertEqual(cb.validate_node_reports(good, 1), [])
+        self.assertEqual(cli_report(cb, nodes=good)["verdict"], "PASS")
+
+    # --- R3 P1-3 ---------------------------------------------------------------------------
+    def test_p1_3_count_mirrors_and_positive_shim_pss_preservation(self) -> None:
+        # shim_process_count != by_role.pod_shim.count -> FAIL
+        errs = cb.validate_node_reports(r2_shim(0, "shim_process_count", 5), 1)
+        self.assertTrue(any("shim_process_count disagrees with by_role.pod_shim.count" in e for e in errs), errs)
+
+        # runtime_daemon_process_count != by_role.runtime_daemon.count -> FAIL
+        errs = cb.validate_node_reports(r2_shim(1, "runtime_daemon_process_count", 0), 1)
+        self.assertTrue(
+            any("runtime_daemon_process_count disagrees with by_role.runtime_daemon.count" in e for e in errs),
+            errs,
+        )
+
+        # Positive shim PSS with shim_process_count == 0 (even when by_role.pod_shim.count == 0):
+        # 1) compare_baseline rejects it; 2) measure.merge_node_reports preserves positive shim PSS!
+        forged = r3_positive_shim_pss_zero_count()
+        errs = cb.validate_node_reports(forged, 1)
+        self.assertTrue(any("positive shim PSS/RSS requires shim_process_count > 0" in e for e in errs), errs)
+        self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
+
+        merged_forged = merged(copy.deepcopy(forged))
+        msh = merged_forged["summary"]["shim_accounting"]
+        self.assertEqual(msh["model"], "per_pod_shim")
+        self.assertAlmostEqual(msh["per_pod_shim_pss_bytes"], round(12 * MIB / 69, 2), places=2)
+
+    # --- R3 P1-4 ---------------------------------------------------------------------------
+    def test_p1_4_merged_baseline_requires_pod_sources_and_valid_node_names(self) -> None:
+        # Missing node_pod_count_sources (older merge) -> FAIL
+        old_base = del_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"))
+        rep = run_compare(old_base, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("node_pod_count_sources missing/empty" in e for e in rep["errors"]), rep["errors"])
+
+        # Wrong length (2 instead of 3) -> FAIL
+        short_base = set_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"),
+                              ["metrics_kubelet_running_pods"] * 2)
+        self.assertEqual(run_compare(short_base, rk_cluster())["verdict"], "FAIL")
+
+        # Unknown / non-measured source -> FAIL
+        unk_base = set_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"),
+                            ["metrics_kubelet_running_pods", None, "metrics_kubelet_running_pods"])
+        self.assertEqual(run_compare(unk_base, rk_cluster())["verdict"], "FAIL")
+
+        # Missing node_pod_count_node_names -> FAIL
+        no_names = del_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_node_names"))
+        self.assertEqual(run_compare(no_names, rk_cluster())["verdict"], "FAIL")
+
+        # kubectl_node_scoped with None entry or mismatched peer host -> FAIL
+        for bad_names in ([NODE_NAMES[0], None, NODE_NAMES[2]],
+                          [NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[2]],
+                          [NODE_NAMES[0], "foreign-node", NODE_NAMES[2]]):
+            rep = run_compare(r3_k3s_kubectl_scoped(bad_names), rk_cluster())
+            self.assertEqual(rep["verdict"], "FAIL", bad_names)
+            self.assertNotIn("foreign-node", json.dumps(rep))
+
+        # Valid 3 distinct kubectl_node_scoped entries matching each baseline host (case/FQDN allowed) -> PASS
+        good_base = r3_k3s_kubectl_scoped([NODE_NAMES[0].upper(), f"{NODE_NAMES[1]}.corp.local", NODE_NAMES[2]])
+        rep = run_compare(good_base, rk_cluster())
+        self.assertEqual(rep["verdict"], "PASS", rep["errors"])
+
+    # --- R3 P1-5 ---------------------------------------------------------------------------
+    def test_p1_5_canonical_hostname_distinctness_on_candidate_and_baseline(self) -> None:
+        colliding = ("worker-a", "WORKER-A", "worker-a.example")
+        # Candidate collision
+        cand = merged_allow_dups(colliding)
+        self.assertEqual(cb.distinct_node_identities(cand), (1, "merged_nodes contains duplicate node identities"))
+        rep = run_compare(k3s_cluster(), cand)
+        self.assertEqual(rep["verdict"], "FAIL")
+        g = gate(rep, "bench_3node_pss_hard_gate")
+        self.assertEqual((g["status"], g["counts_for_gate"]), ("FAIL", False))
+
+        # K3s baseline collision
+        base = k3s_merged_with(colliding)
+        self.assertEqual(cb.distinct_node_identities(base), (1, "merged_nodes contains duplicate node identities"))
+        rep = run_compare(base, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        row = next(r for r in rep["parity"] if r["field"] == "distinct_node_identities")
+        self.assertEqual((row["baseline_k3s"], row["rustkube"], row["status"]), (1, 3, "MISMATCH_FATAL"))
+
+        # Per-node candidate collision (validate_node_reports)
+        errs = cb.validate_node_reports([rk_node("worker-a"), rk_node("WORKER-A"), rk_node("worker-c")], 1)
+        self.assertTrue(any("duplicate node identity" in e for e in errs), errs)
+
+        # Positive control: distinct IPv4 hostnames are NOT collapsed
+        ips = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+        self.assertEqual(cb.distinct_node_identities(k3s_merged_with(ips)), (3, None))
+        self.assertEqual(run_compare(k3s_merged_with(ips), merged([rk_node(ip) for ip in ips]))["verdict"], "PASS")
+
+    # --- R3 P1-6 ---------------------------------------------------------------------------
+    def test_p1_6_resolve_local_node_name_and_live_capture_zero_shim_omitted_metric(self) -> None:
+        sys.path.insert(0, str(HARNESS_DIR))
+        try:
+            import test_measure as tm  # noqa: WPS433
+        finally:
+            sys.path.remove(str(HARNESS_DIR))
+
+        # Build a mock /metrics server that serves API/etcd histograms ONLY (OMITS kubelet_running_pods!)
+        import http.server
+        import threading
+
+        scrapes = [0]
+
+        class _NoPodMetricsHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                n = scrapes[0]
+                scrapes[0] += 1
+                body = (
+                    f'apiserver_request_duration_seconds_bucket{{verb="POST",resource="pods",le="0.005"}} {100 + n * 16}\n'
+                    f'apiserver_request_duration_seconds_bucket{{verb="POST",resource="pods",le="0.01"}} {115 + n * 19}\n'
+                    f'apiserver_request_duration_seconds_bucket{{verb="POST",resource="pods",le="0.025"}} {120 + n * 20}\n'
+                    f'apiserver_request_duration_seconds_bucket{{verb="POST",resource="pods",le="+Inf"}} {120 + n * 20}\n'
+                    f'apiserver_request_duration_seconds_bucket{{verb="GET",resource="pods",le="0.005"}} {300 + n * 30}\n'
+                    f'apiserver_request_duration_seconds_bucket{{verb="GET",resource="pods",le="+Inf"}} {300 + n * 30}\n'
+                    f'apiserver_request_total{{verb="POST",code="201"}} {120 + n * 20}\n'
+                    f'apiserver_request_total{{verb="POST",code="500"}} 0\n'
+                    f'etcd_request_duration_seconds_bucket{{operation="put",le="0.002"}} {90 + n * 17}\n'
+                    f'etcd_request_duration_seconds_bucket{{operation="put",le="0.005"}} {115 + n * 19}\n'
+                    f'etcd_request_duration_seconds_bucket{{operation="put",le="0.01"}} {120 + n * 20}\n'
+                    f'etcd_request_duration_seconds_bucket{{operation="put",le="+Inf"}} {120 + n * 20}\n'
+                    f'rk_alloc_bytes_total {10_000_000 + n * 2048}\n'
+                    f'rustkube_build_info{{git_version="v1.37.3-rustkube"}} 1\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoPodMetricsHandler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                local_host = socket.gethostname().strip()
+                k8s_local_node = cb._canonical_host_key(local_host)
+                peer_b = "peer-rk-node-b"
+                peer_c = "peer-rk-node-c"
+
+                # Fake /proc & /sys/fs/cgroup for a ZERO-SHIM RustKube node (0 pod shims!)
+                proc_dir, cg_dir = root / "proc", root / "cg"
+                proc_dir.mkdir()
+                cg_dir.mkdir()
+                (proc_dir / "meminfo").write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+                tm._write_fake_proc_entry(
+                    proc_dir, 300, "rustkube-server", ["/usr/bin/rustkube-server-single", "--config", "x"],
+                    pss_kib=24_576, pss_anon_kib=17_408, pss_file_kib=7_168, rss_kib=25_600,
+                    priv_dirty_kib=17_000, cgroup_rel="/system.slice/rustkube.service",
+                )
+                tm._write_fake_proc_entry(
+                    proc_dir, 302, "rustkube-rt", ["/usr/bin/rustkube-rt"],
+                    pss_kib=2_048, pss_anon_kib=1_024, pss_file_kib=1_024, rss_kib=2_048,
+                    priv_dirty_kib=1_024, cgroup_rel="/system.slice/rustkube.service",
+                )
+                tm._write_fake_cgroup(
+                    cg_dir, "/system.slice/rustkube.service",
+                    current=28 * MIB, anon=20 * MIB, file_b=8 * MIB, shmem=0,
+                    slab_unreclaimable=MIB, sock=64 * KIB, pagetables=128 * KIB,
+                )
+
+                # Shipped binary stub
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                server = bin_dir / "rustkube-server-single"
+                server.write_text("#!/bin/sh\necho 'rustkube-server-single 0.1.0 (release)'\n", encoding="utf-8")
+                server.chmod(0o755)
+
+                # Stub kubectl: returns RK_VERSION, 3 nodes (with k8s_local_node), and 23 pods ONLY when
+                # node-scoped to k8s_local_node!
+                kubectl = root / "kubectl-live"
+                nodes_doc = json.dumps({"items": [
+                    {"metadata": {"name": peer_b}},
+                    {"metadata": {"name": k8s_local_node}},
+                    {"metadata": {"name": peer_c}},
+                ]})
+                pods_doc = json.dumps({"items": [{} for _ in range(23)]})
+                kubectl.write_text(
+                    "#!/bin/sh\n"
+                    "case \" $* \" in\n"
+                    "  *' version '*)\n"
+                    f"    printf '%s\\n' '{json.dumps(RK_VERSION)}'\n"
+                    "    exit 0\n"
+                    "    ;;\n"
+                    "  *' get nodes '*)\n"
+                    f"    printf '%s\\n' '{nodes_doc}'\n"
+                    "    exit 0\n"
+                    "    ;;\n"
+                    f"  *' --field-selector=status.phase=Running,spec.nodeName={k8s_local_node} '*)\n"
+                    f"    printf '%s\\n' '{pods_doc}'\n"
+                    "    exit 0\n"
+                    "    ;;\n"
+                    "esac\n"
+                    "exit 1\n",
+                    encoding="utf-8",
+                )
+                kubectl.chmod(0o755)
+
+                # Verify resolve_local_node_name picks k8s_local_node and NEVER picks a peer
+                kubeconfig = root / "kubeconfig"
+                kubeconfig.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+                self.assertEqual(
+                    cb.resolve_local_node_name(str(kubectl), str(kubeconfig), local_hostname=local_host),
+                    k8s_local_node,
+                )
+                self.assertEqual(
+                    cb.resolve_local_node_name(str(kubectl), str(kubeconfig), local_hostname="unrelated-local-host"),
+                    "unrelated-local-host",
+                )
+
+                # Thin wrapper that invokes REAL measure.py against our fake /proc and /sys/fs/cgroup
+                measure_wrap = root / "measure_wrap.py"
+                measure_wrap.write_text(
+                    "import importlib.util, sys\n"
+                    f"spec = importlib.util.spec_from_file_location('rk_m', {str(HARNESS_DIR / 'measure.py')!r})\n"
+                    "mod = importlib.util.module_from_spec(spec)\n"
+                    "sys.modules['rk_m'] = mod\n"
+                    "spec.loader.exec_module(mod)\n"
+                    f"extra = ['--proc-root', {str(proc_dir)!r}, '--cgroup-root', {str(cg_dir)!r}, "
+                    "'--bpftool-bin', 'nonexistent-bpftool']\n"
+                    "sys.exit(mod.main(extra + sys.argv[1:]))\n",
+                    encoding="utf-8",
+                )
+
+                base_path = root / "k3s.json"
+                base_path.write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+                peer_b_path = root / "peer-b.json"
+                peer_c_path = root / "peer-c.json"
+                peer_b_path.write_text(json.dumps(rk_node(peer_b)), encoding="utf-8")
+                peer_c_path.write_text(json.dumps(rk_node(peer_c)), encoding="utf-8")
+                out_path = root / "cmp-live.json"
+
+                # Full live-mode run: zero-shim node + omitted kubelet_running_pods succeeds via node-scoped kubectl!
+                rc = cb.main([
+                    "--baseline-report", str(base_path),
+                    "--bin-dir", str(bin_dir),
+                    "--kubeconfig", str(kubeconfig),
+                    "--kubectl", str(kubectl),
+                    "--measure-py", str(measure_wrap),
+                    "--rustkube-node-report", str(peer_b_path),
+                    "--rustkube-node-report", str(peer_c_path),
+                    f"--measure-arg=--metrics-url=http://127.0.0.1:{port}/metrics",
+                    "--measure-arg=--rate-window=0.1s",
+                    "--report-out", str(out_path),
+                    "--quiet",
+                ])
+                text = out_path.read_text(encoding="utf-8")
+                rep = json.loads(text)
+                self.assertEqual(
+                    (rc, rep["verdict"], rep["mode"]),
+                    (0, "PASS", "live"),
+                    (rep["errors"], rep["summary"]),
+                )
+                self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["PASS"] * 3)
+                pp_gate = gate(rep, "bench_per_pod_overhead")
+                self.assertEqual(pp_gate["components"]["pod_count"], 69)
+                self.assertEqual(pp_gate["components"]["per_pod_shim_pss_bytes"], 0.0)
+                self.assertEqual(rep["rustkube"]["distinct_node_identities"], 3)
+                if len(local_host) >= 4:
+                    self.assertNotIn(local_host, text)
+                if len(k8s_local_node) >= 4:
+                    self.assertNotIn(k8s_local_node, text)
+
+                # Caller-supplied --measure-arg=--node-name is STILL rejected with exit 2!
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        cb.main([
+                            "--baseline-report", str(base_path),
+                            "--bin-dir", str(bin_dir),
+                            "--kubeconfig", str(kubeconfig),
+                            "--kubectl", str(kubectl),
+                            "--measure-py", str(measure_wrap),
+                            f"--measure-arg=--node-name={k8s_local_node}",
+                            "--quiet",
+                        ])
+                self.assertEqual(cm.exception.code, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class CliTests(unittest.TestCase):
@@ -1512,11 +2069,14 @@ class CliTests(unittest.TestCase):
         ran = pathlib.Path(fx["marker"]).read_text(encoding="utf-8").split(" ")
         self.assertIn(secret, ran)
         self.assertEqual(ran[ran.index("--target") + 1], "rustkube")
+        self.assertIn("--node-name", ran)
+        self.assertEqual(ran[ran.index("--node-name") + 1], socket.gethostname().strip())
         # Astra R1 P1-1: a single-node capture is never labeled as a 3-node cluster.
         self.assertNotIn("--cluster-nodes", ran)
         self.assertNotIn("--node-role", ran)
         # Harness-owned flags come after every forwarded tuning token.
         self.assertLess(ran.index(secret), ran.index("--target"))
+        self.assertLess(ran.index(secret), ran.index("--node-name"))
         text = (self.root / "out.json").read_text(encoding="utf-8")
         self.assertNotIn("token-value-xyz", text)
         self.assertNotIn(fx["kubeconfig"], text)
@@ -1702,14 +2262,19 @@ MUTATIONS: List[Tuple[str, str, str]] = [
      "bad = [i for i, s in enumerate(per_node) if s == CLI_OVERRIDE_POD_SOURCE]", "bad = []"),
     ("R2 P1-1 node pod source allowlist dropped", "    if src not in NODE_POD_SOURCES:\n", "    if False:\n"),
     ("R2 P1-1 node-scoped name unchecked",
-     "        if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):",
-     "        if False:"),
+     "        if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):\n"
+     "            errors.append(f\"{role}: pod count scoped to a different node",
+     "        if False:\n"
+     "            errors.append(f\"{role}: pod count scoped to a different node"),
     ("R2 P1-1 node-name match always true",
-     "    return a == b or a == b.split(\".\", 1)[0] or b == a.split(\".\", 1)[0]", "    return True"),
+     "    return a == b.split(\".\", 1)[0] or b == a.split(\".\", 1)[0]", "    return True"),
     ("R2 P1-1 kubectl-scoped without name accepted",
      "    if src in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:", "    if False:"),
     ("R2 P1-1 scope provenance optional", "    if \"pod_count_node_name\" not in shim:\n", "    if False:\n"),
-    ("R2 P1-1 duplicate pod scope accepted", "            if scope in scopes:\n", "            if False:\n"),
+    # (R2 "duplicate pod scope accepted" on `scopes` in validate_node_reports is now an equivalent
+    # mutant: R3 P1-5 upgrades `seen` in validate_node_reports to `_canonical_host_key(hn)`, which
+    # already catches every short-label/case collision; `scopes` remains as defense-in-depth and is
+    # directly asserted in AstraR2BlockerTests.test_p1_1_peer_node_scope_never_double_counted.)
     # Astra R2 P1-2: raw per-node shim/runtime/pod-count inputs.
     ("R2 P1-2 raw counts unchecked",
      "        _v, problem = count_at(shim, (field,))\n        if problem is not None:",
@@ -1738,6 +2303,60 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("R2 P1-4 identity topology not fatal",
      "f\"requires {EXPECTED_NODE_COUNT} corroborated distinct nodes on both sides\", hard=True)",
      "f\"requires {EXPECTED_NODE_COUNT} corroborated distinct nodes on both sides\", hard=False)"),
+    # Astra R3 P1-1: strict http(s) + valid host on URL flags + local host on --metrics-url.
+    ("R3 P1-1 URL flag validation dropped", "            elif name in MEASURE_ARG_URL_FLAGS:\n", "            elif False:\n"),
+    ("R3 P1-1 --probe-url excluded from URL validation",
+     "MEASURE_ARG_URL_FLAGS = frozenset({\"--metrics-url\", \"--probe-url\"})",
+     "MEASURE_ARG_URL_FLAGS = frozenset({\"--metrics-url\"})"),
+    ("R3 P1-1 local host check dropped for --metrics-url",
+     "                elif name in MEASURE_ARG_LOCAL_URL_FLAGS:\n", "                elif False:\n"),
+    ("R3 P1-1 _is_local_metrics_host always true", "    return h in _local_host_identities()", "    return True"),
+    # Astra R3 P1-2: shim_process_count requires pod_count == shim_process_count == by_role.pod_shim.count > 0.
+    ("R3 P1-2 shim_process_count check dropped", "    elif src == SHIM_PROCESS_COUNT_POD_SOURCE:\n", "    elif False:\n"),
+    ("R3 P1-2 shim_process_count pod==shim dropped", "            or pods != shim_cnt\n", "            or False\n"),
+    ("R3 P1-2 shim_process_count zero pods/shims accepted",
+     "            or not pods\n            or not shim_cnt\n            or not role_shim_cnt\n",
+     "            or False\n"),
+    # Astra R3 P1-3: count mirrors + positive shim PSS requires shim_process_count > 0.
+    ("R3 P1-3 count mirrors dropped", "    for field, brole, bfield in SHIM_COUNT_MIRRORS:\n",
+     "    for field, brole, bfield in ():\n"),
+    ("R3 P1-3 shim count mirror dropped", "    (\"shim_process_count\", \"pod_shim\", \"count\"),\n", ""),
+    ("R3 P1-3 runtime count mirror dropped", "    (\"runtime_daemon_process_count\", \"runtime_daemon\", \"count\"),\n", ""),
+    ("R3 P1-3 positive shim PSS with zero count accepted",
+     "    if shim_cnt_p is None and not shim_cnt and (\n", "    if False and (\n"),
+    # Astra R3 P1-4: merged baseline node_pod_count_sources & node_pod_count_node_names provenance.
+    ("R3 P1-4 missing node_pod_count_sources accepted",
+     "        if not isinstance(per_node, list) or not per_node:\n", "        if False:\n"),
+    ("R3 P1-4 wrong length node_pod_count_sources accepted",
+     "        if len(per_node) != EXPECTED_NODE_COUNT or (\n", "        if False and (\n"),
+    ("R3 P1-4 non-measured node_pod_count_source accepted",
+     "        bad_src = [i for i, s in enumerate(per_node) if s != CLI_OVERRIDE_POD_SOURCE and s not in NODE_POD_SOURCES]",
+     "        bad_src = []"),
+    ("R3 P1-4 merged wrong top pod_count_source accepted",
+     "            if src != CLI_OVERRIDE_POD_SOURCE:\n                errors.append(f\"{role}: merged report has",
+     "            if False:\n                errors.append(f\"{role}: merged report has"),
+    ("R3 P1-4 missing node_pod_count_node_names accepted",
+     "        if not isinstance(per_names, list) or len(per_names) != len(per_node):\n", "        if False:\n"),
+    ("R3 P1-4 merged kubectl_node_scoped null name accepted",
+     "            if s in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:\n", "            if False:\n"),
+    ("R3 P1-4 merged node_pod_count_node_names mismatch accepted",
+     "                if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):\n"
+     "                    errors.append(f\"{role}: merged node #{i}",
+     "                if False:\n"
+     "                    errors.append(f\"{role}: merged node #{i}"),
+    ("R3 P1-4 merged shim_process_count zero shims accepted",
+     "        if SHIM_PROCESS_COUNT_POD_SOURCE in per_node:\n", "        if False:\n"),
+    # Astra R3 P1-5: canonical hostname normalization on BOTH candidate and baseline.
+    ("R3 P1-5 canonical normalization dropped in distinct_node_identities",
+     "    distinct = len({_canonical_host_key(n) for n in names})", "    distinct = len(set(names))"),
+    ("R3 P1-5 IPv4 collapsed in _canonical_host_key",
+     "    if _is_ip_literal(k):\n        return k", "    if False:\n        return k"),
+    # Astra R3 P1-6: live capture passes verified local --node-name internally.
+    ("R3 P1-6 live capture omits --node-name",
+     "        \"--node-name\", verified_node_name,\n", ""),
+    ("R3 P1-6 live capture accepts foreign local_node_name",
+     "        if not _valid_identity(local_node_name) or not _valid_identity(os_host) or not _same_node(\n",
+     "        if False and (\n"),
 ]
 
 

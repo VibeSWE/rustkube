@@ -189,6 +189,34 @@ def _is_sensitive_query_key(key: str) -> bool:
     return any(kl.endswith(sfx) for sfx in _SENSITIVE_QUERY_SUFFIXES)
 
 
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def validate_http_url(url: Optional[str]) -> Optional[str]:
+    """Require strict http:// or https:// URL with a valid non-empty host. Returns error or None."""
+    if not isinstance(url, str) or not url:
+        return "empty URL"
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return "URL contains whitespace or control characters"
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "malformed URL"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        return f"unsupported scheme {scheme!r} (only http:// and https:// are allowed)"
+    host = parts.hostname
+    if not host or not host.strip("."):
+        return "URL is missing a valid host"
+    try:
+        port = parts.port
+    except ValueError:
+        return "URL has an invalid port"
+    if port is not None and not (1 <= port <= 65535):
+        return "URL port out of range"
+    return None
+
+
 def sanitize_url(url: Optional[str]) -> Optional[str]:
     """Strip user:pass@ userinfo and redact sensitive query credentials from a URL."""
     if url is None:
@@ -1535,6 +1563,7 @@ def probe_kubectl_metadata(
     node_name: Optional[str] = None,
     enabled: bool = True,
     timeout: float = 4.0,
+    kubectl_bin: str = "kubectl",
 ) -> Dict[str, Any]:
     """Read-only kubectl probe for server version & running pod count (never mutates)."""
     if not enabled:
@@ -1546,11 +1575,11 @@ def probe_kubectl_metadata(
             "running_pods_scope": None,
             "node_scoped": bool(node_name),
         }
-    exe = shutil.which("kubectl")
+    exe = shutil.which(kubectl_bin)
     if not exe:
         return {
             "available": False,
-            "reason": "kubectl not found in PATH",
+            "reason": f"{kubectl_bin} not found in PATH",
             "server_version": None,
             "running_pods": None,
             "running_pods_scope": None,
@@ -1582,29 +1611,35 @@ def probe_kubectl_metadata(
         reasons.append(f"kubectl_version_error:{type(exc).__name__}")
 
     field_sel = "status.phase=Running"
+    clean_node_name: Optional[str] = None
     if node_name:
-        field_sel += f",spec.nodeName={node_name}"
-    try:
-        pres = subprocess.run(
-            base_cmd + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if pres.returncode == 0 and pres.stdout.strip():
-            pdoc = json.loads(pres.stdout)
-            items = pdoc.get("items")
-            if isinstance(items, list):
-                running_pods = len(items)
+        if any(ch.isspace() or ch in ",=" or ord(ch) < 32 for ch in node_name):
+            reasons.append("invalid_node_name")
         else:
-            reasons.append("kubectl_get_pods_failed")
-    except Exception as exc:
-        reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
+            clean_node_name = node_name
+            field_sel += f",spec.nodeName={clean_node_name}"
+    if not node_name or clean_node_name is not None:
+        try:
+            pres = subprocess.run(
+                base_cmd + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if pres.returncode == 0 and pres.stdout.strip():
+                pdoc = json.loads(pres.stdout)
+                items = pdoc.get("items")
+                if isinstance(items, list):
+                    running_pods = len(items)
+            else:
+                reasons.append("kubectl_get_pods_failed")
+        except Exception as exc:
+            reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
 
     avail = server_version is not None or running_pods is not None
     scope = (
-        ("node" if node_name else "cluster")
+        ("node" if clean_node_name else "cluster")
         if running_pods is not None
         else None
     )
@@ -1614,7 +1649,7 @@ def probe_kubectl_metadata(
         "server_version": server_version,
         "running_pods": running_pods,
         "running_pods_scope": scope,
-        "node_scoped": bool(node_name),
+        "node_scoped": bool(clean_node_name),
     }
 
 
@@ -1709,6 +1744,20 @@ def scrape_metrics_endpoints(
         occ = seen_clean_counts.get(clean_url, 0)
         seen_clean_counts[clean_url] = occ + 1
         source_key = clean_url if occ == 0 else f"{clean_url}#{occ}"
+        uerr = validate_http_url(url)
+        if uerr is not None:
+            statuses.append(
+                {
+                    "url": clean_url,
+                    "source_key": source_key,
+                    "ok": False,
+                    "status": None,
+                    "scrape_ms": 0.0,
+                    "metric_families": 0,
+                    "error": f"invalid_url:{uerr}",
+                }
+            )
+            continue
         t0 = time.monotonic()
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
@@ -1768,6 +1817,18 @@ def run_synthetic_probe(
             "errors": 0,
         }
     clean_url = sanitize_url(url)
+    uerr = validate_http_url(url)
+    if uerr is not None:
+        return {
+            "available": False,
+            "reason": f"invalid_url:{uerr}",
+            "url": clean_url,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "samples": 0,
+            "errors": max(1, count),
+        }
     try:
         ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
     except Exception as exc:
@@ -1965,7 +2026,7 @@ def _source_url_host(source: str) -> Optional[str]:
         parts = urllib.parse.urlsplit(base)
     except ValueError:
         return None
-    if parts.scheme and parts.hostname:
+    if (parts.scheme or "").lower() in ALLOWED_URL_SCHEMES and parts.hostname and parts.hostname.strip("."):
         return parts.hostname.lower()
     return None
 
@@ -2018,7 +2079,9 @@ def _extract_local_running_pods(
             if not _is_local_host(lbl, effective_local):
                 continue
             src_host = _source_url_host(s.source)
-            if lbl in _LOOPBACK_HOSTS and src_host is not None and not _is_local_host(src_host, effective_local):
+            if src_host is None:
+                continue
+            if lbl in _LOOPBACK_HOSTS and not _is_local_host(src_host, effective_local):
                 continue
             matched.append(s)
             matched_nodes.add(lbl)
@@ -2046,7 +2109,9 @@ def _extract_local_running_pods(
 
     only_src = next(iter(by_source))
     src_host = _source_url_host(only_src)
-    if src_host is not None and not _is_local_host(src_host, effective_local):
+    if src_host is None:
+        return None, "unverified_metrics_endpoint"
+    if not _is_local_host(src_host, effective_local):
         return None, "remote_metrics_endpoint"
     return sum(s.value for s in by_source[only_src]), None
 
@@ -2385,7 +2450,13 @@ def compute_shim_accounting(
         pod_count = shim_count
         pod_source = "shim_process_count"
 
-    model = "zero_shim" if (detected_target == "rustkube" and shim_count == 0) else "per_pod_shim"
+    shim_pss = shim["pss_bytes"]
+    shim_rss = shim["rss_bytes"]
+    model = (
+        "zero_shim"
+        if (detected_target == "rustkube" and shim_count == 0 and shim_pss == 0 and shim_rss == 0)
+        else "per_pod_shim"
+    )
 
     per_pod_shim_pss: Optional[float]
     per_pod_shim_rss: Optional[float]
@@ -2393,14 +2464,14 @@ def compute_shim_accounting(
         per_pod_shim_pss = 0.0
         per_pod_shim_rss = 0.0
     elif pod_count and pod_count > 0:
-        per_pod_shim_pss = round(shim["pss_bytes"] / pod_count, 2)
-        per_pod_shim_rss = round(shim["rss_bytes"] / pod_count, 2)
+        per_pod_shim_pss = round(shim_pss / pod_count, 2)
+        per_pod_shim_rss = round(shim_rss / pod_count, 2)
     elif shim_count > 0:
-        per_pod_shim_pss = round(shim["pss_bytes"] / shim_count, 2)
-        per_pod_shim_rss = round(shim["rss_bytes"] / shim_count, 2)
+        per_pod_shim_pss = round(shim_pss / shim_count, 2)
+        per_pod_shim_rss = round(shim_rss / shim_count, 2)
     else:
-        per_pod_shim_pss = 0.0 if detected_target == "rustkube" else None
-        per_pod_shim_rss = 0.0 if detected_target == "rustkube" else None
+        per_pod_shim_pss = 0.0 if (detected_target == "rustkube" and shim_pss == 0) else None
+        per_pod_shim_rss = 0.0 if (detected_target == "rustkube" and shim_rss == 0) else None
 
     per_pod_rt_amortized = (
         round(rt["pss_bytes"] / pod_count, 2) if (pod_count and pod_count > 0) else None
@@ -3898,6 +3969,7 @@ class HarnessRunner:
                 node_name=self.args.node_name,
                 enabled=not self.args.no_kubectl,
                 timeout=self.args.probe_timeout,
+                kubectl_bin=getattr(self.args, "kubectl_bin", "kubectl"),
             )
 
             started_wall = utc_now_iso()
@@ -5015,7 +5087,11 @@ def merge_node_reports(
     rt_rss = sum(r["summary"]["shim_accounting"]["runtime_daemon_rss_bytes"] for r in reports)
     detected_targets = {r["target"]["detected"] for r in reports}
     detected = next(iter(detected_targets)) if len(detected_targets) == 1 else "mixed"
-    model = "zero_shim" if (detected == "rustkube" and shim_count == 0) else "per_pod_shim"
+    model = (
+        "zero_shim"
+        if (detected == "rustkube" and shim_count == 0 and shim_pss == 0 and shim_rss == 0)
+        else "per_pod_shim"
+    )
 
     shim_acc = {
         "model": model,
@@ -5033,10 +5109,10 @@ def merge_node_reports(
             r["summary"]["shim_accounting"].get("shim_total_private_dirty_bytes") or 0 for r in reports
         ),
         "per_pod_shim_pss_bytes": 0.0
-        if model == "zero_shim"
+        if (model == "zero_shim" and shim_pss == 0)
         else (round(shim_pss / pod_count, 2) if pod_count else None),
         "per_pod_shim_rss_bytes": 0.0
-        if model == "zero_shim"
+        if (model == "zero_shim" and shim_rss == 0)
         else (round(shim_rss / pod_count, 2) if pod_count else None),
         "runtime_daemon_process_count": sum(
             r["summary"]["shim_accounting"]["runtime_daemon_process_count"] for r in reports
@@ -5644,6 +5720,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit running pod count override for per-pod shim accounting.",
     )
     probes.add_argument("--kubeconfig", help="Optional kubeconfig path for read-only kubectl metadata.")
+    probes.add_argument(
+        "--kubectl-bin",
+        default="kubectl",
+        help="kubectl executable name or path (default: kubectl).",
+    )
     probes.add_argument("--node-name", help="Filter kubectl pod count to a specific Kubernetes node name.")
     probes.add_argument(
         "--no-kubectl",
@@ -5709,6 +5790,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     args.pretty = not args.compact
+
+    for u in args.metrics_url or []:
+        uerr = validate_http_url(u)
+        if uerr is not None:
+            parser.error(f"--metrics-url invalid: {uerr}")
+    if args.probe_url:
+        uerr = validate_http_url(args.probe_url)
+        if uerr is not None:
+            parser.error(f"--probe-url invalid: {uerr}")
 
     # Mode 1: --diff
     if args.diff:
