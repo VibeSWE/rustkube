@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import dataclasses
 import datetime
 import gzip
@@ -65,14 +66,16 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 HERE = pathlib.Path(__file__).resolve().parent
 VERSIONS_PATH = HERE / "versions.json"
@@ -83,7 +86,18 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
 EXIT_REFUSED = 3
-VERDICT_EXIT = {"pass": EXIT_PASS, "fail": EXIT_FAIL, "error": EXIT_ERROR, "refused": EXIT_REFUSED}
+VERDICT_PASS = "pass"
+VERDICT_PREP_PASS = "prep-pass"
+PREP_MISSING_CRITERIA = ("k3s-metrics-comparison", "24h-relist-observation")
+VERDICT_EXIT = {
+    VERDICT_PASS: EXIT_PASS,
+    VERDICT_PREP_PASS: EXIT_PASS,
+    "fail": EXIT_FAIL,
+    "error": EXIT_ERROR,
+    "refused": EXIT_REFUSED,
+}
+RUN_LABEL_KEY = "rustkube.io/gate-run"
+CLEAN_SIGTERM_RCS = (0, -int(signal.SIGTERM), 128 + int(signal.SIGTERM))
 
 WORKDIR_PREFIX = "rk-ksm-"
 SERVER_BIN = "rustkube-server-single"
@@ -163,6 +177,18 @@ class TargetRefusedError(GateError):
 
 class ExpositionError(ValueError):
     """Malformed Prometheus text exposition."""
+
+
+class InterruptedBySignal(BaseException):
+    """Process received SIGTERM/SIGINT; routes cancellation through teardown."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        try:
+            self.signame = signal.Signals(signum).name
+        except ValueError:
+            self.signame = f"SIG{signum}"
+        super().__init__(f"interrupted by {self.signame} ({signum})")
 
 
 def check(condition: bool, message: str) -> None:
@@ -453,14 +479,27 @@ def build_info_version(expo: Exposition) -> str | None:
     return None
 
 
-def scan_ksm_log(text: str, limit: int = 20) -> list[str]:
+def scan_ksm_log_lines(lines: Iterable[str], limit: int = 20) -> list[str]:
     hits: list[str] = []
-    for line in text.splitlines():
+    for line in lines:
         if any(p.search(line) for p in KSM_LOG_ERROR_PATTERNS):
             hits.append(line.strip()[:400])
             if len(hits) >= limit:
                 break
     return hits
+
+
+def scan_ksm_log(text: str, limit: int = 20) -> list[str]:
+    return scan_ksm_log_lines(text.splitlines(), limit=limit)
+
+
+def scan_ksm_log_file(path: pathlib.Path, limit: int = 20) -> list[str]:
+    """Stream the entire KSM log from byte 0; never truncate and never swallow I/O errors."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return scan_ksm_log_lines(fh, limit=limit)
+    except OSError as exc:
+        raise VerificationError(f"cannot read kube-state-metrics log {path}: {exc}") from exc
 
 
 def parse_ksm_help_default_resources(help_text: str) -> list[str]:
@@ -657,14 +696,23 @@ class SeedObject:
     name: str
     namespace: str | None
     body: dict[str, Any]
+    status_body: dict[str, Any] | None = None
 
     @property
     def labels(self) -> tuple[tuple[str, str], ...]:
         return object_labels(self.resource, self.name, self.namespace)
 
 
-def _meta(name: str, namespace: str | None, labels: dict[str, str] | None = None) -> dict[str, Any]:
-    meta: dict[str, Any] = {"name": name, "labels": {"rustkube.io/gate": "ksm", **(labels or {})}}
+def _meta(
+    name: str,
+    namespace: str | None,
+    run_prefix: str,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "name": name,
+        "labels": {"rustkube.io/gate": "ksm", RUN_LABEL_KEY: run_prefix, **(labels or {})},
+    }
     if namespace:
         meta["namespace"] = namespace
     return meta
@@ -699,8 +747,15 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
             "apiGroups": ["ksm.example.com"],
             "apiVersions": ["v1"],
             "resources": ["gadgets"],
+            "scope": "Namespaced",
         }
     ]
+    run_ns_selector = {
+        "matchLabels": {
+            "kubernetes.io/metadata.name": ns,
+            RUN_LABEL_KEY: p,
+        }
+    }
     svc_ref = {"service": {"namespace": ns, "name": "web", "path": "/validate", "port": 443}}
     plan: list[tuple[str, str, bool, dict[str, Any]]] = [
         ("namespaces", ns, False, {"apiVersion": "v1", "kind": "Namespace"}),
@@ -1024,6 +1079,7 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
                         "name": "vgadget.ksm.example.com",
                         "clientConfig": svc_ref,
                         "rules": gadget_rules,
+                        "namespaceSelector": run_ns_selector,
                         "sideEffects": "None",
                         "admissionReviewVersions": ["v1"],
                         "failurePolicy": "Ignore",
@@ -1043,6 +1099,7 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
                         "name": "mgadget.ksm.example.com",
                         "clientConfig": svc_ref,
                         "rules": gadget_rules,
+                        "namespaceSelector": run_ns_selector,
                         "sideEffects": "None",
                         "admissionReviewVersions": ["v1"],
                         "failurePolicy": "Ignore",
@@ -1058,7 +1115,10 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
                 "apiVersion": "admissionregistration.k8s.io/v1",
                 "kind": "ValidatingAdmissionPolicy",
                 "spec": {
-                    "matchConstraints": {"resourceRules": gadget_rules},
+                    "matchConstraints": {
+                        "namespaceSelector": run_ns_selector,
+                        "resourceRules": gadget_rules,
+                    },
                     "validations": [{"expression": "object.metadata.name != 'forbidden'"}],
                 },
             },
@@ -1070,7 +1130,11 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
             {
                 "apiVersion": "admissionregistration.k8s.io/v1",
                 "kind": "ValidatingAdmissionPolicyBinding",
-                "spec": {"policyName": f"{p}-vap", "validationActions": ["Deny"]},
+                "spec": {
+                    "policyName": f"{p}-vap",
+                    "validationActions": ["Deny"],
+                    "matchResources": {"namespaceSelector": run_ns_selector},
+                },
             },
         ),
         (
@@ -1081,7 +1145,10 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
                 "apiVersion": "admissionregistration.k8s.io/v1",
                 "kind": "MutatingAdmissionPolicy",
                 "spec": {
-                    "matchConstraints": {"resourceRules": gadget_rules},
+                    "matchConstraints": {
+                        "namespaceSelector": run_ns_selector,
+                        "resourceRules": gadget_rules,
+                    },
                     "reinvocationPolicy": "Never",
                     "mutations": [
                         {
@@ -1101,10 +1168,21 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
             {
                 "apiVersion": "admissionregistration.k8s.io/v1",
                 "kind": "MutatingAdmissionPolicyBinding",
-                "spec": {"policyName": f"{p}-map"},
+                "spec": {
+                    "policyName": f"{p}-map",
+                    "matchResources": {"namespaceSelector": run_ns_selector},
+                },
             },
         ),
     ]
+    # Stock KSM v2.20.0 only emits `kube_resourcequota` samples once status.hard / status.used
+    # are populated (otherwise only `kube_resourcequota_created` is emitted).
+    seed_status: dict[str, dict[str, Any]] = {
+        "resourcequotas": {
+            "hard": {"pods": "50", "requests.cpu": "4"},
+            "used": {"pods": "1", "requests.cpu": "10m"},
+        }
+    }
     objects: list[SeedObject] = []
     for resource, name, namespaced, body in plan:
         if RESOURCES[resource].namespaced != namespaced:
@@ -1112,9 +1190,10 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
         namespace = ns if namespaced else None
         body = json.loads(json.dumps(body))
         extra_meta = body.pop("metadata", {})
-        meta = _meta(name, namespace, extra_meta.get("labels"))
+        meta = _meta(name, namespace, p, extra_meta.get("labels"))
         body["metadata"] = meta
-        objects.append(SeedObject(resource, name, namespace, body))
+        status_body = json.loads(json.dumps(seed_status[resource])) if resource in seed_status else None
+        objects.append(SeedObject(resource, name, namespace, body, status_body=status_body))
     return objects
 
 
@@ -1141,6 +1220,24 @@ def build_seed_expectations(plan: list[SeedObject], node_name: str) -> list[Expe
             if obj.resource == "certificatesigningrequests" and family == "kube_certificatesigningrequest_condition":
                 labels = tuple(sorted(labels + (("condition", "approved"),)))
                 value = 0
+            if obj.resource == "resourcequotas" and family == "kube_resourcequota":
+                out.append(
+                    Expectation(
+                        obj.resource,
+                        family,
+                        tuple(sorted(labels + (("resource", "pods"), ("type", "hard")))),
+                        50,
+                    )
+                )
+                out.append(
+                    Expectation(
+                        obj.resource,
+                        family,
+                        tuple(sorted(labels + (("resource", "pods"), ("type", "used")))),
+                        1,
+                    )
+                )
+                continue
             out.append(Expectation(obj.resource, family, labels, value))
     for family in RESOURCES["nodes"].families:
         out.append(Expectation("nodes", family, object_labels("nodes", node_name, None)))
@@ -1257,6 +1354,16 @@ class KubeconfigInfo:
     client_key_pem: bytes | None
     token: str | None
     insecure: bool
+    base_path: str = ""
+
+
+def _normalize_base_path(raw: str) -> str:
+    cleaned = raw.rstrip("/")
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    return cleaned
 
 
 def _kc_values(text: str, key: str) -> list[str]:
@@ -1280,7 +1387,10 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
     parts = urllib.parse.urlsplit(server)
     if parts.scheme != "https" or not parts.hostname:
         raise GateError(f"kubeconfig server must be an https URL, got {server!r}")
+    if parts.query or parts.fragment:
+        raise GateError(f"kubeconfig server URL must not have a query or fragment, got {server!r}")
     port = parts.port or 443
+    base_path = _normalize_base_path(parts.path)
 
     def blob(data_key: str, file_key: str) -> bytes | None:
         data = _kc_single(text, data_key)
@@ -1310,6 +1420,7 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
         client_key_pem=blob("client-key-data", "client-key"),
         token=_kc_single(text, "token"),
         insecure=insecure,
+        base_path=base_path,
     )
 
 
@@ -1346,10 +1457,12 @@ def build_ssl_context(info: KubeconfigInfo, tls_dir: pathlib.Path) -> ssl.SSLCon
         if not (info.client_cert_pem and info.client_key_pem):
             raise GateError("kubeconfig has a client certificate without its key (or vice versa)")
         tls_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(tls_dir, 0o700)
         cert = tls_dir / "client.crt"
         key = tls_dir / "client.key"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         for path, data in ((cert, info.client_cert_pem), (key, info.client_key_pem)):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(path, flags, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
         ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
@@ -1359,11 +1472,23 @@ def build_ssl_context(info: KubeconfigInfo, tls_dir: pathlib.Path) -> ssl.SSLCon
 class KubeApi:
     """Zero-dependency HTTPS client (mTLS or bearer token)."""
 
-    def __init__(self, host: str, port: int, ctx: ssl.SSLContext, token: str | None = None) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        ctx: ssl.SSLContext,
+        token: str | None = None,
+        base_path: str = "",
+    ) -> None:
         self.host = host
         self.port = port
         self.ctx = ctx
         self.token = token
+        self.base_path = _normalize_base_path(base_path)
+
+    def full_path(self, path: str) -> str:
+        rel = path if path.startswith("/") else "/" + path
+        return f"{self.base_path}{rel}"
 
     def request(
         self,
@@ -1382,7 +1507,7 @@ class KubeApi:
             if body is not None:
                 payload = json.dumps(body).encode("utf-8")
                 headers["Content-Type"] = content_type
-            conn.request(method, path, body=payload, headers=headers)
+            conn.request(method, self.full_path(path), body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
             status = resp.status
@@ -1440,14 +1565,83 @@ def pick_free_ports(count: int) -> list[int]:
     return ports
 
 
-def stop_process_group(proc: subprocess.Popen[Any] | None, grace_s: float = 10.0) -> dict[str, Any]:
-    """SIGTERM the process group, SIGKILL after `grace_s`; always reaps."""
+_SIGNAL_DEFER_DEPTH = 0
+_PENDING_SIGNAL: int | None = None
+
+
+@contextlib.contextmanager
+def _defer_signals(*, raise_pending: bool = True) -> Iterator[None]:
+    """Defer SIGINT/SIGTERM across Popen + handle registration (and teardown).
+
+    Uses an in-process deferral guard instead of blocking the kernel signal mask
+    so spawned children never inherit a blocked SIGTERM/SIGINT mask.
+    """
+    global _SIGNAL_DEFER_DEPTH, _PENDING_SIGNAL
+    _SIGNAL_DEFER_DEPTH += 1
+    try:
+        yield
+    finally:
+        _SIGNAL_DEFER_DEPTH -= 1
+        if _SIGNAL_DEFER_DEPTH == 0 and raise_pending and _PENDING_SIGNAL is not None:
+            sig = _PENDING_SIGNAL
+            _PENDING_SIGNAL = None
+            raise InterruptedBySignal(sig)
+
+
+@contextlib.contextmanager
+def _install_signal_handlers() -> Iterator[None]:
+    """Route SIGTERM and SIGINT through InterruptedBySignal so teardown always runs."""
+    global _PENDING_SIGNAL
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle(signum: int, _frame: Any) -> None:
+        global _PENDING_SIGNAL
+        if _SIGNAL_DEFER_DEPTH > 0:
+            _PENDING_SIGNAL = signum
+            return
+        raise InterruptedBySignal(signum)
+
+    _PENDING_SIGNAL = None
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGINT, _handle)
+    try:
+        yield
+    finally:
+        _PENDING_SIGNAL = None
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def stop_process_group(
+    proc: subprocess.Popen[Any] | None,
+    grace_s: float = 10.0,
+    *,
+    require_alive: bool = False,
+    require_graceful: bool = True,
+) -> dict[str, Any]:
+    """SIGTERM the process group, SIGKILL after `grace_s`; always reaps.
+
+    When `require_alive=True`, a process that already exited before SIGTERM
+    fails the shutdown check (`ok=False`). When `require_graceful=True`
+    (default), a forced SIGKILL fallback or non-clean SIGTERM exit code also
+    fails the shutdown check (`ok=False`) even after reaping (`stopped=True`).
+    """
     if proc is None:
-        return {"stopped": True, "note": "never started"}
+        return {"stopped": True, "ok": True, "note": "never started"}
     out: dict[str, Any] = {"pid": proc.pid}
     if proc.poll() is not None:
-        out.update(stopped=True, already_exited=True, returncode=proc.returncode)
+        rc = proc.returncode
         _kill_group_quietly(proc.pid)
+        out.update(stopped=True, already_exited=True, returncode=rc, graceful=False)
+        if require_alive or rc != 0:
+            out["ok"] = False
+            out["error"] = f"process already exited before shutdown (rc={rc})"
+        else:
+            out["ok"] = True
         return out
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -1456,16 +1650,37 @@ def stop_process_group(proc: subprocess.Popen[Any] | None, grace_s: float = 10.0
     try:
         proc.wait(timeout=grace_s)
         out["signal"] = "SIGTERM"
+        out["graceful"] = True
     except subprocess.TimeoutExpired:
         _kill_group_quietly(proc.pid)
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            out.update(stopped=False, signal="SIGKILL", returncode=None)
+            out.update(
+                stopped=False,
+                signal="SIGKILL",
+                graceful=False,
+                returncode=None,
+                ok=False,
+                error="process survived SIGKILL",
+            )
             return out
         out["signal"] = "SIGKILL"
+        out["graceful"] = False
     _kill_group_quietly(proc.pid)
-    out.update(stopped=True, returncode=proc.returncode)
+    rc = proc.returncode
+    out.update(stopped=True, returncode=rc)
+    if out["signal"] == "SIGKILL":
+        out["ok"] = not require_graceful
+        if require_graceful:
+            out["error"] = f"process ignored SIGTERM; forced SIGKILL (rc={rc})"
+    elif rc not in CLEAN_SIGTERM_RCS:
+        out["ok"] = not require_graceful
+        out["graceful"] = False
+        if require_graceful:
+            out["error"] = f"process exited uncleanly on SIGTERM (rc={rc})"
+    else:
+        out["ok"] = True
     return out
 
 
@@ -1477,21 +1692,126 @@ def _kill_group_quietly(pgid: int) -> None:
         pass
 
 
-def make_workdir(base: str | None) -> pathlib.Path:
+@dataclasses.dataclass(frozen=True)
+class PinnedWorkdir:
+    path: pathlib.Path
+    parent_path: pathlib.Path
+    parent_dev: int
+    parent_ino: int
+    dev: int
+    ino: int
+
+
+_MOUNT_OCTAL_RE = re.compile(rb"\\([0-7]{3})")
+
+
+def _unescape_mount_bytes(raw: bytes) -> bytes:
+    return _MOUNT_OCTAL_RE.sub(lambda m: bytes([int(m.group(1), 8)]), raw)
+
+
+def has_mount_under(
+    target: pathlib.Path,
+    mounts_path: pathlib.Path = pathlib.Path("/proc/self/mounts"),
+) -> bool:
+    """Return True if any mountpoint in `mounts_path` is at or below `target`.
+
+    Reads raw bytes and splits strictly on LF (`b"\\n"`), never `splitlines()`.
+    """
+    raw = mounts_path.read_bytes()
+    target_bytes = os.fsencode(target).rstrip(b"/") or b"/"
+    prefix = b"/" if target_bytes == b"/" else target_bytes + b"/"
+    for line in raw.split(b"\n"):
+        if not line:
+            continue
+        fields = line.split(b" ")
+        if len(fields) < 2:
+            continue
+        mnt = _unescape_mount_bytes(fields[1]).rstrip(b"/") or b"/"
+        if mnt == target_bytes or mnt.startswith(prefix):
+            return True
+    return False
+
+
+def make_workdir(base: str | None) -> PinnedWorkdir:
     base_dir = pathlib.Path(base or tempfile.gettempdir())
     base_dir.mkdir(parents=True, exist_ok=True)
-    path = pathlib.Path(tempfile.mkdtemp(prefix=WORKDIR_PREFIX, dir=str(base_dir)))
+    parent = base_dir.resolve()
+    parent_st = os.lstat(parent)
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        raise GateError(f"work base {parent} is not a real directory")
+    path = pathlib.Path(tempfile.mkdtemp(prefix=WORKDIR_PREFIX, dir=str(parent)))
     os.chmod(path, 0o700)
-    return path
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise GateError(f"created work dir {path} is not a real directory")
+    return PinnedWorkdir(
+        path=path,
+        parent_path=parent,
+        parent_dev=parent_st.st_dev,
+        parent_ino=parent_st.st_ino,
+        dev=st.st_dev,
+        ino=st.st_ino,
+    )
 
 
-def remove_workdir(path: pathlib.Path | None) -> dict[str, Any]:
-    if path is None:
-        return {"removed": True, "note": "never created"}
-    if not path.name.startswith(WORKDIR_PREFIX):
-        return {"removed": False, "error": f"refusing to remove {path}: not a {WORKDIR_PREFIX}* dir"}
-    shutil.rmtree(path, ignore_errors=True)
-    return {"removed": not path.exists(), "path": str(path)}
+def remove_workdir(
+    target: PinnedWorkdir | None,
+    *,
+    mounts_path: pathlib.Path = pathlib.Path("/proc/self/mounts"),
+) -> dict[str, Any]:
+    if target is None:
+        return {"removed": True, "ok": True, "note": "never created"}
+    if not isinstance(target, PinnedWorkdir):
+        return {"removed": False, "ok": False, "error": f"refusing to remove unpinned work dir {target!r}"}
+    path = target.path
+    if not path.name.startswith(WORKDIR_PREFIX) or path.parent != target.parent_path:
+        return {"removed": False, "ok": False, "error": f"refusing to remove {path}: not a {WORKDIR_PREFIX}* dir"}
+    try:
+        pst = os.lstat(target.parent_path)
+    except OSError as exc:
+        return {"removed": False, "ok": False, "error": f"cannot lstat parent {target.parent_path}: {exc}"}
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        return {"removed": False, "ok": False, "error": f"work dir parent {target.parent_path} is no longer a directory"}
+    if (pst.st_dev, pst.st_ino) != (target.parent_dev, target.parent_ino):
+        return {"removed": False, "ok": False, "error": f"work dir parent {target.parent_path} changed identity (dev/ino)"}
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return {"removed": False, "ok": False, "error": f"cannot lstat work dir {path}: {exc}"}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return {"removed": False, "ok": False, "error": f"refusing to remove {path}: symlink or non-directory"}
+    if (st.st_dev, st.st_ino) != (target.dev, target.ino):
+        return {"removed": False, "ok": False, "error": f"refusing to remove {path}: dev/ino replaced since creation"}
+    try:
+        if has_mount_under(path, mounts_path=mounts_path):
+            return {"removed": False, "ok": False, "error": f"refusing to remove {path}: active mount under work dir"}
+    except OSError as exc:
+        return {"removed": False, "ok": False, "error": f"cannot inspect {mounts_path}: {exc}"}
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return {"removed": False, "ok": False, "path": str(path), "error": f"rmtree {path} failed: {exc}"}
+    if os.path.lexists(path):
+        return {"removed": False, "ok": False, "path": str(path), "error": f"work dir {path} still exists after rmtree"}
+    return {"removed": True, "ok": True, "path": str(path)}
+
+
+def _create_exclusive_file(
+    parent: pathlib.Path,
+    prefix: str,
+    suffix: str = "",
+    mode: int = 0o600,
+) -> tuple[pathlib.Path, int]:
+    """Create a fresh file exclusively without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(32):
+        candidate = parent / f"{prefix}{secrets.token_hex(12)}{suffix}"
+        try:
+            fd = os.open(candidate, flags, mode)
+            return candidate, fd
+        except FileExistsError:
+            continue
+    raise GateError(f"failed to create exclusive temp file in {parent}")
 
 
 def read_tail(path: pathlib.Path, max_bytes: int = 256 * 1024) -> str:
@@ -1533,7 +1853,9 @@ class HttpFetcher:
         req = urllib.request.Request(url, headers={"User-Agent": "rustkube-ksm-gate"})
         h = hashlib.sha256()
         size = 0
-        with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as out:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(dest, flags, 0o600)
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=120) as resp:
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:
@@ -1582,8 +1904,10 @@ def oci_fetch_binary(pin: dict[str, Any], plat: str, dest: pathlib.Path, fetcher
     if entry["layer_digest"] not in layers:
         raise GateError(f"{plat} manifest does not contain the pinned layer {entry['layer_digest']}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    layer_tmp = dest.parent / f".layer-{os.getpid()}.tgz"
-    bin_tmp = dest.parent / f".{dest.name}-{os.getpid()}.tmp"
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".ksm-stage-", dir=str(dest.parent)))
+    os.chmod(stage_dir, 0o700)
+    layer_tmp = stage_dir / f"layer-{secrets.token_hex(12)}.tgz"
+    bin_tmp: pathlib.Path | None = None
     try:
         blob_url = f"{base}/blobs/{entry['layer_digest']}"
         try:
@@ -1594,6 +1918,7 @@ def oci_fetch_binary(pin: dict[str, Any], plat: str, dest: pathlib.Path, fetcher
             raise GateError(f"{plat} layer: digest sha256:{sha} size {size} != pinned {entry['layer_digest']}")
         member = pin["binary_member"].lstrip("/")
         found = False
+        got_sha = ""
         with tarfile.open(layer_tmp, mode="r:gz") as tar:
             for info in tar:
                 if info.name.lstrip("./") != member:
@@ -1605,21 +1930,107 @@ def oci_fetch_binary(pin: dict[str, Any], plat: str, dest: pathlib.Path, fetcher
                 src = tar.extractfile(info)
                 if src is None:
                     raise GateError(f"{plat} layer: cannot read {member}")
-                with src, open(bin_tmp, "wb") as out:
-                    shutil.copyfileobj(src, out, 1 << 20)
+                bin_tmp, fd = _create_exclusive_file(dest.parent, f".{dest.name}-", ".tmp", mode=0o700)
+                h = hashlib.sha256()
+                total = 0
+                with src, os.fdopen(fd, "wb") as out:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > BINARY_MAX_BYTES:
+                            raise GateError(f"{plat} layer: {member} exceeds {BINARY_MAX_BYTES} bytes")
+                        h.update(chunk)
+                        out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+                got_sha = h.hexdigest()
                 found = True
                 break
-        if not found:
+        if not found or bin_tmp is None:
             raise GateError(f"{plat} layer has no {member}")
-        got = sha256_file(bin_tmp)
-        if got != entry["binary_sha256"]:
-            raise GateError(f"{plat} binary sha256 {got} != pinned {entry['binary_sha256']}")
+        if got_sha != entry["binary_sha256"]:
+            raise GateError(f"{plat} binary sha256 {got_sha} != pinned {entry['binary_sha256']}")
         os.chmod(bin_tmp, 0o755)
         os.replace(bin_tmp, dest)
+        bin_tmp = None
     finally:
-        for tmp in (layer_tmp, bin_tmp):
+        if bin_tmp is not None:
             try:
-                tmp.unlink()
+                bin_tmp.unlink()
+            except FileNotFoundError:
+                pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def stage_verified_binary(
+    src: pathlib.Path,
+    expected_sha256: str,
+    run_bin_dir: pathlib.Path,
+    *,
+    name: str = "kube-state-metrics",
+    follow_src_symlink: bool = False,
+) -> tuple[pathlib.Path, str]:
+    """Copy a candidate binary into a private 0700 run-owned dir and hash that copy.
+
+    Returns `(run_owned_path, sha256_hex)`. Raises `GateError` on missing/non-regular
+    source or digest mismatch (and unlinks the staged copy on any failure).
+    """
+    run_bin_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_bin_dir, 0o700)
+    dir_st = os.lstat(run_bin_dir)
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        raise GateError(f"run binary dir {run_bin_dir} is not a real directory")
+    read_flags = os.O_RDONLY | (0 if follow_src_symlink else getattr(os, "O_NOFOLLOW", 0))
+    try:
+        src_fd = os.open(src, read_flags)
+    except OSError as exc:
+        raise GateError(f"cannot open {src}: {exc}") from exc
+    staged: pathlib.Path | None = None
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise GateError(f"{src} is not a regular file")
+        staged, dst_fd = _create_exclusive_file(run_bin_dir, f"{name}-", "", mode=0o700)
+        h = hashlib.sha256()
+        total = 0
+        with os.fdopen(src_fd, "rb") as inp, os.fdopen(dst_fd, "wb") as out:
+            src_fd = -1
+            while True:
+                chunk = inp.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > BINARY_MAX_BYTES:
+                    raise GateError(f"{src}: exceeds {BINARY_MAX_BYTES} bytes")
+                h.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+            os.fchmod(out.fileno(), 0o500)
+        got = h.hexdigest()
+        # Re-hash the exact run-owned copy without following symlinks.
+        verify_fd = os.open(staged, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            vh = hashlib.sha256()
+            with os.fdopen(verify_fd, "rb") as vfh:
+                for chunk in iter(lambda: vfh.read(1 << 20), b""):
+                    vh.update(chunk)
+            verified = vh.hexdigest()
+        except BaseException:
+            raise
+        if verified != got or verified != expected_sha256:
+            raise GateError(f"{src}: sha256 {verified} != pinned {expected_sha256}")
+        result = staged
+        staged = None
+        return result, verified
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+        if staged is not None:
+            try:
+                staged.unlink()
             except FileNotFoundError:
                 pass
 
@@ -1640,6 +2051,7 @@ def acquire_ksm_binary(
     cache_dir: pathlib.Path,
     offline: bool,
     fetcher: Any,
+    run_dir: pathlib.Path,
 ) -> tuple[pathlib.Path, dict[str, Any]]:
     pin = versions["kube-state-metrics"]
     entry = pin["platforms"].get(plat) or {}
@@ -1648,23 +2060,40 @@ def acquire_ksm_binary(
         raise GateError(f"no pinned kube-state-metrics {pin['version']} binary for {plat}")
     info = {"version": pin["version"], "platform": plat, "index_digest": pin["index_digest"], "sha256": want}
     if explicit:
-        path = pathlib.Path(explicit).resolve()
-        if not path.is_file():
-            raise GateError(f"--ksm-bin {path} does not exist")
-        got = sha256_file(path)
-        if got != want:
-            raise GateError(f"--ksm-bin {path}: sha256 {got} != pinned stock {pin['version']} {plat} binary {want}")
-        return path, {**info, "source": "--ksm-bin", "path": str(path)}
+        src = pathlib.Path(explicit)
+        if not src.exists():
+            raise GateError(f"--ksm-bin {src} does not exist")
+        try:
+            run_copy, _ = stage_verified_binary(
+                src, want, run_dir, name=pin["binary_member"], follow_src_symlink=True
+            )
+        except GateError as exc:
+            raise GateError(f"--ksm-bin {src.resolve()}: {exc}") from exc
+        return run_copy, {**info, "source": "--ksm-bin", "path": str(run_copy), "source_path": str(src.resolve())}
     cached = cache_dir / pin["version"] / plat.replace("/", "-") / pin["binary_member"]
-    if cached.is_file():
-        if sha256_file(cached) == want:
-            return cached, {**info, "source": "cache", "path": str(cached)}
-        cached.unlink()
+    try:
+        cst = os.lstat(cached)
+    except FileNotFoundError:
+        cst = None
+    if cst is not None:
+        if stat.S_ISLNK(cst.st_mode):
+            cached.unlink()
+        elif stat.S_ISREG(cst.st_mode):
+            try:
+                run_copy, _ = stage_verified_binary(
+                    cached, want, run_dir, name=pin["binary_member"], follow_src_symlink=False
+                )
+                return run_copy, {**info, "source": "cache", "path": str(run_copy), "cache_path": str(cached)}
+            except GateError:
+                cached.unlink(missing_ok=True)
     if offline:
         raise GateError(f"--offline and no verified cached binary at {cached}")
     log(f"pulling stock kube-state-metrics {pin['version']} ({plat}) from {pin['image']}@{pin['index_digest']}")
     oci_fetch_binary(pin, plat, cached, fetcher)
-    return cached, {**info, "source": "registry", "path": str(cached)}
+    run_copy, _ = stage_verified_binary(
+        cached, want, run_dir, name=pin["binary_member"], follow_src_symlink=False
+    )
+    return run_copy, {**info, "source": "registry", "path": str(run_copy), "cache_path": str(cached)}
 
 
 # ---------------------------------------------------------------------------
@@ -1712,8 +2141,15 @@ class OwnedServer:
     argv: list[str]
 
 
-def start_owned_server(bin_dir: str, workdir: pathlib.Path, node_name: str, storage: str,
-                       timeout_s: float) -> OwnedServer:
+def start_owned_server(
+    bin_dir: str,
+    workdir: pathlib.Path,
+    node_name: str,
+    storage: str,
+    timeout_s: float,
+    *,
+    on_spawn: Callable[[OwnedServer], None] | None = None,
+) -> OwnedServer:
     server_bin = pathlib.Path(bin_dir).resolve() / SERVER_BIN
     if not server_bin.is_file() or not os.access(server_bin, os.X_OK):
         raise GateError(f"{server_bin} is missing or not executable (build: cargo build --release -p {SERVER_BIN})")
@@ -1724,25 +2160,36 @@ def start_owned_server(bin_dir: str, workdir: pathlib.Path, node_name: str, stor
     argv = build_server_argv(str(server_bin), str(data_dir), str(kubeconfig), api_port, metrics_port,
                              node_name, storage)
     log(f"starting {SERVER_BIN} (storage={storage}) on 127.0.0.1:{api_port}")
+    registered = False
     with open(log_path, "ab") as log_fh:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
-                                start_new_session=True)
-    server = OwnedServer(proc, log_path, kubeconfig, argv)
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise VerificationError(
-                f"{SERVER_BIN} exited rc={proc.returncode} before writing its kubeconfig:\n{read_tail(log_path, 4096)}"
-            )
-        try:
-            text = kubeconfig.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        if "server:" in text and "client-key-data" in text:
-            return server
-        time.sleep(0.2)
-    stop_process_group(proc)
-    raise VerificationError(f"{SERVER_BIN} wrote no kubeconfig within {timeout_s:.0f}s:\n{read_tail(log_path, 4096)}")
+        with _defer_signals():
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            server = OwnedServer(proc, log_path, kubeconfig, argv)
+            if on_spawn is not None:
+                on_spawn(server)
+                registered = True
+    try:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise VerificationError(
+                    f"{SERVER_BIN} exited rc={proc.returncode} before writing its kubeconfig:\n{read_tail(log_path, 4096)}"
+                )
+            try:
+                text = kubeconfig.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            if "server:" in text and "client-key-data" in text:
+                return server
+            time.sleep(0.2)
+        raise VerificationError(
+            f"{SERVER_BIN} wrote no kubeconfig within {timeout_s:.0f}s:\n{read_tail(log_path, 4096)}"
+        )
+    except BaseException:
+        if not registered:
+            stop_process_group(proc, require_graceful=False)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1781,38 +2228,57 @@ class KsmProcess:
         return self._get(self.telemetry_url)
 
     def log_text(self) -> str:
-        return read_tail(self.log_path)
+        return read_tail(self.log_path, 4096)
+
+    def scan_log(self, limit: int = 20) -> list[str]:
+        return scan_ksm_log_file(self.log_path, limit=limit)
 
     def stop(self) -> dict[str, Any]:
-        return stop_process_group(self.proc, grace_s=10.0)
+        return stop_process_group(self.proc, grace_s=10.0, require_alive=False, require_graceful=True)
 
 
-def start_ksm_process(binary: pathlib.Path, kubeconfig: pathlib.Path, workdir: pathlib.Path, label: str,
-                      timeout_s: float) -> KsmProcess:
+def start_ksm_process(
+    binary: pathlib.Path,
+    kubeconfig: pathlib.Path,
+    workdir: pathlib.Path,
+    label: str,
+    timeout_s: float,
+    *,
+    on_spawn: Callable[[KsmProcess], None] | None = None,
+) -> KsmProcess:
     port, tport = pick_free_ports(2)
     argv = build_ksm_argv(str(binary), str(kubeconfig), port, tport)
     log_path = workdir / f"ksm-{label}.log"
     env = {k: v for k, v in os.environ.items() if k not in ("KUBECONFIG",)}
+    registered = False
     with open(log_path, "ab") as log_fh:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
-                                start_new_session=True, env=env)
-    ksm = KsmProcess(label, proc, port, tport, log_path)
-    deadline = time.monotonic() + timeout_s
-    last = ""
-    while time.monotonic() < deadline:
-        if not ksm.alive():
-            raise VerificationError(
-                f"kube-state-metrics ({label}) exited rc={proc.returncode}:\n{read_tail(log_path, 4096)}"
-            )
-        try:
-            ksm.scrape_telemetry()
-            ksm.scrape_metrics()
-            return ksm
-        except (OSError, GateError, http.client.HTTPException) as exc:
-            last = str(exc)
-        time.sleep(0.2)
-    stop_process_group(proc)
-    raise VerificationError(f"kube-state-metrics ({label}) never served /metrics and /telemetry: {last}")
+        with _defer_signals():
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                                    start_new_session=True, env=env)
+            ksm = KsmProcess(label, proc, port, tport, log_path)
+            if on_spawn is not None:
+                on_spawn(ksm)
+                registered = True
+    try:
+        deadline = time.monotonic() + timeout_s
+        last = ""
+        while time.monotonic() < deadline:
+            if not ksm.alive():
+                raise VerificationError(
+                    f"kube-state-metrics ({label}) exited rc={proc.returncode}:\n{read_tail(log_path, 4096)}"
+                )
+            try:
+                ksm.scrape_telemetry()
+                ksm.scrape_metrics()
+                return ksm
+            except (OSError, GateError, http.client.HTTPException) as exc:
+                last = str(exc)
+            time.sleep(0.2)
+        raise VerificationError(f"kube-state-metrics ({label}) never served /metrics and /telemetry: {last}")
+    except BaseException:
+        if not registered:
+            stop_process_group(proc, require_graceful=False)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1851,10 +2317,22 @@ class RealDeps:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def ensure_ksm_binary(self, cfg: GateConfig, versions: dict[str, Any]) -> tuple[pathlib.Path, dict[str, Any]]:
+    def ensure_ksm_binary(
+        self,
+        cfg: GateConfig,
+        versions: dict[str, Any],
+        workdir: pathlib.Path,
+    ) -> tuple[pathlib.Path, dict[str, Any]]:
         cache = pathlib.Path(cfg.cache_dir) if cfg.cache_dir else default_cache_dir()
-        return acquire_ksm_binary(versions, host_platform(), explicit=cfg.ksm_bin, cache_dir=cache,
-                                  offline=cfg.offline, fetcher=self.fetcher)
+        return acquire_ksm_binary(
+            versions,
+            host_platform(),
+            explicit=cfg.ksm_bin,
+            cache_dir=cache,
+            offline=cfg.offline,
+            fetcher=self.fetcher,
+            run_dir=workdir / "bin",
+        )
 
     def ksm_self_report(self, binary: pathlib.Path) -> dict[str, Any]:
         def run(args: list[str]) -> str:
@@ -1867,19 +2345,32 @@ class RealDeps:
 
         return {"version_text": run(["version"]), "help_text": run(["--help"])}
 
-    def make_workdir(self, cfg: GateConfig) -> pathlib.Path:
+    def make_workdir(self, cfg: GateConfig) -> PinnedWorkdir:
         return make_workdir(cfg.work_base)
 
-    def remove_workdir(self, path: pathlib.Path | None) -> dict[str, Any]:
-        return remove_workdir(path)
+    def remove_workdir(self, pin: PinnedWorkdir | None) -> dict[str, Any]:
+        return remove_workdir(pin)
 
-    def start_server(self, cfg: GateConfig, workdir: pathlib.Path) -> OwnedServer:
+    def start_server(
+        self,
+        cfg: GateConfig,
+        workdir: pathlib.Path,
+        *,
+        on_spawn: Callable[[OwnedServer], None] | None = None,
+    ) -> OwnedServer:
         if not cfg.bin_dir:
             raise GateError("start_server without --bin-dir")
-        return start_owned_server(cfg.bin_dir, workdir, cfg.node_name, cfg.storage, cfg.startup_timeout)
+        return start_owned_server(
+            cfg.bin_dir,
+            workdir,
+            cfg.node_name,
+            cfg.storage,
+            cfg.startup_timeout,
+            on_spawn=on_spawn,
+        )
 
     def stop_server(self, server: OwnedServer) -> dict[str, Any]:
-        return stop_process_group(server.proc, grace_s=20.0)
+        return stop_process_group(server.proc, grace_s=20.0, require_alive=True, require_graceful=True)
 
     def server_alive(self, server: OwnedServer) -> bool:
         return server.proc.poll() is None
@@ -1898,7 +2389,7 @@ class RealDeps:
                 f"refusing non-loopback API server {info.host!r} (pass --allow-non-loopback for a throwaway sandbox)"
             )
         ctx = build_ssl_context(info, workdir / "tls")
-        return KubeApi(info.host, info.port, ctx, info.token)
+        return KubeApi(info.host, info.port, ctx, info.token, base_path=info.base_path)
 
     def make_csr_pem(self, workdir: pathlib.Path, common_name: str) -> str:
         openssl = shutil.which("openssl")
@@ -1921,9 +2412,17 @@ class RealDeps:
             raise GateError(f"openssl req failed: {cp.stderr.decode(errors='replace')[:300]}")
         return pem
 
-    def start_ksm(self, binary: pathlib.Path, kubeconfig: pathlib.Path, workdir: pathlib.Path, label: str,
-                  cfg: GateConfig) -> KsmProcess:
-        return start_ksm_process(binary, kubeconfig, workdir, label, cfg.startup_timeout)
+    def start_ksm(
+        self,
+        binary: pathlib.Path,
+        kubeconfig: pathlib.Path,
+        workdir: pathlib.Path,
+        label: str,
+        cfg: GateConfig,
+        *,
+        on_spawn: Callable[[KsmProcess], None] | None = None,
+    ) -> KsmProcess:
+        return start_ksm_process(binary, kubeconfig, workdir, label, cfg.startup_timeout, on_spawn=on_spawn)
 
 
 # ---------------------------------------------------------------------------
@@ -1940,11 +2439,21 @@ class CreatedObject:
 
 
 @dataclasses.dataclass
+class CreateIntent:
+    resource: str
+    name: str
+    namespace: str | None
+    owner_label: tuple[str, str]
+
+
+@dataclasses.dataclass
 class RunState:
+    workdir_pin: PinnedWorkdir | None = None
     workdir: pathlib.Path | None = None
     server: Any = None
     api: Any = None
     ksms: list[Any] = dataclasses.field(default_factory=list)
+    pending_creates: list[CreateIntent] = dataclasses.field(default_factory=list)
     created: list[CreatedObject] = dataclasses.field(default_factory=list)
     cordoned_node: str | None = None
     owned: bool = False
@@ -1955,6 +2464,13 @@ def new_report(cfg: GateConfig) -> dict[str, Any]:
         "node": NODE_ID,
         "schema": REPORT_SCHEMA,
         "verdict": "error",
+        "counts_for_gate": False,
+        "missing_criteria": list(PREP_MISSING_CRITERIA),
+        "criteria": {
+            "all_default_collectors_synced": False,
+            "k3s_metrics_comparison": False,
+            "relist_24h_observation": False,
+        },
         "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "config": {
             "mode": "owned-server" if cfg.bin_dir else "kubeconfig",
@@ -1971,6 +2487,23 @@ def new_report(cfg: GateConfig) -> dict[str, Any]:
         "errors": [],
         "teardown": {},
     }
+
+
+def _finalize_success_verdict(report: dict[str, Any]) -> None:
+    """Emit full `pass` only when all graph exit criteria are actually proven."""
+    criteria = report.get("criteria") or {}
+    missing: list[str] = []
+    if not criteria.get("k3s_metrics_comparison"):
+        missing.append("k3s-metrics-comparison")
+    if not criteria.get("relist_24h_observation"):
+        missing.append("24h-relist-observation")
+    report["missing_criteria"] = missing
+    if criteria.get("all_default_collectors_synced") and not missing:
+        report["verdict"] = VERDICT_PASS
+        report["counts_for_gate"] = True
+    else:
+        report["verdict"] = VERDICT_PREP_PASS
+        report["counts_for_gate"] = False
 
 
 class _Phase:
@@ -2042,12 +2575,26 @@ def _poll(
         deps.sleep(cfg.poll_interval)
 
 
-def _expect_probe(expectations: list[Expectation], absent: bool = False) -> Callable[[Any], list[str]]:
+def _snapshot_probe(
+    present: Iterable[Expectation] = (),
+    absent: Iterable[Expectation] = (),
+) -> Callable[[Any], list[str]]:
+    present_list = list(present)
+    absent_list = list(absent)
+
     def probe(ksm: Any) -> list[str]:
         expo = _scrape(ksm, "metrics")
-        return present_expectations(expo, expectations) if absent else unmet_expectations(expo, expectations)
+        problems = present_expectations(expo, absent_list)
+        problems.extend(unmet_expectations(expo, present_list))
+        return problems
 
     return probe
+
+
+def _expect_probe(expectations: list[Expectation], absent: bool = False) -> Callable[[Any], list[str]]:
+    if absent:
+        return _snapshot_probe(absent=expectations)
+    return _snapshot_probe(present=expectations)
 
 
 def _sync_probe(expected_types: dict[str, str]) -> Callable[[Any], list[str]]:
@@ -2061,50 +2608,262 @@ def _ok(status: int) -> bool:
     return 200 <= status < 300
 
 
-def _create(api: Any, state: RunState, obj: SeedObject) -> None:
-    status, data = api.request("POST", collection_path(obj.resource, obj.namespace), obj.body)
+def _find_created(state: RunState, resource: str, name: str, namespace: str | None) -> CreatedObject | None:
+    return next(
+        (c for c in state.created if c.resource == resource and c.name == name and c.namespace == namespace),
+        None,
+    )
+
+
+def _record_created(state: RunState, resource: str, name: str, namespace: str | None, uid: str) -> CreatedObject:
+    existing = _find_created(state, resource, name, namespace)
+    if existing is not None:
+        return existing
+    rec = CreatedObject(resource, name, namespace, uid)
+    state.created.append(rec)
+    return rec
+
+
+def _reconcile_intent(api: Any, state: RunState, intent: CreateIntent) -> dict[str, Any]:
+    """Reconcile an ambiguous POST via GET using our run-unique ownership label."""
+    path = object_path(intent.resource, intent.name, intent.namespace)
+    status, data = api.request("GET", path)
+    if status == 404:
+        if intent in state.pending_creates:
+            state.pending_creates.remove(intent)
+        return {"ok": True, "status": 404, "outcome": "not_created"}
+    if _ok(status) and isinstance(data, dict):
+        meta = data.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        uid = meta.get("uid")
+        key, want_val = intent.owner_label
+        if labels.get(key) == want_val and uid:
+            _record_created(state, intent.resource, intent.name, intent.namespace, uid)
+            if intent in state.pending_creates:
+                state.pending_creates.remove(intent)
+            return {"ok": True, "status": status, "outcome": "discovered_owned", "uid": uid}
+        if intent in state.pending_creates:
+            state.pending_creates.remove(intent)
+        return {"ok": True, "status": status, "outcome": "foreign_object_left_alone"}
+    return {"ok": False, "status": status, "error": f"reconcile GET {path} failed: HTTP {status}: {api_message(data)}"}
+
+
+def _update_status(api: Any, state: RunState, obj: SeedObject, cur_obj: dict[str, Any], status_body: dict[str, Any]) -> dict[str, Any]:
+    """Populate a resource's `/status` subresource bound to recorded UID and resourceVersion."""
+    rec = _find_created(state, obj.resource, obj.name, obj.namespace)
+    if rec is None:
+        raise VerificationError(f"status update {obj.resource}/{obj.name}: not owned by this run")
+    cur_meta = cur_obj.get("metadata") or {}
+    cur_uid = cur_meta.get("uid")
+    cur_rv = cur_meta.get("resourceVersion")
+    if cur_uid != rec.uid:
+        raise VerificationError(
+            f"status update {obj.resource}/{obj.name}: UID mismatch (got {cur_uid!r}, want {rec.uid!r})"
+        )
+    if not cur_rv:
+        raise VerificationError(f"status update {obj.resource}/{obj.name}: missing metadata.resourceVersion")
+    payload = json.loads(json.dumps(cur_obj))
+    payload["status"] = json.loads(json.dumps(status_body))
+    path = object_path(obj.resource, obj.name, obj.namespace, "status")
+    status, data = api.request("PUT", path, payload)
     if not _ok(status) or not isinstance(data, dict):
+        raise VerificationError(f"status update {obj.resource}/{obj.name}: PUT /status HTTP {status}: {api_message(data)}")
+    got_uid = (data.get("metadata") or {}).get("uid")
+    if got_uid != rec.uid:
+        raise VerificationError(
+            f"status update {obj.resource}/{obj.name}: response UID mismatch (got {got_uid!r}, want {rec.uid!r})"
+        )
+    return data
+
+
+def _create(api: Any, state: RunState, obj: SeedObject) -> dict[str, Any]:
+    labels = (obj.body.get("metadata") or {}).get("labels") or {}
+    owner_val = labels.get(RUN_LABEL_KEY)
+    if not isinstance(owner_val, str) or not owner_val:
+        raise GateError(f"create {obj.resource}/{obj.name}: missing ownership label {RUN_LABEL_KEY}")
+    intent = CreateIntent(obj.resource, obj.name, obj.namespace, (RUN_LABEL_KEY, owner_val))
+    state.pending_creates.append(intent)
+    try:
+        status, data = api.request("POST", collection_path(obj.resource, obj.namespace), obj.body)
+    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        # Ambiguous transport/timeout error: reconcile so committed objects are always tracked.
+        try:
+            _reconcile_intent(api, state, intent)
+        except Exception:  # noqa: BLE001 - teardown will retry reconciliation
+            pass
+        raise VerificationError(f"create {obj.resource}/{obj.name}: transport error: {exc}") from exc
+    if not _ok(status) or not isinstance(data, dict):
+        # Definite client rejections (4xx other than 408) mean the server did not commit our object;
+        # ambiguous responses (408, 5xx, or 2xx with non-JSON body) stay pending for reconciliation.
+        if 400 <= status < 500 and status != 408:
+            if intent in state.pending_creates:
+                state.pending_creates.remove(intent)
+        else:
+            try:
+                _reconcile_intent(api, state, intent)
+            except Exception:  # noqa: BLE001 - teardown will retry reconciliation
+                pass
         raise VerificationError(f"create {obj.resource}/{obj.name}: HTTP {status}: {api_message(data)}")
     uid = (data.get("metadata") or {}).get("uid")
     if not uid:
+        try:
+            _reconcile_intent(api, state, intent)
+        except Exception:  # noqa: BLE001 - teardown will retry reconciliation
+            pass
         raise VerificationError(f"create {obj.resource}/{obj.name}: response has no metadata.uid")
-    state.created.append(CreatedObject(obj.resource, obj.name, obj.namespace, uid))
+    _record_created(state, obj.resource, obj.name, obj.namespace, uid)
+    if intent in state.pending_creates:
+        state.pending_creates.remove(intent)
+    if obj.status_body is not None:
+        data = _update_status(api, state, obj, data, obj.status_body)
+    return data
 
 
-def _apply_mutation(api: Any, state: RunState, mut: Mutation) -> None:
-    if mut.action == "merge-patch":
-        status, data = api.request("PATCH", object_path(mut.resource, mut.obj_name, mut.namespace), mut.patch,
-                                   content_type="application/merge-patch+json")
-        if not _ok(status):
+def _apply_mutation(api: Any, state: RunState, mut: Mutation) -> dict[str, Any]:
+    path = object_path(mut.resource, mut.obj_name, mut.namespace)
+    if mut.resource == "nodes":
+        if not state.owned:
+            raise TargetRefusedError(f"{mut.name}: refusing to mutate node {mut.obj_name!r} on a non-owned cluster")
+        gstatus, cur = api.request("GET", path)
+        if not _ok(gstatus) or not isinstance(cur, dict):
+            raise VerificationError(f"{mut.name}: GET HTTP {gstatus}: {api_message(cur)}")
+        cur_meta = cur.get("metadata") or {}
+        cur_uid = cur_meta.get("uid")
+        cur_rv = cur_meta.get("resourceVersion")
+        if not cur_uid or not cur_rv:
+            raise VerificationError(f"{mut.name}: node {mut.obj_name} missing uid or resourceVersion")
+        patch_body = json.loads(json.dumps(mut.patch or {}))
+        patch_meta = dict(patch_body.get("metadata") or {})
+        patch_meta["uid"] = cur_uid
+        patch_meta["resourceVersion"] = cur_rv
+        patch_body["metadata"] = patch_meta
+        status, data = api.request("PATCH", path, patch_body, content_type="application/merge-patch+json")
+        if not _ok(status) or not isinstance(data, dict):
             raise VerificationError(f"{mut.name}: PATCH HTTP {status}: {api_message(data)}")
-        if mut.resource == "nodes":
-            unschedulable = bool((mut.patch or {}).get("spec", {}).get("unschedulable"))
-            state.cordoned_node = mut.obj_name if unschedulable else None
-        return
+        unschedulable = bool((mut.patch or {}).get("spec", {}).get("unschedulable"))
+        state.cordoned_node = mut.obj_name if unschedulable else None
+        return data
+
+    rec = _find_created(state, mut.resource, mut.obj_name, mut.namespace)
+    if rec is None:
+        raise VerificationError(f"{mut.name}: refusing to mutate {mut.resource}/{mut.obj_name}: not created by this run")
+    gstatus, cur = api.request("GET", path)
+    if not _ok(gstatus) or not isinstance(cur, dict):
+        raise VerificationError(f"{mut.name}: GET HTTP {gstatus}: {api_message(cur)}")
+    cur_meta = cur.get("metadata") or {}
+    cur_uid = cur_meta.get("uid")
+    cur_rv = cur_meta.get("resourceVersion")
+    if cur_uid != rec.uid:
+        raise VerificationError(
+            f"{mut.name}: refusing to mutate {mut.resource}/{mut.obj_name}: "
+            f"UID mismatch (got {cur_uid!r}, expected {rec.uid!r})"
+        )
+    if not cur_rv:
+        raise VerificationError(f"{mut.name}: {mut.resource}/{mut.obj_name} has no metadata.resourceVersion")
+
+    if mut.action == "merge-patch":
+        patch_body = json.loads(json.dumps(mut.patch or {}))
+        patch_meta = dict(patch_body.get("metadata") or {})
+        patch_meta["uid"] = rec.uid
+        patch_meta["resourceVersion"] = cur_rv
+        patch_body["metadata"] = patch_meta
+        status, data = api.request("PATCH", path, patch_body, content_type="application/merge-patch+json")
+        if not _ok(status) or not isinstance(data, dict):
+            raise VerificationError(f"{mut.name}: PATCH HTTP {status}: {api_message(data)}")
+        got_uid = (data.get("metadata") or {}).get("uid")
+        if got_uid != rec.uid:
+            raise VerificationError(f"{mut.name}: response UID mismatch (got {got_uid!r}, expected {rec.uid!r})")
+        return data
+
     if mut.action == "approve":
-        path = object_path(mut.resource, mut.obj_name, mut.namespace)
-        status, obj = api.request("GET", path)
-        if not _ok(status) or not isinstance(obj, dict):
-            raise VerificationError(f"{mut.name}: GET HTTP {status}: {api_message(obj)}")
-        obj.setdefault("status", {})["conditions"] = [
+        cur.setdefault("status", {})["conditions"] = [
             {"type": "Approved", "status": "True", "reason": "KSMGate", "message": "approved by the ksm gate"}
         ]
-        status, data = api.request("PUT", f"{path}/approval", obj)
-        if not _ok(status):
+        status, data = api.request("PUT", f"{path}/approval", cur)
+        if not _ok(status) or not isinstance(data, dict):
             raise VerificationError(f"{mut.name}: PUT /approval HTTP {status}: {api_message(data)}")
-        return
+        got_uid = (data.get("metadata") or {}).get("uid")
+        if got_uid != rec.uid:
+            raise VerificationError(f"{mut.name}: approval response UID mismatch (got {got_uid!r}, expected {rec.uid!r})")
+        return data
+
     raise GateError(f"unknown mutation action {mut.action!r}")
 
 
-def _delete(api: Any, state: RunState, obj: SeedObject) -> None:
-    rec = next((c for c in state.created if c.resource == obj.resource and c.name == obj.name
-                and c.namespace == obj.namespace), None)
+def _delete_and_confirm(
+    api: Any,
+    deps: Any,
+    rec: CreatedObject,
+    timeout_s: float,
+    poll_interval: float,
+) -> dict[str, Any]:
+    """Delete an object by UID precondition and confirm via GET that the UID is gone.
+
+    Never treats HTTP 202 Accepted or every 409 Conflict as completed cleanup:
+    - On 2xx (including 202), polls GET until 404 or a different UID appears.
+    - On 409, inspects GET: only treats as already-replaced if the live UID
+      differs from `rec.uid`; retries if the same UID is still present.
+    """
+    path = object_path(rec.resource, rec.name, rec.namespace)
+    opts = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": rec.uid}}
+    deadline = deps.monotonic() + timeout_s
+    last_status: int | None = None
+    while True:
+        status, data = api.request("DELETE", path, opts)
+        last_status = status
+        if status == 404:
+            return {"ok": True, "status": 404, "confirmed": "not_found"}
+        if status == 409:
+            gstatus, gdata = api.request("GET", path)
+            if gstatus == 404:
+                return {"ok": True, "status": 404, "confirmed": "not_found_after_409"}
+            if _ok(gstatus) and isinstance(gdata, dict):
+                cur_uid = (gdata.get("metadata") or {}).get("uid")
+                if cur_uid and cur_uid != rec.uid:
+                    return {
+                        "ok": True,
+                        "status": 409,
+                        "confirmed": "uid_replaced",
+                        "note": "UID changed: not ours, left alone",
+                    }
+            if deps.monotonic() >= deadline:
+                return {
+                    "ok": False,
+                    "status": 409,
+                    "error": f"DELETE {rec.resource}/{rec.name} returned 409 while UID {rec.uid} still active",
+                }
+            deps.sleep(poll_interval)
+            continue
+        if _ok(status):
+            while True:
+                gstatus, gdata = api.request("GET", path)
+                if gstatus == 404:
+                    return {"ok": True, "status": status, "confirmed": "gone"}
+                if _ok(gstatus) and isinstance(gdata, dict):
+                    cur_uid = (gdata.get("metadata") or {}).get("uid")
+                    if cur_uid and cur_uid != rec.uid:
+                        return {"ok": True, "status": status, "confirmed": "uid_replaced"}
+                if deps.monotonic() >= deadline:
+                    return {
+                        "ok": False,
+                        "status": last_status,
+                        "error": (
+                            f"DELETE {rec.resource}/{rec.name} returned HTTP {status} "
+                            f"but UID {rec.uid} still exists after {timeout_s:.0f}s"
+                        ),
+                    }
+                deps.sleep(poll_interval)
+        return {"ok": False, "status": status, "error": api_message(data)}
+
+
+def _delete(api: Any, deps: Any, cfg: GateConfig, state: RunState, obj: SeedObject) -> None:
+    rec = _find_created(state, obj.resource, obj.name, obj.namespace)
     if rec is None:
         raise GateError(f"delete {obj.resource}/{obj.name}: not created by this run")
-    status, data = api.request("DELETE", object_path(obj.resource, obj.name, obj.namespace),
-                               {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": rec.uid}})
-    if not _ok(status):
-        raise VerificationError(f"delete {obj.resource}/{obj.name}: HTTP {status}: {api_message(data)}")
+    res = _delete_and_confirm(api, deps, rec, cfg.converge_timeout, cfg.poll_interval)
+    if not res.get("ok"):
+        detail = res.get("error") or f"HTTP {res.get('status')}"
+        raise VerificationError(f"delete {obj.resource}/{obj.name}: {detail}")
     state.created.remove(rec)
 
 
@@ -2124,8 +2883,11 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
             f"only-harness={sorted(set(RESOURCES) - set(expected_types))}"
         )
 
+    state.workdir_pin = deps.make_workdir(cfg)
+    state.workdir = state.workdir_pin.path if isinstance(state.workdir_pin, PinnedWorkdir) else state.workdir_pin
+
     with _Phase(report, deps, "kube-state-metrics binary") as ph:
-        binary, ksm_info = deps.ensure_ksm_binary(cfg, versions)
+        binary, ksm_info = deps.ensure_ksm_binary(cfg, versions, state.workdir)
         selfrep = deps.ksm_self_report(binary)
         first = selfrep["version_text"].strip().splitlines()[:1]
         ksm_info["version_line"] = first[0] if first else ""
@@ -2138,12 +2900,14 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         report["ksm"] = ksm_info
         ph["detail"] = f"{ksm_info['version_line']} via {ksm_info['source']}"
 
-    state.workdir = deps.make_workdir(cfg)
-
     with _Phase(report, deps, "target") as ph:
         if cfg.bin_dir:
             state.owned = True
-            state.server = deps.start_server(cfg, state.workdir)
+            state.server = deps.start_server(
+                cfg,
+                state.workdir,
+                on_spawn=lambda s: setattr(state, "server", s),
+            )
             kubeconfig = pathlib.Path(state.server.kubeconfig)
         else:
             kubeconfig = pathlib.Path(cfg.kubeconfig or "")
@@ -2198,9 +2962,13 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
     current: dict[Any, Expectation] = {e.key: e for e in build_seed_expectations(plan, node_name)}
     kubeconfig_for_ksm = pathlib.Path(state.server.kubeconfig) if state.owned else pathlib.Path(cfg.kubeconfig or "")
 
+    def _register_ksm(ksm: Any) -> None:
+        if ksm not in state.ksms:
+            state.ksms.append(ksm)
+
     with _Phase(report, deps, "watch instance: initial sync") as ph:
-        ksm_watch = deps.start_ksm(binary, kubeconfig_for_ksm, state.workdir, "watch", cfg)
-        state.ksms.append(ksm_watch)
+        ksm_watch = deps.start_ksm(binary, kubeconfig_for_ksm, state.workdir, "watch", cfg, on_spawn=_register_ksm)
+        _register_ksm(ksm_watch)
         _poll(deps, cfg, [ksm_watch], "waiting for the initial list+watch of every collector", cfg.sync_timeout,
               _sync_probe(expected_types), expected_types)
         bi = build_info_version(_scrape(ksm_watch, "telemetry"))
@@ -2224,7 +2992,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
             if mut.expect_changed:
                 before = _snapshot_value(ksm_watch, *mut.expect_changed)
                 check(before is not None, f"{mut.name}: no pre-mutation sample of {mut.expect_changed[0]}")
-            _apply_mutation(api, state, mut)
+            updated_obj = _apply_mutation(api, state, mut)
             if mut.expect is not None:
                 current[mut.expect.key] = mut.expect
                 _poll(deps, cfg, [ksm_watch], f"waiting for '{mut.name}'", cfg.converge_timeout,
@@ -2232,20 +3000,40 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
                 entry["expect"] = mut.expect.describe()
             if mut.expect_changed:
                 fam, labels = mut.expect_changed
-
-                def changed(ksm: Any, fam: str = fam, labels: Any = labels, before: Any = before) -> list[str]:
-                    now = _snapshot_value(ksm, fam, labels)
-                    return [] if now is not None and now != before else [f"{fam} still {before}"]
-
-                _poll(deps, cfg, [ksm_watch], f"waiting for '{mut.name}'", cfg.converge_timeout, changed,
-                      expected_types)
-                entry["expect"] = f"{fam} changed from {before}"
+                rv_raw = (updated_obj.get("metadata") or {}).get("resourceVersion")
+                check(
+                    isinstance(rv_raw, str) and bool(rv_raw),
+                    f"{mut.name}: mutated response missing metadata.resourceVersion",
+                )
+                try:
+                    rv_val = float(rv_raw)
+                except ValueError as exc:
+                    raise VerificationError(
+                        f"{mut.name}: non-numeric metadata.resourceVersion {rv_raw!r}"
+                    ) from exc
+                check(
+                    math.isfinite(rv_val) and rv_val != before,
+                    f"{mut.name}: resourceVersion {rv_raw!r} did not advance from {before!r}",
+                )
+                rv_exp = Expectation(mut.resource, fam, labels, rv_val)
+                current[rv_exp.key] = rv_exp
+                _poll(
+                    deps,
+                    cfg,
+                    [ksm_watch],
+                    f"waiting for '{mut.name}' (exact rv={rv_raw})",
+                    cfg.converge_timeout,
+                    _expect_probe([rv_exp]),
+                    expected_types,
+                )
+                entry["resource_version"] = rv_raw
+                entry["expect"] = rv_exp.describe()
             entry["ok"] = True
         ph["detail"] = f"{len(report['mutations'])} mutations observed"
 
     with _Phase(report, deps, "relist instance") as ph:
-        ksm_relist = deps.start_ksm(binary, kubeconfig_for_ksm, state.workdir, "relist", cfg)
-        state.ksms.append(ksm_relist)
+        ksm_relist = deps.start_ksm(binary, kubeconfig_for_ksm, state.workdir, "relist", cfg, on_spawn=_register_ksm)
+        _register_ksm(ksm_relist)
         both = [ksm_watch, ksm_relist]
         _poll(deps, cfg, [ksm_relist], "waiting for the relist instance to sync", cfg.sync_timeout,
               _sync_probe(expected_types), expected_types)
@@ -2257,12 +3045,17 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         deletions = build_deletions(plan)
         gone: list[Expectation] = []
         for obj in deletions:
-            _delete(api, state, obj)
+            _delete(api, deps, cfg, state, obj)
             gone += [current.pop(k) for k in list(current) if expectation_of(current[k], obj)]
-        _poll(deps, cfg, both, "waiting for deleted objects to leave /metrics", cfg.converge_timeout,
-              _expect_probe(gone, absent=True), expected_types)
-        _poll(deps, cfg, both, "re-checking surviving objects", cfg.converge_timeout,
-              _expect_probe(list(current.values())), expected_types)
+        _poll(
+            deps,
+            cfg,
+            both,
+            "waiting for deleted objects to leave /metrics while surviving objects remain",
+            cfg.converge_timeout,
+            _snapshot_probe(present=list(current.values()), absent=gone),
+            expected_types,
+        )
         ph["detail"] = f"{len(deletions)} objects deleted, {len(gone)} family samples dropped"
 
     with _Phase(report, deps, "telemetry and logs") as ph:
@@ -2271,9 +3064,13 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
             report["telemetry"][ksm.label] = tele
             check(not tele["errors"], f"[{ksm.label}] reflector errors: {tele['errors']}")
             check(not tele["pending"], f"[{ksm.label}] collectors without a successful watch: {tele['pending']}")
-            findings = scan_ksm_log(ksm.log_text())
+            try:
+                findings = ksm.scan_log()
+            except OSError as exc:
+                raise VerificationError(f"[{ksm.label}] cannot read kube-state-metrics log: {exc}") from exc
             report["log_findings"][ksm.label] = findings
             check(not findings, f"[{ksm.label}] kube-state-metrics logged list/watch failures: {findings[:5]}")
+        report["criteria"]["all_default_collectors_synced"] = True
         ph["detail"] = "0 list errors, 0 watch errors across all collectors"
 
 
@@ -2281,7 +3078,7 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
     """Best-effort, ordered teardown; every step is recorded."""
     out: dict[str, Any] = {"ok": True, "steps": []}
 
-    def step(name: str, fn: Callable[[], Any]) -> None:
+    def step(name: str, fn: Callable[[], Any]) -> dict[str, Any]:
         rec: dict[str, Any] = {"name": name}
         try:
             res = fn()
@@ -2295,9 +3092,13 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
         if not ok:
             out["ok"] = False
         out["steps"].append(rec)
+        return rec
 
+    any_proc_stop_failed = False
     for ksm in reversed(state.ksms):
-        step(f"stop kube-state-metrics ({ksm.label})", ksm.stop)
+        rec = step(f"stop kube-state-metrics ({ksm.label})", ksm.stop)
+        if not rec.get("stopped", False):
+            any_proc_stop_failed = True
 
     server_up = state.server is not None and deps.server_alive(state.server)
     api_usable = state.api is not None and (not state.owned or server_up)
@@ -2306,36 +3107,84 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
         node = state.cordoned_node
 
         def uncordon() -> dict[str, Any]:
-            status, data = state.api.request("PATCH", object_path("nodes", node), {"spec": {"unschedulable": None}},
-                                             content_type="application/merge-patch+json")
+            gstatus, cur = state.api.request("GET", object_path("nodes", node))
+            patch_body: dict[str, Any] = {"spec": {"unschedulable": None}}
+            if _ok(gstatus) and isinstance(cur, dict):
+                meta = cur.get("metadata") or {}
+                if meta.get("uid") and meta.get("resourceVersion"):
+                    patch_body["metadata"] = {"uid": meta["uid"], "resourceVersion": meta["resourceVersion"]}
+            status, _ = state.api.request(
+                "PATCH",
+                object_path("nodes", node),
+                patch_body,
+                content_type="application/merge-patch+json",
+            )
             return {"ok": _ok(status), "status": status}
 
         step(f"uncordon node {node}", uncordon)
 
+    if state.pending_creates and api_usable and not state.owned:
+        for intent in list(state.pending_creates):
+            step(
+                f"reconcile {intent.resource}/{intent.name}",
+                lambda intent=intent: _reconcile_intent(state.api, state, intent),
+            )
+    elif state.pending_creates and not state.owned and not api_usable:
+        step(
+            "reconcile pending creates",
+            lambda: {"ok": False, "error": f"{len(state.pending_creates)} create intents could not be reconciled"},
+        )
+
     if state.created and api_usable and not state.owned:
         # Cluster-scoped objects one by one, then the namespace (cascades).
         for rec in [c for c in reversed(state.created) if c.namespace is None]:
-            def delete(rec: CreatedObject = rec) -> dict[str, Any]:
-                status, data = state.api.request(
-                    "DELETE", object_path(rec.resource, rec.name, rec.namespace),
-                    {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": rec.uid}},
-                )
-                if status == 409:
-                    return {"ok": True, "status": status, "note": "UID changed: not ours, left alone"}
-                return {"ok": _ok(status) or status == 404, "status": status}
-
-            step(f"delete {rec.resource}/{rec.name}", delete)
+            step(
+                f"delete {rec.resource}/{rec.name}",
+                lambda rec=rec: _delete_and_confirm(
+                    state.api, deps, rec, cfg.converge_timeout, cfg.poll_interval
+                ),
+            )
     elif state.created and state.owned:
         out["steps"].append({"name": "delete seeded objects", "ok": True,
                              "note": "owned server: objects go away with its data dir"})
 
     if state.server is not None:
-        step(f"stop {SERVER_BIN}", lambda: deps.stop_server(state.server))
+        alive_before_stop = deps.server_alive(state.server)
+
+        def _stop_owned_server() -> dict[str, Any]:
+            res = deps.stop_server(state.server)
+            if not isinstance(res, dict):
+                res = {"stopped": bool(res)}
+            if not alive_before_stop:
+                res = dict(res)
+                res["already_exited"] = True
+                res["ok"] = False
+                res.setdefault("error", f"{SERVER_BIN} already exited before shutdown")
+            elif res.get("signal") == "SIGKILL" or res.get("graceful") is False:
+                res = dict(res)
+                res["ok"] = False
+                res.setdefault("error", f"{SERVER_BIN} required forced SIGKILL")
+            return res
+
+        rec = step(f"stop {SERVER_BIN}", _stop_owned_server)
+        if not rec.get("stopped", False):
+            any_proc_stop_failed = True
 
     if cfg.keep_workdir and state.workdir is not None:
         out["steps"].append({"name": "keep work dir", "ok": True, "path": str(state.workdir)})
+    elif any_proc_stop_failed and state.workdir_pin is not None:
+        step(
+            "remove work dir",
+            lambda: {
+                "ok": False,
+                "removed": False,
+                "skipped": True,
+                "path": str(state.workdir),
+                "error": "refusing to remove work dir because a child process failed to stop",
+            },
+        )
     else:
-        step("remove work dir", lambda: deps.remove_workdir(state.workdir))
+        step("remove work dir", lambda: deps.remove_workdir(state.workdir_pin))
     return out
 
 
@@ -2344,37 +3193,76 @@ def run_gate(cfg: GateConfig, deps: Any = None) -> dict[str, Any]:
     report = new_report(cfg)
     state = RunState()
     t0 = deps.monotonic()
-    try:
-        _run_phases(cfg, deps, report, state)
-        report["verdict"] = "pass"
-    except TargetRefusedError as exc:
-        report["verdict"] = "refused"
-        report["errors"].append(str(exc))
-    except VerificationError as exc:
-        report["verdict"] = "fail"
-        report["errors"].append(str(exc))
-    except GateError as exc:
-        report["verdict"] = "error"
-        report["errors"].append(str(exc))
-    except Exception as exc:  # noqa: BLE001 - recorded, never swallowed silently
-        report["verdict"] = "error"
-        report["errors"].append(f"{type(exc).__name__}: {exc}")
-    finally:
-        report["teardown"] = teardown(cfg, deps, state)
-        if not report["teardown"]["ok"]:
-            report["errors"].append("teardown was not clean")
-            if report["verdict"] == "pass":
-                report["verdict"] = "fail"
-        report["duration_s"] = round(deps.monotonic() - t0, 3)
+    with _install_signal_handlers():
+        try:
+            _run_phases(cfg, deps, report, state)
+            _finalize_success_verdict(report)
+        except (KeyboardInterrupt, InterruptedBySignal) as exc:
+            report["verdict"] = "error"
+            report["counts_for_gate"] = False
+            report["interrupted"] = True
+            report["errors"].append(str(exc) or "interrupted")
+        except TargetRefusedError as exc:
+            report["verdict"] = "refused"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except VerificationError as exc:
+            report["verdict"] = "fail"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except GateError as exc:
+            report["verdict"] = "error"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - recorded, never swallowed silently
+            report["verdict"] = "error"
+            report["counts_for_gate"] = False
+            report["errors"].append(f"{type(exc).__name__}: {exc}")
+        finally:
+            with _defer_signals(raise_pending=False):
+                report["teardown"] = teardown(cfg, deps, state)
+            if not report["teardown"]["ok"]:
+                report["errors"].append("teardown was not clean")
+                if report["verdict"] in (VERDICT_PASS, VERDICT_PREP_PASS):
+                    report["verdict"] = "fail"
+            if report["verdict"] != VERDICT_PASS:
+                report["counts_for_gate"] = False
+            report["duration_s"] = round(deps.monotonic() - t0, 3)
     return report
 
 
 def write_report(report: dict[str, Any], path: str) -> None:
     dest = pathlib.Path(path)
+    try:
+        st = os.lstat(dest)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise GateError(f"refusing to write report to symlink {dest}")
+        if not stat.S_ISREG(st.st_mode):
+            raise GateError(f"refusing to write report to non-regular path {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, dest)
+    tmp, fd = _create_exclusive_file(dest.parent, f".{dest.name}.", ".tmp", mode=0o600)
+    try:
+        payload = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            st2 = os.lstat(dest)
+        except FileNotFoundError:
+            st2 = None
+        if st2 is not None and (stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode)):
+            raise GateError(f"refusing to replace symlink or non-regular path {dest}")
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2437,10 +3325,18 @@ def main(argv: list[str] | None = None, deps: Any = None) -> int:
         return EXIT_ERROR
     report = run_gate(cfg, deps)
     if args.report_out:
-        write_report(report, args.report_out)
+        try:
+            write_report(report, args.report_out)
+        except (GateError, OSError) as exc:
+            log(f"error: failed to write report {args.report_out}: {exc}")
+            return EXIT_ERROR
     for err in report["errors"]:
         log(f"error: {err}")
-    log(f"verdict: {report['verdict'].upper()} in {report['duration_s']:.1f}s")
+    extra = ""
+    if report["verdict"] == VERDICT_PREP_PASS:
+        missing = ", ".join(report.get("missing_criteria") or [])
+        extra = f" (counts_for_gate=false; missing: {missing})"
+    log(f"verdict: {report['verdict'].upper()}{extra} in {report['duration_s']:.1f}s")
     return VERDICT_EXIT.get(report["verdict"], EXIT_ERROR)
 
 
