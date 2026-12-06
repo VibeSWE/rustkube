@@ -60,7 +60,21 @@ async fn registers_node_with_capacity_labels_conditions_and_taints() {
             .any(|a| a.type_ == "InternalIP" && a.address == "192.168.1.10")
     );
     assert!(n.status.addresses.iter().any(|a| a.type_ == "Hostname"));
-    assert_eq!(n.status.node_info.kubelet_version, "v1.33.0-rustkube");
+    assert_eq!(n.status.node_info.kubelet_version, "v1.37.3-rustkube");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            !n.status.node_info.kernel_version.is_empty()
+                && n.status.node_info.kernel_version != "<unknown>",
+            "expected real kernelVersion, got {:?}",
+            n.status.node_info.kernel_version
+        );
+        assert!(
+            !n.status.node_info.os_image.is_empty() && n.status.node_info.os_image != "<unknown>",
+            "expected real osImage, got {:?}",
+            n.status.node_info.os_image
+        );
+    }
     assert_eq!(n.status.daemon_endpoints.kubelet_endpoint.port, 10250);
     for ty in [
         "MemoryPressure",

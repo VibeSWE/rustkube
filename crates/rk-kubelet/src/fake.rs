@@ -1960,6 +1960,16 @@ impl PodRuntime for FakeRuntime {
         ready(Self::remove_sandbox_now(&self.inner, pod_uid))
     }
 
+    fn release_container_filesystems(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_container_filesystems {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
+    }
+
     fn remove_sandbox_held(
         &self,
         pod_uid: &str,

@@ -274,8 +274,10 @@ impl NodeStreamingBackend {
 
     /// Resolves `target`'s log file asynchronously, using `PodStatus` when
     /// `self.pods` is present (exact upstream `validateContainerLogStatus`,
-    /// preserving `--previous` during `CrashLoopBackOff` and Pod UID binding)
-    /// and falling back to runtime-only attempt lookup in standalone unit tests.
+    /// preserving `--previous` during `CrashLoopBackOff` and Pod UID binding,
+    /// and falling back safely to confined CRI log files on disk when a
+    /// completed pod's runtime record is gone) and falling back to
+    /// runtime-only attempt lookup in standalone unit tests.
     async fn resolve_target(
         &self,
         target: &ContainerRef,
@@ -305,44 +307,76 @@ impl NodeStreamingBackend {
                     )));
                 }
             }
-            let full_cid = validate_container_log_status(
+            let pod_dir = format!("{}_{}_{pod_uid}", pod_ref.namespace, pod_ref.name);
+            let full_cid = match validate_container_log_status(
                 &pod_ref.name,
                 &pod_status,
                 &target.container,
                 previous,
-            )?;
+            ) {
+                Ok(cid) => cid,
+                Err(status_err) if previous => {
+                    if let Some(prev_target) = self
+                        .fallback_previous_disk_log(
+                            &pod_status,
+                            &pod_uid,
+                            &pod_dir,
+                            &target.container,
+                        )
+                        .await?
+                    {
+                        return Ok(prev_target);
+                    }
+                    return Err(status_err);
+                }
+                Err(e) => return Err(e),
+            };
             let raw_cid = full_cid
                 .strip_prefix(CONTAINER_ID_PREFIX)
                 .unwrap_or(full_cid.as_str());
-            let sb = self
-                .runtime
-                .sandboxes()
-                .await?
-                .into_iter()
-                .find(|s| {
-                    s.pod_uid == pod_uid
-                        && s.namespace == pod_ref.namespace
-                        && s.name == pod_ref.name
-                })
-                .ok_or_else(|| {
-                    BackendError::not_found(format!(
-                        "pod {}/{} sandbox ({pod_uid}) is not available",
-                        pod_ref.namespace, pod_ref.name
-                    ))
-                })?;
-            let c = self
-                .runtime
-                .containers(&pod_uid)
-                .await?
-                .into_iter()
-                .find(|c| c.id == raw_cid && c.name == target.container)
-                .ok_or_else(|| {
-                    BackendError::not_found(format!(
+            let sb = self.runtime.sandboxes().await?.into_iter().find(|s| {
+                s.pod_uid == pod_uid && s.namespace == pod_ref.namespace && s.name == pod_ref.name
+            });
+            if let Some(sb) = sb {
+                if let Some(c) = self
+                    .runtime
+                    .containers(&pod_uid)
+                    .await?
+                    .into_iter()
+                    .find(|c| c.id == raw_cid && c.name == target.container)
+                {
+                    (sb, c)
+                } else {
+                    let Some(attempt) =
+                        verified_attempt_from_cid(&pod_uid, &target.container, raw_cid)
+                    else {
+                        return Err(BackendError::not_found(format!(
+                            "container {:?} ({raw_cid}) in pod {}/{} not found in runtime",
+                            target.container, pod_ref.namespace, pod_ref.name
+                        )));
+                    };
+                    return self
+                        .verify_disk_log_target(
+                            pod_dir,
+                            &target.container,
+                            attempt,
+                            pod_ref,
+                            raw_cid,
+                        )
+                        .await;
+                }
+            } else {
+                let Some(attempt) = verified_attempt_from_cid(&pod_uid, &target.container, raw_cid)
+                else {
+                    return Err(BackendError::not_found(format!(
                         "container {:?} ({raw_cid}) in pod {}/{} not found in runtime",
                         target.container, pod_ref.namespace, pod_ref.name
-                    ))
-                })?;
-            (sb, c)
+                    )));
+                };
+                return self
+                    .verify_disk_log_target(pod_dir, &target.container, attempt, pod_ref, raw_cid)
+                    .await;
+            }
         } else {
             self.log_attempt(target, previous).await?
         };
@@ -370,6 +404,87 @@ impl NodeStreamingBackend {
             .map_err(|e| io_error("write fake runtime container log", &e))?;
         }
         Ok(log)
+    }
+
+    async fn verify_disk_log_target(
+        &self,
+        pod_dir: String,
+        container: &str,
+        attempt: u32,
+        pod_ref: &PodRef,
+        raw_cid: &str,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let confined = ConfinedLogTarget::cri(
+            self.log_root.clone(),
+            pod_dir,
+            container.to_owned(),
+            format!("{attempt}.log"),
+        )?
+        .with_attempt_state(AttemptState::Terminated);
+        let check = confined.clone();
+        let verified = tokio::task::spawn_blocking(move || check.verify_regular_file())
+            .await
+            .map_err(|e| BackendError::internal(format!("verify log target task failed: {e}")))?;
+        match verified {
+            Ok(()) => Ok(confined),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(BackendError::not_found(format!(
+                "container {container:?} ({raw_cid}) in pod {}/{} not found in runtime or log root",
+                pod_ref.namespace, pod_ref.name
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn fallback_previous_disk_log(
+        &self,
+        pod_status: &v1::PodStatus,
+        pod_uid: &str,
+        pod_dir: &str,
+        container: &str,
+    ) -> Result<Option<ConfinedLogTarget>, BackendError> {
+        let Some(cs) = pod_status
+            .container_statuses
+            .iter()
+            .chain(pod_status.init_container_statuses.iter())
+            .chain(pod_status.ephemeral_container_statuses.iter())
+            .find(|cs| cs.name == container)
+        else {
+            return Ok(None);
+        };
+        let current_cid = cs
+            .state
+            .terminated
+            .as_deref()
+            .map(|t| t.container_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| (!cs.container_id.is_empty()).then_some(cs.container_id.as_str()));
+        let Some(full_cid) = current_cid else {
+            return Ok(None);
+        };
+        let raw_cid = full_cid
+            .strip_prefix(CONTAINER_ID_PREFIX)
+            .unwrap_or(full_cid);
+        let Some(prev_attempt) =
+            verified_attempt_from_cid(pod_uid, container, raw_cid).and_then(|n| n.checked_sub(1))
+        else {
+            return Ok(None);
+        };
+        let confined = ConfinedLogTarget::cri(
+            self.log_root.clone(),
+            pod_dir.to_owned(),
+            container.to_owned(),
+            format!("{prev_attempt}.log"),
+        )?
+        .with_attempt_state(AttemptState::Terminated);
+        let check = confined.clone();
+        let verified = tokio::task::spawn_blocking(move || check.verify_regular_file())
+            .await
+            .map_err(|e| BackendError::internal(format!("verify log target task failed: {e}")))?;
+        match verified {
+            Ok(()) => Ok(Some(confined)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Probes log-drain completion for the exact bound attempt being followed,
@@ -649,6 +764,14 @@ fn parse_followed_attempt<'a>(
         .parse::<u64>()
         .ok()?;
     Some((uid, attempt))
+}
+
+/// Extracts and verifies the container restart attempt from a kubelet-issued
+/// container ID (`k<fnv1a64(pod_uid, container)>-<attempt>`).
+fn verified_attempt_from_cid(pod_uid: &str, container: &str, raw_cid: &str) -> Option<u32> {
+    let (_, suffix) = raw_cid.rsplit_once('-')?;
+    let attempt = suffix.parse::<u32>().ok()?;
+    (rk_kubelet::runtime::container_id(pod_uid, container, attempt) == raw_cid).then_some(attempt)
 }
 
 /// Map a runtime container's `(state, logs_drained)` to [`AttemptState`], preserving
@@ -2772,6 +2895,307 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::BadRequest
+        );
+    }
+
+    fn terminated_pod_status(
+        phase: &str,
+        cid: &str,
+        exit_code: i32,
+        prev_cid: Option<&str>,
+    ) -> v1::PodStatus {
+        v1::PodStatus {
+            phase: phase.to_owned(),
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: format!("{CONTAINER_ID_PREFIX}{cid}"),
+                restart_count: i32::from(prev_cid.is_some()),
+                state: v1::ContainerState {
+                    terminated: Some(Box::new(v1::ContainerStateTerminated {
+                        container_id: format!("{CONTAINER_ID_PREFIX}{cid}"),
+                        exit_code,
+                        reason: if exit_code == 0 {
+                            "Completed".to_owned()
+                        } else {
+                            "Error".to_owned()
+                        },
+                        ..v1::ContainerStateTerminated::default()
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                last_state: prev_cid.map_or_else(v1::ContainerState::default, |prev| {
+                    v1::ContainerState {
+                        terminated: Some(Box::new(v1::ContainerStateTerminated {
+                            container_id: format!("{CONTAINER_ID_PREFIX}{prev}"),
+                            exit_code: 1,
+                            reason: "Error".to_owned(),
+                            ..v1::ContainerStateTerminated::default()
+                        })),
+                        ..v1::ContainerState::default()
+                    }
+                }),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        }
+    }
+
+    async fn read_all_logs(
+        backend: Arc<dyn StreamingBackend>,
+        target: ContainerRef,
+        previous: bool,
+    ) -> Result<String, BackendError> {
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut rx = rk_kubelet_streaming::logs::stream_logs(
+            backend,
+            target,
+            rk_kubelet_streaming::logs::LogOptions {
+                previous,
+                ..rk_kubelet_streaming::logs::LogOptions::default()
+            },
+            Duration::from_millis(20),
+            shutdown,
+            None,
+        )
+        .await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// C.1: Completed (`Succeeded` and `Failed`) pods serve logs from retained
+    /// stopped-sandbox/exited-container records AND via confined disk fallback
+    /// after runtime record eviction, including `previous=true` (`<n-1>.log`),
+    /// returning 404 only when neither runtime record nor disk log exists.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn c1_completed_pod_logs_retained_record_and_disk_fallback() {
+        use rk_kubelet::clock::SystemClock;
+        use rk_kubelet::runtime::{ContainerConfig, SandboxConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().join("logs");
+        let uid = "44444444-4444-4444-4444-444444444444";
+        let cdir = log_root.join(format!("default_job_{uid}")).join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log0 = cdir.join("0.log");
+        let log1 = cdir.join("1.log");
+        std::fs::write(&log0, b"2026-01-01T00:00:00Z stdout F attempt-0-failed\n").unwrap();
+        std::fs::write(
+            &log1,
+            b"2026-01-01T00:00:05Z stdout F attempt-1-succeeded\n",
+        )
+        .unwrap();
+
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: "job".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "job".to_owned(),
+            host_network: false,
+            share_pid: false,
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+        let cid0 = rk_kubelet::runtime::container_id(uid, "app", 0);
+        let cid1 = rk_kubelet::runtime::container_id(uid, "app", 1);
+        for (attempt, cid, path) in [(0u32, &cid0, &log0), (1u32, &cid1, &log1)] {
+            fake.create_container(&ContainerConfig {
+                pod_uid: uid.to_owned(),
+                pod_name: "job".to_owned(),
+                pod_namespace: "default".to_owned(),
+                name: "app".to_owned(),
+                attempt,
+                id: cid.clone(),
+                log_path: path.display().to_string(),
+                ..ContainerConfig::default()
+            })
+            .await
+            .unwrap();
+            fake.start_container(cid).await.unwrap();
+            fake.crash(cid, i32::from(attempt == 0));
+        }
+        // Stop sandbox (retaining stopped sandbox & exited container records).
+        fake.stop_sandbox(uid, Duration::ZERO).await.unwrap();
+
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "job".to_owned(),
+                uid: Some(uid.to_owned()),
+            },
+            container: "app".to_owned(),
+        };
+
+        // 1. Served from retained exited container record.
+        let pods = test_pod_lookup(
+            "default",
+            "job",
+            uid,
+            terminated_pod_status("Succeeded", &cid1, 0, Some(&cid0)),
+        );
+        let backend: Arc<dyn StreamingBackend> = Arc::new(NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            pods,
+            log_root.clone(),
+        ));
+        assert_eq!(
+            read_all_logs(Arc::clone(&backend), target.clone(), false)
+                .await
+                .unwrap(),
+            "attempt-1-succeeded\n"
+        );
+        assert_eq!(
+            read_all_logs(Arc::clone(&backend), target.clone(), true)
+                .await
+                .unwrap(),
+            "attempt-0-failed\n"
+        );
+
+        // 2. Evict sandbox & container records (e.g. runtime restart): disk fallback serves both.
+        fake.remove_sandbox(uid).await.unwrap();
+        assert!(fake.sandbox_uids().is_empty());
+        assert_eq!(
+            read_all_logs(Arc::clone(&backend), target.clone(), false)
+                .await
+                .unwrap(),
+            "attempt-1-succeeded\n"
+        );
+        assert_eq!(
+            read_all_logs(Arc::clone(&backend), target.clone(), true)
+                .await
+                .unwrap(),
+            "attempt-0-failed\n"
+        );
+
+        // 3. Even if `lastState.terminated` is absent, `previous=true` falls back to `<n-1>.log`.
+        let pods_no_last = test_pod_lookup(
+            "default",
+            "job",
+            uid,
+            terminated_pod_status("Failed", &cid1, 1, None),
+        );
+        let backend_no_last: Arc<dyn StreamingBackend> = Arc::new(NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            pods_no_last,
+            log_root.clone(),
+        ));
+        assert_eq!(
+            read_all_logs(Arc::clone(&backend_no_last), target.clone(), true)
+                .await
+                .unwrap(),
+            "attempt-0-failed\n"
+        );
+
+        // 4. Delete log files on disk -> now returns 404 NotFound (neither record nor file exists).
+        std::fs::remove_file(&log1).unwrap();
+        let err = read_all_logs(Arc::clone(&backend), target.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "expected 404, got {err:?}");
+    }
+
+    /// C.1 security: disk log fallback MUST reject symlinks at pod_dir, container,
+    /// leaf log file, and log_root (never leaking files outside `log_root`).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn c1_disk_log_fallback_rejects_symlink_escapes() {
+        use rk_kubelet::clock::SystemClock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("secret.log");
+        std::fs::write(&outside, b"2026-01-01T00:00:00Z stdout F TOP-SECRET\n").unwrap();
+
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        let uid = "55555555-5555-5555-5555-555555555555";
+        let cid0 = rk_kubelet::runtime::container_id(uid, "app", 0);
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "sym".to_owned(),
+                uid: Some(uid.to_owned()),
+            },
+            container: "app".to_owned(),
+        };
+
+        // Case A: leaf `0.log` is a symlink to outside secret.
+        let root_a = dir.path().join("logs-a");
+        let cdir_a = root_a.join(format!("default_sym_{uid}")).join("app");
+        std::fs::create_dir_all(&cdir_a).unwrap();
+        std::os::unix::fs::symlink(&outside, cdir_a.join("0.log")).unwrap();
+        let backend_a: Arc<dyn StreamingBackend> = Arc::new(NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            test_pod_lookup(
+                "default",
+                "sym",
+                uid,
+                terminated_pod_status("Succeeded", &cid0, 0, None),
+            ),
+            root_a,
+        ));
+        let err = read_all_logs(backend_a, target.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadRequest, "leaf symlink: {err:?}");
+
+        // Case B: `<container>` dir is a symlink to outside dir.
+        let root_b = dir.path().join("logs-b");
+        let pdir_b = root_b.join(format!("default_sym_{uid}"));
+        let outside_dir = dir.path().join("outside-dir");
+        std::fs::create_dir_all(&pdir_b).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(
+            outside_dir.join("0.log"),
+            b"2026-01-01T00:00:00Z stdout F SECRET-DIR\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, pdir_b.join("app")).unwrap();
+        let backend_b: Arc<dyn StreamingBackend> = Arc::new(NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            test_pod_lookup(
+                "default",
+                "sym",
+                uid,
+                terminated_pod_status("Succeeded", &cid0, 0, None),
+            ),
+            root_b,
+        ));
+        let err = read_all_logs(backend_b, target.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadRequest, "dir symlink: {err:?}");
+
+        // Case C: `<pod_dir>` is a symlink.
+        let root_c = dir.path().join("logs-c");
+        let outside_pod = dir.path().join("outside-pod");
+        std::fs::create_dir_all(&root_c).unwrap();
+        std::fs::create_dir_all(outside_pod.join("app")).unwrap();
+        std::fs::write(
+            outside_pod.join("app/0.log"),
+            b"2026-01-01T00:00:00Z stdout F SECRET-POD\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_pod, root_c.join(format!("default_sym_{uid}")))
+            .unwrap();
+        let backend_c: Arc<dyn StreamingBackend> = Arc::new(NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            test_pod_lookup(
+                "default",
+                "sym",
+                uid,
+                terminated_pod_status("Succeeded", &cid0, 0, None),
+            ),
+            root_c,
+        ));
+        let err = read_all_logs(backend_c, target, false).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::BadRequest,
+            "pod_dir symlink: {err:?}"
         );
     }
 }

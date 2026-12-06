@@ -560,7 +560,9 @@ fn pod_conditions(
         }
     }
     let t = to_time(now);
+    let generation = pod.metadata.generation;
     for c in &mut conds {
+        c.observed_generation = generation;
         c.last_transition_time = pod
             .status
             .conditions
@@ -576,6 +578,7 @@ fn pod_conditions(
     }
     if !conds.iter().any(|c| c.type_ == "PodScheduled") {
         let mut c = condition("PodScheduled", true, "", "");
+        c.observed_generation = generation;
         c.last_transition_time = input.start_time.unwrap_or(t);
         conds.push(c);
     }
@@ -620,6 +623,7 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         .or_else(|| input.message.clone())
         .unwrap_or_default();
     v1::PodStatus {
+        observed_generation: pod.metadata.generation,
         phase: phase.to_owned(),
         conditions: conds,
         message,
@@ -1192,6 +1196,44 @@ mod tests {
         assert_eq!(
             stored.status.resource_claim_statuses,
             created.status.resource_claim_statuses
+        );
+    }
+
+    #[test]
+    fn pod_status_tracks_metadata_generation_and_triggers_diff() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.generation = 1;
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let s1 = compute_pod_status(&pod, &input, t0);
+        assert_eq!(s1.observed_generation, 1);
+        for c in &s1.conditions {
+            assert_eq!(
+                c.observed_generation, 1,
+                "condition {} should carry observedGeneration=1",
+                c.type_
+            );
+        }
+
+        // Spec update bumps generation -> observedGeneration tracks it and status_differs triggers.
+        let mut pod2 = pod.clone();
+        pod2.metadata.generation = 2;
+        pod2.status = s1.clone();
+        let s2 = compute_pod_status(&pod2, &input, t0 + std::time::Duration::from_secs(10));
+        assert_eq!(s2.observed_generation, 2);
+        assert!(
+            status_differs(&s1, &s2),
+            "generation bump must trigger pods/status write"
         );
     }
 }

@@ -1306,6 +1306,20 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     /// Removes the sandbox and every container of the pod (`NotFound` is success).
     fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Releases the writable container filesystems (overlay rootfs mounts
+    /// and their upper layers) of every **exited** container of a completed
+    /// pod whose stopped sandbox, exited container records and log files are
+    /// retained until pod deletion: the records and logs stay readable
+    /// (`kubectl logs`, `previous=true`, `PodStatus`) while no mount or
+    /// writable-layer disk usage outlives completion. Idempotent;
+    /// [`Self::remove_sandbox`] releases whatever is left. Default: nothing
+    /// to release.
+    fn release_container_filesystems(
+        &self,
+        _pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(Ok(()))
+    }
     /// [`Self::stop_sandbox`] keeping `hold` alive until the stop has
     /// completely finished — even when this future is dropped first
     /// ([`TeardownHold`]).

@@ -278,6 +278,34 @@ impl ConfinedLogTarget {
         }
         Ok(())
     }
+
+    /// Verify that this confined log target exists as a regular file under `self.root`
+    /// without following symlinks on `self.root`, any intermediate directory, or the
+    /// leaf file.
+    ///
+    /// # Errors
+    /// - [`crate::ErrorKind::NotFound`] if the root, an intermediate directory, or the
+    ///   leaf file does not exist.
+    /// - [`crate::ErrorKind::BadRequest`] if any component is invalid, is a symlink
+    ///   (`ELOOP`), is not a directory where expected, or the leaf is not a regular file.
+    /// - [`crate::ErrorKind::Internal`] for other I/O errors.
+    pub fn verify_regular_file(&self) -> Result<(), BackendError> {
+        self.validate()?;
+        let root_fd = open_root_dir_fd(&self.root).map_err(|e| map_verify_io_err(&e))?;
+        stat_confined_log_id(root_fd.as_fd(), &self.dirs, &self.file_name)
+            .map(|_| ())
+            .map_err(|e| map_verify_io_err(&e))
+    }
+}
+
+fn map_verify_io_err(e: &io::Error) -> BackendError {
+    match e.kind() {
+        io::ErrorKind::NotFound => BackendError::not_found(format!("log file not found: {e}")),
+        io::ErrorKind::InvalidInput => {
+            BackendError::bad_request(format!("invalid log target: {e}"))
+        }
+        _ => BackendError::internal(format!("stat log file: {e}")),
+    }
 }
 
 fn is_single_component(s: &str) -> bool {
