@@ -1039,10 +1039,11 @@ pub fn local_subject_access_review(
 ///
 /// # Errors
 /// [`ReviewError::BadRequest`] when `spec.namespace` is empty.
+#[allow(clippy::needless_pass_by_value)]
 pub fn self_subject_rules_review(
     resolver: &dyn Authorizer,
     identity: &Identity,
-    mut review: SelfSubjectRulesReview,
+    review: SelfSubjectRulesReview,
 ) -> Result<SelfSubjectRulesReview, ReviewError> {
     if review.spec.namespace.is_empty() {
         return Err(ReviewError::BadRequest(String::from(
@@ -1050,31 +1051,36 @@ pub fn self_subject_rules_review(
         )));
     }
     let listing = resolver.rules_for(&Subject::from_identity(identity), &review.spec.namespace);
-    review.status = SubjectRulesReviewStatus {
-        resource_rules: Some(
-            listing
-                .resource_rules
-                .into_iter()
-                .map(|r| ResourceRule {
-                    verbs: Some(r.verbs),
-                    api_groups: r.api_groups,
-                    resources: r.resources,
-                    resource_names: r.resource_names,
-                })
-                .collect(),
-        ),
-        non_resource_rules: Some(
-            listing
-                .non_resource_rules
-                .into_iter()
-                .map(|r| NonResourceRule {
-                    verbs: Some(r.verbs),
-                    non_resource_urls: r.non_resource_urls,
-                })
-                .collect(),
-        ),
-        incomplete: listing.incomplete,
-        evaluation_error: listing.error,
-    };
-    Ok(review)
+    // Upstream `pkg/registry/authorization/selfsubjectrulesreview/rest.go:77-89`:
+    // constructs a fresh `SelfSubjectRulesReview` carrying only `status`
+    // (never echoing the caller's `metadata` or `spec.namespace`).
+    Ok(SelfSubjectRulesReview {
+        status: SubjectRulesReviewStatus {
+            resource_rules: Some(
+                listing
+                    .resource_rules
+                    .into_iter()
+                    .map(|r| ResourceRule {
+                        verbs: Some(r.verbs),
+                        api_groups: r.api_groups,
+                        resources: r.resources,
+                        resource_names: r.resource_names,
+                    })
+                    .collect(),
+            ),
+            non_resource_rules: Some(
+                listing
+                    .non_resource_rules
+                    .into_iter()
+                    .map(|r| NonResourceRule {
+                        verbs: Some(r.verbs),
+                        non_resource_urls: r.non_resource_urls,
+                    })
+                    .collect(),
+            ),
+            incomplete: listing.incomplete,
+            evaluation_error: listing.error,
+        },
+        ..SelfSubjectRulesReview::default()
+    })
 }

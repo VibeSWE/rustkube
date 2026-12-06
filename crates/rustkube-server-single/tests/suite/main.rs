@@ -15504,5 +15504,87 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         "collection ComponentStatus ?watch=true for admin must return 405: {body}"
     );
 
+    // B-8 & B-9 over shipped HTTPS (`SelfSubjectRulesReview`):
+    // - B-8: returns a fresh object carrying only `status` (does not echo
+    //   request `metadata.name` or `spec.namespace`).
+    // - B-9: keeps rules with `apiGroups` (or `resourceNames`) and empty `resources`.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"ssrr-b8-b9"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/roles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"ssrr-b9-no-res"},"rules":[{"apiGroups":[""],"verbs":["get"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"ssrr-b9-no-res"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"ssrr-b9-no-res"},"subjects":[{"kind":"ServiceAccount","name":"ssrr-b8-b9","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/ssrr-b8-b9/token",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let ssrr_tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ssrr_bearer = format!("Bearer {}", ssrr_tok["status"]["token"].as_str().unwrap());
+    let (code, body) = raw_https_request_body(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+        &kc.ca_cert_pem,
+        None,
+        &[
+            ("Authorization", &ssrr_bearer),
+            ("Content-Type", "application/json"),
+        ],
+        Bytes::from_static(
+            br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectRulesReview","metadata":{"name":"b8-echo"},"spec":{"namespace":"cimp"}}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "SSRR must return 201: {body}");
+    let ssrr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ssrr["kind"], "SelfSubjectRulesReview", "{ssrr}");
+    assert!(
+        ssrr["metadata"].get("name").is_none(),
+        "B-8: SSRR must not echo metadata.name: {ssrr}"
+    );
+    assert!(
+        ssrr["spec"].get("namespace").is_none(),
+        "B-8: SSRR must not echo spec.namespace: {ssrr}"
+    );
+    let rrules = ssrr["status"]["resourceRules"]
+        .as_array()
+        .expect("resourceRules array");
+    assert!(
+        rrules.iter().any(|r| {
+            r["apiGroups"] == serde_json::json!([""])
+                && r["verbs"] == serde_json::json!(["get"])
+                && r.get("resources")
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        }),
+        "B-9: SSRR must keep rule with apiGroups=[\"\"] and empty resources: {rrules:?}"
+    );
+
     h.shutdown().await.unwrap();
 }

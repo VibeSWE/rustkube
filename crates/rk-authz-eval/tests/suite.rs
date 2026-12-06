@@ -239,6 +239,48 @@ fn rules_listing_for_self_subject_rules_review() {
         "RBAC never synthesises system:masters rules"
     );
 
+    // B-9: RulesFor keeps resource rules that specify apiGroups or resourceNames
+    // even when `resources` is empty (upstream `rbac.go`).
+    let mut b9 = SnapshotBuilder::new();
+    b9.add_role(
+        RoleKind::Role,
+        "b9-no-res",
+        "dev",
+        vec![
+            Rule::new(["get"]).groups([""]),
+            Rule::new(["watch"]).names(["only-name"]),
+            Rule::new(["get"]).urls(["/healthz"]),
+        ],
+    );
+    b9.add_binding(BindingSpec::namespaced(
+        "dev",
+        "b9-no-res",
+        RoleRefSpec::role("b9-no-res"),
+        vec![SubjectSpec::user("b9user")],
+    ));
+    let b9_snap = b9.build();
+    let no_groups: Vec<String> = Vec::new();
+    let b9_list = b9_snap.list_rules_for(UserInfo::new("b9user", &no_groups), "dev");
+    assert_eq!(
+        b9_list.resource_rules.len(),
+        2,
+        "B-9: rules with apiGroups or resourceNames and empty resources must be kept: {:?}",
+        b9_list.resource_rules
+    );
+    assert!(
+        b9_list
+            .resource_rules
+            .iter()
+            .any(|r| r.api_groups == s(&[""]) && r.resources.is_empty() && r.verbs == s(&["get"]))
+    );
+    assert!(b9_list.resource_rules.iter().any(|r| {
+        r.resource_names == s(&["only-name"])
+            && r.resources.is_empty()
+            && r.api_groups.is_empty()
+            && r.verbs == s(&["watch"])
+    }));
+    assert_eq!(b9_list.non_resource_rules.len(), 1);
+
     let mut b = SnapshotBuilder::new();
     b.add_binding(BindingSpec::namespaced(
         "a",

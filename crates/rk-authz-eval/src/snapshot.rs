@@ -1107,7 +1107,13 @@ impl RbacSnapshot {
         let mut out = RuleListing::default();
         let found = self.rules_for(user, namespace);
         for rule in &found.rules {
-            if !rule.resources.is_empty() {
+            // Upstream `plugin/pkg/auth/authorizer/rbac/rbac.go` (`RulesFor`):
+            // emit a resource rule whenever any of `resourceNames`, `resources`,
+            // or `apiGroups` is non-empty (not only when `resources` is non-empty).
+            if !rule.resource_names.is_empty()
+                || !rule.resources.is_empty()
+                || !rule.api_groups.is_empty()
+            {
                 out.resource_rules.push(ResourceRuleInfo {
                     verbs: rule.verbs.clone(),
                     api_groups: rule.api_groups.clone(),

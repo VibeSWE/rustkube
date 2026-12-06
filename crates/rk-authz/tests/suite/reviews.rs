@@ -286,6 +286,41 @@ fn self_subject_rules_review_lists_effective_rules() {
 }
 
 #[test]
+fn b8_self_subject_rules_review_does_not_echo_spec_or_metadata() {
+    let snap = realistic_cache().compile();
+    let me = identity(
+        "system:serviceaccount:ml:app",
+        &["system:serviceaccounts", "system:authenticated"],
+    );
+    let mut req = SelfSubjectRulesReview {
+        spec: SelfSubjectRulesReviewSpec {
+            namespace: "ml".into(),
+        },
+        ..SelfSubjectRulesReview::default()
+    };
+    req.metadata.name = "caller-name".into();
+    req.metadata.labels.insert("k".into(), "v".into());
+    let out = self_subject_rules_review(&snap, &me, req).unwrap();
+    assert!(
+        out.spec.namespace.is_empty(),
+        "B-8: SelfSubjectRulesReview must return zero spec (not echo spec.namespace): {:?}",
+        out.spec
+    );
+    assert!(
+        out.metadata.name.is_empty() && out.metadata.labels.is_empty(),
+        "B-8: SelfSubjectRulesReview must return fresh empty metadata: {:?}",
+        out.metadata
+    );
+    assert!(
+        out.status
+            .resource_rules
+            .as_ref()
+            .is_some_and(|rr| rr.iter().any(|r| r.resources == ["configmaps"])),
+        "status must still contain effective rules"
+    );
+}
+
+#[test]
 fn authorizer_chain_is_default_deny_first_decision_wins() {
     let store = Arc::new(SnapshotStore::new(realistic_cache().compile()));
     let rbac: Arc<dyn Authorizer> = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
