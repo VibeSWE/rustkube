@@ -8,27 +8,41 @@
 //! rounds instead of ~65 sequential `fdatasync`s.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
+use rk_api_core::{
+    EndpointAddress, EndpointPort as CoreEndpointPort, EndpointSubset, Endpoints, Namespace,
+    Service, ServiceAccount, ServicePort, ServiceSpec,
+};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
+use rk_api_scheduling::{
+    PriorityClass,
+    defaults::PREEMPT_LOWER_PRIORITY,
+    validation::{SYSTEM_CLUSTER_CRITICAL, SYSTEM_CRITICAL_PRIORITY, SYSTEM_NODE_CRITICAL},
+};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
-    ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
-    GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope,
-    Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
+    ClientError, ContentFormat, CreateOptions, DeleteOptions, DeleteResult, EncodedBody,
+    GetOptions, GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX,
+    NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
 };
+use rk_informer::ShutdownSignal;
 use rk_raft_store::RaftStore;
+use rk_store_api::{KvStore as _, WatchCursor as _};
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V4_CONTROLLER_MANAGER,
-    ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
+    MIGRATION_V4_CONTROLLER_MANAGER, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER,
+    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
     bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
     controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_rbac_migration_marker, strip_node_scoped_resources, write_bootstrap_marker,
+    read_bootstrap_rbac_migration_marker, read_rbac_migration_marker, strip_node_scoped_resources,
+    strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
     write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
@@ -117,6 +131,15 @@ wire_object!(
 );
 wire_object!(ServiceObj, Service, "", "v1", "services", "Service", true);
 wire_object!(
+    EndpointsObj,
+    Endpoints,
+    "",
+    "v1",
+    "endpoints",
+    "Endpoints",
+    true
+);
+wire_object!(
     EndpointSliceObj,
     EndpointSlice,
     "discovery.k8s.io",
@@ -124,6 +147,15 @@ wire_object!(
     "endpointslices",
     "EndpointSlice",
     true
+);
+wire_object!(
+    PriorityClassObj,
+    PriorityClass,
+    "scheduling.k8s.io",
+    "v1",
+    "priorityclasses",
+    "PriorityClass",
+    false
 );
 wire_object!(
     ClusterRoleObj,
@@ -190,6 +222,12 @@ async fn drain_wave(mut set: JoinSet<Result<(), ServerError>>) -> Result<(), Ser
 }
 
 /// Builds the default `ServiceAccount` object for `namespace`.
+///
+/// When `automount` is `true` (upstream Kubernetes v1.37.3 default),
+/// `automountServiceAccountToken` is left unset (`None`), so default pods mount
+/// the projected ServiceAccount token unless they explicitly opt out. When
+/// `automount` is `false`, `automountServiceAccountToken` is explicitly set to
+/// `Some(false)`.
 #[must_use]
 pub(crate) fn default_service_account(namespace: &str, automount: bool) -> ServiceAccountObj {
     ServiceAccountObj(ServiceAccount {
@@ -199,9 +237,40 @@ pub(crate) fn default_service_account(namespace: &str, automount: bool) -> Servi
             namespace: namespace.to_owned(),
             ..ObjectMeta::default()
         },
-        automount_service_account_token: Some(automount),
+        automount_service_account_token: (!automount).then_some(false),
         ..ServiceAccount::default()
     })
+}
+
+/// Upstream built-in system `PriorityClass` objects
+/// (`k8s.io/kubernetes/pkg/apis/scheduling/v1/helpers.go`).
+#[must_use]
+pub(crate) fn system_priority_classes() -> [PriorityClassObj; 2] {
+    let mk = |name: &str, value: i32, description: &str| {
+        PriorityClassObj(PriorityClass {
+            type_meta: PriorityClass::type_meta(),
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            value,
+            global_default: false,
+            description: description.to_owned(),
+            preemption_policy: Some(PREEMPT_LOWER_PRIORITY.to_owned()),
+        })
+    };
+    [
+        mk(
+            SYSTEM_NODE_CRITICAL,
+            SYSTEM_CRITICAL_PRIORITY + 1000,
+            "Used for system critical pods that must not be moved from their current node.",
+        ),
+        mk(
+            SYSTEM_CLUSTER_CRITICAL,
+            SYSTEM_CRITICAL_PRIORITY,
+            "Used for system critical pods that must run in the cluster, but can be moved to another node if necessary.",
+        ),
+    ]
 }
 
 fn kubernetes_service(config: &ServerConfig, apiserver_port: u16) -> ServiceObj {
@@ -309,9 +378,111 @@ async fn ensure_kubernetes_service<C: RkClient>(
 const KUBERNETES_SLICE_MANAGER: &str = "rustkube-apiserver";
 const LABEL_MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const LABEL_SERVICE_NAME: &str = "kubernetes.io/service-name";
+/// Upstream `discovery.LabelSkipMirror` set on `Endpoints/default/kubernetes`
+/// (`pkg/controlplane/reconcilers/endpointsadapter.go`).
+const LABEL_SKIP_MIRROR: &str = "endpointslice.kubernetes.io/skip-mirror";
+
+fn kubernetes_endpoints(
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> EndpointsObj {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_SKIP_MIRROR.to_owned(), "true".to_owned());
+    let subsets = match endpoint_ip {
+        Some(ip) => vec![EndpointSubset {
+            addresses: vec![EndpointAddress {
+                ip: ip.to_string(),
+                ..EndpointAddress::default()
+            }],
+            not_ready_addresses: Vec::new(),
+            ports: vec![CoreEndpointPort {
+                name: "https".to_owned(),
+                port: i32::from(apiserver_port),
+                protocol: "TCP".to_owned(),
+                app_protocol: None,
+            }],
+        }],
+        None => Vec::new(),
+    };
+    EndpointsObj(Endpoints {
+        type_meta: Endpoints::type_meta(),
+        metadata: ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        subsets,
+    })
+}
+
+/// Converges `existing` onto `desired` (`subsets` and the `skip-mirror` label;
+/// foreign labels are kept). Returns whether anything changed.
+fn reconcile_kubernetes_endpoints(existing: &mut Endpoints, desired: &Endpoints) -> bool {
+    let mut changed = false;
+    if existing.subsets != desired.subsets {
+        existing.subsets.clone_from(&desired.subsets);
+        changed = true;
+    }
+    let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
+    for (k, v) in desired.metadata.labels.iter().flatten() {
+        if labels.get(k) != Some(v) {
+            labels.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Publishes and reconciles `Endpoints/default/kubernetes` for the apiserver
+/// listener (matching upstream `pkg/controlplane/reconcilers/lease.go`).
+async fn ensure_kubernetes_endpoints<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> Result<(), ServerError> {
+    let desired = kubernetes_endpoints(endpoint_ip, apiserver_port);
+    let existing = match client
+        .get_typed::<EndpointsObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(ep) => Some(ep),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "get default/kubernetes Endpoints: {e}"
+            )));
+        }
+    };
+    let Some(mut existing) = existing else {
+        return match client
+            .create_typed(ctx, &desired, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_already_exists() => Ok(()),
+            Err(e) => Err(err_bootstrap(format!(
+                "create default/kubernetes Endpoints: {e}"
+            ))),
+        };
+    };
+    if reconcile_kubernetes_endpoints(&mut existing.0, &desired.0) {
+        client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+            .map_err(|e| err_bootstrap(format!("update default/kubernetes Endpoints: {e}")))?;
+    }
+    Ok(())
+}
 
 fn kubernetes_endpoint_slice(
-    endpoint_ip: std::net::Ipv4Addr,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> EndpointSliceObj {
     let mut labels = BTreeMap::new();
@@ -320,7 +491,18 @@ fn kubernetes_endpoint_slice(
         LABEL_MANAGED_BY.to_owned(),
         KUBERNETES_SLICE_MANAGER.to_owned(),
     );
-    let ip = endpoint_ip.to_string();
+    let endpoints = match endpoint_ip {
+        Some(ip) => vec![Endpoint {
+            addresses: Some(vec![ip.to_string()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            ..Endpoint::default()
+        }],
+        None => Vec::new(),
+    };
     EndpointSliceObj(EndpointSlice {
         type_meta: EndpointSlice::type_meta(),
         metadata: ObjectMeta {
@@ -330,15 +512,7 @@ fn kubernetes_endpoint_slice(
             ..ObjectMeta::default()
         },
         address_type: "IPv4".to_owned(),
-        endpoints: Some(vec![Endpoint {
-            addresses: Some(vec![ip]),
-            conditions: EndpointConditions {
-                ready: Some(true),
-                serving: Some(true),
-                terminating: Some(false),
-            },
-            ..Endpoint::default()
-        }]),
+        endpoints: Some(endpoints),
         ports: Some(vec![EndpointPort {
             name: Some("https".to_owned()),
             protocol: Some("TCP".to_owned()),
@@ -348,16 +522,23 @@ fn kubernetes_endpoint_slice(
     })
 }
 
-/// Converges `existing` onto `desired` (endpoints, ports, address type,
-/// and the two ownership labels; foreign labels are kept). Returns whether
-/// anything changed.
+/// Returns whether `slice` is managed by this apiserver (`managed-by: rustkube-apiserver`).
+/// Foreign/administrator-managed slices (any other value or absent label) are preserved untouched.
+#[must_use]
+fn is_owned_kubernetes_slice(slice: &EndpointSlice) -> bool {
+    slice.metadata.label(LABEL_MANAGED_BY) == Some(KUBERNETES_SLICE_MANAGER)
+}
+
+/// Converges an owned, same-`addressType` `existing` slice onto `desired`
+/// (`endpoints`, `ports`, and `desired` labels; foreign labels are kept).
+/// Returns `false` without mutating `existing` if it is foreign-managed or
+/// has a different immutable `addressType` (which requires delete + recreate).
 fn reconcile_kubernetes_slice(existing: &mut EndpointSlice, desired: &EndpointSlice) -> bool {
+    if !is_owned_kubernetes_slice(existing) || existing.address_type != desired.address_type {
+        return false;
+    }
     let mut changed = false;
-    if existing.endpoints != desired.endpoints
-        || existing.ports != desired.ports
-        || existing.address_type != desired.address_type
-    {
-        existing.address_type.clone_from(&desired.address_type);
+    if existing.endpoints != desired.endpoints || existing.ports != desired.ports {
         existing.endpoints.clone_from(&desired.endpoints);
         existing.ports.clone_from(&desired.ports);
         changed = true;
@@ -372,115 +553,6 @@ fn reconcile_kubernetes_slice(existing: &mut EndpointSlice, desired: &EndpointSl
     changed
 }
 
-/// Publishes `EndpointSlice/default/kubernetes` for the apiserver listener.
-///
-/// Only an address the listener is actually reachable on is advertised
-/// ([`ServerConfig::kubernetes_endpoint_ip`]). When there is none (a
-/// loopback-only restart), a slice WE manage is deleted instead of leaving
-/// pods pointed at a stale, unreachable endpoint.
-async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    config: &ServerConfig,
-    apiserver_port: u16,
-) -> Result<(), ServerError> {
-    let Some(endpoint_ip) = config.kubernetes_endpoint_ip() else {
-        return delete_stale_kubernetes_endpoint_slice(client, ctx).await;
-    };
-    let desired = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
-    let existing = match client
-        .get_typed::<EndpointSliceObj>(
-            ctx,
-            NamespaceScope::Namespaced("default".to_owned()),
-            "kubernetes",
-            &GetOptions::default(),
-        )
-        .await
-    {
-        Ok(es) => Some(es),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => {
-            return Err(err_bootstrap(format!(
-                "get default/kubernetes EndpointSlice: {e}"
-            )));
-        }
-    };
-    let Some(mut existing) = existing else {
-        return match client
-            .create_typed(ctx, &desired, &CreateOptions::default())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if e.is_already_exists() => Ok(()),
-            Err(e) => Err(err_bootstrap(format!(
-                "create default/kubernetes EndpointSlice: {e}"
-            ))),
-        };
-    };
-    if reconcile_kubernetes_slice(&mut existing.0, &desired.0) {
-        client
-            .update_typed(ctx, &existing, &UpdateOptions::default())
-            .await
-            .map_err(|e| err_bootstrap(format!("update default/kubernetes EndpointSlice: {e}")))?;
-    }
-    Ok(())
-}
-
-/// Deletes the server-managed `default/kubernetes` EndpointSlice when the
-/// apiserver is not reachable from pods. The delete carries the observed
-/// `uid` **and** `resourceVersion` as preconditions, so a slice recreated or
-/// re-labelled (e.g. adopted by an administrator) after the read is never
-/// deleted; a 409 Conflict re-reads and re-decides.
-async fn delete_stale_kubernetes_endpoint_slice<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-) -> Result<(), ServerError> {
-    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
-        let existing = match client
-            .get_typed::<EndpointSliceObj>(
-                ctx,
-                NamespaceScope::Namespaced("default".to_owned()),
-                "kubernetes",
-                &GetOptions::default(),
-            )
-            .await
-        {
-            Ok(es) => es,
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) => {
-                return Err(err_bootstrap(format!(
-                    "get default/kubernetes EndpointSlice: {e}"
-                )));
-            }
-        };
-        if existing.0.metadata.label(LABEL_MANAGED_BY) != Some(KUBERNETES_SLICE_MANAGER) {
-            return Ok(());
-        }
-        let opts = observed_delete_preconditions(&existing.0.metadata);
-        match client
-            .delete_typed::<EndpointSliceObj>(
-                ctx,
-                NamespaceScope::Namespaced("default".to_owned()),
-                "kubernetes",
-                &opts,
-            )
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) if e.is_conflict() => {}
-            Err(e) => {
-                return Err(err_bootstrap(format!(
-                    "delete stale default/kubernetes EndpointSlice: {e}"
-                )));
-            }
-        }
-    }
-    Err(err_bootstrap(
-        "delete stale default/kubernetes EndpointSlice: it kept changing (409 Conflict)",
-    ))
-}
-
 /// `DeleteOptions` whose preconditions pin exactly the observed object:
 /// its `uid` and `resourceVersion` (each only when known).
 #[must_use]
@@ -493,6 +565,411 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
         })),
         ..DeleteOptions::default()
     }
+}
+
+/// Storage key of `EndpointSlice/default/kubernetes` watched by the background
+/// reconciler while an owned slice with mismatched `addressType` is terminating
+/// on finalizers.
+const KEY_KUBERNETES_ENDPOINTSLICE: &[u8] = b"/registry/endpointslices/default/kubernetes";
+const SLICE_RECONCILE_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const SLICE_RECONCILE_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Outcome of reconciling `EndpointSlice/default/kubernetes` during startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KubernetesSliceOutcome {
+    /// Reconciled (created, updated, already up-to-date, or preserved as foreign).
+    Ready,
+    /// An owned `default/kubernetes` slice with mismatched `addressType` is
+    /// still terminating (pending finalizers): startup must proceed so HTTPS
+    /// can serve finalizer removal, and [`run_kubernetes_endpoint_slice_reconciler`]
+    /// finishes recreating the `IPv4` slice once deletion completes.
+    PendingFinalization,
+}
+
+/// Parameters passed to [`run_kubernetes_endpoint_slice_reconciler`] when
+/// startup observed an owned terminating `default/kubernetes` EndpointSlice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingKubernetesSlice {
+    pub(crate) endpoint_ip: Option<std::net::Ipv4Addr>,
+    pub(crate) apiserver_port: u16,
+}
+
+/// Outcome of [`bootstrap_cluster_with_outcome`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BootstrapOutcome {
+    /// `Some` when an owned `EndpointSlice/default/kubernetes` with mismatched
+    /// immutable `addressType` is terminating on finalizers and requires a
+    /// post-HTTPS background reconciler to recreate the `IPv4` slice once
+    /// deletion completes.
+    pub(crate) pending_kubernetes_slice: Option<PendingKubernetesSlice>,
+}
+
+/// Publishes and reconciles `EndpointSlice/default/kubernetes` for the apiserver
+/// listener (matching upstream `pkg/controlplane/reconcilers/endpointsadapter.go`):
+///
+/// * Foreign/administrator-managed slices (`managed-by != rustkube-apiserver`) are
+///   preserved untouched.
+/// * Owned slices whose immutable `addressType` differs (e.g. `IPv6` -> `IPv4`) are
+///   deleted with `uid` + `resourceVersion` preconditions and recreated. If a
+///   finalizer keeps the slice terminating (`deletionTimestamp` set), startup
+///   returns [`KubernetesSliceOutcome::PendingFinalization`] instead of failing,
+///   so HTTPS can start and a background reconciler finishes recreation once
+///   finalizers clear.
+/// * Owned slices with matching `addressType` are reconciled in place.
+async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> Result<KubernetesSliceOutcome, ServerError> {
+    let desired = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(es) => Some(es),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "get default/kubernetes EndpointSlice: {e}"
+                )));
+            }
+        };
+        let Some(mut existing) = existing else {
+            match client
+                .create_typed(ctx, &desired, &CreateOptions::default())
+                .await
+            {
+                Ok(_) => return Ok(KubernetesSliceOutcome::Ready),
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "create default/kubernetes EndpointSlice: {e}"
+                    )));
+                }
+            }
+        };
+        if !is_owned_kubernetes_slice(&existing.0) {
+            return Ok(KubernetesSliceOutcome::Ready);
+        }
+        if existing.0.address_type != desired.0.address_type {
+            if existing.0.metadata.deletion_timestamp.is_some() {
+                return Ok(KubernetesSliceOutcome::PendingFinalization);
+            }
+            let opts = observed_delete_preconditions(&existing.0.metadata);
+            match client
+                .delete_typed::<EndpointSliceObj>(
+                    ctx,
+                    NamespaceScope::Namespaced("default".to_owned()),
+                    "kubernetes",
+                    &opts,
+                )
+                .await
+            {
+                Ok(DeleteResult::Object(obj)) if obj.0.metadata.deletion_timestamp.is_some() => {
+                    return Ok(KubernetesSliceOutcome::PendingFinalization);
+                }
+                Ok(_) => {}
+                Err(e) if e.is_not_found() => {}
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "delete default/kubernetes EndpointSlice for addressType replacement: {e}"
+                    )));
+                }
+            }
+            match client
+                .create_typed(ctx, &desired, &CreateOptions::default())
+                .await
+            {
+                Ok(_) => return Ok(KubernetesSliceOutcome::Ready),
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "recreate default/kubernetes EndpointSlice after addressType replacement: {e}"
+                    )));
+                }
+            }
+        }
+        if !reconcile_kubernetes_slice(&mut existing.0, &desired.0) {
+            return Ok(KubernetesSliceOutcome::Ready);
+        }
+        match client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(KubernetesSliceOutcome::Ready),
+            Err(e) if e.is_conflict() || e.is_not_found() => continue,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "update default/kubernetes EndpointSlice: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(
+        "reconcile default/kubernetes EndpointSlice: it kept changing (409 Conflict)",
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingSliceStep {
+    Done,
+    RetryImmediately,
+    WaitForChange,
+    RetryWithBackoff,
+}
+
+async fn try_reconcile_pending_kubernetes_slice<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired: &EndpointSliceObj,
+) -> PendingSliceStep {
+    let existing = match client
+        .get_typed::<EndpointSliceObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(es) => Some(es),
+        Err(e) if e.is_not_found() => None,
+        Err(_) => return PendingSliceStep::RetryWithBackoff,
+    };
+    let Some(mut existing) = existing else {
+        return match client
+            .create_typed(ctx, desired, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => PendingSliceStep::Done,
+            Err(e) if e.is_already_exists() => PendingSliceStep::RetryImmediately,
+            Err(_) => PendingSliceStep::RetryWithBackoff,
+        };
+    };
+    if !is_owned_kubernetes_slice(&existing.0) {
+        // A foreign/administrator-managed slice replaced it in the meantime; preserve untouched.
+        return PendingSliceStep::Done;
+    }
+    if existing.0.address_type != desired.0.address_type {
+        if existing.0.metadata.deletion_timestamp.is_some() {
+            // Still waiting for the terminating owned slice to finish finalization.
+            return PendingSliceStep::WaitForChange;
+        }
+        // A live owned slice with mismatched immutable `addressType` replaced
+        // the finalized one before we could recreate `IPv4`; delete it with
+        // UID + `resourceVersion` preconditions so we never delete a concurrent
+        // foreign or `IPv4` replacement.
+        let opts = observed_delete_preconditions(&existing.0.metadata);
+        return match client
+            .delete_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &opts,
+            )
+            .await
+        {
+            Ok(DeleteResult::Object(obj)) if obj.0.metadata.deletion_timestamp.is_some() => {
+                PendingSliceStep::WaitForChange
+            }
+            Ok(_) => PendingSliceStep::RetryImmediately,
+            Err(e) if e.is_not_found() || e.is_conflict() => PendingSliceStep::RetryImmediately,
+            Err(_) => PendingSliceStep::RetryWithBackoff,
+        };
+    }
+    if !reconcile_kubernetes_slice(&mut existing.0, &desired.0) {
+        return PendingSliceStep::Done;
+    }
+    match client
+        .update_typed(ctx, &existing, &UpdateOptions::default())
+        .await
+    {
+        Ok(_) => PendingSliceStep::Done,
+        Err(e) if e.is_conflict() || e.is_not_found() => PendingSliceStep::RetryImmediately,
+        Err(_) => PendingSliceStep::RetryWithBackoff,
+    }
+}
+
+/// Lightweight, shutdown-cancellable background task spawned when startup
+/// initiated deletion of an owned `default/kubernetes` EndpointSlice with a
+/// mismatched `addressType` that remained terminating on finalizers.
+///
+/// Watches `/registry/endpointslices/default/kubernetes` directly on `store`
+/// (anchored before each reconcile pass so no delete event is missed) and
+/// recreates the `IPv4` `default/kubernetes` slice over `client` once deletion
+/// finishes, while preserving any foreign-managed slice untouched if one
+/// replaced it in the meantime.
+pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
+    store: RaftStore,
+    client: C,
+    pending: PendingKubernetesSlice,
+    mut shutdown: ShutdownSignal,
+) where
+    C: RkClient + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(bootstrap_identity());
+    let desired = kubernetes_endpoint_slice(pending.endpoint_ip, pending.apiserver_port);
+    let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
+    let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
+
+    loop {
+        if shutdown.is_triggered() {
+            return;
+        }
+        if watch.is_none() {
+            let rev_res = tokio::select! {
+                () = shutdown.cancelled() => return,
+                r = store.read_index() => r,
+            };
+            match rev_res.and_then(|rev| store.subscribe(KEY_KUBERNETES_ENDPOINTSLICE, rev)) {
+                Ok(w) => {
+                    watch = Some(w);
+                }
+                Err(_) => {
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
+                    tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        () = tokio::time::sleep(wait) => continue,
+                    }
+                }
+            }
+        }
+
+        let step = tokio::select! {
+            () = shutdown.cancelled() => return,
+            s = try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired) => s,
+        };
+        match step {
+            PendingSliceStep::Done => return,
+            PendingSliceStep::RetryImmediately => {
+                backoff = SLICE_RECONCILE_RETRY_INITIAL;
+            }
+            PendingSliceStep::WaitForChange => {
+                backoff = SLICE_RECONCILE_RETRY_INITIAL;
+                if let Some(w) = watch.as_mut() {
+                    let ev = tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        r = w.next_event() => r,
+                    };
+                    if ev.is_err() {
+                        watch = None;
+                    } else {
+                        loop {
+                            match w.try_next() {
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    watch = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PendingSliceStep::RetryWithBackoff => {
+                let wait = backoff;
+                backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    }
+}
+
+/// One-time, idempotent R1-to-R2 upgrade migration for
+/// `ClusterRole/system:rk-bootstrap`.
+///
+/// A durable store initialized by R1 (`711527bc`) already carries the
+/// `"v3-complete"` bootstrap marker, so steady-state restarts skip Wave 2's
+/// full RBAC upsert. Unless [`MIGRATION_V1_BOOTSTRAP_ROLE_NARROW`] is already
+/// recorded under [`crate::authz::KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER`], this
+/// strips ONLY the R1-era `endpoints` resource and
+/// `scheduling.k8s.io/priorityclasses` rule from `ClusterRole/system:rk-bootstrap`
+/// (`resourceVersion`-guarded), preserving any unrelated administrator edits
+/// and respecting administrator deletion (never recreating an absent role).
+///
+/// # Errors
+/// [`ServerError`] on API or storage failure.
+pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &RaftStore,
+    created_by_full_bootstrap: bool,
+) -> Result<(), ServerError> {
+    let marker = read_bootstrap_rbac_migration_marker(store).await?;
+    if marker.as_deref() == Some(MIGRATION_V1_BOOTSTRAP_ROLE_NARROW) {
+        return Ok(());
+    }
+    if !created_by_full_bootstrap {
+        let mut converged = false;
+        for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+            let mut existing = match client
+                .get_typed::<ClusterRoleObj>(
+                    ctx,
+                    NamespaceScope::Cluster,
+                    ROLE_BOOTSTRAP,
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                Ok(cr) => cr,
+                Err(e) if e.is_not_found() => {
+                    converged = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "get ClusterRole/{ROLE_BOOTSTRAP} for R1 migration: {e}"
+                    )));
+                }
+            };
+            let Some(rules) = existing.0.rules.as_mut() else {
+                converged = true;
+                break;
+            };
+            if !strip_r1_bootstrap_role_grants(rules) {
+                converged = true;
+                break;
+            }
+            match client
+                .update_typed(ctx, &existing, &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => {
+                    converged = true;
+                    break;
+                }
+                Err(e) if e.is_conflict() => {}
+                Err(e) if e.is_not_found() => {
+                    converged = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "migrate R1 ClusterRole/{ROLE_BOOTSTRAP}: {e}"
+                    )));
+                }
+            }
+        }
+        if !converged {
+            return Err(err_bootstrap(format!(
+                "migrate R1 ClusterRole/{ROLE_BOOTSTRAP}: too many resourceVersion conflicts"
+            )));
+        }
+    }
+    write_bootstrap_rbac_migration_marker(store, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW).await
 }
 
 /// One-time, idempotent `v4-controller-manager` RBAC migration.
@@ -886,8 +1363,26 @@ pub async fn bootstrap_cluster<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
+    bootstrap_cluster_with_outcome(client, store, config, apiserver_port, plan)
+        .await
+        .map(|_| ())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn bootstrap_cluster_with_outcome<C>(
+    client: &C,
+    store: &RaftStore,
+    config: &ServerConfig,
+    apiserver_port: u16,
+    plan: BootstrapPlan,
+) -> Result<BootstrapOutcome, ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
     let ctx = RequestContext::new(bootstrap_identity());
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
+    let endpoint_ip = config.kubernetes_endpoint_ip();
+    let slice_pending = Arc::new(AtomicBool::new(false));
 
     // Wave 0: durably record a fresh first boot BEFORE any object is written so
     // an interruption at ANY later point is recognised as an interrupted first
@@ -931,9 +1426,24 @@ where
         let c = client.clone();
         let ctx = ctx.clone();
         let cfg = config.clone();
+        let pending_flag = Arc::clone(&slice_pending);
         wave2.spawn(async move {
             ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await?;
-            ensure_kubernetes_endpoint_slice(&c, &ctx, &cfg, apiserver_port).await
+            ensure_kubernetes_endpoints(&c, &ctx, endpoint_ip, apiserver_port).await?;
+            if ensure_kubernetes_endpoint_slice(&c, &ctx, endpoint_ip, apiserver_port).await?
+                == KubernetesSliceOutcome::PendingFinalization
+            {
+                pending_flag.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
+    }
+    for pc in system_priority_classes() {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move {
+            let name = pc.0.metadata.name.clone();
+            create_if_absent(&c, &ctx, &pc, &format!("PriorityClass/{name}")).await
         });
     }
     if plan == BootstrapPlan::UpgradePreMarker {
@@ -1022,10 +1532,21 @@ where
     }
 
     // Wave 5: one-time RBAC migrations for clusters bootstrapped before the
-    // in-process controller manager existed.
+    // in-process controller manager existed or before R2 narrowed
+    // `ClusterRole/system:rk-bootstrap`.
     migrate_controller_manager_rbac(client, &ctx, store, needs_full_bootstrap).await?;
+    migrate_r1_bootstrap_cluster_role(client, &ctx, store, needs_full_bootstrap).await?;
 
-    Ok(())
+    let pending_kubernetes_slice =
+        slice_pending
+            .load(Ordering::Acquire)
+            .then_some(PendingKubernetesSlice {
+                endpoint_ip,
+                apiserver_port,
+            });
+    Ok(BootstrapOutcome {
+        pending_kubernetes_slice,
+    })
 }
 
 /// Lists all four RBAC collections at **one single consistent `resourceVersion`**
@@ -1117,13 +1638,57 @@ mod kubernetes_slice_tests {
     use super::*;
 
     #[test]
+    fn default_sa_leaves_automount_unset_by_default() {
+        let default_sa = default_service_account("default", true);
+        assert_eq!(default_sa.0.automount_service_account_token, None);
+        let opt_out_sa = default_service_account("default", false);
+        assert_eq!(opt_out_sa.0.automount_service_account_token, Some(false));
+    }
+
+    #[test]
+    fn system_priority_classes_match_upstream() {
+        let [node_crit, cluster_crit] = system_priority_classes();
+        assert_eq!(node_crit.0.metadata.name, "system-node-critical");
+        assert_eq!(node_crit.0.value, 2_000_001_000);
+        assert!(!node_crit.0.global_default);
+        assert_eq!(
+            node_crit.0.preemption_policy.as_deref(),
+            Some("PreemptLowerPriority")
+        );
+        assert_eq!(cluster_crit.0.metadata.name, "system-cluster-critical");
+        assert_eq!(cluster_crit.0.value, 2_000_000_000);
+        assert!(!cluster_crit.0.global_default);
+        assert_eq!(
+            cluster_crit.0.preemption_policy.as_deref(),
+            Some("PreemptLowerPriority")
+        );
+    }
+
+    #[test]
+    fn reconcile_endpoints_restores_skip_mirror_and_keeps_foreign_labels() {
+        let desired = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
+        let mut existing = desired.clone();
+        assert!(!reconcile_kubernetes_endpoints(&mut existing, &desired));
+        let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
+        labels.remove(LABEL_SKIP_MIRROR);
+        labels.insert("team".to_owned(), "infra".to_owned());
+        assert!(reconcile_kubernetes_endpoints(&mut existing, &desired));
+        let l = existing.metadata.labels.as_ref().unwrap();
+        assert_eq!(l.get(LABEL_SKIP_MIRROR).map(String::as_str), Some("true"));
+        assert_eq!(l.get("team").map(String::as_str), Some("infra"));
+        let moved = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 11)), 6444).0;
+        assert!(reconcile_kubernetes_endpoints(&mut existing, &moved));
+        assert_eq!(existing.subsets, moved.subsets);
+    }
+
+    #[test]
     fn reconcile_restores_ownership_labels_and_keeps_foreign_ones() {
-        let desired = kubernetes_endpoint_slice(std::net::Ipv4Addr::new(192, 0, 2, 10), 6443).0;
+        let desired =
+            kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
         let mut existing = desired.clone();
         assert!(!reconcile_kubernetes_slice(&mut existing, &desired));
         let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
         labels.remove(LABEL_SERVICE_NAME);
-        labels.insert(LABEL_MANAGED_BY.to_owned(), "someone-else".to_owned());
         labels.insert("team".to_owned(), "infra".to_owned());
         assert!(reconcile_kubernetes_slice(&mut existing, &desired));
         let l = existing.metadata.labels.as_ref().unwrap();
@@ -1136,11 +1701,338 @@ mod kubernetes_slice_tests {
             Some(KUBERNETES_SLICE_MANAGER)
         );
         assert_eq!(l.get("team").map(String::as_str), Some("infra"));
-        existing.metadata.labels = None;
-        assert!(reconcile_kubernetes_slice(&mut existing, &desired));
-        assert_eq!(existing.metadata.labels, desired.metadata.labels);
-        let moved = kubernetes_endpoint_slice(std::net::Ipv4Addr::new(192, 0, 2, 11), 6443).0;
+        let moved = kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 11)), 6443).0;
         assert!(reconcile_kubernetes_slice(&mut existing, &moved));
         assert_eq!(existing.endpoints, moved.endpoints);
+    }
+
+    #[test]
+    fn reconcile_preserves_foreign_managed_slice_and_immutable_address_type() {
+        let desired =
+            kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
+
+        // Foreign-managed IPv6 slice: must not be mutated (neither endpoints, addressType, nor labels).
+        let mut foreign_labels = BTreeMap::new();
+        foreign_labels.insert(LABEL_SERVICE_NAME.to_owned(), "kubernetes".to_owned());
+        foreign_labels.insert(LABEL_MANAGED_BY.to_owned(), "admin-controller".to_owned());
+        foreign_labels.insert("custom".to_owned(), "keep".to_owned());
+        let mut foreign_v6 = EndpointSlice {
+            type_meta: EndpointSlice::type_meta(),
+            metadata: ObjectMeta {
+                name: "kubernetes".to_owned(),
+                namespace: "default".to_owned(),
+                labels: Some(foreign_labels),
+                ..ObjectMeta::default()
+            },
+            address_type: "IPv6".to_owned(),
+            endpoints: Some(vec![Endpoint {
+                addresses: Some(vec!["2001:db8::1".to_owned()]),
+                ..Endpoint::default()
+            }]),
+            ports: Some(vec![EndpointPort {
+                name: Some("https".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8443),
+                app_protocol: None,
+            }]),
+        };
+        let foreign_v6_before = foreign_v6.clone();
+        assert!(!reconcile_kubernetes_slice(&mut foreign_v6, &desired));
+        assert_eq!(foreign_v6, foreign_v6_before);
+
+        // Foreign slice with no managed-by label at all: must also be preserved untouched.
+        let mut unlabeled = desired.clone();
+        unlabeled.metadata.labels = None;
+        unlabeled.endpoints = Some(vec![Endpoint {
+            addresses: Some(vec!["198.51.100.99".to_owned()]),
+            ..Endpoint::default()
+        }]);
+        let unlabeled_before = unlabeled.clone();
+        assert!(!reconcile_kubernetes_slice(&mut unlabeled, &desired));
+        assert_eq!(unlabeled, unlabeled_before);
+
+        // Owned slice with mismatched addressType (IPv6 vs IPv4): reconcile must NOT mutate
+        // immutable addressType in place (caller replaces via delete+recreate).
+        let mut owned_v6 = desired.clone();
+        owned_v6.address_type = "IPv6".to_owned();
+        owned_v6.endpoints = Some(vec![Endpoint {
+            addresses: Some(vec!["2001:db8::2".to_owned()]),
+            ..Endpoint::default()
+        }]);
+        let owned_v6_before = owned_v6.clone();
+        assert!(!reconcile_kubernetes_slice(&mut owned_v6, &desired));
+        assert_eq!(owned_v6, owned_v6_before);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pending_slice_reconciler_preserves_foreign_replacement_and_recreates_when_absent() {
+        use rk_apiserver::ApiPipeline;
+        use rk_client_api::Identity;
+        use rk_raft_store::{MemCheckpointStore, RaftConfig};
+        use rk_wal::{Geometry, MemStore};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = MemStore::new(geo).unwrap();
+        let (store, _) = RaftStore::open(
+            mem_wal,
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let client = rk_apiserver::LoopbackClient::new(pipeline);
+        let ctx = RequestContext::new(Identity::apiserver());
+
+        // Ensure default namespace exists.
+        let ns = NamespaceObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        });
+        create_if_absent(&client, &ctx, &ns, "Namespace/default")
+            .await
+            .unwrap();
+
+        let desired = kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443);
+
+        // 1. Owned IPv6 slice with finalizer: ensure returns PendingFinalization,
+        //    and pending reconciler returns WaitForChange while still terminating.
+        let mut owned_v6 = desired.clone();
+        owned_v6.0.address_type = "IPv6".to_owned();
+        owned_v6.0.metadata.finalizers = vec!["example.com/hold".to_owned()];
+        owned_v6.0.endpoints = Some(vec![Endpoint {
+            addresses: Some(vec!["2001:db8::9".to_owned()]),
+            ..Endpoint::default()
+        }]);
+        client
+            .create_typed(&ctx, &owned_v6, &CreateOptions::default())
+            .await
+            .unwrap();
+
+        let outcome = Box::pin(ensure_kubernetes_endpoint_slice(
+            &client,
+            &ctx,
+            Some(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+            6443,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(outcome, KubernetesSliceOutcome::PendingFinalization);
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::WaitForChange
+        );
+
+        // 2. Remove finalizer and immediately replace with a foreign IPv6 slice:
+        //    reconciler MUST return Done and preserve the foreign slice untouched.
+        let mut cur = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        cur.0.metadata.finalizers.clear();
+        client
+            .update_typed(&ctx, &cur, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        let mut foreign_labels = BTreeMap::new();
+        foreign_labels.insert(LABEL_SERVICE_NAME.to_owned(), "kubernetes".to_owned());
+        foreign_labels.insert(LABEL_MANAGED_BY.to_owned(), "admin-controller".to_owned());
+        let foreign_v6 = EndpointSliceObj(EndpointSlice {
+            type_meta: EndpointSlice::type_meta(),
+            metadata: ObjectMeta {
+                name: "kubernetes".to_owned(),
+                namespace: "default".to_owned(),
+                labels: Some(foreign_labels),
+                ..ObjectMeta::default()
+            },
+            address_type: "IPv6".to_owned(),
+            endpoints: Some(vec![Endpoint {
+                addresses: Some(vec!["2001:db8::77".to_owned()]),
+                ..Endpoint::default()
+            }]),
+            ports: desired.0.ports.clone(),
+        });
+        client
+            .create_typed(&ctx, &foreign_v6, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::Done
+        );
+        let preserved = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserved.0.address_type, "IPv6");
+        assert_eq!(
+            preserved.0.metadata.label(LABEL_MANAGED_BY),
+            Some("admin-controller")
+        );
+
+        // 3. Delete the foreign slice so none exists: reconciler recreates owned IPv4 slice.
+        client
+            .delete_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::Done
+        );
+        let recreated = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated.0.address_type, "IPv4");
+        assert!(is_owned_kubernetes_slice(&recreated.0));
+
+        // 4. Live (non-terminating) replacement owned IPv6 slice without finalizers:
+        //    reconciler MUST delete it (returning RetryImmediately) rather than stalling
+        //    on WaitForChange, and then recreate the owned IPv4 slice.
+        client
+            .delete_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_owned_v6 = desired.clone();
+        live_owned_v6.0.address_type = "IPv6".to_owned();
+        live_owned_v6.0.endpoints = Some(vec![Endpoint {
+            addresses: Some(vec!["2001:db8::42".to_owned()]),
+            ..Endpoint::default()
+        }]);
+        client
+            .create_typed(&ctx, &live_owned_v6, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::RetryImmediately,
+            "live replacement owned IPv6 slice must be deleted instead of stalling on WaitForChange"
+        );
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::Done
+        );
+        let recreated2 = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated2.0.address_type, "IPv4");
+        assert!(is_owned_kubernetes_slice(&recreated2.0));
+
+        // 5. Live replacement owned IPv6 slice WITH a finalizer: reconciler initiates
+        //    deletion (sets deletionTimestamp) and returns WaitForChange, then recreates
+        //    IPv4 once the finalizer is removed.
+        client
+            .delete_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_owned_v6_fin = live_owned_v6.clone();
+        live_owned_v6_fin.0.metadata.finalizers = vec!["example.com/hold-replacement".to_owned()];
+        client
+            .create_typed(&ctx, &live_owned_v6_fin, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::WaitForChange
+        );
+        let mut term = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            term.0.metadata.deletion_timestamp.is_some(),
+            "reconciler must initiate deletion on a live replacement owned IPv6 slice with finalizer"
+        );
+        term.0.metadata.finalizers.clear();
+        client
+            .update_typed(&ctx, &term, &UpdateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(try_reconcile_pending_kubernetes_slice(
+                &client, &ctx, &desired,
+            ))
+            .await,
+            PendingSliceStep::Done
+        );
+        let recreated3 = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated3.0.address_type, "IPv4");
+        assert!(is_owned_kubernetes_slice(&recreated3.0));
+        store.shutdown();
     }
 }

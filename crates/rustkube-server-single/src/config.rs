@@ -274,10 +274,12 @@ pub struct ServerConfig {
     pub audit_log_path: Option<PathBuf>,
     /// In-memory audit ring capacity (most recent events).
     pub audit_capacity: usize,
-    /// `automountServiceAccountToken` of the bootstrapped / controller-created
-    /// `default` ServiceAccounts. `false` by default: `rk-apiserver` does not
-    /// serve the `serviceaccounts/token` (TokenRequest) subresource yet, so a
-    /// projected token volume could never be materialised by the kubelet.
+    /// `automountServiceAccountToken` policy of bootstrapped / controller-created
+    /// `default` ServiceAccounts. `true` by default (matching upstream Kubernetes
+    /// v1.37.3 `pkg/controller/serviceaccount/serviceaccounts_controller.go`):
+    /// leaves `automountServiceAccountToken` unset (`None`) so default pods mount
+    /// the projected ServiceAccount token volume unless the pod opts out. Setting
+    /// `false` writes `automountServiceAccountToken: false` as an explicit opt-out.
     pub automount_default_sa_token: bool,
     /// Maximum time startup waits for kubelet health and Node `Ready=True`
     /// (with `not-ready` taint cleared) before failing with a timeout error.
@@ -416,7 +418,7 @@ impl ServerConfig {
             },
             audit_log_path: None,
             audit_capacity: 16_384,
-            automount_default_sa_token: false,
+            automount_default_sa_token: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
             insecure_registries: Vec::new(),
@@ -501,25 +503,47 @@ impl ServerConfig {
             .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
     }
 
-    /// Non-loopback IPv4 endpoint address published in `EndpointSlice/default/kubernetes`,
-    /// only if the apiserver listener is actually reachable on it:
-    /// `--node-ip` when the listener binds the wildcard address, otherwise the
-    /// (specific) bind address itself. Returns `None` when the server is
-    /// loopback-only (`EndpointSlice` validation forbids `127.0.0.0/8`) — a
-    /// `--node-ip` the listener does not accept on is never advertised.
+    /// Non-loopback IPv4 endpoint address published in `Endpoints/default/kubernetes`
+    /// and `EndpointSlice/default/kubernetes`, only when reachable on the bound
+    /// listener:
+    ///
+    /// 1. Explicit `--advertise-host` if it parses as a usable IPv4 address.
+    /// 2. Explicit `--bind-addr` if it is a specific usable IPv4 address.
+    /// 3. `--node-ip` when `--bind-addr` is unspecified (`0.0.0.0` / `::`) and
+    ///    `--node-ip` is a usable IPv4 address (never advertising an unreachable
+    ///    `--node-ip` on a loopback-only listener).
+    /// 4. Host primary non-loopback IPv4 interface address (default-route lookup,
+    ///    matching upstream `utilnet.ChooseHostInterface`), **strictly** when
+    ///    `--bind-addr` is the IPv4 wildcard `0.0.0.0` (which accepts IPv4 on
+    ///    that interface). Loopback (`127.0.0.1`) and IPv6-only listeners never
+    ///    fall back to host IPv4 discovery and instead return `None` so both
+    ///    `Endpoints` and `EndpointSlice` stay empty rather than advertising an
+    ///    unreachable backend.
     #[must_use]
     pub fn kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
-        let usable = |ip: IpAddr| match ip {
-            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() => {
-                Some(v4)
+        self.configured_kubernetes_endpoint_ip().or_else(|| {
+            (self.bind_addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                .then(choose_host_ipv4)
+                .flatten()
+        })
+    }
+
+    /// Deterministic config-derived endpoint IP without inspecting host interfaces.
+    #[must_use]
+    fn configured_kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
+        if let Some(host) = &self.advertise_host {
+            let stripped = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = stripped.parse::<IpAddr>() {
+                if let Some(v4) = usable_endpoint_ipv4(ip) {
+                    return Some(v4);
+                }
             }
-            _ => None,
-        };
+        }
         let bind = self.bind_addr.ip();
         if bind.is_unspecified() {
-            usable(self.node_ip)
+            usable_endpoint_ipv4(self.node_ip)
         } else {
-            usable(bind)
+            usable_endpoint_ipv4(bind)
         }
     }
 
@@ -595,6 +619,64 @@ impl ServerConfig {
     }
 }
 
+/// Returns `Some(v4)` when `ip` is a valid non-special IPv4 endpoint address
+/// (accepted by upstream `ValidateEndpointIP`: not unspecified, loopback,
+/// link-local, or link-local multicast).
+#[must_use]
+fn usable_endpoint_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(v4)
+            if !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast() =>
+        {
+            Some(v4)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the host's primary non-loopback IPv4 address without sending any
+/// packets, matching upstream `k8s.io/apimachinery/pkg/util/net.ChooseHostInterface`.
+#[must_use]
+fn choose_host_ipv4() -> Option<Ipv4Addr> {
+    // Kernel route lookup via UDP connect() (sends no packets).
+    if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        if sock.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if let Some(v4) = usable_endpoint_ipv4(local.ip()) {
+                    return Some(v4);
+                }
+            }
+        }
+    }
+    // Air-gapped Linux fallback (no default route): scan local /32 host entries
+    // in `/proc/net/fib_trie` for the first usable non-loopback IPv4 address.
+    #[cfg(target_os = "linux")]
+    if let Ok(fib) = std::fs::read_to_string("/proc/net/fib_trie") {
+        let mut prev_ip: Option<Ipv4Addr> = None;
+        for line in fib.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("/32 host LOCAL") {
+                if let Some(v4) = prev_ip
+                    .take()
+                    .and_then(|ip| usable_endpoint_ipv4(IpAddr::V4(ip)))
+                {
+                    return Some(v4);
+                }
+            } else {
+                prev_ip = trimmed
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse::<Ipv4Addr>()
+                    .ok();
+            }
+        }
+    }
+    None
+}
+
 /// RFC 1123 subdomain (Kubernetes object names).
 #[must_use]
 pub fn is_dns1123_subdomain(s: &str) -> bool {
@@ -650,17 +732,29 @@ mod tests {
         c.node_ip = "192.0.2.10".parse().unwrap();
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         assert_eq!(
+            c.configured_kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_eq!(
             c.kubernetes_endpoint_ip(),
             Some(Ipv4Addr::new(192, 0, 2, 10))
         );
         c.bind_addr = "[::]:6443".parse().unwrap();
         assert_eq!(
-            c.kubernetes_endpoint_ip(),
+            c.configured_kubernetes_endpoint_ip(),
             Some(Ipv4Addr::new(192, 0, 2, 10))
         );
-        // Loopback-only listener: the node IP is NOT reachable.
+        // Loopback-only listener: neither `--node-ip` nor host IPv4 discovery is advertised.
         c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        assert_eq!(c.configured_kubernetes_endpoint_ip(), None);
         assert_eq!(c.kubernetes_endpoint_ip(), None);
+        // Explicit usable advertise-host wins (like upstream --advertise-address).
+        c.advertise_host = Some("203.0.113.5".to_owned());
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(203, 0, 113, 5))
+        );
+        c.advertise_host = None;
         // Specific listener address: advertise exactly that.
         c.bind_addr = "198.51.100.7:6443".parse().unwrap();
         assert_eq!(
@@ -669,7 +763,41 @@ mod tests {
         );
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         c.node_ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(c.configured_kubernetes_endpoint_ip(), None);
+    }
+
+    #[test]
+    fn kubernetes_endpoint_ip_loopback_and_ipv6_never_advertise_host_ipv4() {
+        let host_ipv4 = choose_host_ipv4();
+        let mut c = ServerConfig::new("/d");
+        c.node_ip = "127.0.0.1".parse().unwrap();
+        c.advertise_host = None;
+
+        // Default loopback bind must NEVER fall back to the host's non-loopback IPv4.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
         assert_eq!(c.kubernetes_endpoint_ip(), None);
+        if let Some(ip) = host_ipv4 {
+            assert_ne!(c.kubernetes_endpoint_ip(), Some(ip));
+        }
+
+        // Loopback bind + loopback advertise-host also has no reachable non-loopback IPv4.
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        c.advertise_host = None;
+
+        // Specific IPv6-only binds must NEVER fall back to the host's IPv4 address.
+        c.bind_addr = "[::1]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        c.bind_addr = "[2001:db8::1]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+
+        // IPv6 wildcard bind without an explicit IPv4 node_ip must NOT fall back to IPv4 discovery.
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+
+        // IPv4 wildcard bind accepts IPv4 on every host interface -> host IPv4 discovery allowed.
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), host_ipv4);
     }
 
     #[test]

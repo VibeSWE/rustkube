@@ -34,11 +34,14 @@ use tokio::task::JoinHandle;
 use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, MARKER_UPGRADE_PENDING,
-    StartupRbac, build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
+    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
+    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
     load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
 };
-use crate::bootstrap::bootstrap_cluster;
+use crate::bootstrap::{
+    BootstrapOutcome, bootstrap_cluster_with_outcome, run_kubernetes_endpoint_slice_reconciler,
+};
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, node_has_not_ready_taint, node_is_ready,
@@ -432,14 +435,14 @@ impl SingleNodeServer {
         //    it is deferred into `degraded_bringup` (after the admin repair) and
         //    HTTPS binds immediately.
         let bootstrap_res = if boot_degraded {
-            Ok(())
+            Ok(BootstrapOutcome::default())
         } else {
             // Lowered again when `_active` drops at the end of this block (also
             // on cancellation or unwind), i.e. BEFORE external HTTPS opens.
             let _active = bootstrap_gate.activate();
             tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
-                res = Box::pin(bootstrap_cluster(
+                res = Box::pin(bootstrap_cluster_with_outcome(
                     &bootstrap_loopback,
                     &store,
                     &config,
@@ -449,10 +452,13 @@ impl SingleNodeServer {
             }
         };
         debug_assert!(!bootstrap_gate.is_active());
-        if let Err(e) = bootstrap_res {
-            shutdown_store(store).await;
-            return Err(e);
-        }
+        let bootstrap_outcome = match bootstrap_res {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
 
         // Refresh SnapshotStore atomically from storage at ONE single consistent revision
         // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
@@ -610,6 +616,15 @@ impl SingleNodeServer {
             node_graph,
             bg_shutdown.signal(),
         )));
+        if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
+            let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
+            bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
+                store.clone(),
+                slice_loopback,
+                pending,
+                bg_shutdown.signal(),
+            )));
+        }
         // The reserved control-plane node name is part of the controller's
         // config from its very first reconcile, so a bootstrap CSR for it is
         // Denied even if it was created before the local Node registers.
@@ -662,6 +677,7 @@ impl SingleNodeServer {
                 DeferredBootstrap {
                     store: store.clone(),
                     loopback: bootstrap_loopback,
+                    audit: Arc::clone(&audit),
                     gate: bootstrap_gate.clone(),
                     apiserver_port: actual_addr.port(),
                     initial_plan: bootstrap_plan,
@@ -1168,6 +1184,10 @@ struct DeferredBootstrap {
     /// INTERNAL bootstrap `Loopback` (the only path whose authorizer chain
     /// contains the startup-only bootstrap authorizer).
     loopback: SingleNodeLoopback,
+    /// Shared audit sink used if deferred bootstrap needs to spawn the
+    /// narrowly scoped post-startup `default/kubernetes` EndpointSlice
+    /// reconciler.
+    audit: Arc<AuditSink>,
     /// Startup-only bootstrap authorizer switch, raised (via an RAII
     /// [`crate::authz::BootstrapActiveGuard`]) ONLY for the duration of each
     /// deferred bootstrap attempt.
@@ -1191,21 +1211,25 @@ impl DeferredBootstrap {
     /// idempotent bootstrap with [`Self::initial_plan`] while the bootstrap
     /// authorizer is raised by an RAII guard (lowered again on every path,
     /// including cancellation, drop, and panic). Returns `None` if `cancel` fired.
-    async fn attempt(&self, config: &ServerConfig, cancel: &mut ShutdownSignal) -> Option<bool> {
+    async fn attempt(
+        &self,
+        config: &ServerConfig,
+        cancel: &mut ShutdownSignal,
+    ) -> Option<Option<BootstrapOutcome>> {
         match load_rbac_for_startup(&self.store).await {
             Ok(StartupRbac::Loaded(..)) => {}
-            Ok(StartupRbac::Corrupt { .. }) | Err(_) => return Some(false),
+            Ok(StartupRbac::Corrupt { .. }) | Err(_) => return Some(None),
         }
         let _active = self.gate.activate();
         tokio::select! {
             () = cancel.cancelled() => None,
-            res = Box::pin(bootstrap_cluster(
+            res = Box::pin(bootstrap_cluster_with_outcome(
                 &self.loopback,
                 &self.store,
                 config,
                 self.apiserver_port,
                 self.initial_plan,
-            )) => Some(res.is_ok()),
+            )) => Some(res.ok()),
         }
     }
 
@@ -1233,22 +1257,26 @@ impl DeferredBootstrap {
     }
 
     /// Retries [`Self::attempt`] with cancellable bounded backoff until it
-    /// succeeds, then [`Self::publish_reconciled`]. `true` once external RBAC
-    /// is reconciled; `false` if `cancel` fired.
-    async fn run(&self, config: &ServerConfig, cancel: &mut ShutdownSignal) -> bool {
+    /// succeeds, then [`Self::publish_reconciled`]. `Some(outcome)` once
+    /// external RBAC is reconciled; `None` if `cancel` fired.
+    async fn run(
+        &self,
+        config: &ServerConfig,
+        cancel: &mut ShutdownSignal,
+    ) -> Option<BootstrapOutcome> {
         let mut backoff = DEGRADED_RETRY_INITIAL;
-        loop {
+        let outcome = loop {
             match Box::pin(self.attempt(config, cancel)).await {
-                None => return false,
-                Some(true) => break,
-                Some(false) => {}
+                None => return None,
+                Some(Some(outcome)) => break outcome,
+                Some(None) => {}
             }
             if !backoff_or_cancel(cancel, &mut backoff).await {
-                return false;
+                return None;
             }
-        }
+        };
         debug_assert!(!self.gate.is_active());
-        self.publish_reconciled(cancel).await
+        self.publish_reconciled(cancel).await.then_some(outcome)
     }
 }
 
@@ -1329,8 +1357,17 @@ async fn degraded_bringup(
 
     // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot)
     // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
-    if !Box::pin(deferred.run(&config, &mut cancel)).await {
+    let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
         return (tasks, Addons::none());
+    };
+    if let Some(pending) = outcome.pending_kubernetes_slice {
+        let slice_loopback = kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
+        tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
+            deferred.store.clone(),
+            slice_loopback,
+            pending,
+            bg_signal.clone(),
+        )));
     }
     drop(deferred);
 
@@ -1425,6 +1462,23 @@ fn new_pipeline(
             admission: Some(AdmissionChain::default()),
         })
         .with_authorizer(authz)
+}
+
+/// Private internal `Loopback` handed solely to
+/// [`run_kubernetes_endpoint_slice_reconciler`]: authorized exclusively by
+/// [`KubernetesSliceReconcilerAuthorizer`] (`get`/`create`/`update`/`delete`
+/// on `discovery.k8s.io/endpointslices` `default/kubernetes`) and never
+/// exposed to HTTPS or [`ServerHandle`].
+fn kubernetes_slice_reconciler_loopback(
+    store: &RaftStore,
+    audit: &Arc<AuditSink>,
+) -> SingleNodeLoopback {
+    let slice_pipeline = Arc::new(new_pipeline(
+        store,
+        AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
+    ));
+    slice_pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
 }
 
 async fn shutdown_store(store: RaftStore) {
