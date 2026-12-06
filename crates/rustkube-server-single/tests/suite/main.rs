@@ -6,11 +6,13 @@
 //! 3. Loopback authz + admission (`NodeRestriction`, `NamespaceLifecycle`, `ServiceAccount`) + structured audit enforcement.
 //! 4. End-to-end single-node Pod lifecycle over HTTPS (`admin.kubeconfig`) -> `rk-scheduler` -> `rk-kubelet` -> `Running` + `Ready=True`.
 //! 5. Restart durability & idempotency on durable `RaftStore` with unchanged PKI/kubeconfig and preserved `resourceVersion`.
+//! 6. `server --ha-voter`: three real voter processes form a Raft quorum ([`ha_voter`]).
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
 mod admission_n4_w5;
 mod compaction;
+mod ha_voter;
 mod service_cidr_bootstrap;
 
 use std::collections::BTreeMap;

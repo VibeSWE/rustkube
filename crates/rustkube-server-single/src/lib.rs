@@ -45,6 +45,7 @@ pub mod controllers;
 pub mod cri;
 pub mod csi;
 pub mod error;
+pub mod ha_voter;
 mod https;
 #[cfg(unix)]
 pub mod managed_rt;
@@ -74,6 +75,7 @@ pub use config::{
     WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
+pub use ha_voter::{HaVoter, HaVoterConfig};
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};
 #[cfg(feature = "cri")]
