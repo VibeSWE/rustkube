@@ -91,6 +91,21 @@ pub(crate) struct Admit<'a> {
     pub(crate) ns: &'a str,
     pub(crate) name: &'a str,
     pub(crate) sub: &'a str,
+    /// A create's namespace pinned at the single storage read its commit
+    /// compares against (see `ApiPipeline::create`): admission evaluates
+    /// exactly this state instead of re-reading the namespace, so
+    /// `NamespaceLifecycle` can never admit a namespace the commit fence
+    /// did not observe. `None`: read the namespace live.
+    pub(crate) ns_pin: Option<NamespacePin>,
+}
+
+/// The namespace state a create was admitted against, read once together
+/// with the storage revision its create transaction asserts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NamespacePin {
+    /// Lifecycle state of the namespace at the pinned revision; `None`
+    /// when it was absent (`NamespaceLifecycle` then rejects with `404`).
+    pub(crate) state: Option<NamespaceState>,
 }
 
 /// Prefetched, read-only cluster state for one admission call.
@@ -196,9 +211,16 @@ impl<S: KvStore> ApiPipeline<S> {
         self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
     }
 
-    async fn snapshot(&self, ns: &str, obj: &AdmissionObject) -> ApiResult<Snapshot> {
+    async fn snapshot(
+        &self,
+        ns: &str,
+        obj: &AdmissionObject,
+        pin: Option<NamespacePin>,
+    ) -> ApiResult<Snapshot> {
         let mut snap = Snapshot::default();
-        if !ns.is_empty() {
+        if let Some(pin) = pin {
+            snap.namespace = pin.state.map(|s| (ns.to_owned(), s));
+        } else if !ns.is_empty() {
             if let Some(n) = self.lookup::<Namespace>("", ns).await? {
                 snap.namespace = Some((ns.to_owned(), NamespaceState::from_namespace(&n)));
             }
@@ -290,7 +312,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let snap = self.snapshot(a.ns, obj, a.ns_pin).await?;
             chain
                 .admit_mutate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -329,7 +351,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let snap = self.snapshot(a.ns, obj, a.ns_pin).await?;
             chain
                 .admit_validate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -397,6 +419,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "",
+            ns_pin: None,
         };
         if self.static_admits() {
             let old = obj.to_admission();
@@ -429,6 +452,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let mut obj = obj;
         self.admit_mutate_raw(&registry::PODS, &a, &mut obj, None, w)
@@ -459,6 +483,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "token",
+            ns_pin: None,
         };
         let def = &registry::SERVICEACCOUNTS;
         let mut tr = tr;
@@ -520,7 +545,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = self.snapshot(ns, &obj, None).await?;
             chain
                 .admit_mutate(&attrs, &mut obj, None, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -529,7 +554,7 @@ impl<S: KvStore> ApiPipeline<S> {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = self.snapshot(ns, &obj, None).await?;
             chain
                 .admit_validate(&attrs, &obj, None, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -574,6 +599,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let w = WriteOpts::new(identity, false);
         let kind = options.kind();

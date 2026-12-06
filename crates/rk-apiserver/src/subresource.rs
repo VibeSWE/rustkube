@@ -300,6 +300,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "scale",
+            ns_pin: None,
         };
         let old_ao = AdmissionObject::scale(old_scale.clone());
         let mut out = scale.clone();

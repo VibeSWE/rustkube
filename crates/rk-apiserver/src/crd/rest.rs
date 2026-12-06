@@ -1104,6 +1104,7 @@ where
             ns: &meta.namespace,
             name,
             sub: "",
+            ns_pin: None,
         };
         let opts = w.opts(id);
         if self.static_admits() {
@@ -1150,6 +1151,7 @@ where
             ns,
             name,
             sub: "scale",
+            ns_pin: None,
         };
         let old_ao = AdmissionObject::scale(old.clone());
         let opts = w.opts(id);
@@ -1493,6 +1495,7 @@ where
             ns,
             name: &name,
             sub: "",
+            ns_pin: None,
         };
         self.cr_admit_mutate(r, &a, &mut obj, &mut meta, None, w)
             .await?;
@@ -1645,6 +1648,7 @@ where
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let (mut new, mut nmeta) = (new, nmeta);
         if sub != "scale" {

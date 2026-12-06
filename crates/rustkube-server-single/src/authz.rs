@@ -229,6 +229,18 @@ pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager-rest"
 /// durable pre-grant history) are strictly preserved across upgrades and
 /// restarts.
 pub const MIGRATION_V6_CONTROLLER_MANAGER: &[u8] = b"v6-controllers-rest-rbac";
+/// Migration marker (current): on top of [`MIGRATION_V6_CONTROLLER_MANAGER`],
+/// upgrades an **exact** stock `v6`-era `ClusterRole/system:rk-controller-manager`
+/// ([`controller_manager_cluster_role_r6`], every `rk-controllers-rest`
+/// R3a..R6 release, or [`controller_manager_cluster_role_r7`]) in place
+/// (`resourceVersion`-guarded) to the current
+/// [`controller_manager_cluster_role`]: the GC-only RBAC `patch` grant and
+/// garbage-collector monitor permissions on every served deletable kind
+/// (`IngressClass`, `IPAddress`, `ServiceCIDR`, `PriorityClass`,
+/// `CertificateSigningRequest`, `APIService`). An absent (admin-deleted) or
+/// customized role (any other rules, or an `aggregationRule`) is preserved
+/// untouched across upgrades and restarts.
+pub const MIGRATION_V7_CONTROLLER_MANAGER: &[u8] = b"v7-controller-manager-gc";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -786,13 +798,128 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
+    controller_manager_role_from(
+        rk_controller_manager::registry::BUILTIN_RESOURCES
+            .iter()
+            .map(|&(g, _, r, _, ns)| (g, r, ns)),
+        true,
+        CONTROLLER_MANAGER_CREATES,
+        CONTROLLER_MANAGER_SUBRESOURCES,
+    )
+}
+
+/// The garbage-collector monitor set `(group, resource, namespaced)` of every
+/// `v6`-era release (`rk-controllers-rest` R3a..R6): frozen so the `v7`
+/// migration recognises an untouched [`controller_manager_cluster_role_r6`].
+const GC_RESOURCES_R6: &[(&str, &str, bool)] = &[
+    ("", "pods", true),
+    ("", "configmaps", true),
+    ("", "secrets", true),
+    ("", "services", true),
+    ("", "serviceaccounts", true),
+    ("", "endpoints", true),
+    ("", "events", true),
+    ("", "persistentvolumeclaims", true),
+    ("", "podtemplates", true),
+    ("", "replicationcontrollers", true),
+    ("", "resourcequotas", true),
+    ("", "limitranges", true),
+    ("", "namespaces", false),
+    ("", "nodes", false),
+    ("", "persistentvolumes", false),
+    ("apps", "deployments", true),
+    ("apps", "replicasets", true),
+    ("apps", "statefulsets", true),
+    ("apps", "daemonsets", true),
+    ("apps", "controllerrevisions", true),
+    ("batch", "jobs", true),
+    ("batch", "cronjobs", true),
+    ("autoscaling", "horizontalpodautoscalers", true),
+    ("coordination.k8s.io", "leases", true),
+    ("discovery.k8s.io", "endpointslices", true),
+    ("events.k8s.io", "events", true),
+    ("networking.k8s.io", "ingresses", true),
+    ("networking.k8s.io", "networkpolicies", true),
+    ("policy", "poddisruptionbudgets", true),
+    ("rbac.authorization.k8s.io", "roles", true),
+    ("rbac.authorization.k8s.io", "rolebindings", true),
+    ("rbac.authorization.k8s.io", "clusterroles", false),
+    ("rbac.authorization.k8s.io", "clusterrolebindings", false),
+];
+
+/// The monitors `rk-controllers-rest` R7 added on top of [`GC_RESOURCES_R6`].
+const GC_RESOURCES_R7_ADDED: &[(&str, &str, bool)] = &[
+    ("networking.k8s.io", "ingressclasses", false),
+    ("networking.k8s.io", "ipaddresses", false),
+    ("networking.k8s.io", "servicecidrs", false),
+    ("scheduling.k8s.io", "priorityclasses", false),
+    ("certificates.k8s.io", "certificatesigningrequests", false),
+];
+
+/// Frozen [`CONTROLLER_MANAGER_CREATES`] of the `v6` / R7 releases.
+const CONTROLLER_MANAGER_CREATES_R6: &[(&str, &str)] = &[
+    ("", "configmaps"),
+    ("", "events"),
+    ("", "pods"),
+    ("apps", "replicasets"),
+    ("discovery.k8s.io", "endpointslices"),
+    ("events.k8s.io", "events"),
+];
+
+/// Frozen [`CONTROLLER_MANAGER_SUBRESOURCES`] of the `v6` / R7 releases.
+const CONTROLLER_MANAGER_SUBRESOURCES_R6: &[(&str, &str)] = &[
+    ("", "namespaces/finalize"),
+    ("", "namespaces/status"),
+    ("apps", "deployments/status"),
+    ("apps", "replicasets/status"),
+];
+
+/// The **exact** stock `ClusterRole/system:rk-controller-manager` every
+/// `v6`-era release (`rk-controllers-rest` R3a..R6, marker
+/// [`MIGRATION_V6_CONTROLLER_MANAGER`]) created: no RBAC `patch`, and no GC
+/// monitor permissions on `IngressClass`, `IPAddress`, `ServiceCIDR`,
+/// `PriorityClass`, `CertificateSigningRequest` or `APIService`. Frozen only
+/// so the `v7` migration can recognise an untouched role (rules equal
+/// **exactly**) and upgrade it in place.
+#[must_use]
+pub fn controller_manager_cluster_role_r6() -> ClusterRole {
+    controller_manager_role_from(
+        GC_RESOURCES_R6.iter().copied(),
+        false,
+        CONTROLLER_MANAGER_CREATES_R6,
+        CONTROLLER_MANAGER_SUBRESOURCES_R6,
+    )
+}
+
+/// The **exact** stock role `rk-controllers-rest` R7 created (still marker
+/// [`MIGRATION_V6_CONTROLLER_MANAGER`]): R6 plus the GC-only RBAC `patch`
+/// and five new monitors, but no `APIService` monitor permissions. Frozen
+/// for the `v7` migration like [`controller_manager_cluster_role_r6`].
+#[must_use]
+pub fn controller_manager_cluster_role_r7() -> ClusterRole {
+    controller_manager_role_from(
+        GC_RESOURCES_R6.iter().chain(GC_RESOURCES_R7_ADDED).copied(),
+        true,
+        CONTROLLER_MANAGER_CREATES_R6,
+        CONTROLLER_MANAGER_SUBRESOURCES_R6,
+    )
+}
+
+/// Builds the controller-manager role (see
+/// [`controller_manager_cluster_role`]) from its GC monitor set
+/// `(group, resource, namespaced)`, whether RBAC kinds get the GC-only
+/// `patch`, and its `create` / subresource grants.
+fn controller_manager_role_from<'a>(
+    gc_resources: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    rbac_patch: bool,
+    creates_list: &[(&'a str, &'a str)],
+    subresources: &[(&'a str, &'a str)],
+) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
     let mut rbac_cluster = Vec::new();
-    for &(group, _version, resource, _kind, namespaced) in
-        rk_controller_manager::registry::BUILTIN_RESOURCES
-    {
+    for (group, resource, namespaced) in gc_resources {
         if group == RBAC {
             if namespaced {
                 rbac_ns.push(resource);
@@ -839,28 +966,37 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
             rules.push(rule(GC, group, cluster));
         }
     }
-    rules.push(rule(
-        &[
-            "delete",
-            "deletecollection",
-            "get",
-            "list",
-            "patch",
-            "watch",
-        ],
-        RBAC,
-        rbac_ns,
-    ));
-    rules.push(rule(&["get", "list", "patch", "watch"], RBAC, rbac_cluster));
+    if rbac_patch {
+        rules.push(rule(
+            &[
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "watch",
+            ],
+            RBAC,
+            rbac_ns,
+        ));
+        rules.push(rule(&["get", "list", "patch", "watch"], RBAC, rbac_cluster));
+    } else {
+        rules.push(rule(
+            &["delete", "deletecollection", "get", "list", "watch"],
+            RBAC,
+            rbac_ns,
+        ));
+        rules.push(rule(&["get", "list", "watch"], RBAC, rbac_cluster));
+    }
     let mut creates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_CREATES {
+    for &(g, r) in creates_list {
         creates.entry(g).or_default().push(r);
     }
     for (g, rs) in creates {
         rules.push(rule(&["create"], g, rs));
     }
     let mut subs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(g, r) in CONTROLLER_MANAGER_SUBRESOURCES {
+    for &(g, r) in subresources {
         subs.entry(g).or_default().push(r);
     }
     for (g, rs) in subs {
@@ -2112,8 +2248,14 @@ mod tests {
         use std::collections::BTreeSet;
         const RBAC: &str = "rbac.authorization.k8s.io";
 
+        // Built-ins plus the deletable kinds the shipped server's extensions
+        // install (`ApiPipeline::with_aggregation`: `apiservices`); the
+        // server-single suite (`regress_rest_r8`) re-checks this against the
+        // LIVE shipped discovery catalog.
         let served: BTreeSet<(&str, &str, bool)> = rk_apiserver::registry::ALL
             .iter()
+            .copied()
+            .chain([&rk_apiserver::registry::APISERVICES])
             .map(|d| (d.group, d.resource, d.namespaced))
             .collect();
         let monitored: BTreeSet<(&str, &str, bool)> =
@@ -2142,6 +2284,73 @@ mod tests {
                 assert!(role_allows(&role, g, r, "update"), "{g}/{r} update");
             }
         }
+    }
+
+    /// Astra R7 P1-7 / P1-8: the frozen stock roles the `v7` migration
+    /// recognises (`v6`-era R3a..R6 and R7) differ from the current role
+    /// exactly by the grants this release added.
+    #[test]
+    fn r8_frozen_v6_and_r7_controller_manager_roles() {
+        const RBAC: &str = "rbac.authorization.k8s.io";
+        let r6 = controller_manager_cluster_role_r6();
+        let r7 = controller_manager_cluster_role_r7();
+        let cur = controller_manager_cluster_role();
+        assert_ne!(r6.rules, r7.rules);
+        assert_ne!(r6.rules, cur.rules);
+        assert_ne!(r7.rules, cur.rules);
+        for r in [
+            "roles",
+            "rolebindings",
+            "clusterroles",
+            "clusterrolebindings",
+        ] {
+            assert!(!role_allows(&r6, RBAC, r, "patch"), "r6 {r} patch");
+            assert!(role_allows(&r7, RBAC, r, "patch"), "r7 {r} patch");
+            assert!(role_allows(&cur, RBAC, r, "patch"), "current {r} patch");
+        }
+        for (g, r) in [
+            ("networking.k8s.io", "ingressclasses"),
+            ("networking.k8s.io", "ipaddresses"),
+            ("networking.k8s.io", "servicecidrs"),
+            ("scheduling.k8s.io", "priorityclasses"),
+            ("certificates.k8s.io", "certificatesigningrequests"),
+        ] {
+            assert!(!role_allows(&r6, g, r, "list"), "r6 {g}/{r}");
+            assert!(role_allows(&r7, g, r, "list"), "r7 {g}/{r}");
+            assert!(role_allows(&cur, g, r, "list"), "current {g}/{r}");
+        }
+        for role in [&r6, &r7] {
+            assert!(!role_allows(
+                role,
+                "apiregistration.k8s.io",
+                "apiservices",
+                "list"
+            ));
+        }
+        for verb in ["get", "list", "watch", "patch", "update", "delete"] {
+            assert!(role_allows(
+                &cur,
+                "apiregistration.k8s.io",
+                "apiservices",
+                verb
+            ));
+        }
+        // Current = R7 + exactly the `APIService` monitor rule.
+        let r7_rules = r7.rules.unwrap_or_default();
+        let added: Vec<_> = cur
+            .rules
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r7_rules.contains(r))
+            .collect();
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added
+                .iter()
+                .all(|r| r.api_groups == ["apiregistration.k8s.io"]
+                    && r.resources == ["apiservices"]),
+            "{added:?}"
+        );
     }
 
     /// coredns-stock R1 P1-5: the controller-manager role is exactly what the

@@ -11,6 +11,7 @@
 
 mod conformance_controllers;
 mod regress_rest_r7;
+mod regress_rest_r8;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -7010,7 +7011,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V7_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7020,7 +7021,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7082,7 +7083,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -7150,7 +7151,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7174,7 +7175,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7296,7 +7297,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();
@@ -7484,7 +7485,7 @@ async fn delete_rest_rbac(remote: &RemoteClient) {
 async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_rest_cluster_role,
     };
     let dir = TempDir::new().unwrap();
@@ -7511,7 +7512,7 @@ async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     assert_eq!(role.0.rules, controller_manager_rest_cluster_role().rules);
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
     );
 
     // 2. Rewind to a store of the previous release: no additive objects,
@@ -7562,7 +7563,7 @@ async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
     );
 
     // 4. An administrator's deletion survives every later restart.
@@ -8570,7 +8571,7 @@ async fn r2_p1_4_v5_migration_refuses_conflicting_existing_role_without_binding(
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
     };
 
     let dir = TempDir::new().unwrap();
@@ -8652,7 +8653,7 @@ async fn r2_p1_4_v5_migration_refuses_conflicting_existing_role_without_binding(
     .unwrap();
     assert_ne!(
         stored_value(&store, KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec()),
         "v6 marker must not be recorded on conflict"
     );
     let binding_key = format!("/registry/clusterrolebindings/{ROLE_CONTROLLER_MANAGER_REST}");
@@ -9659,7 +9660,7 @@ async fn r3a_p1_1_stock_r1_v5_store_upgrades_rest_role_and_adds_csr_bindings() {
     use rustkube_server_single::authz::{
         BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_MANAGER,
+        MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V7_CONTROLLER_MANAGER,
         ROLE_CONTROLLER_MANAGER_REST, controller_manager_rest_cluster_role,
         controller_manager_rest_cluster_role_r1,
     };
@@ -9742,7 +9743,7 @@ async fn r3a_p1_1_stock_r1_v5_store_upgrades_rest_role_and_adds_csr_bindings() {
         }
         assert_eq!(
             stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
         h.shutdown().await.unwrap();
     }
@@ -9816,7 +9817,7 @@ async fn r3a_p1_1_stock_r1_v5_store_upgrades_rest_role_and_adds_csr_bindings() {
         }
         assert_eq!(
             stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
 
         // Admin revokes CSR bindings after v6; restarts never resurrect them.
@@ -9857,7 +9858,7 @@ async fn r3a_p1_1_interrupted_r1_migration_completes_cleanly() {
     use rustkube_server_single::authz::{
         BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
         controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_r1,
     };
 
@@ -9936,7 +9937,7 @@ async fn r3a_p1_1_interrupted_r1_migration_completes_cleanly() {
     }
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
     );
     h.shutdown().await.unwrap();
 }
@@ -9949,7 +9950,7 @@ async fn r3a_p1_1_interrupted_r1_migration_completes_cleanly() {
 async fn r3a_p1_1_v5_admin_revocations_and_customizations_preserved() {
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
         controller_manager_rest_cluster_role_r1,
     };
 
@@ -10007,7 +10008,7 @@ async fn r3a_p1_1_v5_admin_revocations_and_customizations_preserved() {
         );
         assert_eq!(
             stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
         h.shutdown().await.unwrap();
     }
@@ -10041,7 +10042,7 @@ async fn r3a_p1_1_v5_admin_revocations_and_customizations_preserved() {
         );
         assert_eq!(
             stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
         h.shutdown().await.unwrap();
     }
@@ -10059,7 +10060,7 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
     use rustkube_server_single::authz::{
         BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        MIGRATION_V7_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
         controller_manager_rest_cluster_role_r1,
     };
 
@@ -10190,7 +10191,7 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
         );
         assert_eq!(
             stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
         h.shutdown().await.unwrap();
     }

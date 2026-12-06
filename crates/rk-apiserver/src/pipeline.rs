@@ -46,7 +46,7 @@ use rk_store_api::{
 };
 use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 
-use crate::admission::Admit;
+use crate::admission::{Admit, NamespacePin};
 use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
@@ -187,15 +187,22 @@ tokio::task_local! {
     static CREATE_PRECONDITIONS: Arc<CreatePreconditions>;
 }
 
-/// The namespace a create commits into, pinned at the exact storage
-/// revision observed before admission (`Exact(mod_rev)`, or `Absent`); see
-/// [`ApiPipeline::create`].
+/// The namespace a create commits into, read ONCE before admission and
+/// pinned at that exact storage revision (`Exact(mod_rev)` with
+/// `mod_rev > 0`, or `Absent`); see [`ApiPipeline::create`]. Admission
+/// evaluates [`Self::pin`] (the same read) rather than re-reading the
+/// namespace, so the state `NamespaceLifecycle` admitted is exactly the
+/// state the create transaction asserts: an `Absent` compare can only pass
+/// when admission itself saw no namespace (and `NamespaceLifecycle` then
+/// rejected the create with `404`).
 #[derive(Debug)]
 struct NamespaceFence {
     /// Storage key of the namespace.
     key: String,
-    /// Its observed state.
+    /// Its observed storage revision.
     expect: ExpectRev,
+    /// Its observed lifecycle state (`None`: absent), handed to admission.
+    pin: NamespacePin,
 }
 
 /// Why one create attempt wrote nothing and must be retried.
@@ -1155,10 +1162,12 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// POST (create).
     ///
-    /// A namespaced create (with admission configured) commits only while
-    /// its namespace is still at the exact storage revision observed BEFORE
-    /// admission ran (or still absent): the namespace revision is carried
-    /// into the create transaction as a compare-only check. If the namespace
+    /// A namespaced create (with admission configured) reads its namespace
+    /// ONCE; admission (`NamespaceLifecycle`) evaluates that very read, and
+    /// the create commits only while the namespace is still at that exact
+    /// storage revision (or still absent, which admission then saw too and
+    /// rejected): the namespace revision is carried into the create
+    /// transaction as a compare-only check. If the namespace
     /// changed in between — e.g. it started terminating, or the namespace
     /// controller verified it empty, finalized and deleted it — the commit
     /// fails atomically and the whole create (RBAC, admission against the
@@ -1213,13 +1222,20 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
             .map_err(|e| ApiError::store(qr::<K>(), ns, &e))?;
         Ok(Some(match found {
-            Some((key, entry)) => NamespaceFence {
-                key,
-                expect: ExpectRev::Exact(entry.mod_rev),
-            },
+            Some((key, entry)) => {
+                let live = decode_stored::<rk_api_core::Namespace>(&entry)?;
+                NamespaceFence {
+                    key,
+                    expect: ExpectRev::Exact(entry.mod_rev),
+                    pin: NamespacePin {
+                        state: Some(rk_admission::NamespaceState::from_namespace(&live)),
+                    },
+                }
+            }
             None => NamespaceFence {
                 key: <rk_api_core::Namespace as ApiKind>::DEF.key("", ns),
                 expect: ExpectRev::Absent,
+                pin: NamespacePin { state: None },
             },
         }))
     }
@@ -1250,6 +1266,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name: &name,
             sub: "",
+            ns_pin: ns_fence.map(|f| f.pin),
         };
         self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
         let _alloc = if K::DEF.id == ResourceId::Services {
@@ -1544,6 +1561,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 attempt.meta_mut().resource_version = rv_string(entry.mod_rev);
             }
             attempt.convert_incoming();
+            if mode == UpdateMode::Main {
+                // Before tracking rewrites them: caller-directed
+                // `managedFields` changes by a GC-only RBAC writer are `403`.
+                self.check_gc_only_rbac_managed_fields::<K>(name, &old, &attempt, w.identity)?;
+            }
             if let Tracking::Update(manager) = w.tracking {
                 crate::ssa::track(
                     Some(&old),
@@ -1629,6 +1651,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         if mode != UpdateMode::Scale {
             self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;

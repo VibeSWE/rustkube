@@ -65,13 +65,16 @@ impl ResourceInfo {
 
 /// Phase-1 built-in resources: `(group, version, resource, kind, namespaced)`.
 ///
-/// Must cover EVERY served, deletable built-in resource of the API server
-/// (`rk_apiserver::registry::ALL`, keyed by group + resource): a DELETE of
-/// any of them can install the `foregroundDeletion` / `orphan` finalizer,
-/// which only a garbage collector monitoring that kind ever removes (e.g. a
-/// foreground-deleted user `PriorityClass` would otherwise stay pending
-/// forever). `rustkube-server-single` derives the controller manager's RBAC
-/// from this list and its tests assert the two never drift apart.
+/// Must cover EVERY served, deletable built-in resource of the shipped API
+/// server's discovery catalog (`rk_apiserver::registry::ALL` plus the kinds
+/// its extensions install, e.g. the aggregation layer's
+/// `apiregistration.k8s.io/v1` `apiservices`; keyed by group + resource): a
+/// DELETE of any of them can install the `foregroundDeletion` / `orphan`
+/// finalizer, which only a garbage collector monitoring that kind ever
+/// removes (e.g. a foreground-deleted user `PriorityClass` or `APIService`
+/// would otherwise stay pending forever). `rustkube-server-single` derives
+/// the controller manager's RBAC from this list and its tests assert it never
+/// drifts from the live shipped discovery catalog.
 pub const BUILTIN_RESOURCES: &[(&str, &str, &str, &str, bool)] = &[
     ("", "v1", "pods", "Pod", true),
     ("", "v1", "configmaps", "ConfigMap", true),
@@ -164,6 +167,13 @@ pub const BUILTIN_RESOURCES: &[(&str, &str, &str, &str, bool)] = &[
         "v1",
         "certificatesigningrequests",
         "CertificateSigningRequest",
+        false,
+    ),
+    (
+        "apiregistration.k8s.io",
+        "v1",
+        "apiservices",
+        "APIService",
         false,
     ),
     (

@@ -31,14 +31,15 @@ use crate::authz::{
     BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION, BootstrapPlan,
     MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V3_CONTROLLER_MANAGER,
     MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V5_CONTROLLER_MANAGER,
-    MIGRATION_V6_CONTROLLER_MANAGER, PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES,
-    ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST, ROLE_NODE_CONTROLLER,
-    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
-    controller_manager_rest_cluster_role_binding, controller_manager_rest_cluster_role_r1,
-    expected_csr_autoapprove_target_role, narrow_r1_service_account_rules,
-    node_autoapprove_bootstrap_cluster_role_binding,
+    MIGRATION_V6_CONTROLLER_MANAGER, MIGRATION_V7_CONTROLLER_MANAGER, PREFIX_CLUSTERROLEBINDINGS,
+    PREFIX_CLUSTERROLES, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+    ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings,
+    bootstrap_cluster_roles, bootstrap_identity, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    controller_manager_cluster_role_r6, controller_manager_cluster_role_r7,
+    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
+    controller_manager_rest_cluster_role_r1, expected_csr_autoapprove_target_role,
+    narrow_r1_service_account_rules, node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, rbac_syncer_identity,
     read_rbac_migration_marker, strip_node_scoped_resources, write_bootstrap_marker,
     write_rbac_migration_marker,
@@ -508,11 +509,12 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
 }
 
 /// One-time, idempotent controller-manager RBAC migrations (`v4`, then `v5` ->
-/// `v6`: [`MIGRATION_V6_CONTROLLER_MANAGER`]).
+/// `v6`: [`MIGRATION_V6_CONTROLLER_MANAGER`], then `v7`:
+/// [`MIGRATION_V7_CONTROLLER_MANAGER`]).
 ///
 /// A cluster first bootstrapped by an older server (marker `"v2-complete"`)
 /// never ran the full Waves 2-3 again. Unless
-/// [`MIGRATION_V6_CONTROLLER_MANAGER`] is already recorded:
+/// [`MIGRATION_V6_CONTROLLER_MANAGER`] (or `v7`) is already recorded:
 ///
 /// * **no migration marker** (pre-`12500f7` store) — runs the v4 core grant +
 ///   v6 rest/CSR migration;
@@ -537,11 +539,17 @@ pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions 
 ///   post-CSR R1-fixes/R2, so without durable pre-grant history both absences
 ///   must be preserved as operator revocations).
 ///
-/// THEN [`MIGRATION_V6_CONTROLLER_MANAGER`] is committed. Once committed,
-/// nothing is ever recreated or rewritten, so an admin who later deletes or
-/// narrows the objects keeps that decision across every restart.
+/// THEN — and directly on a **`v6` marker** (`rk-controllers-rest` R3a..R7
+/// stores) — the `v7` step ([`migrate_v7_controller_manager_role`]) upgrades
+/// ONLY an exact stock `v6`-era or R7 `ClusterRole/system:rk-controller-manager`
+/// in place (`resourceVersion`-guarded) to the current rules (GC-only RBAC
+/// `patch`, GC monitor permissions on every served deletable kind), never
+/// recreating an admin-deleted role and never touching a customized one, and
+/// [`MIGRATION_V7_CONTROLLER_MANAGER`] is committed. Once committed, nothing
+/// is ever recreated or rewritten, so an admin who later deletes or narrows
+/// the objects keeps that decision across every restart.
 ///
-/// Only the exact known markers (`None`, `v3`, `v4`, `v5`, `v6`) are
+/// Only the exact known markers (`None`, `v3`, `v4`, `v5`, `v6`, `v7`) are
 /// dispatched; any **unrecognized** marker value (e.g. one written by a newer
 /// server) is preserved untouched: no grant is created or recreated and the
 /// marker is never downgraded or overwritten.
@@ -558,7 +566,7 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     let marker = read_rbac_migration_marker(store).await?;
     let state = RbacMigrationMarker::classify(marker.as_deref());
     match state {
-        RbacMigrationMarker::V6 => return Ok(()),
+        RbacMigrationMarker::V7 => return Ok(()),
         RbacMigrationMarker::Unrecognized => {
             // A newer (or foreign) server recorded a marker this binary does
             // not know: never treat it as pre-v5, never recreate grants and
@@ -573,9 +581,10 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
         RbacMigrationMarker::Never
         | RbacMigrationMarker::V3
         | RbacMigrationMarker::V4
-        | RbacMigrationMarker::V5 => {}
+        | RbacMigrationMarker::V5
+        | RbacMigrationMarker::V6 => {}
     }
-    if !created_by_full_bootstrap {
+    if !created_by_full_bootstrap && state != RbacMigrationMarker::V6 {
         let already_v5 = state == RbacMigrationMarker::V5;
         let already_v4_or_v5 = already_v5 || state == RbacMigrationMarker::V4;
         if !already_v4_or_v5 {
@@ -594,7 +603,78 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
         // bindings.
         migrate_v6_rest_rbac(client, store, ctx, already_v5).await?;
     }
-    write_rbac_migration_marker(store, MIGRATION_V6_CONTROLLER_MANAGER).await
+    if !created_by_full_bootstrap {
+        // `v7`: the exact stock `v6`-era / R7 controller-manager role gains
+        // the GC-only RBAC `patch` and the new GC monitor permissions.
+        migrate_v7_controller_manager_role(client, ctx).await?;
+    }
+    write_rbac_migration_marker(store, MIGRATION_V7_CONTROLLER_MANAGER).await
+}
+
+/// `v7` migration of `ClusterRole/system:rk-controller-manager`: upgrades
+/// ONLY an **exact** stock role of a `v6`-era release
+/// ([`controller_manager_cluster_role_r6`]: `rk-controllers-rest` R3a..R6)
+/// or of R7 ([`controller_manager_cluster_role_r7`]) — rules equal exactly,
+/// no `aggregationRule` — in place (`resourceVersion`-guarded) to the current
+/// [`controller_manager_cluster_role`]. An absent role (an administrator's
+/// deletion), an `aggregationRule` or any other rule set (an
+/// administrator's revocation or customization) is preserved untouched.
+async fn migrate_v7_controller_manager_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError> {
+    let desired = controller_manager_cluster_role();
+    let stock_priors = [
+        controller_manager_cluster_role_r6(),
+        controller_manager_cluster_role_r7(),
+    ];
+    let name = desired.metadata.name.clone();
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let mut existing = match client
+            .get_typed::<ClusterRoleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(cr) => cr,
+            // Deleted by an administrator: never recreated.
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{name}: {e}"))),
+        };
+        if existing.0.aggregation_rule.is_some()
+            || existing.0.rules == desired.rules
+            || !stock_priors.iter().any(|p| p.rules == existing.0.rules)
+        {
+            // Customized / revoked by an administrator, or already current.
+            return Ok(());
+        }
+        if existing.0.metadata.resource_version.is_empty() {
+            return Err(err_bootstrap(format!(
+                "ClusterRole/{name} has no resourceVersion to guard the v7 migration"
+            )));
+        }
+        // The observed `resourceVersion` stays in `metadata`: a
+        // compare-and-swap against exactly the stock role just inspected.
+        existing.0.rules.clone_from(&desired.rules);
+        match client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "migrate (v7) ClusterRole/{name}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(format!(
+        "v7 RBAC migration for ClusterRole/{name} kept encountering concurrent modifications"
+    )))
 }
 
 /// The durable controller-manager RBAC migration markers this server knows.
@@ -608,8 +688,10 @@ enum RbacMigrationMarker {
     V4,
     /// [`MIGRATION_V5_CONTROLLER_MANAGER`].
     V5,
-    /// [`MIGRATION_V6_CONTROLLER_MANAGER`] (current).
+    /// [`MIGRATION_V6_CONTROLLER_MANAGER`].
     V6,
+    /// [`MIGRATION_V7_CONTROLLER_MANAGER`] (current).
+    V7,
     /// Any other value (e.g. written by a newer server): preserved untouched.
     Unrecognized,
 }
@@ -622,6 +704,7 @@ impl RbacMigrationMarker {
             Some(MIGRATION_V4_CONTROLLER_MANAGER) => Self::V4,
             Some(MIGRATION_V5_CONTROLLER_MANAGER) => Self::V5,
             Some(MIGRATION_V6_CONTROLLER_MANAGER) => Self::V6,
+            Some(MIGRATION_V7_CONTROLLER_MANAGER) => Self::V7,
             Some(_) => Self::Unrecognized,
         }
     }
@@ -1829,7 +1912,7 @@ mod r4_csr_bootstrap_tests {
             );
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -1889,7 +1972,7 @@ mod r4_csr_bootstrap_tests {
             }
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -2253,7 +2336,7 @@ mod r4_csr_bootstrap_tests {
             }
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -2341,7 +2424,7 @@ mod r4_csr_bootstrap_tests {
             }
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -2431,7 +2514,7 @@ mod r4_csr_bootstrap_tests {
             }
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -2493,7 +2576,7 @@ mod r4_csr_bootstrap_tests {
             }
             assert_eq!(
                 stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+                Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
             );
             h.shutdown().await.unwrap();
         }
@@ -2972,7 +3055,7 @@ mod r4_csr_bootstrap_tests {
         }
         assert_eq!(
             stored_marker(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
         );
         h.shutdown().await.unwrap();
     }
@@ -3177,6 +3260,10 @@ mod r4_csr_bootstrap_tests {
         assert_eq!(
             RbacMigrationMarker::classify(Some(MIGRATION_V6_CONTROLLER_MANAGER)),
             RbacMigrationMarker::V6
+        );
+        assert_eq!(
+            RbacMigrationMarker::classify(Some(MIGRATION_V7_CONTROLLER_MANAGER)),
+            RbacMigrationMarker::V7
         );
 
         let ctx = RequestContext::new(Identity::apiserver());
