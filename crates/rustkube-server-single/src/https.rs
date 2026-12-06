@@ -674,17 +674,20 @@ fn handle_metrics(
     // Upstream `filters/authorization.go:70` + `apiserver/pkg/server/config.go:1138`
     // + `component-base/metrics/http.go:79-85`: authorize the lowercased raw
     // HTTP method token first (`delete`, `propfind`, `post`, `get`, `head`, …),
-    // returning 403 when denied. On `DELETE` (profiling is enabled by default
-    // upstream and `rustkube-server-single` has no `--profiling` toggle to
-    // disable it), NEVER return Prometheus samples to a `delete`-only caller:
-    // return upstream's exact `"metrics reset\n"` response (`rk_metrics::MetricsRegistry`
-    // does not expose a global registry reset). Any other authorized method
-    // serves the Prometheus/OpenMetrics scrape (`HEAD` body is stripped by
-    // `strip_head_body` in `handle`).
+    // returning 403 when denied. Dispatch on the EXACT same normalized verb
+    // (`rk_wire::non_resource_verb`) that authorization evaluated, so a
+    // `delete`-only identity can never receive the scrape via a case variant
+    // (`delete`, `Delete`, …). On `delete` (profiling is enabled by default
+    // upstream and `rustkube-server-single` has no `--profiling` flag to
+    // disable it), reset the metrics registry and return `"metrics reset\n"`.
+    // Any other authorized method serves the Prometheus/OpenMetrics scrape
+    // (`HEAD` body is stripped by `strip_head_body` in `handle`).
+    let verb = rk_wire::non_resource_verb(raw_method);
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
         return *denied;
     }
-    if raw_method == "DELETE" {
+    if verb == "delete" {
+        rk_metrics::global().reset();
         let resp = full(RestResponse {
             code: 200,
             content_type: "text/plain; charset=utf-8",

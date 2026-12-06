@@ -15296,6 +15296,108 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     );
     assert!(body.contains("cannot get path \\\"/metrics\\\""), "{body}");
 
+    // R7 P1 rule 3 (`rk-metrics` `MetricsRegistry::reset` on `DELETE /metrics`,
+    // upstream `component-base/metrics/http.go:81` + `auth_test.go:1456`):
+    // GET -> DELETE -> GET must show counters actually reset to post-reset values,
+    // and R7 P1 rule 2: case variants (`delete`, `Delete`) must dispatch on the
+    // normalized `delete` verb and NEVER return the scrape to a `delete`-only SA.
+    let counter_val = |scrape: &str, needle: &str| -> u64 {
+        scrape
+            .lines()
+            .find(|l| l.starts_with("apiserver_request_total{") && l.contains(needle))
+            .and_then(|l| l.rsplit_once(' '))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let cm_needle = "verb=\"GET\",dry_run=\"\",group=\"\",version=\"v1\",resource=\"configmaps\",subresource=\"\",scope=\"resource\",component=\"apiserver\",code=\"404\"";
+    for _ in 0..2 {
+        let (code, _) = raw_https_request(
+            addr,
+            "GET",
+            "/api/v1/namespaces/cimp/configmaps/r7-reset-probe-missing",
+            &kc.ca_cert_pem,
+            admin,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 404);
+    }
+    let (code, before_scrape) =
+        raw_https_request(addr, "GET", "/metrics", &kc.ca_cert_pem, admin, &[])
+            .await
+            .unwrap();
+    assert_eq!(code, 200);
+    let before_count = counter_val(&before_scrape, cm_needle);
+    assert!(
+        before_count >= 2,
+        "expected >= 2 configmaps 404 counts before DELETE /metrics, got {before_count}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "DELETE",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &md_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body, "metrics reset\n");
+    let (code, after_scrape) =
+        raw_https_request(addr, "GET", "/metrics", &kc.ca_cert_pem, admin, &[])
+            .await
+            .unwrap();
+    assert_eq!(code, 200);
+    let after_count = counter_val(&after_scrape, cm_needle);
+    assert_eq!(
+        after_count, 0,
+        "DELETE /metrics must reset apiserver_request_total counter to 0 (was {before_count}, now {after_count})"
+    );
+    // One fresh request after reset increments the counter to 1 (not before_count + 1).
+    let (code, _) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/configmaps/r7-reset-probe-missing",
+        &kc.ca_cert_pem,
+        admin,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 404);
+    let (code, post_scrape) =
+        raw_https_request(addr, "GET", "/metrics", &kc.ca_cert_pem, admin, &[])
+            .await
+            .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(
+        counter_val(&post_scrape, cm_needle),
+        1,
+        "post-reset request must yield fresh count 1"
+    );
+    for method_variant in ["delete", "Delete"] {
+        let (code, body) = raw_https_request(
+            addr,
+            method_variant,
+            "/metrics",
+            &kc.ca_cert_pem,
+            None,
+            &[("Authorization", &md_bearer)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 200,
+            "{method_variant} /metrics for delete-only SA must return 200: {body}"
+        );
+        assert_eq!(
+            body, "metrics reset\n",
+            "{method_variant} /metrics must dispatch on normalized delete verb and NEVER return scrape"
+        );
+    }
+
     // R6 P1 rules 4/5 (`legacy_core.rs` named `ComponentStatus` `GET ?watch=true`,
     // upstream `requestinfo.go:222`, `componentstatus/rest.go:135`): authorizes `get`
     // once and returns `200 ComponentStatus` for both a `get`-only SA and admin,

@@ -64,7 +64,8 @@ Options:
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
-  --audit-log <PATH>           Append JSON-lines audit log to PATH
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
+                               not Kubernetes audit.k8s.io/v1 Event)
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4)
