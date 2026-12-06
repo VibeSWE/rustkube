@@ -127,6 +127,28 @@ impl ApiError {
         ))
     }
 
+    /// `storeerr.InterpretDeleteError` / `InterpretUpdateError` for
+    /// `storage.NewInvalidObjError(key, detail)` (`ErrCodeInvalidObj == 4`,
+    /// upstream `staging/src/k8s.io/apiserver/pkg/storage/errors.go:93-99,123-126`
+    /// and `staging/src/k8s.io/apiserver/pkg/storage/errors/storage.go:80-81,103-104`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn storage_invalid_obj_conflict(
+        qr: GroupResource<'_>,
+        name: &str,
+        key: &str,
+        detail: &str,
+    ) -> Self {
+        boxed(Status::conflict(
+            qr,
+            name,
+            &format!(
+                "StorageError: invalid object, Code: 4, Key: {key}, ResourceVersion: 0, AdditionalErrorMsg: {detail}"
+            ),
+        ))
+    }
+
     /// `errors.NewConflict(qr, name, err)` with an explicit message.
     #[cold]
     #[inline(never)]
@@ -150,7 +172,9 @@ impl ApiError {
         ))
     }
 
-    /// Failed `preconditions.uid` (DELETE / PUT).
+    /// Storage-level failed UID precondition (`storage.Preconditions.Check`,
+    /// `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:159`, used by
+    /// `pods/binding` at `pkg/registry/core/pod/storage/storage.go:234`).
     #[cold]
     #[inline(never)]
     #[must_use]
@@ -186,6 +210,28 @@ impl ApiError {
             name,
             &format!(
                 "StorageError: invalid object, Code: 4, Key: {key}, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ))
+    }
+
+    /// Failed DELETE `preconditions.uid` (`rest.BeforeDelete`,
+    /// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`): the
+    /// details carry the **Kind**.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn delete_precondition_uid(
+        group: &str,
+        kind: &str,
+        name: &str,
+        want: &str,
+        have: &str,
+    ) -> Self {
+        boxed(Status::conflict(
+            GroupResource::new(group, kind),
+            name,
+            &format!(
+                "the UID in the precondition ({want}) does not match the UID in record ({have}). The object might have been deleted and then recreated"
             ),
         ))
     }
@@ -240,6 +286,25 @@ impl ApiError {
     #[must_use]
     pub fn method_not_supported(qr: GroupResource<'_>, action: &str) -> Self {
         boxed(Status::method_not_allowed(qr, action))
+    }
+
+    /// Route-level `405 MethodNotAllowed` matching upstream
+    /// `serviceErrorHandler` -> `errors.NewGenericServerResponse`
+    /// (`staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`,
+    /// `staging/src/k8s.io/apimachinery/pkg/api/errors/errors.go:473-475,511-524`):
+    /// `"the server does not allow this method on the requested resource"`
+    /// with `details: {}`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn method_not_allowed() -> Self {
+        let mut s = Status::failure(
+            405,
+            "MethodNotAllowed",
+            "the server does not allow this method on the requested resource",
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
     }
 
     /// The generic `404 the server could not find the requested resource`.

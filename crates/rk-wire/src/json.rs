@@ -83,6 +83,11 @@ pub struct DecodeOptions {
     /// key / wire length per map entry; payload byte length for raw values).
     /// Inline nested objects live in their parent and claim no extra bytes.
     pub max_decoded_bytes: u32,
+    /// When `true`, falls back to ASCII case-insensitive field matching if no
+    /// exact-case field matches (matching Go `encoding/json.Unmarshal` used by
+    /// upstream `SimpleMetaFactory.Interpret` and non-strict `DeleteOptions`
+    /// decoding, `apimachinery/pkg/runtime/serializer/json/meta.go:48`).
+    pub case_insensitive_fields: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<DecodeOptions>() <= 24);
@@ -95,6 +100,7 @@ impl Default for DecodeOptions {
             max_len: DEFAULT_MAX_BODY,
             max_elements: DEFAULT_MAX_ELEMENTS,
             max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+            case_insensitive_fields: false,
         }
     }
 }
@@ -1186,6 +1192,7 @@ pub(crate) struct Reader<'a> {
     depth: u16,
     max_depth: u16,
     validation: FieldValidation,
+    case_insensitive_fields: bool,
     /// Element / memory amplification budget ([`Budget`]).
     budget: Budget,
     err: Option<WireError>,
@@ -1345,6 +1352,7 @@ impl<'a> Reader<'a> {
             depth: 0,
             max_depth,
             validation: opts.validation,
+            case_insensitive_fields: opts.case_insensitive_fields,
             budget: Budget::new(opts),
             err: None,
             path: PathStack::new(),
@@ -1719,6 +1727,23 @@ fn find_field(schema: &Schema, key: &[u8]) -> Option<usize> {
     })
 }
 
+/// ASCII case-insensitive fallback for [`find_field`] (only called when
+/// `case_insensitive_fields` is enabled and no exact-case field matched,
+/// matching Go `encoding/json.Unmarshal` / `serializer/json/meta.go:48`).
+#[cold]
+#[inline(never)]
+fn find_field_case_insensitive(schema: &Schema, key: &[u8]) -> Option<usize> {
+    (0..schema.fields.len()).find(|&i| {
+        schema
+            .fields
+            .get(i)
+            .is_some_and(|f| !is_inline(*f) && usize::from(f.name_len) == key.len())
+            && schema
+                .json_name(i)
+                .is_some_and(|n| n.as_bytes().eq_ignore_ascii_case(key))
+    })
+}
+
 /// Indexes of all inline fields of `schema` (nesting depth is bounded by
 /// [`MAX_INLINE_DEPTH`]).
 fn inline_fields(schema: &Schema) -> impl Iterator<Item = usize> + '_ {
@@ -1789,10 +1814,34 @@ fn read_member<M: Message>(
             seen: &mut *seen,
             depth: 0,
             found: false,
+            case_insensitive: false,
         };
         m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
         if probe.found || !r.ok() {
             return;
+        }
+    }
+    if r.case_insensitive_fields {
+        if let Some(idx) = find_field_case_insensitive(schema, r.key_bytes(tok)) {
+            if seen.direct(idx) {
+                r.issue("duplicate", tok);
+            }
+            decode_field(r, m, idx, schema.json_name(idx).unwrap_or(""));
+            return;
+        }
+        for idx in inline_fields(schema) {
+            let mut probe = InlineProbe {
+                r: &mut *r,
+                tok,
+                seen: &mut *seen,
+                depth: 0,
+                found: false,
+                case_insensitive: true,
+            };
+            m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
+            if probe.found || !r.ok() {
+                return;
+            }
         }
     }
     r.unknown_field(tok);
@@ -1816,6 +1865,7 @@ struct InlineProbe<'p, 'a> {
     seen: &'p mut Seen,
     depth: u8,
     found: bool,
+    case_insensitive: bool,
 }
 
 impl FieldVisitorMut for InlineProbe<'_, '_> {
@@ -1838,7 +1888,12 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
         let Some(schema) = M::schema() else {
             return;
         };
-        if let Some(idx) = find_field(&schema, self.r.key_bytes(self.tok)) {
+        let hit = if self.case_insensitive {
+            find_field_case_insensitive(&schema, self.r.key_bytes(self.tok))
+        } else {
+            find_field(&schema, self.r.key_bytes(self.tok))
+        };
+        if let Some(idx) = hit {
             self.found = true;
             if self.seen.inline(&mut self.r.seen_overflow, M::MSG, idx) {
                 self.r.issue("duplicate", self.tok);
@@ -2711,5 +2766,47 @@ mod tests {
             skip_value(br#" {"a":[1,{"b":null}],"c":"\u00e9"} "#, 0, 64).unwrap(),
             34
         );
+    }
+
+    /// Case-insensitive field lookup fallback (only when opted in via
+    /// `DecodeOptions::case_insensitive_fields`): exact-case remains default
+    /// for strict/warn decoding, while `DeleteOptions` GVK/field decoding
+    /// matches Go's `encoding/json.Unmarshal` (`serializer/json/meta.go:48`).
+    #[test]
+    fn case_insensitive_field_lookup_fallback() {
+        use rk_api_meta::DeleteOptions;
+
+        let mut w = Vec::new();
+        let exact: DeleteOptions = decode_json(
+            br#"{"apiVersion":"v1","Kind":"Pod"}"#,
+            &DecodeOptions::default(),
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(exact.type_meta.api_version, "v1");
+        assert_eq!(exact.type_meta.kind, "");
+        assert_eq!(w, [r#"unknown field "Kind""#]);
+
+        w.clear();
+        let ci_opts = DecodeOptions {
+            validation: FieldValidation::Ignore,
+            case_insensitive_fields: true,
+            ..DecodeOptions::default()
+        };
+        let ci: DeleteOptions =
+            decode_json(br#"{"apiVersion":"v1","Kind":"Pod"}"#, &ci_opts, &mut w).unwrap();
+        assert_eq!(ci.type_meta.api_version, "v1");
+        assert_eq!(ci.type_meta.kind, "Pod");
+        assert!(w.is_empty());
+
+        let ci2: DeleteOptions = decode_json(
+            br#"{"APIVERSION":"apps/v1","KIND":"ConfigMap","GracePeriodSeconds":0}"#,
+            &ci_opts,
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(ci2.type_meta.api_version, "apps/v1");
+        assert_eq!(ci2.type_meta.kind, "ConfigMap");
+        assert_eq!(ci2.grace_period_seconds, Some(0));
     }
 }

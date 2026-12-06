@@ -20,6 +20,7 @@ use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
 #[cfg(unix)]
 use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
+use rustkube_server_single::store_repair::{StoreDeleteKeyConfig, delete_key};
 use rustkube_server_single::{ControlPlaneServer, ErrorKind};
 
 fn write_stdout(msg: &str) {
@@ -258,7 +259,7 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     } else if handle.is_ready() {
         "ready".to_owned()
     } else {
-        "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)".to_owned()
+        "DEGRADED (corrupt persisted RBAC; /readyz 503 until repaired offline via `rustkube-server-single store delete-key`)".to_owned()
     };
     write_stdout(&format!(
         "rustkube-server-single {state} in {}ms: api={} node={} agent={} kms={} kubeconfig={}\n",
@@ -383,6 +384,49 @@ async fn run_reseal(cfg: &rustkube_server_single::ServerConfig) -> ExitCode {
         }
     }
 }
+
+/// Runs offline `store delete-key` and prints the machine-readable outcome.
+fn run_store_delete_key(cfg: &StoreDeleteKeyConfig) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            write_stderr(&format!("error: build tokio runtime: {e}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(delete_key(cfg)) {
+        Ok(outcome) => {
+            if let Some(rev) = outcome.delete_revision {
+                write_stdout(&format!(
+                    "deleted: key={} value_bytes={} prev_mod_revision={} revision={rev}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            } else if outcome.geometry_unverified {
+                write_stderr(
+                    "warning: WAL geometry sidecar missing; geometry is unverified (read-only dry-run)\n",
+                );
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={} geometry=unverified\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            } else {
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: store delete-key: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -426,6 +470,7 @@ fn main() -> ExitCode {
             ));
             ExitCode::SUCCESS
         }
+        Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
         Command::RunSingleNode(cfg) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
