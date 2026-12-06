@@ -10,12 +10,12 @@ use core::ops::{Deref, DerefMut};
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_autoscaling::Scale;
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
-    ReplicationController, Secret, Service, ServiceAccount,
+    ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
@@ -167,12 +167,33 @@ api_kind!(
 );
 api_kind!(Job, "batch", "v1", "batch/v1", "Job", "jobs", true);
 api_kind!(
+    CronJob, "batch", "v1", "batch/v1", "CronJob", "cronjobs", true
+);
+api_kind!(
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler,
+    "autoscaling",
+    "v2",
+    "autoscaling/v2",
+    "HorizontalPodAutoscaler",
+    "horizontalpodautoscalers",
+    true
+);
+api_kind!(
     ReplicationController,
     "",
     "v1",
     "v1",
     "ReplicationController",
     "replicationcontrollers",
+    true
+);
+api_kind!(
+    ResourceQuota,
+    "",
+    "v1",
+    "v1",
+    "ResourceQuota",
+    "resourcequotas",
     true
 );
 // The `/scale` subresource body of any scalable kind (generic PDB scale

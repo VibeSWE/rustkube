@@ -685,7 +685,7 @@ fn validate_resource_name(name: &str, path: &FieldPath) -> ErrorList {
 }
 
 /// `ValidateContainerResourceName`.
-fn validate_container_resource_name(name: &str, path: &FieldPath) -> ErrorList {
+pub fn validate_container_resource_name(name: &str, path: &FieldPath) -> ErrorList {
     let mut errs = validate_resource_name(name, path);
     if !name.contains('/') {
         if !(STANDARD_CONTAINER_RESOURCES.contains(&name) || is_huge_page(name)) {

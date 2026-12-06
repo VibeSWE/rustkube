@@ -46,29 +46,36 @@ use crate::error::{ServerError, err_server};
 const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
-/// Response body: complete buffer or streamed watch frames.
+/// Response body: complete buffer, streamed watch frames, or a proxied
+/// aggregated extension-apiserver body.
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
+    Apiserver(rk_apiserver::server::ResBody),
 }
 
 impl Body for ResBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = rk_apiserver::server::BodyError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, rk_apiserver::server::BodyError>>> {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Apiserver(b) => Pin::new(b).poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None))
+        match self {
+            Self::Full(None) => true,
+            Self::Apiserver(b) => b.is_end_stream(),
+            Self::Full(Some(_)) | Self::Stream(_) => false,
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -76,6 +83,7 @@ impl Body for ResBody {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
             Self::Stream(_) => SizeHint::default(),
+            Self::Apiserver(b) => b.size_hint(),
         }
     }
 }
@@ -364,7 +372,7 @@ fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     // unbounded stream) gets no `Content-Length`.
     let len = match resp.body_mut() {
         ResBody::Full(body) => body.take().map(|b| b.len()),
-        ResBody::Stream(_) => None,
+        ResBody::Stream(_) | ResBody::Apiserver(_) => None,
     };
     if let Some(len) = len {
         if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
@@ -558,6 +566,84 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
+async fn proxy_aggregated<S>(
+    shared: &Arc<Shared<S>>,
+    route: Arc<rk_apiserver::aggregation::Route>,
+    identity: Identity,
+    req: Request<Incoming>,
+    target: &str,
+    accept: &str,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let attrs =
+        match rk_apiserver::aggregation::proxy::request_attrs_of(req.method().as_str(), target) {
+            Ok(a) => a,
+            Err(e) => {
+                let code = e.code();
+                let reason = e.status().message.clone();
+                return HandleOutcome {
+                    response: full(error_response(accept, &e)),
+                    identity: Some(identity),
+                    status_code: code,
+                    reason,
+                };
+            }
+        };
+    let stop = shared.stop.clone();
+    match Box::pin(rk_apiserver::aggregation::proxy::serve(
+        &shared.pipeline,
+        route,
+        &identity,
+        &attrs,
+        req,
+        stop,
+    ))
+    .await
+    {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            HandleOutcome {
+                response: resp.map(ResBody::Apiserver),
+                identity: Some(identity),
+                status_code: code,
+                reason: String::new(),
+            }
+        }
+        Err(e) => {
+            let code = e.code();
+            let reason = e.status().message.clone();
+            HandleOutcome {
+                response: full(error_response(accept, &e)),
+                identity: Some(identity),
+                status_code: code,
+                reason,
+            }
+        }
+    }
+}
+
+async fn resolve_aggregated_route<S>(
+    pipeline: &ApiPipeline<S>,
+    path: &str,
+) -> Result<Option<Arc<rk_apiserver::aggregation::Route>>, ApiError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    if pipeline.aggregation_needs_load() {
+        if let Err(e) = Box::pin(pipeline.aggregation_load()).await {
+            if path.starts_with("/apis") {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+    }
+    Ok(pipeline.aggregation_route(path))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
@@ -723,6 +809,29 @@ where
                 response,
                 identity: Some(identity),
                 status_code,
+                reason,
+            };
+        }
+    }
+
+    // Aggregated group-versions (a remote `APIService`): load routes before
+    // routing; while that load fails, `/apis…` requests answer `503` rather
+    // than falling through to local storage.
+    match Box::pin(resolve_aggregated_route(&shared.pipeline, path)).await {
+        Ok(Some(route)) => {
+            return Box::pin(proxy_aggregated(
+                shared, route, identity, req, target, &accept,
+            ))
+            .await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let code = e.code();
+            let reason = e.status().message.clone();
+            return HandleOutcome {
+                response: full(error_response(&accept, &e)),
+                identity: Some(identity),
+                status_code: code,
                 reason,
             };
         }

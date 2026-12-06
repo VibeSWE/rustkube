@@ -335,6 +335,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     // `events.k8s.io/v1` events cohabit with (and are stored as) core/v1.
     let (sg, sv, sk) = if d.id == ResourceId::EventsV1 {
         ("", "v1", "Event")
+    } else if d.id == ResourceId::HorizontalPodAutoscalers {
+        // `autoscaling/v1` HPAs are stored as `autoscaling/v2`.
+        ("autoscaling", "v2", "HorizontalPodAutoscaler")
     } else {
         (d.group, d.version, d.kind)
     };
@@ -1029,6 +1032,7 @@ mod tests {
                 "apps",
                 "events.k8s.io",
                 "autoscaling",
+                "batch",
                 "certificates.k8s.io",
                 "networking.k8s.io",
                 "policy",

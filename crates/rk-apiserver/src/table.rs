@@ -1,20 +1,20 @@
 //! Upstream v1.37 `meta.k8s.io/v1` `Table` printers for Phase-1 kinds whose
 //! API groups live outside `rk-wire`'s minimal dependency set (`events.k8s.io`,
-//! `networking.k8s.io`, `policy`, `autoscaling`, `scheduling.k8s.io`).
+//! `networking.k8s.io`, `policy`, `autoscaling`, `batch`, `scheduling.k8s.io`).
 //!
 //! Column names, types, formats, priorities and cell formatting mirror
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
 use rk_api_apiregistration::APIService;
-use rk_api_autoscaling::HorizontalPodAutoscaler;
+use rk_api_autoscaling::{HorizontalPodAutoscaler, autoscaling_v2};
 use rk_api_events::Event as EventV1;
 use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_scheduling::PriorityClass;
 use rk_wire::table::{
-    AGE, Column, EVENT_COLUMNS, NAME, Row, col, format_label_selector, since, since_micro,
-    table_for_list_with, table_for_object_with,
+    AGE, Column, EVENT_COLUMNS, NAME, Row, col, format_label_selector, human_duration, since,
+    since_micro, table_for_list_with, table_for_object_with, wide,
 };
 use rk_wire::{TableOptions, WireError};
 
@@ -659,6 +659,307 @@ pub(crate) fn horizontal_pod_autoscaler(
         row.push_int(i64::from(hpa.spec.max_replicas));
         row.push_int(i64::from(hpa.status.current_replicas));
         row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// autoscaling/v2 HorizontalPodAutoscaler
+// ===========================================================================
+
+fn quantity_text(q: Option<&rk_api_meta::Quantity>) -> &str {
+    // `(*resource.Quantity)(nil).String()`.
+    q.map_or("<nil>", rk_api_meta::Quantity::as_str)
+}
+
+/// `formatHPAMetrics` (`printers.go:2543`): each target is paired with the
+/// current metric at the same index of the ORIGINAL slices.
+fn format_hpa_v2_targets(
+    specs: &[autoscaling_v2::MetricSpec],
+    statuses: &[autoscaling_v2::MetricStatus],
+) -> String {
+    const UNKNOWN: &str = "<unknown>";
+    const MAX: usize = 2;
+    if specs.is_empty() {
+        return "<none>".to_owned();
+    }
+    let percent =
+        |v: Option<i32>, missing: &str| v.map_or_else(|| missing.to_owned(), |v| format!("{v}%"));
+    let mut list: Vec<String> = Vec::with_capacity(specs.len().min(MAX));
+    for (i, spec) in specs.iter().enumerate().take(MAX) {
+        let status = statuses.get(i);
+        let entry = match spec.type_.as_str() {
+            "External" => spec.external.as_deref().map(|src| {
+                let cur = status
+                    .and_then(|s| s.external.as_deref())
+                    .map(|s| &s.current);
+                match src.target.average_value.as_ref() {
+                    Some(avg) => {
+                        let current = cur
+                            .and_then(|c| c.average_value.as_ref())
+                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
+                        format!("{current}/{} (avg)", avg.as_str())
+                    }
+                    None => format!(
+                        "{}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
+                        quantity_text(src.target.value.as_ref())
+                    ),
+                }
+            }),
+            "Pods" => spec.pods.as_deref().map(|src| {
+                let cur = status.and_then(|s| s.pods.as_deref()).map(|s| &s.current);
+                format!(
+                    "{}/{}",
+                    cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
+                    quantity_text(src.target.average_value.as_ref())
+                )
+            }),
+            "Object" => spec.object.as_deref().map(|src| {
+                let cur = status.and_then(|s| s.object.as_deref()).map(|s| &s.current);
+                match src.target.average_value.as_ref() {
+                    Some(avg) => {
+                        let current = cur
+                            .and_then(|c| c.average_value.as_ref())
+                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
+                        format!("{current}/{} (avg)", avg.as_str())
+                    }
+                    None => format!(
+                        "{}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
+                        quantity_text(src.target.value.as_ref())
+                    ),
+                }
+            }),
+            "Resource" | "ContainerResource" => {
+                let (src, cur) = if spec.type_ == "Resource" {
+                    (
+                        spec.resource.as_deref().map(|r| (&r.name, &r.target)),
+                        status
+                            .and_then(|s| s.resource.as_deref())
+                            .map(|s| &s.current),
+                    )
+                } else {
+                    (
+                        spec.container_resource
+                            .as_deref()
+                            .map(|r| (&r.name, &r.target)),
+                        status
+                            .and_then(|s| s.container_resource.as_deref())
+                            .map(|s| &s.current),
+                    )
+                };
+                src.map(|(name, target)| match target.average_value.as_ref() {
+                    Some(avg) => format!(
+                        "{name}: {}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
+                        avg.as_str()
+                    ),
+                    None => format!(
+                        "{name}: {}/{}",
+                        percent(cur.and_then(|c| c.average_utilization), UNKNOWN),
+                        percent(target.average_utilization, "<auto>")
+                    ),
+                })
+            }
+            _ => None,
+        };
+        list.push(entry.unwrap_or_else(|| "<unknown type>".to_owned()));
+    }
+    let ret = list.join(", ");
+    if specs.len() > MAX {
+        format!("{ret} + {} more...", specs.len() - MAX)
+    } else {
+        ret
+    }
+}
+
+/// Server-side `Table` for `autoscaling/v2` `HorizontalPodAutoscaler`
+/// (`printHorizontalPodAutoscaler`; the columns are the same for every
+/// served version).
+pub(crate) fn horizontal_pod_autoscaler_v2(
+    items: &[autoscaling_v2::HorizontalPodAutoscaler],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, HPA_COLUMNS, opts, |hpa, now, row| {
+        let reference = format!(
+            "{}/{}",
+            hpa.spec.scale_target_ref.kind, hpa.spec.scale_target_ref.name
+        );
+        let targets = format_hpa_v2_targets(
+            &hpa.spec.metrics,
+            hpa.status.current_metrics.as_deref().unwrap_or(&[]),
+        );
+        let min_pods = hpa
+            .spec
+            .min_replicas
+            .map_or_else(|| "<unset>".to_owned(), |n| n.to_string());
+        row.push_str(&hpa.metadata.name);
+        row.push_str(&reference);
+        row.push_str(&targets);
+        row.push_str(&min_pods);
+        row.push_int(i64::from(hpa.spec.max_replicas));
+        row.push_int(i64::from(hpa.status.current_replicas));
+        row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// batch/v1 Job, CronJob
+// ===========================================================================
+
+const CONTAINERS: Column = wide(
+    "Containers",
+    "string",
+    "Names of each container in the template.",
+);
+const IMAGES: Column = wide(
+    "Images",
+    "string",
+    "Images referenced by each container in the template.",
+);
+const JOB_SELECTOR: Column = wide(
+    "Selector",
+    "string",
+    "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+);
+
+const JOB_COLUMNS: &[Column] = &[
+    NAME,
+    col("Status", "string", "Status of the job."),
+    col(
+        "Completions",
+        "string",
+        "The number of pods which reached phase Succeeded. The value increases monotonically for a given spec. However, it may decrease in reaction to scale down of elastic indexed jobs.",
+    ),
+    col("Duration", "string", "Time required to complete the job."),
+    AGE,
+    CONTAINERS,
+    IMAGES,
+    JOB_SELECTOR,
+];
+
+const CRON_JOB_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Schedule",
+        "string",
+        "The schedule in Cron format, see https://en.wikipedia.org/wiki/Cron.",
+    ),
+    col(
+        "Timezone",
+        "string",
+        "The time zone name for the given schedule, see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones. If not specified, this will default to the time zone of the kube-controller-manager process. The set of valid time zone names and the time zone offset is loaded from the system-wide time zone database by the API server during CronJob validation and the controller manager during execution. If no system-wide time zone database can be found a bundled version of the database is used instead. If the time zone name becomes invalid during the lifetime of a CronJob or due to a change in host configuration, the controller will stop creating new new Jobs and will create a system event with the reason UnknownTimeZone. More information can be found in https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones",
+    ),
+    col(
+        "Suspend",
+        "boolean",
+        "This flag tells the controller to suspend subsequent executions, it does not apply to already started executions.  Defaults to false.",
+    ),
+    col(
+        "Active",
+        "integer",
+        "A list of pointers to currently running jobs.",
+    ),
+    col(
+        "Last Schedule",
+        "string",
+        "Information when was the last time the job was successfully scheduled.",
+    ),
+    AGE,
+    CONTAINERS,
+    IMAGES,
+    JOB_SELECTOR,
+];
+
+/// `layoutContainerCells` + `metav1.FormatLabelSelector` of a job spec.
+fn push_job_template_cells(spec: &rk_api_batch::JobSpec, row: &mut Row) {
+    let containers = spec.template.spec.containers.as_deref().unwrap_or_default();
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
+    row.push_str(&names.join(","));
+    row.push_str(&images.join(","));
+    row.push_str(&format_label_selector(spec.selector.as_deref()));
+}
+
+/// `hasJobCondition`: the first condition of that type decides.
+fn has_job_condition(job: &rk_api_batch::Job, type_: &str) -> bool {
+    job.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == type_)
+        .is_some_and(|c| c.status == "True")
+}
+
+/// Server-side `Table` for `batch/v1` `Job` (`printJob`).
+pub(crate) fn job(
+    items: &[rk_api_batch::Job],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, JOB_COLUMNS, opts, |job, now, row| {
+        let succeeded = job.status.succeeded;
+        let completions = match job.spec.completions {
+            Some(c) => format!("{succeeded}/{c}"),
+            None => match job.spec.parallelism.unwrap_or(0) {
+                p if p > 1 => format!("{succeeded}/1 of {p}"),
+                _ => format!("{succeeded}/1"),
+            },
+        };
+        let duration = match (job.status.start_time, job.status.completion_time) {
+            (None, _) => String::new(),
+            (Some(start), None) => since(&start, now),
+            (Some(start), Some(done)) => human_duration(done.unix_seconds() - start.unix_seconds()),
+        };
+        let status = if has_job_condition(job, "Complete") {
+            "Complete"
+        } else if has_job_condition(job, "Failed") {
+            "Failed"
+        } else if job.metadata.deletion_timestamp.is_some() {
+            "Terminating"
+        } else if has_job_condition(job, "Suspended") {
+            "Suspended"
+        } else if has_job_condition(job, "FailureTarget") {
+            "FailureTarget"
+        } else if has_job_condition(job, "SuccessCriteriaMet") {
+            "SuccessCriteriaMet"
+        } else {
+            "Running"
+        };
+        row.push_str(&job.metadata.name);
+        row.push_str(status);
+        row.push_str(&completions);
+        row.push_str(&duration);
+        row.push_str(&since(&job.metadata.creation_timestamp, now));
+        push_job_template_cells(&job.spec, row);
+    })
+}
+
+/// Server-side `Table` for `batch/v1` `CronJob` (`printCronJob`).
+pub(crate) fn cron_job(
+    items: &[rk_api_batch::CronJob],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, CRON_JOB_COLUMNS, opts, |cj, now, row| {
+        let last_schedule = cj
+            .status
+            .last_schedule_time
+            .map_or_else(|| "<none>".to_owned(), |t| since(&t, now));
+        // `printBoolPtr`.
+        let suspend = match cj.spec.suspend {
+            Some(true) => "True",
+            Some(false) => "False",
+            None => "<unset>",
+        };
+        row.push_str(&cj.metadata.name);
+        row.push_str(&cj.spec.schedule);
+        row.push_str(cj.spec.time_zone.as_deref().unwrap_or("<none>"));
+        row.push_str(suspend);
+        row.push_int(i64::try_from(cj.status.active.len()).unwrap_or(i64::MAX));
+        row.push_str(&last_schedule);
+        row.push_str(&since(&cj.metadata.creation_timestamp, now));
+        push_job_template_cells(&cj.spec.job_template.spec, row);
     })
 }
 

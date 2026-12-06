@@ -93,6 +93,7 @@ impl Addons {
         config: &ServerConfig,
         loopback: &SingleNodeLoopback,
         root_ca_pem: &str,
+        hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
@@ -101,6 +102,7 @@ impl Addons {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
                 loopback,
                 root_ca_pem,
+                hpa_metrics,
             )?));
         }
         #[cfg(target_os = "linux")]

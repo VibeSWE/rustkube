@@ -7,7 +7,15 @@
 //!   served kind carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and
 //!   `type_meta()`.
 //!
-//! Zero async, zero I/O, zero `unsafe`.
+//! * [`defaults`] / [`validation`]: ports of the upstream `batch/v1`
+//!   `SetDefaults_*` and `pkg/apis/batch/validation` rules for Job and
+//!   CronJob.
+//! * [`cron`]: the `robfig/cron` standard schedule parser and `Next`
+//!   upstream vendors, shared by `spec.schedule` validation and the CronJob
+//!   controller; [`tz`]: Go `time.LoadLocation` over the host's zoneinfo.
+//!
+//! Zero async, zero `unsafe`. The only I/O is [`tz::Location::load`] reading
+//! the host's time-zone database.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -28,6 +36,11 @@
     clippy::cast_possible_wrap
 )]
 pub mod generated;
+
+pub mod cron;
+pub mod defaults;
+pub mod tz;
+pub mod validation;
 
 pub use generated::batch_v1;
 pub use generated::batch_v1::{

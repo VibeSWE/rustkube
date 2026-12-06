@@ -55,6 +55,7 @@ pub mod catalog;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
+pub(crate) mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod loopback;

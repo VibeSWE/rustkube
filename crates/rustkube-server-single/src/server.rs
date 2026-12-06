@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rk_admission::AdmissionChain;
-use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
+use rk_apiserver::{
+    AggregationConfig, ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig,
+};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
@@ -35,8 +37,9 @@ use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, MARKER_UPGRADE_PENDING,
-    StartupRbac, build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
+    StartupRbac, USER_CONTROLLER_MANAGER, build_authorizer_full, controller_manager_identity,
+    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
+    write_bootstrap_marker,
 };
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
@@ -320,12 +323,13 @@ impl SingleNodeServer {
             external: rbac_authz,
             internal_bootstrap: bootstrap_authz,
             node_graph,
-        } = match build_authorizer_with(
+        } = match build_authorizer_full(
             store.clone(),
             config.node_name.clone(),
             Arc::clone(&rbac_syncer_healthy),
             Arc::clone(&bootstrap_reconciled),
             agent_join,
+            config.csr_controller_config().is_some(),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -354,10 +358,18 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        let agg_cfg = match AggregationConfig::generate(pki.ca_cert_pem()) {
+            Ok(c) => c,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(err_server(format!("init aggregation layer: {e}")));
+            }
+        };
         let pipeline = Arc::new(
-            new_pipeline(&store, audited_authz)
+            new_pipeline(&store, audited_authz, config.enable_controllers)
                 .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer)),
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_aggregation(agg_cfg),
         );
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
@@ -373,6 +385,7 @@ impl SingleNodeServer {
         let bootstrap_pipeline = Arc::new(new_pipeline(
             &store,
             AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+            config.enable_controllers,
         ));
         bootstrap_pipeline.mark_not_ready();
         let bootstrap_loopback =
@@ -501,8 +514,7 @@ impl SingleNodeServer {
             }
         };
         let csr_ca = match config
-            .agent_join
-            .as_ref()
+            .csr_controller_config()
             .map(|_| pki.signing_ca())
             .transpose()
         {
@@ -634,6 +646,25 @@ impl SingleNodeServer {
             )));
         }
 
+        let hpa_metrics = match (&config.hpa_metrics, config.enable_controllers) {
+            (Some(f), _) => Some(f.clone()),
+            (None, true) => match build_hpa_metrics_fetch(&pki, actual_addr) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
+                    .await;
+                    return Err(e);
+                }
+            },
+            (None, false) => None,
+        };
+
         // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
         // not-ready handle NOW and finish bringup in the background once the
         // syncer loads a clean snapshot after the admin repair.
@@ -667,6 +698,7 @@ impl SingleNodeServer {
                 },
                 scheduler,
                 pki.ca_cert_pem().to_owned(),
+                hpa_metrics,
                 Arc::clone(&kubelet),
                 Arc::clone(&pipeline),
                 rbac_ready_rx,
@@ -717,6 +749,10 @@ impl SingleNodeServer {
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
+        bg_tasks.push(spawn_aggregation_controller(
+            Arc::clone(&pipeline),
+            bg_shutdown.signal(),
+        ));
         bg_tasks.extend(spawn_controllers(
             &config,
             &loopback,
@@ -752,6 +788,7 @@ impl SingleNodeServer {
             &config,
             &loopback,
             pki.ca_cert_pem(),
+            hpa_metrics,
             &mut shutdown,
             init_deadline,
         ))
@@ -1309,6 +1346,7 @@ async fn degraded_bringup(
     deferred: DeferredBootstrap,
     scheduler: Scheduler<SingleNodeLoopback>,
     root_ca_pem: String,
+    hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
     kubelet: Arc<KubeletInstance>,
     pipeline: Arc<ApiPipeline<RaftStore>>,
     rbac_ready_rx: oneshot::Receiver<bool>,
@@ -1332,6 +1370,10 @@ async fn degraded_bringup(
     drop(deferred);
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
+    tasks.push(spawn_aggregation_controller(
+        Arc::clone(&pipeline),
+        bg_signal.clone(),
+    ));
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
     if !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks).await {
         return (tasks, Addons::none());
@@ -1350,6 +1392,7 @@ async fn degraded_bringup(
             &config,
             &loopback,
             &root_ca_pem,
+            hpa_metrics.clone(),
             &mut cancel,
             deadline,
         ))
@@ -1396,6 +1439,163 @@ async fn degraded_bringup(
     (tasks, addons)
 }
 
+/// Spawns the `rk-apiserver` aggregation controller (`APIService` registration,
+/// availability checks, route/catalog publication, and
+/// `kube-system/extension-apiserver-authentication`), wired to `stop_sig`.
+fn spawn_aggregation_controller(
+    pipeline: Arc<ApiPipeline<RaftStore>>,
+    mut stop_sig: ShutdownSignal,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut ctrl = core::pin::pin!(pipeline.run_aggregation_controller(rx));
+        tokio::select! {
+            () = &mut ctrl => {}
+            () = stop_sig.cancelled() => {
+                tx.send_replace(Some(tokio::time::Instant::now()));
+                ctrl.await;
+            }
+        }
+    })
+}
+
+fn percent_encode_query(input: &str, out: &mut String) {
+    use core::fmt::Write as _;
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ignored = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+/// Default HPA metrics transport for the shipped server: sends authenticated
+/// mTLS HTTPS `GET`s as `system:rk-controller-manager` to the server's own
+/// HTTPS listener so aggregated `metrics.k8s.io`, `custom.metrics.k8s.io`, and
+/// `external.metrics.k8s.io` `APIService`s are reachable through the full
+/// authn -> RBAC -> aggregation-proxy path.
+fn build_hpa_metrics_fetch(
+    pki: &ClusterPki,
+    api_addr: SocketAddr,
+) -> Result<rk_controller_manager::podautoscaler::metrics::MetricsFetch, ServerError> {
+    use http_body_util::{BodyExt as _, Empty, Limited};
+    use rk_controller_manager::podautoscaler::metrics::{
+        MetricsFetch, MetricsFetchFuture, MetricsQuery,
+    };
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let leaf = pki.issue_client_cert(USER_CONTROLLER_MANAGER, Vec::new())?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(pki.ca_cert_der().to_vec()))
+        .map_err(|e| err_server(format!("hpa metrics client CA: {e}")))?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| err_server(format!("hpa metrics TLS versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(leaf.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+        )
+        .map_err(|e| err_server(format!("hpa metrics client cert: {e}")))?;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let connect_ip = match api_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let connect_addr = SocketAddr::new(connect_ip, api_addr.port());
+
+    Ok(MetricsFetch::new(move |q: MetricsQuery| {
+        let connector = connector.clone();
+        let fut: MetricsFetchFuture = Box::pin(async move {
+            let mut uri = if q.namespace.is_empty() {
+                format!("/apis/{}/{}/{}", q.group, q.version, q.path)
+            } else {
+                format!(
+                    "/apis/{}/{}/namespaces/{}/{}",
+                    q.group, q.version, q.namespace, q.path
+                )
+            };
+            let mut sep = '?';
+            if !q.label_selector.is_empty() {
+                uri.push(sep);
+                uri.push_str("labelSelector=");
+                percent_encode_query(&q.label_selector, &mut uri);
+                sep = '&';
+            }
+            if !q.metric_label_selector.is_empty() {
+                uri.push(sep);
+                uri.push_str("metricLabelSelector=");
+                percent_encode_query(&q.metric_label_selector, &mut uri);
+            }
+            let io_fut = async move {
+                let tcp = tokio::net::TcpStream::connect(connect_addr)
+                    .await
+                    .map_err(|e| format!("connect metrics API: {e}"))?;
+                let sni = ServerName::try_from("localhost")
+                    .map_err(|e| format!("metrics API SNI: {e}"))?;
+                let tls = connector
+                    .connect(sni, tcp)
+                    .await
+                    .map_err(|e| format!("TLS handshake metrics API: {e}"))?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                        .await
+                        .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
+                let driver = tokio::spawn(async move {
+                    let _res = conn.await;
+                });
+                let req = http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri(&uri)
+                    .header(http::header::HOST, "localhost")
+                    .header(http::header::ACCEPT, "application/json")
+                    .body(Empty::<bytes::Bytes>::new())
+                    .map_err(|e| format!("build metrics request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("send metrics request: {e}"))?;
+                let status = resp.status();
+                let bytes = Limited::new(resp.into_body(), rk_apiserver::server::MAX_BODY_BYTES)
+                    .collect()
+                    .await
+                    .map_err(|e| format!("read metrics response: {e}"))?
+                    .to_bytes();
+                driver.abort();
+                if !status.is_success() {
+                    let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                    return Err(format!("HTTP {}: {detail}", status.as_u16()));
+                }
+                let val: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("decode metrics JSON: {e}"))?;
+                match val.get("items") {
+                    Some(serde_json::Value::Array(items)) => Ok(items.clone()),
+                    Some(serde_json::Value::Null) => Ok(Vec::new()),
+                    _ => Ok(vec![val]),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), io_fut)
+                .await
+                .map_err(|e| format!("metrics API request timed out: {e}"))?
+        });
+        fut
+    }))
+}
+
 /// Parses the configured kubelet TLS-bootstrap tokens.
 fn parse_bootstrap_tokens(
     config: &ServerConfig,
@@ -1412,14 +1612,28 @@ fn parse_bootstrap_tokens(
         .collect()
 }
 
+/// `storage_protection`: enable the `StorageObjectInUseProtection`
+/// admission plugin (upstream default-on), so every created
+/// PersistentVolumeClaim / PersistentVolume carries its
+/// `kubernetes.io/pvc-protection` / `kubernetes.io/pv-protection` finalizer
+/// from its first revision. It is on exactly when the in-process controller
+/// manager runs (`--no-controllers` turns both off): the PVC / PV
+/// protection controllers ([`crate::authz::REST_CONTROLLERS`]) are the only
+/// components that remove those finalizers, and without them every claim
+/// and volume delete would hang forever.
 fn new_pipeline(
     store: &RaftStore,
     authz: impl rk_apiserver::Authorizer + 'static,
+    storage_protection: bool,
 ) -> ApiPipeline<RaftStore> {
+    let admission = AdmissionConfig::all().with_plugin(
+        BuiltinPlugin::StorageObjectInUseProtection,
+        storage_protection,
+    );
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,
-            admission: Some(AdmissionChain::default()),
+            admission: Some(AdmissionChain::with_config(admission)),
         })
         .with_authorizer(authz)
 }
@@ -1434,13 +1648,18 @@ async fn shutdown_store(store: RaftStore) {
 pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
+    hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
 ) -> Result<ManagerHandle, ServerError> {
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
-        controllers: CORE_CONTROLLERS.to_vec(),
+        controllers: CORE_CONTROLLERS
+            .into_iter()
+            .chain(crate::authz::REST_CONTROLLERS)
+            .collect(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
+        hpa_metrics,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)

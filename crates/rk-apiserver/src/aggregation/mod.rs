@@ -459,7 +459,7 @@ impl ServiceRef {
 
 /// One proxied group-version.
 #[derive(Debug)]
-pub(crate) struct Route {
+pub struct Route {
     /// The `APIService`'s Service reference.
     pub(crate) service: ServiceRef,
     /// `Available=True` (requests are `503` otherwise).
@@ -756,7 +756,7 @@ where
     /// atomic load when none is registered. A path that does not decode is
     /// never routed (the local router rejects it with the same `400`).
     #[inline]
-    pub(crate) fn aggregation_route(&self, path: &str) -> Option<Arc<Route>> {
+    pub fn aggregation_route(&self, path: &str) -> Option<Arc<Route>> {
         let st = self.aggregation.as_ref()?;
         if !st.has_remote.load(Ordering::Acquire) {
             return None;
@@ -776,7 +776,7 @@ where
     /// Whether routes still have to be loaded before a request may be
     /// routed (two atomic-free loads when disabled, one when loaded).
     #[inline]
-    pub(crate) fn aggregation_needs_load(&self) -> bool {
+    pub fn aggregation_needs_load(&self) -> bool {
         self.aggregation
             .as_ref()
             .is_some_and(|st| !st.loaded.load(Ordering::Acquire))
@@ -787,7 +787,7 @@ where
     /// `APIService`s (no network). A failure is recorded and returned as
     /// `503`; callers never route, serve discovery or serve local storage
     /// for `/apis/…` on a failed load.
-    pub(crate) async fn aggregation_load(&self) -> ApiResult<()> {
+    pub async fn aggregation_load(&self) -> ApiResult<()> {
         let Some(st) = &self.aggregation else {
             return Ok(());
         };

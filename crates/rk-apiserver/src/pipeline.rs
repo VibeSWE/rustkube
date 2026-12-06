@@ -1088,7 +1088,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 {
                     renames += 1;
                     let base = obj.meta().generate_name.clone();
-                    obj.meta_mut().name = self.generate_name(&base);
+                    let previous =
+                        core::mem::replace(&mut obj.meta_mut().name, self.generate_name(&base));
+                    obj.prepare_for_create_identified(Some(&previous));
                 }
                 Err(e) => return Err(e),
             }
@@ -1155,6 +1157,7 @@ impl<S: KvStore> ApiPipeline<S> {
             let base = m.generate_name.clone();
             obj.meta_mut().name = self.generate_name(&base);
         }
+        obj.prepare_for_create_identified(None);
     }
 
     /// The create write; `Ok(None)` when an auto-allocated Service value
@@ -1730,7 +1733,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
         obj.start_terminating(self.now());
-        apply_gc_finalizers(obj.meta_mut(), opts);
+        apply_gc_finalizers(obj.meta_mut(), opts, K::ORPHAN_DEPENDENTS_BY_DEFAULT);
         if !w.dry_run {
             let value = encode_stored(&mut obj)?;
             let Some(rev) = self
@@ -1767,7 +1770,7 @@ impl<S: KvStore> ApiPipeline<S> {
             obj.stamp_type_meta();
             return Ok(Some(DeleteOutcome::Pending(obj)));
         }
-        let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts);
+        let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts, K::ORPHAN_DEPENDENTS_BY_DEFAULT);
         let mut expect = entry.mod_rev;
         if plan.graceful || gc_changed || !obj.meta().finalizers.is_empty() {
             let pending_finalizers = !obj.meta().finalizers.is_empty();
@@ -2761,13 +2764,20 @@ pub const FINALIZER_ORPHAN: &str = "orphan";
 pub const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
 
 /// `deletionFinalizersForGarbageCollection`; `true` when the set changed.
-pub(crate) fn apply_gc_finalizers(m: &mut rk_api_meta::ObjectMeta, opts: &DeleteOptions) -> bool {
+/// `default_orphan` is the strategy's `DefaultGarbageCollectionPolicy ==
+/// OrphanDependents` (`shouldOrphanDependents`): without an explicit policy
+/// or an existing GC finalizer the dependents are orphaned.
+pub(crate) fn apply_gc_finalizers(
+    m: &mut rk_api_meta::ObjectMeta,
+    opts: &DeleteOptions,
+    default_orphan: bool,
+) -> bool {
     let has = |f: &str| m.finalizers.iter().any(|x| x == f);
     let policy = opts.propagation_policy.as_deref();
     let orphan = opts.orphan_dependents.unwrap_or_else(|| match policy {
         Some("Orphan") => true,
         Some("Background" | "Foreground") => false,
-        _ => has(FINALIZER_ORPHAN),
+        _ => has(FINALIZER_ORPHAN) || (default_orphan && !has(FINALIZER_FOREGROUND)),
     });
     let foreground = if opts.orphan_dependents.is_some() {
         false
@@ -2853,16 +2863,27 @@ mod tests {
             propagation_policy: Some("Foreground".into()),
             ..DeleteOptions::default()
         };
-        assert!(apply_gc_finalizers(&mut m, &o));
+        assert!(apply_gc_finalizers(&mut m, &o, false));
         assert_eq!(m.finalizers, vec![FINALIZER_FOREGROUND.to_owned()]);
-        assert!(!apply_gc_finalizers(&mut m, &o));
+        assert!(!apply_gc_finalizers(&mut m, &o, false));
+        // An existing GC finalizer beats the strategy default.
+        o.propagation_policy = None;
+        assert!(!apply_gc_finalizers(&mut m, &o, true));
         o.propagation_policy = Some("Orphan".into());
-        assert!(apply_gc_finalizers(&mut m, &o));
+        assert!(apply_gc_finalizers(&mut m, &o, false));
         assert_eq!(m.finalizers, vec![FINALIZER_ORPHAN.to_owned()]);
         o.propagation_policy = None;
-        assert!(!apply_gc_finalizers(&mut m, &o));
+        assert!(!apply_gc_finalizers(&mut m, &o, false));
         o.propagation_policy = Some("Background".into());
-        assert!(apply_gc_finalizers(&mut m, &o));
+        assert!(apply_gc_finalizers(&mut m, &o, false));
+        assert!(m.finalizers.is_empty());
+        // `batch/v1` Jobs orphan their pods unless a policy says otherwise
+        // (`jobStrategy.DefaultGarbageCollectionPolicy`).
+        o.propagation_policy = None;
+        assert!(apply_gc_finalizers(&mut m, &o, true));
+        assert_eq!(m.finalizers, vec![FINALIZER_ORPHAN.to_owned()]);
+        o.propagation_policy = Some("Background".into());
+        assert!(apply_gc_finalizers(&mut m, &o, true));
         assert!(m.finalizers.is_empty());
     }
 

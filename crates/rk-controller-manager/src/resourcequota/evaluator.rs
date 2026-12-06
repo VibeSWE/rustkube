@@ -1,0 +1,673 @@
+//! Quota usage evaluators (upstream `pkg/quota/v1/evaluator/core` and
+//! `k8s.io/apiserver/pkg/quota/v1/generic`): what one object charges
+//! against a `ResourceQuota` and which quota scopes it matches.
+//!
+//! Everything here is a pure function of the object (and, for pods, the
+//! injected time), so the controller and its tests share it.
+
+use std::collections::BTreeMap;
+
+use rk_api_core::{
+    Container, ContainerStatus, PersistentVolumeClaim, Pod, PodAffinityTerm,
+    ScopedResourceSelectorRequirement, Service, WeightedPodAffinityTerm,
+};
+use rk_api_meta::wellknown::{Format, Quantity};
+
+/// `v1.ResourceList`.
+pub type ResourceList = BTreeMap<String, Quantity>;
+
+/// `count/pods`.
+pub const COUNT_PODS: &str = "count/pods";
+/// `count/services`.
+pub const COUNT_SERVICES: &str = "count/services";
+/// `count/persistentvolumeclaims`.
+pub const COUNT_CLAIMS: &str = "count/persistentvolumeclaims";
+/// `<class>.storageclass.storage.k8s.io/<resource>` infix.
+pub const STORAGE_CLASS_SUFFIX: &str = ".storageclass.storage.k8s.io/";
+
+const REQUESTS_PREFIX: &str = "requests.";
+const HUGEPAGES_PREFIX: &str = "hugepages-";
+const REQUESTS_HUGEPAGES_PREFIX: &str = "requests.hugepages-";
+const DEVICE_CLASS_PREFIX: &str = "deviceclass.resource.kubernetes.io/";
+const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
+
+/// `podResources`.
+const POD_RESOURCES: [&str; 11] = [
+    COUNT_PODS,
+    "cpu",
+    "memory",
+    "ephemeral-storage",
+    "requests.cpu",
+    "requests.memory",
+    "requests.ephemeral-storage",
+    "limits.cpu",
+    "limits.memory",
+    "limits.ephemeral-storage",
+    "pods",
+];
+
+/// `serviceResources`.
+const SERVICE_RESOURCES: [&str; 4] = [
+    COUNT_SERVICES,
+    "services",
+    "services.nodeports",
+    "services.loadbalancers",
+];
+
+/// `pvcResources`.
+const CLAIM_RESOURCES: [&str; 2] = ["persistentvolumeclaims", "requests.storage"];
+
+/// `legacyObjectCountAliases`: core resources whose object count also has a
+/// bare-name alias.
+pub const LEGACY_COUNT_ALIASES: [&str; 4] = [
+    "configmaps",
+    "resourcequotas",
+    "replicationcontrollers",
+    "secrets",
+];
+
+/// `resource.NewQuantity(n, resource.DecimalSI)`.
+#[must_use]
+pub fn count(n: i64) -> Quantity {
+    Quantity::new(n, Format::DecimalSI)
+}
+
+/// `quota.Add`: every key of either list, summed where both have it.
+#[must_use]
+pub fn add(a: &ResourceList, b: &ResourceList) -> ResourceList {
+    let mut out = a.clone();
+    for (name, q) in b {
+        let sum = match out.get(name) {
+            // A sum past the exact range keeps the left operand.
+            Some(have) => have.checked_add(q).unwrap_or_else(|| have.clone()),
+            None => q.clone(),
+        };
+        out.insert(name.clone(), sum);
+    }
+    out
+}
+
+/// `quota.Mask`: the entries of `list` named in `names`.
+#[must_use]
+pub fn mask(list: &ResourceList, names: &[String]) -> ResourceList {
+    list.iter()
+        .filter(|(name, _)| names.contains(name))
+        .map(|(name, q)| (name.clone(), q.clone()))
+        .collect()
+}
+
+fn add_into(dst: &mut ResourceList, src: Option<&ResourceList>) {
+    for (name, q) in src.into_iter().flatten() {
+        let sum = match dst.get(name) {
+            Some(have) => have.checked_add(q).unwrap_or_else(|| have.clone()),
+            None => q.clone(),
+        };
+        dst.insert(name.clone(), sum);
+    }
+}
+
+/// `maxResourceList`.
+fn max_into(dst: &mut ResourceList, src: &ResourceList) {
+    for (name, q) in src {
+        if dst.get(name).is_none_or(|have| q > have) {
+            dst.insert(name.clone(), q.clone());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pods
+// ---------------------------------------------------------------------------
+
+/// `helper.IsNativeResource`.
+fn is_native_resource(name: &str) -> bool {
+    !name.contains('/') || name.contains("kubernetes.io/")
+}
+
+/// `isExtendedResourceNameForQuota`.
+fn is_extended_resource_name_for_quota(name: &str) -> bool {
+    let implicit = name
+        .strip_prefix(REQUESTS_PREFIX)
+        .is_some_and(|n| n.starts_with(DEVICE_CLASS_PREFIX));
+    (!is_native_resource(name) || implicit) && name.starts_with(REQUESTS_PREFIX)
+}
+
+/// `schedutil.IsDRAExtendedResourceName` (the qualified-name check of
+/// `IsExtendedResourceName` is the API server's validation of the pod).
+fn is_extended_resource_name(name: &str) -> bool {
+    (!is_native_resource(name) && !name.starts_with(REQUESTS_PREFIX))
+        || name.starts_with(DEVICE_CLASS_PREFIX)
+}
+
+/// `podEvaluator.MatchingResources`.
+#[must_use]
+pub fn pod_matching_resources(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|name| {
+            POD_RESOURCES.contains(&name.as_str())
+                || name.starts_with(HUGEPAGES_PREFIX)
+                || name.starts_with(REQUESTS_HUGEPAGES_PREFIX)
+                || is_extended_resource_name_for_quota(name)
+        })
+        .cloned()
+        .collect()
+}
+
+/// `QuotaV1Pod`: whether the pod still counts against compute quota — not
+/// terminal, and not stuck terminating past its grace period.
+#[must_use]
+pub fn quota_v1_pod(pod: &Pod, now_unix: i64) -> bool {
+    if pod.status.phase == "Failed" || pod.status.phase == "Succeeded" {
+        return false;
+    }
+    if let (Some(deleted), Some(grace)) = (
+        pod.metadata.deletion_timestamp.as_ref(),
+        pod.metadata.deletion_grace_period_seconds,
+    ) {
+        if now_unix > deleted.unix_seconds().saturating_add(grace) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `IsPodResizeInfeasible`.
+fn resize_infeasible(pod: &Pod) -> bool {
+    pod.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "PodResizePending")
+        .is_some_and(|c| c.reason == "Infeasible")
+}
+
+/// `findContainerStatus`.
+fn container_status<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
+    pod.status
+        .container_statuses
+        .iter()
+        .chain(&pod.status.init_container_statuses)
+        .find(|s| s.name == name)
+}
+
+/// Which per-container list an aggregation reads.
+#[derive(Clone, Copy)]
+enum Pick {
+    SpecRequests,
+    AllocatedRequests,
+    ActuatedRequests,
+    SpecLimits,
+    ActuatedLimits,
+}
+
+/// `containerSpecRequests` .. `containerActuatedLimits`.
+fn pick<'a>(
+    c: &'a Container,
+    cs: Option<&'a ContainerStatus>,
+    infeasible: bool,
+    which: Pick,
+) -> Option<&'a ResourceList> {
+    let spec_req = c.resources.requests.as_ref();
+    let spec_lim = c.resources.limits.as_ref();
+    let allocated = cs.and_then(|s| s.allocated_resources.as_ref());
+    let actuated = cs.and_then(|s| s.resources.as_deref());
+    match which {
+        Pick::SpecRequests => spec_req,
+        Pick::SpecLimits => spec_lim,
+        Pick::AllocatedRequests => allocated.or(if infeasible { None } else { spec_req }),
+        Pick::ActuatedRequests => actuated
+            .and_then(|r| r.requests.as_ref())
+            .or(allocated)
+            .or(if infeasible { None } else { spec_req }),
+        Pick::ActuatedLimits => {
+            actuated
+                .and_then(|r| r.limits.as_ref())
+                .or(if infeasible { None } else { spec_lim })
+        }
+    }
+}
+
+/// `aggregateContainerResourcesByFn`: the sum over app containers and
+/// restartable init containers, raised to the largest init-container
+/// footprint.
+fn aggregate(pod: &Pod, which: Pick) -> ResourceList {
+    let infeasible = resize_infeasible(pod);
+    let mut result = ResourceList::new();
+    for c in pod.spec.containers.as_deref().unwrap_or_default() {
+        add_into(
+            &mut result,
+            pick(c, container_status(pod, &c.name), infeasible, which),
+        );
+    }
+    let mut restartable = ResourceList::new();
+    let mut init = ResourceList::new();
+    for c in &pod.spec.init_containers {
+        let own = pick(c, container_status(pod, &c.name), infeasible, which);
+        if c.restart_policy.as_deref() == Some("Always") {
+            add_into(&mut result, own);
+            add_into(&mut restartable, own);
+            max_into(&mut init, &restartable);
+        } else {
+            let mut combined = restartable.clone();
+            add_into(&mut combined, own);
+            max_into(&mut init, &combined);
+        }
+    }
+    max_into(&mut result, &init);
+    result
+}
+
+/// `IsSupportedPodLevelResource`.
+fn is_pod_level_resource(name: &str) -> bool {
+    name == "cpu" || name == "memory" || name.starts_with(HUGEPAGES_PREFIX)
+}
+
+/// `applyPodLevelResources`.
+fn apply_pod_level(result: &mut ResourceList, pod_level: Option<&ResourceList>) {
+    for (name, q) in pod_level.into_iter().flatten() {
+        if is_pod_level_resource(name) {
+            result.insert(name.clone(), q.clone());
+        }
+    }
+}
+
+fn has_pod_level(list: Option<&ResourceList>) -> bool {
+    list.is_some_and(|l| l.keys().any(|n| is_pod_level_resource(n)))
+}
+
+/// `resourcehelper.PodRequests` with `UseStatusResources` (in-place resize:
+/// the larger of the desired, allocated and actuated requests) and
+/// pod-level resources, plus the pod overhead.
+#[must_use]
+pub fn pod_requests(pod: &Pod) -> ResourceList {
+    let mut reqs = aggregate(pod, Pick::ActuatedRequests);
+    max_into(&mut reqs, &aggregate(pod, Pick::AllocatedRequests));
+    if !resize_infeasible(pod) {
+        max_into(&mut reqs, &aggregate(pod, Pick::SpecRequests));
+    }
+    let pod_level = pod.spec.resources.as_deref();
+    let pod_requests = pod_level.and_then(|r| r.requests.as_ref());
+    if has_pod_level(pod_requests) {
+        apply_pod_level(&mut reqs, pod_requests);
+    }
+    add_into(&mut reqs, pod.spec.overhead.as_ref());
+    reqs
+}
+
+/// `resourcehelper.PodLimits` (same options as [`pod_requests`]).
+#[must_use]
+pub fn pod_limits(pod: &Pod) -> ResourceList {
+    let mut limits = aggregate(pod, Pick::ActuatedLimits);
+    if !resize_infeasible(pod) {
+        max_into(&mut limits, &aggregate(pod, Pick::SpecLimits));
+    }
+    let pod_level = pod.spec.resources.as_deref();
+    let (pod_requests, pod_limits) = (
+        pod_level.and_then(|r| r.requests.as_ref()),
+        pod_level.and_then(|r| r.limits.as_ref()),
+    );
+    if has_pod_level(pod_requests) || has_pod_level(pod_limits) {
+        apply_pod_level(&mut limits, pod_limits);
+    }
+    // Overhead only raises a limit that is set.
+    for (name, q) in pod.spec.overhead.iter().flatten() {
+        if let Some(have) = limits.get(name).filter(|have| !have.is_zero()) {
+            let sum = have.checked_add(q).unwrap_or_else(|| have.clone());
+            limits.insert(name.clone(), sum);
+        }
+    }
+    limits
+}
+
+/// `podComputeUsageHelper`.
+fn pod_compute_usage(requests: &ResourceList, limits: &ResourceList) -> ResourceList {
+    let mut result = ResourceList::new();
+    result.insert("pods".to_owned(), count(1));
+    for res in ["cpu", "memory", "ephemeral-storage"] {
+        if let Some(q) = requests.get(res) {
+            result.insert(res.to_owned(), q.clone());
+            result.insert(format!("requests.{res}"), q.clone());
+        }
+        if let Some(q) = limits.get(res) {
+            result.insert(format!("limits.{res}"), q.clone());
+        }
+    }
+    for (name, q) in requests {
+        if name.starts_with(HUGEPAGES_PREFIX) {
+            result.insert(name.clone(), q.clone());
+            result.insert(format!("{REQUESTS_PREFIX}{name}"), q.clone());
+        }
+        // Extended resources are quota'd as `requests.<name>` only.
+        if is_extended_resource_name(name) {
+            result.insert(format!("{REQUESTS_PREFIX}{name}"), q.clone());
+        }
+    }
+    result
+}
+
+/// `PodUsageFunc`: `count/pods` for every stored pod; the compute
+/// resources (and `pods`) only while [`quota_v1_pod`] holds.
+#[must_use]
+pub fn pod_usage(pod: &Pod, now_unix: i64) -> ResourceList {
+    let mut result = ResourceList::new();
+    result.insert(COUNT_PODS.to_owned(), count(1));
+    if !quota_v1_pod(pod, now_unix) {
+        return result;
+    }
+    add(
+        &result,
+        &pod_compute_usage(&pod_requests(pod), &pod_limits(pod)),
+    )
+}
+
+/// `IsTerminating`.
+#[must_use]
+pub fn is_terminating(pod: &Pod) -> bool {
+    pod.spec.active_deadline_seconds.is_some_and(|s| s >= 0)
+}
+
+/// `qos.GetPodQOS(pod) == BestEffort`: the persisted class when the
+/// status carries one, else no (init) container — or the pod-level
+/// resources when set — names a non-zero `cpu` / `memory` request or limit.
+#[must_use]
+pub fn is_best_effort(pod: &Pod) -> bool {
+    if !pod.status.qos_class.is_empty() {
+        return pod.status.qos_class == "BestEffort";
+    }
+    let names_compute = |list: Option<&ResourceList>| {
+        list.is_some_and(|l| {
+            l.iter()
+                .any(|(n, q)| (n == "cpu" || n == "memory") && !q.is_zero())
+        })
+    };
+    let pod_level = pod.spec.resources.as_deref();
+    let (pod_requests, pod_limits) = (
+        pod_level.and_then(|r| r.requests.as_ref()),
+        pod_level.and_then(|r| r.limits.as_ref()),
+    );
+    if has_pod_level(pod_requests) || has_pod_level(pod_limits) {
+        return !names_compute(pod_requests) && !names_compute(pod_limits);
+    }
+    !pod.spec
+        .containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .chain(&pod.spec.init_containers)
+        .any(|c| {
+            names_compute(c.resources.requests.as_ref())
+                || names_compute(c.resources.limits.as_ref())
+        })
+}
+
+fn cross_namespace_term(t: &PodAffinityTerm) -> bool {
+    !t.namespaces.is_empty() || t.namespace_selector.is_some()
+}
+
+fn cross_namespace(required: &[PodAffinityTerm], preferred: &[WeightedPodAffinityTerm]) -> bool {
+    required.iter().any(cross_namespace_term)
+        || preferred
+            .iter()
+            .any(|w| cross_namespace_term(&w.pod_affinity_term))
+}
+
+/// `usesCrossNamespacePodAffinity`.
+#[must_use]
+pub fn uses_cross_namespace_pod_affinity(pod: &Pod) -> bool {
+    let Some(affinity) = pod.spec.affinity.as_deref() else {
+        return false;
+    };
+    affinity.pod_affinity.as_deref().is_some_and(|a| {
+        cross_namespace(
+            &a.required_during_scheduling_ignored_during_execution,
+            &a.preferred_during_scheduling_ignored_during_execution,
+        )
+    }) || affinity.pod_anti_affinity.as_deref().is_some_and(|a| {
+        cross_namespace(
+            &a.required_during_scheduling_ignored_during_execution,
+            &a.preferred_during_scheduling_ignored_during_execution,
+        )
+    })
+}
+
+/// `podMatchesSelector`: the requirement evaluated against the label set
+/// `{PriorityClass: <pod's priorityClassName>}` (empty without a class).
+///
+/// # Errors
+/// The requirement does not convert to a label requirement (unknown
+/// operator, values missing for `In` / `NotIn` or present for `Exists` /
+/// `DoesNotExist`).
+fn pod_matches_priority_selector(
+    pod: &Pod,
+    selector: &ScopedResourceSelectorRequirement,
+) -> Result<bool, String> {
+    let class = pod.spec.priority_class_name.as_str();
+    let has = !class.is_empty();
+    let listed = selector.values.iter().any(|v| v == class);
+    let invalid = |why: &str| Err(format!("failed to parse and convert selector: {why}"));
+    match selector.operator.as_str() {
+        "In" | "NotIn" if selector.values.is_empty() => {
+            invalid("for 'in', 'notin' operators, values set can't be empty")
+        }
+        "Exists" | "DoesNotExist" if !selector.values.is_empty() => {
+            invalid("values set must be empty for exists and does not exist")
+        }
+        "In" => Ok(has && listed),
+        "NotIn" => Ok(!has || !listed),
+        "Exists" => Ok(has),
+        "DoesNotExist" => Ok(!has),
+        other => invalid(&format!("{other:?} is not a valid scope selector operator")),
+    }
+}
+
+/// `podMatchesScopeFunc`.
+///
+/// # Errors
+/// See [`pod_matches_priority_selector`].
+pub fn pod_matches_scope(
+    selector: &ScopedResourceSelectorRequirement,
+    pod: &Pod,
+) -> Result<bool, String> {
+    Ok(match selector.scope_name.as_str() {
+        "Terminating" => is_terminating(pod),
+        "NotTerminating" => !is_terminating(pod),
+        "BestEffort" => is_best_effort(pod),
+        "NotBestEffort" => !is_best_effort(pod),
+        "PriorityClass" => {
+            if selector.operator == "Exists" {
+                !pod.spec.priority_class_name.is_empty()
+            } else {
+                pod_matches_priority_selector(pod, selector)?
+            }
+        }
+        "CrossNamespacePodAffinity" => uses_cross_namespace_pod_affinity(pod),
+        _ => false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+
+/// `serviceEvaluator.MatchingResources`.
+#[must_use]
+pub fn service_matching_resources(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|name| SERVICE_RESOURCES.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `serviceEvaluator.Usage`.
+#[must_use]
+pub fn service_usage(svc: &Service) -> ResourceList {
+    let ports = i64::try_from(svc.spec.ports.len()).unwrap_or(i64::MAX);
+    let (node_ports, load_balancers) = match svc.spec.type_.as_str() {
+        "NodePort" => (ports, 0),
+        // With node-port allocation suppressed only explicit ports count.
+        "LoadBalancer" if svc.spec.allocate_load_balancer_node_ports == Some(false) => {
+            let explicit = svc.spec.ports.iter().filter(|p| p.node_port != 0).count();
+            (i64::try_from(explicit).unwrap_or(i64::MAX), 1)
+        }
+        "LoadBalancer" => (ports, 1),
+        _ => (0, 0),
+    };
+    ResourceList::from([
+        (COUNT_SERVICES.to_owned(), count(1)),
+        ("services".to_owned(), count(1)),
+        ("services.nodeports".to_owned(), count(node_ports)),
+        ("services.loadbalancers".to_owned(), count(load_balancers)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// PersistentVolumeClaims
+// ---------------------------------------------------------------------------
+
+/// `pvcEvaluator.MatchingResources`.
+#[must_use]
+pub fn claim_matching_resources(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|name| {
+            name.as_str() == COUNT_CLAIMS
+                || CLAIM_RESOURCES.contains(&name.as_str())
+                || CLAIM_RESOURCES.iter().any(|res| {
+                    name.strip_suffix(res)
+                        .is_some_and(|rest| rest.ends_with(STORAGE_CLASS_SUFFIX))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `storagehelpers.GetPersistentVolumeClaimClass`.
+fn claim_class(pvc: &PersistentVolumeClaim) -> &str {
+    pvc.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(BETA_STORAGE_CLASS_ANNOTATION))
+        .or(pvc.spec.storage_class_name.as_ref())
+        .map_or("", String::as_str)
+}
+
+/// `roundUpFunc`: storage is charged in whole bytes.
+fn round_up(q: &Quantity) -> Quantity {
+    const NANO: i128 = 1_000_000_000;
+    match (q.as_nanos_i128(), q.as_bytes_i64()) {
+        (Some(nanos), Some(whole)) if nanos % NANO != 0 => Quantity::new(whole, q.format()),
+        _ => q.clone(),
+    }
+}
+
+/// `pvcEvaluator.getStorageUsage`: the request, or the larger allocated
+/// size while an expansion is being recovered.
+fn claim_storage(pvc: &PersistentVolumeClaim) -> Option<Quantity> {
+    let request = round_up(pvc.spec.resources.requests.as_ref()?.get("storage")?);
+    let allocated = pvc
+        .status
+        .allocated_resources
+        .as_ref()
+        .and_then(|a| a.get("storage"))
+        .filter(|a| **a > request);
+    Some(allocated.map_or(request, round_up))
+}
+
+/// `pvcEvaluator.Usage`.
+#[must_use]
+pub fn claim_usage(pvc: &PersistentVolumeClaim) -> ResourceList {
+    let mut result = ResourceList::new();
+    result.insert("persistentvolumeclaims".to_owned(), count(1));
+    result.insert(COUNT_CLAIMS.to_owned(), count(1));
+    let class = claim_class(pvc);
+    if !class.is_empty() {
+        result.insert(
+            format!("{class}{STORAGE_CLASS_SUFFIX}persistentvolumeclaims"),
+            count(1),
+        );
+    }
+    if let Some(storage) = claim_storage(pvc) {
+        if !class.is_empty() {
+            result.insert(
+                format!("{class}{STORAGE_CLASS_SUFFIX}requests.storage"),
+                storage.clone(),
+            );
+        }
+        result.insert("requests.storage".to_owned(), storage);
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Object counts
+// ---------------------------------------------------------------------------
+
+/// The `(group, resource)` an object-count quota name refers to:
+/// `count/<resource>[.<group>]` or one of [`LEGACY_COUNT_ALIASES`]. `None`
+/// for anything else and for the kinds the pod / service / claim evaluators
+/// own.
+#[must_use]
+pub fn counted_resource(name: &str) -> Option<(&str, &str)> {
+    if LEGACY_COUNT_ALIASES.contains(&name) {
+        return Some(("", name));
+    }
+    let rest = name.strip_prefix("count/")?;
+    let (resource, group) = rest.split_once('.').unwrap_or((rest, ""));
+    let special =
+        group.is_empty() && matches!(resource, "pods" | "services" | "persistentvolumeclaims");
+    (!resource.is_empty() && !special).then_some((group, resource))
+}
+
+/// `generic.CalculateUsageStats`: every tracked resource starts at zero and
+/// each item matching all of the quota's scopes adds its usage.
+///
+/// A scope that cannot be evaluated ends the walk with what was summed so
+/// far, exactly as upstream (`return result, nil`).
+pub fn usage_stats<'a, T: 'a>(
+    resources: &[String],
+    scopes: &[ScopedResourceSelectorRequirement],
+    items: impl IntoIterator<Item = &'a T>,
+    scope_fn: impl Fn(&ScopedResourceSelectorRequirement, &T) -> Result<bool, String>,
+    usage_fn: impl Fn(&T) -> ResourceList,
+) -> ResourceList {
+    let mut used: ResourceList = resources
+        .iter()
+        .map(|name| (name.clone(), count(0)))
+        .collect();
+    for item in items {
+        let mut matches = true;
+        for scope in scopes {
+            match scope_fn(scope, item) {
+                Ok(m) => matches &= m,
+                Err(_) => return used,
+            }
+        }
+        if matches {
+            used = add(&used, &usage_fn(item));
+        }
+    }
+    used
+}
+
+/// `getScopeSelectorsFromQuota`: the bare scopes as `Exists` requirements,
+/// then the scope selector's expressions.
+#[must_use]
+pub fn scope_selectors(
+    scopes: &[String],
+    selector: Option<&rk_api_core::ScopeSelector>,
+) -> Vec<ScopedResourceSelectorRequirement> {
+    scopes
+        .iter()
+        .map(|scope| ScopedResourceSelectorRequirement {
+            scope_name: scope.clone(),
+            operator: "Exists".to_owned(),
+            values: Vec::new(),
+        })
+        .chain(
+            selector
+                .into_iter()
+                .flat_map(|s| s.match_expressions.iter().cloned()),
+        )
+        .collect()
+}

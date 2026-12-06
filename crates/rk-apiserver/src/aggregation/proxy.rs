@@ -466,7 +466,7 @@ fn splice_upgrade(
 
 /// Proxies `req` (already authenticated as `identity`, its attributes
 /// parsed as `attrs`) to the extension API server of `route`.
-pub(crate) async fn serve<S>(
+pub async fn serve<S>(
     pipeline: &ApiPipeline<S>,
     route: Arc<Route>,
     identity: &Identity,
