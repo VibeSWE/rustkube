@@ -1152,7 +1152,7 @@ fn admit_csr(
         return Ok(());
     }
     let request = csr.spec.request.as_deref().unwrap_or_default();
-    let parsed = rk_authn::parse_csr_pem(request)
+    let parsed = rk_authn::parse_csr_pem_first(request)
         .map_err(|e| forbidden(&format!("unable to parse csr: {e}")))?;
     let want = format!("{NODE_USER_PREFIX}{caller_node}");
     if parsed.subject_cn.as_deref() != Some(want.as_str()) {

@@ -329,7 +329,7 @@ pub fn requester_path(csr: &CertificateSigningRequest) -> Option<(ApprovalPath, 
     if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
         return None;
     }
-    let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+    let parsed = rk_authn::parse_csr_pem_first(csr.spec.request.as_deref()?).ok()?;
     let node = rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages).ok()?;
     let in_group = |g: &str| csr.spec.groups.iter().any(|x| x == g);
     let self_request = csr
@@ -836,7 +836,7 @@ pub fn request_public_key_hex(csr: &CertificateSigningRequest) -> String {
     csr.spec
         .request
         .as_deref()
-        .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+        .and_then(|r| rk_authn::parse_csr_pem_first(r).ok())
         .map_or_else(String::new, |p| hex(&p.public_key))
 }
 
@@ -1727,7 +1727,7 @@ fn issued_for_node(other: &CertificateSigningRequest, name: &str, node: &str) ->
             .spec
             .request
             .as_deref()
-            .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+            .and_then(|r| rk_authn::parse_csr_pem_first(r).ok())
             .and_then(|p| p.subject_cn)
             .is_some_and(|cn| cn.strip_prefix(NODE_CN_PREFIX) == Some(node))
 }
@@ -1801,7 +1801,7 @@ pub fn sign_request(
     let Some(request) = csr.spec.request.as_deref() else {
         return SignOutcome::Failed("spec.request is empty".to_owned());
     };
-    let parsed = match rk_authn::parse_csr_pem(request) {
+    let parsed = match rk_authn::parse_csr_pem_first(request) {
         Ok(p) => p,
         Err(e) => return SignOutcome::Failed(format!("invalid certificate request: {e}")),
     };
@@ -2100,7 +2100,7 @@ pub async fn recoverable_certificate<C: RkClient>(
         let der = rk_authn::decode_pem_all(pem, "CERTIFICATE").ok()?;
         let der = der.first()?;
         let cert = rk_authn::parse_certificate(der).ok()?;
-        let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+        let parsed = rk_authn::parse_csr_pem_first(csr.spec.request.as_deref()?).ok()?;
         let subject_ok = cert.subject_cn.as_deref()?.strip_prefix(NODE_CN_PREFIX) == Some(node);
         Some(
             subject_ok
@@ -2851,6 +2851,79 @@ mod tests {
         let mut other = c;
         other.spec.signer_name = "example.com/x".to_owned();
         assert_eq!(sign_request(&ca, &other, &cfg), SignOutcome::NotOurs);
+    }
+
+    #[test]
+    fn approves_and_signs_first_csr_block_with_trailing_data() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let first = rk_authn::generate_node_client_csr("node-trail").unwrap();
+        let second = rk_authn::generate_node_client_csr("other-node").unwrap();
+
+        let mut payload = first.csr_pem.into_bytes();
+        payload.extend_from_slice(second.csr_pem.as_bytes());
+        payload.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+
+        let c = CertificateSigningRequest {
+            spec: CertificateSigningRequestSpec {
+                request: Some(payload.clone()),
+                signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+                usages: vec![
+                    usages::DIGITAL_SIGNATURE.to_owned(),
+                    usages::CLIENT_AUTH.to_owned(),
+                ],
+                username: "system:node:node-trail".to_owned(),
+                groups: vec![NODES_GROUP.to_owned()],
+                expiration_seconds: Some(3600),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        };
+
+        // Approver recognizes self-renewal and bootstrap requests from the first block.
+        assert_eq!(
+            approval_path(&c, &cfg),
+            Some((ApprovalPath::SelfNode, "node-trail".to_owned()))
+        );
+        let mut boot = c.clone();
+        boot.spec.username = "system:bootstrap:abcdef".to_owned();
+        boot.spec.groups = vec![GROUP_BOOTSTRAPPERS.to_owned()];
+        assert_eq!(
+            approval_path(&boot, &cfg),
+            Some((ApprovalPath::Bootstrap, "node-trail".to_owned()))
+        );
+
+        // Public-key extraction and issued_for_node inspect the first block too.
+        assert_eq!(request_public_key_hex(&c), hex(&first.public_key));
+        let mut issued = c.clone();
+        issued.metadata.name = "csr-1".to_owned();
+        issued.status.certificate = Some(b"pem".to_vec());
+        assert!(issued_for_node(&issued, "csr-2", "node-trail"));
+        assert!(!issued_for_node(&issued, "csr-2", "other-node"));
+
+        // Signer issues a certificate for the first block's key and node identity.
+        let pem = match sign_request(&ca, &c, &cfg) {
+            SignOutcome::Issued { pem, .. } => pem,
+            other => panic!("expected Issued, got {other:?}"),
+        };
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn.as_deref(), Some("system:node:node-trail"));
+        assert_eq!(cert.subject_orgs, vec![NODES_GROUP.to_owned()]);
+        assert_eq!(cert.subject_public_key, first.public_key);
+
+        // Wrong first PEM block type followed by a valid CSR is still rejected.
+        let mut wrong_first = rk_authn::encode_pem("CERTIFICATE", &[0x30, 0x00]).into_bytes();
+        wrong_first.extend_from_slice(&payload);
+        let mut bad = c;
+        bad.spec.request = Some(wrong_first);
+        assert!(approval_path(&bad, &cfg).is_none());
+        assert!(matches!(
+            sign_request(&ca, &bad, &cfg),
+            SignOutcome::Failed(_)
+        ));
     }
 
     /// A fresh issuance record of `pem` for request digest `request`

@@ -2,6 +2,8 @@
 
 use rk_api_core::{EnvFromSource, EnvVar, Pod, VolumeSource};
 
+pub mod certificate_subject_restriction;
+pub mod default_ingress_class;
 pub mod default_toleration_seconds;
 pub mod limit_ranger;
 pub mod namespace_lifecycle;

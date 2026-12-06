@@ -60,9 +60,10 @@ pub use chain::{AdmissionChain, AdmissionConfig, AdmissionOutcome, BuiltinPlugin
 pub use defaults::apply_object_defaults;
 pub use error::{AdmissionError, AdmissionErrorKind};
 pub use lookup::{
-    ClusterStateLookup, ENFORCE_MOUNTABLE_SECRETS_ANNOTATION, FakeClusterState, NamespaceState,
-    PriorityClassInfo, SYSTEM_CLUSTER_CRITICAL_CLASS, SYSTEM_CLUSTER_CRITICAL_PRIORITY,
-    SYSTEM_NODE_CRITICAL_CLASS, SYSTEM_NODE_CRITICAL_PRIORITY, ServiceAccountInfo,
+    ANNOTATION_IS_DEFAULT_INGRESS_CLASS, ClusterStateLookup, ENFORCE_MOUNTABLE_SECRETS_ANNOTATION,
+    FakeClusterState, IngressClassInfo, NamespaceState, PriorityClassInfo,
+    SYSTEM_CLUSTER_CRITICAL_CLASS, SYSTEM_CLUSTER_CRITICAL_PRIORITY, SYSTEM_NODE_CRITICAL_CLASS,
+    SYSTEM_NODE_CRITICAL_PRIORITY, ServiceAccountInfo,
 };
 pub use object::{
     AdmissionAttributes, AdmissionObject, AdmissionOperation, ConnectOptions, ConnectRequest,

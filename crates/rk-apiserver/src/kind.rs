@@ -1922,6 +1922,7 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 // ---------------------------------------------------------------------------
 
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
+    admission_variant!(Ingress);
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,

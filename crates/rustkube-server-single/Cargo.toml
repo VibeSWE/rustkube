@@ -69,6 +69,7 @@ rustix = { workspace = true, features = ["event", "fs"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
+rk-api-networking.workspace = true
 rk-client-remote.workspace = true
 # The runtime's real CRI log writer: the follower is tested against the files
 # and rotations it produces, not against hand-written names.

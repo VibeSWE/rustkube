@@ -93,6 +93,7 @@
     missing_docs
 )]
 
+mod admission_n4_w5;
 mod admission_policy_webhooks;
 mod aggregation;
 mod common;
