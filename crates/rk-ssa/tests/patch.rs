@@ -106,7 +106,7 @@ fn err(r: Result<String, PatchError>, kind: PatchErrorKind) -> PatchError {
 }
 
 // ---------------------------------------------------------------------------
-// JSON Patch (RFC 6902 / RFC 6901)
+// JSON Patch (RFC 6902 as `gopkg.in/evanphx/json-patch.v4` v4.13.0 applies it)
 // ---------------------------------------------------------------------------
 
 const DEPLOY: &str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","labels":{"app":"web"}},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"app","image":"nginx:1.0"},{"name":"sidecar","image":"envoy:1"}]}}}}"#;
@@ -139,7 +139,7 @@ fn json_patch_kubectl_ops() {
 }
 
 #[test]
-fn json_patch_rfc6901_escapes_and_indexes() {
+fn json_patch_v4_escapes_and_indexes() {
     let d = r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2]}"#;
     ok(jp(d, r#"[{"op":"test","path":"/a~1b","value":1}]"#), d);
     ok(jp(d, r#"[{"op":"test","path":"/~01","value":3}]"#), d);
@@ -154,14 +154,57 @@ fn json_patch_rfc6901_escapes_and_indexes() {
         ),
         r#"{"a/b":1,"m~n":2,"~1":3,"arr":[-1,0,1,2,3]}"#,
     );
+    // `strconv.Atoi` indexes (signs, leading zeros) and negative indexes
+    // counted from the end; `replace` of an absent member adds it.
+    for (good, want) in [
+        (
+            r#"[{"op":"replace","path":"/arr/01","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,9,2]}"#,
+        ),
+        (
+            r#"[{"op":"replace","path":"/arr/-1","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,9]}"#,
+        ),
+        (
+            r#"[{"op":"add","path":"/arr/-1","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2,9]}"#,
+        ),
+        (
+            r#"[{"op":"add","path":"/arr/-4","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[9,0,1,2]}"#,
+        ),
+        (
+            r#"[{"op":"remove","path":"/arr/+0"}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[1,2]}"#,
+        ),
+        (
+            r#"[{"op":"remove","path":"/arr/-0"}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[1,2]}"#,
+        ),
+        (
+            r#"[{"op":"replace","path":"/nope","value":0}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2],"nope":0}"#,
+        ),
+        // `findObject` drops the first segment whatever it holds.
+        (
+            r#"[{"op":"replace","path":"x/m~0n","value":9}]"#,
+            r#"{"a/b":1,"m~n":9,"~1":3,"arr":[0,1,2]}"#,
+        ),
+    ] {
+        ok(jp(d, good), want);
+    }
     for bad in [
-        r#"[{"op":"replace","path":"/arr/01","value":0}]"#,
         r#"[{"op":"add","path":"/arr/4","value":0}]"#,
+        r#"[{"op":"add","path":"/arr/-5","value":0}]"#,
         r#"[{"op":"remove","path":"/arr/-"}]"#,
-        r#"[{"op":"replace","path":"/arr/-1","value":0}]"#,
+        r#"[{"op":"replace","path":"/arr/-4","value":0}]"#,
+        r#"[{"op":"replace","path":"/arr/-","value":0}]"#,
         r#"[{"op":"remove","path":"/arr/3"}]"#,
+        r#"[{"op":"remove","path":"/arr/1.0"}]"#,
+        r#"[{"op":"remove","path":"/arr/+"}]"#,
+        r#"[{"op":"remove","path":"/arr/ 1"}]"#,
+        r#"[{"op":"remove","path":"/arr/99999999999999999999"}]"#,
         r#"[{"op":"add","path":"/missing/x","value":0}]"#,
-        r#"[{"op":"replace","path":"/nope","value":0}]"#,
         r#"[{"op":"add","path":"a","value":0}]"#,
     ] {
         err(jp(d, bad), PatchErrorKind::Invalid);
@@ -195,7 +238,8 @@ fn json_patch_whole_document_and_move_rules() {
         ),
         r#"{"a":{},"c":[1]}"#,
     );
-    // RFC 6902 §4.4: "from" must not be a proper prefix of "path".
+    // v4 removes "from" first, so a move into its own child has no
+    // destination left.
     err(
         jp(
             r#"{"a":{"b":1}}"#,
@@ -226,10 +270,10 @@ fn json_patch_test_failure_is_generic_422_and_atomic() {
     );
     assert_eq!(s.status, "Failure");
     assert!(s.details.is_some());
-    // RFC 6902 §4.6: numbers are equal when their values are (1 == 1.0).
-    ok(
+    // v4 compares the stored `1` with the literal `1.0` byte-wise: unequal.
+    err(
         jp(d, r#"[{"op":"test","path":"/spec/replicas","value":1.0}]"#),
-        d,
+        PatchErrorKind::Invalid,
     );
     err(
         jp(d, r#"[{"op":"test","path":"/spec/replicas","value":1.5}]"#),
@@ -266,7 +310,6 @@ fn json_patch_decode_errors_are_400_and_apply_errors_422() {
             PatchErrorKind::Invalid,
         ),
         (r#"[{"op":"add","value":1}]"#, PatchErrorKind::Invalid),
-        (r#"[{"op":"add","path":"/b"}]"#, PatchErrorKind::Invalid),
         (r#"[{"op":"copy","path":"/b"}]"#, PatchErrorKind::Invalid),
         (r#"[null]"#, PatchErrorKind::Invalid),
     ] {
@@ -277,6 +320,12 @@ fn json_patch_decode_errors_are_400_and_apply_errors_422() {
     assert_eq!(e.to_status().reason, "BadRequest");
     ok(jp(d, "null"), d);
     ok(jp(d, "[]"), d);
+    // v4: a missing `value` is a nil node that encodes as `null`.
+    ok(
+        jp(d, r#"[{"op":"add","path":"/b"}]"#),
+        r#"{"a":1,"b":null}"#,
+    );
+    ok(jp(d, r#"[{"op":"replace","path":"/a"}]"#), r#"{"a":null}"#);
 }
 
 #[test]
@@ -860,15 +909,25 @@ fn patch_kind_and_error_contracts() {
 #[test]
 fn json_patch_test_null_only_passes_for_missing_object_members() {
     let d = r#"{"obj":{"n":null},"arr":[null,1]}"#;
-    // Missing object member and present `null` member / element: pass.
-    for good in ["/obj/absent", "/obj/n", "/arr/0", "/absent"] {
+    // Missing object member and present `null` member / element: pass, with
+    // `value: null` and without `value` alike (both are nil in v4).
+    for good in ["/obj/absent", "/obj/n", "/arr/0", "/arr/-2", "/absent"] {
         let p = format!(r#"[{{"op":"test","path":"{good}","value":null}}]"#);
         ok(jp(d, &p), d);
+        let p = format!(r#"[{{"op":"test","path":"{good}"}}]"#);
+        ok(jp(d, &p), d);
+    }
+    // A present non-null target fails against `null` or a missing `value`.
+    for bad in [
+        r#"[{"op":"test","path":"/arr/1","value":null}]"#,
+        r#"[{"op":"test","path":"/arr/-1"}]"#,
+        r#"[{"op":"test","path":"/obj"}]"#,
+        r#"[{"op":"test","path":"/obj/absent","value":0}]"#,
+    ] {
+        err(jp(d, bad), PatchErrorKind::Invalid);
     }
     // Invalid array indices propagate `partialArray.get` errors first.
-    for bad in [
-        "/arr/99", "/arr/2", "/arr/-", "/arr/01", "/arr/x", "/arr/-1", "/arr/",
-    ] {
+    for bad in ["/arr/99", "/arr/2", "/arr/-", "/arr/-3", "/arr/x", "/arr/"] {
         let p = format!(r#"[{{"op":"test","path":"{bad}","value":null}}]"#);
         err(jp(d, &p), PatchErrorKind::Invalid);
     }
@@ -888,55 +947,84 @@ fn json_patch_test_null_only_passes_for_missing_object_members() {
 }
 
 #[test]
-fn json_patch_rejects_malformed_pointer_escapes() {
-    let d = r#"{"a~b":1,"~1":2}"#;
-    for bad in ["/a~2b", "/a~", "/~", "/x~~0", "/~a"] {
-        for op in [
-            format!(r#"[{{"op":"test","path":"{bad}","value":1}}]"#),
-            format!(r#"[{{"op":"add","path":"{bad}","value":1}}]"#),
-            format!(r#"[{{"op":"copy","from":"{bad}","path":"/c"}}]"#),
-        ] {
-            let e = err(jp(d, &op), PatchErrorKind::Invalid);
-            assert!(e.detail().contains("invalid '~' escape"), "{e}");
-        }
+fn json_patch_tilde_escapes_follow_v4_replacer() {
+    // `decodePatchKey` is `strings.NewReplacer("~1", "/", "~0", "~")`: one
+    // left-to-right pass, any other `~` stays literal (no error).
+    let d = r#"{"a~b":1,"~1":2,"a~2b":3,"a~":4,"~":5,"x~/":6}"#;
+    for (path, value) in [
+        ("/a~2b", "3"),
+        ("/a~", "4"),
+        ("/~", "5"),
+        ("/x~~1", "6"),
+        ("/~01", "2"),
+        ("/a~0b", "1"),
+        ("/~a", "null"),
+    ] {
+        let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
+        ok(jp(d, &p), d);
     }
-    // One pass: `~01` is `~1` (not `/`), `~0` is `~`.
-    ok(jp(d, r#"[{"op":"test","path":"/~01","value":2}]"#), d);
-    ok(jp(d, r#"[{"op":"test","path":"/a~0b","value":1}]"#), d);
+    ok(
+        jp(d, r#"[{"op":"copy","from":"/a~2b","path":"/c~"}]"#),
+        r#"{"a~b":1,"~1":2,"a~2b":3,"a~":4,"~":5,"x~/":6,"c~":3}"#,
+    );
 }
 
 #[test]
-fn json_patch_test_uses_numeric_value_equality_everywhere() {
-    let d = r#"{"o":{"i":1,"f":2.5,"l":[1,2.0,{"z":0}]},"big":18446744073709551615}"#;
+fn json_patch_test_compares_like_v4_compact_bytes() {
+    // The original object is Go-encoded: integral floats are bare integers.
+    let d = r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}]},"big":18446744073709551615}"#;
     for (path, value) in [
-        ("/o/i", "1.0"),
-        ("/o/l", "[1.0,2,{\"z\":0.0}]"),
-        ("/o", r#"{"l":[1.0,2,{"z":-0.0}],"f":2.5,"i":1.0}"#),
+        ("/o/i", "1"),
+        ("/o/f", "2.5"),
+        ("/o/g", "2"),
+        ("/o/l", r#"[1,2,{"z":0}]"#),
+        ("/o", r#"{"l":[1,2,{"z":0}],"g":2,"f":2.5,"i":1}"#),
+        ("/big", "18446744073709551615"),
         (
             "",
-            r#"{"o":{"i":1.0,"f":2.5,"l":[1,2,{"z":0}]},"big":18446744073709551615}"#,
+            r#"{"o":{"i":1,"f":2.5,"g":2,"l":[1,2,{"z":0}]},"big":18446744073709551615}"#,
         ),
     ] {
         let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
         ok(jp(d, &p), d);
     }
-    // Same through expanded overlay nodes (after an edit) and pruned values.
-    ok(
-        jp(
-            d,
-            r#"[{"op":"add","path":"/o/new","value":3},{"op":"test","path":"/o","value":{"i":1.0,"f":2.5,"l":[1,2,{"z":0}],"new":3.0}}]"#,
-        ),
-        r#"{"o":{"i":1,"f":2.5,"l":[1,2.0,{"z":0}],"new":3},"big":18446744073709551615}"#,
-    );
+    // A literal with a fraction or exponent never matches a Go integer.
     for (path, value) in [
-        ("/o/i", "1.5"),
+        ("/o/i", "1.0"),
+        ("/o/i", "1e0"),
+        ("/o/g", "2.0"),
+        ("/o/l", r#"[1.0,2,{"z":0}]"#),
         ("/o/l", "[1,2]"),
         ("/o", r#"{"i":1}"#),
         ("/o/i", r#""1""#),
+        ("/o/i", "1.5"),
     ] {
         let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
         err(jp(d, &p), PatchErrorKind::Invalid);
     }
+    // A value written by an earlier operation keeps the client's literal.
+    ok(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3.0},{"op":"test","path":"/o/new","value":3.0}]"#,
+        ),
+        r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}],"new":3.0},"big":18446744073709551615}"#,
+    );
+    err(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3.0},{"op":"test","path":"/o/new","value":3}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    // Through expanded overlay nodes: member order is irrelevant.
+    ok(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3},{"op":"test","path":"/o","value":{"new":3,"i":1,"g":2,"f":2.5,"l":[1,2,{"z":0}]}}]"#,
+        ),
+        r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}],"new":3},"big":18446744073709551615}"#,
+    );
 }
 
 #[test]
@@ -1995,4 +2083,517 @@ fn diagnostics_carry_array_indices_and_strict_detail() {
     )
     .unwrap_err();
     assert_eq!(e.to_status().message, GENERIC_422_MESSAGE);
+}
+
+// ---------------------------------------------------------------------------
+// PA-2: differential corpus pinned against upstream kube-apiserver v1.37.3
+// (`gopkg.in/evanphx/json-patch.v4` v4.13.0)
+// ---------------------------------------------------------------------------
+
+const PA2_CM: &str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c","annotations":{"an":"1"},"labels":{"l":"v"},"finalizers":["e.io/a","e.io/b","e.io/c"]},"data":{"a":"1","b":"2","d":"a&b"}}"#;
+const PA2_DP: &str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","labels":{"l":"v"}},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"d"}},"template":{"metadata":{"labels":{"app":"d"}},"spec":{"containers":[{"name":"c","image":"busybox","args":["x","y","z"]},{"name":"d","image":"busybox"}]}}}}"#;
+
+/// PA-2 corpus row: `(case id, original object, JSON patch, upstream outcome)`.
+///
+/// Every row was run as a `PATCH` with `application/json-patch+json` on a
+/// fresh ConfigMap / Deployment against upstream v1.37.3 (audit round 2,
+/// finding PA-2); `None` is upstream's generic 422, `Some((path, json))`
+/// the patched value upstream stored. Upstream's typed decode then turns a
+/// `null` map value into `""` and rejects a `null` finalizer / image in
+/// validation; this table pins the JSON-patch layer before that decode.
+type Pa2Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const PA2_CORPUS: &[Pa2Row] = &[
+    (
+        "c01-replace-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/zzz","value":"1"}]"#,
+        Some(("data", r#"{"a":"1","b":"2","d":"a&b","zzz":"1"}"#)),
+    ),
+    (
+        "c02-add-no-value",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x"}]"#,
+        Some(("data.x", r#"null"#)),
+    ),
+    (
+        "c03-replace-no-value",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a"}]"#,
+        Some(("data.a", r#"null"#)),
+    ),
+    (
+        "c04-remove-neg1",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-1"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/a", "e.io/b"]"#)),
+    ),
+    (
+        "c05-replace-leading-zero",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/01","value":"e.io/q"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/a", "e.io/q", "e.io/c"]"#)),
+    ),
+    (
+        "c06-add-neg2",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-2","value":"e.io/n"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/n", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c07-test-neg1",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/-1","value":"e.io/c"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c08-add-plus1",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/+1","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/p", "e.io/b", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c09-add-neg-len1",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-4","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/p", "e.io/a", "e.io/b", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c10-add-neg-oob",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-5","value":"e.io/p"}]"#,
+        None,
+    ),
+    (
+        "c11a-add-oob",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/4","value":"e.io/p"}]"#,
+        None,
+    ),
+    (
+        "c11b-add-end",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/3","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/p"]"#,
+        )),
+    ),
+    (
+        "c12-add-dash",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-","value":"e.io/z"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/z"]"#,
+        )),
+    ),
+    (
+        "c13-remove-dash",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-"}]"#,
+        None,
+    ),
+    (
+        "c14-remove-oob",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/3"}]"#,
+        None,
+    ),
+    (
+        "c15-replace-neg3",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-3","value":"e.io/q"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/q", "e.io/b", "e.io/c"]"#)),
+    ),
+    (
+        "c16-replace-neg-oob",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-4","value":"e.io/q"}]"#,
+        None,
+    ),
+    (
+        "c17-test-missing-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c18-test-missing-novalue",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c19-test-present-novalue",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a"}]"#,
+        None,
+    ),
+    (
+        "c20-test-missing-value",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz","value":"x"}]"#,
+        None,
+    ),
+    (
+        "c21-test-present-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":null}]"#,
+        None,
+    ),
+    (
+        "c22-test-root-mismatch",
+        PA2_CM,
+        r#"[{"op":"test","path":"","value":{}}]"#,
+        None,
+    ),
+    (
+        "c25-noslash-first-seg-ignored",
+        PA2_CM,
+        r#"[{"op":"replace","path":"x/data","value":{"q":"1"}}]"#,
+        Some(("data", r#"{"q":"1"}"#)),
+    ),
+    (
+        "c26-noslash-single",
+        PA2_CM,
+        r#"[{"op":"add","path":"data","value":{"q":"1"}}]"#,
+        None,
+    ),
+    (
+        "c27-bad-escape-tilde2",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a~2b","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c28-trailing-tilde",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a~","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c29-move-missing-from",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data/zzz","path":"/data/c"}]"#,
+        None,
+    ),
+    (
+        "c30-copy-missing-from",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/data/zzz","path":"/data/c"}]"#,
+        Some(("data.c", r#"null"#)),
+    ),
+    (
+        "c31-move-into-child",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data","path":"/data/x"}]"#,
+        None,
+    ),
+    (
+        "c32-move-same",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data/a","path":"/data/a"}]"#,
+        Some(("data", r#"{"a":"1","b":"2","d":"a&b"}"#)),
+    ),
+    (
+        "c33-move-arr-to-end",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/0","path":"/metadata/finalizers/-"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/b", "e.io/c", "e.io/a"]"#)),
+    ),
+    (
+        "c34-move-neg1-to-0",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/-1","path":"/metadata/finalizers/0"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/c", "e.io/a", "e.io/b"]"#)),
+    ),
+    (
+        "c35-copy-neg1-neg1",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/metadata/finalizers/-1","path":"/metadata/finalizers/-1"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c36-replace-dash",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-","value":"e.io/q"}]"#,
+        None,
+    ),
+    (
+        "c37-test-dash-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/-","value":null}]"#,
+        None,
+    ),
+    (
+        "c38-test-oob-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/5","value":null}]"#,
+        None,
+    ),
+    (
+        "c39-remove-missing-key",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/data/zzz"}]"#,
+        None,
+    ),
+    (
+        "c40-add-missing-parent",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/zzz/q","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c46-test-html-escaped",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/d","value":"a\u0026b"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c47-add-null",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x","value":null}]"#,
+        Some(("data.x", r#"null"#)),
+    ),
+    (
+        "c48-test-equal",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":"1"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c55-unknown-op",
+        PA2_CM,
+        r#"[{"op":"foo","path":"/data/a"}]"#,
+        None,
+    ),
+    ("c56-missing-op", PA2_CM, r#"[{"path":"/data/a"}]"#, None),
+    (
+        "c59-remove-neg0",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-0"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/b", "e.io/c"]"#)),
+    ),
+    (
+        "c59b-remove-float-idx",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/1.0"}]"#,
+        None,
+    ),
+    (
+        "c60-remove-overflow-idx",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/99999999999999999999"}]"#,
+        None,
+    ),
+    (
+        "c61a-annot-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/annotations/foo","value":"bar"}]"#,
+        Some(("metadata.annotations", r#"{"an":"1","foo":"bar"}"#)),
+    ),
+    (
+        "c61b-label-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/labels/foo","value":"bar"}]"#,
+        Some(("metadata.labels", r#"{"foo":"bar","l":"v"}"#)),
+    ),
+    (
+        "c62-test-obj-eq",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/labels","value":{"l":"v"}},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c63-test-arr-eq",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers","value":["e.io/a","e.io/b","e.io/c"]},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c64-test-obj-extra-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/labels","value":{"l":"v","z":null}},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        None,
+    ),
+    (
+        "c65-add-then-traverse-null",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x","value":null},{"op":"add","path":"/data/x/y","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c66-copy-missing-to-arr",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/data/zzz","path":"/metadata/finalizers/-"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a","e.io/b","e.io/c",null]"#,
+        )),
+    ),
+    (
+        "c67-move-missing-into-arr",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/9","path":"/data/c"}]"#,
+        None,
+    ),
+    (
+        "c68-test-scalar-vs-obj",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":{"x":"1"}}]"#,
+        None,
+    ),
+    (
+        "c69-test-root-dash-path",
+        PA2_CM,
+        r#"[{"op":"test","path":"/","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c70-remove-root",
+        PA2_CM,
+        r#"[{"op":"remove","path":""}]"#,
+        None,
+    ),
+    (
+        "c74-replace-intermediate-scalar",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a/x","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c75-missing-path",
+        PA2_CM,
+        r#"[{"op":"add","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c76-move-missing-from-field",
+        PA2_CM,
+        r#"[{"op":"move","path":"/data/q"}]"#,
+        None,
+    ),
+    (
+        "c77-path-number-ignore",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a","value":"9"},{"op":"test","path":"/data/a","value":"9"}]"#,
+        Some(("data.a", r#""9""#)),
+    ),
+    (
+        "d42-test-int-vs-float",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        None,
+    ),
+    (
+        "d43-test-int",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        Some(("spec.replicas", r#"3"#)),
+    ),
+    (
+        "d49-add-args-neg1",
+        PA2_DP,
+        r#"[{"op":"add","path":"/spec/template/spec/containers/0/args/-1","value":"new"}]"#,
+        Some((
+            "spec.template.spec.containers[0].args",
+            r#"["x","y","z","new"]"#,
+        )),
+    ),
+    (
+        "d50-replace-neg-intermediate",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/-1/image","value":"busybox:2"}]"#,
+        Some(("spec.template.spec.containers[1].image", r#""busybox:2""#)),
+    ),
+    (
+        "d51-remove-args-neg3",
+        PA2_DP,
+        r#"[{"op":"remove","path":"/spec/template/spec/containers/0/args/-3"}]"#,
+        Some(("spec.template.spec.containers[0].args", r#"["y","z"]"#)),
+    ),
+    (
+        "d52-replace-missing-minready",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/minReadySeconds","value":5}]"#,
+        Some(("spec.minReadySeconds", r#"5"#)),
+    ),
+    (
+        "d53-test-missing-paused-null",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/paused","value":null},{"op":"replace","path":"/spec/replicas","value":2}]"#,
+        Some(("spec.replicas", r#"2"#)),
+    ),
+    (
+        "d54-leading-zero-intermediate",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/00/image","value":"busybox:3"}]"#,
+        Some(("spec.template.spec.containers[0].image", r#""busybox:3""#)),
+    ),
+    (
+        "d55-move-container-neg",
+        PA2_DP,
+        r#"[{"op":"move","from":"/spec/template/spec/containers/-1","path":"/spec/template/spec/containers/0"}]"#,
+        Some(("spec.template.spec.containers[0].name", r#""d""#)),
+    ),
+    (
+        "d56-copy-args-plus",
+        PA2_DP,
+        r#"[{"op":"copy","from":"/spec/template/spec/containers/0/args/+2","path":"/spec/template/spec/containers/0/args/+0"}]"#,
+        Some((
+            "spec.template.spec.containers[0].args",
+            r#"["z","x","y","z"]"#,
+        )),
+    ),
+    (
+        "d57-replace-image-no-value",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/0/image"}]"#,
+        Some(("spec.template.spec.containers[0].image", r#"null"#)),
+    ),
+    (
+        "d58-test-float-eq",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":4}]"#,
+        None,
+    ),
+];
+
+#[test]
+fn json_patch_v4_upstream_differential_corpus() {
+    for &(id, orig, patch, want) in PA2_CORPUS {
+        let got = jp(orig, patch);
+        match (want, got) {
+            (None, Err(e)) => assert_eq!(e.kind(), PatchErrorKind::Invalid, "{id}: {e}"),
+            (None, Ok(out)) => panic!("{id}: upstream 422, got Ok({out})"),
+            (Some((path, value)), Ok(out)) => {
+                let d = doc(&out);
+                let v = d
+                    .get_path(path)
+                    .unwrap_or_else(|| panic!("{id}: {path} missing in {out}"));
+                let mut buf = Vec::new();
+                d.encode_node_canonical(v.node_id(), &mut buf);
+                assert_eq!(String::from_utf8(buf).unwrap(), canon(value), "{id}");
+            }
+            (Some(_), Err(e)) => panic!("{id}: upstream 200, got {e}"),
+        }
+    }
 }

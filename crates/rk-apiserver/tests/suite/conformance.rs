@@ -1399,3 +1399,301 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
     );
     assert_eq!(c, 200, "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// PA-2 (audit round 2): JSON patch follows `evanphx/json-patch.v4`
+// ---------------------------------------------------------------------------
+
+/// One PA-2 REST case: PATCH `body` (`application/json-patch+json`) on a
+/// fresh ConfigMap (`configmap`) or Deployment named `id`; upstream answered
+/// `code` and, for a 200, stored the JSON `want` at pointer `ptr`.
+struct JpCase {
+    id: &'static str,
+    configmap: bool,
+    body: &'static str,
+    code: u16,
+    ptr: &'static str,
+    want: &'static str,
+}
+
+/// REST-level outcomes pinned from upstream kube-apiserver v1.37.3
+/// (`gopkg.in/evanphx/json-patch.v4` v4.13.0) for the same requests; a
+/// `null` map value decodes to `""`, like Go.
+const JP_CASES: &[JpCase] = &[
+    JpCase {
+        id: "c01",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"/data/zzz","value":"1"}]"#,
+        code: 200,
+        ptr: "/data/zzz",
+        want: r#""1""#,
+    },
+    JpCase {
+        id: "c02",
+        configmap: true,
+        body: r#"[{"op":"add","path":"/data/x"}]"#,
+        code: 200,
+        ptr: "/data/x",
+        want: r#""""#,
+    },
+    JpCase {
+        id: "c03",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"/data/a"}]"#,
+        code: 200,
+        ptr: "/data/a",
+        want: r#""""#,
+    },
+    JpCase {
+        id: "c04",
+        configmap: true,
+        body: r#"[{"op":"remove","path":"/metadata/finalizers/-1"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/a","e.io/b"]"#,
+    },
+    JpCase {
+        id: "c05",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"/metadata/finalizers/01","value":"e.io/q"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/a","e.io/q","e.io/c"]"#,
+    },
+    JpCase {
+        id: "c06",
+        configmap: true,
+        body: r#"[{"op":"add","path":"/metadata/finalizers/-2","value":"e.io/n"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/a","e.io/b","e.io/n","e.io/c"]"#,
+    },
+    JpCase {
+        id: "c07",
+        configmap: true,
+        body: r#"[{"op":"test","path":"/metadata/finalizers/-1","value":"e.io/c"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        code: 200,
+        ptr: "/data/t",
+        want: r#""ok""#,
+    },
+    JpCase {
+        id: "c09",
+        configmap: true,
+        body: r#"[{"op":"add","path":"/metadata/finalizers/-4","value":"e.io/p"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/p","e.io/a","e.io/b","e.io/c"]"#,
+    },
+    JpCase {
+        id: "c10",
+        configmap: true,
+        body: r#"[{"op":"add","path":"/metadata/finalizers/-5","value":"e.io/p"}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "c13",
+        configmap: true,
+        body: r#"[{"op":"remove","path":"/metadata/finalizers/-"}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "c18",
+        configmap: true,
+        body: r#"[{"op":"test","path":"/data/zzz"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        code: 200,
+        ptr: "/data/t",
+        want: r#""ok""#,
+    },
+    JpCase {
+        id: "c19",
+        configmap: true,
+        body: r#"[{"op":"test","path":"/data/a"}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "c25",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"x/data","value":{"q":"1"}}]"#,
+        code: 200,
+        ptr: "/data",
+        want: r#"{"q":"1"}"#,
+    },
+    JpCase {
+        id: "c26",
+        configmap: true,
+        body: r#"[{"op":"add","path":"data","value":{"q":"1"}}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "c27",
+        configmap: true,
+        body: r#"[{"op":"test","path":"/data/a~2b","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        code: 200,
+        ptr: "/data/t",
+        want: r#""ok""#,
+    },
+    JpCase {
+        id: "c30",
+        configmap: true,
+        body: r#"[{"op":"copy","from":"/data/zzz","path":"/data/c"}]"#,
+        code: 200,
+        ptr: "/data/c",
+        want: r#""""#,
+    },
+    JpCase {
+        id: "c31",
+        configmap: true,
+        body: r#"[{"op":"move","from":"/data","path":"/data/x"}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "c34",
+        configmap: true,
+        body: r#"[{"op":"move","from":"/metadata/finalizers/-1","path":"/metadata/finalizers/0"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/c","e.io/a","e.io/b"]"#,
+    },
+    JpCase {
+        id: "c59",
+        configmap: true,
+        body: r#"[{"op":"remove","path":"/metadata/finalizers/-0"}]"#,
+        code: 200,
+        ptr: "/metadata/finalizers",
+        want: r#"["e.io/b","e.io/c"]"#,
+    },
+    JpCase {
+        id: "c61a",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"/metadata/annotations/foo","value":"bar"}]"#,
+        code: 200,
+        ptr: "/metadata/annotations",
+        want: r#"{"an":"1","foo":"bar"}"#,
+    },
+    JpCase {
+        id: "c61b",
+        configmap: true,
+        body: r#"[{"op":"replace","path":"/metadata/labels/foo","value":"bar"}]"#,
+        code: 200,
+        ptr: "/metadata/labels",
+        want: r#"{"foo":"bar","l":"v"}"#,
+    },
+    JpCase {
+        id: "d42",
+        configmap: false,
+        body: r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+    JpCase {
+        id: "d43",
+        configmap: false,
+        body: r#"[{"op":"test","path":"/spec/replicas","value":1},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        code: 200,
+        ptr: "/spec/replicas",
+        want: r#"3"#,
+    },
+    JpCase {
+        id: "d49",
+        configmap: false,
+        body: r#"[{"op":"add","path":"/spec/template/spec/containers/0/args/-1","value":"new"}]"#,
+        code: 200,
+        ptr: "/spec/template/spec/containers/0/args",
+        want: r#"["x","y","z","new"]"#,
+    },
+    JpCase {
+        id: "d50",
+        configmap: false,
+        body: r#"[{"op":"replace","path":"/spec/template/spec/containers/-1/image","value":"busybox:2"}]"#,
+        code: 200,
+        ptr: "/spec/template/spec/containers/1/image",
+        want: r#""busybox:2""#,
+    },
+    JpCase {
+        id: "d52",
+        configmap: false,
+        body: r#"[{"op":"replace","path":"/spec/minReadySeconds","value":5}]"#,
+        code: 200,
+        ptr: "/spec/minReadySeconds",
+        want: r#"5"#,
+    },
+    JpCase {
+        id: "d55",
+        configmap: false,
+        body: r#"[{"op":"move","from":"/spec/template/spec/containers/-1","path":"/spec/template/spec/containers/0"}]"#,
+        code: 200,
+        ptr: "/spec/template/spec/containers/0/name",
+        want: r#""d""#,
+    },
+    JpCase {
+        id: "d56",
+        configmap: false,
+        body: r#"[{"op":"copy","from":"/spec/template/spec/containers/0/args/+2","path":"/spec/template/spec/containers/0/args/+0"}]"#,
+        code: 200,
+        ptr: "/spec/template/spec/containers/0/args",
+        want: r#"["z","x","y","z"]"#,
+    },
+    JpCase {
+        id: "d57",
+        configmap: false,
+        body: r#"[{"op":"replace","path":"/spec/template/spec/containers/0/image"}]"#,
+        code: 422,
+        ptr: "",
+        want: r#""#,
+    },
+];
+
+fn jp_case_object(c: &JpCase) -> Value {
+    if c.configmap {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": c.id, "annotations": {"an": "1"}, "labels": {"l": "v"},
+                         "finalizers": ["e.io/a", "e.io/b", "e.io/c"]},
+            "data": {"a": "1", "b": "2", "d": "a&b"}})
+    } else {
+        json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": c.id, "labels": {"l": "v"}},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": c.id}},
+                     "template": {"metadata": {"labels": {"app": c.id}},
+                                  "spec": {"containers": [
+                                      {"name": "c", "image": "busybox", "args": ["x", "y", "z"]},
+                                      {"name": "d", "image": "busybox"}]}}}})
+    }
+}
+
+#[test]
+fn rest_json_patch_matches_upstream_evanphx_v4() {
+    let a = api();
+    for c in JP_CASES {
+        let coll = if c.configmap { CMS } else { DEPS };
+        assert_eq!(
+            req(&a, Method::Post, coll, jp_case_object(c)).0,
+            201,
+            "{}",
+            c.id
+        );
+        let (code, o) = patch(
+            &a,
+            &format!("{coll}/{}", c.id),
+            "application/json-patch+json",
+            c.body,
+        );
+        assert_eq!(code, c.code, "{}: {o}", c.id);
+        if c.code == 200 {
+            let want: Value = serde_json::from_str(c.want).unwrap();
+            assert_eq!(o.pointer(c.ptr), Some(&want), "{}: {o}", c.id);
+        } else {
+            assert_eq!(o["reason"], "Invalid", "{}: {o}", c.id);
+        }
+    }
+}

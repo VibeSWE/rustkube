@@ -1,14 +1,16 @@
-//! RFC 6902 JSON Patch (`application/json-patch+json`) with RFC 6901 JSON
-//! Pointers, applied atomically over a copy-on-write overlay.
+//! JSON Patch (`application/json-patch+json`) with the semantics of
+//! `gopkg.in/evanphx/json-patch.v4`, applied atomically over a copy-on-write
+//! overlay.
 //!
 //! Status mapping follows `k8s.io/apiserver` `jsonPatcher.applyJSPatch`
-//! (`gopkg.in/evanphx/json-patch.v4`):
+//! (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:400-427`
+//! at v1.37.3):
 //!
 //! * body that is not a JSON array of objects (`DecodePatch`) -> **400**;
 //! * more than [`PatchLimits::max_ops`] operations -> **413**;
-//! * any apply failure (unknown or missing `op`, missing `path` / `from` /
-//!   `value`, absent target, out-of-range or malformed index, failed `test`,
-//!   `move` into its own child, accumulated `copy` size above
+//! * any apply failure (unknown or missing `op`, missing `path` / `from`,
+//!   absent target, out-of-range or malformed index, failed `test`,
+//!   accumulated `copy` size above
 //!   [`PatchLimits::max_copy_bytes`], result deeper than
 //!   [`PatchLimits::max_depth`]) -> generic **422**.
 //!
@@ -20,19 +22,43 @@
 //! strict errors (`json patch unknown field "x"`). Under
 //! [`FieldValidation::Ignore`] those shapes only fail at apply time (**422**).
 //!
-//! Pointer and index rules are RFC-strict where v4 is merely quirky: tokens
-//! are unescaped with `~1` -> `/` and `~0` -> `~` in one left-to-right pass
-//! (`~01` -> `~1`), any other `~` sequence (`~2`, a trailing `~`) is a
-//! malformed pointer (RFC 6901 §3), indexes reject leading zeros and signs,
-//! `-` is only valid for `add`, and the whole-document pointer `""` is
-//! supported. Unlike v4, `add` / `replace` / `test` without `value` fail
-//! instead of writing `null`. `test` compares by JSON value (RFC 6902 §4.6:
-//! `1` equals `1.0`, also nested in objects and arrays); the one v4 quirk
-//! kept is that `test` of an absent *object member* against `null` passes,
-//! while an invalid array index (out of range, `-`, malformed) is an error
-//! even against `null`, exactly like v4's `partialArray.get`.
+//! Pointer, index and value rules follow `gopkg.in/evanphx/json-patch.v4`
+//! v4.13.0 (`vendor/gopkg.in/evanphx/json-patch.v4/patch.go` at Kubernetes
+//! v1.37.3), not strict RFC 6902, because real clients depend on its quirks:
+//!
+//! * pointers (`findObject`, `patch.go:342-381`): the text is split on `/`
+//!   and the first segment is dropped whatever it is, so `"x/data"` means
+//!   `/data` and a pointer without any `/` (`"data"`) addresses nothing;
+//!   tokens are unescaped by one left-to-right `strings.Replacer` pass (`~1`
+//!   -> `/`, `~0` -> `~`, so `~01` -> `~1`) and any other `~` is literal
+//!   (`decodePatchKey`, `patch.go:842-850`);
+//! * an intermediate token must reach an object or array: `null`, a scalar,
+//!   an absent member or a bad index is "doc is missing path";
+//! * array indexes are `strconv.Atoi` with negative indexes counted from the
+//!   end (see [`crate::ov::parse_index`]); `-` only appends on `add`;
+//! * `partialDoc.get` never fails (`patch.go:393-395`), so `replace` of an
+//!   absent object member adds it, `copy` from an absent member writes
+//!   `null`, and `test` of an absent member against `null` passes;
+//! * a missing `value` (`Operation.value`, `patch.go:299-305`) is a nil node
+//!   that encodes as `null` for `add` / `replace`; `test` treats a missing
+//!   or `null` value and a missing or `null` target alike (`patch.go:653-703`);
+//! * `move` removes `from` before resolving `path` (`patch.go:612-651`), so
+//!   moving into its own child fails because the destination is gone;
+//! * `test` equality (`lazyNode.equal`, `patch.go:182-247`) is structural
+//!   for objects and arrays and compares scalars by their compact JSON
+//!   bytes: the original object's bytes come from Go's encoder (an integral
+//!   `float64` below `1e21` is written without fraction or exponent) and the
+//!   patch's are the client's literal, so `1` tests equal to a stored `1`
+//!   but `1.0` does not. Strings compare decoded, which matches clients
+//!   that escape like Go's encoder (`kubectl`, client-go); v4 alone also
+//!   fails a `test` whose literal spells `&`, `<` or `>` unescaped.
+//!
+//! An `add` / `replace` / `test` on the whole document (`""`) keeps the
+//! handling below; v4 panics for a `replace` / `test` of `""` without
+//! `value` (the connection aborts upstream), which is a 422 here.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use rk_dyndoc::{DynDoc, DynNode, ValueKind, ValueRef};
 
@@ -267,49 +293,56 @@ fn op_kind(op: Option<&str>) -> Result<OpKind, PatchError> {
     })
 }
 
-/// RFC 6901 pointer -> unescaped reference tokens.
+/// JSON pointer -> unescaped reference tokens, as v4 `findObject`
+/// (`patch.go:342-381`) splits it: `""` is the whole document (each
+/// operation decides what that means), a pointer without any `/` addresses
+/// nothing, and otherwise the first segment is dropped whatever it holds
+/// (`"x/a"` is `/a`).
 fn parse_pointer(p: &str) -> Result<Vec<Key<'_>>, PatchError> {
     if p.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(rest) = p.strip_prefix('/') else {
-        return Err(invalid(format!(
-            "JSON pointer {p:?} does not start with '/'"
-        )));
-    };
-    rest.split('/')
-        .map(|t| unescape(t).ok_or_else(|| bad_escape(p)))
-        .collect()
+    let mut segments = p.split('/');
+    segments.next();
+    let toks: Vec<Key<'_>> = segments.map(unescape).collect();
+    if toks.is_empty() {
+        return Err(invalid(format!("doc is missing path: {p:?}")));
+    }
+    Ok(toks)
 }
 
-#[cold]
-#[inline(never)]
-fn bad_escape(p: &str) -> PatchError {
-    invalid(format!(
-        "JSON pointer {p:?} contains an invalid '~' escape (only ~0 and ~1 are allowed)"
-    ))
-}
-
-/// One left-to-right pass of `~1` -> `/`, `~0` -> `~` (`~01` -> `~1`);
-/// `None` for any other `~` sequence (RFC 6901 §3 `escaped`).
-fn unescape(tok: &str) -> Option<Key<'_>> {
+/// `decodePatchKey` (`patch.go:842-850`): one left-to-right
+/// `strings.NewReplacer("~1", "/", "~0", "~")` pass (`~01` -> `~1`); any
+/// other `~` (`~2`, a trailing `~`) stays literal.
+fn unescape(tok: &str) -> Key<'_> {
     if !tok.contains('~') {
-        return Some(Cow::Borrowed(tok));
+        return Cow::Borrowed(tok);
     }
     let mut out = String::with_capacity(tok.len());
-    let mut chars = tok.chars();
+    let mut chars = tok.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '~' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('1') => out.push('/'),
-            Some('0') => out.push('~'),
-            _ => return None,
+        match (c, chars.peek()) {
+            ('~', Some('1')) => {
+                out.push('/');
+                chars.next();
+            }
+            ('~', Some('0')) => {
+                out.push('~');
+                chars.next();
+            }
+            _ => out.push(c),
         }
     }
-    Some(Cow::Owned(out))
+    Cow::Owned(out)
+}
+
+/// JSON `null`: v4 stores a nil `*lazyNode` for an `add` / `replace` without
+/// `value` (`Operation.value`, `patch.go:299-305`) and for a `copy` of an
+/// absent object member (`deepCopy(nil)`, `patch.go:84-96`); it encodes as
+/// `null`.
+fn null_ov<'a>() -> Ov<'a> {
+    static NULL: LazyLock<DynDoc> = LazyLock::new(DynDoc::null);
+    Ov::Ref(NULL.root_ref())
 }
 
 fn required<'a>(field: Option<&'a str>, name: &str, kind: OpKind) -> Result<&'a str, PatchError> {
@@ -319,20 +352,16 @@ fn required<'a>(field: Option<&'a str>, name: &str, kind: OpKind) -> Result<&'a 
 fn apply_op<'a>(root: &mut Ov<'a>, op: &Op<'a>, st: &mut State<'_>) -> Result<(), PatchError> {
     let kind = op_kind(op.op)?;
     let path = parse_pointer(required(op.path, "path", kind)?)?;
-    let value = || {
-        op.value
-            .map(Ov::Ref)
-            .ok_or_else(|| invalid(format!("{kind:?} operation missing value")))
-    };
+    let value = || op.value.map_or_else(null_ov, Ov::Ref);
     match kind {
         OpKind::Add => {
-            let v = value()?;
+            let v = value();
             check_depth(&path, &v, st.limits)?;
             add(root, &path, v)
         }
         OpKind::Remove => remove(root, &path).map(drop),
         OpKind::Replace => {
-            let v = value()?;
+            let v = value();
             check_depth(&path, &v, st.limits)?;
             replace(root, &path, v)
         }
@@ -447,7 +476,15 @@ fn replace<'a>(root: &mut Ov<'a>, path: &[Key<'a>], v: Ov<'a>) -> Result<(), Pat
         return Ok(());
     };
     let slot = match container_mut(root, parent)? {
-        Ov::Obj(m) => m.iter_mut().find(|(k, _)| k == last).map(|(_, s)| s),
+        // `partialDoc.get` never fails, so v4 `replace` of an absent member
+        // adds it (`patch.go:595-603`).
+        Ov::Obj(m) => match map_position(m, last) {
+            Some(i) => m.get_mut(i).map(|(_, s)| s),
+            None => {
+                m.push((last.clone(), v));
+                return Ok(());
+            }
+        },
         Ov::Arr(a) => {
             let len = a.len();
             parse_index(last, len, false).and_then(|i| a.get_mut(i))
@@ -462,40 +499,47 @@ fn get<'s, 'a>(root: &'s Ov<'a>, toks: &[Key<'_>]) -> Option<View<'s, 'a>> {
     toks.iter().try_fold(View::Ov(root), |cur, t| cur.child(t))
 }
 
+/// v4 `findObject` + `container.get` for a read (`test`, `copy` source):
+/// the parent must be an object or array, an absent object member is
+/// `Ok(None)` (`partialDoc.get`), and a bad array index is an error
+/// (`partialArray.get`). `""` is the whole document.
+fn lookup<'s, 'a>(root: &'s Ov<'a>, path: &[Key<'_>]) -> Result<Option<View<'s, 'a>>, PatchError> {
+    let Some((last, parent)) = path.split_last() else {
+        return Ok(Some(View::Ov(root)));
+    };
+    let container = get(root, parent).ok_or_else(|| missing(path))?;
+    match container.kind() {
+        ValueKind::Object => Ok(container.field(last)),
+        ValueKind::Array => container.child(last).map(Some).ok_or_else(|| {
+            invalid(format!(
+                "error for path: '/{}': Unable to access invalid index: {last}",
+                path.join("/")
+            ))
+        }),
+        _ => Err(missing(path)),
+    }
+}
+
 fn test<'a>(
     root: &Ov<'a>,
     path: &[Key<'a>],
     value: Option<ValueRef<'a>>,
 ) -> Result<(), PatchError> {
-    let failed = || invalid(format!("testing value /{} failed", path.join("/")));
-    let target = match path.split_last() {
-        None => Some(View::Ov(root)),
-        Some((last, parent)) => {
-            let container = get(root, parent).ok_or_else(|| missing(path))?;
-            match container.kind() {
-                // `partialDoc.get`: an absent member is `nil` (no error).
-                ValueKind::Object => container.field(last),
-                // `partialArray.get`: a malformed, `-` or out-of-range index
-                // is an error *before* the absent-is-null exception applies.
-                ValueKind::Array => Some(container.child(last).ok_or_else(|| {
-                    invalid(format!(
-                        "error in test for path: '/{}': Unable to access invalid index: {last}",
-                        path.join("/")
-                    ))
-                })?),
-                _ => return Err(missing(path)),
-            }
-        }
-    };
+    // v4 decodes a JSON `null` member or element into a nil `*lazyNode`,
+    // exactly like an absent one, and an absent or `null` `value` is a nil
+    // node or raw: `val == nil` passes only against those (`patch.go:684-692`).
+    let target = lookup(root, path)?.filter(|t| t.kind() != ValueKind::Null);
+    let value = value.filter(|v| !v.is_null());
     match (target, value) {
-        (None, Some(v)) if v.is_null() => Ok(()),
+        (None, None) => Ok(()),
         (Some(t), Some(v)) if view_eq(t, v) => Ok(()),
-        _ => Err(failed()),
+        _ => Err(invalid(format!("testing value /{} failed", path.join("/")))),
     }
 }
 
-/// RFC 6902 §4.6 equality between an overlay view and a patch value: numbers
-/// compare by value (`1 == 1.0`), objects ignore member order.
+/// `lazyNode.equal` (`patch.go:182-247`) between an overlay view (`a`, the
+/// document) and a patch value (`b`): objects ignore member order, arrays
+/// compare element-wise and scalars as [`scalar_eq`].
 fn view_eq(a: View<'_, '_>, b: ValueRef<'_>) -> bool {
     match a {
         View::Val(v, pruned) => val_eq(v, pruned, b),
@@ -518,31 +562,83 @@ fn view_eq(a: View<'_, '_>, b: ValueRef<'_>) -> bool {
     }
 }
 
+/// [`view_eq`] over two arena subtrees, iteratively (the walk only descends
+/// while both sides match, but a pre-parsed patch may be arbitrarily deep).
 fn val_eq(a: ValueRef<'_>, pruned: bool, b: ValueRef<'_>) -> bool {
-    if !pruned {
-        return a
-            .doc()
-            .subtree_eq_json_numeric(a.node_id(), b.doc(), b.node_id());
-    }
-    match a.kind() {
-        ValueKind::Object => {
-            let live = a.object_entries().filter(|(_, c)| !c.is_null()).count();
-            let mut members = a.object_entries().filter(|(_, c)| !c.is_null());
-            b.kind() == ValueKind::Object
-                && b.len() == live
-                && members.all(|(k, c)| b.field(k).is_some_and(|y| val_eq(c, true, y)))
+    let mut stack = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        match (a.kind(), b.kind()) {
+            (ValueKind::Object, ValueKind::Object) => {
+                let live = |c: &ValueRef<'_>| !(pruned && c.is_null());
+                if a.object_entries().filter(|(_, c)| live(c)).count() != b.len() {
+                    return false;
+                }
+                let all = a
+                    .object_entries()
+                    .filter(|(_, c)| live(c))
+                    .try_for_each(|(k, c)| {
+                        let y = b.field(k)?;
+                        stack.push((c, y));
+                        Some(())
+                    });
+                if all.is_none() {
+                    return false;
+                }
+            }
+            (ValueKind::Array, ValueKind::Array) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                stack.extend(a.array_iter().zip(b.array_iter()));
+            }
+            _ => {
+                if !scalar_eq(a, b) {
+                    return false;
+                }
+            }
         }
-        ValueKind::Array => {
-            b.kind() == ValueKind::Array
-                && a.len() == b.len()
-                && a.array_iter()
-                    .zip(b.array_iter())
-                    .all(|(x, y)| val_eq(x, true, y))
-        }
-        _ => a
-            .doc()
-            .subtree_eq_json_numeric(a.node_id(), b.doc(), b.node_id()),
     }
+    true
+}
+
+/// v4 compares scalars by their compact JSON bytes (`lazyNode.compact`).
+/// A document scalar that an earlier operation copied in from the patch
+/// still carries the client's literal, so it compares like for like; one
+/// from the original object was written by Go's `encoding/json`, which
+/// spells an integral `float64` below `1e21` as a bare integer, so it equals
+/// an integer literal of the same value and never a literal with a fraction
+/// or exponent (`1` vs `1.0`). Strings compare decoded (see the module docs).
+fn scalar_eq(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
+    let literal = std::ptr::eq(a.doc(), b.doc());
+    match (a.raw(), b.raw()) {
+        (DynNode::Null, DynNode::Null) => true,
+        (DynNode::Bool(x), DynNode::Bool(y)) => x == y,
+        (DynNode::String(_), DynNode::String(_)) => a.as_str() == b.as_str(),
+        (DynNode::Int(x), DynNode::Int(y)) => x == y,
+        (DynNode::Uint(x), DynNode::Uint(y)) => x == y,
+        (DynNode::Float(x), DynNode::Float(y)) => {
+            x.total_cmp(&y).is_eq() && (literal || !go_integral(x))
+        }
+        (DynNode::Float(x), DynNode::Int(y)) if !literal => {
+            go_integral(x) && float_is_int(x, i128::from(y))
+        }
+        (DynNode::Float(x), DynNode::Uint(y)) if !literal => {
+            go_integral(x) && float_is_int(x, i128::from(y))
+        }
+        _ => false,
+    }
+}
+
+/// Go's `encoding/json` writes `x` without fraction or exponent: integral
+/// and `|x| < 1e21` (`floatEncoder` switches to `'e'` format at `1e21`).
+fn go_integral(x: f64) -> bool {
+    x.trunc().total_cmp(&x).is_eq() && x.abs() < 1e21
+}
+
+/// Exact `x == y` for an integral `|x| < 1e21` (fits `i128` exactly).
+#[allow(clippy::cast_possible_truncation)]
+fn float_is_int(x: f64, y: i128) -> bool {
+    x as i128 == y
 }
 
 fn move_op<'a>(
@@ -554,13 +650,8 @@ fn move_op<'a>(
     if from == path {
         return get(root, from).map(drop).ok_or_else(|| missing(from));
     }
-    if path.len() > from.len() && path.starts_with(from) {
-        return Err(invalid(format!(
-            "move operation from \"/{}\" into its own child \"/{}\"",
-            from.join("/"),
-            path.join("/")
-        )));
-    }
+    // v4 removes `from` before it resolves `path` (`patch.go:612-651`), so a
+    // move into its own child fails on the vanished destination.
     let v = remove(root, from)?;
     check_depth(path, &v, limits)?;
     add(root, path, v)
@@ -572,7 +663,11 @@ fn copy_op<'a>(
     path: &[Key<'a>],
     st: &mut State<'_>,
 ) -> Result<(), PatchError> {
-    let src = get(root, from).ok_or_else(|| missing(from))?;
+    // `partialDoc.get` of an absent (or `null`) member is a nil node, which v4
+    // copies as `null` with a zero-byte `deepCopy` (`patch.go:705-750`).
+    let Some(src) = lookup(root, from)?.filter(|v| v.kind() != ValueKind::Null) else {
+        return add(root, path, null_ov());
+    };
     // Meter the exact encoded size against the remaining budget *before*
     // cloning anything; the walk stops as soon as the budget is exceeded.
     // The walk also carries the nesting budget left at the destination, so a
