@@ -4,7 +4,7 @@
 //! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
 
 use core::future::Future;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -71,8 +71,16 @@ pub struct AuditRecord {
     pub timestamp_unix_ms: u64,
     /// Authenticated caller username (empty on `401` / pre-authn failure).
     pub username: String,
+    /// Authenticated caller UID (`audit.Event.User.UID`, upstream
+    /// `staging/src/k8s.io/apiserver/pkg/audit/request.go:68`).
+    pub uid: String,
     /// Authenticated caller groups.
     pub groups: Vec<String>,
+    /// Authenticated caller extras (`audit.Event.User.Extra`, upstream
+    /// `audit/request.go:63-66`), including ServiceAccount bound-object
+    /// attribution (`authentication.kubernetes.io/pod-name`, `pod-uid`,
+    /// `node-name`, `node-uid`, `credential-id`).
+    pub extra: BTreeMap<String, Vec<String>>,
     /// Kubernetes verb (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, …).
     pub verb: String,
     /// `true` for Kubernetes resource requests, `false` for non-resource paths.
@@ -112,13 +120,25 @@ impl AuditRecord {
     /// Encodes this record as one compact JSON line (no trailing newline).
     #[must_use]
     pub fn to_json_line(&self) -> String {
+        let mut user_obj = serde_json::Map::new();
+        user_obj.insert(
+            "username".to_owned(),
+            serde_json::Value::String(self.username.clone()),
+        );
+        if !self.uid.is_empty() {
+            user_obj.insert(
+                "uid".to_owned(),
+                serde_json::Value::String(self.uid.clone()),
+            );
+        }
+        user_obj.insert("groups".to_owned(), serde_json::json!(self.groups));
+        if !self.extra.is_empty() {
+            user_obj.insert("extra".to_owned(), serde_json::json!(self.extra));
+        }
         let mut v = serde_json::json!({
             "seq": self.seq,
             "timestampUnixMs": self.timestamp_unix_ms,
-            "user": {
-                "username": self.username,
-                "groups": self.groups,
-            },
+            "user": serde_json::Value::Object(user_obj),
             "verb": self.verb,
             "resourceRequest": self.resource_request,
             "apiGroup": self.api_group,
@@ -168,8 +188,12 @@ impl AuditRecord {
 pub struct AuditCompletion {
     /// Authenticated caller username (`audit.Event.User.Username`).
     pub username: String,
+    /// Authenticated caller UID (`audit.Event.User.UID`).
+    pub uid: String,
     /// Authenticated caller groups (`audit.Event.User.Groups`).
     pub groups: Vec<String>,
+    /// Authenticated caller extras (`audit.Event.User.Extra`).
+    pub extra: BTreeMap<String, Vec<String>>,
     /// Kubernetes or HTTP verb.
     pub verb: String,
     /// `true` for resource requests.
@@ -204,7 +228,9 @@ pub struct AuditCompletion {
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedAuthz {
     pub(crate) username: String,
+    pub(crate) uid: String,
     pub(crate) groups: Vec<String>,
+    pub(crate) extra: BTreeMap<String, Vec<String>>,
     pub(crate) verb: String,
     pub(crate) resource_request: bool,
     pub(crate) api_group: String,
@@ -267,7 +293,9 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                 None => {
                     *guard = Some(CapturedAuthz {
                         username: attrs.identity.username.clone(),
+                        uid: attrs.identity.uid.clone(),
                         groups: attrs.identity.groups.clone(),
+                        extra: attrs.identity.extra.clone(),
                         verb: attrs.verb.to_owned(),
                         resource_request: attrs.resource_request,
                         api_group: attrs.api_group.to_owned(),
@@ -295,7 +323,9 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                     if replace {
                         *existing = CapturedAuthz {
                             username: attrs.identity.username.clone(),
+                            uid: attrs.identity.uid.clone(),
                             groups: attrs.identity.groups.clone(),
+                            extra: attrs.identity.extra.clone(),
                             verb: attrs.verb.to_owned(),
                             resource_request: attrs.resource_request,
                             api_group: attrs.api_group.to_owned(),
@@ -468,7 +498,9 @@ impl AuditSink {
             seq,
             timestamp_unix_ms,
             username: item.username,
+            uid: item.uid,
             groups: item.groups,
+            extra: item.extra,
             verb: item.verb,
             resource_request: item.resource_request,
             api_group: item.api_group,
@@ -519,7 +551,9 @@ impl AuditSink {
         };
         self.record_completion(AuditCompletion {
             username: attrs.identity.username.clone(),
+            uid: attrs.identity.uid.clone(),
             groups: attrs.identity.groups.clone(),
+            extra: attrs.identity.extra.clone(),
             verb: attrs.verb.to_owned(),
             resource_request: attrs.resource_request,
             api_group: attrs.api_group.to_owned(),
@@ -592,6 +626,20 @@ fn map_verb(verb: &str) -> ApiVerb {
 impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
         let decision = self.inner.authorize(attrs);
+        if !capture_authz_if_scoped(attrs, &decision) {
+            self.sink.record_authz(attrs, &decision);
+        }
+        decision
+    }
+
+    fn authorize_raw_subresource(
+        &self,
+        attrs: &AuthzAttributes<'_>,
+        subresource_bytes: &[u8],
+    ) -> Decision {
+        let decision = self
+            .inner
+            .authorize_raw_subresource(attrs, subresource_bytes);
         if !capture_authz_if_scoped(attrs, &decision) {
             self.sink.record_authz(attrs, &decision);
         }
@@ -704,7 +752,12 @@ impl AuditingLoopback {
         let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation
         {
             Some(imp) => (
-                Some((imp.caller.username, imp.caller.groups)),
+                Some((
+                    imp.caller.username,
+                    imp.caller.uid,
+                    imp.caller.groups,
+                    imp.caller.extra,
+                )),
                 Some(imp.impersonated),
                 imp.constraint.to_owned(),
             ),
@@ -712,7 +765,21 @@ impl AuditingLoopback {
         };
         match captured.authz {
             Some(c) => {
-                let (username, groups) = imp_caller.unwrap_or((c.username, c.groups));
+                // On Loopback, `ctx.identity` is always the authentic caller
+                // (preserving full UID and extras even if a constrained-mode
+                // check used a wrapped identity such as associated-node keys).
+                let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
+                    if c.username == ctx.identity.username {
+                        (
+                            ctx.identity.username.clone(),
+                            ctx.identity.uid.clone(),
+                            ctx.identity.groups.clone(),
+                            ctx.identity.extra.clone(),
+                        )
+                    } else {
+                        (c.username, c.uid, c.groups, c.extra)
+                    }
+                });
                 let reason = if !c.reason.is_empty() {
                     c.reason
                 } else {
@@ -720,7 +787,9 @@ impl AuditingLoopback {
                 };
                 AuditCompletion {
                     username,
+                    uid,
                     groups,
+                    extra,
                     verb: c.verb,
                     resource_request: c.resource_request,
                     api_group: c.api_group,
@@ -738,12 +807,19 @@ impl AuditingLoopback {
                 }
             }
             None => {
-                let (username, groups) = imp_caller.unwrap_or_else(|| {
-                    (ctx.identity.username.clone(), ctx.identity.groups.clone())
+                let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
+                    (
+                        ctx.identity.username.clone(),
+                        ctx.identity.uid.clone(),
+                        ctx.identity.groups.clone(),
+                        ctx.identity.extra.clone(),
+                    )
                 });
                 AuditCompletion {
                     username,
+                    uid,
                     groups,
+                    extra,
                     verb: verb.to_owned(),
                     resource_request: true,
                     api_group: api_group.to_owned(),

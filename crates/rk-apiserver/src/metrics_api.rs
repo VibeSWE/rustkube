@@ -214,6 +214,7 @@ where
 
     /// One `metrics.k8s.io/v1beta1` resource request (cold: boxed by the
     /// caller).
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn metrics_resource(
         &self,
         info: &RequestInfo<'_>,
@@ -230,12 +231,16 @@ where
         if !info.subresource.is_empty() || (!namespaced && !info.namespace.is_empty()) {
             return Err(ApiError::route_not_found());
         }
-        let raw_query = req.target.split_once('?').map_or("", |(_, q)| q);
-        let verb = if info.verb == Verb::Get && crate::rest::query_routes_watch(raw_query) {
-            Verb::Watch
-        } else {
-            info.verb
-        };
+        // Upstream `requestinfo.go:222-271`: named `GET` keeps verb `"get"`
+        // even with `?watch=true`, and collection `list` / `watch` forwards
+        // `fieldSelector` / `labelSelector` to the authorizer.
+        let verb = info.verb;
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -249,10 +254,22 @@ where
                 namespace: if namespaced { info.namespace } else { "" },
                 name: &info.name,
                 path: info.path,
-                field_selector: "",
-                label_selector: "",
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
+        if verb == Verb::Get {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if namespaced && matches!(info.namespace, "." | "..") {
+            let key = format!(
+                "/registry/{GROUP}/{}/{}/{}",
+                info.resource, info.namespace, info.name
+            );
+            ApiError::validate_storage_key(&key)?;
+        }
         let endpoint = match verb {
             Verb::Get => EndpointKind::Get,
             Verb::List => EndpointKind::List,

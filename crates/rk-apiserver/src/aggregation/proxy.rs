@@ -52,7 +52,7 @@ use hyper_util::rt::TokioIo;
 use rk_api_meta::Status;
 use rk_client_api::Identity;
 use rk_store_api::KvStore;
-use rk_wire::{RequestKind, UrlScratch, Verb};
+use rk_wire::{RequestKind, UrlScratch};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -290,6 +290,8 @@ pub struct RequestAttrs {
     pub resource_request: bool,
     /// API group.
     pub api_group: String,
+    /// API version (`""` for non-resource requests).
+    pub api_version: String,
     /// Namespace.
     pub namespace: String,
     /// Resource.
@@ -300,6 +302,12 @@ pub struct RequestAttrs {
     pub name: String,
     /// The decoded, validated request path.
     pub path: String,
+    /// Raw `fieldSelector` for selector-bearing verbs (`list`, `watch`,
+    /// `deletecollection` without verb-via-path prefix).
+    pub field_selector: String,
+    /// Raw `labelSelector` for selector-bearing verbs (`list`, `watch`,
+    /// `deletecollection` without verb-via-path prefix).
+    pub label_selector: String,
     /// A discovery document request (`/apis/<group>/<version>`).
     pub discovery: bool,
     /// Long-running (upstream `BasicLongRunningRequestCheck`: `watch` /
@@ -314,68 +322,53 @@ pub struct RequestAttrs {
 pub fn request_attrs(method: &str, path: &str, query: Option<&str>) -> RequestAttrs {
     let target = query.map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"));
     request_attrs_of(method, &target).unwrap_or_else(|_| RequestAttrs {
-        verb: method.to_ascii_lowercase(),
+        verb: rk_wire::non_resource_verb(method).into_owned(),
         path: path.to_owned(),
         ..RequestAttrs::default()
     })
 }
 
 /// [`request_attrs`] of a raw request target (`/path?query`), via the
-/// exact [`rk_wire::parse_request`] router of local requests. Query
-/// options the router cannot convert are the extension's to reject: the
-/// attributes then come from the path alone plus the lenient upstream
-/// `watch` routing (like [`crate::rest::apf_request_info`]). A path that
-/// does not route is a `400`.
+/// exact [`rk_wire::parse_request_allow_dots`] router +
+/// [`crate::auth::request_target_from_http_method`] derivation of local
+/// requests (upstream `requestinfo.go:127-274` + `filters/authorization.go:113-149`).
+/// Query options the router cannot convert are the extension's to reject; a
+/// path that does not route is a `400`.
 pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
     let m = rk_wire::Method::parse(method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = UrlScratch::new();
-    let mut path_only = false;
-    let info = match rk_wire::parse_request(m, no_frag, &mut scratch) {
+    let info = match rk_wire::parse_request_allow_dots(m, no_frag, &mut scratch) {
         Ok(i) => i,
         Err(_) => {
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();
-            path_only = true;
-            rk_wire::parse_request(m, raw_path, &mut scratch).map_err(|e| ApiError::wire(&e))?
+            rk_wire::parse_request_allow_dots(m, raw_path, &mut scratch)
+                .map_err(|e| ApiError::wire(&e))?
         }
     };
-    let mut verb = match info.verb {
-        Verb::Unknown => method.to_ascii_lowercase(),
-        v => v.as_str().to_owned(),
-    };
-    if path_only
-        && info.is_resource_request()
-        && info.subresource.is_empty()
-        && info.verb == Verb::List
-        && no_frag
-            .split_once('?')
-            .is_some_and(|(_, q)| crate::rest::query_routes_watch(q))
-    {
-        Verb::Watch.as_str().clone_into(&mut verb);
-    }
-    let resource_request = info.is_resource_request();
-    let long_running = matches!(verb.as_str(), "watch" | "proxy")
-        || (resource_request
+    let discovery = info.kind == RequestKind::Discovery && !info.api_version.is_empty();
+    let t = crate::auth::request_target_from_http_method(method, target);
+    let long_running = matches!(t.verb.as_str(), "watch" | "proxy")
+        || (t.resource_request
             && matches!(
-                info.subresource,
+                t.subresource.as_str(),
                 "attach" | "exec" | "proxy" | "log" | "portforward"
             ));
     Ok(RequestAttrs {
-        resource_request,
-        api_group: if resource_request {
-            info.api_group.to_owned()
-        } else {
-            String::new()
-        },
-        namespace: info.namespace.to_owned(),
-        resource: info.resource.to_owned(),
-        subresource: info.subresource.to_owned(),
-        name: info.name.as_ref().to_owned(),
-        path: info.path.to_owned(),
-        discovery: info.kind == RequestKind::Discovery && !info.api_version.is_empty(),
+        resource_request: t.resource_request,
+        api_group: t.api_group,
+        api_version: t.api_version,
+        namespace: t.namespace,
+        resource: t.resource,
+        subresource: t.subresource,
+        name: t.name,
+        path: t.path,
+        field_selector: t.field_selector,
+        label_selector: t.label_selector,
+        discovery,
         long_running,
-        verb,
+        verb: t.verb,
     })
 }
 
@@ -398,14 +391,14 @@ where
             verb: &attrs.verb,
             resource_request: attrs.resource_request,
             api_group: &attrs.api_group,
-            api_version: "",
+            api_version: &attrs.api_version,
             resource: &attrs.resource,
             subresource: &attrs.subresource,
             namespace: &attrs.namespace,
             name: &attrs.name,
             path: &attrs.path,
-            field_selector: "",
-            label_selector: "",
+            field_selector: &attrs.field_selector,
+            label_selector: &attrs.label_selector,
         },
     )
 }
@@ -720,14 +713,14 @@ mod tests {
                 verb: &attrs.verb,
                 resource_request: attrs.resource_request,
                 api_group: &attrs.api_group,
-                api_version: "",
+                api_version: &attrs.api_version,
                 resource: &attrs.resource,
                 subresource: &attrs.subresource,
                 namespace: &attrs.namespace,
                 name: &attrs.name,
                 path: &attrs.path,
-                field_selector: "",
-                label_selector: "",
+                field_selector: &attrs.field_selector,
+                label_selector: &attrs.label_selector,
             },
         );
         assert!(stale.is_ok(), "the snapshot must be stale for this test");
@@ -897,5 +890,51 @@ mod tests {
         );
         let a = request_attrs("GET", "/apis/g.io/v1/watch/namespaces/ns/x", None);
         assert_eq!(a.verb, "watch");
+    }
+
+    #[tokio::test]
+    async fn proxy_authorizer_receives_api_version_and_selectors() {
+        use std::sync::{Arc, Mutex};
+        type CapturedAttrs = (String, String, String, String);
+        struct Capture(Arc<Mutex<Vec<CapturedAttrs>>>);
+        impl crate::auth::Authorizer for Capture {
+            fn authorize(&self, a: &AuthzAttributes<'_>) -> crate::auth::Decision {
+                self.0.lock().unwrap().push((
+                    a.verb.to_owned(),
+                    a.api_version.to_owned(),
+                    a.label_selector.to_owned(),
+                    a.field_selector.to_owned(),
+                ));
+                if a.api_version == "v1alpha1" && a.label_selector == "app=web" {
+                    crate::auth::Decision::Allow
+                } else {
+                    crate::auth::Decision::Deny("missing version or selector".to_owned())
+                }
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pipe = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+            .with_authorizer(Capture(Arc::clone(&seen)));
+        let attrs = request_attrs_of(
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/flunders?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Df1",
+        )
+        .unwrap();
+        assert_eq!(attrs.api_version, "v1alpha1");
+        assert_eq!(attrs.label_selector, "app=web");
+        assert_eq!(attrs.field_selector, "metadata.name=f1");
+        authorize(&pipe, &Identity::new("alice"), &attrs)
+            .await
+            .expect("proxy authorizer must receive apiVersion and selectors");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            &[(
+                "list".to_owned(),
+                "v1alpha1".to_owned(),
+                "app=web".to_owned(),
+                "metadata.name=f1".to_owned(),
+            )]
+        );
     }
 }

@@ -626,9 +626,13 @@ impl CacheKeyBuilder {
         }
     }
 
-    fn add_str(&mut self, value: &str) -> &mut Self {
-        self.add_length_prefixed(|b| b.buf.extend_from_slice(value.as_bytes()));
+    fn add_bytes(&mut self, value: &[u8]) -> &mut Self {
+        self.add_length_prefixed(|b| b.buf.extend_from_slice(value));
         self
+    }
+
+    fn add_str(&mut self, value: &str) -> &mut Self {
+        self.add_bytes(value.as_bytes())
     }
 
     fn add_str_slice(&mut self, values: &[String]) -> &mut Self {
@@ -712,6 +716,17 @@ fn build_decision_cache_key(
         &wanted.groups,
         &wanted.extra,
     );
+    if !wanted.non_utf8_extra.is_empty() {
+        // Non-UTF-8 extra keys fail constrained validation and never cache,
+        // but include them in the key defensively so distinct byte sequences
+        // can never collide.
+        for (k, vs) in &wanted.non_utf8_extra {
+            b.add_bytes(k);
+            for v in vs {
+                b.add_str(v);
+            }
+        }
+    }
     b.add_user(
         &requestor.username,
         &requestor.uid,
@@ -862,8 +877,18 @@ pub struct ImpersonationRequest {
     pub uid: Option<String>,
     /// `Impersonate-Group`.
     pub groups: Vec<String>,
-    /// `Impersonate-Extra-<key>` (keys lower-cased and percent-decoded).
+    /// `Impersonate-Extra-<key>` (keys lower-cased and percent-decoded when valid UTF-8).
     pub extra: BTreeMap<String, Vec<String>>,
+    /// `Impersonate-Extra-<key>` entries whose valid percent-decoded bytes are
+    /// not valid UTF-8 (upstream `impersonation.go:204-210`). Kept separate so
+    /// raw bytes are never lossily substituted with U+FFFD before authorization.
+    pub non_utf8_extra: BTreeMap<Vec<u8>, Vec<String>>,
+    /// Tracks whether `Impersonate-User` has already been seen (including when
+    /// the first value was empty) so [`Self::add_header`] preserves an empty
+    /// first username just like upstream `http.Header.Get`
+    /// (`constrained_impersonation.go:126`).
+    #[doc(hidden)]
+    pub user_seen: bool,
 }
 
 impl ImpersonationRequest {
@@ -877,6 +902,7 @@ impl ImpersonationRequest {
             && self.uid.as_deref().is_none_or(str::is_empty)
             && self.groups.is_empty()
             && self.extra.is_empty()
+            && self.non_utf8_extra.is_empty()
     }
 
     /// From a Loopback impersonation identity (empty uid = absent).
@@ -887,6 +913,19 @@ impl ImpersonationRequest {
             uid: (!id.uid.is_empty()).then(|| id.uid.clone()),
             groups: id.groups.clone(),
             extra: id.extra.clone(),
+            non_utf8_extra: BTreeMap::new(),
+            user_seen: !id.username.is_empty(),
+        }
+    }
+
+    fn push_extra_suffix(&mut self, raw_suffix: &str, value: String) {
+        match unescape_extra_key_bytes(raw_suffix) {
+            Ok(key) => self.extra.entry(key).or_default().push(value),
+            Err(raw_bytes) => self
+                .non_utf8_extra
+                .entry(raw_bytes)
+                .or_default()
+                .push(value),
         }
     }
 
@@ -895,49 +934,80 @@ impl ImpersonationRequest {
     ///
     /// * Repeated singleton headers (`Impersonate-User`, `Impersonate-Uid`)
     ///   keep the **first** value (`http.Header.Get`), including when the first
-    ///   value is empty.
+    ///   value is empty, and ignore later values without validating them.
     /// * `Impersonate-Extra-<suffix>` lowercases the raw header suffix BEFORE
     ///   `url.PathUnescape` (`constrained_impersonation.go:153`,
     ///   `impersonation.go:204-210`), preserving the original lowered string
-    ///   whenever percent-decoding fails (no partial decoding).
-    /// * Non-UTF-8 `Impersonate-*` header values fail closed with `400 Bad
-    ///   Request`.
+    ///   whenever percent-decoding fails (no partial decoding) and preserving
+    ///   raw non-UTF-8 decoded bytes without lossy U+FFFD replacement.
+    /// * Non-UTF-8 active `Impersonate-*` header values fail closed with `400
+    ///   Bad Request`.
     pub fn from_http_headers(headers: &http::HeaderMap) -> ApiResult<Self> {
         let mut imp = Self::default();
-        let mut user_seen = false;
         let mut first_err: Option<ApiError> = None;
         for (name, value) in headers {
             let name = name.as_str();
             if !name.starts_with("impersonate-") {
                 continue;
             }
-            let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-                if first_err.is_none() {
-                    first_err = Some(ApiError::bad_request(format!(
-                        "invalid {name} header value"
-                    )));
-                }
-                continue;
-            };
             match name {
                 IMPERSONATE_USER => {
-                    if !user_seen {
-                        user_seen = true;
-                        v.clone_into(&mut imp.user);
+                    if imp.user_seen {
+                        // Upstream `http.Header.Get` reads only the first value
+                        // and ignores later duplicate singleton headers.
+                        continue;
+                    }
+                    imp.user_seen = true;
+                    match core::str::from_utf8(value.as_bytes()) {
+                        Ok(v) => v.clone_into(&mut imp.user),
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(ApiError::bad_request(format!(
+                                    "invalid {name} header value"
+                                )));
+                            }
+                        }
                     }
                 }
                 IMPERSONATE_UID => {
-                    if imp.uid.is_none() {
-                        imp.uid = Some(v.to_owned());
+                    if imp.uid.is_some() {
+                        // Upstream `http.Header.Get` ignores later duplicates.
+                        continue;
+                    }
+                    match core::str::from_utf8(value.as_bytes()) {
+                        Ok(v) => imp.uid = Some(v.to_owned()),
+                        Err(_) => {
+                            imp.uid = Some(String::new());
+                            if first_err.is_none() {
+                                first_err = Some(ApiError::bad_request(format!(
+                                    "invalid {name} header value"
+                                )));
+                            }
+                        }
                     }
                 }
-                IMPERSONATE_GROUP => imp.groups.push(v.to_owned()),
+                IMPERSONATE_GROUP => match core::str::from_utf8(value.as_bytes()) {
+                    Ok(v) => imp.groups.push(v.to_owned()),
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(ApiError::bad_request(format!(
+                                "invalid {name} header value"
+                            )));
+                        }
+                    }
+                },
                 _ => {
                     if let Some(key) = name.strip_prefix(IMPERSONATE_EXTRA_PREFIX) {
-                        imp.extra
-                            .entry(unescape_extra_key(key))
-                            .or_default()
-                            .push(v.to_owned());
+                        match core::str::from_utf8(value.as_bytes()) {
+                            Ok(v) => imp.push_extra_suffix(key, v.to_owned()),
+                            Err(_) => {
+                                if first_err.is_none() {
+                                    first_err = Some(ApiError::bad_request(format!(
+                                        "invalid {name} header value"
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -951,12 +1021,14 @@ impl ImpersonationRequest {
     /// Adds one header (`name` lower-cased). Returns `Ok(false)` for headers
     /// that are not impersonation headers. Matches upstream `http.Header.Get`
     /// (`constrained_impersonation.go:123-159`): the first value wins for
-    /// repeated `Impersonate-User` and `Impersonate-Uid`, and extra header
-    /// suffixes are lowercased before `url.PathUnescape`.
+    /// repeated `Impersonate-User` (including an empty first username) and
+    /// `Impersonate-Uid`, and extra header suffixes are lowercased before
+    /// `url.PathUnescape`.
     pub fn add_header(&mut self, name: &str, value: &str) -> ApiResult<bool> {
         match name {
             IMPERSONATE_USER => {
-                if self.user.is_empty() {
+                if !self.user_seen && self.user.is_empty() {
+                    self.user_seen = true;
                     value.clone_into(&mut self.user);
                 }
             }
@@ -970,10 +1042,7 @@ impl ImpersonationRequest {
                 let Some(key) = name.strip_prefix(IMPERSONATE_EXTRA_PREFIX) else {
                     return Ok(false);
                 };
-                self.extra
-                    .entry(unescape_extra_key(key))
-                    .or_default()
-                    .push(value.to_owned());
+                self.push_extra_suffix(key, value.to_owned());
             }
         }
         Ok(true)
@@ -986,9 +1055,11 @@ impl ImpersonationRequest {
 ///
 /// Lowercases the raw header suffix BEFORE `url.PathUnescape` so encoded
 /// uppercase bytes (e.g. `%41` → `'A'`) remain uppercase for `validateExtra`,
-/// and returns the entire original lowered suffix unchanged whenever any `%`
-/// escape is malformed (no partial decoding).
-fn unescape_extra_key(raw_suffix: &str) -> String {
+/// returns `Ok(lowered)` unchanged whenever any `%` escape is malformed (no
+/// partial decoding), and returns `Err(raw_bytes)` when a valid percent escape
+/// decodes to non-UTF-8 bytes so authorization never compares against a lossy
+/// U+FFFD replacement.
+fn unescape_extra_key_bytes(raw_suffix: &str) -> Result<String, Vec<u8>> {
     let lowered = raw_suffix.to_lowercase();
     let b = lowered.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1001,7 +1072,7 @@ fn unescape_extra_key(raw_suffix: &str) -> String {
                     .and_then(|d| u8::try_from(d).ok())
             };
             let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2)) else {
-                return lowered;
+                return Ok(lowered);
             };
             out.push((h << 4) | l);
             i += 3;
@@ -1010,7 +1081,7 @@ fn unescape_extra_key(raw_suffix: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8(out).map_err(std::string::FromUtf8Error::into_bytes)
 }
 
 /// Upstream `WithImpersonation` (legacy mode only): authorizes every requested
@@ -1104,12 +1175,18 @@ pub(crate) fn impersonate_constrained_with_cache_at(
 
 /// Classifies an HTTP / Loopback `(method, target)` pair into canonical
 /// authorizer request attributes matching upstream
-/// `staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go:191-271`
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go:127-274`
 /// and `staging/src/k8s.io/apiserver/pkg/endpoints/filters/authorization.go:113-149`.
 ///
-/// Used as the single source of truth by both KEP-5284 constrained
-/// impersonation (`impersonate-on:<mode>:<verb>`) and pre-body request
-/// authorization:
+/// Used as the single source of truth by KEP-5284 constrained impersonation
+/// (`impersonate-on:<mode>:<verb>`), pre-body request authorization,
+/// aggregation proxy authorization, and APF:
+/// * Non-resource requests use `strings.ToLower(raw_method)` (`requestinfo.go:132`).
+/// * Resource requests with unsupported methods (e.g. `OPTIONS`, `PROPFIND`)
+///   keep the router's empty verb `""` (`requestinfo.go:175,187`).
+/// * Dot segments (`%2e`, `%2e%2e`, `.`, `..`) in resource paths classify as
+///   resource requests (`requestinfo.go:191-219`), never falling back to
+///   non-resource classification.
 /// * Named `GET` requests keep verb `"get"` even when `?watch=` is present
 ///   (`requestinfo.go:222`).
 /// * Named `Namespace` requests (`/api/v1/namespaces/<name>[/status|/finalize]`)
@@ -1119,31 +1196,37 @@ pub(crate) fn impersonate_constrained_with_cache_at(
 ///   forwarded (`requestinfo.go:259-271`).
 #[must_use]
 pub fn request_target_from_http(method: rk_wire::Method, target: &str) -> ImpersonationTarget {
+    request_target_from_http_method(method.as_str(), target)
+}
+
+/// Like [`request_target_from_http`], preserving the original HTTP method token
+/// (e.g. `"PROPFIND"` -> `"propfind"` for non-resource requests, `""` for
+/// unsupported resource requests; upstream `requestinfo.go:132,175`).
+#[must_use]
+pub fn request_target_from_http_method(raw_method: &str, target: &str) -> ImpersonationTarget {
+    let method = rk_wire::Method::parse(raw_method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = rk_wire::UrlScratch::new();
     let mut path_only_fallback = false;
-    let parsed = match rk_wire::parse_request(method, no_frag, &mut scratch) {
+    let parsed = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
         Ok(info) => Some(info),
         Err(_) => {
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();
             path_only_fallback = true;
-            rk_wire::parse_request(method, raw_path, &mut scratch).ok()
+            rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch).ok()
         }
     };
     let Some(info) = parsed else {
         let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
         return ImpersonationTarget {
-            verb: http_method_verb(method).to_owned(),
+            verb: rk_wire::non_resource_verb(raw_method).into_owned(),
             resource_request: false,
             path: raw_path.to_owned(),
             ..ImpersonationTarget::default()
         };
     };
-    let mut verb = match info.verb {
-        rk_wire::Verb::Unknown => http_method_verb(method).to_owned(),
-        v => v.as_str().to_owned(),
-    };
+    let mut verb = info.authz_verb(raw_method).into_owned();
     if info.is_resource_request() {
         // Upstream `requestinfo.go:222-243`: ONLY nameless GETs rewrite to
         // `watch` / `list`; a named GET with `?watch=` stays `get`.
@@ -1270,18 +1353,6 @@ fn query_unescape(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn http_method_verb(method: rk_wire::Method) -> &'static str {
-    match method {
-        rk_wire::Method::Get | rk_wire::Method::Head => "get",
-        rk_wire::Method::Post => "post",
-        rk_wire::Method::Put => "put",
-        rk_wire::Method::Patch => "patch",
-        rk_wire::Method::Delete => "delete",
-        rk_wire::Method::Options => "options",
-        rk_wire::Method::Other => "other",
-    }
-}
-
 impl<S: KvStore> ApiPipeline<S> {
     /// Async KEP-5284 `WithConstrainedImpersonation` against this pipeline's
     /// authorizer, refreshing any dirty / in-flight RBAC state first and using
@@ -1293,8 +1364,22 @@ impl<S: KvStore> ApiPipeline<S> {
         method: rk_wire::Method,
         target: &str,
     ) -> ApiResult<ImpersonationOutcome> {
+        self.impersonate_for_request_with_method(caller, req, method.as_str(), target)
+            .await
+    }
+
+    /// Like [`Self::impersonate_for_request`], preserving the original raw HTTP
+    /// method token (e.g. `"PROPFIND"` -> `"propfind"` on non-resource paths,
+    /// `""` on unsupported resource methods; upstream `requestinfo.go:132,175`).
+    pub async fn impersonate_for_request_with_method(
+        &self,
+        caller: &Identity,
+        req: &ImpersonationRequest,
+        raw_method: &str,
+        target: &str,
+    ) -> ApiResult<ImpersonationOutcome> {
         self.ensure_rbac_fresh().await?;
-        let target_attrs = request_target_from_http(method, target);
+        let target_attrs = request_target_from_http_method(raw_method, target);
         let outcome = impersonate_constrained_with_cache(
             &*self.authz,
             caller,
@@ -1328,7 +1413,10 @@ fn validate_impersonation_preconditions(req: &ImpersonationRequest) -> ApiResult
 
 /// Upstream `onlyUsernameSet` (`mode.go:635-637`).
 fn only_username_set(req: &ImpersonationRequest) -> bool {
-    req.uid.as_deref().is_none_or(str::is_empty) && req.groups.is_empty() && req.extra.is_empty()
+    req.uid.as_deref().is_none_or(str::is_empty)
+        && req.groups.is_empty()
+        && req.extra.is_empty()
+        && req.non_utf8_extra.is_empty()
 }
 
 /// Upstream `isNodeUsername` (`mode.go:604-614`): `"system:node:<dns1123>"`.
@@ -1645,7 +1733,14 @@ fn authorize_mode_state(
         user_and_group_group,
         constrained,
     )?;
-    authorize_imp_extra(authz, caller, &req.extra, verb, constrained)?;
+    authorize_imp_extra(
+        authz,
+        caller,
+        &req.extra,
+        &req.non_utf8_extra,
+        verb,
+        constrained,
+    )?;
 
     // System group defaulting (`mode.go:370-374`).
     if req.user == ANONYMOUS {
@@ -1659,12 +1754,23 @@ fn authorize_mode_state(
         groups.push(ALL_AUTHENTICATED.to_owned());
     }
 
+    let mut extra = req.extra.clone();
+    // Only after raw-byte authorization succeeds, materialize any non-UTF-8
+    // extra keys into `Identity.extra` (matching upstream Go JSON marshaling
+    // which renders invalid UTF-8 bytes as U+FFFD on output).
+    for (raw_k, vs) in &req.non_utf8_extra {
+        extra
+            .entry(String::from_utf8_lossy(raw_k).into_owned())
+            .or_default()
+            .extend(vs.iter().cloned());
+    }
+
     Ok(ImpersonationOutcome {
         identity: Identity {
             username: req.user.clone(),
             uid: req.uid.clone().unwrap_or_default(),
             groups,
-            extra: req.extra.clone(),
+            extra,
         },
         constraint,
     })
@@ -1871,14 +1977,16 @@ fn authorize_imp_groups(
 /// Forbidden` `userextras` Status shape as upstream's `validateExtra`
 /// rejection in `mode.go:468-475`) before running upstream validation and
 /// `userextras` authorization for all other keys.
+#[allow(clippy::too_many_lines)]
 fn authorize_imp_extra(
     authz: &dyn Authorizer,
     caller: &Identity,
     extra: &BTreeMap<String, Vec<String>>,
+    non_utf8_extra: &BTreeMap<Vec<u8>, Vec<String>>,
     verb: &str,
     constrained: bool,
 ) -> ApiResult<()> {
-    if extra.is_empty() {
+    if extra.is_empty() && non_utf8_extra.is_empty() {
         return Ok(());
     }
     if let Some(key) = RESERVED_CLIENT_CERT_EXTRAS
@@ -1908,6 +2016,30 @@ fn authorize_imp_extra(
         ));
     }
     if constrained {
+        if let Some(raw_key) = non_utf8_extra.keys().next() {
+            let lossy = String::from_utf8_lossy(raw_key);
+            let attrs = AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group: AUTHENTICATION_GROUP,
+                api_version: "v1",
+                resource: "userextras",
+                subresource: "",
+                namespace: "",
+                name: "",
+                path: "",
+                field_selector: "",
+                label_selector: "",
+            };
+            return Err(forbidden(
+                &attrs,
+                &format!(
+                    "impersonating an invalid key in extra is not allowed: extra.key: Invalid \
+                     value: {lossy:?}: must be a domain-prefixed path (such as \"acme.io/foo\")"
+                ),
+            ));
+        }
         if let Err(msg) = validate_constrained_extra(extra) {
             let attrs = AuthzAttributes {
                 identity: caller,
@@ -1966,6 +2098,29 @@ fn authorize_imp_extra(
                         label_selector: "",
                     },
                 )?;
+            }
+        }
+        for (raw_k, vs) in non_utf8_extra {
+            let display_sub = String::from_utf8_lossy(raw_k);
+            for v in vs {
+                let attrs = AuthzAttributes {
+                    identity: caller,
+                    verb,
+                    resource_request: true,
+                    api_group: AUTHENTICATION_GROUP,
+                    api_version: "v1",
+                    resource: "userextras",
+                    subresource: &display_sub,
+                    namespace: "",
+                    name: v,
+                    path: "",
+                    field_selector: "",
+                    label_selector: "",
+                };
+                match authz.authorize_raw_subresource(&attrs, raw_k) {
+                    Decision::Allow => {}
+                    Decision::Deny(reason) => return Err(forbidden(&attrs, &reason)),
+                }
             }
         }
     }
@@ -2113,6 +2268,28 @@ pub trait Authorizer: Send + Sync {
     /// Decides one request.
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision;
 
+    /// Decides one resource request whose subresource contains raw bytes (e.g.
+    /// a legacy `Impersonate-Extra-*` key decoded from non-UTF-8 percent
+    /// escapes; upstream `impersonation.go:204-210`).
+    ///
+    /// Defaults to delegating to [`Self::authorize`] for valid UTF-8 and
+    /// failing closed for non-UTF-8 bytes so lossy U+FFFD replacement never
+    /// matches a UTF-8 grant.
+    fn authorize_raw_subresource(
+        &self,
+        attrs: &AuthzAttributes<'_>,
+        subresource_bytes: &[u8],
+    ) -> Decision {
+        if let Ok(sub) = core::str::from_utf8(subresource_bytes) {
+            let utf8_attrs = AuthzAttributes {
+                subresource: sub,
+                ..*attrs
+            };
+            return self.authorize(&utf8_attrs);
+        }
+        Decision::Deny(String::new())
+    }
+
     /// Cold-path authorization explanation used by access-review APIs
     /// (`SubjectAccessReview` / `SelfSubjectAccessReview` /
     /// `LocalSubjectAccessReview`). Defaults to delegating to [`Self::authorize`].
@@ -2144,6 +2321,14 @@ pub struct AlwaysAllow;
 
 impl Authorizer for AlwaysAllow {
     fn authorize(&self, _attrs: &AuthzAttributes<'_>) -> Decision {
+        Decision::Allow
+    }
+
+    fn authorize_raw_subresource(
+        &self,
+        _attrs: &AuthzAttributes<'_>,
+        _subresource_bytes: &[u8],
+    ) -> Decision {
         Decision::Allow
     }
 
@@ -3487,6 +3672,189 @@ mod tests {
             err2.message().contains("webhook failed: fallback denied"),
             "{}",
             err2.message()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn r4_p0_verbs_dot_paths_extra_bytes_and_p1_4_headers() {
+        // P0-1: non-resource keeps lowercased original method; unsupported resource method keeps "".
+        let propfind_ver = request_target_from_http_method("PROPFIND", "/version");
+        assert!(!propfind_ver.resource_request);
+        assert_eq!(propfind_ver.verb, "propfind");
+        assert_eq!(propfind_ver.path, "/version");
+
+        let head_ver = request_target_from_http_method("HEAD", "/version");
+        assert!(!head_ver.resource_request);
+        assert_eq!(head_ver.verb, "head");
+
+        let opt_pods = request_target_from_http_method("OPTIONS", "/api/v1/pods");
+        assert!(opt_pods.resource_request);
+        assert_eq!(opt_pods.verb, "");
+        assert_eq!(opt_pods.resource, "pods");
+
+        let propfind_pods = request_target_from_http_method("PROPFIND", "/api/v1/pods");
+        assert!(propfind_pods.resource_request);
+        assert_eq!(propfind_pods.verb, "");
+
+        // Constrained impersonation reports exact upstream verb on OPTIONS & PROPFIND.
+        let denied_opt = impersonate_constrained(
+            &DenyAll,
+            &Identity::new("proxy"),
+            &ImpersonationRequest {
+                user: "carol".into(),
+                ..ImpersonationRequest::default()
+            },
+            &opt_pods,
+        )
+        .unwrap_err();
+        assert_eq!(denied_opt.code(), 403);
+        assert!(
+            denied_opt
+                .message()
+                .contains("cannot impersonate-on:user-info: resource \"pods\""),
+            "expected empty resource verb in constrained denial: {}",
+            denied_opt.message()
+        );
+        let denied_pf = impersonate_constrained(
+            &DenyAll,
+            &Identity::new("proxy"),
+            &ImpersonationRequest {
+                user: "carol".into(),
+                ..ImpersonationRequest::default()
+            },
+            &propfind_ver,
+        )
+        .unwrap_err();
+        assert!(
+            denied_pf
+                .message()
+                .contains("cannot impersonate-on:user-info:propfind path \"/version\""),
+            "expected propfind verb in constrained denial: {}",
+            denied_pf.message()
+        );
+
+        // P0-2: dot names and dot namespaces stay resource requests (never fall back to non-resource).
+        let dot_name =
+            request_target_from_http_method("GET", "/api/v1/namespaces/default/configmaps/%2e%2e");
+        assert!(dot_name.resource_request);
+        assert_eq!(dot_name.verb, "get");
+        assert_eq!(dot_name.namespace, "default");
+        assert_eq!(dot_name.resource, "configmaps");
+        assert_eq!(dot_name.name, "..");
+        assert_eq!(dot_name.path, "/api/v1/namespaces/default/configmaps/..");
+
+        let dot_name_watch = request_target_from_http_method(
+            "GET",
+            "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+        );
+        assert!(dot_name_watch.resource_request);
+        assert_eq!(dot_name_watch.verb, "get");
+        assert_eq!(dot_name_watch.name, "..");
+
+        let dot_ns =
+            request_target_from_http_method("GET", "/api/v1/namespaces/%2e%2e/configmaps/c");
+        assert!(dot_ns.resource_request);
+        assert_eq!(dot_ns.verb, "get");
+        assert_eq!(dot_ns.namespace, "..");
+        assert_eq!(dot_ns.resource, "configmaps");
+        assert_eq!(dot_ns.name, "c");
+
+        // P0-3: non-UTF-8 percent escape in Impersonate-Extra-* key preserves raw bytes
+        // without U+FFFD collision before authorization.
+        let mut h_ff = http::HeaderMap::new();
+        h_ff.insert("impersonate-user", http::HeaderValue::from_static("bob"));
+        h_ff.insert(
+            "impersonate-extra-foo%ff",
+            http::HeaderValue::from_static("bar"),
+        );
+        let imp_ff = ImpersonationRequest::from_http_headers(&h_ff).unwrap();
+        assert!(imp_ff.extra.is_empty());
+        assert_eq!(
+            imp_ff.non_utf8_extra.get(b"foo\xff".as_slice()),
+            Some(&vec!["bar".to_owned()])
+        );
+
+        let mut h_fe = http::HeaderMap::new();
+        h_fe.insert("impersonate-user", http::HeaderValue::from_static("bob"));
+        h_fe.insert(
+            "impersonate-extra-foo%fe",
+            http::HeaderValue::from_static("bar"),
+        );
+        let imp_fe = ImpersonationRequest::from_http_headers(&h_fe).unwrap();
+        assert_ne!(imp_ff.non_utf8_extra, imp_fe.non_utf8_extra);
+
+        // Granting `userextras/foo\u{FFFD}` must DENY `foo%ff` and ALLOW `foo%ef%bf%bd`.
+        let utf8_fffd_only = FnAuthz(|a: &AuthzAttributes<'_>| {
+            if a.verb == "impersonate"
+                && ((a.resource == "users" && a.name == "bob")
+                    || (a.resource == "userextras" && a.subresource == "foo\u{FFFD}"))
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let ver_target = request_target_from_http_method("GET", "/version");
+        let e = impersonate_constrained(
+            &utf8_fffd_only,
+            &Identity::new("alice"),
+            &imp_ff,
+            &ver_target,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.code(),
+            403,
+            "foo%ff must not match U+FFFD grant: {}",
+            e.message()
+        );
+
+        let mut h_utf8_fffd = http::HeaderMap::new();
+        h_utf8_fffd.insert("impersonate-user", http::HeaderValue::from_static("bob"));
+        h_utf8_fffd.insert(
+            "impersonate-extra-foo%ef%bf%bd",
+            http::HeaderValue::from_static("bar"),
+        );
+        let imp_utf8_fffd = ImpersonationRequest::from_http_headers(&h_utf8_fffd).unwrap();
+        assert!(
+            impersonate_constrained(
+                &utf8_fffd_only,
+                &Identity::new("alice"),
+                &imp_utf8_fffd,
+                &ver_target
+            )
+            .is_ok()
+        );
+        // AlwaysAllow (wildcard) allows legacy `foo%ff`.
+        let ok =
+            impersonate_constrained(&AlwaysAllow, &Identity::new("admin"), &imp_ff, &ver_target)
+                .unwrap();
+        assert_eq!(ok.constraint, "");
+
+        // P1-4 remainder: ignored later Impersonate-User / Impersonate-Uid values are not
+        // validated (no 400 from non-UTF-8 second value), and `add_header` keeps an empty first user.
+        let mut h_dup = http::HeaderMap::new();
+        h_dup.append("impersonate-user", http::HeaderValue::from_static("alice"));
+        h_dup.append(
+            "impersonate-user",
+            http::HeaderValue::from_bytes(b"\xffbad").unwrap(),
+        );
+        h_dup.append("impersonate-uid", http::HeaderValue::from_static("uid-1"));
+        h_dup.append(
+            "impersonate-uid",
+            http::HeaderValue::from_bytes(b"\xfebad").unwrap(),
+        );
+        let imp_dup = ImpersonationRequest::from_http_headers(&h_dup).unwrap();
+        assert_eq!(imp_dup.user, "alice");
+        assert_eq!(imp_dup.uid.as_deref(), Some("uid-1"));
+
+        let mut inc = ImpersonationRequest::default();
+        assert!(inc.add_header("impersonate-user", "").unwrap());
+        assert!(inc.add_header("impersonate-user", "alice").unwrap());
+        assert_eq!(
+            inc.user, "",
+            "empty first Impersonate-User must not be overwritten"
         );
     }
 }

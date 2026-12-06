@@ -811,6 +811,12 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
     ) -> ApiResult<(KvEntry, K)> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
+        if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
+            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+        }
         let (_, entry) = self
             .fetch_entry::<K>(ns, name)
             .await
@@ -1022,9 +1028,18 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// POST (create).
-    pub async fn create<K: ApiKind>(
+    pub async fn create<K: ApiKind>(&self, ns: &str, obj: K, w: &WriteOpts<'_>) -> ApiResult<K> {
+        Box::pin(self.create_named::<K>(ns, "", obj, w)).await
+    }
+
+    /// Create triggered either by collection `POST` (`url_name = ""`) or by a
+    /// named `PATCH` server-side apply / `PUT` create-on-update
+    /// (`url_name = <URL object name>`, used for RBAC `escalate` checks per
+    /// upstream `pkg/registry/rbac/escalation_check.go:79`).
+    pub(crate) async fn create_named<K: ApiKind>(
         &self,
         ns: &str,
+        url_name: &str,
         mut obj: K,
         w: &WriteOpts<'_>,
     ) -> ApiResult<K> {
@@ -1056,7 +1071,7 @@ impl<S: KvStore> ApiPipeline<S> {
         // escalation/bind check), so a mutating webhook may rewrite `roleRef`
         // before escalation is checked on the resulting object.
         self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
-        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
+        self.check_rbac_write::<K>(ns, url_name, None, &obj, w.identity)
             .await?;
         let _alloc = if K::DEF.id == ResourceId::Services {
             Some(self.svc_alloc.lock().await)
@@ -1178,6 +1193,7 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<K>> {
         let ns = obj.meta().namespace.clone();
         let key = K::DEF.key(&ns, &obj.meta().name);
+        ApiError::validate_storage_key(&key)?;
         let name = obj.meta().name.clone();
         let legacy = K::DEF.legacy_key(&ns, &name);
         if dry_run {
@@ -1275,7 +1291,11 @@ impl<S: KvStore> ApiPipeline<S> {
         want: Option<Revision>,
         alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool)> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
         let key = K::DEF.key(ns, name);
+        ApiError::validate_storage_key(&key)?;
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
@@ -1289,7 +1309,9 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.authorize_create_on_update::<K>(ns, name, w.identity)
                         .await?;
                     drop(alloc);
-                    return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
+                    return Box::pin(self.create_named(ns, name, obj, w))
+                        .await
+                        .map(|o| (o, true));
                 }
                 return Err(ApiError::not_found(qr::<K>(), name).storage_race());
             };
@@ -1634,6 +1656,12 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
+        if let Some(err) = ApiError::invalid_name_param(name) {
+            return Err(err);
+        }
+        if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
+            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+        }
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
         for _ in 0..MAX_RETRIES {
@@ -1892,6 +1920,7 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_list_params(p)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
+        ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();

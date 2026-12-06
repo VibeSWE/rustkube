@@ -719,6 +719,7 @@ fn resp_header(resp: &Response<ResBody>, name: http::header::HeaderName) -> Stri
 }
 
 struct RequestMeta<'a> {
+    raw_method: &'a str,
     method: Method,
     head: bool,
     target: &'a str,
@@ -738,11 +739,9 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method = Method::parse(req.method().as_str());
-    let observed_method = shared
-        .observer
-        .is_some()
-        .then(|| req.method().as_str().to_owned());
+    let raw_method = req.method().as_str().to_owned();
+    let method = Method::parse(&raw_method);
+    let observed_method = shared.observer.is_some().then(|| raw_method.clone());
     let target = req
         .uri()
         .path_and_query()
@@ -785,6 +784,7 @@ where
         String::new()
     };
     let meta = RequestMeta {
+        raw_method: &raw_method,
         method,
         head,
         target: &target,
@@ -890,7 +890,12 @@ where
             } else {
                 match shared
                     .pipeline
-                    .impersonate_for_request(&caller, &imp, meta.method, meta.target)
+                    .impersonate_for_request_with_method(
+                        &caller,
+                        &imp,
+                        meta.raw_method,
+                        meta.target,
+                    )
                     .await
                 {
                     Ok(o) => o.identity,
@@ -970,7 +975,11 @@ where
         if_none_match: meta.if_none_match,
         accept_encoding: meta.accept_encoding,
     };
-    let resp = match shared.pipeline.handle(&rest).await {
+    let resp = match shared
+        .pipeline
+        .handle_with_method(meta.raw_method, &rest)
+        .await
+    {
         RestReply::Response(r) => {
             let mut resp = build(r, meta.head);
             permit.write_http_headers(resp.headers_mut());

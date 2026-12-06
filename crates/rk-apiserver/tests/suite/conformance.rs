@@ -689,9 +689,10 @@ fn rb3_invalid_role_ref_returns_422_and_missing_role_returns_404() {
         "{o}"
     );
 
-    // P2-2: non-privileged caller with unsupported `roleRef.kind` gets 500
+    // P2-1 / RB3: non-privileged caller with unsupported `roleRef.kind` gets 500
     // from upstream's rule resolver (`policybased/storage.go:82-98`,
-    // `validation/rule.go:239-258`), while admin got 422 above.
+    // `validation/rule.go:239-258`, `responsewriters/status.go:72`): bare
+    // message, empty reason, no details.
     let (code, o) = req_as(
         &a,
         &alice,
@@ -707,12 +708,251 @@ fn rb3_invalid_role_ref_returns_422_and_missing_role_returns_404() {
         JSON,
     );
     assert_eq!(code, 500, "{o}");
-    assert!(
-        o["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unsupported role reference kind: \"Foo\""),
+    assert_eq!(
+        o,
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": "unsupported role reference kind: \"Foo\"",
+            "code": 500,
+        }),
+        "RB3 500 body must match upstream responsewriters/status.go:72 verbatim: {o}"
+    );
+
+    // P1-2: RoleBinding with wrong `roleRef.apiGroup` and missing Role, from a
+    // caller without `bind`, resolves the Role by kind & name FIRST -> 404
+    // (policybased/storage.go:82, rule.go:240).
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-missing-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "missing"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(code, 404, "wrong apiGroup + missing Role must 404: {o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
+    assert_eq!(
+        o["message"], "rolebindings.rbac.authorization.k8s.io \"missing\" not found",
         "{o}"
+    );
+
+    // P1-2b: RoleBinding with wrong `roleRef.apiGroup` and an existing Role
+    // whose permissions alice does NOT hold must run coverage check -> 403
+    // (never skip coverage straight to 422).
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        ROLES,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "secret-reader"},
+            "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-uncovered-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "secret-reader"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(
+        code, 403,
+        "wrong apiGroup + uncovered existing Role must 403: {o}"
+    );
+    assert_eq!(o["reason"], "Forbidden", "{o}");
+
+    // P1-2c: Once the caller holds the referenced Role's rules, coverage passes
+    // and strategy validation rejects the wrong `apiGroup` with 422.
+    let (code, o) = req(
+        &a,
+        Method::Post,
+        ROLES,
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "empty-role"},
+            "rules": []
+        }),
+    );
+    assert_eq!(code, 201, "{o}");
+    let (code, o) = req_as(
+        &a,
+        &alice,
+        Method::Post,
+        RBS,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "wrong-group-covered-role"},
+            "roleRef": {"apiGroup": "wrong.example", "kind": "Role", "name": "empty-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "u"}]
+        }),
+        JSON,
+    );
+    assert_eq!(
+        code, 422,
+        "wrong apiGroup + covered Role must reach 422: {o}"
+    );
+    assert_eq!(o["reason"], "Invalid", "{o}");
+}
+
+/// P1-3: Server-side apply to a missing Role checks `escalate` with the URL
+/// name (`reporter`, upstream `escalation_check.go:79`), not collection-create
+/// scope (`""`), AND P0-2: dot names & dot namespaces authorize as resource
+/// requests before storage validation (`400 Name parameter invalid` / `500 invalid key`).
+#[test]
+fn r4_ssa_role_create_uses_url_name_and_dot_paths_authorize_as_resources() {
+    struct ScopedAuthz;
+    impl Authorizer for ScopedAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "system:admin" {
+                return Decision::Allow;
+            }
+            if a.identity.username == "ssa-escalator"
+                && a.resource_request
+                && a.api_group == "rbac.authorization.k8s.io"
+                && a.resource == "roles"
+                && a.namespace == "default"
+            {
+                let allowed = matches!(a.verb, "create" | "patch")
+                    || (a.verb == "escalate" && a.name == "reporter");
+                return if allowed {
+                    Decision::Allow
+                } else {
+                    Decision::Deny("not granted".to_owned())
+                };
+            }
+            if a.identity.username == "cm-reader"
+                && a.resource_request
+                && a.api_group.is_empty()
+                && a.resource == "configmaps"
+                && a.verb == "get"
+            {
+                return Decision::Allow;
+            }
+            Decision::Deny("denied".to_owned())
+        }
+    }
+
+    let a = api().with_authorizer(ScopedAuthz);
+    let _ = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces",
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "default"}}),
+    );
+
+    // P1-3: SSA create of missing Role `reporter` with rules outside caller's
+    // own coverage succeeds (201) via `escalate` scoped to name `reporter`.
+    let escalator = Identity::new("ssa-escalator");
+    let role_body = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "reporter"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+    });
+    let (code, o) = req_as(
+        &a,
+        &escalator,
+        Method::Patch,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/reporter?fieldManager=review",
+        &role_body,
+        "application/apply-patch+yaml",
+    );
+    assert_eq!(
+        code, 201,
+        "SSA create of missing Role must check escalate with URL name: {o}"
+    );
+
+    // Same SSA create for a different name `other` is denied (403).
+    let other_body = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "other"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+    });
+    let (code, o) = req_as(
+        &a,
+        &escalator,
+        Method::Patch,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/other?fieldManager=review",
+        &other_body,
+        "application/apply-patch+yaml",
+    );
+    assert_eq!(code, 403, "unscoped role name must still be denied: {o}");
+
+    // P0-2: resource-only `get configmaps` reader (NO non-resource grant!)
+    // reaches 400 `Name parameter invalid` on `%2e%2e` (with and without `?watch=true`)
+    // and 500 `invalid key` on namespace `%2e%2e`.
+    let reader = Identity::new("cm-reader");
+    for path in [
+        "/api/v1/namespaces/default/configmaps/%2e%2e",
+        "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+    ] {
+        assert!(
+            block_on(a.authorize_request(Method::Get, path, &reader)).is_ok(),
+            "pre-body authz must classify {path} as resource get configmaps"
+        );
+        let (code, o) = req_as(&a, &reader, Method::Get, path, &Value::Null, JSON);
+        assert_eq!(code, 400, "{path}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{path}: {o}");
+        assert!(
+            o["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Name parameter invalid"),
+            "{path}: {o}"
+        );
+    }
+
+    let dot_ns_path = "/api/v1/namespaces/%2e%2e/configmaps/c";
+    assert!(
+        block_on(a.authorize_request(Method::Get, dot_ns_path, &reader)).is_ok(),
+        "pre-body authz must classify dot namespace as resource get configmaps"
+    );
+    let (code, o) = req_as(&a, &reader, Method::Get, dot_ns_path, &Value::Null, JSON);
+    assert_eq!(code, 500, "{dot_ns_path}: {o}");
+    assert!(
+        o["message"].as_str().unwrap_or("").contains("invalid key"),
+        "{dot_ns_path}: {o}"
+    );
+    assert!(o.get("reason").is_none() || o["reason"] == "", "{o}");
+    assert!(o.get("details").is_none(), "{o}");
+
+    // Unauthorized caller gets 403 resource Forbidden (not 400 / 500 / non-resource).
+    let nobody = Identity::new("nobody");
+    let e = block_on(a.authorize_request(
+        Method::Get,
+        "/api/v1/namespaces/default/configmaps/%2e%2e",
+        &nobody,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), 403);
+    assert!(
+        e.message().contains(
+            "cannot get resource \"configmaps\" in API group \"\" in the namespace \"default\""
+        ),
+        "{}",
+        e.message()
     );
 }
 

@@ -138,6 +138,12 @@ where
         {
             return Ok(None);
         }
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            info.verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -151,8 +157,8 @@ where
                 namespace: "",
                 name: "",
                 path: info.path,
-                field_selector: "",
-                label_selector: "",
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let rv = crate::pipeline::rv_string(self.store.current_revision());

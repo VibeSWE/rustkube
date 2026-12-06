@@ -2082,8 +2082,17 @@ impl ChainAuthorizerAdapter {
     /// Evaluates `attrs` directly (also usable by the HTTPS `/metrics` handler).
     #[must_use]
     pub fn evaluate(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        self.evaluate_inner(attrs, None)
+    }
+
+    fn evaluate_inner(
+        &self,
+        attrs: &AuthzAttributes<'_>,
+        raw_subresource: Option<&[u8]>,
+    ) -> ApiDecision {
         let (fs, ls) = Self::selector_attrs(attrs);
-        let full = Self::full_attrs(attrs, fs.as_ref(), ls.as_ref());
+        let mut full = Self::full_attrs(attrs, fs.as_ref(), ls.as_ref());
+        full.raw_subresource = raw_subresource;
         match self.chain.decide(&full) {
             RbacDecision::Allow => ApiDecision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
@@ -2102,6 +2111,14 @@ impl ChainAuthorizerAdapter {
 impl ApiserverAuthorizer for ChainAuthorizerAdapter {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
         self.evaluate(attrs)
+    }
+
+    fn authorize_raw_subresource(
+        &self,
+        attrs: &AuthzAttributes<'_>,
+        subresource_bytes: &[u8],
+    ) -> ApiDecision {
+        self.evaluate_inner(attrs, Some(subresource_bytes))
     }
 
     fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {

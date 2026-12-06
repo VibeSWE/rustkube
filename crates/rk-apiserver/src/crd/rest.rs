@@ -750,6 +750,17 @@ where
                 label_selector: &label_selector,
             },
         )?;
+        if !info.name.is_empty() && !matches!(verb, Verb::List | Verb::Watch) {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if c.crd.namespaced
+            && !ns.is_empty()
+            && (ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(&info.name))
+        {
+            ApiError::validate_storage_key(&c.key(ns, &info.name))?;
+        }
         let call = Call {
             info,
             req,
@@ -981,7 +992,8 @@ where
     }
 
     /// `create` permission for a server-side apply that would create
-    /// (checked on its own: `patch` alone never creates, dry run or not).
+    /// (checked on its own: `patch` alone never creates, dry run or not;
+    /// upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:214-225`).
     fn authorize_cr_create(
         &self,
         r: &CrRef,
@@ -996,7 +1008,7 @@ where
                 verb: "create",
                 resource_request: true,
                 api_group: &r.crd.group,
-                api_version: "",
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,

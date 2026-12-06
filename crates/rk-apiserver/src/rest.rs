@@ -680,7 +680,7 @@ pub(crate) fn observed_dry_run(
     body: &[u8],
 ) -> bool {
     let mut scratch = UrlScratch::new();
-    let Ok(info) = rk_wire::parse_request(method, target, &mut scratch) else {
+    let Ok(info) = rk_wire::parse_request_allow_dots(method, target, &mut scratch) else {
         return false;
     };
     if method == Method::Delete && !body.is_empty() {
@@ -968,70 +968,23 @@ pub(crate) fn query_routes_watch(raw: &str) -> bool {
 /// `requestinfo.go:191-271`.
 pub(crate) fn apf_request_info(
     raw_method: &str,
-    method: Method,
+    _method: Method,
     target: &str,
-    uri: &http::Uri,
+    _uri: &http::Uri,
     identity: &Identity,
 ) -> rk_apf::RequestInfo {
-    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-    let mut scratch = UrlScratch::new();
-    let mut path_only_fallback = false;
-    let parsed = match rk_wire::parse_request(method, target, &mut scratch) {
-        Ok(info) => Some(info),
-        Err(_) => {
-            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-            scratch.reset();
-            path_only_fallback = true;
-            rk_wire::parse_request(method, raw_path, &mut scratch).ok()
-        }
-    };
-
-    let Some(info) = parsed else {
-        return rk_apf::RequestInfo::from_http_parts(raw_method, uri, identity);
-    };
-
-    let mut verb = match info.verb {
-        Verb::Unknown => raw_method.to_ascii_lowercase(),
-        v => v.as_str().to_owned(),
-    };
-    if path_only_fallback
-        && info.is_resource_request()
-        && info.subresource.is_empty()
-        && info.name.is_empty()
-        && matches!(info.verb, Verb::Get | Verb::List)
-        && no_frag
-            .split_once('?')
-            .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
-    {
-        verb = Verb::Watch.as_str().to_owned();
-    }
-
-    if info.is_resource_request() {
-        return rk_apf::RequestInfo {
-            user: identity.username.clone(),
-            groups: identity.groups.clone(),
-            verb,
-            api_group: info.api_group.to_owned(),
-            resource: info.resource.to_owned(),
-            subresource: info.subresource.to_owned(),
-            namespace: info.namespace.to_owned(),
-            name: info.name.as_ref().to_owned(),
-            is_resource_request: true,
-            path: info.path.to_owned(),
-        };
-    }
-
+    let t = crate::auth::request_target_from_http_method(raw_method, target);
     rk_apf::RequestInfo {
         user: identity.username.clone(),
         groups: identity.groups.clone(),
-        verb,
-        api_group: String::new(),
-        resource: String::new(),
-        subresource: String::new(),
-        namespace: String::new(),
-        name: String::new(),
-        is_resource_request: false,
-        path: info.path.to_owned(),
+        verb: t.verb,
+        api_group: t.api_group,
+        resource: t.resource,
+        subresource: t.subresource,
+        namespace: t.namespace,
+        name: t.name,
+        is_resource_request: t.resource_request,
+        path: t.path,
     }
 }
 
@@ -1110,24 +1063,39 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
+        self.authorize_request_with_method(method.as_str(), target, identity)
+            .await
+    }
+
+    /// Like [`Self::authorize_request`], preserving the original raw HTTP
+    /// method token (e.g. `"PROPFIND"` -> `"propfind"` for non-resource paths,
+    /// `""` for unsupported resource methods; upstream `requestinfo.go:132,175`)
+    /// and classifying dot-segment paths as resource requests (`requestinfo.go:191-219`).
+    pub async fn authorize_request_with_method(
+        &self,
+        raw_method: &str,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreBodyDecision> {
         self.ensure_rbac_fresh().await?;
+        let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-        let info = match rk_wire::parse_request(method, target, &mut scratch) {
+        let info = match rk_wire::parse_request_allow_dots(method, target, &mut scratch) {
             Ok(info) => info,
             Err(e) => {
                 let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
                 scratch.reset();
-                match rk_wire::parse_request(method, raw_path, &mut scratch) {
+                match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
                     Ok(info) => info,
                     Err(_) => return Err(ApiError::wire(&e)),
                 }
             }
         };
         // Single source of truth with KEP-5284 constrained impersonation
-        // (`auth::request_target_from_http`, upstream `requestinfo.go:191-271`
+        // (`auth::request_target_from_http_method`, upstream `requestinfo.go:127-274`
         // + `filters/authorization.go:113-149`).
-        let req_target = crate::auth::request_target_from_http(method, target);
+        let req_target = crate::auth::request_target_from_http_method(raw_method, target);
         check(
             &*self.authz,
             &req_target.as_authz_attrs(identity, &req_target.verb),
@@ -1140,8 +1108,14 @@ where
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
+        self.handle_with_method(req.method.as_str(), req).await
+    }
+
+    /// Serves one request while preserving the original raw HTTP method token
+    /// for non-resource authorization (`requestinfo.go:132`).
+    pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
+        let res = match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
             Ok(info) => {
                 if let Some(st) = &self.crds {
                     // Two atomic loads on the hot path; the (boxed) reload
@@ -1154,11 +1128,13 @@ where
                     }
                 }
                 if self.hooks.active() {
-                    let (r, warnings) =
-                        Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
+                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
+                        self.dispatch(&info, raw_method, req),
+                    ))
+                    .await;
                     with_warnings(r, warnings)
                 } else {
-                    self.dispatch(&info, req).await
+                    self.dispatch(&info, raw_method, req).await
                 }
             }
             Err(e) => Err(ApiError::wire(&e)),
@@ -1175,6 +1151,7 @@ where
     async fn dispatch(
         &self,
         info: &RequestInfo<'_>,
+        raw_method: &str,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
@@ -1194,7 +1171,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.non_resource(info, req)
+                self.non_resource(info, raw_method, req)
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -1206,7 +1183,7 @@ where
                 if self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.discovery(info, req)
+                self.discovery(info, raw_method, req)
             }
             RequestKind::Resource => {
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
@@ -1223,12 +1200,18 @@ where
         }
     }
 
-    fn authorize_path(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<()> {
+    fn authorize_path(
+        &self,
+        info: &RequestInfo<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<()> {
+        let verb = info.authz_verb(raw_method);
         check(
             &*self.authz,
             &AuthzAttributes {
                 identity: req.identity,
-                verb: info.verb.as_str(),
+                verb: &verb,
                 resource_request: false,
                 api_group: "",
                 api_version: "",
@@ -1243,8 +1226,13 @@ where
         )
     }
 
-    fn non_resource(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
-        self.authorize_path(info, req)?;
+    fn non_resource(
+        &self,
+        info: &RequestInfo<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
+        self.authorize_path(info, raw_method, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
                 if let Some(r) = read_only(info, req) {
@@ -1276,8 +1264,13 @@ where
 
     /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over
     /// the current catalog snapshot; every response varies on `Accept`.
-    fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
-        self.authorize_path(info, req)?;
+    fn discovery(
+        &self,
+        info: &RequestInfo<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
+        self.authorize_path(info, raw_method, req)?;
         if let Some(r) = read_only(info, req) {
             return Ok(r);
         }
@@ -1956,7 +1949,7 @@ where
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
             let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
-            return match self.create::<K>(ns, new, w).await {
+            return match self.create_named::<K>(ns, c.name(), new, w).await {
                 Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
                 Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
                 Err(e) => Err(e),
