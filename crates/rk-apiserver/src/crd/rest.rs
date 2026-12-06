@@ -632,19 +632,22 @@ fn scale_path_segments(spec_replicas_path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Per-version `(apiVersion, specReplicasPath segments)` map across every CRD
-/// version that declares `subresources.scale`
-/// (`apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`).
-fn cr_scale_version_paths(r: &CrRef) -> Vec<(String, Vec<&str>)> {
+/// Per-version `(apiVersion, Option<specReplicasPath segments>)` map across
+/// every declared CRD version (`Some(path)` when `subresources.scale` is
+/// enabled, `None` when disabled; retired/undeclared versions are absent so
+/// `scalehandler.go:112-125` drops retired entries and preserves declared
+/// non-scale entries), per `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708-725`.
+fn cr_scale_version_paths(r: &CrRef) -> Vec<(String, Option<Vec<&str>>)> {
     r.crd
         .versions
         .iter()
-        .filter_map(|v| {
-            let scale = v.scale.as_ref()?;
-            Some((
+        .map(|v| {
+            (
                 r.crd.api_version(&v.name),
-                scale_path_segments(&scale.spec_replicas_path),
-            ))
+                v.scale
+                    .as_ref()
+                    .map(|scale| scale_path_segments(&scale.spec_replicas_path)),
+            )
         })
         .collect()
 }
@@ -2112,9 +2115,9 @@ where
         // replicas stay untracked, and new entries sort without a timestamp.
         let segs = scale_path_segments(&paths.spec_replicas_path);
         let version_paths_owned = cr_scale_version_paths(r);
-        let version_paths: Vec<(&str, &[&str])> = version_paths_owned
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
             .iter()
-            .map(|(v, p)| (v.as_str(), p.as_slice()))
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let mut new_scale = old.clone();
@@ -2163,9 +2166,9 @@ where
         };
         let segs = scale_path_segments(&paths.spec_replicas_path);
         let version_paths_owned = cr_scale_version_paths(r);
-        let version_paths: Vec<(&str, &[&str])> = version_paths_owned
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
             .iter()
-            .map(|(v, p)| (v.as_str(), p.as_slice()))
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let name = c.name();
@@ -2187,7 +2190,7 @@ where
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
             live.metadata.managed_fields.clear();
-            let out = crate::ssa::apply_scale_at(
+            let out = crate::ssa::apply_cr_scale(
                 &api_version,
                 &meta.managed_fields,
                 &live,
@@ -2393,11 +2396,12 @@ where
                 )
                 .await
             {
-                // Upstream `registry/generic/registry/store.go:1431`
-                // (`DeleteCollection`): return each item as originally listed
-                // (snapshot RV <= list RV), not re-stamped with the delete RV.
+                // Upstream `registry/generic/registry/store.go:1353,1431`
+                // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
+                // delete) and return every originally listed item (snapshot RV
+                // <= list RV).
                 Ok(_) => out.push(it),
-                Err(e) if e.code() == 404 => {}
+                Err(e) if e.code() == 404 => out.push(it),
                 Err(e) => return Err(e),
             }
         }

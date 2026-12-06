@@ -1896,12 +1896,12 @@ impl<S: KvStore> ApiPipeline<S> {
         for item in items {
             let (ins, name) = (item.meta().namespace.clone(), item.meta().name.clone());
             match Box::pin(self.delete::<K>(&ins, &name, opts, w)).await {
-                // Upstream `registry/generic/registry/store.go:1431`
-                // (`DeleteCollection`): return items as originally listed
-                // (snapshot RV <= list RV), keeping delete-revision stamping
-                // for named DELETE only.
+                // Upstream `registry/generic/registry/store.go:1353,1431`
+                // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
+                // delete) and return every originally listed item (snapshot RV
+                // <= list RV), keeping delete-revision stamping for named DELETE.
                 Ok(_) => out.push(item),
-                Err(e) if e.code() == 404 => {}
+                Err(e) if e.code() == 404 => out.push(item),
                 Err(e) => return Err(e),
             }
         }

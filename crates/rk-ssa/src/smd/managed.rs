@@ -1274,16 +1274,21 @@ fn path_of(names: &[&str]) -> Vec<PathElement> {
     names.iter().map(|n| PathElement::field(n)).collect()
 }
 
-/// `(manager, operation, subresource)`: the identity a manager keeps across
-/// the parent / `Scale` mapping (the `Update` apiVersion differs).
+/// `(manager, operation, subresource, update_api_version)`: upstream
+/// `BuildManagerIdentifier` (`apimachinery/pkg/util/managedfields/internal/managedfields.go:146-150`)
+/// omits `apiVersion` for `Apply` managers (stable across versions) and
+/// includes `apiVersion` for `Update` managers (so a `/scale` Update entry in
+/// `Scale` space carries `autoscaling/v1` and never collides with a parent
+/// version's Update entry, remapping `hpa` to the request version at
+/// `scalehandler.go:127-159`).
 #[derive(Clone, Copy, Debug, Eq)]
-struct ScaleKey<'a>(&'a str, &'a str, &'a str);
+struct ScaleKey<'a>(&'a str, &'a str, &'a str, &'a str);
 
 impl PartialEq for ScaleKey<'_> {
     fn eq(&self, other: &Self) -> bool {
         #[cfg(test)]
         SCALE_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
-        (self.0, self.1, self.2) == (other.0, other.1, other.2)
+        (self.0, self.1, self.2, self.3) == (other.0, other.1, other.2, other.3)
     }
 }
 
@@ -1299,7 +1304,7 @@ impl Ord for ScaleKey<'_> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         #[cfg(test)]
         SCALE_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
-        (self.0, self.1, self.2).cmp(&(other.0, other.1, other.2))
+        (self.0, self.1, self.2, self.3).cmp(&(other.0, other.1, other.2, other.3))
     }
 }
 
@@ -1310,7 +1315,12 @@ impl PartialOrd for ScaleKey<'_> {
 }
 
 fn scale_key(id: &ManagerId) -> ScaleKey<'_> {
-    ScaleKey(&id.manager, &id.operation, &id.subresource)
+    let ver = if id.operation == OPERATION_APPLY {
+        ""
+    } else {
+        &id.api_version
+    };
+    ScaleKey(&id.manager, &id.operation, &id.subresource, ver)
 }
 
 /// `ScaleHandler.ToSubresource`: the parent's managers that own the
@@ -1322,31 +1332,30 @@ pub fn scale_to_subresource(
     parent_api_version: &str,
     replicas: &[&str],
 ) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
-    scale_to_subresource_versions(parent, &[(parent_api_version, replicas)])
+    scale_to_subresource_versions(parent, &[(parent_api_version, Some(replicas))])
 }
 
-/// `ScaleHandler.ToSubresource` across every parent API version that declares
-/// a `/scale` subresource
+/// `ScaleHandler.ToSubresource` across every declared parent API version
 /// (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:62-90`,
 /// `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`):
-/// each parent manager whose `apiVersion` appears in `parent_paths` and owns
-/// that version's replicas path becomes a `Scale` manager owning
+/// each parent manager whose `apiVersion` appears in `parent_paths` with a
+/// `Some(replicas)` path and owns that path becomes a `Scale` manager owning
 /// `.spec.replicas` (same identity and time); every other entry is dropped.
 pub fn scale_to_subresource_versions(
     parent: &[ManagedFieldsEntry],
-    parent_paths: &[(&str, &[&str])],
+    parent_paths: &[(&str, Option<&[&str]>)],
 ) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
     let pm =
         decode(parent).map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
-    let mut version_paths: BTreeMap<&str, Vec<PathElement>> = BTreeMap::new();
+    let mut version_paths: BTreeMap<&str, Option<Vec<PathElement>>> = BTreeMap::new();
     for &(ver, segs) in parent_paths {
-        version_paths.insert(ver, path_of(segs));
+        version_paths.insert(ver, segs.map(path_of));
     }
     let mut scale_set = FieldSet::new();
     scale_set.insert(&path_of(&SCALE_REPLICAS));
     let mut out = Managed::new();
     for (id, o) in &pm {
-        let Some(path) = version_paths.get(o.api_version.as_str()) else {
+        let Some(Some(path)) = version_paths.get(o.api_version.as_str()) else {
             continue;
         };
         if !o.set.has(path) {
@@ -1394,22 +1403,28 @@ pub fn scale_from_subresource(
         scale,
         parent_api_version,
         replicas,
-        &[(parent_api_version, replicas)],
+        &[(parent_api_version, Some(replicas))],
     )
 }
 
-/// `ScaleHandler.ToParent` across every parent API version that declares a
-/// `/scale` subresource (`scalehandler.go:94-162`,
-/// `customresource_handler.go:708`): displaced owners lose their own
-/// version's replicas path from `parent_paths`, retained owners keep their
-/// existing versioned entry without duplication, and newly added `Scale`
-/// replicas owners are recorded under `parent_api_version` at `replicas`.
+/// `ScaleHandler.ToParent` across every declared parent API version
+/// (`scalehandler.go:94-162`, `customresource_handler.go:708`,
+/// `managedfields.go:146-150`):
+///
+/// * Parent entries whose `apiVersion` is NOT in `parent_paths` (retired /
+///   undeclared CRD versions) are dropped (`scalehandler.go:113-116`).
+/// * Parent entries whose `apiVersion` is in `parent_paths` with `None`
+///   (`/scale` disabled on that version) are kept as-is (`scalehandler.go:121`).
+/// * Displaced owners (including `Update` managers whose parent `apiVersion`
+///   differs from `autoscaling/v1`) lose their own version's replicas path,
+///   and newly recorded `Scale` replicas owners are written under
+///   `parent_api_version` at `replicas`.
 pub fn scale_from_subresource_versions(
     parent: &[ManagedFieldsEntry],
     scale: &[ManagedFieldsEntry],
     parent_api_version: &str,
     replicas: &[&str],
-    parent_paths: &[(&str, &[&str])],
+    parent_paths: &[(&str, Option<&[&str]>)],
 ) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
     struct ParentScaleInfo {
         time: Option<Time>,
@@ -1424,20 +1439,28 @@ pub fn scale_from_subresource_versions(
     let scale_path = path_of(&SCALE_REPLICAS);
     let mut req_replicas_set = FieldSet::new();
     req_replicas_set.insert(&req_path);
-    let mut version_paths: BTreeMap<&str, (Vec<PathElement>, FieldSet)> = BTreeMap::new();
+    let mut version_paths: BTreeMap<&str, Option<(Vec<PathElement>, FieldSet)>> = BTreeMap::new();
     for &(ver, segs) in parent_paths {
-        let p = path_of(segs);
-        let mut s = FieldSet::new();
-        s.insert(&p);
-        version_paths.insert(ver, (p, s));
+        let entry = segs.map(|segs| {
+            let p = path_of(segs);
+            let mut s = FieldSet::new();
+            s.insert(&p);
+            (p, s)
+        });
+        version_paths.insert(ver, entry);
     }
     version_paths
         .entry(parent_api_version)
-        .or_insert_with(|| (req_path.clone(), req_replicas_set.clone()));
+        .or_insert_with(|| Some((req_path.clone(), req_replicas_set.clone())));
     let scale_present: BTreeSet<ScaleKey<'_>> = sm.keys().map(scale_key).collect();
     let mut parent_info: BTreeMap<ScaleKey<'_>, ParentScaleInfo> = BTreeMap::new();
     let mut out = Managed::new();
     for (id, o) in &pm {
+        let Some(ver_entry) = version_paths.get(o.api_version.as_str()) else {
+            // Upstream `scalehandler.go:113-116`: drop parent entries whose
+            // `apiVersion` is no longer declared by the CRD / resource.
+            continue;
+        };
         let key = scale_key(id);
         let is_req_ver = o.api_version == parent_api_version;
         let info = parent_info.entry(key).or_insert(ParentScaleInfo {
@@ -1448,7 +1471,7 @@ pub fn scale_from_subresource_versions(
             info.time = o.time;
         }
         let mut o = o.clone();
-        if let Some((ver_path, ver_set)) = version_paths.get(o.api_version.as_str()) {
+        if let Some((ver_path, ver_set)) = ver_entry {
             if o.set.has(ver_path) {
                 if !scale_present.contains(&key) {
                     o.set = o.set.difference(ver_set);

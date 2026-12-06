@@ -999,14 +999,17 @@ fn pa7_multiversion_cr_scale_transfers_ownership_across_versions() {
     );
 
     // 2. SSA apply on `/v1/.../scale` against a v1beta1 replicas owner:
-    //    unforced conflicts (409), forced transfers ownership to `ssa-hpa`.
+    //    unforced conflicts (409); forced fails 500 before storage like
+    //    upstream (`structuredmerge.go:166-174` + `conversion/converter.go:195`),
+    //    leaving replicas and managedFields untouched.
     let r = apply(
         &api,
         &format!("{v1beta1}/w2?fieldManager=v1beta1-applier"),
         "apiVersion: example.io/v1beta1\nkind: Widget\nmetadata:\n  name: w2\nspec:\n  color: green\n  replicas: 1\n",
     );
     assert_eq!(r.code, 201, "v1beta1 apply w2: {}", r.body);
-    let scale_yaml = "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 4\n";
+    let scale_yaml =
+        "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w2\nspec:\n  replicas: 4\n";
     let conflict = apply(
         &api,
         &format!("{v1}/w2/scale?fieldManager=ssa-hpa"),
@@ -1022,32 +1025,63 @@ fn pa7_multiversion_cr_scale_transfers_ownership_across_versions() {
         &format!("{v1}/w2/scale?fieldManager=ssa-hpa&force=true"),
         scale_yaml,
     );
-    assert_eq!(forced.code, 200, "forced v1 /scale apply: {}", forced.body);
+    assert_eq!(forced.code, 500, "forced v1 /scale apply: {}", forced.body);
+    assert_eq!(forced.body["status"], "Failure", "{}", forced.body);
+    assert!(
+        forced.body.get("reason").is_none() || forced.body["reason"] == "",
+        "untyped Go 500 must omit reason: {}",
+        forced.body
+    );
+    assert_eq!(
+        forced.body["message"],
+        "failed to convert new object (/w2; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
+        "{}",
+        forced.body
+    );
     let r = send(&api, Method::Get, &format!("{v1}/w2"), b"", "");
     assert_eq!(r.code, 200);
+    assert_eq!(
+        r.body["spec"]["replicas"], 1,
+        "failed CR /scale SSA must not write replicas: {}",
+        r.body
+    );
     let mf = managed(&r.body);
-    let ssa_hpa = mf
-        .iter()
-        .find(|e| e["manager"] == "ssa-hpa" && e["operation"] == "Apply")
-        .unwrap_or_else(|| panic!("ssa-hpa missing after forced scale apply: {mf:?}"));
-    assert_eq!(ssa_hpa["apiVersion"], "example.io/v1", "{ssa_hpa}");
-    assert_eq!(ssa_hpa["subresource"], "scale", "{ssa_hpa}");
+    assert!(
+        mf.iter().all(|e| e["manager"] != "ssa-hpa"),
+        "failed CR /scale SSA must not record ssa-hpa: {mf:?}"
+    );
     let applier2 = mf
         .iter()
         .find(|e| e["manager"] == "v1beta1-applier")
         .unwrap_or_else(|| panic!("v1beta1-applier missing: {mf:?}"));
     assert!(
-        applier2["fieldsV1"]["f:spec"].get("f:replicas").is_none(),
-        "v1beta1-applier must have lost spec.replicas after forced apply: {applier2}"
+        applier2["fieldsV1"]["f:spec"].get("f:replicas").is_some(),
+        "v1beta1-applier must retain spec.replicas after 500: {applier2}"
     );
 
-    // 3. Unowned `spec.replicas` created via v1beta1 stays untracked on v1 `/scale`.
+    // 3. Unowned `spec.replicas` created via v1beta1 stays untracked on v1
+    //    merge-patch `/scale`, and fails 500 on SSA `/scale` without writing.
     let r = apply(
         &api,
         &format!("{v1beta1}/w3?fieldManager=v1beta1-applier"),
         "apiVersion: example.io/v1beta1\nkind: Widget\nmetadata:\n  name: w3\nspec:\n  color: blue\n",
     );
     assert_eq!(r.code, 201, "v1beta1 apply w3: {}", r.body);
+    let unowned_ssa = apply(
+        &api,
+        &format!("{v1}/w3/scale?fieldManager=ssa-hpa"),
+        "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w3\nspec:\n  replicas: 9\n",
+    );
+    assert_eq!(unowned_ssa.code, 500, "{}", unowned_ssa.body);
+    assert_eq!(
+        unowned_ssa.body["message"],
+        "failed to create manager for existing fields: failed to convert live object (/; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
+        "{}",
+        unowned_ssa.body
+    );
+    let r = send(&api, Method::Get, &format!("{v1}/w3"), b"", "");
+    assert!(r.body["spec"].get("replicas").is_none(), "{}", r.body);
+
     let r = send(
         &api,
         Method::Patch,
@@ -1061,5 +1095,211 @@ fn pa7_multiversion_cr_scale_transfers_ownership_across_versions() {
     assert!(
         mf.iter().all(|e| e["manager"] != "hpa"),
         "v1 /scale must not acquire unowned replicas: {mf:?}"
+    );
+
+    // 4. R5 P1-2 (`managedfields.go:146`, `scalehandler.go:127`):
+    //    `hpa` updates through `v1beta1 /scale`, then through `v1 /scale` —
+    //    `Update` manager identity includes `apiVersion`, so `hpa` is remapped
+    //    to `hpa:Update:example.io/v1:scale` (and even a no-op back to v1beta1
+    //    remaps to `example.io/v1beta1`).
+    let r = send(
+        &api,
+        Method::Post,
+        &format!("{v1}?fieldManager=creator"),
+        &serde_json::to_vec(&json!({
+            "apiVersion": "example.io/v1",
+            "kind": "Widget",
+            "metadata": {"name": "w4"},
+            "spec": {"color": "yellow", "replicas": 1}
+        }))
+        .unwrap(),
+        "application/json",
+    );
+    assert_eq!(r.code, 201, "create w4: {}", r.body);
+    let r = send(
+        &api,
+        Method::Patch,
+        &format!("{v1beta1}/w4/scale?fieldManager=hpa"),
+        br#"{"spec":{"replicas":2}}"#,
+        "application/merge-patch+json",
+    );
+    assert_eq!(r.code, 200, "v1beta1 scale: {}", r.body);
+    let r = send(
+        &api,
+        Method::Patch,
+        &format!("{v1}/w4/scale?fieldManager=hpa"),
+        br#"{"spec":{"replicas":3}}"#,
+        "application/merge-patch+json",
+    );
+    assert_eq!(r.code, 200, "v1 scale: {}", r.body);
+    let r = send(&api, Method::Get, &format!("{v1}/w4"), b"", "");
+    let mf = managed(&r.body);
+    let hpas: Vec<&Value> = mf
+        .iter()
+        .filter(|e| e["manager"] == "hpa" && e["operation"] == "Update")
+        .collect();
+    assert_eq!(hpas.len(), 1, "expected single hpa entry: {mf:?}");
+    assert_eq!(
+        hpas[0]["apiVersion"], "example.io/v1",
+        "hpa must remap from v1beta1 to v1: {}",
+        hpas[0]
+    );
+    assert_eq!(hpas[0]["subresource"], "scale", "{}", hpas[0]);
+    assert!(hpas[0].get("time").is_none(), "{}", hpas[0]);
+}
+
+/// R5 P1-3 (`scalehandler.go:112`, `customresource_handler.go:708-725`):
+/// on a `/scale` write, `managedFields` entries for a declared CRD version
+/// whose `/scale` subresource is disabled are kept, while entries whose
+/// `apiVersion` is no longer declared by the CRD (retired) are dropped.
+#[test]
+fn pa7_cr_scale_keeps_declared_noscale_version_and_drops_retired_version() {
+    let api = crate::crd::api();
+    let schema = json!({
+        "openAPIV3Schema": {
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "color": {"type": "string"},
+                        "replicas": {"type": "integer"}
+                    }
+                },
+                "status": {
+                    "type": "object",
+                    "properties": {"replicas": {"type": "integer"}}
+                }
+            }
+        }
+    });
+    let crd_path = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "gadgets.example.io"},
+        "spec": {
+            "group": "example.io",
+            "scope": "Namespaced",
+            "names": {"plural": "gadgets", "singular": "gadget", "kind": "Gadget"},
+            "versions": [
+                {
+                    "name": "v1alpha1",
+                    "served": true,
+                    "storage": false,
+                    "schema": schema
+                },
+                {
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "subresources": {
+                        "scale": {
+                            "specReplicasPath": ".spec.replicas",
+                            "statusReplicasPath": ".status.replicas"
+                        }
+                    },
+                    "schema": schema
+                }
+            ]
+        }
+    });
+    let r = send(
+        &api,
+        Method::Post,
+        crd_path,
+        &serde_json::to_vec(&crd).unwrap(),
+        "application/json",
+    );
+    assert_eq!(r.code, 201, "create CRD: {}", r.body);
+
+    let v1alpha1 = "/apis/example.io/v1alpha1/namespaces/ns/gadgets";
+    let v1 = "/apis/example.io/v1/namespaces/ns/gadgets";
+
+    // Create via v1alpha1 (declared, no `/scale`), then claim replicas via v1.
+    let r = send(
+        &api,
+        Method::Post,
+        &format!("{v1alpha1}?fieldManager=alpha-mgr"),
+        &serde_json::to_vec(&json!({
+            "apiVersion": "example.io/v1alpha1",
+            "kind": "Gadget",
+            "metadata": {"name": "g1"},
+            "spec": {"color": "blue", "replicas": 1}
+        }))
+        .unwrap(),
+        "application/json",
+    );
+    assert_eq!(r.code, 201, "create g1 via v1alpha1: {}", r.body);
+    let r = apply(
+        &api,
+        &format!("{v1}/g1?fieldManager=v1-mgr&force=true"),
+        "apiVersion: example.io/v1\nkind: Gadget\nmetadata:\n  name: g1\nspec:\n  replicas: 2\n",
+    );
+    assert_eq!(r.code, 200, "v1 apply g1: {}", r.body);
+
+    // 1. While v1alpha1 is still declared (without `/scale`), a `/scale` write
+    //    keeps `alpha-mgr`'s v1alpha1 entry untouched.
+    let r = send(
+        &api,
+        Method::Patch,
+        &format!("{v1}/g1/scale?fieldManager=hpa"),
+        br#"{"spec":{"replicas":5}}"#,
+        "application/merge-patch+json",
+    );
+    assert_eq!(r.code, 200, "scale while v1alpha1 declared: {}", r.body);
+    let r = send(&api, Method::Get, &format!("{v1}/g1"), b"", "");
+    let mf = managed(&r.body);
+    assert!(
+        mf.iter()
+            .any(|e| e["manager"] == "alpha-mgr" && e["apiVersion"] == "example.io/v1alpha1"),
+        "declared non-scale version entry must be kept: {mf:?}"
+    );
+    assert!(
+        mf.iter()
+            .any(|e| e["manager"] == "hpa" && e["apiVersion"] == "example.io/v1"),
+        "hpa must own replicas: {mf:?}"
+    );
+
+    // 2. Retire v1alpha1 from the CRD; the next `/scale` write must drop the
+    //    retired `example.io/v1alpha1` entry (`scalehandler.go:112-116`).
+    let cur = send(
+        &api,
+        Method::Get,
+        &format!("{crd_path}/gadgets.example.io"),
+        b"",
+        "",
+    );
+    assert_eq!(cur.code, 200);
+    let mut updated_crd = cur.body;
+    let vers = updated_crd["spec"]["versions"].as_array_mut().unwrap();
+    vers.retain(|v| v["name"] != "v1alpha1");
+    let r = send(
+        &api,
+        Method::Put,
+        &format!("{crd_path}/gadgets.example.io"),
+        &serde_json::to_vec(&updated_crd).unwrap(),
+        "application/json",
+    );
+    assert_eq!(r.code, 200, "retire v1alpha1: {}", r.body);
+
+    let r = send(
+        &api,
+        Method::Patch,
+        &format!("{v1}/g1/scale?fieldManager=hpa"),
+        br#"{"spec":{"replicas":6}}"#,
+        "application/merge-patch+json",
+    );
+    assert_eq!(r.code, 200, "scale after retiring v1alpha1: {}", r.body);
+    let r = send(&api, Method::Get, &format!("{v1}/g1"), b"", "");
+    let mf = managed(&r.body);
+    assert!(
+        mf.iter().all(|e| e["apiVersion"] != "example.io/v1alpha1"),
+        "retired CRD version entry must be dropped on /scale write: {mf:?}"
+    );
+    assert!(
+        mf.iter()
+            .any(|e| e["manager"] == "hpa" && e["apiVersion"] == "example.io/v1"),
+        "hpa must remain after retiring v1alpha1: {mf:?}"
     );
 }

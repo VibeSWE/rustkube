@@ -2176,7 +2176,11 @@ fn r2_p1_2_cr_scale_rejects_explicit_zero_rv() {
     );
     assert_eq!(c, 422, "CR JSON PATCH /scale RV=0 must fail 422: {err}");
 
-    // 4. SSA PATCH /scale with explicit "0" / "00" fails 422; omitted RV succeeds.
+    // 4. SSA PATCH /scale on a CR: any apply that mutates the Scale object
+    //    (including setting `resourceVersion: "0"`/`"00"` or changing replicas)
+    //    fails 500 before storage like upstream (`structuredmerge.go:166-174` +
+    //    `conversion/converter.go:195`), while a no-op apply (`newObjTyped ==
+    //    nil` at `structuredmerge.go:162`) returns 200.
     for zero in ["0", "00"] {
         let body = format!(
             "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\n  resourceVersion: \"{zero}\"\nspec:\n  replicas: 9\n"
@@ -2187,21 +2191,34 @@ fn r2_p1_2_cr_scale_rejects_explicit_zero_rv() {
             "application/apply-patch+yaml",
             &body,
         );
-        assert_eq!(c, 422, "CR SSA /scale RV={zero} must fail 422: {err}");
+        assert_eq!(c, 500, "CR SSA /scale RV={zero} must fail 500: {err}");
         assert!(
-            msg(&err).contains("must be specified for an update"),
+            msg(&err).contains("request to convert CR to an invalid group/version: autoscaling/v1"),
             "{err}"
         );
     }
-    let ssa_omit = "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\nspec:\n  replicas: 4\n";
+    let ssa_noop = "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\nspec:\n  replicas: 3\n";
     let (c, out) = patch(
         &a,
         &format!("{scale_path}?fieldManager=scale-ssa&force=true"),
         "application/apply-patch+yaml",
-        ssa_omit,
+        ssa_noop,
     );
-    assert_eq!(c, 200, "CR SSA /scale with omitted RV must succeed: {out}");
-    assert_eq!(out["spec"]["replicas"], 4);
+    assert_eq!(
+        c, 200,
+        "no-op CR SSA /scale with omitted RV must succeed: {out}"
+    );
+    assert_eq!(out["spec"]["replicas"], 3);
+    let ssa_mutate = "apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: w-scale\n  namespace: ns\nspec:\n  replicas: 4\n";
+    let (c, err) = patch(
+        &a,
+        &format!("{scale_path}?fieldManager=scale-ssa&force=true"),
+        "application/apply-patch+yaml",
+        ssa_mutate,
+    );
+    assert_eq!(c, 500, "mutating CR SSA /scale must fail 500: {err}");
+    let (_, after) = req(&a, Method::Get, &scale_path, Value::Null);
+    assert_eq!(after["spec"]["replicas"], 3, "{after}");
 }
 
 #[test]

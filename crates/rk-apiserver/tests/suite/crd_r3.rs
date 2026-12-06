@@ -431,8 +431,7 @@ fn scale_admission_sees_and_mutates_the_full_scale_on_put_patch_and_apply() {
         )
     };
     type Write<'a> = &'a dyn Fn(i64) -> (u16, Value);
-    let writes: [(&str, Write<'_>, i64); 3] =
-        [("put", &put, 5), ("patch", &patch, 6), ("apply", &apply, 7)];
+    let writes: [(&str, Write<'_>, i64); 2] = [("put", &put, 5), ("patch", &patch, 6)];
     for (verb, write, n) in writes {
         // The validating plugin rejects on the proposed replicas.
         let before = replicas(&api);
@@ -447,8 +446,15 @@ fn scale_admission_sees_and_mutates_the_full_scale_on_put_patch_and_apply() {
         assert_eq!(replicas(&api), json!(n * 10), "{verb}");
         assert_eq!(get_json(&api, &scale, JSON).1["spec"]["replicas"], n * 10);
     }
+    // Upstream `structuredmerge.go:166-174` + `conversion/converter.go:195`:
+    // forced CR `/scale` SSA that mutates replicas returns 500 before admission
+    // or storage.
+    let before_apply = replicas(&api);
+    let (code, b) = apply(7);
+    assert_eq!(code, 500, "apply: {b}");
+    assert_eq!(replicas(&api), before_apply);
     let seen = plugin.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 12, "{seen:?}");
+    assert_eq!(seen.len(), 8, "{seen:?}");
     // Old and proposed `Scale`s carry the status (replicas + selector).
     assert!(
         seen.contains(&"validate:1->13:2/app=w:2/app=w".to_owned()),
@@ -467,11 +473,7 @@ fn scale_admission_sees_and_mutates_the_full_scale_on_put_patch_and_apply() {
         "{seen:?}"
     );
     assert!(
-        seen.contains(&"admit:60->7:2/app=w:2/app=w".to_owned()),
-        "{seen:?}"
-    );
-    assert!(
-        seen.contains(&"validate:60->70:2/app=w:2/app=w".to_owned()),
+        seen.contains(&"validate:50->60:2/app=w:2/app=w".to_owned()),
         "{seen:?}"
     );
 }
