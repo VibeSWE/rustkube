@@ -1442,8 +1442,7 @@ where
                     (limit - items.len()).max(1)
                 };
                 let page = match self
-                    .store
-                    .list_page_opts(
+                    .list_page_with_lease_fallback(
                         prefix.as_bytes(),
                         ListPageOpts {
                             bound: cursor.as_deref().map_or(ListBound::Prefix, ListBound::From),

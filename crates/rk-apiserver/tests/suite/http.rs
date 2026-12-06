@@ -2724,12 +2724,17 @@ fn ls1_expired_continue_returns_inconsistent_token_and_resumes() {
             .await;
         assert_eq!(code, 200);
         let page1: Value = serde_json::from_slice(&body).unwrap();
+        let rev1 = page1["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("page1 rv")
+            .to_owned();
         let tok1 = page1["metadata"]["continue"]
             .as_str()
             .expect("page1 continue token")
             .to_owned();
 
-        // Force both pin eviction (via 70 paginated lists on another prefix) and compaction.
+        // Evict the 64-entry pin lease via 70 paginated lists at distinct RVs while
+        // keeping rev1 above the compaction floor.
         for i in 0..70 {
             let cm = json!({
                 "apiVersion": "v1",
@@ -2754,8 +2759,32 @@ fn ls1_expired_continue_returns_inconsistent_token_and_resumes() {
                 .await;
         }
 
-        // Continuing with expired token must return 410 Expired with CONTINUE_EXPIRED
-        // message AND a resumable rv=-1 token in Status.metadata.continue.
+        // Upstream (`storage/cacher/delegator.go:157`, `storage/etcd3/store.go:885`):
+        // a cache/lease miss falls back to a revision-pinned read at the token's RV
+        // and returns 200 OK at rev1 as long as rev1 is above the compaction floor.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_fallback: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page_fallback["metadata"]["resourceVersion"], rev1);
+        let fallback_names: Vec<&str> = page_fallback["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(fallback_names, ["c03", "c04", "c05"]);
+
+        // Once genuinely compacted past rev1, continuing with tok1 returns 410 Expired
+        // with CONTINUE_EXPIRED AND a resumable rv=-1 token in Status.metadata.continue.
+        let head = store.current_revision();
+        let _ = store.compact_sync(head);
         let (code, _, body) = c
             .req(
                 "GET",
@@ -2799,25 +2828,7 @@ fn ls1_expired_continue_returns_inconsistent_token_and_resumes() {
         assert_eq!(names, ["c03", "c04", "c05"]);
         assert!(page2["metadata"]["continue"].as_str().is_some());
 
-        // Also test compaction path (list_start floor check) AND forged upstream
-        // leading-slash rv=-1 token.
-        let head = store.current_revision();
-        let _ = store.compact_sync(head);
-        let (code, _, body) = c
-            .req(
-                "GET",
-                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
-                &[("accept", "application/json")],
-                Vec::new(),
-            )
-            .await;
-        assert_eq!(code, 410);
-        let st2: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            st2["message"].as_str().unwrap(),
-            rk_apiserver::pipeline::CONTINUE_EXPIRED
-        );
-        assert!(st2["metadata"]["continue"].as_str().is_some());
+        // Also test forged upstream leading-slash rv=-1 token.
 
         let forged = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -3171,15 +3182,37 @@ fn r2_p1_1_expired_events_and_crd_recovery_tokens_complete_to_end() {
             .expect("events page1 continue")
             .to_owned();
 
-        // Evict the lease on p1's revision.
+        // Unpinning without compaction still succeeds at p1_rev (lease-miss fallback),
+        // while compacting past p1_rev yields 410 Expired with rv=-1 recovery token.
         let p1_rev: u64 = p1["metadata"]["resourceVersion"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
         store.unpin(rk_store_api::Revision(p1_rev));
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/events?limit=1&continue={expired_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "unpinned events token above floor must succeed: {}", String::from_utf8_lossy(&body));
 
-        // Requesting with expired token returns 410 Expired with rv=-1 recovery token.
+        let bump = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "compact-bump-ev"}});
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let _ = store.compact_sync(store.current_revision());
+
+        // Requesting with compacted token returns 410 Expired with rv=-1 recovery token.
         let (code, _, body) = c
             .req(
                 "GET",
@@ -3284,6 +3317,29 @@ fn r2_p1_1_expired_events_and_crd_recovery_tokens_complete_to_end() {
             .parse()
             .unwrap();
         store.unpin(rk_store_api::Revision(wp1_rev));
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/example.io/v1/namespaces/default/widgets?limit=1&continue={w_expired}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "unpinned crd token above floor must succeed: {}", String::from_utf8_lossy(&body));
+
+        let bump2 = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "compact-bump-crd"}});
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump2).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let _ = store.compact_sync(store.current_revision());
 
         let (code, _, body) = c
             .req(
@@ -3613,6 +3669,216 @@ fn r2_p1_2_continuation_computes_remaining_without_second_leased_read() {
             1,
             "expected a single CRD store list read with no second count_after read"
         );
+
+        srv.shutdown().await;
+    });
+}
+
+/// R4 P1-2: Evicting a pagination lease (70+ intervening paginated lists at
+/// distinct RVs while the original RV is still above the compaction floor) must
+/// fall back to a revision-pinned read at the original RV (200 OK), returning
+/// 410 only when the revision is genuinely compacted
+/// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/delegator.go:157`,
+/// `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:885`).
+#[test]
+fn r4_p1_2_evicted_lease_continues_at_original_rv_until_compacted() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store.clone());
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        for i in 0..10 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("c{i:02}")},
+                "data": {"v": "initial"},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        // Page 1: limit=3 -> [c00, c01, c02] at rev1.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?limit=3",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let page1: Value = serde_json::from_slice(&body).unwrap();
+        let rev1 = page1["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("page1 rv")
+            .to_owned();
+        let tok1 = page1["metadata"]["continue"]
+            .as_str()
+            .expect("page1 continue")
+            .to_owned();
+        assert_eq!(page1["metadata"]["remainingItemCount"], 7);
+
+        // Mutate c03 and add c03a AFTER page 1 to verify snapshot consistency.
+        let cm_new = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "c03a"},
+            "data": {"v": "after-page1"},
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                &hdrs,
+                serde_json::to_vec(&cm_new).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps/c03",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let mut c03_obj: Value = serde_json::from_slice(&body).unwrap();
+        c03_obj["data"]["v"] = json!("mutated");
+        let (code, _, body) = c
+            .req(
+                "PUT",
+                "/api/v1/namespaces/default/configmaps/c03",
+                &hdrs,
+                serde_json::to_vec(&c03_obj).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+
+        // Issue 75 intervening paginated lists at distinct RVs to evict the
+        // 64-entry pin lease for rev1 while keeping rev1 above compaction floor.
+        for i in 0..75 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("churn-{i:03}")},
+            });
+            let (code, _, _) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/kube-public/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201);
+            let (code, _, _) = c
+                .req(
+                    "GET",
+                    "/api/v1/namespaces/kube-public/configmaps?limit=1",
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200);
+        }
+
+        let rev1_u64: u64 = rev1.parse().unwrap();
+        assert!(
+            rev1_u64 >= store.compacted_revision().get(),
+            "rev1 {rev1_u64} must still be above compaction floor {}",
+            store.compacted_revision().get()
+        );
+
+        // Continuing with tok1 MUST succeed 200 at the original RV rev1 with
+        // the consistent pre-mutation snapshot [c03 (initial), c04, c05].
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "evicted lease above compaction floor must return 200: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let page2: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page2["metadata"]["resourceVersion"], rev1);
+        assert_eq!(page2["metadata"]["remainingItemCount"], 4);
+        let items2 = page2["items"].as_array().unwrap();
+        let names2: Vec<&str> = items2
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, ["c03", "c04", "c05"]);
+        assert_eq!(items2[0]["data"]["v"], "initial");
+
+        // Now genuinely compact past rev1: tok1 must return 410 Expired with
+        // upstream message and resumable rv=-1 continue token.
+        let head = store.current_revision();
+        let _ = store.compact_sync(head);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 410, "{}", String::from_utf8_lossy(&body));
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["reason"], "Expired");
+        assert_eq!(
+            st["message"].as_str().unwrap(),
+            rk_apiserver::pipeline::CONTINUE_EXPIRED
+        );
+        let inc_tok = st["metadata"]["continue"]
+            .as_str()
+            .expect("compacted 410 must carry rv=-1 continue token");
+        assert_eq!(
+            rk_apiserver::pipeline::decode_continue(inc_tok).unwrap(),
+            (None, "c02\0".to_owned())
+        );
+
+        // Following the rv=-1 token resumes at latest RV (sees c03 mutated + c03a).
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={inc_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_inc: Value = serde_json::from_slice(&body).unwrap();
+        let inc_items = page_inc["items"].as_array().unwrap();
+        let inc_names: Vec<&str> = inc_items
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(inc_names, ["c03", "c03a", "c04"]);
+        assert_eq!(inc_items[0]["data"]["v"], "mutated");
 
         srv.shutdown().await;
     });

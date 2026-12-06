@@ -2324,8 +2324,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 let continue_rel = is_continuation.then_some(start_rel.as_deref()).flatten();
                 let opts = list_opts(legacy_start.as_deref(), limit, at, require_lease);
                 let probe = self
-                    .store
-                    .list_page_opts(legacy_prefix.as_bytes(), opts)
+                    .list_page_with_lease_fallback(legacy_prefix.as_bytes(), opts)
                     .await
                     .map_err(|e| list_store_error::<K>(&e, continue_rel))?;
                 if !probe.entries.is_empty() {
@@ -2360,7 +2359,10 @@ impl<S: KvStore> ApiPipeline<S> {
                     (limit - items.len()).max(1)
                 };
                 let opts = list_opts(cursor.as_deref(), page_limit, pinned, require_lease);
-                let page = match self.store.list_page_opts(prefix.as_bytes(), opts).await {
+                let page = match self
+                    .list_page_with_lease_fallback(prefix.as_bytes(), opts)
+                    .await
+                {
                     Ok(page) => page,
                     // The probe/page revision of a fresh or rv<0 LIST was
                     // compacted concurrently: re-probe at a newer head.
@@ -2567,6 +2569,30 @@ impl<S: KvStore> ApiPipeline<S> {
             meta.continue_ = encode_continue(rev, &start);
         }
         Ok((meta, items))
+    }
+
+    /// Mirrors upstream `CacheDelegator.GetList`
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/delegator.go:157`) and
+    /// `etcd3/store.go:885`: when a leased pagination continuation misses its
+    /// pin/lease (`StoreError::Compacted`), fall back to a revision-pinned read
+    /// of the store at the token's RV (`require_lease: false`) instead of
+    /// prematurely returning `410`. Genuine compaction (below the compaction
+    /// floor / evicted from delta history) still fails the fallback read with
+    /// `StoreError::Compacted` and maps to `410 Expired` with the `rv = -1`
+    /// recovery token.
+    pub(crate) async fn list_page_with_lease_fallback(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
+        match self.store.list_page_opts(prefix, opts).await {
+            Err(StoreError::Compacted { .. }) if opts.require_lease && opts.at.is_some() => {
+                let mut fallback = opts;
+                fallback.require_lease = false;
+                self.store.list_page_opts(prefix, fallback).await
+            }
+            other => other,
+        }
     }
 
     pub(crate) async fn list_start(
@@ -2861,20 +2887,28 @@ impl PrefixCursor {
         if !self.buf.is_empty() || self.exhausted {
             return Ok(());
         }
-        let page = store
-            .list_page_opts(
-                self.prefix.as_bytes(),
-                ListPageOpts {
-                    bound: self
-                        .start_from
-                        .as_deref()
-                        .map_or(ListBound::Prefix, ListBound::From),
-                    limit: batch_size,
-                    at: Some(self.rev),
-                    require_lease: self.require_lease,
-                },
-            )
-            .await?;
+        let opts = ListPageOpts {
+            bound: self
+                .start_from
+                .as_deref()
+                .map_or(ListBound::Prefix, ListBound::From),
+            limit: batch_size,
+            at: Some(self.rev),
+            require_lease: self.require_lease,
+        };
+        let page = match store.list_page_opts(self.prefix.as_bytes(), opts).await {
+            Err(StoreError::Compacted { .. }) if self.require_lease => {
+                // Mirror `storage/cacher/delegator.go:157`: fall back to a
+                // revision-pinned store read when the pin lease was evicted.
+                self.require_lease = false;
+                let mut fallback = opts;
+                fallback.require_lease = false;
+                store
+                    .list_page_opts(self.prefix.as_bytes(), fallback)
+                    .await?
+            }
+            res => res?,
+        };
         if page.continue_after.is_some() {
             self.saw_more = true;
         }
