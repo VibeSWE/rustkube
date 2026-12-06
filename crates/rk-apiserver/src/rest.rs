@@ -1219,37 +1219,58 @@ where
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method(req.method.as_str(), req).await
+        self.handle_with_method_inner(req.method.as_str(), req, false)
+            .await
     }
 
     /// Serves one request while preserving the original raw HTTP method token
     /// for non-resource authorization (`requestinfo.go:132`).
     pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, false).await
+    }
+
+    /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
+    /// already authorized the request once via [`Self::authorize_request_with_method`].
+    pub async fn handle_preauthorized_with_method(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, true).await
+    }
+
+    async fn handle_with_method_inner(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_authorized: bool,
+    ) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res = match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
-            Ok(info) => {
-                if let Some(st) = &self.crds {
-                    // Two atomic loads on the hot path; the (boxed) reload
-                    // only runs until the first load succeeded or after a
-                    // failed reconcile — and a `dryRun` request only loads
-                    // (it never runs the writing controllers).
-                    if st.needs_reconcile() {
-                        let dry_run = request_dry_run(&info, req);
-                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+        let res =
+            match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
+                Ok(info) => {
+                    if let Some(st) = &self.crds {
+                        // Two atomic loads on the hot path; the (boxed) reload
+                        // only runs until the first load succeeded or after a
+                        // failed reconcile — and a `dryRun` request only loads
+                        // (it never runs the writing controllers).
+                        if st.needs_reconcile() {
+                            let dry_run = request_dry_run(&info, req);
+                            Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+                        }
+                    }
+                    if self.hooks.active() {
+                        let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
+                            self.dispatch(&info, raw_method, req, pre_authorized),
+                        ))
+                        .await;
+                        with_warnings(r, warnings)
+                    } else {
+                        self.dispatch(&info, raw_method, req, pre_authorized).await
                     }
                 }
-                if self.hooks.active() {
-                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                        self.dispatch(&info, raw_method, req),
-                    ))
-                    .await;
-                    with_warnings(r, warnings)
-                } else {
-                    self.dispatch(&info, raw_method, req).await
-                }
-            }
-            Err(e) => Err(ApiError::wire(&e)),
-        };
+                Err(e) => Err(ApiError::wire(&e)),
+            };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
@@ -1296,6 +1317,7 @@ where
         info: &RequestInfo<'_>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
         match info.kind {
@@ -1344,7 +1366,7 @@ where
                         }
                     }
                 }
-                self.resource(info, req).await
+                self.resource(info, req, pre_authorized).await
             }
         }
     }
@@ -1535,6 +1557,7 @@ where
         &self,
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         if matches!(
             info.api_group,
@@ -1549,7 +1572,7 @@ where
             && matches!(info.resource, "bindings" | "componentstatuses")
         {
             // Cold: the two storage-less legacy core resources.
-            if let Some(reply) = Box::pin(self.try_legacy_core(info, req)).await? {
+            if let Some(reply) = Box::pin(self.try_legacy_core(info, req, pre_authorized)).await? {
                 return Ok(reply);
             }
         }

@@ -210,6 +210,14 @@ impl AuditRecord {
         if !self.extra.is_empty() {
             user_obj.insert("extra".to_owned(), serde_json::json!(self.extra));
         }
+        let mut response_status = serde_json::Map::new();
+        response_status.insert("code".to_owned(), serde_json::json!(self.status_code));
+        if !self.reason.is_empty() {
+            response_status.insert(
+                "message".to_owned(),
+                serde_json::Value::String(self.reason.clone()),
+            );
+        }
         let mut v = serde_json::json!({
             "seq": self.seq,
             "timestampUnixMs": self.timestamp_unix_ms,
@@ -224,6 +232,7 @@ impl AuditRecord {
             "path": self.path,
             "decision": self.decision.as_str(),
             "statusCode": self.status_code,
+            "responseStatus": serde_json::Value::Object(response_status),
             "durationUs": self.duration_us,
             "reason": self.reason,
         });
@@ -359,7 +368,7 @@ pub(crate) struct AuditCapture {
     pub(crate) impersonation: Option<rk_apiserver::ImpersonationAudit>,
 }
 
-fn is_impersonation_verb(verb: &str) -> bool {
+pub(crate) fn is_impersonation_verb(verb: &str) -> bool {
     verb == "impersonate" || verb.starts_with("impersonate:") || verb.starts_with("impersonate-on:")
 }
 

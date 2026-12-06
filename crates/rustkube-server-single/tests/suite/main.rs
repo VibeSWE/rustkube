@@ -14338,7 +14338,9 @@ mod node_proxy;
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     let dir = TempDir::new().unwrap();
-    let cfg = durable_cfg(dir.path(), "rbac-sem-node");
+    let audit_log_path = dir.path().join("audit.jsonl");
+    let mut cfg = durable_cfg(dir.path(), "rbac-sem-node");
+    cfg.audit_log_path = Some(audit_log_path.clone());
     let h = SingleNodeServer::start(cfg).await.unwrap();
     let addr = h.local_addr();
     let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
@@ -14698,10 +14700,14 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     );
 
     // CI3: dave denied with impersonate:user-info on authentication.k8s.io/users.
+    // R6 P1 rule 3 (`audit/request.go:49`, `auth_test.go:1324`): the audit file
+    // must record the REQUESTED target (`verb=list`, core `v1` `pods`,
+    // `namespace=cimp`, both selectors) and place the impersonation failure in
+    // `responseStatus.message` (never `verb=impersonate:user-info` / `users/dave`).
     let (code, body) = raw_https_request(
         addr,
         "GET",
-        "/api/v1/namespaces/cimp/pods",
+        "/api/v1/namespaces/cimp/pods?labelSelector=app%3Dweb&fieldSelector=status.phase%3DRunning",
         &kc.ca_cert_pem,
         None,
         &[("Authorization", &bearer), ("Impersonate-User", "dave")],
@@ -14713,6 +14719,41 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         body.contains("users.authentication.k8s.io \\\"dave\\\" is forbidden")
             && body.contains("cannot impersonate:user-info resource \\\"users\\\""),
         "{body}"
+    );
+    let audit_text = std::fs::read_to_string(&audit_log_path).unwrap();
+    let audit_events: Vec<serde_json::Value> = audit_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        audit_events.iter().any(|ev| {
+            let msg = ev["responseStatus"]["message"].as_str().unwrap_or("");
+            ev["user"]["username"] == "system:serviceaccount:cimp:proxy"
+                && ev.get("impersonatedUser").is_none()
+                && ev["verb"] == "list"
+                && ev["resourceRequest"] == true
+                && ev["apiGroup"] == ""
+                && ev["apiVersion"] == "v1"
+                && ev["resource"] == "pods"
+                && ev["namespace"] == "cimp"
+                && ev["name"] == ""
+                && ev["labelSelector"] == "app=web"
+                && ev["fieldSelector"] == "status.phase=Running"
+                && ev["decision"] == "deny"
+                && ev["statusCode"] == 403
+                && ev["responseStatus"]["code"] == 403
+                && msg.contains("users.authentication.k8s.io \"dave\" is forbidden")
+                && msg.contains("cannot impersonate:user-info resource \"users\"")
+        }),
+        "expected denied-impersonation audit event in {} with requested list/pods/cimp/selectors and impersonation failure in responseStatus.message; events={audit_events:?}",
+        audit_log_path.display()
+    );
+    assert!(
+        !audit_events
+            .iter()
+            .any(|ev| ev["verb"] == "impersonate:user-info" && ev["name"] == "dave"),
+        "denied-impersonation audit event must NOT record internal impersonate:user-info/users/dave check as the event target"
     );
 
     // R4 P0-1 over shipped HTTPS: OPTIONS /api/v1/pods uses empty resource verb
@@ -15159,6 +15200,207 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         "GET /metrics with propfind-only grant must return 403: {body}"
     );
     assert!(body.contains("cannot get path \\\"/metrics\\\""), "{body}");
+
+    // R6 P1 rules 2/3 (`https.rs` `DELETE /metrics`, upstream `server/config.go:1138`
+    // + `component-base/metrics/http.go:79`): a principal with ONLY `delete` on
+    // `/metrics` must get `200` with exact body `"metrics reset\n"` (NEVER the
+    // Prometheus scrape), `GET /metrics` must be `403`, and callers without
+    // `delete` must get `403` (`cannot delete path "/metrics"`).
+    let (code, body) = raw_https_request(
+        addr,
+        "DELETE",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &mp_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "DELETE /metrics without delete grant must return 403: {body}"
+    );
+    assert!(
+        body.contains("cannot delete path \\\"/metrics\\\""),
+        "{body}"
+    );
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"metrics-delete"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"r6-metrics-delete"},"rules":[{"nonResourceURLs":["/metrics"],"verbs":["delete"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"r6-metrics-delete"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r6-metrics-delete"},"subjects":[{"kind":"ServiceAccount","name":"metrics-delete","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/metrics-delete/token",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let md_tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let md_bearer = format!("Bearer {}", md_tok["status"]["token"].as_str().unwrap());
+    let (code, body) = raw_https_request(
+        addr,
+        "DELETE",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &md_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "authorized DELETE /metrics must return 200: {body}"
+    );
+    assert_eq!(
+        body, "metrics reset\n",
+        "DELETE /metrics with delete-only grant must return upstream reset body without scrape samples"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &md_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "GET /metrics with delete-only grant must return 403: {body}"
+    );
+    assert!(body.contains("cannot get path \\\"/metrics\\\""), "{body}");
+
+    // R6 P1 rules 4/5 (`legacy_core.rs` named `ComponentStatus` `GET ?watch=true`,
+    // upstream `requestinfo.go:222`, `componentstatus/rest.go:135`): authorizes `get`
+    // once and returns `200 ComponentStatus` for both a `get`-only SA and admin,
+    // while collection `?watch=true` returns `403` for `get`-only and `405` for admin.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"cs-get-only"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"r6-cs-get-only"},"rules":[{"apiGroups":[""],"resources":["componentstatuses"],"verbs":["get"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"r6-cs-get-only"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r6-cs-get-only"},"subjects":[{"kind":"ServiceAccount","name":"cs-get-only","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/cs-get-only/token",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let cs_tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cs_bearer = format!("Bearer {}", cs_tok["status"]["token"].as_str().unwrap());
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/componentstatuses/etcd-0?watch=true",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &cs_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "named ComponentStatus GET ?watch=true for get-only SA must return 200: {body}"
+    );
+    let cs_obj: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cs_obj["kind"], "ComponentStatus", "{cs_obj}");
+    assert_eq!(cs_obj["metadata"]["name"], "etcd-0", "{cs_obj}");
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/componentstatuses/etcd-0?watch=true",
+        &kc.ca_cert_pem,
+        admin,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "named ComponentStatus GET ?watch=true for admin must return 200 (not 405): {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/componentstatuses?watch=true",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &cs_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "collection ComponentStatus ?watch=true for get-only SA must return 403: {body}"
+    );
+    assert!(
+        body.contains("cannot watch resource \\\"componentstatuses\\\""),
+        "{body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/componentstatuses?watch=true",
+        &kc.ca_cert_pem,
+        admin,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 405,
+        "collection ComponentStatus ?watch=true for admin must return 405: {body}"
+    );
 
     h.shutdown().await.unwrap();
 }
