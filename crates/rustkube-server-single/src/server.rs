@@ -38,9 +38,10 @@ use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
-    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
+    KubernetesServiceEndpointsAuthorizer, KubernetesSliceReconcilerAuthorizer,
+    MARKER_UPGRADE_PENDING, StartupRbac, build_authorizer_with, controller_manager_identity,
+    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
+    write_bootstrap_marker,
 };
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_kubernetes_endpoint_slice_reconciler,
@@ -53,7 +54,7 @@ use crate::controllers::{
 use crate::error::{
     ServerError, err_cancelled, err_config, err_kubelet, err_scheduler, err_server, err_storage,
 };
-use crate::ha_server::{HaBringupArgs, run_ha_bringup};
+use crate::ha_server::{HaBringupArgs, admit_encryption_marker, build_ha_electors, run_ha_bringup};
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::node_graph::run_node_graph_feeder;
@@ -1219,7 +1220,7 @@ where
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn start_ha_control_plane(
     config: ServerConfig,
     ha_cfg: crate::config::HaClusterConfig,
@@ -1230,7 +1231,8 @@ async fn start_ha_control_plane(
     let owns_runtime = config.managed_runtime.is_some();
     let wal_stalls = Arc::new(AtomicU64::new(0));
 
-    // 1. Load shared PKI (`--pki-dir`), self-test KMS if enabled, and open the
+    // 1. Load the PROVISIONED shared cluster PKI (`--pki-dir`; never generating
+    //    an independent CA / `sa.key`), self-test KMS if enabled, and open the
     //    durable `HaRaftStore` replica under `<data-dir>/.init.lock`.
     let init_lock = acquire_init_lock_cancellable(&config.data_dir, &mut shutdown).await?;
     let cfg_open = config.clone();
@@ -1238,7 +1240,7 @@ async fn start_ha_control_plane(
     let stalls = Arc::clone(&wal_stalls);
     let mut open_task = tokio::task::spawn_blocking(move || {
         let _init_lock = init_lock;
-        let pki = ClusterPki::load_or_bootstrap_locked(&cfg_open)?;
+        let pki = ClusterPki::load_provisioned_ha_locked(&cfg_open)?;
         let encryption = cfg_open
             .kms
             .as_ref()
@@ -1265,6 +1267,15 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(err_storage("HA store missing after open"));
     };
+
+    // 1b. Fail closed on Secrets encryption drift BEFORE this voter binds HTTPS,
+    //     reports ready, or can accept any client write: verify (or, as Raft
+    //     leader of a brand-new cluster, compare-and-create) the durable cluster
+    //     encryption marker + KMS canary in the replicated store.
+    if let Err(e) = admit_encryption_marker(&store, &ha_store, &mut shutdown).await {
+        shutdown_store(store).await;
+        return Err(e);
+    }
 
     // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
     //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
@@ -1325,6 +1336,18 @@ async fn start_ha_control_plane(
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
         AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
+
+    // Construct BOTH Lease electors (with the exact `LeaseElector` rules
+    // `ServerConfig::validate` already applied) BEFORE startup returns, so an
+    // elector construction error fails startup instead of being discarded
+    // after `/readyz` flips to ready.
+    let electors = match build_ha_electors(&config, &ha_cfg, &loopback) {
+        Ok(e) => e,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
 
     // 3. Bind API and metrics listeners and write `admin.kubeconfig`.
     let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
@@ -1447,7 +1470,6 @@ async fn start_ha_control_plane(
     bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
         HaBringupArgs {
             config: config.clone(),
-            ha_cfg,
             ha_store,
             store: store.clone(),
             pipeline: Arc::clone(&pipeline),
@@ -1463,6 +1485,7 @@ async fn start_ha_control_plane(
             root_ca_pem: pki.ca_cert_pem().to_owned(),
             csr_ca,
             apiserver_port: actual_addr.port(),
+            electors,
             bg_signal: bg_shutdown.signal(),
         },
     )))));
@@ -2027,6 +2050,27 @@ where
     AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
 }
 
+/// Private internal `Loopback` for the HA Lease-takeover reconciler of
+/// `default/kubernetes` Service / Endpoints / EndpointSlice: authorized
+/// exclusively by [`KubernetesServiceEndpointsAuthorizer`] and never exposed
+/// to HTTPS or [`ServerHandle`] (callers additionally wrap it in a Lease-term
+/// fence).
+pub(crate) fn kubernetes_service_endpoints_loopback<S>(
+    store: &S,
+    audit: &Arc<AuditSink>,
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
+    let pipeline = Arc::new(new_pipeline(
+        store,
+        AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
+    ));
+    pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+}
+
 async fn shutdown_store<S>(store: S)
 where
     S: ControlPlaneStore,
@@ -2038,13 +2082,12 @@ where
     .await;
 }
 
-pub(crate) fn start_core_controllers<S>(
-    loopback: &AuditingLoopback<S>,
+pub(crate) fn start_core_controllers<C>(
+    loopback: &C,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError>
 where
-    S: KvStore + 'static,
-    S::Watch: 'static,
+    C: RkClient + Clone + 'static,
 {
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single

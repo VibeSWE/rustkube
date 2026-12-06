@@ -12,7 +12,12 @@
 //! `rk_controller_runtime::LeaseElector`: only the single active holder of
 //! `coordination.k8s.io/v1` `Lease/kube-system/kube-controller-manager` runs
 //! controllers, and only the single active holder of
-//! `Lease/kube-system/kube-scheduler` runs `rk-scheduler`.
+//! `Lease/kube-system/kube-scheduler` runs `rk-scheduler`. Every mutation they
+//! issue goes through a [`LeaseFencedClient`] bound to the active term, so a
+//! reconciliation already in flight when the term is revoked can never commit.
+//! On every controller-manager term (bootstrap or takeover) the holder
+//! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
+//! its own apiserver listener.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +30,7 @@ use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
     endpointslice_controller_identity, run_endpointslice_controller,
 };
-use rk_controller_runtime::{LeaderElectionConfig, LeaseElector, LeaseTerm};
+use rk_controller_runtime::{LeaseElector, LeaseTerm};
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_raft_store::ha::HaRaftStore;
 use rk_scheduler::{Scheduler, SchedulerOptions};
@@ -39,17 +44,20 @@ use crate::authz::{
     load_rbac_snapshot_from_store,
 };
 use crate::bootstrap::{
-    BootstrapOutcome, bootstrap_cluster_with_outcome, run_kubernetes_endpoint_slice_reconciler,
+    bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
+    run_kubernetes_endpoint_slice_reconciler,
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
     RbacSnapshotPublisher, run_default_sa_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source,
 };
+use crate::error::{ServerError, err_cancelled, err_config};
+use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
-    ENDPOINTSLICE_WORKERS, kubernetes_slice_reconciler_loopback, start_core_controllers,
+    ENDPOINTSLICE_WORKERS, kubernetes_service_endpoints_loopback, start_core_controllers,
 };
-use crate::store::ServerStore;
+use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
 
 /// Lease name for the HA controller-manager (upstream Kubernetes standard).
 pub const CONTROLLER_MANAGER_LEASE_NAME: &str = "kube-controller-manager";
@@ -58,6 +66,121 @@ pub const SCHEDULER_LEASE_NAME: &str = "kube-scheduler";
 
 const HA_BOOTSTRAP_POLL: Duration = Duration::from_millis(100);
 const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
+/// Upper bound of one encryption-marker attempt (a ReadIndex without quorum).
+const HA_MARKER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
+const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Blocks HA startup (cancellably) until the durable cluster Secrets
+/// encryption marker exists in the replicated store and MATCHES this voter's
+/// KMS configuration; the Raft leader of a brand-new cluster compare-and-creates
+/// it from its own configuration first.
+///
+/// # Errors
+/// Fails closed with [`crate::ErrorKind::Config`] on any encryption drift (KMS
+/// dropped, different key / provider, or KMS added to a plaintext cluster), or
+/// [`crate::ErrorKind::Cancelled`] when `shutdown` fires first.
+pub(crate) async fn admit_encryption_marker(
+    store: &ServerStore,
+    ha_store: &HaRaftStore,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(), ServerError> {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    loop {
+        if shutdown.is_triggered() {
+            return Err(err_cancelled(
+                "startup cancelled while verifying the cluster Secrets encryption marker",
+            ));
+        }
+        let is_leader = ha_store.leader_hint() == ha_store.id();
+        let attempt = tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster Secrets encryption marker",
+                ));
+            }
+            r = tokio::time::timeout(
+                HA_MARKER_ATTEMPT_TIMEOUT,
+                check_or_init_encryption_marker(store, is_leader),
+            ) => r,
+        };
+        if let Ok(res) = attempt {
+            if res? == EncryptionMarkerCheck::Verified {
+                return Ok(());
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster Secrets encryption marker",
+                ));
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+    }
+}
+
+/// Both HA Lease electors plus validated scheduler options, constructed BEFORE
+/// startup returns so construction errors fail startup.
+pub(crate) struct HaElectors {
+    controller_manager: LeaseElector<AuditingLoopback<ServerStore>>,
+    scheduler: LeaseElector<AuditingLoopback<ServerStore>>,
+    scheduler_options: SchedulerOptions,
+}
+
+/// Builds the `kube-system/kube-controller-manager` and
+/// `kube-system/kube-scheduler` [`LeaseElector`]s and the scheduler options,
+/// propagating every construction / validation error.
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] if either elector or the scheduler options
+/// reject the configuration.
+pub(crate) fn build_ha_electors(
+    config: &ServerConfig,
+    ha_cfg: &HaClusterConfig,
+    loopback: &AuditingLoopback<ServerStore>,
+) -> Result<HaElectors, ServerError> {
+    let holder_id = format!("node-{}-{}", ha_cfg.node_id, config.node_name);
+    let jitter_base = ha_cfg
+        .node_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(u64::from(std::process::id()));
+    let cm_cfg = ha_cfg
+        .leader_election_config(CONTROLLER_MANAGER_LEASE_NAME, holder_id.clone())
+        .with_release_on_cancel(false)
+        .with_request_context(RequestContext::new(Identity::kube_controller_manager()))
+        .with_jitter_seed(jitter_base ^ 0x1111_2222_3333_4444);
+    let controller_manager = LeaseElector::new(loopback.clone(), cm_cfg).map_err(|e| {
+        err_config(format!(
+            "construct Lease elector kube-system/{CONTROLLER_MANAGER_LEASE_NAME}: {e}"
+        ))
+    })?;
+    let sched_cfg = ha_cfg
+        .leader_election_config(SCHEDULER_LEASE_NAME, holder_id)
+        .with_release_on_cancel(false)
+        .with_request_context(RequestContext::new(Identity::kube_scheduler()))
+        .with_jitter_seed(jitter_base ^ 0x5555_6666_7777_8888);
+    let scheduler = LeaseElector::new(loopback.clone(), sched_cfg).map_err(|e| {
+        err_config(format!(
+            "construct Lease elector kube-system/{SCHEDULER_LEASE_NAME}: {e}"
+        ))
+    })?;
+    let allowed_node =
+        (!config.disable_agent && config.agent_join.is_none()).then(|| config.node_name.clone());
+    let scheduler_options = SchedulerOptions {
+        allowed_node,
+        ..SchedulerOptions::default()
+    };
+    scheduler_options
+        .validate()
+        .map_err(|e| err_config(format!("invalid HA scheduler options: {e}")))?;
+    Ok(HaElectors {
+        controller_manager,
+        scheduler,
+        scheduler_options,
+    })
+}
 
 /// RAII flag guard: sets `flag` to `true` while a leadership term is active and
 /// resets it to `false` on every exit path (normal return, cancellation, panic).
@@ -79,7 +202,6 @@ impl Drop for LeadingGuard {
 /// Inputs for [`run_ha_bringup`].
 pub(crate) struct HaBringupArgs {
     pub(crate) config: ServerConfig,
-    pub(crate) ha_cfg: HaClusterConfig,
     pub(crate) ha_store: Arc<HaRaftStore>,
     pub(crate) store: ServerStore,
     pub(crate) pipeline: Arc<ApiPipeline<ServerStore>>,
@@ -95,6 +217,7 @@ pub(crate) struct HaBringupArgs {
     pub(crate) root_ca_pem: String,
     pub(crate) csr_ca: Option<Arc<ClusterCa>>,
     pub(crate) apiserver_port: u16,
+    pub(crate) electors: HaElectors,
     pub(crate) bg_signal: ShutdownSignal,
 }
 
@@ -105,7 +228,6 @@ pub(crate) struct HaBringupArgs {
 pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let HaBringupArgs {
         config,
-        ha_cfg,
         ha_store,
         store,
         pipeline,
@@ -121,6 +243,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         root_ca_pem,
         csr_ca,
         apiserver_port,
+        electors,
         mut bg_signal,
     } = *args;
 
@@ -132,7 +255,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // observe `BootstrapPlan::Steady`), and publish the initial authoritative RBAC
     // snapshot.
     let mut backoff = HA_BOOTSTRAP_POLL;
-    let bootstrap_outcome: BootstrapOutcome = loop {
+    loop {
         if bg_signal.is_triggered() {
             drain_join_set(&mut tasks).await;
             return;
@@ -150,7 +273,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 let loaded_rev = store.current_revision();
                 rbac_publisher.publish(&rbac, loaded_rev);
                 bootstrap_reconciled.store(true, Ordering::Release);
-                break BootstrapOutcome::default();
+                break;
             }
             Ok(StartupRbac::Loaded(_rbac, plan)) => {
                 // Cluster needs first-boot / upgrade bootstrap: ONLY the Raft leader
@@ -172,13 +295,16 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                             )) => res,
                         }
                     };
-                    if let Ok(outcome) = outcome {
+                    // A pending `default/kubernetes` slice finalization is
+                    // finished by the controller-manager term's endpoint
+                    // reconciler (which re-runs on every term).
+                    if outcome.is_ok() {
                         if let Ok((cache, rev)) =
                             Box::pin(load_rbac_snapshot_from_store(&store)).await
                         {
                             rbac_publisher.publish(&cache, rev);
                             bootstrap_reconciled.store(true, Ordering::Release);
-                            break outcome;
+                            break;
                         }
                     }
                 }
@@ -212,7 +338,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
-    };
+    }
     drop(bootstrap_loopback);
 
     // Phase 2: Ensure live RBAC syncer is running and wait for its first healthy
@@ -245,85 +371,58 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     pipeline.mark_ready();
 
     // Phase 3: Start Lease-fenced controller-manager (`kube-system/kube-controller-manager`)
-    // and Lease-fenced scheduler (`kube-system/kube-scheduler`).
-    let holder_id = format!("node-{}-{}", ha_cfg.node_id, config.node_name);
-    let jitter_base = ha_cfg
-        .node_id
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(u64::from(std::process::id()));
+    // and Lease-fenced scheduler (`kube-system/kube-scheduler`) with the electors
+    // constructed (and validated) before startup returned.
+    let HaElectors {
+        controller_manager: cm_elector,
+        scheduler: sched_elector,
+        scheduler_options,
+    } = electors;
+    let cm_args = Arc::new(ControllerTermArgs {
+        endpoints_loopback: kubernetes_service_endpoints_loopback(&store, &audit),
+        config,
+        store,
+        loopback: loopback.clone(),
+        root_ca_pem,
+        csr_ca,
+        apiserver_port,
+        leading_flag: Arc::clone(&controllers_leading),
+    });
+    let cm_sig = bg_signal.clone();
+    tasks.spawn(async move {
+        let _res = cm_elector
+            .run_loop(cm_sig, move |term| {
+                let args = Arc::clone(&cm_args);
+                async move {
+                    Box::pin(run_controller_manager_term(term, args)).await;
+                }
+            })
+            .await;
+        let _released = cm_elector.release().await;
+    });
 
-    let cm_cfg =
-        LeaderElectionConfig::kube_system(CONTROLLER_MANAGER_LEASE_NAME, holder_id.clone())
-            .with_timings(
-                ha_cfg.lease_duration,
-                ha_cfg.renew_deadline,
-                ha_cfg.retry_period,
-            )
-            .with_release_on_cancel(false)
-            .with_request_context(RequestContext::new(Identity::kube_controller_manager()))
-            .with_jitter_seed(jitter_base ^ 0x1111_2222_3333_4444);
-
-    if let Ok(cm_elector) = LeaseElector::new(loopback.clone(), cm_cfg) {
-        let cm_args = ControllerTermArgs {
-            config: config.clone(),
-            store: store.clone(),
-            loopback: loopback.clone(),
-            audit: Arc::clone(&audit),
-            root_ca_pem,
-            csr_ca,
-            pending_kubernetes_slice: bootstrap_outcome.pending_kubernetes_slice,
-            leading_flag: Arc::clone(&controllers_leading),
-        };
-        let cm_sig = bg_signal.clone();
-        tasks.spawn(async move {
-            let cm_args = Arc::new(cm_args);
-            let _res = cm_elector
-                .run_loop(cm_sig, move |term| {
-                    let args = Arc::clone(&cm_args);
-                    async move {
-                        Box::pin(run_controller_manager_term(term, args)).await;
-                    }
-                })
-                .await;
-            let _released = cm_elector.release().await;
-        });
-    }
-
-    let sched_cfg = LeaderElectionConfig::kube_system(SCHEDULER_LEASE_NAME, holder_id)
-        .with_timings(
-            ha_cfg.lease_duration,
-            ha_cfg.renew_deadline,
-            ha_cfg.retry_period,
-        )
-        .with_release_on_cancel(false)
-        .with_request_context(RequestContext::new(Identity::kube_scheduler()))
-        .with_jitter_seed(jitter_base ^ 0x5555_6666_7777_8888);
-
-    if let Ok(sched_elector) = LeaseElector::new(loopback.clone(), sched_cfg) {
-        let agent_join = config.agent_join.is_some();
-        let allowed_node = (!config.disable_agent && !agent_join).then(|| config.node_name.clone());
-        let sched_sig = bg_signal.clone();
-        tasks.spawn(async move {
-            let _res = sched_elector
-                .run_loop(sched_sig, move |term| {
-                    let loopback = loopback.clone();
-                    let allowed_node = allowed_node.clone();
-                    let leading_flag = Arc::clone(&scheduler_leading);
-                    async move {
-                        let _guard = LeadingGuard::enter(leading_flag);
-                        let opts = SchedulerOptions {
-                            allowed_node,
-                            ..SchedulerOptions::default()
-                        };
-                        if let Ok(scheduler) = Scheduler::new(loopback, opts) {
+    let sched_sig = bg_signal.clone();
+    tasks.spawn(async move {
+        let _res = sched_elector
+            .run_loop(sched_sig, move |term| {
+                let fenced = LeaseFencedClient::new(loopback.clone(), term.clone());
+                let opts = scheduler_options.clone();
+                let leading_flag = Arc::clone(&scheduler_leading);
+                async move {
+                    let _guard = LeadingGuard::enter(leading_flag);
+                    match Scheduler::new(fenced, opts) {
+                        Ok(scheduler) => {
                             let _stats = scheduler.run(term.shutdown_signal()).await;
                         }
+                        // Options were validated before startup; never hold the
+                        // Lease without scheduling.
+                        Err(_invalid) => term.revoke(),
                     }
-                })
-                .await;
-            let _released = sched_elector.release().await;
-        });
-    }
+                }
+            })
+            .await;
+        let _released = sched_elector.release().await;
+    });
 
     bg_signal.cancelled().await;
     drain_join_set(&mut tasks).await;
@@ -333,11 +432,47 @@ struct ControllerTermArgs {
     config: ServerConfig,
     store: ServerStore,
     loopback: AuditingLoopback<ServerStore>,
-    audit: Arc<AuditSink>,
+    /// Private loopback authorized ONLY for `default/kubernetes` Service /
+    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`).
+    endpoints_loopback: AuditingLoopback<ServerStore>,
     root_ca_pem: String,
     csr_ca: Option<Arc<ClusterCa>>,
-    pending_kubernetes_slice: Option<crate::bootstrap::PendingKubernetesSlice>,
+    apiserver_port: u16,
     leading_flag: Arc<AtomicBool>,
+}
+
+/// Re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
+/// this voter's listener at the start of every controller-manager term
+/// (retrying while the term lasts), then finishes any pending owned-slice
+/// finalization.
+async fn reconcile_kubernetes_endpoints_for_term(
+    client: LeaseFencedClient<AuditingLoopback<ServerStore>>,
+    store: ServerStore,
+    config: ServerConfig,
+    apiserver_port: u16,
+    mut shutdown: ShutdownSignal,
+) {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    let pending = loop {
+        let res = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = Box::pin(reconcile_kubernetes_service_endpoints(&client, &config, apiserver_port)) => r,
+        };
+        if let Ok(pending) = res {
+            break pending;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(ENDPOINTS_RETRY_MAX);
+    };
+    if let Some(pending) = pending {
+        Box::pin(run_kubernetes_endpoint_slice_reconciler(
+            store, client, pending, shutdown,
+        ))
+        .await;
+    }
 }
 
 async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermArgs>) {
@@ -345,10 +480,23 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     let term_ctl = ShutdownController::new();
     let term_sig = term_ctl.signal();
     let mut term_tasks: JoinSet<()> = JoinSet::new();
+    // Every mutation of every term task is checked against THIS term
+    // immediately before dispatch (fails closed once revoked / expired).
+    let fenced = LeaseFencedClient::new(args.loopback.clone(), term.clone());
+
+    // Publish THIS voter's apiserver address behind `default/kubernetes` so
+    // in-cluster clients follow Lease takeover.
+    term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
+        LeaseFencedClient::new(args.endpoints_loopback.clone(), term.clone()),
+        args.store.clone(),
+        args.config.clone(),
+        args.apiserver_port,
+        term_sig.clone(),
+    )));
 
     // Default ServiceAccount controller.
     term_tasks.spawn(run_default_sa_controller(
-        args.loopback.clone(),
+        fenced.clone(),
         args.config.automount_default_sa_token,
         term_sig.clone(),
     ));
@@ -363,7 +511,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
             args.config.node_name.clone()
         };
         term_tasks.spawn(run_node_controller_with_join(
-            args.loopback.clone(),
+            fenced.clone(),
             local_name,
             args.config.pod_cidr,
             args.config.agent_join.as_ref().map(|j| j.node_lease_grace),
@@ -372,19 +520,9 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         ));
     }
 
-    if let Some(pending) = args.pending_kubernetes_slice {
-        let slice_loopback = kubernetes_slice_reconciler_loopback(&args.store, &args.audit);
-        term_tasks.spawn(run_kubernetes_endpoint_slice_reconciler(
-            args.store.clone(),
-            slice_loopback,
-            pending,
-            term_sig.clone(),
-        ));
-    }
-
     if let (Some(ca), Some(csr_cfg)) = (args.csr_ca.clone(), args.config.csr_controller_config()) {
         term_tasks.spawn(run_csr_controller(
-            args.loopback.clone(),
+            fenced.clone(),
             ca,
             csr_cfg,
             None,
@@ -394,7 +532,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
 
     if args.config.agent_join.is_some() {
         term_tasks.spawn(run_endpointslice_controller(
-            args.loopback.clone(),
+            fenced.clone(),
             RequestContext::new(endpointslice_controller_identity()),
             ENDPOINTSLICE_WORKERS,
             None,
@@ -403,7 +541,15 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     }
 
     let core_mgr = if args.config.enable_controllers {
-        start_core_controllers(&args.loopback, &args.root_ca_pem).ok()
+        match start_core_controllers(&fenced, &args.root_ca_pem) {
+            Ok(mgr) => Some(mgr),
+            Err(_start_failed) => {
+                // Never hold the Lease without running the controllers: give
+                // it up so a healthy standby can take over.
+                term.revoke();
+                None
+            }
+        }
     } else {
         None
     };

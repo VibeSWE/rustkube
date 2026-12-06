@@ -397,12 +397,9 @@ impl ClusterPki {
         ensure_private_dir(&dir)?;
         // When using an explicit shared `--pki-dir`, serialize any lazy CA / SA /
         // admin bootstrap under `<pki-dir>/.init.lock` so concurrent voters on one
-        // host never race while initializing shared material.
-        let _shared_lock = if shared_pki {
-            Some(acquire_init_lock(&dir)?)
-        } else {
-            None
-        };
+        // host never race while initializing shared material (reusing the
+        // caller's held `<data-dir>/.init.lock` when both name one directory).
+        let _shared_lock = acquire_shared_pki_lock(config, &dir)?;
         let clock = SystemClock;
 
         let ca = load_or_bootstrap_ca(config, clock)?;
@@ -424,6 +421,76 @@ impl ClusterPki {
         let (admin_cert_pem, admin_key_pem) = load_or_issue_admin(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
 
+        Ok(Self {
+            ca,
+            apiserver_cert_der,
+            apiserver_key_pkcs8_der,
+            admin_cert_pem,
+            admin_key_pem,
+            sa_signing_key,
+        })
+    }
+
+    /// HA control-plane voters: loads the PROVISIONED shared cluster identity
+    /// from `config.pki_dir()` and NEVER generates an independent cluster CA,
+    /// admin identity, or ServiceAccount signing key (`sa.key`).
+    ///
+    /// Every file of [`HA_REQUIRED_PKI_FILES`] (minted once by
+    /// `rustkube-server-single ha-pki --out <DIR>` and distributed to every
+    /// voter via `--pki-dir`) must already exist and validate; otherwise startup
+    /// fails closed so no voter can join quorum and serve under a divergent CA
+    /// or `sa.key` (clients would see TLS / token authentication failures
+    /// depending on which voter serves them). Only a per-node serving
+    /// certificate signed by the SHARED CA may be issued (under
+    /// `<data-dir>/pki`) when the shared `apiserver.crt` SANs do not cover this
+    /// voter's addresses.
+    ///
+    /// Assumes the caller holds [`InitLockGuard`] for `config.data_dir`.
+    ///
+    /// # Errors
+    /// [`ServerError`] naming every missing shared PKI file, or on any
+    /// validation / cryptographic failure.
+    pub(crate) fn load_provisioned_ha_locked(config: &ServerConfig) -> Result<Self, ServerError> {
+        let dir = config.pki_dir();
+        let mut missing = Vec::new();
+        for name in HA_REQUIRED_PKI_FILES {
+            if !path_entry_exists(&dir.join(name))? {
+                missing.push(name);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(err_pki(format!(
+                "HA control-plane voters require the provisioned shared cluster PKI in {} \
+                 (mint it once with `rustkube-server-single ha-pki --out <DIR>` and pass the \
+                 same directory to every voter via --pki-dir); refusing to generate an \
+                 independent cluster CA / sa.key; missing: {}",
+                dir.display(),
+                missing.join(", ")
+            )));
+        }
+        let _shared_lock = acquire_shared_pki_lock(config, &dir)?;
+        validate_public_file(&dir.join("ca.crt"))?;
+        validate_secret_file(&dir.join("ca.key"))?;
+        validate_public_file(&dir.join("admin.crt"))?;
+        validate_secret_file(&dir.join("admin.key"))?;
+        validate_public_file(&dir.join("apiserver.crt"))?;
+        validate_secret_file(&dir.join("apiserver.key"))?;
+        validate_secret_file(&dir.join("sa.key"))?;
+        let clock = SystemClock;
+        // Both `ca.crt` and `ca.key` exist (checked above), so this only loads.
+        let ca = ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
+            .map_err(|e| err_pki(format!("load provisioned cluster CA: {e}")))?;
+        let (dns_sans, ip_sans) = apiserver_sans(config);
+        let (apiserver_cert_der, apiserver_key_pkcs8_der) = load_shared_or_issue_local_apiserver(
+            &dir,
+            &config.data_dir.join("pki"),
+            &ca,
+            &dns_sans,
+            &ip_sans,
+            clock,
+        )?;
+        let (admin_cert_pem, admin_key_pem) = load_provisioned_admin(&dir, &ca, clock)?;
+        let sa_signing_key = load_existing_sa_key(&dir)?;
         Ok(Self {
             ca,
             apiserver_cert_der,
@@ -643,6 +710,60 @@ impl ClusterPki {
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign client cert for {common_name:?}: {e}")))
     }
+}
+
+/// Shared cluster identity files an HA voter requires in `--pki-dir` (written
+/// by `ha-pki`); a voter never generates any of them.
+pub const HA_REQUIRED_PKI_FILES: [&str; 7] = [
+    "ca.crt",
+    "ca.key",
+    "apiserver.crt",
+    "apiserver.key",
+    "admin.crt",
+    "admin.key",
+    "sa.key",
+];
+
+/// `true` iff `a` and `b` both exist and resolve to the same directory inode
+/// (`(st_dev, st_ino)` on Unix).
+pub(crate) fn same_directory(a: &Path, b: &Path) -> Result<bool, ServerError> {
+    let meta = |p: &Path| match fs::metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err_io(format!("stat {}: {e}", p.display()))),
+    };
+    let (Some(ma), Some(mb)) = (meta(a)?, meta(b)?) else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        drop((ma, mb));
+        let canon = |p: &Path| {
+            fs::canonicalize(p).map_err(|e| err_io(format!("canonicalize {}: {e}", p.display())))
+        };
+        Ok(canon(a)? == canon(b)?)
+    }
+}
+
+/// Takes `<pki-dir>/.init.lock` for an explicit shared `--pki-dir`, EXCEPT when
+/// `pki_dir` is the very same directory inode as `<data-dir>`: the caller
+/// already holds that `.init.lock`, and a second independently opened
+/// descriptor's blocking exclusive `flock` would conflict with it inside this
+/// one process (deadlocking startup and SIGTERM shutdown), so the held lock is
+/// reused instead.
+fn acquire_shared_pki_lock(
+    config: &ServerConfig,
+    dir: &Path,
+) -> Result<Option<InitLockGuard>, ServerError> {
+    if config.pki_dir.is_none() || same_directory(dir, &config.data_dir)? {
+        return Ok(None);
+    }
+    acquire_init_lock(dir).map(Some)
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
@@ -1068,4 +1189,150 @@ fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     write_secret_file_atomic(&path, pem.as_bytes())
         .map_err(|e| err_pki(format!("write {}: {e}", path.display())))?;
     Ok(key)
+}
+
+/// HA: loads and verifies the PROVISIONED admin client identity
+/// (`CN=kubernetes-admin`, `O=system:masters`, signed by the shared CA);
+/// never re-issues it.
+fn load_provisioned_admin(
+    dir: &Path,
+    ca: &ClusterCa,
+    clock: SystemClock,
+) -> Result<(String, Zeroizing<String>), ServerError> {
+    let cert_path = dir.join("admin.crt");
+    let key_path = dir.join("admin.key");
+    let cert_pem = fs::read_to_string(&cert_path)
+        .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+    let key_pem = Zeroizing::new(
+        fs::read_to_string(&key_path)
+            .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+    );
+    let probe = AdminKubeconfig {
+        cluster_name: CLUSTER_NAME.to_owned(),
+        server_url: "https://127.0.0.1:6443".to_owned(),
+        context_name: CONTEXT_NAME.to_owned(),
+        user_name: ADMIN_COMMON_NAME.to_owned(),
+        ca_cert_pem: ca.cert_pem().to_owned(),
+        client_cert_pem: cert_pem.clone(),
+        client_key_pem: key_pem.clone(),
+    };
+    let identity = probe.verify(&clock).map_err(|e| {
+        err_pki(format!(
+            "provisioned {} does not verify against the shared cluster CA: {e}",
+            cert_path.display()
+        ))
+    })?;
+    if identity.username != ADMIN_COMMON_NAME
+        || !identity.groups.iter().any(|g| g == GROUP_SYSTEM_MASTERS)
+    {
+        return Err(err_pki(format!(
+            "provisioned {} is not the cluster admin identity (CN={ADMIN_COMMON_NAME}, O={GROUP_SYSTEM_MASTERS})",
+            cert_path.display()
+        )));
+    }
+    Ok((cert_pem, key_pem))
+}
+
+/// HA: loads the PROVISIONED shared ServiceAccount signing key; never generates one.
+fn load_existing_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
+    let path = dir.join("sa.key");
+    validate_secret_file(&path)?;
+    let pem = Zeroizing::new(
+        fs::read_to_string(&path).map_err(|e| err_io(format!("read {}: {e}", path.display())))?,
+    );
+    SigningKey::from_pem(&pem, None).map_err(|e| err_pki(format!("parse {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `f` on a helper thread, failing (instead of hanging the suite) if it
+    /// does not finish within `secs` seconds.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _worker = std::thread::spawn(move || {
+            let _sent = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(v) => v,
+            Err(e) => panic!("operation did not complete within {secs}s (deadlock?): {e}"),
+        }
+    }
+
+    #[test]
+    fn same_data_and_pki_dir_reuses_held_init_lock_without_deadlock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("rk");
+        let mut cfg = ServerConfig::for_tests(&root);
+        cfg.pki_dir = Some(root.clone());
+        // `--data-dir X --pki-dir X`: first boot generates, restart reloads.
+        let first = cfg.clone();
+        let pki = within(60, move || ClusterPki::load_or_bootstrap(&first)).unwrap();
+        let second = cfg.clone();
+        let again = within(60, move || ClusterPki::load_or_bootstrap(&second)).unwrap();
+        assert_eq!(pki.ca_cert_pem(), again.ca_cert_pem());
+        assert!(same_directory(&root, &cfg.pki_dir()).unwrap());
+
+        // A held `<data-dir>/.init.lock` (as `ControlPlaneServer` startup holds it)
+        // must be reused, not re-acquired through a second descriptor.
+        let held = cfg.clone();
+        within(60, move || {
+            let _guard = acquire_init_lock(&held.data_dir).unwrap();
+            ClusterPki::load_or_bootstrap_locked(&held).map(|_| ())
+        })
+        .unwrap();
+
+        // A distinct directory still gets its own `<pki-dir>/.init.lock`.
+        let other = tmp.path().join("other-pki");
+        ensure_private_dir(&other).unwrap();
+        assert!(!same_directory(&root, &other).unwrap());
+        assert!(!same_directory(&root, &tmp.path().join("absent")).unwrap());
+    }
+
+    #[test]
+    fn ha_voter_fails_closed_without_provisioned_shared_pki_and_sa_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pki_dir = tmp.path().join("pki");
+        let mut cfg = ServerConfig::for_tests(tmp.path().join("node-1"));
+        cfg.pki_dir = Some(pki_dir.clone());
+
+        // 1. Empty / absent shared PKI: fail closed, generate NOTHING.
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("ca.crt"), "{err}");
+        assert!(err.to_string().contains("sa.key"), "{err}");
+        for name in HA_REQUIRED_PKI_FILES {
+            assert!(
+                !pki_dir.join(name).exists(),
+                "HA voter must never generate {name}"
+            );
+        }
+
+        // 2. Fully provisioned (`ha-pki`) shared PKI loads.
+        write_shared_cluster_pki(&pki_dir, &[]).unwrap();
+        let ca_before = fs::read(pki_dir.join("ca.crt")).unwrap();
+        let sa_before = fs::read(pki_dir.join("sa.key")).unwrap();
+        let pki = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+        assert_eq!(pki.ca_cert_pem().as_bytes(), ca_before.as_slice());
+
+        // 3. Missing ONLY `sa.key`: fail closed and never mint an independent key.
+        fs::remove_file(pki_dir.join("sa.key")).unwrap();
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("sa.key"), "{err}");
+        assert!(!pki_dir.join("sa.key").exists());
+        assert!(!cfg.data_dir.join("pki").join("sa.key").exists());
+
+        // 4. Missing ONLY the CA key: fail closed, CA untouched.
+        fs::write(pki_dir.join("sa.key"), &sa_before).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(pki_dir.join("sa.key"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(ClusterPki::load_provisioned_ha_locked(&cfg).is_ok());
+        fs::remove_file(pki_dir.join("ca.key")).unwrap();
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("ca.key"), "{err}");
+        assert_eq!(fs::read(pki_dir.join("ca.crt")).unwrap(), ca_before);
+    }
 }

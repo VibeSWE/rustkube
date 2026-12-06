@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rk_controller_runtime::LeaderElectionConfig;
 use rk_raft_store::ha::NodeId;
 
 use crate::error::{ServerError, err_config};
@@ -322,6 +323,21 @@ impl HaClusterConfig {
         }
     }
 
+    /// `coordination.k8s.io/v1` Lease leader-election config (`kube-system/<lease_name>`)
+    /// with this cluster's `--leader-elect-*` timings.
+    #[must_use]
+    pub fn leader_election_config(
+        &self,
+        lease_name: &str,
+        holder_identity: String,
+    ) -> LeaderElectionConfig {
+        LeaderElectionConfig::kube_system(lease_name, holder_identity).with_timings(
+            self.lease_duration,
+            self.renew_deadline,
+            self.retry_period,
+        )
+    }
+
     /// Validates HA Raft consensus and Lease election parameters.
     ///
     /// # Errors
@@ -349,6 +365,12 @@ impl HaClusterConfig {
                 "--leader-elect-lease-duration-ms must be >= 1000",
             ));
         }
+        if self.lease_duration.subsec_nanos() != 0 {
+            return Err(err_config(format!(
+                "--leader-elect-lease-duration-ms {} must be a whole number of seconds (a multiple of 1000: coordination.k8s.io/v1 leaseDurationSeconds is an integer)",
+                self.lease_duration.as_millis()
+            )));
+        }
         if self.renew_deadline.is_zero() || self.renew_deadline >= self.lease_duration {
             return Err(err_config(
                 "--leader-elect-renew-deadline-ms must be > 0 and < lease-duration",
@@ -358,6 +380,22 @@ impl HaClusterConfig {
             return Err(err_config(
                 "--leader-elect-retry-period-ms must satisfy retry_period * 1.2 < renew_deadline",
             ));
+        }
+        // Apply the EXACT `rk_controller_runtime::LeaseElector` rules both HA
+        // electors enforce at construction, so no accepted configuration can
+        // later fail elector construction and silently disable controllers and
+        // scheduling after `/readyz` flipped to ready.
+        for lease in [
+            crate::ha_server::CONTROLLER_MANAGER_LEASE_NAME,
+            crate::ha_server::SCHEDULER_LEASE_NAME,
+        ] {
+            self.leader_election_config(lease, format!("node-{}-validate", self.node_id))
+                .validate()
+                .map_err(|e| {
+                    err_config(format!(
+                        "invalid --leader-elect-* settings for Lease kube-system/{lease}: {e}"
+                    ))
+                })?;
         }
         let dummy_voter = HaVoterConfig {
             node_id: self.node_id,
@@ -770,6 +808,11 @@ impl ServerConfig {
             if self.storage == StorageMode::Ephemeral {
                 return Err(err_config("HA control-plane mode cannot use --ephemeral"));
             }
+            if !self.disable_agent {
+                return Err(err_config(
+                    "HA control-plane mode (--ha-cluster / --node-id + --initial-cluster) requires --disable-agent: HA voters never run an in-process kubelet; worker nodes join via `rustkube agent` (--bootstrap-token / --enable-agent-join)",
+                ));
+            }
             ha.validate()?;
         }
         if self.cni.bin_dirs.is_empty() {
@@ -980,6 +1023,71 @@ mod tests {
         // IPv4 wildcard bind accepts IPv4 on every host interface -> host IPv4 discovery allowed.
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         assert_eq!(c.kubernetes_endpoint_ip(), host_ipv4);
+    }
+
+    fn ha_test_config() -> ServerConfig {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        c.disable_agent = true;
+        let mut ha = HaClusterConfig {
+            node_id: 1,
+            ..HaClusterConfig::default()
+        };
+        for id in 1..=3u64 {
+            let port = 7100 + u16::try_from(id).unwrap();
+            ha.initial_cluster
+                .insert(id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        c.ha = Some(ha);
+        c
+    }
+
+    #[test]
+    fn ha_mode_requires_disable_agent_before_startup() {
+        let mut c = ha_test_config();
+        assert!(c.validate().is_ok());
+        c.disable_agent = false;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("--disable-agent"), "{err}");
+        assert!(err.contains("rustkube agent"), "{err}");
+    }
+
+    #[test]
+    fn ha_lease_timings_follow_lease_elector_rules_before_startup() {
+        let mut c = ha_test_config();
+        let set = |c: &mut ServerConfig, lease: u64, renew: u64, retry: u64| {
+            let ha = c.ha.as_mut().unwrap();
+            ha.lease_duration = Duration::from_millis(lease);
+            ha.renew_deadline = Duration::from_millis(renew);
+            ha.retry_period = Duration::from_millis(retry);
+        };
+        // Defaults and the release-gate timings are accepted.
+        set(&mut c, 15_000, 10_000, 2_000);
+        assert!(c.validate().is_ok());
+        set(&mut c, 2_000, 1_500, 400);
+        assert!(c.validate().is_ok());
+        // `--leader-elect-lease-duration-ms 15500` with default renewal settings:
+        // both electors reject fractional seconds, so validation must fail first.
+        set(&mut c, 15_500, 10_000, 2_000);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("whole number of seconds"), "{err}");
+        // Every accepted config constructs both electors with the exact same rules.
+        for (lease, renew, retry) in [(1_000, 999, 1), (3_000, 2_000, 500), (60_000, 1, 1)] {
+            set(&mut c, lease, renew, retry);
+            let ours = c.validate().is_ok();
+            let ha = c.ha.as_ref().unwrap();
+            let elector = ha
+                .leader_election_config(crate::ha_server::SCHEDULER_LEASE_NAME, "h".to_owned())
+                .validate()
+                .is_ok();
+            assert!(
+                !ours || elector,
+                "accepted {lease}/{renew}/{retry} rejected by elector"
+            );
+        }
+        set(&mut c, 2_000, 2_000, 400);
+        assert!(c.validate().is_err());
+        set(&mut c, 2_000, 1_000, 900);
+        assert!(c.validate().is_err());
     }
 
     #[test]

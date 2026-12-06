@@ -46,13 +46,14 @@ pub enum Command {
 pub const USAGE: &str = "\
 Usage: rustkube-server-single server --single-node [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
-       rustkube-server-single server --ha-cluster --node-id <ID> --initial-cluster <SPEC> [--disable-agent] [OPTIONS]
+       rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
        rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
 
 Options:
   --single-node                Run single-node control plane + kubelet
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
+                               (mandatory with --ha-cluster)
   --data-dir <PATH>            Data root (default: /var/lib/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
@@ -107,7 +108,15 @@ Options:
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
-  --ha-cluster                 Enable 3-voter HA Kubernetes control plane over HaRaftStore
+  --ha-cluster                 Enable 3-voter HA Kubernetes control plane over HaRaftStore.
+                               REQUIRES --disable-agent: HA voters are control-plane only and
+                               never run an in-process kubelet; worker nodes join via
+                               `rustkube agent` (--bootstrap-token / --enable-agent-join).
+                               REQUIRES the provisioned shared cluster PKI (`ha-pki --out <DIR>`:
+                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key) in
+                               --pki-dir on every voter; a voter never generates its own CA/sa.key.
+                               Leader-election timings must be whole seconds (multiples of 1000 ms)
+                               with lease > renew deadline > 1.2 x retry period.
   --node-id <ID>               This voter's id (a member of --initial-cluster)
   --initial-cluster <SPEC>     Every voter's peer address as seen by this voter:
                                `1=HOST:PORT,2=HOST:PORT,3=HOST:PORT`
@@ -1255,6 +1264,47 @@ mod tests {
         assert_eq!(ha.voters(), vec![1, 2, 3]);
         assert_eq!(ha.lease_duration, std::time::Duration::from_millis(3000));
         assert_eq!(ha_cfg.wal.slots, DEFAULT_HA_WAL_SLOTS);
+
+        // HA voters never run an agent: HA without `--disable-agent` is rejected
+        // during parsing (before any startup side effect).
+        for args in [
+            &[
+                "server",
+                "--ha-cluster",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103",
+            ][..],
+            &[
+                "server",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101",
+                "--pki-dir",
+                "/tmp/ha-pki",
+            ][..],
+        ] {
+            let err = parse_args(args.iter().copied()).unwrap_err().to_string();
+            assert!(err.contains("requires --disable-agent"), "{err}");
+        }
+        // Fractional-second Lease durations are rejected before startup.
+        let err = parse_args([
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:7101",
+            "--leader-elect-lease-duration-ms",
+            "15500",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("whole number of seconds"), "{err}");
+        assert!(USAGE.contains("REQUIRES --disable-agent"));
 
         // Conflicts rejected cleanly.
         assert!(parse_args(["server", "--disable-agent", "--spawn-runtime"]).is_err());

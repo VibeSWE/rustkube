@@ -942,4 +942,53 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    // 11. Lease takeover re-publishes `default/kubernetes` for the SURVIVING
+    //     leader: every voter listens on a distinct port, so the Service
+    //     `targetPort` proves the takeover reconcile ran, and the (loopback-only)
+    //     listeners never leave a dead bootstrap endpoint behind.
+    let new_leader_port = i64::from(new_leader_addr.port());
+    let svc_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let svc = https_call(
+            new_leader_addr,
+            "GET",
+            "/api/v1/namespaces/default/services/kubernetes",
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await;
+        let eps = https_call(
+            new_leader_addr,
+            "GET",
+            "/api/v1/namespaces/default/endpoints/kubernetes",
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await;
+        if let (Ok((200, _, svc_body)), Ok((200, _, ep_body))) = (svc, eps) {
+            let svc_json: Value = serde_json::from_str(&svc_body).unwrap();
+            let ep_json: Value = serde_json::from_str(&ep_body).unwrap();
+            let target = svc_json["spec"]["ports"][0]["targetPort"].as_i64();
+            let dead_port = i64::from(leader_addr.port());
+            let advertises_dead = ep_json["subsets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|s| s["ports"].as_array().into_iter().flatten())
+                .any(|p| p["port"].as_i64() == Some(dead_port));
+            if target == Some(new_leader_port) && !advertises_dead {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < svc_deadline,
+            "default/kubernetes was not re-published for new leader {new_leader_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

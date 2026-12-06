@@ -1982,6 +1982,78 @@ impl ApiserverAuthorizer for KubernetesSliceReconcilerAuthorizer {
     }
 }
 
+/// Narrowly scoped internal authorizer for the HA Lease-takeover reconciler of
+/// the apiserver's own `default/kubernetes` Service endpoints
+/// ([`crate::bootstrap::reconcile_kubernetes_service_endpoints`]).
+///
+/// Wired ONLY into the private in-process loopback the active
+/// `kube-controller-manager` Lease holder uses (wrapped in a Lease-term fence)
+/// — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
+/// `get`/`create`/`update` on core `services` and `endpoints` named
+/// `default/kubernetes`, and `get`/`create`/`update`/`delete` on
+/// `discovery.k8s.io/endpointslices` `default/kubernetes` (no subresources,
+/// other names or namespaces, RBAC, or `system:masters`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KubernetesServiceEndpointsAuthorizer;
+
+impl KubernetesServiceEndpointsAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || !attrs.subresource.is_empty()
+            || attrs.namespace != "default"
+        {
+            return false;
+        }
+        let named = |create_collection: bool| {
+            attrs.name == "kubernetes" || (create_collection && attrs.name.is_empty())
+        };
+        match (attrs.api_group, attrs.resource, attrs.verb) {
+            ("", "services" | "endpoints", "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => named(false),
+            ("", "services" | "endpoints", "create")
+            | ("discovery.k8s.io", "endpointslices", "create") => named(true),
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for KubernetesServiceEndpointsAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny(
+                "denied by kubernetes Service endpoints takeover authorizer".to_owned(),
+            )
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        let (decision, reason) = if Self::allowed(attrs) {
+            (
+                RbacDecision::Allow,
+                "allowed by kubernetes Service endpoints takeover authorizer",
+            )
+        } else {
+            (
+                RbacDecision::Deny,
+                "denied by kubernetes Service endpoints takeover authorizer",
+            )
+        };
+        AuthorizerResult {
+            decision,
+            reason: reason.to_owned(),
+            error: String::new(),
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
 #[derive(Clone, Debug)]
 pub struct ChainAuthorizerAdapter {
@@ -2500,6 +2572,127 @@ mod tests {
         assert!(mixed.contains(&custom_cm));
         assert!(mixed.contains(&custom_named_ep));
         assert!(mixed.contains(&custom_pc_list));
+    }
+
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_is_strictly_scoped() {
+        let authz = KubernetesServiceEndpointsAuthorizer;
+        let boot = bootstrap_identity();
+        let admin = Identity::default();
+        let allowed = |identity: &Identity,
+                       verb: &str,
+                       api_group: &str,
+                       resource: &str,
+                       subresource: &str,
+                       namespace: &str,
+                       name: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group,
+                resource,
+                subresource,
+                namespace,
+                name,
+                path: "",
+            }) == ApiDecision::Allow
+        };
+        for (group, resource) in [
+            ("", "services"),
+            ("", "endpoints"),
+            ("discovery.k8s.io", "endpointslices"),
+        ] {
+            for verb in ["get", "create", "update"] {
+                assert!(
+                    allowed(&boot, verb, group, resource, "", "default", "kubernetes"),
+                    "{verb} {resource}"
+                );
+                // Never for other identities, names, namespaces, or subresources.
+                assert!(!allowed(
+                    &admin,
+                    verb,
+                    group,
+                    resource,
+                    "",
+                    "default",
+                    "kubernetes"
+                ));
+                assert!(!allowed(
+                    &boot, verb, group, resource, "", "default", "other"
+                ));
+                assert!(!allowed(
+                    &boot,
+                    verb,
+                    group,
+                    resource,
+                    "",
+                    "kube-system",
+                    "kubernetes"
+                ));
+                assert!(!allowed(
+                    &boot,
+                    verb,
+                    group,
+                    resource,
+                    "status",
+                    "default",
+                    "kubernetes"
+                ));
+            }
+            assert!(allowed(&boot, "create", group, resource, "", "default", ""));
+            for verb in ["list", "watch", "patch", "deletecollection"] {
+                assert!(
+                    !allowed(&boot, verb, group, resource, "", "default", "kubernetes"),
+                    "{verb}"
+                );
+            }
+        }
+        assert!(allowed(
+            &boot,
+            "delete",
+            "discovery.k8s.io",
+            "endpointslices",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "delete",
+            "",
+            "services",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "delete",
+            "",
+            "endpoints",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "get",
+            "",
+            "secrets",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "update",
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            "",
+            "",
+            "kubernetes"
+        ));
     }
 
     #[test]

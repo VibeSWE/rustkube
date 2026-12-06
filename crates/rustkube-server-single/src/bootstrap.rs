@@ -891,6 +891,36 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
     }
 }
 
+/// HA Lease takeover: re-publishes `Service`, `Endpoints`, and `EndpointSlice`
+/// `default/kubernetes` for THIS voter's apiserver listener so in-cluster
+/// clients dialing the `kubernetes` Service reach the surviving leader instead
+/// of a dead bootstrap voter, even when the bootstrap marker is already
+/// complete. Runs as `system:rk-bootstrap` over a dedicated, Lease-term-fenced
+/// loopback.
+///
+/// # Errors
+/// [`ServerError`] on API failure (the caller retries while the term lasts).
+pub(crate) async fn reconcile_kubernetes_service_endpoints<C: RkClient>(
+    client: &C,
+    config: &ServerConfig,
+    apiserver_port: u16,
+) -> Result<Option<PendingKubernetesSlice>, ServerError> {
+    let ctx = RequestContext::new(bootstrap_identity());
+    let endpoint_ip = config.kubernetes_endpoint_ip();
+    ensure_kubernetes_service(client, &ctx, config, apiserver_port).await?;
+    ensure_kubernetes_endpoints(client, &ctx, endpoint_ip, apiserver_port).await?;
+    let outcome =
+        ensure_kubernetes_endpoint_slice(client, &ctx, endpoint_ip, apiserver_port).await?;
+    Ok(
+        (outcome == KubernetesSliceOutcome::PendingFinalization).then_some(
+            PendingKubernetesSlice {
+                endpoint_ip,
+                apiserver_port,
+            },
+        ),
+    )
+}
+
 /// One-time, idempotent R1-to-R2 upgrade migration for
 /// `ClusterRole/system:rk-bootstrap`.
 ///
@@ -1501,7 +1531,11 @@ where
     for crb in bootstrap_cluster_role_bindings_for_mode(&config.node_name, config.disable_agent) {
         let c = client.clone();
         let ctx = ctx.clone();
-        if crb.metadata.name == "system:node" && !config.disable_agent {
+        if crb.metadata.name == "system:node" {
+            // ALWAYS reconcile, including `--disable-agent` (desired node
+            // subjects EMPTY): a server switched to control-plane-only mode must
+            // strip the retired `system:node:<name>` subject (Pod / Node mutation
+            // grants) while preserving operator-added subjects.
             wave3.spawn(async move {
                 reconcile_system_node_binding(&c, &ctx, crb, needs_full_bootstrap).await
             });
@@ -1767,6 +1801,166 @@ mod kubernetes_slice_tests {
         let owned_v6_before = owned_v6.clone();
         assert!(!reconcile_kubernetes_slice(&mut owned_v6, &desired));
         assert_eq!(owned_v6, owned_v6_before);
+    }
+
+    fn mem_pipeline_client() -> (RaftStore, rk_apiserver::LoopbackClient<RaftStore>) {
+        use rk_apiserver::ApiPipeline;
+        use rk_raft_store::{MemCheckpointStore, RaftConfig};
+        use rk_wal::{Geometry, MemStore};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let client = rk_apiserver::LoopbackClient::new(Arc::new(ApiPipeline::new(store.clone())));
+        (store, client)
+    }
+
+    #[tokio::test]
+    async fn switching_to_disable_agent_strips_retired_node_subject_but_keeps_operator_subjects() {
+        let (store, client) = mem_pipeline_client();
+        let ctx = RequestContext::new(bootstrap_identity());
+
+        // 1. First boot WITH the local agent: `system:node:cp-1` is bound.
+        let mut cfg = ServerConfig::for_tests("/tmp/rk-unused");
+        cfg.node_name = "cp-1".to_owned();
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &cfg,
+            6443,
+            BootstrapPlan::Full,
+        ))
+        .await
+        .unwrap();
+        async fn get_binding(
+            client: &rk_apiserver::LoopbackClient<RaftStore>,
+            ctx: &RequestContext,
+        ) -> ClusterRoleBindingObj {
+            client
+                .get_typed::<ClusterRoleBindingObj>(
+                    ctx,
+                    NamespaceScope::Cluster,
+                    "system:node",
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap()
+        }
+        let mut binding = get_binding(&client, &ctx).await;
+        let node_subject = format!("{NODE_USER_PREFIX}cp-1");
+        assert!(binding.0.subjects.iter().any(|s| s.name == node_subject));
+
+        // An operator attaches their own subject.
+        let operator = Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "ops:node-debuggers".to_owned(),
+            namespace: String::new(),
+        };
+        binding.0.subjects.push(operator.clone());
+        client
+            .update_typed(&ctx, &binding, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        // 2. Restart (steady state) with `--disable-agent`.
+        cfg.disable_agent = true;
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &cfg,
+            6443,
+            BootstrapPlan::Steady,
+        ))
+        .await
+        .unwrap();
+        let after = get_binding(&client, &ctx).await;
+        assert!(
+            !after
+                .0
+                .subjects
+                .iter()
+                .any(|s| s.kind == "User" && s.name.starts_with(NODE_USER_PREFIX)),
+            "retired node subject must be removed: {:?}",
+            after.0.subjects
+        );
+        assert!(
+            after.0.subjects.contains(&operator),
+            "operator-added subject must survive: {:?}",
+            after.0.subjects
+        );
+    }
+
+    #[tokio::test]
+    async fn takeover_reconcile_republishes_kubernetes_endpoints_for_the_new_leader() {
+        let (store, client) = mem_pipeline_client();
+        let ctx = RequestContext::new(bootstrap_identity());
+
+        // Voter 1 bootstraps the cluster and publishes ITS address.
+        let mut v1 = ServerConfig::for_tests("/tmp/rk-unused");
+        v1.disable_agent = true;
+        v1.bind_addr = "192.0.2.11:6443".parse().unwrap();
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &v1,
+            6443,
+            BootstrapPlan::Full,
+        ))
+        .await
+        .unwrap();
+
+        // Voter 2 takes over the Lease after voter 1 died (bootstrap marker complete).
+        let mut v2 = v1.clone();
+        v2.bind_addr = "192.0.2.12:7443".parse().unwrap();
+        let pending = Box::pin(reconcile_kubernetes_service_endpoints(&client, &v2, 7443))
+            .await
+            .unwrap();
+        assert!(pending.is_none());
+
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let ep = client
+            .get_typed::<EndpointsObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        let subset = ep.0.subsets.first().unwrap();
+        assert_eq!(
+            subset
+                .addresses
+                .iter()
+                .map(|a| a.ip.as_str())
+                .collect::<Vec<_>>(),
+            vec!["192.0.2.12"]
+        );
+        assert_eq!(subset.ports.first().unwrap().port, 7443);
+        let slice = client
+            .get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        let addrs = slice
+            .0
+            .endpoints
+            .iter()
+            .flatten()
+            .flat_map(|e| e.addresses.iter().flatten())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(addrs, vec!["192.0.2.12".to_owned()]);
+        let svc = client
+            .get_typed::<ServiceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.0.spec.ports.first().unwrap().target_port,
+            IntOrString::from_int(7443)
+        );
     }
 
     #[tokio::test]

@@ -11,11 +11,21 @@ key file, then drives pinned `kubectl v1.37.3` (from
   3. Leader CRUD (`ConfigMap`), encrypted `Secret` (`rk-crypto-kms`), CRD +
      Custom Resource (`with_crds()`), and zero local `Node` registration (`--disable-agent`).
   4. Linearizable follower reads via pinned `kubectl v1.37.3` on both followers.
-  5. Zero plaintext secret bytes in any voter's on-disk HA WAL/checkpoints.
+  5. Encryption at rest, inspected for real: every voter's HA store dir MUST
+     exist with readable WAL segments; zstd-compressed `RKHS` checkpoints are
+     decoded (failing closed if they cannot be); ZERO plaintext Secret sentinel
+     bytes in raw WAL segments or decoded checkpoints, and a POSITIVE KMS v2
+     envelope (`k8s:enc:kms:v2:`) next to the Secret's storage key.
   6. Single active `kube-system/kube-controller-manager` and
-     `kube-system/kube-scheduler` `Lease` holders.
+     `kube-system/kube-scheduler` `Lease` holders, and `default/kubernetes`
+     Endpoints + EndpointSlice publishing the leader's API endpoint.
   7. Leader `SIGKILL` failover (< 5.0s), zero lost committed objects, clean
-     post-failover writes on the new leader, and Lease takeover.
+     post-failover writes on the new leader, Lease takeover, and
+     `default/kubernetes` Endpoints + EndpointSlice re-published for the
+     SURVIVING leader with a successful HTTPS call to the published endpoint.
+  8. Graceful SIGTERM teardown of every surviving voter BEFORE the verdict:
+     a crash, non-zero exit, SIGTERM timeout, or SIGKILL escalation fails the
+     gate (cleanup itself stays unconditional in `finally:`).
 
 Every check uses explicit `check()` (never bare `assert`) so `--self-test` and
 live runs behave identically under `PYTHONOPTIMIZE=2`. All child processes run
@@ -28,7 +38,9 @@ import argparse
 import base64
 import http.client
 import json
+import ipaddress
 import os
+import shutil
 import signal
 import socket
 import ssl
@@ -47,6 +59,13 @@ from skewharness import install as skew_install  # noqa: E402
 KUBECTL_SLOT = "1.37"
 VOTER_IDS = (1, 2, 3)
 FAILOVER_BUDGET_S = 5.0
+SIGTERM_GRACE_S = 20.0
+SECRET_NAME = "ha-gate-secret"
+SECRET_STORAGE_KEY = f"/registry/secrets/default/{SECRET_NAME}".encode()
+KMS_ENVELOPE_PREFIX = b"k8s:enc:kms:v2:"
+ENVELOPE_WINDOW = 512
+SNAPSHOT_MAGIC = b"RKHS"
+ZSTD_FRAME_MAGIC = b"\x28\xb5\x2f\xfd"
 
 WIDGET_CRD_YAML = """\
 apiVersion: apiextensions.k8s.io/v1
@@ -115,21 +134,168 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def scan_dir_for_bytes(root: Path, needle: bytes) -> Path | None:
-    """Returns the first regular file under `root` containing `needle`, else None."""
-    if not root.exists():
-        return None
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
+def zstd_decompress(frame: bytes) -> bytes:
+    """Decompresses ONE complete zstd frame (trailing bytes ignored), failing closed."""
+    try:
+        from compression import zstd as stdlib_zstd  # Python >= 3.14
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        dec = stdlib_zstd.ZstdDecompressor()
+        try:
+            out = dec.decompress(frame)
+        except stdlib_zstd.ZstdError as e:
+            raise GateError(f"zstd decode failed: {e}") from e
+        check(dec.eof, "zstd frame is truncated")
+        return out
+    try:
+        import zstandard  # type: ignore[import-not-found]
+    except ImportError:
+        zstandard = None
+    if zstandard is not None:
+        try:
+            dobj = zstandard.ZstdDecompressor().decompressobj()
+            out = dobj.decompress(frame)
+        except zstandard.ZstdError as e:
+            raise GateError(f"zstd decode failed: {e}") from e
+        check(dobj.eof, "zstd frame is truncated")
+        return out
+    zstd_bin = shutil.which("zstd")
+    check(zstd_bin is not None, "no zstd decoder available (need Python >= 3.14, `zstandard`, or `zstd`)")
+    res = subprocess.run([str(zstd_bin), "-d", "-c", "-q"], input=frame, capture_output=True, check=False)
+    check(res.returncode == 0, f"zstd decode failed: {res.stderr.decode(errors='replace').strip()}")
+    return res.stdout
+
+
+def zstd_compress(data: bytes) -> bytes:
+    """Self-test helper: compresses `data` into one zstd frame."""
+    try:
+        from compression import zstd as stdlib_zstd  # Python >= 3.14
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        return stdlib_zstd.compress(data)
+    try:
+        import zstandard  # type: ignore[import-not-found]
+    except ImportError:
+        zstandard = None
+    if zstandard is not None:
+        return zstandard.ZstdCompressor().compress(data)
+    zstd_bin = shutil.which("zstd")
+    check(zstd_bin is not None, "no zstd encoder available for the self-test")
+    res = subprocess.run([str(zstd_bin), "-c", "-q"], input=data, capture_output=True, check=False)
+    check(res.returncode == 0, "zstd compress failed")
+    return res.stdout
+
+
+def decode_checkpoint_payload(blob: bytes) -> bytes:
+    """Decodes the zstd payload of an HA checkpoint (`RKHS` envelope or bare frame).
+
+    The `RKHS` header is variable-length (optional fields + membership), so every
+    zstd frame-magic offset is tried; the payload is the frame that decodes. Fails
+    closed when none does.
+    """
+    errors: list[str] = []
+    offset = blob.find(ZSTD_FRAME_MAGIC)
+    while offset != -1:
+        try:
+            return zstd_decompress(blob[offset:])
+        except GateError as e:
+            errors.append(f"@{offset}: {e}")
+        offset = blob.find(ZSTD_FRAME_MAGIC, offset + 1)
+    raise GateError(f"compressed checkpoint has no decodable zstd payload ({'; '.join(errors) or 'no zstd frame'})")
+
+
+def envelope_near_key(blob: bytes, key: bytes) -> bool:
+    """True if a KMS v2 envelope prefix sits within `ENVELOPE_WINDOW` bytes of `key`."""
+    pos = blob.find(key)
+    while pos != -1:
+        lo = max(0, pos - ENVELOPE_WINDOW)
+        hi = pos + len(key) + ENVELOPE_WINDOW
+        if KMS_ENVELOPE_PREFIX in blob[lo:hi]:
+            return True
+        pos = blob.find(key, pos + 1)
+    return False
+
+
+def inspect_encrypted_store(
+    store_dir: Path,
+    sentinels: list[bytes],
+    secret_key: bytes,
+) -> dict[str, Any]:
+    """Fail-closed encryption-at-rest inspection of one voter's HA store dir.
+
+    Requires `store_dir/wal` to hold readable, non-empty WAL segments; decodes
+    every zstd-compressed checkpoint (`RKHS` / zstd magic) and fails if one cannot
+    be decoded; asserts ZERO plaintext `sentinels` in raw files and decoded
+    checkpoints; and asserts a KMS v2 envelope next to `secret_key` in a WAL
+    segment or decoded checkpoint.
+    """
+    check(store_dir.is_dir(), f"HA store dir missing: {store_dir}")
+    wal_dir = store_dir / "wal"
+    check(wal_dir.is_dir(), f"HA WAL dir missing: {wal_dir}")
+    summary: dict[str, Any] = {"wal_segments": 0, "checkpoints_decoded": 0, "files": 0, "envelope_found_in": []}
+    def _walk_error(err: OSError) -> None:
+        raise GateError(f"unreadable directory under {store_dir}: {err}")
+
+    for dirpath, _dirnames, filenames in os.walk(store_dir, onerror=_walk_error):
+        for name in sorted(filenames):
             path = Path(dirpath) / name
-            if not path.is_file() or path.is_symlink():
+            if path.is_symlink() or not path.is_file():
                 continue
             try:
                 data = path.read_bytes()
-            except OSError:
-                continue
-            if needle in data:
-                return path
+            except OSError as e:
+                raise GateError(f"unreadable store file {path}: {e}") from e
+            summary["files"] += 1
+            blobs: list[tuple[str, bytes]] = [("raw", data)]
+            if path.parent == wal_dir and data:
+                summary["wal_segments"] += 1
+            if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
+                blobs.append(("decoded-checkpoint", decode_checkpoint_payload(data)))
+                summary["checkpoints_decoded"] += 1
+            for kind, blob in blobs:
+                for needle in sentinels:
+                    check(needle not in blob, f"plaintext Secret bytes found in {kind} {path}")
+                if (kind != "raw" or path.parent == wal_dir) and envelope_near_key(blob, secret_key):
+                    summary["envelope_found_in"].append(f"{kind}:{path.relative_to(store_dir)}")
+    check(summary["wal_segments"] > 0, f"no readable WAL segments under {wal_dir}")
+    check(
+        bool(summary["envelope_found_in"]),
+        f"no KMS envelope ({KMS_ENVELOPE_PREFIX.decode()}) found for {secret_key.decode()} in WAL segments or decoded checkpoints under {store_dir}",
+    )
+    return summary
+
+
+def host_ipv4() -> str | None:
+    """Primary non-loopback IPv4 (route lookup; `/proc/net/fib_trie` fallback)."""
+    def usable(ip: str) -> bool:
+        try:
+            a = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return False
+        return not (a.is_unspecified or a.is_loopback or a.is_link_local or a.is_multicast or ip == "255.255.255.255")
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = s.getsockname()[0]
+            if usable(ip):
+                return ip
+    except OSError:
+        pass
+    try:
+        lines = Path("/proc/net/fib_trie").read_text().splitlines()
+    except OSError:
+        return None
+    prev = ""
+    for line in lines:
+        t = line.strip()
+        if t.startswith("/32 host LOCAL"):
+            if usable(prev):
+                return prev
+        else:
+            prev = t.lstrip("|-+ ")
     return None
 
 
@@ -166,8 +332,9 @@ def https_request(
     ctx: ssl.SSLContext,
     body: bytes | None = None,
     timeout: float = 5.0,
+    host: str = "127.0.0.1",
 ) -> tuple[int, dict[str, str], bytes]:
-    conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=timeout)
+    conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=timeout)
     try:
         headers = {"Accept": "application/json"}
         if body is not None:
@@ -199,27 +366,58 @@ def run_kubectl(
     )
 
 
-def terminate_pgroup(proc: subprocess.Popen[bytes], grace: float = 3.0) -> None:
-    """Terminates a child's entire process group cleanly, escalating to SIGKILL."""
-    if proc.poll() is not None:
-        return
+def terminate_pgroup(proc: subprocess.Popen[bytes], grace: float = SIGTERM_GRACE_S) -> dict[str, Any]:
+    """SIGTERMs a child's process group and records HOW it stopped.
+
+    Escalates to SIGKILL only after `grace` seconds; the returned record states
+    whether the child had already exited (crash), its exit status, and whether
+    the SIGTERM timed out / needed SIGKILL, so the verdict can require a clean
+    exit-0 shutdown.
+    """
+    result: dict[str, Any] = {
+        "already_exited": False,
+        "exit_code": None,
+        "sigterm_timed_out": False,
+        "sigkill_escalation": False,
+        "reap_timed_out": False,
+    }
+    rc = proc.poll()
+    if rc is not None:
+        result["already_exited"] = True
+        result["exit_code"] = rc
+        return result
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
-        return
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.05)
+        pass
+    try:
+        result["exit_code"] = proc.wait(timeout=grace)
+        return result
+    except subprocess.TimeoutExpired:
+        result["sigterm_timed_out"] = True
+    result["sigkill_escalation"] = True
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
         pass
+    try:
+        result["exit_code"] = proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        result["reap_timed_out"] = True
+    return result
+
+
+def shutdown_failures(records: dict[int, dict[str, Any]]) -> list[str]:
+    """Every surviving voter must have exited 0 on SIGTERM within the grace period."""
+    failures: list[str] = []
+    for vid, rec in sorted(records.items()):
+        if rec.get("already_exited"):
+            failures.append(f"voter {vid} was not running at teardown (crashed, exit {rec.get('exit_code')})")
+        elif rec.get("sigterm_timed_out") or rec.get("sigkill_escalation") or rec.get("reap_timed_out"):
+            failures.append(f"voter {vid} hung on SIGTERM and needed SIGKILL (exit {rec.get('exit_code')})")
+        elif rec.get("exit_code") != 0:
+            failures.append(f"voter {vid} exited {rec.get('exit_code')} on SIGTERM (expected 0)")
+    return failures
 
 
 def kill_pgroup_sigkill(proc: subprocess.Popen[bytes]) -> None:
@@ -246,7 +444,70 @@ def resolve_server_binary(bin_dir: str | None) -> Path:
     return candidate
 
 
-def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
+def get_json(port: int, path: str, ctx: ssl.SSLContext, host: str = "127.0.0.1") -> dict[str, Any] | None:
+    try:
+        code, _, raw = https_request(port, "GET", path, ctx, timeout=3.0, host=host)
+    except OSError:
+        return None
+    if code != 200:
+        return None
+    try:
+        obj = json.loads(raw.decode())
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def published_kubernetes_endpoints(ep: dict[str, Any], es: dict[str, Any]) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """(`Endpoints`, `EndpointSlice`) `default/kubernetes` (ip, port) pairs."""
+    ep_pairs: set[tuple[str, int]] = set()
+    for subset in ep.get("subsets") or []:
+        ports = [int(p.get("port", 0)) for p in subset.get("ports") or []]
+        for addr in subset.get("addresses") or []:
+            for port in ports:
+                ep_pairs.add((str(addr.get("ip", "")), port))
+    es_pairs: set[tuple[str, int]] = set()
+    es_ports = [int(p.get("port", 0)) for p in es.get("ports") or []]
+    for endpoint in es.get("endpoints") or []:
+        for addr in endpoint.get("addresses") or []:
+            for port in es_ports:
+                es_pairs.add((str(addr), port))
+    return ep_pairs, es_pairs
+
+
+def wait_kubernetes_endpoints(
+    query_port: int,
+    ctx: ssl.SSLContext,
+    want: tuple[str, int],
+    timeout: float = 15.0,
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """Polls until `default/kubernetes` Endpoints AND EndpointSlice publish exactly `want`."""
+    deadline = time.monotonic() + timeout
+    seen: tuple[set[tuple[str, int]], set[tuple[str, int]]] = (set(), set())
+    while time.monotonic() < deadline:
+        ep = get_json(query_port, "/api/v1/namespaces/default/endpoints/kubernetes", ctx)
+        es = get_json(query_port, "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes", ctx)
+        if ep is not None and es is not None:
+            seen = published_kubernetes_endpoints(ep, es)
+            if seen[0] == {want} and seen[1] == {want}:
+                return seen
+        time.sleep(0.1)
+    raise GateError(f"default/kubernetes Endpoints/EndpointSlice did not converge to {want}: endpoints={seen[0]} slice={seen[1]}")
+
+
+def new_report(binary: str = "", kubectl: str = "") -> dict[str, Any]:
+    return {
+        "gate": "rustkube-server-ha",
+        "kubectl": kubectl,
+        "binary": binary,
+        "ok": False,
+        "checks": {},
+    }
+
+
+def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
+    """Runs the live gate, filling `report`; sets `report["ok"]` ONLY after every
+    check AND a clean SIGTERM teardown of every surviving voter passed."""
     binary = resolve_server_binary(args.bin_dir)
     kubectl_bin = skew_install.resolve(
         skew_install.default_cache_dir(),
@@ -254,16 +515,16 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
         KUBECTL_SLOT,
         auto_install=not args.no_download,
     )
+    report["binary"] = str(binary)
+    report["kubectl"] = str(kubectl_bin)
+    host_ip = host_ipv4()
+    check(host_ip is not None, "no usable non-loopback host IPv4: cannot verify default/kubernetes Service endpoints")
+    report["checks"]["host_ip"] = host_ip
 
     procs: dict[int, subprocess.Popen[bytes]] = {}
     log_files: list[Any] = []
-    report: dict[str, Any] = {
-        "gate": "rustkube-server-ha",
-        "kubectl": str(kubectl_bin),
-        "binary": str(binary),
-        "ok": False,
-        "checks": {},
-    }
+    sentinel = "rk-server-ha-gate-secret-9988776655"
+    sentinels = [sentinel.encode(), base64.b64encode(sentinel.encode())]
 
     with tempfile.TemporaryDirectory(prefix="rk-server-ha-") as tmp:
         root = Path(tmp)
@@ -284,6 +545,8 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
         api_ports = {i: free_port() for i in VOTER_IDS}
         data_dirs = {i: root / f"node-{i}" for i in VOTER_IDS}
         initial_cluster = ",".join(f"{i}=127.0.0.1:{raft_ports[i]}" for i in VOTER_IDS)
+        checks_passed = False
+        shutdown_records: dict[int, dict[str, Any]] = {}
 
         try:
             for i in VOTER_IDS:
@@ -316,8 +579,12 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
                     f"cp-{i}",
                     "--initial-cluster",
                     initial_cluster,
+                    # Wildcard listener + routable --node-ip: every voter
+                    # publishes `<host-ip>:<its port>` behind default/kubernetes.
                     "--bind-addr",
-                    f"127.0.0.1:{api_ports[i]}",
+                    f"0.0.0.0:{api_ports[i]}",
+                    "--node-ip",
+                    str(host_ip),
                     "--data-dir",
                     str(data_dirs[i]),
                     "--pki-dir",
@@ -403,11 +670,10 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
             )
             check(cm_res.returncode == 0, f"kubectl create configmap failed: {cm_res.stderr}")
 
-            sentinel = "rk-server-ha-gate-secret-9988776655"
             sec_res = run_kubectl(
                 kubectl_bin,
                 kcs[leader_id],
-                ["create", "secret", "generic", "ha-gate-secret", f"--from-literal=key={sentinel}"],
+                ["create", "secret", "generic", SECRET_NAME, f"--from-literal=key={sentinel}"],
             )
             check(sec_res.returncode == 0, f"kubectl create secret failed: {sec_res.stderr}")
 
@@ -434,7 +700,7 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
                 check(got_cm.returncode == 0, f"follower {fid} get cm failed: {got_cm.stderr}")
                 check(json.loads(got_cm.stdout)["data"]["mode"] == "ha", f"follower {fid} stale cm")
 
-                got_sec = run_kubectl(kubectl_bin, kcs[fid], ["get", "secret", "ha-gate-secret", "-o", "json"])
+                got_sec = run_kubectl(kubectl_bin, kcs[fid], ["get", "secret", SECRET_NAME, "-o", "json"])
                 check(got_sec.returncode == 0, f"follower {fid} get secret failed: {got_sec.stderr}")
                 decoded = base64.b64decode(json.loads(got_sec.stdout)["data"]["key"]).decode()
                 check(decoded == sentinel, f"follower {fid} secret mismatch")
@@ -445,11 +711,12 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
                 check(cr_json["spec"]["color"] == "indigo" and cr_json["spec"]["size"] == 5, f"follower {fid} widget mismatch")
             report["checks"]["follower_linearizable_reads"] = True
 
-            # 6. Zero plaintext secret bytes in any voter's on-disk HA WAL/checkpoints.
-            for i in VOTER_IDS:
-                leaked = scan_dir_for_bytes(data_dirs[i] / "ha", sentinel.encode())
-                check(leaked is None, f"voter {i} leaked plaintext secret on disk: {leaked}")
-            report["checks"]["kms_zero_plaintext_on_disk"] = True
+            # 6. Encryption at rest on EVERY voter: required WAL, decoded zstd
+            #    checkpoints, zero plaintext, and a positive KMS envelope.
+            report["checks"]["kms_at_rest_live"] = {
+                str(i): inspect_encrypted_store(data_dirs[i] / "ha", sentinels, SECRET_STORAGE_KEY)
+                for i in VOTER_IDS
+            }
 
             # 7. Verify single active controller-manager & scheduler Lease holders.
             lease_deadline = time.monotonic() + 10.0
@@ -467,6 +734,10 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
             check(cm_holder.startswith(f"node-{leader_id}-"), f"unexpected controller-manager Lease holder: {cm_holder!r}")
             check(sched_holder.startswith(f"node-{leader_id}-"), f"unexpected scheduler Lease holder: {sched_holder!r}")
             report["checks"]["lease_holders_before"] = {"cm": cm_holder, "scheduler": sched_holder}
+
+            # 7b. `default/kubernetes` publishes the CURRENT leader's endpoint.
+            wait_kubernetes_endpoints(api_ports[leader_id], ssl_ctx, (str(host_ip), api_ports[leader_id]))
+            report["checks"]["kubernetes_endpoints_before"] = f"{host_ip}:{api_ports[leader_id]}"
 
             # 8. Leader SIGKILL failover (< 5.0s)!
             t_kill = time.monotonic()
@@ -495,7 +766,7 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
             # 9. Zero lost committed objects + clean post-failover writes + follower read.
             for resource_args in (
                 ["get", "configmap", "ha-gate-cm"],
-                ["get", "secret", "ha-gate-secret"],
+                ["get", "secret", SECRET_NAME],
                 ["get", "widget", "alpha"],
             ):
                 r = run_kubectl(kubectl_bin, kcs[new_leader_id], resource_args)
@@ -535,20 +806,184 @@ def run_live_gate(args: argparse.Namespace) -> dict[str, Any]:
             check(cm_after.startswith(f"node-{new_leader_id}-"), f"cm Lease did not transition: {cm_after!r}")
             check(sched_after.startswith(f"node-{new_leader_id}-"), f"scheduler Lease did not transition: {sched_after!r}")
             report["checks"]["lease_holders_after"] = {"cm": cm_after, "scheduler": sched_after}
-            report["ok"] = True
-            return report
+
+            # 11. `default/kubernetes` re-published for the SURVIVING leader (never
+            #     the dead bootstrap endpoint), and the published endpoint serves
+            #     authenticated HTTPS (in-cluster clients follow the takeover).
+            want = (str(host_ip), api_ports[new_leader_id])
+            wait_kubernetes_endpoints(api_ports[remaining_follower], ssl_ctx, want)
+            ep_code, _, ep_body = https_request(want[1], "GET", "/readyz", ssl_ctx, timeout=5.0, host=want[0])
+            check(ep_code == 200, f"HTTPS /readyz via published endpoint {want} failed: {ep_code} {ep_body!r}")
+            svc_kc = root / "service-endpoint.kubeconfig"
+            svc_kc.write_text(rewrite_kubeconfig_server(base_kc, f"https://{want[0]}:{want[1]}"))
+            os.chmod(svc_kc, 0o600)
+            via_ep = run_kubectl(kubectl_bin, svc_kc, ["get", "configmap", "ha-gate-cm", "-o", "json"])
+            check(via_ep.returncode == 0, f"kubectl via published endpoint {want} failed: {via_ep.stderr}")
+            report["checks"]["kubernetes_endpoints_after"] = f"{want[0]}:{want[1]}"
+            checks_passed = True
         finally:
-            for proc in list(procs.values()):
-                terminate_pgroup(proc)
+            # Unconditional teardown. The surviving voters are stopped with
+            # SIGTERM (current leader first, while it still has quorum) and
+            # their exit status is recorded for the verdict below.
+            order = sorted(procs, key=lambda vid: 0 if vid == report["checks"].get("new_leader") else 1)
+            for vid in order:
+                shutdown_records[vid] = terminate_pgroup(procs[vid])
+            report["shutdown"] = {str(k): v for k, v in sorted(shutdown_records.items())}
             for lf in log_files:
                 try:
                     lf.close()
                 except OSError:
                     pass
 
+        # Verdict AFTER teardown: clean exit-0 SIGTERM shutdown of every survivor.
+        failures = shutdown_failures(shutdown_records)
+        check(checks_passed and len(shutdown_records) == len(VOTER_IDS) - 1, f"expected {len(VOTER_IDS) - 1} surviving voters at teardown, got {sorted(shutdown_records)}")
+        check(not failures, "unclean voter shutdown: " + "; ".join(failures))
+        # At rest after shutdown (including the SIGKILLed voter): same inspection.
+        report["checks"]["kms_at_rest_final"] = {
+            str(i): inspect_encrypted_store(data_dirs[i] / "ha", sentinels, SECRET_STORAGE_KEY)
+            for i in VOTER_IDS
+        }
+        report["ok"] = True
+
+
+def _spawn_self_test_child(code: str) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _wait_child_ready(proc: subprocess.Popen[bytes], marker: Path) -> None:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not marker.exists():
+        check(proc.poll() is None, "self-test child exited early")
+        time.sleep(0.02)
+    check(marker.exists(), "self-test child never installed its SIGTERM handler")
+
+
+def self_test_store_inspection(tmp: Path) -> None:
+    sentinel = b"rk-self-test-sentinel-123"
+    sentinels = [sentinel, base64.b64encode(sentinel)]
+    key = SECRET_STORAGE_KEY
+
+    def expect_fail(store: Path, why: str) -> None:
+        try:
+            inspect_encrypted_store(store, sentinels, key)
+        except GateError:
+            return
+        raise GateError(f"store inspection unexpectedly PASSED: {why}")
+
+    def checkpoint(payload: bytes) -> bytes:
+        # `RKHS` envelope: magic + version/flags + header words + zstd payload.
+        header = SNAPSHOT_MAGIC + b"\x01\x00\x04\x00" + os.urandom(48)
+        return header + zstd_compress(payload)
+
+    envelope_record = b"\x0a" + key + b"\x12\x40" + KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
+
+    # (a) Missing store dir / missing or empty WAL -> FAIL.
+    expect_fail(tmp / "absent", "missing store dir")
+    empty = tmp / "empty"
+    (empty / "wal").mkdir(parents=True)
+    expect_fail(empty, "no WAL segments")
+
+    # (b) zstd-compressed checkpoint containing the plaintext sentinel -> FAIL
+    #     (raw byte scanning alone would miss it).
+    leaky = tmp / "leaky"
+    (leaky / "wal").mkdir(parents=True)
+    (leaky / "checkpoints").mkdir()
+    (leaky / "wal" / "seg-0").write_bytes(envelope_record)
+    leaky_ckpt = checkpoint(b"\x0a" + key + b"\x12\x20" + sentinel + b"-plaintext-secret")
+    check(sentinel not in leaky_ckpt, "self-test fixture must hide the sentinel behind zstd")
+    (leaky / "checkpoints" / "ckpt-1").write_bytes(leaky_ckpt)
+    expect_fail(leaky, "compressed checkpoint with plaintext sentinel")
+
+    # Undecodable compressed checkpoint -> FAIL closed.
+    broken = tmp / "broken"
+    (broken / "wal").mkdir(parents=True)
+    (broken / "checkpoints").mkdir()
+    (broken / "wal" / "seg-0").write_bytes(envelope_record)
+    (broken / "checkpoints" / "ckpt-1").write_bytes(SNAPSHOT_MAGIC + b"\x01\x00" + ZSTD_FRAME_MAGIC + b"garbage")
+    expect_fail(broken, "undecodable checkpoint")
+
+    # Plaintext sentinel in a raw WAL segment -> FAIL.
+    raw_leak = tmp / "raw-leak"
+    (raw_leak / "wal").mkdir(parents=True)
+    (raw_leak / "wal" / "seg-0").write_bytes(envelope_record + b"..." + sentinel)
+    expect_fail(raw_leak, "plaintext in WAL")
+
+    # No KMS envelope for the Secret key anywhere -> FAIL (positive check).
+    no_env = tmp / "no-envelope"
+    (no_env / "wal").mkdir(parents=True)
+    (no_env / "wal" / "seg-0").write_bytes(b"\x0a" + key + b"\x12\x10" + os.urandom(16))
+    expect_fail(no_env, "missing KMS envelope")
+
+    # (c) zstd-compressed checkpoint holding ONLY the KMS envelope -> PASS.
+    good = tmp / "good"
+    (good / "wal").mkdir(parents=True)
+    (good / "checkpoints").mkdir()
+    (good / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+    (good / "checkpoints" / "ckpt-1").write_bytes(checkpoint(envelope_record))
+    summary = inspect_encrypted_store(good, sentinels, key)
+    check(summary["checkpoints_decoded"] == 1, f"checkpoint not decoded: {summary}")
+    check(any(e.startswith("decoded-checkpoint:") for e in summary["envelope_found_in"]), f"envelope not found in decoded checkpoint: {summary}")
+
+    # Envelope in a WAL segment -> PASS.
+    wal_only = tmp / "wal-only"
+    (wal_only / "wal").mkdir(parents=True)
+    (wal_only / "wal" / "seg-0").write_bytes(envelope_record)
+    check(inspect_encrypted_store(wal_only, sentinels, key)["wal_segments"] == 1, "WAL segment not counted")
+
+
+def self_test_shutdown_verdict(tmp: Path) -> None:
+    ready = tmp / "ready-clean"
+    clean = _spawn_self_test_child(
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        f"pathlib.Path({str(ready)!r}).touch()\n"
+        "time.sleep(60)\n"
+    )
+    _wait_child_ready(clean, ready)
+    rec_clean = terminate_pgroup(clean, grace=10.0)
+    check(rec_clean["exit_code"] == 0 and not rec_clean["sigkill_escalation"], f"clean child: {rec_clean}")
+    check(shutdown_failures({1: rec_clean}) == [], f"clean exit-0 shutdown must PASS: {rec_clean}")
+
+    ready_hang = tmp / "ready-hang"
+    hung = _spawn_self_test_child(
+        "import pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(ready_hang)!r}).touch()\n"
+        "time.sleep(60)\n"
+    )
+    _wait_child_ready(hung, ready_hang)
+    rec_hung = terminate_pgroup(hung, grace=0.5)
+    check(rec_hung["sigkill_escalation"] and rec_hung["sigterm_timed_out"], f"hung child: {rec_hung}")
+    check(bool(shutdown_failures({2: rec_hung})), f"SIGKILL-escalated shutdown must FAIL: {rec_hung}")
+
+    ready_bad = tmp / "ready-bad"
+    bad = _spawn_self_test_child(
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))\n"
+        f"pathlib.Path({str(ready_bad)!r}).touch()\n"
+        "time.sleep(60)\n"
+    )
+    _wait_child_ready(bad, ready_bad)
+    rec_bad = terminate_pgroup(bad, grace=10.0)
+    check(rec_bad["exit_code"] == 3 and not rec_bad["sigkill_escalation"], f"non-zero child: {rec_bad}")
+    check(bool(shutdown_failures({3: rec_bad})), f"non-zero exit must FAIL: {rec_bad}")
+
+    crashed = _spawn_self_test_child("import sys; sys.exit(7)")
+    crashed.wait(timeout=10.0)
+    rec_crashed = terminate_pgroup(crashed, grace=1.0)
+    check(rec_crashed["already_exited"], f"crashed child: {rec_crashed}")
+    check(bool(shutdown_failures({4: rec_crashed})), f"crashed voter must FAIL: {rec_crashed}")
+    check(bool(shutdown_failures({1: rec_clean, 2: rec_hung})), "one bad voter must fail the verdict")
+
 
 def run_self_test() -> None:
-    """Pure-Python self-test safe under `PYTHONOPTIMIZE=2` (no binaries or network)."""
+    """Pure-Python self-test safe under `PYTHONOPTIMIZE=2` (no server binary or network)."""
     # 1. `check()` must still raise even under -O / -OO.
     raised = False
     try:
@@ -563,21 +998,27 @@ def run_self_test() -> None:
     check("    server: https://127.0.0.1:19443\n" in rewritten, f"bad rewrite: {rewritten!r}")
     check("6443" not in rewritten, f"old port left behind: {rewritten!r}")
 
-    # 3. On-disk plaintext leak scanner.
     with tempfile.TemporaryDirectory(prefix="rk-server-ha-selftest-") as tmp:
-        d = Path(tmp)
-        (d / "sub").mkdir()
-        (d / "sub" / "clean.bin").write_bytes(b"k8s:enc:kms:v2:local-kms:\x00\x01\x02")
-        check(scan_dir_for_bytes(d, b"supersecret") is None, "false positive in leak scanner")
-        (d / "sub" / "leaked.wal").write_bytes(b"prefix-supersecret-suffix")
-        found = scan_dir_for_bytes(d, b"supersecret")
-        check(found == d / "sub" / "leaked.wal", f"leak scanner missed file: {found}")
+        # 3. Fail-closed encryption-at-rest inspection (missing dir, compressed
+        #    checkpoint leaks, positive KMS envelope).
+        self_test_store_inspection(Path(tmp) / "store")
+        # 4. Teardown verdict: clean exit 0 PASSES; hung / SIGKILL-escalated,
+        #    non-zero, or crashed voters FAIL.
+        self_test_shutdown_verdict(Path(tmp))
 
-    # 4. Pinned kubectl v1.37.3 manifest presence via skewharness.
+    # 5. `default/kubernetes` endpoint extraction.
+    ep_pairs, es_pairs = published_kubernetes_endpoints(
+        {"subsets": [{"addresses": [{"ip": "192.0.2.7"}], "ports": [{"name": "https", "port": 7443}]}]},
+        {"endpoints": [{"addresses": ["192.0.2.7"]}], "ports": [{"port": 7443}]},
+    )
+    check(ep_pairs == {("192.0.2.7", 7443)} and es_pairs == {("192.0.2.7", 7443)}, f"bad endpoint parse: {ep_pairs} {es_pairs}")
+    check(published_kubernetes_endpoints({}, {}) == (set(), set()), "empty endpoints must parse as empty")
+
+    # 6. Pinned kubectl v1.37.3 manifest presence via skewharness.
     versions = skew_install.load_versions()
     v137 = versions["kubectl"][KUBECTL_SLOT]["version"]
     check(v137 == "v1.37.3", f"expected pinned kubectl v1.37.3, got {v137!r}")
-    print("tools/server-ha self-test: OK (PYTHONOPTIMIZE-safe, pinned kubectl v1.37.3)")
+    print("tools/server-ha self-test: OK (PYTHONOPTIMIZE-safe, fail-closed at-rest scan, SIGTERM verdict, pinned kubectl v1.37.3)")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -600,12 +1041,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         run_self_test()
         return 0
-    report = run_live_gate(args)
+    report = new_report()
+    rc = 0
+    try:
+        run_live_gate(args, report)
+    except GateError as e:
+        report["ok"] = False
+        report["error"] = str(e)
+        rc = 1
+    if not report.get("ok"):
+        rc = 1
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report_out:
         Path(args.report_out).write_text(text + "\n")
     print(text)
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
