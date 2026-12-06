@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use rk_apf::{AUTOUPDATE_ANNOTATION, ApfConfig, ApfController, WorkEstimate};
+use rk_apf::{
+    AUTOUPDATE_ANNOTATION, ApfConfig, ApfController, CONDITION_CONCURRENCY_SHARED,
+    CONDITION_DANGLING, WorkEstimate,
+};
 use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
 use rk_apiserver::ApiPipeline;
 use rk_apiserver::flowcontrol::{MaintenanceOutcome, apf_request};
@@ -78,8 +81,13 @@ fn names(list: &Value) -> Vec<String> {
 
 #[test]
 fn bootstrap_is_served_and_headers_carry_stored_uids() {
-    let a = api();
+    let store = MvccCacher::new();
+    let a = ApiPipeline::new(store.clone()).with_flowcontrol(Arc::new(
+        ApfController::with_bootstrap(ApfConfig::default()),
+    ));
+    assert!(!a.flowcontrol_loaded());
     block_on(a.flowcontrol_pass(true)).unwrap();
+    assert!(a.flowcontrol_loaded());
     let (code, list) = json_of(call(&a, Method::Get, FS, &Value::Null));
     assert_eq!(code, 200);
     assert_eq!(
@@ -106,14 +114,37 @@ fn bootstrap_is_served_and_headers_carry_stored_uids() {
             item["metadata"]["annotations"][AUTOUPDATE_ANNOTATION],
             "true"
         );
+        let conds = item["status"]["conditions"]
+            .as_array()
+            .expect("persisted PLC status.conditions");
+        let shared = conds
+            .iter()
+            .find(|c| c["type"] == CONDITION_CONCURRENCY_SHARED)
+            .expect("persisted ConcurrencyShared condition");
+        assert_eq!(shared["status"], "True");
+        assert!(
+            shared["lastTransitionTime"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "ConcurrencyShared must persist non-empty lastTransitionTime"
+        );
     }
     let le = fs(&a, "system-leader-election");
     assert_eq!(le.metadata.generation, 1);
     let dangling = &le.status.conditions[0];
     assert_eq!(
         (dangling.type_.as_str(), dangling.status.as_str()),
-        ("Dangling", "False")
+        (CONDITION_DANGLING, "False")
     );
+    let le_pl = pl(&a, "leader-election");
+    let shared = le_pl
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("leader-election ConcurrencyShared");
+    assert_eq!(shared.status, "True");
+    assert!(!shared.last_transition_time.is_zero());
 
     // Headers carry the STORED UIDs (storage assigned them, not the
     // deterministic bootstrap placeholders).
@@ -141,6 +172,8 @@ fn bootstrap_is_served_and_headers_carry_stored_uids() {
 
     // Second pass: nothing to do (idempotent), no status churn.
     let rv = le.metadata.resource_version;
+    let pl_rv = le_pl.metadata.resource_version;
+    let pl_t0 = shared.last_transition_time;
     assert_eq!(
         block_on(a.ensure_flowcontrol_bootstrap()).unwrap(),
         MaintenanceOutcome::default()
@@ -152,6 +185,33 @@ fn bootstrap_is_served_and_headers_carry_stored_uids() {
         fs(&a, "system-leader-election").metadata.resource_version,
         rv
     );
+    assert_eq!(pl(&a, "leader-election").metadata.resource_version, pl_rv);
+
+    // Simulated restart against the same persisted store: fresh bootstrap APF
+    // controller reloads persisted objects without rewriting status or
+    // changing `lastTransitionTime` / `resourceVersion`.
+    let restarted = ApiPipeline::new(store).with_flowcontrol(Arc::new(
+        ApfController::with_bootstrap(ApfConfig::default()),
+    ));
+    assert!(!restarted.flowcontrol_loaded());
+    assert_eq!(
+        block_on(restarted.ensure_flowcontrol_bootstrap()).unwrap(),
+        MaintenanceOutcome::default()
+    );
+    let post = block_on(restarted.reconcile_flowcontrol()).unwrap();
+    assert!(post.reloaded);
+    assert_eq!(post.status_writes, 0);
+    assert!(restarted.flowcontrol_loaded());
+    let pl_after = pl(&restarted, "leader-election");
+    assert_eq!(pl_after.metadata.resource_version, pl_rv);
+    let shared_after = pl_after
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared after restart");
+    assert_eq!(shared_after.status, "True");
+    assert_eq!(shared_after.last_transition_time, pl_t0);
 }
 
 #[test]
@@ -329,4 +389,223 @@ fn custom_schemas_reload_live_and_report_dangling() {
         &json!({"metadata": {"name": "bad"}, "spec": {"type": "Exempt"}}),
     ));
     assert_eq!(code, 422);
+}
+
+#[test]
+fn reconcile_preserves_foreign_conditions_on_flowschema_and_priority_level() {
+    let a = api();
+    block_on(a.flowcontrol_pass(true)).unwrap();
+
+    // Create custom PLC + FS referencing it, then reconcile so controller
+    // writes `Dangling=False` and `ConcurrencyShared=True`.
+    let (code, body) = json_of(call(
+        &a,
+        Method::Post,
+        PL,
+        &json!({"metadata": {"name": "custom-pl"},
+                "spec": {"type": "Limited",
+                         "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
+                                     "limitResponse": {"type": "Reject"}}}}),
+    ));
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = json_of(call(
+        &a,
+        Method::Post,
+        FS,
+        &json!({"metadata": {"name": "custom-fs"},
+                "spec": {"priorityLevelConfiguration": {"name": "custom-pl"},
+                         "matchingPrecedence": 60,
+                         "distinguisherMethod": {"type": "ByUser"},
+                         "rules": [{"subjects": [{"kind": "User", "user": {"name": "carol"}}],
+                                    "nonResourceRules": [{"verbs": ["*"], "nonResourceURLs": ["*"]}]}]}}),
+    ));
+    assert_eq!(code, 201, "{body}");
+    block_on(a.reconcile_flowcontrol()).unwrap();
+
+    let fs_before = fs(&a, "custom-fs");
+    let fs_dangling = fs_before
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_DANGLING)
+        .expect("Dangling persisted");
+    assert_eq!(fs_dangling.status, "False");
+    let pl_before = pl(&a, "custom-pl");
+    let pl_shared = pl_before
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared persisted");
+    assert_eq!(pl_shared.status, "True");
+
+    // Another writer adds a foreign condition via `/status` on BOTH objects
+    // without changing spec (so the configuration fingerprint is unchanged).
+    let (code, body) = json_of(call(
+        &a,
+        Method::Patch,
+        &format!("{FS}/custom-fs/status"),
+        &json!({"status": {"conditions": [
+            {
+                "type": CONDITION_DANGLING,
+                "status": "False",
+                "lastTransitionTime": fs_dangling.last_transition_time.to_string(),
+                "reason": fs_dangling.reason,
+                "message": fs_dangling.message,
+            },
+            {
+                "type": "CustomFsObserver",
+                "status": "True",
+                "lastTransitionTime": "2025-02-03T04:05:06Z",
+                "reason": "Observed",
+                "message": "written by external controller",
+            }
+        ]}}),
+    ));
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = json_of(call(
+        &a,
+        Method::Patch,
+        &format!("{PL}/custom-pl/status"),
+        &json!({"status": {"conditions": [
+            {
+                "type": CONDITION_CONCURRENCY_SHARED,
+                "status": "True",
+                "lastTransitionTime": pl_shared.last_transition_time.to_string(),
+                "reason": pl_shared.reason,
+                "message": pl_shared.message,
+            },
+            {
+                "type": "CustomPlObserver",
+                "status": "True",
+                "lastTransitionTime": "2025-02-03T04:05:06Z",
+                "reason": "Observed",
+                "message": "written by external controller",
+            }
+        ]}}),
+    ));
+    assert_eq!(code, 200, "{body}");
+
+    // Reconcile with unchanged fingerprint MUST NOT erase foreign conditions
+    // and MUST perform 0 status writes.
+    let noop = block_on(a.reconcile_flowcontrol()).unwrap();
+    assert!(!noop.reloaded);
+    assert_eq!(noop.status_writes, 0);
+    assert!(
+        fs(&a, "custom-fs")
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomFsObserver" && c.reason == "Observed"),
+        "foreign FlowSchema condition must survive unchanged-fingerprint reconcile"
+    );
+    assert!(
+        pl(&a, "custom-pl")
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomPlObserver" && c.reason == "Observed"),
+        "foreign PLC condition must survive unchanged-fingerprint reconcile"
+    );
+
+    // Flip `custom-fs` `Dangling: False -> True` by deleting `custom-pl`:
+    // the foreign condition on `custom-fs` MUST STILL survive the status write!
+    let (code, _) = json_of(call(
+        &a,
+        Method::Delete,
+        &format!("{PL}/custom-pl"),
+        &Value::Null,
+    ));
+    assert_eq!(code, 200);
+    let flipped_fs = block_on(a.reconcile_flowcontrol()).unwrap();
+    assert!(flipped_fs.reloaded);
+    assert!(flipped_fs.status_writes >= 1);
+    let fs_after = fs(&a, "custom-fs");
+    assert!(
+        fs_after
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == CONDITION_DANGLING && c.status == "True")
+    );
+    assert!(
+        fs_after
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomFsObserver" && c.reason == "Observed"),
+        "foreign FlowSchema condition must survive Dangling transition write"
+    );
+
+    // Recreate `custom-pl`, reconcile (`ConcurrencyShared=True`), attach a
+    // foreign condition to `custom-pl`, then delete `custom-fs` so
+    // `ConcurrencyShared` flips `True -> False`: the foreign condition on
+    // `custom-pl` MUST STILL survive the status write!
+    let (code, body) = json_of(call(
+        &a,
+        Method::Post,
+        PL,
+        &json!({"metadata": {"name": "custom-pl"},
+                "spec": {"type": "Limited",
+                         "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
+                                     "limitResponse": {"type": "Reject"}}}}),
+    ));
+    assert_eq!(code, 201, "{body}");
+    block_on(a.reconcile_flowcontrol()).unwrap();
+    let pl_mid = pl(&a, "custom-pl");
+    let pl_mid_shared = pl_mid
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared=True");
+    assert_eq!(pl_mid_shared.status, "True");
+    let (code, body) = json_of(call(
+        &a,
+        Method::Patch,
+        &format!("{PL}/custom-pl/status"),
+        &json!({"status": {"conditions": [
+            {
+                "type": CONDITION_CONCURRENCY_SHARED,
+                "status": "True",
+                "lastTransitionTime": pl_mid_shared.last_transition_time.to_string(),
+                "reason": pl_mid_shared.reason,
+                "message": pl_mid_shared.message,
+            },
+            {
+                "type": "CustomPlObserver",
+                "status": "True",
+                "lastTransitionTime": "2025-02-03T04:05:06Z",
+                "reason": "Observed",
+                "message": "keep across transition",
+            }
+        ]}}),
+    ));
+    assert_eq!(code, 200, "{body}");
+    let (code, _) = json_of(call(
+        &a,
+        Method::Delete,
+        &format!("{FS}/custom-fs"),
+        &Value::Null,
+    ));
+    assert_eq!(code, 200);
+    let flipped_pl = block_on(a.reconcile_flowcontrol()).unwrap();
+    assert!(flipped_pl.reloaded);
+    assert!(flipped_pl.status_writes >= 1);
+    let pl_after = pl(&a, "custom-pl");
+    assert!(
+        pl_after
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == CONDITION_CONCURRENCY_SHARED && c.status == "False")
+    );
+    assert!(
+        pl_after
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "CustomPlObserver" && c.reason == "Observed"),
+        "foreign PLC condition must survive ConcurrencyShared transition write"
+    );
 }

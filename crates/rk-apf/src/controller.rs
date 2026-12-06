@@ -52,7 +52,7 @@ impl ApfSnapshot {
         self.classifier.flow_schema_statuses()
     }
 
-    /// Computes `PriorityLevelConfigurationStatus` (`FlowSchemaReference`
+    /// Computes `PriorityLevelConfigurationStatus` (`ConcurrencyShared`
     /// condition) for every configured `PriorityLevelConfiguration` in this snapshot.
     #[inline]
     #[must_use]
@@ -251,7 +251,7 @@ impl ApfController {
         self.store.load().flow_schema_statuses().clone()
     }
 
-    /// Returns computed `PriorityLevelConfigurationStatus` (`FlowSchemaReference`
+    /// Returns computed `PriorityLevelConfigurationStatus` (`ConcurrencyShared`
     /// condition) for every `PriorityLevelConfiguration` in the current snapshot.
     #[must_use]
     pub fn priority_level_statuses(&self) -> BTreeMap<String, PriorityLevelConfigurationStatus> {
