@@ -2636,3 +2636,85 @@ fn mvcc_watch_confirmed_progress_watchlist_future_overflow_and_close() {
     assert!(s.close_watches() >= 1);
     assert_eq!(w.confirmed_progress(r3), None);
 }
+
+/// R4 P0: when a watcher's queue overflows AFTER part of an atomic multi-key
+/// revision has already been delivered (`rev_has_more() == true`), the cursor
+/// must preserve and deliver the remaining deltas of that exposed revision
+/// before closing on overflow, so a client resuming from that revision never
+/// permanently skips the remainder (upstream `watch_cache_history.go:177,240`).
+#[test]
+fn r4_p0_batch_overflow_preserves_exposed_revision_remainder() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    });
+    let r0 = put(&s, "/p/a", "0");
+    let _ = put(&s, "/p/b", "0");
+    let head = s.current_revision();
+    let mut w = s.subscribe(b"/p/", head).unwrap();
+
+    // Commit a 2-key atomic batch at `r_batch` (fills cap=2).
+    let r_batch = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/a", "1"),
+            BatchOp::put("/p/b", "1"),
+        ]))
+        .unwrap()
+        .rev;
+    assert!(r_batch > r0);
+
+    // Deliver the first delta of `r_batch`; `b@r_batch` remains queued (`rev_has_more`).
+    let first = w.try_next().unwrap().expect("first delta of r_batch");
+    assert_eq!(first.rev(), r_batch);
+    assert!(w.rev_has_more(), "second delta of r_batch still pending");
+
+    // Pause consumer and commit two more matching writes -> overflows cap=2!
+    let r_next1 = put(&s, "/p/c", "1");
+    let r_next2 = put(&s, "/p/d", "1");
+    assert_eq!(s.stats().watch_overflows, 1);
+
+    // Must still deliver the remainder of exposed revision `r_batch` BEFORE overflow close!
+    let second = w
+        .try_next()
+        .expect("R4 P0: remainder of exposed revision must be delivered before overflow close")
+        .expect("second delta of r_batch");
+    assert_eq!(second.rev(), r_batch);
+    assert!(!w.rev_has_more());
+    assert_eq!(w.position(), r_batch);
+
+    // Next poll reports overflow close (not lost writes r_next1/r_next2).
+    assert_eq!(
+        w.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+
+    // Resuming from `r_batch` delivers `r_next1` and `r_next2` with zero data loss.
+    let mut resumed = s.subscribe(b"/p/", r_batch).unwrap();
+    assert_eq!(drain_revs(&mut resumed), [r_next1, r_next2]);
+
+    // Also verify CatchUp phase: when a 2-key batch is replayed from history
+    // and live writes overflow the queue between its 1st and 2nd deltas, the
+    // 2nd delta is still delivered before overflow closes the cursor.
+    let mut catchup = s.subscribe(b"/p/", r0).unwrap();
+    // Skip /p/b creation at r0+1 to reach r_batch.
+    let _ = catchup.try_next().unwrap().unwrap();
+    let c1 = catchup.try_next().unwrap().expect("catch-up first delta");
+    assert_eq!(c1.rev(), r_batch);
+    assert!(catchup.rev_has_more());
+    // Burst 3 live writes to overflow cap=2 while catch-up is mid-revision.
+    let _ = put(&s, "/p/e", "1");
+    let _ = put(&s, "/p/f", "1");
+    let _ = put(&s, "/p/g", "1");
+    let c2 = catchup
+        .try_next()
+        .expect("R4 P0 catch-up: remainder of exposed revision must be delivered")
+        .expect("catch-up second delta");
+    assert_eq!(c2.rev(), r_batch);
+    assert!(!catchup.rev_has_more());
+    assert_eq!(catchup.position(), r_batch);
+    assert_eq!(
+        catchup.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+}

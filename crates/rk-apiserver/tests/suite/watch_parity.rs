@@ -1143,3 +1143,137 @@ fn p2_e_slow_consumer_overflow_closes_without_410_when_retained() {
         assert_eq!(body(&ev)["metadata"]["name"], format!("cm{i}"));
     }
 }
+
+/// R4 P0: combined two-object atomic batch + queue overflow must deliver the
+/// second object of the exposed revision before closing, so a client resuming
+/// from `R` never permanently skips `b@R` (`watch_cache_history.go:177,240`).
+#[test]
+fn r4_p0_batch_overflow_preserves_exposed_revision_remainder() {
+    let a = ApiPipeline::new(MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    }))
+    .with_crds();
+    create_crd(&a);
+
+    post(&a, CMS, &cm("a"));
+    post(&a, CMS, &cm("b"));
+    let raw_a = a
+        .store()
+        .get_sync(b"/registry/configmaps/ns/a", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let raw_b = a
+        .store()
+        .get_sync(b"/registry/configmaps/ns/b", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let rv0 = a.store().current_revision().get();
+    let mut w = open(&a, &format!("{CMS}?watch=true&resourceVersion={rv0}"), JSON);
+
+    let batch = block_on(a.store().batch_txn(BatchTxnRequest::new(vec![
+        BatchOp::put(Bytes::from_static(b"/registry/configmaps/ns/a"), raw_a),
+        BatchOp::put(Bytes::from_static(b"/registry/configmaps/ns/b"), raw_b),
+    ])))
+    .unwrap();
+    let rv_batch = batch.rev.get();
+
+    // Deliver MODIFIED a@R, pause consumer, commit 2 more matching writes to overflow cap=2.
+    let ev1 = next(&mut w);
+    assert_eq!(ev1.event, EventType::Modified);
+    assert_eq!(ev1.resource_version, rv_batch.to_string());
+    assert_eq!(body(&ev1)["metadata"]["name"], "a");
+
+    let rv_c = post(&a, CMS, &cm("c"));
+    let rv_d = post(&a, CMS, &cm("d"));
+
+    // Must still deliver MODIFIED b@R before clean EOF!
+    let ev2 = match poll(&mut w) {
+        Poll::Ready(Some(ev)) => ev,
+        other => panic!("R4 P0: lost second object b@{rv_batch} on overflow: {other:?}"),
+    };
+    assert_eq!(ev2.event, EventType::Modified);
+    assert_eq!(ev2.resource_version, rv_batch.to_string());
+    assert_eq!(body(&ev2)["metadata"]["name"], "b");
+
+    // Next poll closes cleanly (EOF).
+    assert!(matches!(poll(&mut w), Poll::Ready(None)));
+
+    // Reflector saved rv_batch and resumes from rv_batch -> sees c and d without skipping b!
+    let mut resumed = open(
+        &a,
+        &format!("{CMS}?watch=true&resourceVersion={rv_batch}"),
+        JSON,
+    );
+    let e_c = next(&mut resumed);
+    assert_eq!(e_c.resource_version, rv_c.to_string());
+    assert_eq!(body(&e_c)["metadata"]["name"], "c");
+    let e_d = next(&mut resumed);
+    assert_eq!(e_d.resource_version, rv_d.to_string());
+    assert_eq!(body(&e_d)["metadata"]["name"], "d");
+
+    // Also cover custom resource CrWatch (Widget): same 2-object batch + overflow.
+    post(&a, WIDGETS, &widget("w1", 1));
+    post(&a, WIDGETS, &widget("w2", 1));
+    let raw_w1 = a
+        .store()
+        .get_sync(b"/registry/crds/example.com/widgets/default/w1", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let raw_w2 = a
+        .store()
+        .get_sync(b"/registry/crds/example.com/widgets/default/w2", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let rv_cr0 = a.store().current_revision().get();
+    let mut w_cr = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&resourceVersion={rv_cr0}"),
+        JSON,
+    );
+    let batch_cr = block_on(a.store().batch_txn(BatchTxnRequest::new(vec![
+        BatchOp::put(
+            Bytes::from_static(b"/registry/crds/example.com/widgets/default/w1"),
+            raw_w1,
+        ),
+        BatchOp::put(
+            Bytes::from_static(b"/registry/crds/example.com/widgets/default/w2"),
+            raw_w2,
+        ),
+    ])))
+    .unwrap();
+    let rv_cr_batch = batch_cr.rev.get();
+    let cr1 = next(&mut w_cr);
+    assert_eq!(cr1.event, EventType::Modified);
+    assert_eq!(cr1.resource_version, rv_cr_batch.to_string());
+    assert_eq!(body(&cr1)["metadata"]["name"], "w1");
+    let rv_w3 = post(&a, WIDGETS, &widget("w3", 1));
+    let rv_w4 = post(&a, WIDGETS, &widget("w4", 1));
+    let cr2 = match poll(&mut w_cr) {
+        Poll::Ready(Some(ev)) => ev,
+        other => panic!("R4 P0 (CRD): lost w2@{rv_cr_batch} on overflow: {other:?}"),
+    };
+    assert_eq!(cr2.event, EventType::Modified);
+    assert_eq!(cr2.resource_version, rv_cr_batch.to_string());
+    assert_eq!(body(&cr2)["metadata"]["name"], "w2");
+    assert!(matches!(poll(&mut w_cr), Poll::Ready(None)));
+    let mut resumed_cr = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&resourceVersion={rv_cr_batch}"),
+        JSON,
+    );
+    let e_w3 = next(&mut resumed_cr);
+    assert_eq!(e_w3.resource_version, rv_w3.to_string());
+    assert_eq!(body(&e_w3)["metadata"]["name"], "w3");
+    let e_w4 = next(&mut resumed_cr);
+    assert_eq!(e_w4.resource_version, rv_w4.to_string());
+    assert_eq!(body(&e_w4)["metadata"]["name"], "w4");
+}
