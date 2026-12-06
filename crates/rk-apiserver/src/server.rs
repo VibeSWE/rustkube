@@ -67,7 +67,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::auth::{AnonymousAuthenticator, Authenticator, Credentials, ImpersonationRequest};
-use crate::compaction::{CompactionConfig, run_compaction_loop};
+use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_compaction_loop};
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
@@ -298,6 +298,9 @@ pub struct ServerHandle {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    /// The periodic MVCC compactor ([`ApiServer::with_compaction`]); it stops on
+    /// the same drain signal as the accept loop and is joined by [`Self::shutdown`].
+    compactor: Option<JoinHandle<CompactionStats>>,
 }
 
 impl ServerHandle {
@@ -307,12 +310,19 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Graceful shutdown: readiness off, stop accepting, drain.
+    /// Graceful shutdown: readiness off, stop accepting, drain, then join the
+    /// periodic compactor (it never outlives the returned future, so the store
+    /// can be closed right after).
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _sent = tx.send(());
         }
         drop((&mut self.task).await);
+        // The accept loop raised the stop signal while draining (and dropped its
+        // sender on exit, which also stops the compactor if it died early).
+        if let Some(compactor) = self.compactor.take() {
+            drop(compactor.await);
+        }
     }
 }
 
@@ -320,6 +330,9 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         if self.shutdown.is_some() {
             self.task.abort();
+            if let Some(compactor) = &self.compactor {
+                compactor.abort();
+            }
         }
     }
 }
@@ -448,23 +461,23 @@ where
                 Arc::clone(&self.pipeline).run_aggregation_controller(shared.stop.clone()),
             ));
         }
-        if let Some(cfg) = self.compaction.filter(|c| c.is_enabled()) {
+        let compactor = self.compaction.filter(|c| c.is_enabled()).map(|cfg| {
             let pipeline = Arc::clone(&self.pipeline);
             let mut stop = shared.stop.clone();
-            drop(tokio::spawn(async move {
+            tokio::spawn(async move {
+                // Resolves on the drain signal, or once the accept loop is gone.
                 let stop_fut = async move {
                     let _stopped = stop.wait_for(Option::is_some).await;
                 };
-                let _stats = Box::pin(run_compaction_loop(
+                Box::pin(run_compaction_loop(
                     pipeline.store(),
                     cfg,
-                    None,
-                    None,
+                    CompactionHooks::default(),
                     stop_fut,
                 ))
-                .await;
-            }));
-        }
+                .await
+            })
+        });
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
         let task = tokio::spawn(accept_loop(
             listener,
@@ -477,6 +490,7 @@ where
             addr,
             shutdown: Some(shutdown_tx),
             task,
+            compactor,
         })
     }
 }

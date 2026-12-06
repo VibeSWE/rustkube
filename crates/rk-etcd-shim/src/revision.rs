@@ -211,6 +211,10 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
         to_etcd(self.inner.compacted_revision())
     }
 
+    fn durable_compacted_revision(&self) -> Revision {
+        to_etcd(self.inner.durable_compacted_revision())
+    }
+
     fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
         let fut = self.inner.read_index();
         async move { fut.await.map(to_etcd).map_err(error_to_etcd) }

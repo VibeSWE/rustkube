@@ -36,11 +36,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rk_etcd_shim::backend::{DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_TXN_OPS};
+use rk_etcd_shim::compaction::{
+    CompactionConfig, CompactionEvent, CompactionHooks, CompactionObserver,
+    MAX_COMPACTION_DURATION, periodic_auto_compaction, spawn_compactor, spawn_ha_compactor,
+};
 use rk_etcd_shim::ha::{
     ClusterMemberInfo, DelayBlockStore, FaultTelemetry, HaClusterHook, dump_ha_wal,
     fnv1a_64_nonzero, load_tls_identity,
 };
 use rk_etcd_shim::lease::MAX_LEASE_TTL;
+use rk_etcd_shim::revision::to_etcd;
 use rk_etcd_shim::{ETCD_SERVER_VERSION, EtcdShim, ListenerGuard, ShimConfig};
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
 use rk_raft_store::ha::tls::{TlsTransport, TlsTransportConfig};
@@ -155,6 +160,17 @@ struct CliOptions {
     wal_segment_bytes: u64,
     wal_slots: u32,
     checkpoint_every_entries: u64,
+    /// Raw `--auto-compaction-mode` (`periodic` or `revision`).
+    auto_compaction_mode: String,
+    /// Raw `--auto-compaction-retention` (etcd default `0`: off).
+    auto_compaction_retention: Option<String>,
+    /// Raw `--auto-compaction-interval` override (RustKube extension).
+    auto_compaction_interval: Option<String>,
+    /// Resolved periodic auto-compaction policy ([`resolve_auto_compaction`]).
+    auto_compaction: CompactionConfig,
+    /// `--auto-compaction-mode=revision` with a non-zero retention was requested
+    /// (unsupported: compaction stays off and a warning is printed).
+    auto_compaction_revision_mode: bool,
 }
 
 impl Default for CliOptions {
@@ -192,8 +208,86 @@ impl Default for CliOptions {
             wal_segment_bytes: rk_wal::DEFAULT_SEGMENT_LEN,
             wal_slots: 4,
             checkpoint_every_entries: RaftConfig::default().checkpoint_every_entries,
+            auto_compaction_mode: "periodic".to_owned(),
+            auto_compaction_retention: None,
+            auto_compaction_interval: None,
+            auto_compaction: CompactionConfig::disabled(),
+            auto_compaction_revision_mode: false,
         }
     }
+}
+
+/// Parses a compaction duration: a Go duration (`500ms`, `30s`, `5m`) or whole
+/// hours (`1h`), capped at [`MAX_COMPACTION_DURATION`].
+fn parse_compaction_duration(flag: &str, raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let d = match s.strip_suffix('h') {
+        Some(hours) => {
+            let v: u64 = hours
+                .parse()
+                .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
+            Duration::from_secs(v.saturating_mul(3600))
+        }
+        None => parse_go_duration(s).map_err(|e| format!("invalid {flag}: {e}"))?,
+    };
+    if d > MAX_COMPACTION_DURATION {
+        return Err(format!(
+            "{flag} `{raw}` exceeds the maximum supported duration (365d)"
+        ));
+    }
+    Ok(d)
+}
+
+/// Resolves `--auto-compaction-{mode,retention,interval}` independent of flag
+/// order. etcd `periodic` semantics: a bare integer retention is hours, `0` (the
+/// default) disables, and the compactor runs every `min(retention, 1h)` unless
+/// `--auto-compaction-interval` overrides it (`0` disables).
+fn resolve_auto_compaction(opts: &mut CliOptions) -> Result<(), String> {
+    const FLAG: &str = "--auto-compaction-retention";
+    let retention_raw = opts
+        .auto_compaction_retention
+        .as_deref()
+        .map_or("0", str::trim);
+    match opts.auto_compaction_mode.trim() {
+        "" | "periodic" => {}
+        "revision" => {
+            // Revision-count retention is not implemented: keep compaction off
+            // rather than misreading the revision count as hours.
+            opts.auto_compaction = CompactionConfig::disabled();
+            opts.auto_compaction_revision_mode = retention_raw != "0";
+            return Ok(());
+        }
+        other => {
+            return Err(format!(
+                "invalid --auto-compaction-mode `{other}`: expected `periodic` or `revision`"
+            ));
+        }
+    }
+    let retention = match retention_raw.parse::<u64>() {
+        Ok(hours) => {
+            let d = Duration::from_secs(hours.saturating_mul(3600));
+            if d > MAX_COMPACTION_DURATION {
+                return Err(format!(
+                    "{FLAG} `{retention_raw}` exceeds the maximum supported duration (365d)"
+                ));
+            }
+            d
+        }
+        Err(_not_hours) => parse_compaction_duration(FLAG, retention_raw)?,
+    };
+    let mut cfg = periodic_auto_compaction(retention);
+    if let Some(raw) = opts.auto_compaction_interval.as_deref() {
+        let interval = parse_compaction_duration("--auto-compaction-interval", raw)?;
+        if cfg.is_enabled() {
+            cfg.interval = interval;
+        }
+    }
+    opts.auto_compaction = cfg;
+    opts.auto_compaction_revision_mode = false;
+    Ok(())
 }
 
 /// Parse a Go-style duration string (`100ms`, `1s`, `1m`, `500us`).
@@ -270,8 +364,6 @@ fn is_ignored_value_flag(flag: &str) -> bool {
             | "--initial-cluster-state"
             | "--logger"
             | "--log-outputs"
-            | "--auto-compaction-retention"
-            | "--auto-compaction-mode"
             | "--quota-backend-bytes"
             | "--grpc-keepalive-min-time"
             | "--grpc-keepalive-interval"
@@ -440,6 +532,11 @@ fn parse_tuning_flag(
             }
             opts.max_txn_ops = ops;
         }
+        "--auto-compaction-mode" => opts.auto_compaction_mode = next_val(flag)?,
+        "--auto-compaction-retention" => opts.auto_compaction_retention = Some(next_val(flag)?),
+        "--auto-compaction-interval" | "--rk-auto-compaction-interval" => {
+            opts.auto_compaction_interval = Some(next_val(flag)?);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -569,6 +666,7 @@ fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
     }
     collect_tls_client_urls(&mut opts);
     check_client_tls(&opts)?;
+    resolve_auto_compaction(&mut opts)?;
     Ok(opts)
 }
 
@@ -709,6 +807,10 @@ fn print_help() {
            --min-lease-ttl SECS                  Minimum lease TTL clamp in 1..={MAX_LEASE_TTL} (default: 1)\n\
            --max-request-bytes BYTES             Max request size in bytes (default: {DEFAULT_MAX_REQUEST_BYTES})\n\
            --max-txn-ops N                       Max operations per Txn (default: {DEFAULT_MAX_TXN_OPS})\n\
+           --auto-compaction-mode periodic       Auto-compaction mode (`revision` is accepted but stays off)\n\
+           --auto-compaction-retention DUR|HOURS Periodic MVCC history retention; 0 = off (default: 0)\n\
+           --auto-compaction-interval DUR        Compaction cadence override (default: min(retention, 1h));\n\
+                                                 raft-ha: only the Raft leader proposes Compact\n\
            --version                             Print etcd-compatible version line\n\
            -h, --help                            Print this help",
         wal_seg = rk_wal::DEFAULT_SEGMENT_LEN,
@@ -1066,6 +1168,54 @@ async fn serve_until_signal<S: KvStore>(
     Ok(guard)
 }
 
+/// Logs each periodic compaction attempt (etcd-native revisions) unless `quiet`.
+fn compaction_hooks(quiet: bool) -> CompactionHooks {
+    if quiet {
+        return CompactionHooks::default();
+    }
+    let observer: CompactionObserver = Arc::new(|event: &CompactionEvent| match event {
+        CompactionEvent::Compacted {
+            target, duration, ..
+        } => eprintln!(
+            "rk-etcd-shim: finished scheduled compaction at revision {} (took {}ms)",
+            to_etcd(*target).get(),
+            duration.as_millis()
+        ),
+        CompactionEvent::Failed {
+            target,
+            error,
+            duration,
+        } => eprintln!(
+            "rk-etcd-shim: scheduled compaction at revision {} failed after {}ms (retrying next tick): {error}",
+            to_etcd(*target).get(),
+            duration.as_millis()
+        ),
+    });
+    CompactionHooks {
+        observer: Some(observer),
+        ..CompactionHooks::default()
+    }
+}
+
+/// Prints the resolved auto-compaction policy (and the unsupported-mode warning).
+fn announce_auto_compaction(opts: &CliOptions) {
+    if opts.quiet {
+        return;
+    }
+    if opts.auto_compaction_revision_mode {
+        eprintln!(
+            "rk-etcd-shim: warning: --auto-compaction-mode=revision is not supported; auto-compaction stays disabled"
+        );
+    }
+    let cfg = opts.auto_compaction;
+    if cfg.is_enabled() {
+        eprintln!(
+            "rk-etcd-shim: periodic auto-compaction enabled (retention={:?}, interval={:?})",
+            cfg.retention, cfg.interval
+        );
+    }
+}
+
 async fn run_backend(
     opts: CliOptions,
     listen: ListenSpec,
@@ -1076,17 +1226,24 @@ async fn run_backend(
         .data_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.etcd", opts.name)));
+    let compaction = opts.auto_compaction;
+    announce_auto_compaction(&opts);
     match opts.backend {
         BackendKind::Memory => {
             let store = Arc::new(MvccCacher::with_config(mvcc_cfg));
-            let guard =
-                serve_until_signal(store, shim_cfg, listen, opts.backend, opts.quiet).await?;
-            drop(guard);
+            let compactor =
+                spawn_compactor(Arc::clone(&store), compaction, compaction_hooks(opts.quiet));
+            let served =
+                serve_until_signal(store, shim_cfg, listen, opts.backend, opts.quiet).await;
+            let _stats = compactor.shutdown().await;
+            drop(served?);
         }
         BackendKind::Raft => {
             let store = Arc::new(
                 open_raft_store(&opts, &data_dir, mvcc_cfg).map_err(std::io::Error::other)?,
             );
+            let compactor =
+                spawn_compactor(Arc::clone(&store), compaction, compaction_hooks(opts.quiet));
             let served = serve_until_signal(
                 Arc::clone(&store),
                 shim_cfg,
@@ -1095,6 +1252,8 @@ async fn run_backend(
                 opts.quiet,
             )
             .await;
+            // The compactor exits before the writer threads are joined.
+            let _stats = compactor.shutdown().await;
             tokio::task::spawn_blocking(move || store.shutdown()).await?;
             if !opts.quiet {
                 eprintln!("rk-etcd-shim: rk-raft-store shut down cleanly");
@@ -1108,6 +1267,10 @@ async fn run_backend(
             shim_cfg.member_id = opened.member_id;
             shim_cfg.advertise_peer_urls = opened.advertise_peer_urls;
             let store = opened.store;
+            // Every replica samples; only the current Raft leader (also after a
+            // failover) proposes the replicated `Compact` entry.
+            let compactor =
+                spawn_ha_compactor(Arc::clone(&store), compaction, compaction_hooks(opts.quiet));
             let served = serve_ha_until_signal(
                 Arc::clone(&store),
                 opened.cluster,
@@ -1116,6 +1279,8 @@ async fn run_backend(
                 opts.quiet,
             )
             .await;
+            // The compactor exits before the replica's threads are joined.
+            let _stats = compactor.shutdown().await;
             tokio::task::spawn_blocking(move || store.shutdown()).await?;
             if !opts.quiet {
                 eprintln!("rk-etcd-shim: rk-raft-store-ha shut down cleanly");
@@ -1243,6 +1408,82 @@ mod tests {
             ..CliEnv::default()
         };
         assert!(parse_args(args(&["etcd"]), &bad).is_err());
+    }
+
+    #[test]
+    fn auto_compaction_flags_follow_etcd_periodic_semantics() {
+        // etcd default: retention `0` = off.
+        let off = parse_args_test(args(&["etcd"])).unwrap();
+        assert!(!off.auto_compaction.is_enabled());
+
+        // Bare integer = hours; >= 1h runs hourly.
+        let hours = parse_args_test(args(&[
+            "etcd",
+            "--auto-compaction-retention",
+            "72",
+            "--auto-compaction-mode=periodic",
+        ]))
+        .unwrap();
+        assert_eq!(
+            hours.auto_compaction.retention,
+            Duration::from_secs(72 * 3600)
+        );
+        assert_eq!(hours.auto_compaction.interval, Duration::from_secs(3600));
+
+        // Go durations; a short retention runs every `retention`; flag order does
+        // not matter and the RustKube interval override applies.
+        let short = parse_args_test(args(&[
+            "etcd",
+            "--auto-compaction-interval=250ms",
+            "--auto-compaction-retention=5m",
+        ]))
+        .unwrap();
+        assert_eq!(short.auto_compaction.retention, Duration::from_secs(300));
+        assert_eq!(short.auto_compaction.interval, Duration::from_millis(250));
+        let default_interval =
+            parse_args_test(args(&["etcd", "--auto-compaction-retention", "30s"])).unwrap();
+        assert_eq!(
+            default_interval.auto_compaction.interval,
+            Duration::from_secs(30)
+        );
+        let hour_suffix =
+            parse_args_test(args(&["etcd", "--auto-compaction-retention=2h"])).unwrap();
+        assert_eq!(
+            hour_suffix.auto_compaction.retention,
+            Duration::from_secs(7200)
+        );
+        let interval_off = parse_args_test(args(&[
+            "etcd",
+            "--auto-compaction-retention=1",
+            "--auto-compaction-interval=0",
+        ]))
+        .unwrap();
+        assert!(!interval_off.auto_compaction.is_enabled());
+
+        // Revision mode is accepted but leaves compaction off (with a warning).
+        let rev = parse_args_test(args(&[
+            "etcd",
+            "--auto-compaction-mode",
+            "revision",
+            "--auto-compaction-retention",
+            "1000",
+        ]))
+        .unwrap();
+        assert!(!rev.auto_compaction.is_enabled());
+        assert!(rev.auto_compaction_revision_mode);
+
+        for bad in [
+            &["etcd", "--auto-compaction-mode=hourly"][..],
+            &["etcd", "--auto-compaction-retention=forever"][..],
+            &["etcd", "--auto-compaction-retention=9000000"][..],
+            &[
+                "etcd",
+                "--auto-compaction-retention=1",
+                "--auto-compaction-interval=x",
+            ][..],
+        ] {
+            assert!(parse_args_test(args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

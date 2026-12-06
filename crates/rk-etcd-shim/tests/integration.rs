@@ -4639,3 +4639,198 @@ async fn stream_progress_never_trails_events_already_sent() {
     assert_eq!(p2.header.unwrap().revision, rev - 1);
     handle.shutdown().await;
 }
+
+/// `txn` put retried while the HA replica is not (yet) a ready leader: a
+/// retryable error never mutated state.
+async fn ha_put(
+    store: &rk_raft_store::ha::HaRaftStore,
+    key: &str,
+    value: &str,
+) -> rk_store_api::Revision {
+    use rk_store_api::KvStore as _;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match store
+            .txn(rk_store_api::TxnRequest::put(
+                key.to_owned(),
+                value.to_owned(),
+            ))
+            .await
+        {
+            Ok(out) => return out.committed_rev().expect("put commits"),
+            Err(e) if e.is_retryable() && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => {
+                return other
+                    .expect("ha_put succeeds")
+                    .committed_rev()
+                    .expect("put commits");
+            }
+        }
+    }
+}
+
+/// Index of the live replica that currently sees itself as the Raft leader.
+async fn ha_wait_leader(
+    stores: &[Arc<rk_raft_store::ha::HaRaftStore>],
+    alive: &[bool],
+    not: Option<usize>,
+) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader = stores
+            .iter()
+            .zip(alive)
+            .enumerate()
+            .find(|&(i, (s, &up))| up && Some(i) != not && s.leader_hint() == s.id())
+            .map(|(i, _)| i);
+        if let Some(i) = leader {
+            return i;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no leader elected among the live replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until replica `store`'s replicated compaction floor reaches `rev`.
+async fn ha_wait_floor(store: &rk_raft_store::ha::HaRaftStore, rev: rk_store_api::Revision) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while store.compacted_rev() < rev && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        store.compacted_rev() >= rev,
+        "replica {} replicated floor {} never reached {rev}",
+        store.id(),
+        store.compacted_rev()
+    );
+}
+
+/// Astra R1 P1-2: the shipped `--backend=raft-ha --auto-compaction-retention`
+/// compactor (`spawn_ha_compactor`, started on every member) on a real 3-voter
+/// `HaRaftStore` cluster: (a) the initial leader advances the replicated compaction
+/// floor on aged writes, (b) after that leader is killed the newly elected leader
+/// keeps advancing it on later aged writes, and (c) reads and watches below the
+/// floor fail with `410 Expired` on the new leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_ha_periodic_compaction_advances_replicated_floor_across_failover() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig};
+    use rk_store_api::{KvStore as _, StoreError};
+
+    const CLUSTER: u64 = 0xc0_4ac7;
+    let voters = [1u64, 2, 3];
+    let net = LoopbackRaft::default();
+    let mut stores: Vec<Arc<HaRaftStore>> = Vec::new();
+    for &id in &voters {
+        let mut ha = HaConfig::new(CLUSTER, id, &voters);
+        ha.node.seed = 0xC0A7 ^ id;
+        let mut cfg = HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(10);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        })
+        .unwrap();
+        let routes = net.clone();
+        let store = HaRaftStore::open(
+            cfg,
+            wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            move |inbound| {
+                routes.0.lock().unwrap().insert(id, inbound);
+                Ok(routes)
+            },
+        )
+        .unwrap();
+        stores.push(Arc::new(store));
+    }
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let mut compactors: Vec<_> = stores
+        .iter()
+        .map(|s| {
+            Some(rk_etcd_shim::spawn_ha_compactor(
+                Arc::clone(s),
+                policy,
+                CompactionHooks::default(),
+            ))
+        })
+        .collect();
+    let mut alive = vec![true; voters.len()];
+
+    // (a) The initial leader compacts aged history; the floor replicates.
+    let first = ha_wait_leader(&stores, &alive, None).await;
+    let r1 = ha_put(&stores[first], "/hc/a", "v1").await;
+    let r2 = ha_put(&stores[first], "/hc/a", "v2").await;
+    ha_wait_floor(&stores[first], r2).await;
+    for s in &stores {
+        ha_wait_floor(s, r2).await;
+    }
+    let first_stats = compactors[first].as_ref().unwrap().stats();
+    assert!(first_stats.compactions >= 1, "{first_stats:?}");
+
+    // Kill the initial leader: stop its compactor, cut it off, close the replica.
+    let stopped = compactors[first].take().unwrap().shutdown().await;
+    assert!(stopped.compactions >= 1);
+    net.0.lock().unwrap().remove(&voters[first]);
+    alive[first] = false;
+    {
+        let s = Arc::clone(&stores[first]);
+        tokio::task::spawn_blocking(move || s.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // (b) The newly elected leader keeps compacting later aged writes.
+    let second = ha_wait_leader(&stores, &alive, Some(first)).await;
+    assert_ne!(second, first);
+    let r3 = ha_put(&stores[second], "/hc/a", "v3").await;
+    let r4 = ha_put(&stores[second], "/hc/b", "v1").await;
+    assert!(r4 > r3 && r3 > r2);
+    for (s, _) in stores.iter().zip(&alive).filter(|&(_, &up)| up) {
+        ha_wait_floor(s, r4).await;
+    }
+    let second_stats = compactors[second].as_ref().unwrap().stats();
+    assert!(
+        second_stats.compactions >= 1,
+        "the new leader must propose Compact: {second_stats:?}"
+    );
+
+    // (c) Below the floor: reads, lists and watches are `410 Expired` on the new
+    // leader; the latest state stays readable.
+    let leader = &stores[second];
+    for at in [r1, r2, r3] {
+        let err = leader
+            .get(b"/hc/a", Some(at))
+            .await
+            .expect_err("read below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        assert_eq!((err.http_status(), err.reason()), (410, "Expired"));
+        let err = leader
+            .list_page(b"/hc/", None, 10, Some(at))
+            .await
+            .expect_err("list below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        let err = leader
+            .subscribe(b"/hc/", at)
+            .expect_err("watch below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+    }
+    let (latest, _) = leader.get(b"/hc/a", None).await.unwrap();
+    assert_eq!(latest.unwrap().value.as_ref(), b"v3");
+
+    for c in compactors.into_iter().flatten() {
+        let _stats = c.shutdown().await;
+    }
+    for (s, up) in stores.into_iter().zip(alive) {
+        if up {
+            tokio::task::spawn_blocking(move || s.shutdown())
+                .await
+                .unwrap();
+        }
+    }
+}

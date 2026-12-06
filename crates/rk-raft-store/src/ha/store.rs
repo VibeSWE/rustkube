@@ -762,6 +762,11 @@ impl KvStore for HaRaftStore {
         KvStore::compacted_revision(&self.shared.mvcc())
     }
 
+    /// The replicated floor ([`Self::compacted_rev`]) applied on this replica.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_rev()
+    }
+
     fn read_index(
         &self,
     ) -> impl Future<Output = core::result::Result<Revision, StoreError>> + Send {

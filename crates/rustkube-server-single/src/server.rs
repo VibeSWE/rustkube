@@ -1184,11 +1184,13 @@ async fn cleanup_bg_and_listeners(
     cleanup_listeners(api_https, metrics_https, store).await;
 }
 
-/// Spawns the periodic time-based MVCC compactor over `store`, recording
-/// latency into `etcd_request_duration_seconds{operation="compact"}` and
-/// logging completed/failed runs to stderr.
-fn spawn_compactor(
-    store: RaftStore,
+/// Spawns the periodic time-based MVCC compactor over `store` (generic over any
+/// [`rk_store_api::KvStore`]; planning follows its durable/replicated floor),
+/// recording latency into `etcd_request_duration_seconds{operation="compact"}`
+/// and logging completed/failed runs to stderr. The task stops on `shutdown` and
+/// is joined with the other background tasks before the store closes.
+fn spawn_compactor<S: rk_store_api::KvStore>(
+    store: S,
     config: CompactionConfig,
     metrics: Arc<CompactionMetrics>,
     mut shutdown: ShutdownSignal,

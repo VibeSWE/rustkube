@@ -799,6 +799,10 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         self.inner.compacted_revision()
     }
 
+    fn durable_compacted_revision(&self) -> Revision {
+        self.inner.durable_compacted_revision()
+    }
+
     fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
         self.inner.read_index()
     }

@@ -90,9 +90,9 @@ pub use catalog::{
     VersionInfo,
 };
 pub use compaction::{
-    CompactionConfig, CompactionEvent, CompactionMetrics, CompactionObserver, CompactionStats,
-    CompactionTracker, DEFAULT_COMPACTION_INTERVAL, DEFAULT_COMPACTION_RETENTION,
-    MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
+    CompactionConfig, CompactionEvent, CompactionGate, CompactionHooks, CompactionMetrics,
+    CompactionObserver, CompactionStats, CompactionTracker, DEFAULT_COMPACTION_INTERVAL,
+    DEFAULT_COMPACTION_RETENTION, MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
