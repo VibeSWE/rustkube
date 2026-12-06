@@ -153,6 +153,8 @@ pub struct AuditRecord {
     pub resource_request: bool,
     /// API group (`""` for core v1).
     pub api_group: String,
+    /// API version (`"v1"`, `"v1beta1"`, `""` for non-resource).
+    pub api_version: String,
     /// Plural resource name (`pods`, `nodes`, `leases`, …).
     pub resource: String,
     /// Optional subresource (`status`, `binding`, …).
@@ -163,6 +165,10 @@ pub struct AuditRecord {
     pub name: String,
     /// Request URL path.
     pub path: String,
+    /// Raw `fieldSelector` forwarded to the authorizer (`""` when absent).
+    pub field_selector: String,
+    /// Raw `labelSelector` forwarded to the authorizer (`""` when absent).
+    pub label_selector: String,
     /// Authorization decision (distinct from `status_code`).
     pub decision: AuditDecision,
     /// Final HTTP response status code (`200`, `201`, `400`, `401`, `403`, `405`, `413`, `422`, `503`, …).
@@ -222,6 +228,24 @@ impl AuditRecord {
             "reason": self.reason,
         });
         if let Some(obj) = v.as_object_mut() {
+            if !self.api_version.is_empty() {
+                obj.insert(
+                    "apiVersion".to_owned(),
+                    serde_json::Value::String(self.api_version.clone()),
+                );
+            }
+            if !self.field_selector.is_empty() {
+                obj.insert(
+                    "fieldSelector".to_owned(),
+                    serde_json::Value::String(self.field_selector.clone()),
+                );
+            }
+            if !self.label_selector.is_empty() {
+                obj.insert(
+                    "labelSelector".to_owned(),
+                    serde_json::Value::String(self.label_selector.clone()),
+                );
+            }
             if let Some(review) = self.access_review.as_ref() {
                 obj.insert("accessReview".to_owned(), review.to_json());
             }
@@ -272,6 +296,8 @@ pub struct AuditCompletion {
     pub resource_request: bool,
     /// API group.
     pub api_group: String,
+    /// API version.
+    pub api_version: String,
     /// Plural resource.
     pub resource: String,
     /// Optional subresource.
@@ -282,6 +308,10 @@ pub struct AuditCompletion {
     pub name: String,
     /// Request path.
     pub path: String,
+    /// Raw `fieldSelector` forwarded to the authorizer.
+    pub field_selector: String,
+    /// Raw `labelSelector` forwarded to the authorizer.
+    pub label_selector: String,
     /// Authorization decision.
     pub decision: AuditDecision,
     /// Real final HTTP status code.
@@ -308,11 +338,14 @@ pub(crate) struct CapturedAuthz {
     pub(crate) verb: String,
     pub(crate) resource_request: bool,
     pub(crate) api_group: String,
+    pub(crate) api_version: String,
     pub(crate) resource: String,
     pub(crate) subresource: String,
     pub(crate) namespace: String,
     pub(crate) name: String,
     pub(crate) path: String,
+    pub(crate) field_selector: String,
+    pub(crate) label_selector: String,
     pub(crate) decision: AuditDecision,
     pub(crate) reason: String,
     pub(crate) access_review: Option<AuditAccessReview>,
@@ -374,11 +407,14 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         verb: attrs.verb.to_owned(),
                         resource_request: attrs.resource_request,
                         api_group: attrs.api_group.to_owned(),
+                        api_version: attrs.api_version.to_owned(),
                         resource: attrs.resource.to_owned(),
                         subresource: attrs.subresource.to_owned(),
                         namespace: attrs.namespace.to_owned(),
                         name: attrs.name.to_owned(),
                         path: attrs.path.to_owned(),
+                        field_selector: attrs.field_selector.to_owned(),
+                        label_selector: attrs.label_selector.to_owned(),
                         decision: dec,
                         reason,
                         access_review: None,
@@ -405,11 +441,14 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                             verb: attrs.verb.to_owned(),
                             resource_request: attrs.resource_request,
                             api_group: attrs.api_group.to_owned(),
+                            api_version: attrs.api_version.to_owned(),
                             resource: attrs.resource.to_owned(),
                             subresource: attrs.subresource.to_owned(),
                             namespace: attrs.namespace.to_owned(),
                             name: attrs.name.to_owned(),
                             path: attrs.path.to_owned(),
+                            field_selector: attrs.field_selector.to_owned(),
+                            label_selector: attrs.label_selector.to_owned(),
                             decision: dec,
                             reason,
                             access_review: None,
@@ -614,11 +653,14 @@ impl AuditSink {
             verb: item.verb,
             resource_request: item.resource_request,
             api_group: item.api_group,
+            api_version: item.api_version,
             resource: item.resource,
             subresource: item.subresource,
             namespace: item.namespace,
             name: item.name,
             path: item.path,
+            field_selector: item.field_selector,
+            label_selector: item.label_selector,
             decision: item.decision,
             status_code: item.status_code,
             duration_us,
@@ -668,11 +710,14 @@ impl AuditSink {
             verb: attrs.verb.to_owned(),
             resource_request: attrs.resource_request,
             api_group: attrs.api_group.to_owned(),
+            api_version: attrs.api_version.to_owned(),
             resource: attrs.resource.to_owned(),
             subresource: attrs.subresource.to_owned(),
             namespace: attrs.namespace.to_owned(),
             name: attrs.name.to_owned(),
             path: attrs.path.to_owned(),
+            field_selector: attrs.field_selector.to_owned(),
+            label_selector: attrs.label_selector.to_owned(),
             decision: dec,
             status_code,
             duration: Duration::ZERO,
@@ -907,11 +952,14 @@ impl AuditingLoopback {
                     verb: c.verb,
                     resource_request: c.resource_request,
                     api_group: c.api_group,
+                    api_version: c.api_version,
                     resource: c.resource,
                     subresource: c.subresource,
                     namespace: c.namespace,
                     name: c.name,
                     path: c.path,
+                    field_selector: c.field_selector,
+                    label_selector: c.label_selector,
                     decision: c.decision,
                     status_code,
                     duration,
@@ -938,11 +986,14 @@ impl AuditingLoopback {
                     verb: verb.to_owned(),
                     resource_request: true,
                     api_group: api_group.to_owned(),
+                    api_version: String::new(),
                     resource: resource.to_owned(),
                     subresource: subresource.to_owned(),
                     namespace: namespace.to_owned(),
                     name: name.to_owned(),
                     path: String::new(),
+                    field_selector: String::new(),
+                    label_selector: String::new(),
                     decision: AuditDecision::NotEvaluated,
                     status_code,
                     duration,
@@ -1595,11 +1646,14 @@ mod tests {
             verb: c.verb,
             resource_request: c.resource_request,
             api_group: c.api_group,
+            api_version: c.api_version,
             resource: c.resource,
             subresource: c.subresource,
             namespace: c.namespace,
             name: c.name,
             path: c.path,
+            field_selector: c.field_selector,
+            label_selector: c.label_selector,
             decision: c.decision,
             status_code,
             duration: Duration::ZERO,

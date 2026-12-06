@@ -307,7 +307,11 @@ impl ApiError {
             || key.ends_with("/.")
             || key.contains("/./")
         {
-            return Err(Self::raw_internal(format!("invalid key: {key:?}")));
+            // Upstream `storage.PrepareKey` (`staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:420-432`)
+            // validates the relative key *before* prepending `/registry`, so
+            // the error message is `invalid key: "/configmaps/../c"` without `/registry`.
+            let display = key.strip_prefix("/registry").unwrap_or(key);
+            return Err(Self::raw_internal(format!("invalid key: {display:?}")));
         }
         Ok(())
     }

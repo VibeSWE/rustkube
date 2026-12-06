@@ -931,8 +931,8 @@ fn r4_ssa_role_create_uses_url_name_and_dot_paths_authorize_as_resources() {
     );
     let (code, o) = req_as(&a, &reader, Method::Get, dot_ns_path, &Value::Null, JSON);
     assert_eq!(code, 500, "{dot_ns_path}: {o}");
-    assert!(
-        o["message"].as_str().unwrap_or("").contains("invalid key"),
+    assert_eq!(
+        o["message"], "invalid key: \"/configmaps/../c\"",
         "{dot_ns_path}: {o}"
     );
     assert!(o.get("reason").is_none() || o["reason"] == "", "{o}");

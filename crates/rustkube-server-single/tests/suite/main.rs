@@ -2124,7 +2124,7 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     let (code_405, _) = raw_https_request(
         handle.local_addr(),
         "POST",
-        "/metrics",
+        "/version",
         &ca_pem,
         admin_creds,
         &[],
@@ -2175,10 +2175,10 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         "anonymous RBAC-denied 403 must be audited"
     );
     assert!(
-        records.iter().any(|r| r.path == "/metrics"
-            && r.decision == AuditDecision::NotEvaluated
+        records.iter().any(|r| r.path == "/version"
+            && r.decision == AuditDecision::Allow
             && r.status_code == 405),
-        "/metrics 405 must be audited"
+        "/version 405 must be audited after authorization"
     );
     assert!(
         records.iter().any(|r| r.username == "alice"
@@ -2217,11 +2217,14 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         verb: "get".to_owned(),
         resource_request: false,
         api_group: String::new(),
+        api_version: String::new(),
         resource: String::new(),
         subresource: String::new(),
         namespace: String::new(),
         name: String::new(),
         path: "/healthz".to_owned(),
+        field_selector: String::new(),
+        label_selector: String::new(),
         decision: AuditDecision::Allow,
         status_code: 200,
         duration: Duration::from_micros(42),
@@ -14795,7 +14798,18 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         code, 500,
         "dot namespace must reach 500 invalid key: {body}"
     );
-    assert!(body.contains("invalid key"), "{body}");
+    let dot_ns_status: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(dot_ns_status["code"], 500, "{dot_ns_status}");
+    assert_eq!(dot_ns_status["status"], "Failure", "{dot_ns_status}");
+    assert_eq!(
+        dot_ns_status["message"], "invalid key: \"/configmaps/../c\"",
+        "P1 rule 5: dot namespace 500 message must match upstream without /registry prefix: {dot_ns_status}"
+    );
+    assert!(
+        dot_ns_status.get("reason").is_none() || dot_ns_status["reason"] == "",
+        "{dot_ns_status}"
+    );
+    assert!(dot_ns_status.get("details").is_none(), "{dot_ns_status}");
 
     // R4 P0-3 over shipped HTTPS: grant legacy impersonate on users/carol +
     // userextras/foo\u{FFFD}; `foo%ff` must be denied (403) while valid UTF-8
@@ -15051,6 +15065,100 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     );
     h.rbac_syncer_healthy()
         .store(true, std::sync::atomic::Ordering::Release);
+
+    // R5 P1 rule 4 (`https.rs` `/metrics` authz-before-method, upstream
+    // `filters/authorization.go:70` + `component-base/metrics/http.go:85`):
+    // `PROPFIND /metrics` authorizes verb `propfind` FIRST (403 for denied
+    // callers, 200 Prometheus scrape for callers granted `propfind` on `/metrics`).
+    let (code, body) = raw_https_request(
+        addr,
+        "PROPFIND",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &head_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "unauthorized PROPFIND /metrics must return 403 before method dispatch: {body}"
+    );
+    assert!(
+        body.contains("cannot propfind path \\\"/metrics\\\""),
+        "{body}"
+    );
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"metrics-propfind"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"r5-metrics-propfind"},"rules":[{"nonResourceURLs":["/metrics"],"verbs":["propfind"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"r5-metrics-propfind"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r5-metrics-propfind"},"subjects":[{"kind":"ServiceAccount","name":"metrics-propfind","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/metrics-propfind/token",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let mp_tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mp_bearer = format!("Bearer {}", mp_tok["status"]["token"].as_str().unwrap());
+    let (code, body) = raw_https_request(
+        addr,
+        "PROPFIND",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &mp_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "authorized PROPFIND /metrics must return 200 Prometheus scrape: {body}"
+    );
+    assert!(
+        body.contains("# HELP"),
+        "expected Prometheus scrape: {body}"
+    );
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/metrics",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &mp_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "GET /metrics with propfind-only grant must return 403: {body}"
+    );
+    assert!(body.contains("cannot get path \\\"/metrics\\\""), "{body}");
 
     h.shutdown().await.unwrap();
 }

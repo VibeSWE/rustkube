@@ -669,21 +669,12 @@ fn handle_metrics(
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
-    method: Method,
     accept: &str,
 ) -> (Response<ResBody>, u16, String) {
-    if method != Method::Get {
-        let msg = "only GET is allowed on /metrics".to_owned();
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(
-                405,
-                "MethodNotAllowed",
-                msg.clone(),
-            )),
-        ));
-        return (resp, 405, msg);
-    }
+    // Upstream `filters/authorization.go:70` + `component-base/metrics/http.go:85`:
+    // authorize the lowercased raw HTTP method token first (`propfind`, `post`,
+    // `get`, `head`, …), returning 403 when denied and serving the Prometheus
+    // scrape when authorized (HEAD body is stripped by `strip_head_body` in `handle`).
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
         return *denied;
     }
@@ -830,7 +821,7 @@ where
 
     if decoded_path == "/metrics" {
         let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, raw_method, method, &accept);
+            handle_metrics(&*shared.authz, &identity, raw_method, &accept);
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -1155,11 +1146,14 @@ where
                 verb: c.verb,
                 resource_request: c.resource_request,
                 api_group: c.api_group,
+                api_version: c.api_version,
                 resource: c.resource,
                 subresource: c.subresource,
                 namespace: c.namespace,
                 name: c.name,
                 path: c.path,
+                field_selector: c.field_selector,
+                label_selector: c.label_selector,
                 decision: c.decision,
                 status_code: outcome.status_code,
                 duration,
@@ -1190,11 +1184,14 @@ where
                 verb: fallback_target.verb,
                 resource_request: fallback_target.resource_request,
                 api_group: fallback_target.api_group,
+                api_version: fallback_target.api_version,
                 resource: fallback_target.resource,
                 subresource: fallback_target.subresource,
                 namespace: fallback_target.namespace,
                 name: fallback_target.name,
                 path,
+                field_selector: fallback_target.field_selector,
+                label_selector: fallback_target.label_selector,
                 decision: AuditDecision::NotEvaluated,
                 status_code: outcome.status_code,
                 duration,
