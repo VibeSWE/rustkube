@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rk_admission::AdmissionChain;
-use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
+use rk_apiserver::{
+    ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig, StorageCommit,
+};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
@@ -1462,6 +1464,28 @@ fn new_pipeline(
             admission: Some(AdmissionChain::default()),
         })
         .with_authorizer(authz)
+        .with_commit_observer(record_storage_commit)
+}
+
+/// [`rk_apiserver::CommitObserver`] of EVERY production pipeline (external,
+/// bootstrap and internal reconciler pipelines alike): each committed store
+/// mutation lands in `etcd_request_duration_seconds{operation,group,resource}`
+/// of the global registry that `/metrics` encodes, so the served histogram is
+/// the real storage commit latency (the control-plane soak gate's p95 input).
+fn record_storage_commit(
+    kind: StorageCommit,
+    gr: rk_api_meta::GroupResource<'_>,
+    latency: Duration,
+) {
+    let op = match kind {
+        StorageCommit::Create => rk_metrics::EtcdOp::Create,
+        StorageCommit::Update => rk_metrics::EtcdOp::Update,
+        StorageCommit::Delete => rk_metrics::EtcdOp::Delete,
+        StorageCommit::Txn => rk_metrics::EtcdOp::Txn,
+    };
+    rk_metrics::global()
+        .etcd()
+        .observe_request(op, gr.group, gr.resource, latency);
 }
 
 /// Private internal `Loopback` handed solely to

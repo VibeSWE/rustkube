@@ -52,8 +52,11 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    difference kind; a failed second pass is a violation, never a verdict),
    the control-plane gate (target write progress = mirror write counters AND
    target ``etcd_request_duration_seconds`` write commits moving; per-window
-   p95 commit latency <= ``max_commit_p95_secs`` <= 250 ms; PSS of all 3
-   voters via ``--control-plane-pss NODE=URL``), stamps the SLO digest,
+   p95 commit latency <= ``max_commit_p95_secs`` <= 250 ms from a COHERENT
+   delta of two comparable histogram scrapes - no baseline, a reset or an
+   impossible bucket delta fails closed; COMBINED PSS of the 3 voters
+   <= 96 MiB via ``--control-plane-pss NODE=URL`` with 3 distinct canonical
+   endpoints), stamps the SLO digest,
    evaluates the SLOs, appends one JSONL record to the soak ledger - also when
    a probe fails or crashes - and exits 1 on any violation (that exit status
    is the alert rule: wire it to ``OnFailure=`` or any pager).
@@ -65,13 +68,23 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    (endpoint AND anchor uids) count, and only samples whose complete
    evidence (readiness, RSS, measured WAL, write progress, p95 commit latency,
    3-node PSS, SLO digest) re-passes the report's ACTIVE SLOs; drift coverage
-   (``checked_gvrs > 0``) at the configured cadence is mandatory. Exit 0
+   (``checked_gvrs > 0``) at the configured cadence - counted ONLY over the
+   qualifying record suffix after the last break - is mandatory, and every
+   counted sample is re-verified from RAW ledger measurements (mirror write
+   counters and target commit histogram advancing versus the previous
+   record, all drift coverage counters), never from stored derived values.
+   A latest sample without a valid identity or evidence is FAIL. Exit 0
    PASS, 1 FAIL (also when ``--report-out`` cannot be published), 3
    IN_PROGRESS.
-5. ``rollback`` - authenticates the local unit file (name, render-unit
-   header, ``X-RkShadowSoakManaged`` marker, ``start-verified`` ExecStart)
-   before ANY ``systemctl`` call - ``k3s.service`` is never touched - then
-   stops the mirror unit FIRST with termination signals deferred (never touches the source cluster:
+5. ``rollback`` - with termination signals deferred from the start,
+   authenticates the local unit file (opened ``O_NOFOLLOW`` under a pinned
+   directory fd, ``fstat``-checked and read from that same fd: name,
+   render-unit header, ``X-RkShadowSoakManaged`` marker, ``start-verified``
+   ExecStart with an ``rk-shadow-mirror`` binary) before ANY ``systemctl``
+   call - ``k3s.service`` is never touched - then proves what systemd RUNS
+   (``Id``, ``FragmentPath``, no ``DropInPaths``, ``NeedDaemonReload=no``,
+   ``ExecStart`` equal to the authenticated command) and stops the mirror
+   unit FIRST, even when the state/evidence directory is gone (never touches the source cluster:
    it does not even accept a source kubeconfig), proves zero active writers
    (unit inactive, no non-``verify`` mirror process with full ``/proc``
    visibility, status port closed, every target collection LIST answered
@@ -94,8 +107,11 @@ Safety invariants (enforced in code, covered by ``test_unit.py`` and by
   SLO, a duration flag, a ledger field or a scraped metric;
 * every ``kubectl get --raw`` must be observed (``-v=6``) as HTTP ``200``;
 * a WAL directory that cannot be fully traversed is not a size measurement;
-* published files are written completely (short writes looped), fsynced and
-  atomically renamed, or the command fails.
+* published files (soak report, rollback report, identity pin, units) go
+  through ONE signal-deferred atomic publisher (:func:`publish_atomic`):
+  written completely, fsynced, never renamed into place with a termination
+  signal pending, directory-fsynced or retracted, and stdout is printed only
+  after the durable commit.
 
 Exit codes: 0 ok / PASS, 1 check or SLO failure, 2 usage or config error,
 3 soak still IN_PROGRESS (``soak-report`` only).
@@ -114,18 +130,20 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 TOOL_NAME = "rk-shadow-soak"
 #: Kept out of `__doc__`, which `python -OO` strips.
@@ -308,6 +326,9 @@ DEFAULT_QUIESCE_PATHS = (
 PLACEHOLDER_MARK = "REPLACE_ME"
 GIB = 1024 ** 3
 MIB = 1024 ** 2
+#: build-graph hard gate "3-node PSS <= 96 MiB": the SUM of the PSS of all
+#: three control-plane voters' RustKube servers (not a per-node limit).
+CONTROL_PLANE_PSS_CEILING_BYTES = 96 * MIB
 
 #: 30-day soak SLOs. Override per key with config `"slo": {...}` or
 #: `--slo key=value`. Every snapshot that violates one is UNHEALTHY and
@@ -353,7 +374,7 @@ DEFAULT_SLO: dict[str, Any] = {
     # criteria): real target writes, p95 commit latency, 3-node PSS
     "max_target_write_stall_secs": 1800.0,
     "max_commit_p95_secs": 0.25,
-    "max_node_pss_bytes": 2 * GIB,
+    "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES,
 }
 
 #: SLO keys that only shape `soak-report` folding (not how a sample is
@@ -362,8 +383,10 @@ DEFAULT_SLO: dict[str, Any] = {
 #: never counts toward the report's healthy streak.
 REPORT_ONLY_SLO_KEYS = frozenset(("soak_target_days", "max_snapshot_gap_secs",
                                   "drift_verify_max_interval_secs", "max_clock_skew_secs"))
-#: Upper bounds no override may exceed (graph.yaml: "p95 commit <= 250 ms").
-SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25}
+#: Upper bounds no override may exceed (graph.yaml: "p95 commit <= 250 ms",
+#: "3-node PSS <= 96 MiB hard gate"): a CLI/config value above one is refused.
+SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25,
+                                  "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES}
 
 #: The control-plane gate is a 3-voter cluster: exactly this many
 #: `--control-plane-pss NAME=URL` sources, each serving one node's RustKube
@@ -380,9 +403,18 @@ MIRROR_WRITE_COUNTERS = (
     "rk_shadow_mirror_deletes_total",
     "rk_shadow_mirror_status_updates_total",
 )
+#: Termination signals held back while the mirror is stopped and while a
+#: file is published (:func:`signals_deferred`, :func:`publish_atomic`).
+DEFERRED_SIGNALS = tuple(getattr(signal, n) for n in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT")
+                         if hasattr(signal, n))
 #: Where a sample's WAL size may come from (anything else is unmeasured).
 WAL_SOURCES = ("target_wal_dir", "apiserver_storage_db_total_size_in_bytes")
 
+#: The ONLY executable name the harness renders, starts, scans for and rolls
+#: back (:func:`validate_mirror_bin_name`): `render-unit`, `start-verified`,
+#: `preflight` and `rollback` all apply the identical rule, and the
+#: zero-writer `/proc` scan matches exactly this basename.
+MIRROR_BIN_NAME = "rk-shadow-mirror"
 #: `rollback` only ever stops/disables a unit whose NAME matches this AND
 #: whose local unit file carries the render-unit provenance below.
 SHADOW_UNIT_NAME = re.compile(r"^rk-shadow-mirror(?:-[A-Za-z0-9_]+)*\.service$")
@@ -960,7 +992,7 @@ def write_identity_pin(state_dir: str, ident: dict[str, Any], now: float) -> str
     if path is None or identity_key(ident) is None:
         raise SoakError("internal: refusing to pin an incomplete cluster identity")
     doc = {"schema": IDENTITY_SCHEMA, "pinned_at": iso(now), "source": ident["source"], "target": ident["target"]}
-    _write_new_or_replace(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    publish_atomic(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
     return path
 
 
@@ -1713,9 +1745,26 @@ def used_mirror_flags(argv_tail: list[str]) -> set[str]:
     return {a for a in argv_tail if a.startswith("--")}
 
 
+def validate_mirror_bin_name(path: Any) -> str:
+    """The ONE executable-name rule shared by `render-unit`
+    (:func:`render_mirror_unit`), `preflight` / `start-verified`
+    (:func:`check_mirror_binary`) and `rollback`
+    (:func:`authenticate_shadow_unit`): an absolute path whose basename is
+    exactly :data:`MIRROR_BIN_NAME` - the same name the zero-writer `/proc`
+    scan looks for, so no renderable unit can ever be one rollback refuses or
+    a mirror the writer scan cannot see. Returns "" or the refusal reason."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return f"--mirror-bin {path!r} must be an absolute path"
+    if os.path.basename(path) != MIRROR_BIN_NAME:
+        return (f"--mirror-bin {path!r}: the executable must be named exactly {MIRROR_BIN_NAME!r} "
+                "(render-unit, start-verified, preflight and rollback enforce the same name)")
+    return ""
+
+
 def check_mirror_binary(env: Env, path: Optional[str], needed: set[str]) -> list[Check]:
-    if not path or not os.path.isabs(path):
-        return [Check("mirror_binary", False, "--mirror-bin must be an absolute path", fatal=True)]
+    name_problem = validate_mirror_bin_name(path)
+    if name_problem or path is None:
+        return [Check("mirror_binary", False, name_problem, fatal=True)]
     if not os.path.isfile(path) or not os.access(path, os.X_OK):
         return [Check("mirror_binary", False, f"{path} is not an executable file", fatal=True)]
     st = os.stat(path)
@@ -1783,6 +1832,20 @@ def dir_size(path: str) -> tuple[Optional[int], str]:
     if errors:
         return None, f"cannot size {path}: {'; '.join(errors[:5])}" + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
     return total, ""
+
+
+def has_wal_bytes(path: str) -> bool:
+    """True when `path` holds at least one non-empty REGULAR file (a symlink
+    or an empty segment is never WAL content)."""
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return True
+    return False
 
 
 def _require(ns: argparse.Namespace, *keys: str) -> None:
@@ -2001,8 +2064,9 @@ def start_verified_argv(ns: argparse.Namespace) -> list[str]:
 
 def render_mirror_unit(ns: argparse.Namespace) -> str:
     _require(ns, "mirror_bin", "source_kubeconfig", "target_kubeconfig", "state_dir")
-    if not os.path.isabs(ns.mirror_bin):
-        raise SoakError("--mirror-bin must be absolute")
+    render_bin_problem = validate_mirror_bin_name(ns.mirror_bin)
+    if render_bin_problem:
+        raise SoakError(render_bin_problem)
     for key in ("state_dir", "python"):
         if not os.path.isabs(getattr(ns, key)):
             raise SoakError(f"--{key.replace('_', '-')} must be absolute")
@@ -2162,28 +2226,85 @@ def _fsync_dir(path: str) -> None:
         os.close(dfd)
 
 
-def _write_new_or_replace(path: str, content: str) -> None:
-    """Atomic publish: every byte to a fresh temp file in the SAME directory
-    (:func:`write_all`), `fsync`, `os.replace`, `fsync` the directory. Any
-    failure (short write, ENOSPC, a signal) unlinks the temp file, leaves
-    `path` untouched and propagates - callers must turn it into a non-zero
-    exit, never report success."""
+class PublishInterrupted(OSError):
+    """A deferred termination signal was pending before the rename: the
+    publication was abandoned (temp file removed, destination untouched)."""
+
+
+def deferred_signals_pending() -> list[int]:
+    """Deferred termination signals (:data:`DEFERRED_SIGNALS`) currently
+    pending on this thread (blocked by :func:`signals_deferred`)."""
+    if not hasattr(signal, "sigpending"):
+        return []
+    return sorted(int(s) for s in signal.sigpending() if s in DEFERRED_SIGNALS)
+
+
+def _retract_publication(path: str, parent: str) -> None:
+    """Best effort after a failure AFTER the rename (e.g. directory `fsync`
+    EIO): remove the just-published file so no verdict survives on disk
+    that the command's exit status contradicts; when it cannot be unlinked,
+    truncate it to zero bytes (an empty file is never a verdict)."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        return
+    try:
+        _fsync_dir(parent)
+    except OSError:
+        pass
+
+
+def publish_atomic(path: str, content: str, exclusive: bool = False, mode: int = 0o644) -> None:
+    """THE publisher of every harness output file (soak report, rollback
+    report, identity pin, rendered units).
+
+    With SIGTERM/SIGINT/SIGHUP/SIGQUIT deferred (:func:`signals_deferred`)
+    across the whole sequence: every byte to a fresh temp file in the SAME
+    directory (:func:`write_all`), `fsync`; a termination signal already
+    pending at that point abandons the publication (:class:`PublishInterrupted`)
+    BEFORE anything replaces `path`; then `os.replace` (or, `exclusive`, a
+    no-clobber `os.link` that fails if `path` exists) and `fsync` of the
+    directory. Any failure unlinks the temp file; a failure after the rename
+    retracts the destination (:func:`_retract_publication`). Every failure
+    propagates as OSError - callers turn it into a non-zero exit and print
+    their stdout only after this returns (durable commit)."""
     data = content.encode()
     parent = os.path.dirname(os.path.abspath(path))
     tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
-    published = False
-    try:
+    with signals_deferred():
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), mode)
+        committed = False
         try:
-            write_all(fd, data)
-            os.fsync(fd)
+            try:
+                write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            pending = deferred_signals_pending()
+            if pending:
+                raise PublishInterrupted(errno.EINTR, f"termination signal(s) {pending} pending: "
+                                                      f"{path} not published")
+            if exclusive:
+                os.link(tmp, path)
+            else:
+                os.replace(tmp, path)
+            committed = True
+            _fsync_dir(parent)
+        except BaseException:
+            if committed:
+                _retract_publication(path, parent)
+            raise
         finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        published = True
-        _fsync_dir(parent)
-    finally:
-        if not published:
             try:
                 os.unlink(tmp)
             except FileNotFoundError:
@@ -2194,14 +2315,14 @@ def cmd_render_unit(ns: argparse.Namespace, env: Env) -> int:
     unit = render_mirror_unit(ns)
     try:
         if ns.out:
-            _write_new_or_replace(ns.out, unit)
+            publish_atomic(ns.out, unit)
             env.log(f"wrote {ns.out}")
         else:
             env.out(unit)
         if ns.health_timer_dir:
             service, timer = render_health_units(ns)
-            _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.service"), service)
-            _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.timer"), timer)
+            publish_atomic(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.service"), service)
+            publish_atomic(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.timer"), timer)
             env.log(f"wrote health service + timer into {ns.health_timer_dir}")
     except OSError as exc:
         raise SoakError(f"cannot write unit file: {exc}", EXIT_FAIL) from None
@@ -2227,11 +2348,14 @@ def systemd_show(env: Env, scope: str, unit: str, props: Iterable[str]) -> tuple
     rc, out, err = env.run(_systemctl(scope) + ["show", unit, "--no-pager"] + [f"--property={p}" for p in wanted], 15.0)
     if rc != 0:
         return None, f"`systemctl show {unit}` exited {rc}: {(err or out).strip()[:200]}"
-    res = {}
+    res: dict[str, str] = {}
     for line in out.splitlines():
         k, sep, v = line.partition("=")
         if sep:
-            res[k.strip()] = v.strip()
+            # A property printed more than once (e.g. two `ExecStart=`
+            # commands) keeps EVERY value, newline-joined - never the last.
+            k, v = k.strip(), v.strip()
+            res[k] = f"{res[k]}\n{v}" if k in res else v
     missing = [p for p in wanted if p not in res]
     if missing:
         return None, f"`systemctl show {unit}` omitted {missing}"
@@ -2401,11 +2525,13 @@ def _status_urls(ns: argparse.Namespace) -> tuple[str, str]:
 
 
 def commit_histogram(prom: PromText) -> tuple[Optional[dict[str, Any]], str]:
-    """Cumulative `etcd_request_duration_seconds_bucket` of the target's write
-    operations (:data:`TARGET_COMMIT_OPERATIONS`), summed over every
-    group/resource: ``({"buckets": [[le, count], ...]}, "")`` sorted by bound
-    (``le`` kept as the exposition string so ``+Inf`` stays JSON), or
-    ``(None, reason)`` when absent or malformed (never "zero latency")."""
+    """Cumulative `etcd_request_duration_seconds_bucket` and `_count` of the
+    target's write operations (:data:`TARGET_COMMIT_OPERATIONS`), summed over
+    every group/resource: ``({"buckets": [[le, count], ...], "count": n}, "")``
+    sorted by bound (``le`` kept as the exposition string so ``+Inf`` stays
+    JSON), or ``(None, reason)`` when absent or incoherent - whole-number
+    counts, cumulative buckets and ``+Inf`` == ``_count`` (never "zero
+    latency")."""
     name = f"{TARGET_COMMIT_LATENCY_METRIC}_bucket"
     acc: dict[str, float] = {}
     for labels, value in prom.samples.get(name, []):
@@ -2417,81 +2543,176 @@ def commit_histogram(prom: PromText) -> tuple[Optional[dict[str, Any]], str]:
         acc[le] = acc.get(le, 0.0) + value
     if not acc:
         return None, f"target /metrics has no {name} for operations {sorted(TARGET_COMMIT_OPERATIONS)}"
+    count_name = f"{TARGET_COMMIT_LATENCY_METRIC}_count"
+    count = 0.0
+    seen_count = False
+    for labels, value in prom.samples.get(count_name, []):
+        if labels.get("operation") not in TARGET_COMMIT_OPERATIONS:
+            continue
+        if not math.isfinite(value) or value < 0:
+            return None, f"{count_name} has a malformed value {labels!r:.120} = {value!r}"
+        count += value
+        seen_count = True
+    if not seen_count:
+        return None, f"target /metrics has no {count_name} for operations {sorted(TARGET_COMMIT_OPERATIONS)}"
     try:
         bounds = sorted(acc, key=float)
     except ValueError:
         return None, f"{name} has a non-numeric le bound"
     if bounds[-1] != "+Inf" or any(not math.isfinite(float(b)) for b in bounds[:-1]):
         return None, f"{name} lacks a +Inf bucket"
-    counts = [acc[b] for b in bounds]
-    if any(b < a for a, b in zip(counts, counts[1:])):
-        return None, f"{name} buckets are not cumulative"
-    return {"buckets": [[b, int(c) if float(c).is_integer() else c] for b, c in zip(bounds, counts)]}, ""
+    hist = {"buckets": [[b, int(acc[b]) if float(acc[b]).is_integer() else acc[b]] for b in bounds],
+            "count": int(count) if float(count).is_integer() else count}
+    problem = hist_problem(hist)
+    return (None, f"{name}: {problem}") if problem else (hist, "")
+
+
+def hist_problem(h: Any) -> str:
+    """"" when `h` is a coherent cumulative histogram snapshot as
+    :func:`commit_histogram` records it: string bounds strictly increasing
+    and ending in ``+Inf``, whole-number non-negative counts, cumulative
+    (non-decreasing) buckets and the ``+Inf`` bucket equal to ``count``."""
+    if not isinstance(h, dict) or not isinstance(h.get("buckets"), list) or not h["buckets"]:
+        return "no buckets"
+    count = h.get("count")
+    if not (is_finite_number(count) and count >= 0 and float(count).is_integer()):
+        return f"_count {count!r:.40} is not a whole number"
+    prev_bound = -math.inf
+    prev_c = 0.0
+    for row in h["buckets"]:
+        if not (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+                and is_finite_number(row[1]) and row[1] >= 0 and float(row[1]).is_integer()):
+            return f"malformed bucket {row!r:.80}"
+        try:
+            bound = float(row[0])
+        except ValueError:
+            return f"non-numeric le {row[0]!r:.40}"
+        if not bound > prev_bound:
+            return "bucket bounds not strictly increasing"
+        if row[1] < prev_c:
+            return "buckets are not cumulative"
+        prev_bound, prev_c = bound, row[1]
+    if h["buckets"][-1][0] != "+Inf":
+        return "no +Inf bucket"
+    if h["buckets"][-1][1] != count:
+        return f"+Inf bucket {h['buckets'][-1][1]} != _count {count}"
+    return ""
 
 
 def _valid_hist(h: Any) -> bool:
-    if not isinstance(h, dict) or not isinstance(h.get("buckets"), list) or not h["buckets"]:
-        return False
-    for row in h["buckets"]:
-        if not (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
-                and is_finite_number(row[1]) and row[1] >= 0):
-            return False
-    return h["buckets"][-1][0] == "+Inf"
+    return not hist_problem(h)
 
 
-def commit_window(cur: dict[str, Any], prev: Any) -> tuple[int, Optional[float], str]:
-    """``(commits, p95_secs, note)`` for the window since `prev` (cumulative
-    when `prev` is unusable or the target restarted). p95 is
-    `histogram_quantile`-style linear interpolation; ``None`` when there were
-    no commits or the p95 lies in the ``+Inf`` bucket (unbounded)."""
-    rows = [(b, float(c)) for b, c in cur["buckets"]]
-    note = "cumulative"
-    if _valid_hist(prev):
-        prev_rows = dict((b, float(c)) for b, c in prev["buckets"])
-        if [b for b, _ in rows] == [b for b, _ in prev["buckets"]] and \
-                all(c >= prev_rows[b] for b, c in rows):
-            rows = [(b, c - prev_rows[b]) for b, c in rows]
-            note = "window"
-        else:
-            note = "cumulative (target histogram reset)"
-    total = rows[-1][1]
+def commit_window(cur: Any, prev: Any) -> tuple[int, Optional[float], str]:
+    """``(commits, p95_secs, problem)`` for the window between two scrapes.
+
+    Fail-closed (``problem`` non-empty, never a lifetime/cumulative
+    fallback): BOTH snapshots must be coherent (:func:`hist_problem`) with the
+    same bucket layout, and the window delta must be possible - no negative
+    delta in ANY bucket or in ``_count`` (a reset/restart), cumulative bucket
+    deltas (``0 <= d[i] <= d[i+1]``) and the ``+Inf`` delta EQUAL to the
+    ``_count`` delta. p95 is `histogram_quantile`-style linear interpolation
+    over that delta; ``None`` when the window has no commits or the p95 lies
+    in the ``+Inf`` bucket (unbounded)."""
+    cerr = hist_problem(cur)
+    if cerr:
+        return 0, None, f"current commit histogram incoherent: {cerr}"
+    perr = hist_problem(prev)
+    if perr:
+        return 0, None, f"no comparable baseline commit histogram ({perr}): first sample, probe gap or bad baseline"
+    if [b for b, _ in cur["buckets"]] != [b for b, _ in prev["buckets"]]:
+        return 0, None, "commit histogram bucket layout changed since the baseline"
+    deltas = [float(c) - float(p) for (_, c), (_, p) in zip(cur["buckets"], prev["buckets"])]
+    d_count = float(cur["count"]) - float(prev["count"])
+    if d_count < 0 or any(d < 0 for d in deltas):
+        return 0, None, "commit histogram reset (negative bucket or _count delta): target restarted?"
+    if any(b < a for a, b in zip(deltas, deltas[1:])):
+        return 0, None, f"impossible commit histogram delta (not cumulative): {deltas}"
+    if deltas[-1] != d_count:
+        return 0, None, f"impossible commit histogram delta: +Inf delta {deltas[-1]:g} != _count delta {d_count:g}"
+    rows = [(b, d) for (b, _), d in zip(cur["buckets"], deltas)]
+    total = d_count
     if total <= 0:
-        return 0, None, note
+        return 0, None, ""
     rank = 0.95 * total
     lo_bound, lo_count = 0.0, 0.0
     for b, c in rows:
         if c >= rank:
             if b == "+Inf":
-                return int(total), None, note + f"; p95 above the largest finite bucket {lo_bound:g}s"
+                return int(total), None, ""
             hi = float(b)
             width = c - lo_count
             frac = (rank - lo_count) / width if width > 0 else 1.0
-            return int(total), lo_bound + (hi - lo_bound) * frac, note
+            return int(total), lo_bound + (hi - lo_bound) * frac, ""
         lo_bound, lo_count = float(b), c
-    return int(total), None, note  # unreachable: the +Inf bucket holds `total`
+    return int(total), None, ""  # unreachable: the +Inf bucket holds `total`
 
 
 _CP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 
 
+def canonical_pss_url(url: str) -> Optional[str]:
+    """The EFFECTIVE endpoint of a PSS source, or None when it is not a plain
+    http(s) URL: the ``#fragment`` dropped (never sent), scheme/host
+    lower-cased, a trailing host dot removed, IP literals in canonical form
+    (IPv4-mapped IPv6 as IPv4), every loopback form (``localhost``,
+    ``127.0.0.0/8``, ``::1``) collapsed to one host, the default port made
+    explicit, percent-encoding and dot segments of the path normalized
+    (empty path = ``/``) and query parameters sorted. Two sources with the
+    same canonical URL are ONE voter, however they are spelled. Userinfo
+    (credentials in a URL) is refused."""
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+        port = p.port
+    except ValueError:
+        return None
+    scheme = p.scheme.lower()
+    if scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None:
+        return None
+    host = p.hostname.lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        ip = mapped if mapped is not None else ip
+        host = "loopback" if ip.is_loopback else (f"[{ip.compressed}]" if ip.version == 6 else ip.compressed)
+    elif host == "localhost" or host.endswith(".localhost"):
+        host = "loopback"
+    if not host:
+        return None
+    port = port if port is not None else (443 if scheme == "https" else 80)
+    raw_path = urllib.parse.unquote(p.path or "/")
+    path = posixpath.normpath(raw_path) if raw_path not in ("", "/") else "/"
+    if raw_path.endswith("/") and path != "/":
+        path += "/"
+    path = urllib.parse.quote(path, safe="/:@!$&'()*+,;=-._~")
+    query = urllib.parse.urlencode(sorted(urllib.parse.parse_qsl(p.query, keep_blank_values=True)))
+    return f"{scheme}://{host}:{port}{path}" + (f"?{query}" if query else "")
+
+
 def control_plane_sources(specs: Iterable[str]) -> tuple[list[tuple[str, str]], list[str]]:
     """Parses ``NODE=URL`` PSS sources; returns ``(sources, problems)``.
-    Exactly :data:`CONTROL_PLANE_NODES` distinct nodes and URLs, http(s) only."""
+    Exactly :data:`CONTROL_PLANE_NODES` distinct voter names AND distinct
+    EFFECTIVE endpoints (:func:`canonical_pss_url`: one endpoint spelled three
+    ways - ``#a``/``#b`` fragments, ``localhost`` vs ``127.0.0.1``, default
+    port - is ONE voter, never three), http(s) only."""
     specs = list(specs)
     out: list[tuple[str, str]] = []
     problems: list[str] = []
     for spec in specs:
         name, sep, url = str(spec).partition("=")
-        parsed = urllib.parse.urlsplit(url) if sep else None
-        if not sep or not _CP_NAME.match(name) or parsed is None or parsed.scheme not in ("http", "https") \
-                or not parsed.hostname or PLACEHOLDER_MARK in url:
+        canon = canonical_pss_url(url) if sep else None
+        if not sep or not _CP_NAME.match(name) or canon is None or PLACEHOLDER_MARK in url:
             problems.append(f"invalid --control-plane-pss {str(spec)[:120]!r} (want NODE=http(s)://host:port/path)")
             continue
         out.append((name, url))
     names = [n for n, _ in out]
-    urls = [u for _, u in out]
-    if len(set(names)) != len(names) or len(set(urls)) != len(urls):
-        problems.append("--control-plane-pss nodes and URLs must be distinct")
+    endpoints = [canonical_pss_url(u) for _, u in out]
+    if len(set(names)) != len(names) or len(set(endpoints)) != len(endpoints):
+        problems.append("--control-plane-pss voter names and effective (canonical) endpoints must be distinct: "
+                        f"{sorted(zip(names, map(str, endpoints)))}")
     if len(specs) != CONTROL_PLANE_NODES:
         problems.append(f"need exactly {CONTROL_PLANE_NODES} --control-plane-pss sources (3-voter control plane), "
                         f"got {len(out)} valid")
@@ -2671,6 +2892,9 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     sources, cp_problems = control_plane_sources(ns.control_plane_pss or [])
     cp_pss: dict[str, Optional[int]] = {}
     rec["control_plane"]["pss_bytes"] = cp_pss
+    # every reading is bound to its voter's canonical endpoint (the report
+    # re-verifies 3 distinct voters from these)
+    rec["control_plane"]["pss_endpoints"] = {name: canonical_pss_url(url) for name, url in sources}
     for problem in cp_problems:
         violate("control_plane_pss_unmonitored", problem)
     for name, url in sources:
@@ -2680,24 +2904,33 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
         if pss is None or pss <= 0:
             violate("control_plane_pss_unmonitored",
                     f"{name}: {url} -> {st if st is not None else 'unreachable'}: no positive smaps_rollup Pss")
-        elif pss > slo["max_node_pss_bytes"]:
-            violate("control_plane_pss", f"{name}: PSS {pss} > {slo['max_node_pss_bytes']}")
+    measured = [v for v in cp_pss.values() if isinstance(v, int) and v > 0]
+    if not cp_problems and len(measured) == CONTROL_PLANE_NODES:
+        # The graph gate is the COMBINED PSS of the 3 voters, never per node.
+        total_pss = sum(measured)
+        rec["control_plane"]["pss_total_bytes"] = total_pss
+        if total_pss > slo["max_control_plane_pss_bytes"]:
+            violate("control_plane_pss", f"combined {CONTROL_PLANE_NODES}-node PSS {total_pss} > "
+                                         f"{slo['max_control_plane_pss_bytes']} (3-node PSS <= 96 MiB gate)")
 
     # -- storage: the WAL size must be MEASURED (never "unknown = fine") and
-    # free space is statvfs-checked in bytes and percent.
+    # free space is statvfs-checked in bytes and percent. A CONFIGURED
+    # `target_wal_dir` is THE measurement: when it is missing, unreadable or
+    # empty the sample is unhealthy - the target gauge never stands in for it.
     wal_bytes: Optional[int] = None
     wal_source = None
     if ns.target_wal_dir:
         if os.path.isdir(ns.target_wal_dir):
             wal_bytes, werr = dir_size(ns.target_wal_dir)
             if wal_bytes is None:
-                # Invalid measurement: fall back to the target metric below,
-                # else `wal_unmonitored` - never a silent partial sum.
+                # Invalid measurement - never a silent partial sum.
                 rec["storage"]["wal_dir_error"] = werr[:500]
-            elif wal_bytes <= 0:
+                violate("wal_dir_unmeasurable", werr[:300])
+            elif wal_bytes <= 0 or not has_wal_bytes(ns.target_wal_dir):
                 # A live RustKube WAL is never empty: 0 is a wrong/unpopulated
                 # dir (unmeasured), not a small WAL.
-                rec["storage"]["wal_dir_error"] = f"{ns.target_wal_dir} holds 0 bytes (unpopulated)"
+                rec["storage"]["wal_dir_error"] = f"{ns.target_wal_dir} holds 0 bytes (unpopulated, no WAL file)"
+                violate("wal_dir_empty", rec["storage"]["wal_dir_error"])
                 wal_bytes = None
             else:
                 wal_source = "target_wal_dir"
@@ -2708,7 +2941,7 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                 violate("wal_free", problem)
         else:
             violate("wal_dir_missing", f"{ns.target_wal_dir} missing")
-    if wal_bytes is None:
+    elif wal_bytes is None:
         metric = (rec["target"].get("storage") or {}).get("apiserver_storage_db_total_size_in_bytes")
         # 0 = a never-populated gauge: an unmeasured zero is not a WAL size.
         if is_finite_number(metric) \
@@ -2832,17 +3065,19 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     prev_rec = prior[-1] if prior else None
     commits = 0
     if hist is not None:
-        prev_hist = ((prev_rec.get("target") or {}).get("commit_hist")) if prev_rec is not None else None
-        commits, p95, note = commit_window(hist, prev_hist)
+        prev_hist = ((prev_rec.get("target") or {}).get("commit_hist")) if isinstance(prev_rec, dict) else None
+        commits, p95, cproblem = commit_window(hist, prev_hist)
         derived["commit_window_writes"] = commits
         derived["commit_p95_secs"] = p95
-        derived["commit_window"] = note
-        if commits <= 0:
-            violate("commit_p95_unmeasured", f"no target commits in this window ({note}): idle target")
+        derived["commit_window"] = cproblem or "window"
+        if cproblem:
+            violate("commit_window_invalid", cproblem)
+        elif commits <= 0:
+            violate("commit_p95_unmeasured", "no target commits in this window: idle target")
         elif p95 is None:
-            violate("commit_p95", f"p95 commit latency unbounded ({note})")
+            violate("commit_p95", "p95 commit latency unbounded (above the largest finite bucket)")
         elif p95 > slo["max_commit_p95_secs"]:
-            violate("commit_p95", f"p95 commit latency {p95:.4f}s > {slo['max_commit_p95_secs']:g}s ({note})")
+            violate("commit_p95", f"p95 commit latency {p95:.4f}s > {slo['max_commit_p95_secs']:g}s")
     writes = None
     if values and all(n in values for n in MIRROR_WRITE_COUNTERS):
         writes = sum(values[n] for n in MIRROR_WRITE_COUNTERS)
@@ -2921,15 +3156,89 @@ def _num_le(v: Any, limit: float) -> bool:
     return is_finite_number(v) and 0 <= v <= limit
 
 
+def _whole(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and is_finite_number(v) and v >= 0
+
+
+#: Whole-number counters (besides `checked_gvrs > 0`) every counted drift
+#: record must carry: source/target object coverage and drifted objects.
+DRIFT_RECORD_COUNTERS = ("checked_source_objects", "checked_target_objects", "transient_objects",
+                         "persistent_objects")
+
+
 def valid_drift_check(drift: Any, slo: dict[str, Any]) -> bool:
     """A drift record that proves coverage: ``checked`` with a positive
-    integer ``checked_gvrs`` and an integer persistent count within SLO."""
-    return isinstance(drift, dict) and drift.get("checked") is True and _pos_int(drift.get("checked_gvrs")) \
-        and isinstance(drift.get("persistent_objects"), int) and not isinstance(drift["persistent_objects"], bool) \
-        and 0 <= drift["persistent_objects"] <= slo["max_persistent_drift_objects"]
+    integer ``checked_gvrs``, EVERY coverage/drift counter of
+    :data:`DRIFT_RECORD_COUNTERS` a whole number, and the persistent count
+    within SLO. A record stripped of its object counters proves nothing."""
+    if not (isinstance(drift, dict) and drift.get("checked") is True and _pos_int(drift.get("checked_gvrs"))):
+        return False
+    if not all(_whole(drift.get(k)) for k in DRIFT_RECORD_COUNTERS):
+        return False
+    return drift["persistent_objects"] <= slo["max_persistent_drift_objects"]
 
 
-def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any]) -> list[str]:
+def _raw_metrics(rec: dict[str, Any]) -> dict[str, Any]:
+    mirror = rec.get("mirror") if isinstance(rec.get("mirror"), dict) else {}
+    m = mirror.get("metrics")
+    return m if isinstance(m, dict) else {}
+
+
+def _raw_hist(rec: dict[str, Any]) -> Any:
+    target = rec.get("target") if isinstance(rec.get("target"), dict) else {}
+    return target.get("commit_hist")
+
+
+def raw_window_problems(rec: dict[str, Any], prev: Optional[dict[str, Any]], slo: dict[str, Any]) -> list[str]:
+    """Re-derives a sample's window from the RAW measurements of it and of the
+    PREVIOUS ledger record - never from its stored `derived` values: the same
+    identity, a later timestamp, every mirror counter present and
+    non-decreasing, the mirror WRITE counters strictly advancing, a coherent
+    target commit-histogram delta (:func:`commit_window`) with commits > 0
+    and its p95 within the active SLO, and no systemd restart in between. A
+    sample without such a baseline (the first record, or after a crashed
+    probe) cannot count."""
+    if not isinstance(prev, dict):
+        return ["no_baseline"]
+    p: list[str] = []
+    if identity_key(prev.get("identity")) != identity_key(rec.get("identity")):
+        p.append("baseline_identity")
+    if not float(rec["ts"]) > float(prev["ts"]):
+        p.append("baseline_clock")
+    cur_m, prev_m = _raw_metrics(rec), _raw_metrics(prev)
+    if not all(is_finite_number(cur_m.get(n)) and is_finite_number(prev_m.get(n)) for n in MIRROR_COUNTERS):
+        p.append("mirror_counters_raw")
+    elif any(cur_m[n] < prev_m[n] for n in MIRROR_COUNTERS):
+        p.append("mirror_counters_reset")
+    elif sum(cur_m[n] for n in MIRROR_WRITE_COUNTERS) <= sum(prev_m[n] for n in MIRROR_WRITE_COUNTERS):
+        p.append("mirror_writes_flat")
+    commits, p95, cproblem = commit_window(_raw_hist(rec), _raw_hist(prev))
+    if cproblem:
+        p.append("commit_window_raw")
+    elif commits <= 0:
+        p.append("target_commits_flat")
+    elif not _num_le(p95, min(slo["max_commit_p95_secs"], SLO_CEILINGS["max_commit_p95_secs"])):
+        p.append("commit_p95_raw")
+    prev_nr = (prev.get("process") or {}).get("n_restarts") if isinstance(prev.get("process"), dict) else None
+    cur_nr = (rec.get("process") or {}).get("n_restarts") if isinstance(rec.get("process"), dict) else None
+    if is_finite_number(prev_nr) and is_finite_number(cur_nr) and cur_nr > prev_nr:
+        p.append("restarted")
+    return p
+
+
+def pss_voters_problem(pss: Any, endpoints: Any) -> bool:
+    """True unless the PSS readings are bound to exactly
+    :data:`CONTROL_PLANE_NODES` voters with distinct canonical endpoints
+    (:func:`canonical_pss_url`, re-derived here from the ledger)."""
+    if not (isinstance(pss, dict) and isinstance(endpoints, dict) and set(pss) == set(endpoints)
+            and len(endpoints) == CONTROL_PLANE_NODES):
+        return True
+    canon = [canonical_pss_url(e) if isinstance(e, str) else None for e in endpoints.values()]
+    return any(c is None for c in canon) or len(set(canon)) != CONTROL_PLANE_NODES
+
+
+def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any],
+                             prev: Optional[dict[str, Any]] = None) -> list[str]:
     """Why a `healthy` ledger sample still cannot count toward sign-off.
 
     A sample counts only when it carries COMPLETE, non-null evidence and that
@@ -2938,9 +3247,13 @@ def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any]) -> list[s
     by an older harness): mirror readiness/lag gauges, target identity and
     readiness, mirror RSS, a measured (> 0) WAL size, state free space,
     source-watch progress, target write progress, a measured p95 commit
-    latency, PSS of all :data:`CONTROL_PLANE_NODES` voters, and the
-    sample's :func:`slo_digest` equal to the active one."""
+    latency, the COMBINED PSS of :data:`CONTROL_PLANE_NODES` distinct voters
+    within the 96 MiB gate, the sample's :func:`slo_digest` equal to the
+    active one, a valid identity, and its window RE-DERIVED from raw ledger
+    measurements against `prev` (:func:`raw_window_problems`)."""
     p: list[str] = []
+    if identity_key(rec.get("identity")) is None:
+        p.append("identity")
     if rec.get("slo_digest") != slo_digest(slo):
         p.append("slo_digest")
     mirror = rec.get("mirror") if isinstance(rec.get("mirror"), dict) else {}
@@ -2990,11 +3303,17 @@ def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any]) -> list[s
         p.append("commit_p95")
     cp = rec.get("control_plane") if isinstance(rec.get("control_plane"), dict) else {}
     pss = cp.get("pss_bytes")
+    pss_limit = min(slo["max_control_plane_pss_bytes"], SLO_CEILINGS["max_control_plane_pss_bytes"])
     if not (isinstance(pss, dict) and len(pss) == CONTROL_PLANE_NODES
-            and all(_pos_int(v) and v <= slo["max_node_pss_bytes"] for v in pss.values())):
+            and all(_pos_int(v) for v in pss.values())):
         p.append("control_plane_pss")
+    elif sum(pss.values()) > pss_limit:
+        p.append("control_plane_pss_total")
+    if pss_voters_problem(pss, cp.get("pss_endpoints")):
+        p.append("control_plane_voters")
     if rec.get("drift") is not None and not valid_drift_check(rec["drift"], slo):
         p.append("drift")
+    p += raw_window_problems(rec, prev, slo)
     return p
 
 
@@ -3019,19 +3338,22 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
     skew = float(slo["max_clock_skew_secs"])
     future = [float(r["ts"]) for r in recs if float(r["ts"]) > now + skew]
     streak_start: Optional[float] = None
+    #: ledger INDEX where the current streak begins (cadence is counted over
+    #: `recs[streak_idx:]` only - never by scanning timestamps).
+    streak_idx: Optional[int] = None
     longest = 0.0
     violation_counts: dict[str, int] = {}
     evidence_counts: dict[str, int] = {}
     healthy_count = 0
     qualified: list[bool] = []
-    for rec in recs:
+    for i, rec in enumerate(recs):
         # A sample counts only when it is bound to a known (source, target)
         # identity pair (see `cluster_identity`) AND carries complete evidence
-        # that passes the ACTIVE SLOs (see `sample_evidence_problems`).
-        ok = rec.get("healthy") is True and not rec.get("violations") and \
-            identity_key(rec.get("identity")) is not None
+        # that passes the ACTIVE SLOs, re-derived from raw measurements versus
+        # the PREVIOUS record - both decided by `sample_evidence_problems`.
+        ok = rec.get("healthy") is True and not rec.get("violations")
         if ok:
-            problems = sample_evidence_problems(rec, slo)
+            problems = sample_evidence_problems(rec, slo, recs[i - 1] if i > 0 else None)
             for prob in problems:
                 evidence_counts[prob] = evidence_counts.get(prob, 0) + 1
             ok = not problems
@@ -3067,8 +3389,10 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
             if streak_start is not None and i > 0:
                 longest = max(longest, float(recs[i - 1]["ts"]) - streak_start)
             streak_start = ts if healthy else None
+            streak_idx = i if healthy else None
         elif streak_start is None:
             streak_start = ts
+            streak_idx = i
     current = (last - streak_start) if streak_start is not None else 0.0
     longest = max(longest, current)
 
@@ -3097,11 +3421,12 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         if is_finite_number(e):
             err_delta += (e - prev_err) if prev_err is not None and e >= prev_err else (0.0 if prev_err is None else e)
             prev_err = float(e)
-    # drift verify cadence inside the current streak
+    # drift verify cadence: ONLY over the qualifying record suffix after the
+    # last break / identity change / clock regression (by ledger index; a
+    # prior identity's checks dated inside this streak never count).
     interval = float(slo["drift_verify_max_interval_secs"])
-    in_streak = [float(r["ts"]) for r in recs
-                 if streak_start is not None and float(r["ts"]) >= streak_start
-                 and valid_drift_check(r.get("drift"), slo)]
+    suffix = recs[streak_idx:] if streak_idx is not None else []
+    in_streak = [float(r["ts"]) for r in suffix if valid_drift_check(r.get("drift"), slo)]
     if interval <= 0:
         # Sign-off REQUIRES drift coverage: a disabled cadence can never pass.
         drift_ok = False
@@ -3115,10 +3440,13 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         drift_ok = worst <= interval
         drift_detail = f"{len(in_streak)} verify runs, max spacing {worst:.0f}s (limit {interval:.0f}s)"
     node_pss: list[int] = []
+    total_pss: list[int] = []
     for r in recs:
         pss = (r.get("control_plane") or {}).get("pss_bytes") if isinstance(r.get("control_plane"), dict) else None
         if isinstance(pss, dict):
             node_pss += [v for v in pss.values() if _pos_int(v)]
+            if len(pss) == CONTROL_PLANE_NODES and all(_pos_int(v) for v in pss.values()):
+                total_pss.append(sum(pss.values()))
     stale_secs = now - last
     stale = stale_secs > max_gap
     report.update({
@@ -3173,14 +3501,19 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
             "max_commit_p95_secs": mx(("derived", "commit_p95_secs")),
             "max_target_write_stall_secs": mx(("derived", "target_write_stall_secs")),
             "max_node_pss_bytes": max(node_pss, default=None),
+            "max_combined_pss_bytes": max(total_pss, default=None),
+            "combined_pss_limit_bytes": min(slo["max_control_plane_pss_bytes"],
+                                            SLO_CEILINGS["max_control_plane_pss_bytes"]),
         },
     })
     last_healthy = recs[-1].get("healthy") is True and not recs[-1].get("violations")
     if not last_healthy:
         reasons.append("latest snapshot is unhealthy: " + ", ".join(v.get("slo", "?") for v in recs[-1].get("violations") or []))
-    elif identity_key(recs[-1].get("identity")) is not None and not qualified[-1]:
+    elif not qualified[-1]:
+        # Includes a missing/corrupt latest identity: that is a FAIL, never
+        # "IN_PROGRESS" with a silently reset streak.
         reasons.append("latest snapshot lacks sign-off evidence under the active SLOs: "
-                       + ", ".join(sample_evidence_problems(recs[-1], slo)))
+                       + ", ".join(sample_evidence_problems(recs[-1], slo, recs[-2] if len(recs) > 1 else None)))
     if interval <= 0:
         reasons.append(drift_detail)
     if ledger.malformed_lines:
@@ -3212,19 +3545,23 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
         raise SoakError(f"ledger {path} does not exist", EXIT_FAIL)
     report = build_report(read_ledger(path), slo, env.now(), ns.allow_stale)
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    if ns.report_out:
-        try:
-            _write_new_or_replace(ns.report_out, text)
-        except OSError as exc:
-            # The published file and the exit status must never disagree: an
-            # unpublished (or partially published) report is a FAIL.
-            report["verdict"] = "FAIL"
-            report["reasons"] = list(report.get("reasons") or []) + [f"cannot publish {ns.report_out}: {exc}"]
-            report["report_out_error"] = str(exc)
-            env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
-            env.log(f"error: report not published to {ns.report_out}: {exc}")
-            return EXIT_FAIL
-    env.out(text)
+    # Termination signals stay deferred until stdout is written, and stdout is
+    # written only AFTER the durable commit: a run either publishes and then
+    # prints its verdict, or prints FAIL with nothing (new) published.
+    with signals_deferred():
+        if ns.report_out:
+            try:
+                publish_atomic(ns.report_out, text)
+            except OSError as exc:
+                # The published file and the exit status must never disagree: an
+                # unpublished (or retracted) report is a FAIL.
+                report["verdict"] = "FAIL"
+                report["reasons"] = list(report.get("reasons") or []) + [f"cannot publish {ns.report_out}: {exc}"]
+                report["report_out_error"] = str(exc)
+                env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
+                env.log(f"error: report not published to {ns.report_out}: {exc}")
+                return EXIT_FAIL
+        env.out(text)
     return {"PASS": EXIT_OK, "IN_PROGRESS": EXIT_IN_PROGRESS}.get(report["verdict"], EXIT_FAIL)
 
 
@@ -3256,7 +3593,7 @@ def find_mirror_writers(env: Env) -> tuple[list[dict[str, Any]], list[str]]:
                 continue
             errors.append(f"{env.proc_root}/{pid}/cmdline unreadable: {exc}")
             continue
-        if not argv or os.path.basename(argv[0]) != "rk-shadow-mirror":
+        if not argv or os.path.basename(argv[0]) != MIRROR_BIN_NAME:
             continue
         rest = argv[1:]
         if (rest[:1] == ["verify"]) or "--verify" in rest or any(a in ("-h", "--help", "help") for a in rest[:1]):
@@ -3365,38 +3702,108 @@ def _parse_unit_file(text: str) -> dict[str, dict[str, list[str]]]:
     return out
 
 
-def authenticate_shadow_unit(env: Env, scope: str, unit: str) -> tuple[str, str]:
+class AuthenticatedUnit(NamedTuple):
+    """A unit file :func:`authenticate_shadow_unit` proved to be ours."""
+
+    #: canonical path of the authenticated unit file
+    path: str
+    detail: str
+    #: its single `ExecStart=` argv (specifiers/escapes decoded)
+    argv: list[str]
+
+
+def _trusted_owner(st: os.stat_result) -> bool:
+    return st.st_uid in (0, os.geteuid()) and not st.st_mode & 0o022
+
+
+def _read_pinned_unit(dfd: int, directory: str, unit: str) -> str:
+    """Reads `unit` relative to the PINNED directory fd `dfd`: opened
+    ``O_NOFOLLOW`` (a symlink - e.g. an alias of ``k3s.service`` - is refused,
+    whatever its basename), `fstat` of THAT fd (regular file, owned by root or
+    this euid, not group/world-writable) and the bytes read from THAT fd -
+    the checked inode is the authenticated content, no path re-resolution."""
+    path = os.path.join(directory, unit)
+    dst = os.fstat(dfd)
+    if not _trusted_owner(dst):
+        raise SoakError(f"cannot authenticate {unit}: unit directory {directory} is not owned by root/euid or is "
+                        "group/world-writable; refusing")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(unit, flags, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SoakError(f"cannot authenticate {unit}: {path} is a symlink (an alias of another unit?); "
+                            "refusing") from None
+        raise SoakError(f"cannot authenticate {unit}: cannot open {path}: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SoakError(f"cannot authenticate {unit}: {path} is not a regular file; refusing")
+        if st.st_uid not in (0, os.geteuid()):
+            raise SoakError(f"cannot authenticate {unit}: {path} is owned by uid {st.st_uid}, not root/euid; refusing")
+        if st.st_mode & 0o022:
+            raise SoakError(f"cannot authenticate {unit}: {path} is group/world-writable; refusing")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= MIB:
+            chunk = os.read(fd, 64 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > MIB:
+            raise SoakError(f"cannot authenticate {unit}: {path} is larger than {MIB} bytes; refusing")
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SoakError(f"cannot authenticate {unit}: cannot read {path}: {exc}") from None
+    finally:
+        os.close(fd)
+
+
+def read_unit_file_pinned(dirs: list[str], unit: str) -> tuple[str, str]:
+    """``(path, text)`` of the highest-precedence `unit` file on the systemd
+    search path `dirs`, read through :func:`_read_pinned_unit`."""
+    o_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    for directory in dirs:
+        try:
+            dfd = os.open(directory, o_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise SoakError(f"cannot authenticate {unit}: cannot open unit directory {directory}: {exc}") from None
+        try:
+            try:
+                os.lstat(unit, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SoakError(f"cannot authenticate {unit}: cannot stat {unit} in {directory}: {exc}") from None
+            return os.path.join(directory, unit), _read_pinned_unit(dfd, directory, unit)
+        finally:
+            os.close(dfd)
+    raise SoakError(f"cannot authenticate {unit}: no unit file in {dirs}; refusing to stop an unverified unit")
+
+
+def authenticate_shadow_unit(env: Env, scope: str, unit: str) -> AuthenticatedUnit:
     """Proves from the LOCAL unit file - no `systemctl`, no cluster - that
     `unit` is a shadow-soak mirror unit before rollback may stop/disable it:
     the name matches :data:`SHADOW_UNIT_NAME`; the first unit file found on
-    the systemd search path is a regular file that is not world-writable and
-    is not an alias symlink to another unit (e.g. ``k3s.service``); it starts
-    with :data:`UNIT_HEADER`, carries exactly one
+    the systemd search path is read through a pinned directory fd with
+    ``O_NOFOLLOW`` and `fstat`-checked on the opened fd
+    (:func:`read_unit_file_pinned`: a regular, root/euid-owned, not
+    group/world-writable file, never a symlink alias of e.g. ``k3s.service``);
+    it starts with :data:`UNIT_HEADER`, carries exactly one
     ``X-RkShadowSoakManaged=rk-shadow-soak.unit/v1`` in ``[Unit]``, and its
     single ``ExecStart=`` is ``<python> .../shadow_soak.py start-verified ...
-    --mirror-bin .../rk-shadow-mirror``. Returns ``(real path, detail)``;
-    raises :class:`SoakError` (exit 2) otherwise - `k3s.service` or any other
-    unit is NEVER stopped."""
+    --mirror-bin <dir>/rk-shadow-mirror`` (:func:`validate_mirror_bin_name`).
+    Returns the :class:`AuthenticatedUnit`; raises :class:`SoakError` (exit 2)
+    otherwise - `k3s.service` or any other unit is NEVER stopped."""
     if not SHADOW_UNIT_NAME.match(unit):
         raise SoakError(f"refusing to touch unit {unit!r}: rollback only stops rk-shadow-mirror units "
                         f"({SHADOW_UNIT_NAME.pattern}); never k3s.service or any other unit")
     dirs = (env.unit_dirs or default_unit_dirs)(scope)
-    found = next((os.path.join(d, unit) for d in dirs if os.path.lexists(os.path.join(d, unit))), None)
-    if found is None:
-        raise SoakError(f"cannot authenticate {unit}: no unit file in {dirs}; refusing to stop an unverified unit")
+    found, text = read_unit_file_pinned(dirs, unit)
     real = os.path.realpath(found)
-    if os.path.basename(real) != unit:
-        raise SoakError(f"cannot authenticate {unit}: {found} is an alias of {real}; refusing")
-    try:
-        st = os.stat(real)
-        if not os.path.isfile(real):
-            raise SoakError(f"cannot authenticate {unit}: {real} is not a regular file; refusing")
-        if st.st_mode & 0o002:
-            raise SoakError(f"cannot authenticate {unit}: {real} is world-writable; refusing")
-        with open(real, encoding="utf-8") as fh:
-            text = fh.read(MIB)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SoakError(f"cannot authenticate {unit}: cannot read {real}: {exc}") from None
     problems = []
     if text.split("\n", 1)[0] != UNIT_HEADER:
         problems.append("missing render-unit header")
@@ -3417,32 +3824,69 @@ def authenticate_shadow_unit(env: Env, scope: str, unit: str) -> tuple[str, str]
         mirror_bin = argv[argv.index("--mirror-bin") + 1] if "--mirror-bin" in argv[:-1] else ""
         if len(argv) < 3 or os.path.basename(argv[1]) != "shadow_soak.py" or argv[2] != "start-verified":
             problems.append("ExecStart is not `shadow_soak.py start-verified`")
-        elif os.path.basename(mirror_bin) != "rk-shadow-mirror":
-            problems.append("ExecStart --mirror-bin is not an rk-shadow-mirror binary")
+        elif validate_mirror_bin_name(mirror_bin):
+            problems.append(f"ExecStart {validate_mirror_bin_name(mirror_bin)}")
     if problems:
         raise SoakError(f"cannot authenticate {unit} ({real}) as a shadow-soak mirror unit: "
                         + "; ".join(problems) + "; refusing to stop or disable it")
-    return real, f"{real}: render-unit header, {SHADOW_UNIT_MARKER_KEY}, ExecStart start-verified ({argv[1]})"
+    return AuthenticatedUnit(real, f"{real}: render-unit header, {SHADOW_UNIT_MARKER_KEY}, ExecStart start-verified "
+                                   f"({argv[1]})", argv)
 
 
-def confirm_loaded_unit(env: Env, scope: str, unit: str, path: str) -> None:
-    """After :func:`authenticate_shadow_unit` (and only then): systemd must
-    have loaded `unit` under its own name (no alias) from that very file."""
-    props, perr = systemd_show(env, scope, unit, ("Id", "FragmentPath"))
+#: What `rollback` reads from systemd about the RUNNING unit before stopping it.
+LOADED_UNIT_PROPS = ("Id", "FragmentPath", "DropInPaths", "NeedDaemonReload", "ExecStart")
+#: One `systemctl show -p ExecStart` command (`ExecStatusInfo`).
+_SHOW_EXEC = re.compile(r"\{ path=(?P<path>.*?) ; argv\[\]=(?P<argv>.*?) ; ignore_errors=(?:yes|no) ; .*\}")
+
+
+def loaded_unit_problems(props: dict[str, str], unit: str, auth: AuthenticatedUnit) -> list[str]:
+    """Why what systemd has LOADED for `unit` is not exactly the authenticated
+    file: another `Id` (alias), another `FragmentPath`, ANY drop-in
+    (`DropInPaths` can override `ExecStart=`/`User=` while `Id` and
+    `FragmentPath` still match), an edited-but-not-reloaded file
+    (`NeedDaemonReload` != `no`: systemd still runs the OLD content) or an
+    `ExecStart` that is not the single authenticated command."""
+    problems = []
+    if props["Id"] != unit:
+        problems.append(f"Id={props['Id']!r}")
+    frag = props["FragmentPath"]
+    if not frag or os.path.realpath(frag) != auth.path:
+        problems.append(f"FragmentPath={frag!r} is not {auth.path}")
+    if props["DropInPaths"].strip():
+        problems.append(f"DropInPaths={props['DropInPaths']!r} (drop-ins can change what runs)")
+    if props["NeedDaemonReload"] != "no":
+        problems.append(f"NeedDaemonReload={props['NeedDaemonReload']!r} (systemd runs content other than the file)")
+    entries = props["ExecStart"].split("\n")
+    m = _SHOW_EXEC.fullmatch(entries[0].strip()) if len(entries) == 1 else None
+    # `%%` is resolved when systemd loads the unit; `$$` stays until exec.
+    want = {" ".join(auth.argv), " ".join(a.replace("$", "$$") for a in auth.argv)}
+    if m is None:
+        problems.append(f"ExecStart is not exactly one command: {props['ExecStart'][:300]!r}")
+    elif m.group("argv") not in want or m.group("path") not in (auth.argv[0], auth.argv[0].replace("$", "$$")):
+        problems.append(f"loaded ExecStart {m.group('argv')[:300]!r} != authenticated {' '.join(auth.argv)[:300]!r}")
+    return problems
+
+
+def confirm_loaded_unit(env: Env, scope: str, unit: str, auth: AuthenticatedUnit) -> None:
+    """After :func:`authenticate_shadow_unit` (and only then): establishes
+    what systemd is actually RUNNING for `unit` (:func:`loaded_unit_problems`)
+    before it is stopped or disabled."""
+    props, perr = systemd_show(env, scope, unit, LOADED_UNIT_PROPS)
     if props is None:
         raise SoakError(f"cannot confirm the loaded {unit}: {perr}; not stopping an unconfirmed unit", EXIT_FAIL)
-    frag = props["FragmentPath"]
-    if props["Id"] != unit or not frag or os.path.realpath(frag) != path:
-        raise SoakError(f"systemd's {unit} is Id={props['Id']!r} FragmentPath={frag!r}, not the authenticated "
-                        f"{path}; refusing to stop it")
+    problems = loaded_unit_problems(props, unit, auth)
+    if problems:
+        raise SoakError(f"systemd's loaded {unit} is not the authenticated {auth.path}: "
+                        + "; ".join(problems) + "; refusing to stop it")
 
 
 @contextlib.contextmanager
 def signals_deferred() -> Any:
     """Blocks SIGTERM/SIGINT/SIGHUP/SIGQUIT (also for children, e.g. the
-    `systemctl stop` they would otherwise kill) so the mirror stop always
-    completes; pending signals are delivered when the block ends."""
-    sigs = {getattr(signal, n) for n in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT") if hasattr(signal, n)}
+    `systemctl stop` they would otherwise kill) so the mirror stop and every
+    publication always complete; pending signals are delivered when the
+    block ends (nesting restores the outer mask)."""
+    sigs = set(DEFERRED_SIGNALS)
     if not hasattr(signal, "pthread_sigmask"):
         yield
         return
@@ -3475,17 +3919,27 @@ def collect_forensics(ns: argparse.Namespace, env: Env, fdir: str, steps: list[C
             free = env.disk_usage(fdir).free
             if need is None:
                 steps.append(Check("wal_snapshot", False, f"{serr}; not copied"))
+            elif need <= 0 or not has_wal_bytes(ns.target_wal_dir):
+                # An empty configured WAL dir is a wrong/unpopulated path: a
+                # 0-byte copy is never a certified forensic backup.
+                steps.append(Check("wal_snapshot", False, f"{ns.target_wal_dir} holds no WAL bytes ({need} bytes, no "
+                                                          "non-empty WAL file): refusing an empty WAL backup"))
             elif free < need * 1.1 + 64 * MIB:
                 steps.append(Check("wal_snapshot", False, f"need {need} bytes (+10%), only {free} free; not copied"))
             else:
+                wal_copy = os.path.join(fdir, "target-wal")
                 try:
-                    shutil.copytree(ns.target_wal_dir, os.path.join(fdir, "target-wal"), symlinks=True)
+                    shutil.copytree(ns.target_wal_dir, wal_copy, symlinks=True)
                 except (shutil.Error, OSError) as exc:
                     steps.append(Check("wal_snapshot", False, f"WAL copy incomplete: {str(exc)[:300]}"))
                 else:
-                    steps.append(Check("wal_snapshot", True,
-                                       f"{need} bytes copied after the mirror stopped (crash-consistent; "
-                                       "stop the target first for a byte-exact image)"))
+                    copied, cerr = dir_size(wal_copy)
+                    if copied is None or copied <= 0 or not has_wal_bytes(wal_copy):
+                        steps.append(Check("wal_snapshot", False, f"WAL copy holds no WAL bytes ({copied!r} {cerr})"))
+                    else:
+                        steps.append(Check("wal_snapshot", True,
+                                           f"{copied} bytes copied after the mirror stopped (crash-consistent; "
+                                           "stop the target first for a byte-exact image)"))
     manifest: dict[str, Any] = {}
     for root, _dirs, files in os.walk(fdir):
         for f in sorted(files):
@@ -3494,30 +3948,44 @@ def collect_forensics(ns: argparse.Namespace, env: Env, fdir: str, steps: list[C
     return manifest
 
 
+def evidence_dir_problem(state_dir: str) -> str:
+    """Why `--state-dir` cannot hold forensic evidence ("" when it can).
+    Checked only AFTER the mirror was stopped: lost evidence storage must
+    never prevent an emergency stop."""
+    if not os.path.isdir(state_dir):
+        return f"--state-dir {state_dir} does not exist"
+    if not os.access(state_dir, os.W_OK | os.X_OK):
+        return f"--state-dir {state_dir} is not writable"
+    return ""
+
+
 def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
     """Stop FIRST, prove zero writers, then preserve forensics.
 
-    Order (each step is load-bearing): (1) authenticate the local unit file
-    (:func:`authenticate_shadow_unit`) - no `systemctl` runs for an
-    unauthenticated unit; (2) confirm systemd loaded that file under that
-    name; (3) `systemctl stop` (+`disable`) with SIGTERM/SIGINT/SIGHUP/SIGQUIT
-    deferred, BEFORE any forensic I/O, so an interrupt, a crash or a full disk
-    during evidence collection can never leave the mirror writing; (4) prove
-    zero writers + target identity + quiescence; (5) best-effort forensics
-    (a failure there is a failed step, never a skipped stop)."""
+    Order (each step is load-bearing): with SIGTERM/SIGINT/SIGHUP/SIGQUIT
+    deferred from the very start (:func:`signals_deferred`): (1) authenticate
+    the local unit file (:func:`authenticate_shadow_unit`) - no `systemctl`
+    runs for an unauthenticated unit; (2) prove what systemd RUNS
+    (:func:`confirm_loaded_unit`: Id, FragmentPath, no drop-ins, no pending
+    daemon-reload, the authenticated ExecStart); (3) `systemctl stop`
+    (+`disable`) - unconditionally, BEFORE any state/evidence-dir check,
+    scrape or forensic I/O, so a lost evidence directory, an interrupt, a
+    crash or a full disk can never leave the mirror writing; (4) prove zero
+    writers + target identity + quiescence; (5) only then evidence storage
+    and best-effort forensics (a failure there is a failed step, never a
+    skipped stop), published through :func:`publish_atomic`."""
     _require(ns, "target_kubeconfig", "state_dir", "mirror_unit")
     _validate_unit_name(ns.mirror_unit, ".service")
-    unit_path, unit_detail = authenticate_shadow_unit(env, ns.systemd_scope, ns.mirror_unit)
-    if not os.path.isdir(ns.state_dir):
-        raise SoakError(f"--state-dir {ns.state_dir} does not exist")
     _, readyz_url = _status_urls(ns)
     stamp = _dt.datetime.fromtimestamp(env.now(), tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fdir = os.path.join(ns.state_dir, "forensics", f"rollback-{stamp}")
     sysctl = _systemctl(ns.systemd_scope)
     plan = [
-        f"authenticate local unit file {unit_path} (render-unit provenance) - no systemctl before this",
-        f"confirm systemd loaded {ns.mirror_unit} from {unit_path}",
-        " ".join(sysctl + ["stop", ns.mirror_unit]) + " (first; signals deferred until it returns)",
+        "defer SIGTERM/SIGINT/SIGHUP/SIGQUIT until the unit is stopped",
+        f"authenticate the local {ns.mirror_unit} unit file (O_NOFOLLOW, fstat, render-unit provenance) - "
+        "no systemctl before this",
+        "confirm systemd runs exactly that file: Id, FragmentPath, no DropInPaths, NeedDaemonReload=no, ExecStart",
+        " ".join(sysctl + ["stop", ns.mirror_unit]) + " (first; even when the evidence directory is gone)",
         *([" ".join(sysctl + ["disable", ns.mirror_unit])] if ns.disable else []),
         "verify unit inactive, no mutating rk-shadow-mirror process, status port closed",
         "re-verify live target endpoint and anchor namespace UIDs against preflight identity pin",
@@ -3526,13 +3994,18 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
         "the source cluster is never contacted",
     ]
     if ns.dry_run:
-        env.out(json.dumps({"schema": ROLLBACK_SCHEMA, "dry_run": True, "unit_authenticated": unit_detail,
+        auth = authenticate_shadow_unit(env, ns.systemd_scope, ns.mirror_unit)
+        env.out(json.dumps({"schema": ROLLBACK_SCHEMA, "dry_run": True, "unit_authenticated": auth.detail,
                             "plan": plan}, indent=2) + "\n")
         return EXIT_OK
-    confirm_loaded_unit(env, ns.systemd_scope, ns.mirror_unit, unit_path)
-    steps: list[Check] = [Check("unit_authenticated", True, unit_detail)]
-    # 1. stop FIRST (nothing - no scrape, no mkdir, no write - precedes it)
+    steps: list[Check] = []
+    # 1. stop FIRST: signals deferred BEFORE the local authentication and the
+    # first `systemctl` call; nothing - no state-dir check, no scrape, no
+    # mkdir, no write - precedes the stop.
     with signals_deferred():
+        auth = authenticate_shadow_unit(env, ns.systemd_scope, ns.mirror_unit)
+        confirm_loaded_unit(env, ns.systemd_scope, ns.mirror_unit, auth)
+        steps.append(Check("unit_authenticated", True, auth.detail))
         rc, out, err = env.run(sysctl + ["stop", ns.mirror_unit], 120.0)
         steps.append(Check("systemctl_stop", rc == 0, (err or out).strip()[:300]))
         if ns.disable:
@@ -3578,17 +4051,22 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
         quiet = fp1 is not None and fp1 == fp2
         steps.append(Check("target_quiescent", quiet,
                            f"fingerprint {'unchanged' if quiet else 'changed or unreadable'} ({d1}; {d2})"))
-    # 4. forensics: best effort, AFTER the stop; failures are failed steps
+    # 4. evidence storage + forensics: only now, AFTER the stop; failures are failed steps
     manifest: dict[str, Any] = {}
     bundle = False
-    try:
-        os.makedirs(os.path.join(ns.state_dir, "forensics"), mode=0o700, exist_ok=True)
-        os.mkdir(fdir, 0o700)  # never reuse/overwrite an existing bundle
-        bundle = True
-    except FileExistsError:
-        steps.append(Check("forensics_bundle", False, f"forensic bundle {fdir} already exists; refusing to overwrite"))
-    except OSError as exc:
-        steps.append(Check("forensics_bundle", False, f"cannot create {fdir}: {exc}"))
+    storage_problem = evidence_dir_problem(ns.state_dir)
+    if storage_problem:
+        steps.append(Check("evidence_storage", False,
+                           f"{storage_problem}: mirror already stopped; forensics NOT preserved"))
+    else:
+        try:
+            os.makedirs(os.path.join(ns.state_dir, "forensics"), mode=0o700, exist_ok=True)
+            os.mkdir(fdir, 0o700)  # never reuse/overwrite an existing bundle
+            bundle = True
+        except FileExistsError:
+            steps.append(Check("forensics_bundle", False, f"forensic bundle {fdir} already exists; refusing to overwrite"))
+        except OSError as exc:
+            steps.append(Check("forensics_bundle", False, f"cannot create {fdir}: {exc}"))
     if bundle:
         try:
             manifest = collect_forensics(ns, env, fdir, steps)
@@ -3597,15 +4075,18 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
     ok = all(c.ok for c in steps)
     report = {"schema": ROLLBACK_SCHEMA, "ok": ok, "time": iso(env.now()), "forensics_dir": fdir if bundle else None,
               "plan": plan, "steps": [c.as_dict() for c in steps], "manifest": manifest}
-    if bundle:
-        try:
-            _write_excl(os.path.join(fdir, "rollback-report.json"),
-                        (json.dumps(report, indent=2, sort_keys=True) + "\n").encode())
-        except OSError as exc:
-            ok = False
-            report["ok"] = False
-            report["report_write_error"] = str(exc)
-    env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    # 5. the rollback report goes through the SAME atomic publisher as the
+    # soak report (never written in place); stdout follows the durable commit.
+    with signals_deferred():
+        if bundle:
+            try:
+                publish_atomic(os.path.join(fdir, "rollback-report.json"),
+                               json.dumps(report, indent=2, sort_keys=True) + "\n", exclusive=True, mode=0o600)
+            except OSError as exc:
+                ok = False
+                report["ok"] = False
+                report["report_write_error"] = str(exc)
+        env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
     if not ok:
         env.log("rollback NOT certified: " + "; ".join(f"{c.name}: {c.detail}" for c in steps if not c.ok)[:2000])
     return EXIT_OK if ok else EXIT_FAIL

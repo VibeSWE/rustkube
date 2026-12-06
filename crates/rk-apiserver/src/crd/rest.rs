@@ -881,8 +881,10 @@ where
                 ),
             ];
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+            let started = self.commit_clock();
             match self.store.batch_txn(req).await {
                 Ok(resp) => {
+                    self.observe_commit(crate::pipeline::StorageCommit::Txn, r.gr(), started);
                     return Ok(Some(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),

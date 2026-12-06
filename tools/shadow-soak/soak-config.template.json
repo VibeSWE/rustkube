@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace whose ClusterRole lists its resources explicitly: a `*` resource also grants nodes/proxy, pods/exec etc. and is refused. SLO integers must be JSON integers, other SLOs finite numbers. There is NO source-RBAC override. target_wal_dir must be the populated (non-empty) local target WAL (an unmeasured zero is refused). control_plane_pss: exactly 3 NODE=URL entries, each URL serving that voter's RustKube server /proc/<pid>/smaps_rollup. max_commit_p95_secs may not exceed 0.25 (graph gate).",
+  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace whose ClusterRole lists its resources explicitly: a `*` resource also grants nodes/proxy, pods/exec etc. and is refused. SLO integers must be JSON integers, other SLOs finite numbers. There is NO source-RBAC override. target_wal_dir must be the populated (non-empty) local target WAL (an unmeasured zero is refused). control_plane_pss: exactly 3 NODE=URL entries with 3 distinct effective endpoints (fragments, localhost/127.0.0.1/[::1] and default ports are canonicalized), each URL serving that voter's RustKube server /proc/<pid>/smaps_rollup. max_control_plane_pss_bytes is the COMBINED 3-node PSS and may not exceed 100663296 (96 MiB graph gate); max_commit_p95_secs may not exceed 0.25 (graph gate). With target_wal_dir set, that dir is THE WAL measurement (no metric fallback).",
   "mirror_bin": "/REPLACE_ME/bin/rk-shadow-mirror",
   "source_kubeconfig": "/REPLACE_ME/source-readonly.kubeconfig",
   "source_context": null,
@@ -43,6 +43,6 @@
     "max_clock_skew_secs": 60,
     "max_target_write_stall_secs": 1800,
     "max_commit_p95_secs": 0.25,
-    "max_node_pss_bytes": 2147483648
+    "max_control_plane_pss_bytes": 100663296
   }
 }
