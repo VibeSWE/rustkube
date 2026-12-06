@@ -19,6 +19,10 @@
 //!   `SelfSubjectRulesReview` per namespace of the cluster, so a write
 //!   granted only on `deployments/status` or only by a namespace-local
 //!   `RoleBinding` can not pass as read-only.
+//! * [`EXEC_PROXY_SUBRESOURCES`] (`nodes/proxy`, `pods/exec`, …) execute or
+//!   proxy through the workload even for `get`: the preflight requires
+//!   EVERY verb on them denied and rejects any rule covering them, wildcards
+//!   included, whatever its verbs.
 
 use rk_api_authorization::{
     ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
@@ -155,6 +159,7 @@ pub const WRITE_PROBES: [WriteProbe; 15] = [
             "exec",
             "attach",
             "portforward",
+            "proxy",
         ],
     },
     WriteProbe {
@@ -229,6 +234,23 @@ pub const WRITE_PROBES: [WriteProbe; 15] = [
     },
 ];
 
+/// `(resource, subresource)` pairs of the core group on which even a READ
+/// verb is a write: a `get` through `nodes/proxy` reaches the kubelet API
+/// (`/exec`, `/run`, …), `pods/proxy` / `services/proxy` forward arbitrary
+/// requests to the workload, and `pods/exec` / `attach` / `portforward`
+/// open their streams with `get` over a websocket. The preflight asks every
+/// [`READ_VERBS`] of each (expected DENIED) on top of [`WRITE_PROBES`], and
+/// [`write_grant`] rejects any rule covering one (`*`, `*/proxy`,
+/// `pods/*`, …), whatever its verbs.
+pub const EXEC_PROXY_SUBRESOURCES: [(&str, &str); 6] = [
+    ("nodes", "proxy"),
+    ("pods", "proxy"),
+    ("services", "proxy"),
+    ("pods", "exec"),
+    ("pods", "attach"),
+    ("pods", "portforward"),
+];
+
 const fn count_write_targets(probes: &[WriteProbe]) -> usize {
     let mut n = 0;
     let mut probes = probes;
@@ -253,14 +275,17 @@ const fn count_read_targets(rules: &[ReadOnlyRule]) -> usize {
 pub const WRITE_TARGETS: usize = count_write_targets(&WRITE_PROBES);
 
 /// `SelfSubjectAccessReview`s one preflight sends: every read verb of every
-/// [`SHADOW_RBAC_RULES`] resource plus every write verb of every
-/// [`WRITE_TARGETS`] target. (`SelfSubjectRulesReview`s come on top, one
-/// per namespace.)
-pub const PREFLIGHT_ACCESS_REVIEWS: usize =
-    count_read_targets(&SHADOW_RBAC_RULES) * READ_VERBS.len() + WRITE_TARGETS * WRITE_VERBS.len();
+/// [`SHADOW_RBAC_RULES`] resource, every write verb of every
+/// [`WRITE_TARGETS`] target, and every read verb of every
+/// [`EXEC_PROXY_SUBRESOURCES`] pair. (`SelfSubjectRulesReview`s come on
+/// top, one per namespace.)
+pub const PREFLIGHT_ACCESS_REVIEWS: usize = count_read_targets(&SHADOW_RBAC_RULES)
+    * READ_VERBS.len()
+    + WRITE_TARGETS * WRITE_VERBS.len()
+    + EXEC_PROXY_SUBRESOURCES.len() * READ_VERBS.len();
 
-const _: () = assert!(WRITE_TARGETS == 44);
-const _: () = assert!(PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 44 * 5);
+const _: () = assert!(WRITE_TARGETS == 45);
+const _: () = assert!(PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 45 * 5 + 6 * 3);
 
 /// `(apiGroup, resource)` pairs every authenticated identity may `create`
 /// (upstream `system:basic-user`): virtual self-reviews, never persisted,
@@ -395,6 +420,10 @@ pub fn lint_rbac_yaml(text: &str) -> Vec<String> {
 fn check_item(key: &str, item: &str, lineno: usize, problems: &mut Vec<String>) {
     if item == "*" {
         problems.push(format!("line {lineno}: wildcard {key} {item:?}"));
+    } else if key == "resources" && covers_exec_proxy("", item) {
+        problems.push(format!(
+            "line {lineno}: resource {item:?} executes or proxies through the workload even for get"
+        ));
     } else if key == "verbs" && !READ_VERBS.contains(&item) {
         problems.push(format!(
             "line {lineno}: verb {item:?} is not read-only (allowed: get, list, watch)"
@@ -433,8 +462,9 @@ pub struct RulesReviewCheck {
     /// `status.evaluationError` (informational).
     pub evaluation_error: String,
     /// Rules granting any verb besides `get` / `list` / `watch` (except
-    /// the [`SELF_REVIEW_RESOURCES`] creates), rendered
-    /// `verbs on [groups] [resources]`.
+    /// the [`SELF_REVIEW_RESOURCES`] creates), or ANY verb on a resource
+    /// covering an [`EXEC_PROXY_SUBRESOURCES`] pair, rendered
+    /// `verbs on [groups] [resources]` (see [`write_grant`]).
     pub write_grants: Vec<String>,
 }
 
@@ -522,10 +552,52 @@ fn is_self_review(group: &str, resource: &str) -> bool {
         .any(|(g, r)| *g == group && *r == resource)
 }
 
-/// The non-read verbs `rule` grants, rendered, unless it only grants the
-/// [`SELF_REVIEW_RESOURCES`] creates (`None`: not a write grant).
+/// `true` when RBAC resource `resource` of API group `group` (as a rule or
+/// review lists it) covers an [`EXEC_PROXY_SUBRESOURCES`] pair: the pair
+/// itself, `*`, `*/<sub>`, `<parent>/*` or `*/*`, in the core group or `*`.
+/// (Upstream RBAC only expands `*` and `*/<sub>`; `<parent>/*` is rejected
+/// too so an authorizer that expands it can not slip through.)
+#[must_use]
+pub fn covers_exec_proxy(group: &str, resource: &str) -> bool {
+    if !group.is_empty() && group != "*" {
+        return false;
+    }
+    if resource == "*" {
+        return true;
+    }
+    let Some((parent, sub)) = resource.split_once('/') else {
+        return false;
+    };
+    EXEC_PROXY_SUBRESOURCES
+        .iter()
+        .any(|(r, s)| (parent == "*" || parent == *r) && (sub == "*" || sub == *s))
+}
+
+/// What `rule` grants beyond the read-only contract, rendered, or `None`:
+///
+/// * ANY verb (read verbs included) on a resource covering an
+///   [`EXEC_PROXY_SUBRESOURCES`] pair ([`covers_exec_proxy`]), rendered
+///   with every verb of the rule;
+/// * otherwise its non-read verbs, unless it only grants the
+///   [`SELF_REVIEW_RESOURCES`] creates.
 #[must_use]
 pub fn write_grant(rule: &ResourceRule) -> Option<String> {
+    let verbs: Vec<&str> = rule.verbs.iter().flatten().map(String::as_str).collect();
+    let exec_proxy: Vec<&str> = rule
+        .resources
+        .iter()
+        .map(String::as_str)
+        .filter(|r| rule.api_groups.iter().any(|g| covers_exec_proxy(g, r)))
+        .collect();
+    if !verbs.is_empty() && !exec_proxy.is_empty() {
+        return Some(format!(
+            "{} on apiGroups {:?} resources {:?} (exec/proxy even for get: {})",
+            verbs.join(","),
+            rule.api_groups,
+            rule.resources,
+            exec_proxy.join(",")
+        ));
+    }
     let writes: Vec<&str> = rule
         .verbs
         .iter()
@@ -639,11 +711,13 @@ async fn rules_review<C: RkClient>(
 }
 
 /// Every probe of one preflight: reads of [`SHADOW_RBAC_RULES`] (expected
-/// allowed), then every write verb of every [`WRITE_PROBES`] target
-/// (expected denied).
+/// allowed), then every write verb of every [`WRITE_PROBES`] target, then
+/// every read verb of every [`EXEC_PROXY_SUBRESOURCES`] pair (both
+/// expected denied).
 fn access_probes() -> impl Iterator<Item = (Probe<'static>, bool)> {
     const RULES: &[ReadOnlyRule] = &SHADOW_RBAC_RULES;
     const PROBES: &[WriteProbe] = &WRITE_PROBES;
+    const EXEC_PROXY: &[(&str, &str)] = &EXEC_PROXY_SUBRESOURCES;
     const READS: &[&str] = &READ_VERBS;
     const WRITES: &[&str] = &WRITE_VERBS;
     let reads = RULES.iter().flat_map(|r| {
@@ -674,7 +748,18 @@ fn access_probes() -> impl Iterator<Item = (Probe<'static>, bool)> {
                 })
             })
     });
-    reads.chain(writes)
+    let exec_proxy = EXEC_PROXY.iter().flat_map(|(resource, subresource)| {
+        READS.iter().map(move |verb| {
+            let probe = Probe {
+                group: "",
+                resource,
+                subresource,
+                verb,
+            };
+            (probe, false)
+        })
+    });
+    reads.chain(writes).chain(exec_proxy)
 }
 
 /// Verifies that the identity of `client` can read every shadowed kind and
@@ -683,7 +768,8 @@ fn access_probes() -> impl Iterator<Item = (Probe<'static>, bool)> {
 /// 1. one `SelfSubjectAccessReview` per read / write question, scoped
 ///    to `namespace` (`None` = all namespaces): the parent resources AND
 ///    their mutating subresources (`deployments/status`, `pods/eviction`,
-///    …) for every write verb;
+///    …) for every write verb, and every read verb of the
+///    [`EXEC_PROXY_SUBRESOURCES`] (`get nodes/proxy` is a write);
 /// 2. if those pass, one `SelfSubjectRulesReview` per namespace of the
 ///    cluster (whatever `namespace` is): any non-read rule, e.g. from a
 ///    `RoleBinding` that exists in a single namespace only, fails
@@ -841,12 +927,163 @@ mod tests {
                 );
             }
         }
-        // Reads are only ever asked of parent resources, never expected of writes.
+        // Reads are expected only of parent resources; every exec/proxy
+        // read is probed and expected DENIED.
         assert!(
-            probes
-                .iter()
-                .all(|(p, expected)| *expected == READ_VERBS.contains(&p.verb))
+            probes.iter().all(|(p, expected)| *expected
+                == (READ_VERBS.contains(&p.verb) && p.subresource.is_empty()))
         );
+        for (resource, sub) in EXEC_PROXY_SUBRESOURCES {
+            for verb in READ_VERBS.into_iter().chain(WRITE_VERBS) {
+                assert!(
+                    probes.iter().any(|(p, expected)| !*expected
+                        && p.group.is_empty()
+                        && p.resource == resource
+                        && p.subresource == sub
+                        && p.verb == verb),
+                    "{resource}/{sub} {verb} not probed as denied"
+                );
+            }
+        }
+    }
+
+    fn preflight_ok() -> RbacPreflight {
+        RbacPreflight {
+            reads_allowed: true,
+            writes_denied: true,
+            ..RbacPreflight::default()
+        }
+    }
+
+    /// The access check the preflight records for `verb` on
+    /// `resource/subresource`, answered `allowed`.
+    fn answered(resource: &str, subresource: &str, verb: &str, allowed: bool) -> AccessCheck {
+        let (probe, expected) = access_probes()
+            .find(|(p, _)| p.resource == resource && p.subresource == subresource && p.verb == verb)
+            .unwrap();
+        AccessCheck {
+            group: probe.group.to_owned(),
+            resource: probe.resource.to_owned(),
+            subresource: probe.subresource.to_owned(),
+            verb: probe.verb.to_owned(),
+            allowed,
+            expected,
+        }
+    }
+
+    fn rules_check(rules: &[ResourceRule]) -> RulesReviewCheck {
+        RulesReviewCheck {
+            namespace: "default".to_owned(),
+            write_grants: rules.iter().filter_map(write_grant).collect(),
+            ..RulesReviewCheck::default()
+        }
+    }
+
+    /// Astra R2 P1 #1 (a): `get nodes/proxy` (and every other exec/proxy
+    /// read) fails `writes_denied`, in an access review AND in a rules
+    /// review.
+    #[test]
+    fn explicit_get_on_an_exec_or_proxy_subresource_fails_writes_denied() {
+        for (resource, sub) in EXEC_PROXY_SUBRESOURCES {
+            for verb in READ_VERBS {
+                let mut p = preflight_ok();
+                let check = answered(resource, sub, verb, true);
+                assert!(!check.expected, "{resource}/{sub} {verb} expected allowed");
+                p.record(check);
+                assert!(
+                    p.reads_allowed && !p.writes_denied && !p.is_read_only(),
+                    "{resource}/{sub} {verb}"
+                );
+                assert_eq!(p.violation_count(), 1);
+
+                let mut p = preflight_ok();
+                let named = format!("{resource}/{sub}");
+                p.record_rules(rules_check(&[rule(&[verb], &[""], &[named.as_str()])]));
+                assert!(!p.writes_denied, "{named} {verb} rule passed: {p:?}");
+                assert_eq!(p.violation_count(), 1);
+            }
+        }
+        let g = write_grant(&rule(&["get"], &[""], &["nodes/proxy"])).unwrap();
+        assert!(g.contains("nodes/proxy") && g.starts_with("get on"), "{g}");
+        // Denied answers keep the identity read-only.
+        let mut p = preflight_ok();
+        p.record(answered("nodes", "proxy", "get", false));
+        assert!(p.is_read_only());
+    }
+
+    /// Astra R2 P1 #1 (b): wildcards covering an exec/proxy subresource
+    /// fail `writes_denied` even with only read verbs.
+    #[test]
+    fn wildcard_read_rules_covering_exec_or_proxy_fail_writes_denied() {
+        for bad in [
+            rule(&["get"], &[""], &["*"]),
+            rule(&["get"], &["*"], &["*"]),
+            rule(&["get", "list", "watch"], &[""], &["nodes/*"]),
+            rule(&["get"], &[""], &["pods/*"]),
+            rule(&["watch"], &["*"], &["services/*"]),
+            rule(&["get"], &[""], &["*/proxy"]),
+            rule(&["list"], &[""], &["*/exec"]),
+            rule(&["get"], &[""], &["*/*"]),
+            rule(&["*"], &[""], &["pods/attach"]),
+            rule(&["get"], &["*"], &["pods/portforward"]),
+            rule(&["get"], &["apps", ""], &["deployments", "pods/exec"]),
+        ] {
+            assert!(write_grant(&bad).is_some(), "{bad:?}");
+            let mut p = preflight_ok();
+            p.record_rules(rules_check(core::slice::from_ref(&bad)));
+            assert!(!p.writes_denied && !p.is_read_only(), "{bad:?} passed");
+        }
+        // The same wildcards outside the core group can not reach them.
+        assert_eq!(write_grant(&rule(&["get"], &["apps"], &["*"])), None);
+        assert_eq!(write_grant(&rule(&["get"], &["apps"], &["*/*"])), None);
+        // A rule with no verbs grants nothing.
+        assert_eq!(write_grant(&rule(&[], &[""], &["nodes/proxy"])), None);
+        // The manifest lint rejects them too.
+        let y = "rules:\n- apiGroups: [\"\"]\n  resources: [\"nodes/proxy\", \"pods/*\"]\n  verbs: [\"get\"]\n";
+        assert_eq!(lint_rbac_yaml(y).len(), 2, "{:?}", lint_rbac_yaml(y));
+    }
+
+    /// Astra R2 P1 #1 (c): ordinary read-only grants still pass.
+    #[test]
+    fn plain_read_grants_still_pass() {
+        let rules = [
+            rule(
+                &READ_VERBS,
+                &[""],
+                &["namespaces", "nodes", "pods", "services"],
+            ),
+            rule(&READ_VERBS, &["apps"], &["deployments", "replicasets"]),
+            rule(&READ_VERBS, &["discovery.k8s.io"], &["endpointslices"]),
+            rule(
+                &["get"],
+                &[""],
+                &["pods/log", "pods/status", "nodes/status"],
+            ),
+            rule(&["get", "list"], &["apps"], &["*"]),
+            rule(
+                &["create"],
+                &["authorization.k8s.io"],
+                &["selfsubjectaccessreviews", "selfsubjectrulesreviews"],
+            ),
+        ];
+        for r in &rules {
+            assert_eq!(write_grant(r), None, "{r:?}");
+        }
+        let mut p = preflight_ok();
+        for (probe, expected) in access_probes() {
+            p.record(AccessCheck {
+                group: probe.group.to_owned(),
+                resource: probe.resource.to_owned(),
+                subresource: probe.subresource.to_owned(),
+                verb: probe.verb.to_owned(),
+                allowed: expected,
+                expected,
+            });
+        }
+        p.record_rules(rules_check(&rules));
+        assert!(p.is_read_only(), "{p:?}");
+        assert_eq!(p.violation_count(), 0);
+        assert_eq!(p.checks.len(), PREFLIGHT_ACCESS_REVIEWS);
     }
 
     #[test]

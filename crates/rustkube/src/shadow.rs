@@ -437,8 +437,14 @@ fn summary(report: &ShadowReport) -> String {
     ];
     for (name, c) in &report.controllers {
         lines.push(format!(
-            "  {name}: {} reconcile(s) ({} failed), {} intended write(s), {} converged, {} diverged",
-            c.reconciles, c.reconcile_errors, c.intended_writes, c.converged, c.diverged
+            "  {name}: {} reconcile(s) ({} warm-up + {} measured, {} failed), {} intended write(s), {} converged, {} diverged",
+            c.reconciles,
+            c.warmup_reconciles,
+            c.measure_reconciles,
+            c.reconcile_errors,
+            c.intended_writes,
+            c.converged,
+            c.diverged
         ));
         for d in c.divergences.iter().take(20) {
             lines.push(format!("    - {:?} {}: {}", d.kind, d.object, d.detail));

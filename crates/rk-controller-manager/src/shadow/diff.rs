@@ -449,6 +449,13 @@ pub struct Divergence {
 pub struct ControllerDiff {
     /// Reconciles the controller ran (settle + measure phases).
     pub reconciles: u64,
+    /// Reconciles of the settle (warm-up) phase alone.
+    pub warmup_reconciles: u64,
+    /// Reconciles of the measure phase alone: the activity evidence. A
+    /// controller with none never evaluated the measured cluster, whatever
+    /// it did while warming up (see
+    /// [`ShadowReport::measure_idle_controllers`](super::ShadowReport::measure_idle_controllers)).
+    pub measure_reconciles: u64,
     /// Reconciles that returned an error (settle + measure phases); any
     /// makes the verdict incomplete, since a failed reconcile may never
     /// have recorded the write it meant to make.

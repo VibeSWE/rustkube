@@ -40,6 +40,12 @@
 //! recorded the write it meant to make, so any `reconcile_errors` turns the
 //! verdict into [`Verdict::Incomplete`]: a run is never `zero-diff` without
 //! every reconcile having succeeded.
+//!
+//! Reconcile counters are kept per phase (`warmup_reconciles` /
+//! `measure_reconciles`, `reconciles` is their sum): only measure-phase
+//! reconciles are activity evidence
+//! ([`ShadowReport::measure_idle_controllers`]), while errors of BOTH
+//! phases count in `reconcile_errors`.
 
 pub mod diff;
 pub mod gate;
@@ -210,6 +216,19 @@ impl ShadowReport {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
+    /// Reported controllers that ran NO reconcile during the measure phase
+    /// (warm-up reconciles do not count): they never evaluated the measured
+    /// cluster, so the run carries no evidence for them. The dogfood target
+    /// gate refuses a report with any.
+    #[must_use]
+    pub fn measure_idle_controllers(&self) -> Vec<&'static str> {
+        self.controllers
+            .iter()
+            .filter(|(_, d)| d.measure_reconciles == 0)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
     /// Recomputes [`Self::verdict`] (e.g. after attaching a preflight).
     pub fn refresh_verdict(&mut self) {
         let incomplete = !self.errors.is_empty()
@@ -282,6 +301,13 @@ struct Phase {
     writes: AttributedWrites,
     errors: Vec<String>,
     stats: ReconcileStats,
+}
+
+/// Reconcile counters of both phases, kept apart.
+#[derive(Default)]
+struct PhaseStats {
+    warmup: ReconcileStats,
+    measure: ReconcileStats,
 }
 
 fn add_stats(into: &mut ReconcileStats, c: ShadowController, s: &ControllerStats) {
@@ -537,24 +563,25 @@ pub async fn run_shadow<C: RkClient + Clone + 'static>(
     let started = Instant::now();
     let gate = ReadOnlyClient::new(client);
     let mut errors = Vec::new();
-    let mut stats = ReconcileStats::new();
+    // Each phase runs FRESH controllers, so its stats are exactly that
+    // phase's counters (the warm-up / measure boundary).
+    let mut warmup = ReconcileStats::new();
     let mut warmup_writes = 0u64;
     if !cfg.settle.is_zero() {
         let p = Box::pin(run_phase(&gate, cfg, cfg.settle)).await?;
         warmup_writes = u64::try_from(p.writes.len()).unwrap_or(u64::MAX);
         errors.extend(p.errors.into_iter().map(|e| format!("settle: {e}")));
-        for (c, s) in &p.stats {
-            add_stats(&mut stats, *c, s);
-        }
+        warmup = p.stats;
     }
     let before = Box::pin(snapshot(&gate, cfg)).await?;
     let p = Box::pin(run_phase(&gate, cfg, cfg.measure)).await?;
     errors.extend(p.errors.into_iter().map(|e| format!("measure: {e}")));
-    for (c, s) in &p.stats {
-        add_stats(&mut stats, *c, s);
-    }
     let after = Box::pin(snapshot(&gate, cfg)).await?;
     let outcome = diff_intents(&p.writes, &before, &after);
+    let stats = PhaseStats {
+        warmup,
+        measure: p.stats,
+    };
     let mut report = build_report(cfg, outcome, &stats, gate.stats().summary(), errors);
     report.warmup_writes = warmup_writes;
     report.cluster_changed_during_measure = before.fingerprint() != after.fingerprint();
@@ -565,12 +592,13 @@ pub async fn run_shadow<C: RkClient + Clone + 'static>(
 }
 
 /// Assembles the report of the ENABLED controllers: their diffs (every
-/// intent attributed to its emitting controller), reconcile counters and
-/// the totals over exactly the controllers reported.
+/// intent attributed to its emitting controller), per-phase reconcile
+/// counters (errors of both phases summed) and the totals over exactly the
+/// controllers reported.
 fn build_report(
     cfg: &ShadowConfig,
     outcome: DiffOutcome,
-    stats: &ReconcileStats,
+    stats: &PhaseStats,
     gate: GateSummary,
     errors: Vec<String>,
 ) -> ShadowReport {
@@ -579,10 +607,13 @@ fn build_report(
         .into_iter()
         .filter(|(c, _)| cfg.enabled(*c))
         .map(|(c, mut d)| {
-            if let Some(s) = stats.get(&c) {
-                d.reconciles = s.reconciles;
-                d.reconcile_errors = s.errors;
-            }
+            let (w, m) = (stats.warmup.get(&c), stats.measure.get(&c));
+            d.warmup_reconciles = w.map_or(0, |s| s.reconciles);
+            d.measure_reconciles = m.map_or(0, |s| s.reconciles);
+            d.reconciles = d.warmup_reconciles.saturating_add(d.measure_reconciles);
+            d.reconcile_errors = w
+                .map_or(0, |s| s.errors)
+                .saturating_add(m.map_or(0, |s| s.errors));
             (c.as_str(), d)
         })
         .collect();
@@ -652,7 +683,10 @@ mod tests {
         let report = build_report(
             &ShadowConfig::default(),
             outcome,
-            &stats,
+            &PhaseStats {
+                warmup: ReconcileStats::new(),
+                measure: stats,
+            },
             GateSummary::default(),
             errors,
         );
@@ -683,11 +717,95 @@ mod tests {
         let report = build_report(
             &ShadowConfig::default(),
             diff_intents(&[], &empty, &empty),
-            &ok,
+            &PhaseStats {
+                warmup: ReconcileStats::new(),
+                measure: ok,
+            },
             GateSummary::default(),
             Vec::new(),
         );
         assert_eq!(report.verdict, Verdict::ZeroDiff);
+        assert_eq!(report.controllers["replicaset"].measure_reconciles, 3);
+    }
+
+    fn stats_of(c: ShadowController, reconciles: u64, errors: u64) -> ReconcileStats {
+        let mut out = ReconcileStats::new();
+        add_stats(
+            &mut out,
+            c,
+            &ControllerStats {
+                reconciles,
+                succeeded: reconciles.saturating_sub(errors),
+                errors,
+                ..ControllerStats::default()
+            },
+        );
+        out
+    }
+
+    /// Astra R2 P1 #2: warm-up reconciles are NOT activity evidence. A
+    /// controller that reconciled only while warming up (measure phase
+    /// idle) is reported idle, and warm-up errors still fail the verdict.
+    #[test]
+    fn warmup_only_activity_is_reported_idle_and_warmup_errors_still_count() {
+        let empty = ObservedState::default();
+        let cfg = ShadowConfig {
+            controllers: vec![ShadowController::ReplicaSet],
+            ..ShadowConfig::default()
+        };
+        let warm_only = PhaseStats {
+            warmup: stats_of(ShadowController::ReplicaSet, 5, 0),
+            measure: ReconcileStats::new(),
+        };
+        let report = build_report(
+            &cfg,
+            diff_intents(&[], &empty, &empty),
+            &warm_only,
+            GateSummary::default(),
+            Vec::new(),
+        );
+        let d = &report.controllers["replicaset"];
+        assert_eq!(
+            (d.warmup_reconciles, d.measure_reconciles, d.reconciles),
+            (5, 0, 5),
+            "{d:?}"
+        );
+        assert_eq!(report.measure_idle_controllers(), ["replicaset"]);
+        let json = report.to_json();
+        assert!(json.contains("\"measure_reconciles\": 0"), "{json}");
+        assert!(json.contains("\"warmup_reconciles\": 5"), "{json}");
+
+        // Measure-phase activity clears it.
+        let measured = PhaseStats {
+            warmup: stats_of(ShadowController::ReplicaSet, 5, 0),
+            measure: stats_of(ShadowController::ReplicaSet, 2, 0),
+        };
+        let report = build_report(
+            &cfg,
+            diff_intents(&[], &empty, &empty),
+            &measured,
+            GateSummary::default(),
+            Vec::new(),
+        );
+        assert!(report.measure_idle_controllers().is_empty());
+        assert_eq!(report.controllers["replicaset"].reconciles, 7);
+        assert_eq!(report.verdict, Verdict::ZeroDiff);
+
+        // A warm-up error fails the verdict even with a clean measure phase.
+        let warm_err = PhaseStats {
+            warmup: stats_of(ShadowController::ReplicaSet, 5, 1),
+            measure: stats_of(ShadowController::ReplicaSet, 2, 0),
+        };
+        let report = build_report(
+            &cfg,
+            diff_intents(&[], &empty, &empty),
+            &warm_err,
+            GateSummary::default(),
+            Vec::new(),
+        );
+        assert_eq!(report.controllers["replicaset"].reconcile_errors, 1);
+        assert_eq!(report.reconcile_errors, 1);
+        assert_eq!(report.verdict, Verdict::Incomplete);
     }
 
     /// Astra R1 P1 #4: with `--controllers deployment`, the ReplicaSet
@@ -721,7 +839,7 @@ mod tests {
         let report = build_report(
             &cfg,
             outcome,
-            &ReconcileStats::new(),
+            &PhaseStats::default(),
             GateSummary::default(),
             Vec::new(),
         );

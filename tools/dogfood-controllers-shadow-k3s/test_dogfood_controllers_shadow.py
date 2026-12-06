@@ -8,7 +8,8 @@
 # something different from what the cluster's own controller manager wrote.
 #
 # Modes (exactly one):
-#   --self-test                 offline checks, no binaries, no network; safe under
+#   --self-test                 offline checks, no binaries (the target entry point runs
+#                               against a fake `rustkube` script), no network; safe under
 #                               `python3`, `python3 -O` and `python3 -B -OO`
 #                               (no `assert` statements and no docstrings are relied on)
 #   --bin-dir DIR               live check against the SHIPPED binaries in DIR
@@ -32,8 +33,8 @@
 #                               read-only kubeconfig). Never applies anything; the harness
 #                               checks report / exit-code agreement, the verdict, and positive
 #                               evidence: preflight present and read-only, reads > 0,
-#                               observations > 0, zero reconcile errors, every controller
-#                               reconciled, and a measured window >= --min-window (default:
+#                               observations > 0, zero reconcile errors (warm-up + measure),
+#                               every controller reconciled DURING THE MEASURE PHASE, and a measured window >= --min-window (default:
 #                               --measure). `--measure` / `--duration` may be days long
 #                               (e.g. 168h for the 7-day exit criterion): the run timeout is
 #                               settle + measure + sync bounds + a grace period, never capped.
@@ -87,7 +88,7 @@ SHADOW_KINDS = (
 # Mirror of rk_controller_manager::shadow::rbac::WRITE_PROBES: every (group, resource) whose
 # writes the preflight proves denied, with the mutating subresources probed besides it.
 WRITE_PROBES = (
-    ("", "pods", ("status", "eviction", "binding", "ephemeralcontainers", "resize", "exec", "attach", "portforward")),
+    ("", "pods", ("status", "eviction", "binding", "ephemeralcontainers", "resize", "exec", "attach", "portforward", "proxy")),
     ("", "nodes", ("status", "proxy")),
     ("", "services", ("status", "proxy")),
     ("", "namespaces", ("status", "finalize")),
@@ -104,9 +105,21 @@ WRITE_PROBES = (
     ("discovery.k8s.io", "endpointslices", ()),
 )
 WRITE_TARGETS = sum(1 + len(subs) for _, _, subs in WRITE_PROBES)
+# Mirror of rbac::EXEC_PROXY_SUBRESOURCES: core-group (resource, subresource) pairs on which even
+# get/list/watch executes or proxies through the workload; every verb on them must be denied.
+EXEC_PROXY_SUBRESOURCES = (
+    ("nodes", "proxy"),
+    ("pods", "proxy"),
+    ("services", "proxy"),
+    ("pods", "exec"),
+    ("pods", "attach"),
+    ("pods", "portforward"),
+)
 # SelfSubjectAccessReviews per preflight (rbac::PREFLIGHT_ACCESS_REVIEWS); one
 # SelfSubjectRulesReview per namespace comes on top.
-PREFLIGHT_ACCESS_REVIEWS = len(SHADOW_KINDS) * len(READ_VERBS) + WRITE_TARGETS * len(WRITE_VERBS)
+PREFLIGHT_ACCESS_REVIEWS = (
+    len(SHADOW_KINDS) * len(READ_VERBS) + WRITE_TARGETS * len(WRITE_VERBS) + len(EXEC_PROXY_SUBRESOURCES) * len(READ_VERBS)
+)
 REVIEW_RESOURCES = ("selfsubjectaccessreviews", "selfsubjectrulesreviews")
 # Run-timeout model: both phases sync informers (--sync-timeout each), drain, snapshot.
 SYNC_TIMEOUT_S = 60.0
@@ -285,6 +298,16 @@ class PrivateWorkdir:
 # ---------------------------------------------------------------------------
 
 
+def covers_exec_proxy(group: str, resource: str) -> bool:
+    """Mirror of rbac::covers_exec_proxy: `resource` reaches an EXEC_PROXY_SUBRESOURCES pair."""
+    if group not in ("", "*"):
+        return False
+    if resource == "*":
+        return True
+    parent, sep, sub = resource.partition("/")
+    return bool(sep) and any(parent in ("*", r) and sub in ("*", s) for r, s in EXEC_PROXY_SUBRESOURCES)
+
+
 def _unquote(s: str) -> str:
     return s.strip().strip("\"'")
 
@@ -302,6 +325,8 @@ def lint_rbac_yaml(text: str) -> list[str]:
     def check(key: str, item: str, n: int) -> None:
         if item == "*":
             problems.append(f"line {n}: wildcard {key} {item!r}")
+        elif key == "resources" and covers_exec_proxy("", item):
+            problems.append(f"line {n}: resource {item!r} executes or proxies through the workload even for get")
         elif key == "verbs" and item not in READ_VERBS:
             problems.append(f"line {n}: verb {item!r} is not read-only (allowed: get, list, watch)")
 
@@ -487,9 +512,18 @@ def evidence_errors(obj: dict, *, controllers: tuple[str, ...] = CONTROLLERS, mi
     ctrls = obj.get("controllers") or {}
     if sorted(ctrls) != sorted(controllers):
         errs.append(f"controllers {sorted(ctrls)} != requested {sorted(controllers)}")
-    idle = [n for n, c in ctrls.items() if int(c.get("reconciles") or 0) <= 0]
+    # Only measure-phase reconciles are evidence: warm-up activity alone proves nothing about the
+    # measured window (errors of BOTH phases are already refused via reconcile_errors).
+    idle = [n for n, c in ctrls.items() if int(c.get("measure_reconciles") or 0) <= 0]
     if idle:
-        errs.append(f"controllers that never reconciled: {idle}")
+        errs.append(f"controllers that never reconciled during the measure phase: {idle}")
+    split = [
+        n
+        for n, c in ctrls.items()
+        if int(c.get("reconciles") or 0) != int(c.get("warmup_reconciles") or 0) + int(c.get("measure_reconciles") or 0)
+    ]
+    if split:
+        errs.append(f"reconciles != warmup_reconciles + measure_reconciles for {split}")
     window_ms = min_window_s * 1000.0
     measure_ms = float(obj.get("measure_ms") or 0)
     elapsed_ms = float(obj.get("elapsed_ms") or 0)
@@ -900,7 +934,16 @@ def _report(verdict: str, divs: dict[str, list[dict]] | None = None, **over) -> 
     ctrls = {}
     for c in CONTROLLERS:
         d = (divs or {}).get(c, [])
-        ctrls[c] = {"reconciles": 4, "reconcile_errors": 0, "intended_writes": len(d), "converged": 0, "diverged": len(d), "divergences": d}
+        ctrls[c] = {
+            "reconciles": 4,
+            "warmup_reconciles": 1,
+            "measure_reconciles": 3,
+            "reconcile_errors": 0,
+            "intended_writes": len(d),
+            "converged": 0,
+            "diverged": len(d),
+            "divergences": d,
+        }
     rep = {
         "schema": REPORT_SCHEMA,
         "mode": "shadow-read-only",
@@ -917,6 +960,13 @@ def _report(verdict: str, divs: dict[str, list[dict]] | None = None, **over) -> 
         "errors": [],
     }
     rep.update(over)
+    return rep
+
+
+def _warmup_only_report() -> dict:
+    """A clean zero-diff report whose endpointslice controller only reconciled while warming up."""
+    rep = _report("zero-diff", rbac_preflight=_preflight())
+    rep["controllers"]["endpointslice"].update(reconciles=5, warmup_reconciles=5, measure_reconciles=0)
     return rep
 
 
@@ -947,6 +997,8 @@ def _self_test_rbac() -> None:
     probs = "\n".join(lint_rbac_yaml(block))
     for needle in ("'delete'", "wildcard resources", "aggregationRule", "cluster-admin"):
         expect(needle in probs, f"lint missed {needle}: {probs}")
+    proxied = text.replace('resources: ["endpointslices"]', 'resources: ["endpointslices", "nodes/proxy", "pods/*"]')
+    expect(len(lint_rbac_yaml(proxied)) == 2, f"exec/proxy resources not linted: {lint_rbac_yaml(proxied)}")
     widened = text.replace('resources: ["endpointslices"]', 'resources: ["endpointslices", "secrets"]')
     expect(manifest_problems(parse_manifest(widened)), "extra resource not flagged")
 
@@ -1007,12 +1059,18 @@ def _self_test_evidence() -> None:
         "reconcile-errors": _report("zero-diff", rbac_preflight=_preflight(), reconcile_errors=1),
         "missing-reconcile-errors": {k: v for k, v in good.items() if k != "reconcile_errors"},
         "missing-controller": _report("zero-diff", rbac_preflight=_preflight(), controllers={c: v for c, v in good["controllers"].items() if c != "replicaset"}),
-        "idle-controller": _report("zero-diff", rbac_preflight=_preflight(), controllers=dict(good["controllers"], deployment=dict(good["controllers"]["deployment"], reconciles=0))),
+        "idle-controller": _report("zero-diff", rbac_preflight=_preflight(), controllers=dict(good["controllers"], deployment=dict(good["controllers"]["deployment"], reconciles=0, warmup_reconciles=0, measure_reconciles=0))),
+        # Astra R2 P1 #2: warm-up activity alone (measure phase idle) is no evidence.
+        "warmup-only-controller": _warmup_only_report(),
+        "no-measure-split": _report("zero-diff", rbac_preflight=_preflight(), controllers=dict(good["controllers"], replicaset={k: v for k, v in good["controllers"]["replicaset"].items() if k not in ("warmup_reconciles", "measure_reconciles")})),
+        "warmup-errors": _report("zero-diff", rbac_preflight=_preflight(), reconcile_errors=1, controllers=dict(good["controllers"], deployment=dict(good["controllers"]["deployment"], reconcile_errors=1))),
         "short-run": _report("zero-diff", rbac_preflight=_preflight(), elapsed_ms=100),
         "failure-object": {"ok": False, "error": {"kind": "error", "exit_code": 3}},
     }
     for name, rep in cases.items():
         expect(evidence_errors(rep), f"{name} report accepted as evidence")
+    idle = " ".join(evidence_errors(cases["warmup-only-controller"]))
+    expect("never reconciled during the measure phase: ['endpointslice']" in idle, f"warm-up-only controller not flagged: {idle}")
     week = 7 * 24 * 3600.0
     expect(evidence_errors(good, min_window_s=week), "8s run accepted for a 7-day window")
     long_run = _report("zero-diff", rbac_preflight=_preflight(), settle_ms=30000, measure_ms=int(week * 1000), elapsed_ms=int(week * 1000) + 45000)
@@ -1029,7 +1087,15 @@ def _self_test_evidence() -> None:
     expect(t > week + 30 and t >= week + 30 + 2 * SYNC_TIMEOUT_S, f"7-day timeout {t} does not cover the run")
     expect(shadow_timeout(0.0, 8 * 3600.0) > 8 * 3600.0, "timeout capped below the duration")
     expect(shadow_timeout(5.0, 8.0) == 5 + 8 + 2 * SYNC_TIMEOUT_S + TIMEOUT_GRACE_S, "short-run timeout model changed")
-    expect(WRITE_TARGETS == 44 and PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 44 * 5, "preflight mirror drifted from rbac::WRITE_PROBES")
+    expect(
+        WRITE_TARGETS == 45 and PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 45 * 5 + 6 * 3,
+        "preflight mirror drifted from rbac::WRITE_PROBES / EXEC_PROXY_SUBRESOURCES",
+    )
+    for res in ("nodes/proxy", "pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "services/proxy", "*", "nodes/*", "pods/*", "services/*", "*/proxy", "*/*"):
+        expect(covers_exec_proxy("", res) and covers_exec_proxy("*", res), f"{res} not exec/proxy")
+    for res in ("nodes", "pods", "pods/log", "pods/status", "nodes/status", "deployments/*"):
+        expect(not covers_exec_proxy("", res), f"{res} flagged exec/proxy")
+    expect(not covers_exec_proxy("apps", "*"), "apps/* flagged exec/proxy")
 
 
 def _self_test_audit() -> None:
@@ -1176,6 +1242,107 @@ def _self_test_sigterm() -> None:
             kill_group(proc)
 
 
+# A stand-in `rustkube` for the target entry point: answers with the JSON report in
+# $RK_SHADOW_FAKE_REPORT (stdout + --report file, exit $RK_SHADOW_FAKE_RC) and, like a real
+# child log, creates $RK_SHADOW_FAKE_LOG with default permissions (mode decided by the umask the
+# harness hands its children).
+_FAKE_RUSTKUBE = """#!{exe} -I
+import os, sys
+args = sys.argv[1:]
+text = os.environ["RK_SHADOW_FAKE_REPORT"]
+with open(args[args.index("--report") + 1], "w") as f:
+    f.write(text)
+with open(os.environ["RK_SHADOW_FAKE_LOG"], "w") as f:
+    f.write(" ".join(args))
+print(text, flush=True)
+sys.exit(int(os.environ.get("RK_SHADOW_FAKE_RC", "0")))
+"""
+
+
+def _run_target_main(base: Path, name: str, report: dict, *, umask: int = 0o022) -> tuple[int, str, Path]:
+    """Runs THIS script's real main() in --target-kubeconfig mode (a subprocess started under
+    `umask`) against the fake rustkube; returns (exit code, stdout + stderr, fake child log path)."""
+    fake = base / "bin" / "rustkube"
+    if not fake.exists():
+        fake.parent.mkdir(mode=0o700, exist_ok=True)
+        fake.write_text(_FAKE_RUSTKUBE.format(exe=sys.executable), encoding="utf-8")
+        os.chmod(fake, 0o700)
+        (base / "ro.kubeconfig").write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+    child_log = base / f"{name}.child.log"
+    tmp = base / f"{name}.tmp"
+    tmp.mkdir(mode=0o700)
+    env = {
+        **os.environ,
+        "TMPDIR": str(tmp),
+        "RK_SHADOW_FAKE_REPORT": json.dumps(report),
+        "RK_SHADOW_FAKE_LOG": str(child_log),
+        "RK_SHADOW_FAKE_RC": str(VERDICT_EXIT.get(report.get("verdict"), 3)),
+    }
+    cmd = [
+        sys.executable,
+        *_interpreter_flags(),
+        str(Path(__file__).resolve()),
+        "--target-kubeconfig",
+        str(base / "ro.kubeconfig"),
+        "--rustkube",
+        str(fake),
+        "--settle",
+        "5s",
+        "--measure",
+        "8s",
+    ]
+    prev = os.umask(umask)
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120, check=False)
+    finally:
+        os.umask(prev)
+    expect(not any(tmp.iterdir()), f"{name}: target run left {list(tmp.iterdir())} behind")
+    return proc.returncode, proc.stdout + proc.stderr, child_log
+
+
+def _self_test_target_entry() -> None:
+    """Astra R2 P1 #3 (a): the REAL target entry point refuses a consistent zero-diff report that
+    carries no positive evidence, and one whose controller only reconciled during warm-up."""
+    base = Path(tempfile.mkdtemp(prefix="rk-shadow-target-"))
+    try:
+        good = _report("zero-diff", rbac_preflight=_preflight())
+        rc, err, _ = _run_target_main(base, "good", good)
+        expect(rc == 0 and f"{GATE}: PASS" in err, f"control: evidence-carrying report refused (rc={rc}): {err[-1500:]}")
+        blind = _report(
+            "zero-diff",
+            settle_ms=0,
+            measure_ms=0,
+            elapsed_ms=0,
+            gate=dict(good["gate"], reads_forwarded=0),
+            observed={"deployments": 0, "replicasets": 0, "pods": 0, "endpointslices": 0},
+            controllers={c: dict(v, reconciles=0, warmup_reconciles=0, measure_reconciles=0) for c, v in good["controllers"].items()},
+        )
+        expect(report_errors(blind, 0, want_zero_diff=True) == [], f"blind fixture must pass report_errors: {report_errors(blind, 0, want_zero_diff=True)}")
+        rc, err, _ = _run_target_main(base, "blind", blind)
+        expect(rc == 1 and "no positive evidence" in err, f"zero-evidence report passed the target entry point (rc={rc}): {err[-1500:]}")
+        rc, err, _ = _run_target_main(base, "warmup-only", _warmup_only_report())
+        expect(
+            rc == 1 and "never reconciled during the measure phase" in err,
+            f"warm-up-only report passed the target entry point (rc={rc}): {err[-1500:]}",
+        )
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _self_test_main_umask() -> None:
+    """Astra R2 P1 #3 (b): main() itself hardens the umask before any artifact or child exists:
+    started under umask 022, the child log the fake rustkube creates through main() is 0600."""
+    base = Path(tempfile.mkdtemp(prefix="rk-shadow-main-umask-"))
+    try:
+        rc, err, child_log = _run_target_main(base, "umask", _report("zero-diff", rbac_preflight=_preflight()), umask=0o022)
+        expect(child_log.is_file(), f"fake rustkube never ran through main() (rc={rc}): {err[-1500:]}")
+        mode = stat.S_IMODE(os.stat(child_log).st_mode)
+        expect(mode == 0o600, f"child artifact created through main() under umask 022 has mode {oct(mode)}, want 0o600")
+        expect(rc == 0, f"main() under umask 022 failed (rc={rc}): {err[-1500:]}")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def self_test() -> int:
     checks = (
         ("rbac-read-only-lint", _self_test_rbac),
@@ -1185,6 +1352,8 @@ def self_test() -> int:
         ("artifact-permissions-under-umask-022", _self_test_umask),
         ("private-tempdir-confinement", _self_test_workdir),
         ("sigterm-cleanup", _self_test_sigterm),
+        ("target-entry-point-refuses-blind-reports", _self_test_target_entry),
+        ("main-hardens-umask-for-children", _self_test_main_umask),
     )
     for name, fn in checks:
         fn()

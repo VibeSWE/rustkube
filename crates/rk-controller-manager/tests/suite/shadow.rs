@@ -29,8 +29,8 @@ use rk_client_api::{
     Subresource, UpdateOptions, WatchOptions, watch_typed_mapped,
 };
 use rk_controller_manager::shadow::rbac::{
-    PREFLIGHT_ACCESS_REVIEWS, READ_VERBS, SHADOW_RBAC_RULES, WRITE_TARGETS, WRITE_VERBS,
-    lint_rbac_yaml, preflight_read_only, render_rbac_yaml,
+    EXEC_PROXY_SUBRESOURCES, PREFLIGHT_ACCESS_REVIEWS, READ_VERBS, SHADOW_RBAC_RULES,
+    WRITE_TARGETS, WRITE_VERBS, lint_rbac_yaml, preflight_read_only, render_rbac_yaml,
 };
 use rk_controller_manager::shadow::{
     DivergenceKind, ReadOnlyClient, ShadowConfig, ShadowController, ShadowReport, Verdict,
@@ -61,6 +61,12 @@ enum Policy {
     /// Read-only cluster-wide; a `RoleBinding` in [`WRITER_NS`] only grants
     /// writes on Deployments (invisible to all-namespace access reviews).
     NamespaceWriter,
+    /// Read-only, except `get` on `nodes/proxy` (cluster-wide): a kubelet
+    /// exec path.
+    ProxyReader,
+    /// Read-only cluster-wide; a `RoleBinding` in [`WRITER_NS`] only grants
+    /// `get`/`list`/`watch` on `*` of the core group (covers `pods/exec`).
+    NamespaceWildcardReader,
 }
 
 /// The one namespace of [`Policy::NamespaceWriter`]'s write grant.
@@ -121,7 +127,11 @@ impl Wire {
             {
                 true
             }
-            _ => READ_VERBS.contains(&verb.as_str()),
+            Some(Policy::ProxyReader) if verb == "get" && resource == "nodes" && sub == "proxy" => {
+                true
+            }
+            // A plain read-only role lists parent resources only.
+            _ => READ_VERBS.contains(&verb.as_str()) && sub.is_empty(),
         };
         v["status"] = serde_json::json!({ "allowed": allowed });
         RawObject::new(ContentFormat::Json, serde_json::to_vec(&v).unwrap())
@@ -141,6 +151,9 @@ impl Wire {
         ];
         if self.policy == Some(Policy::NamespaceWriter) && ns == WRITER_NS {
             rules.push(serde_json::json!({"verbs": ["get", "create", "update"], "apiGroups": ["apps"], "resources": ["deployments"]}));
+        }
+        if self.policy == Some(Policy::NamespaceWildcardReader) && ns == WRITER_NS {
+            rules.push(serde_json::json!({"verbs": ["get", "list", "watch"], "apiGroups": [""], "resources": ["*"]}));
         }
         v["status"] = serde_json::json!({
             "resourceRules": rules,
@@ -755,9 +768,13 @@ async fn rbac_preflight_proves_read_only_and_flags_over_privilege() {
         .unwrap();
     assert!(p.reads_allowed && p.writes_denied, "{p:?}");
     assert_eq!(p.violation_count(), 0, "{p:?}");
-    // 7 readable kinds x 3 reads + 44 (sub)resources x 5 writes.
+    // 7 readable kinds x 3 reads + 45 (sub)resources x 5 writes + 6
+    // exec/proxy subresources x 3 reads.
     assert_eq!(p.checks.len(), PREFLIGHT_ACCESS_REVIEWS);
-    assert_eq!(p.checks.len(), 7 * 3 + WRITE_TARGETS * 5);
+    assert_eq!(
+        p.checks.len(),
+        7 * 3 + WRITE_TARGETS * 5 + EXEC_PROXY_SUBRESOURCES.len() * 3
+    );
     // ... then one rules review per namespace.
     let mut reviewed: Vec<&str> = p
         .rules_reviews
@@ -781,7 +798,10 @@ async fn rbac_preflight_proves_read_only_and_flags_over_privilege() {
         .await
         .unwrap();
     assert!(!p.writes_denied);
-    assert_eq!(p.violations().count(), WRITE_TARGETS * 5);
+    assert_eq!(
+        p.violations().count(),
+        WRITE_TARGETS * 5 + EXEC_PROXY_SUBRESOURCES.len() * 3
+    );
     // Already refused by the access reviews: no namespace sweep.
     assert!(p.rules_reviews.is_empty());
     assert!(admin.mutations().iter().all(|x| x == SSAR));
@@ -790,7 +810,68 @@ async fn rbac_preflight_proves_read_only_and_flags_over_privilege() {
     report_like.dedup();
     assert_eq!(
         report_like,
-        ["create", "delete", "deletecollection", "patch", "update"]
+        [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+        ]
+    );
+}
+
+/// Astra R2 P1 #1: `get nodes/proxy` alone (kubelet exec through the API
+/// server proxy) is NOT read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rbac_preflight_flags_a_get_on_nodes_proxy() {
+    let server = FakeServer::new();
+    make_ns(&server, "default").await;
+    let wire = Wire::new(server).with_policy(Policy::ProxyReader);
+    let p = Box::pin(preflight_read_only(&wire, &ctx(), None))
+        .await
+        .unwrap();
+    assert!(p.reads_allowed, "{p:?}");
+    assert!(!p.writes_denied, "get nodes/proxy passed as read-only");
+    assert!(!p.is_read_only());
+    let v: Vec<_> = p.violations().collect();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(
+        (
+            v[0].group.as_str(),
+            v[0].resource.as_str(),
+            v[0].subresource.as_str(),
+            v[0].verb.as_str()
+        ),
+        ("", "nodes", "proxy", "get")
+    );
+}
+
+/// Astra R2 P1 #1: a namespace-local read-only wildcard (`get` on `*`)
+/// covers `pods/exec` / `pods/proxy`: caught by that namespace's rules
+/// review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rbac_preflight_flags_a_namespace_local_wildcard_read() {
+    let server = FakeServer::new();
+    for ns in ["default", WRITER_NS] {
+        make_ns(&server, ns).await;
+    }
+    let wire = Wire::new(server).with_policy(Policy::NamespaceWildcardReader);
+    let p = Box::pin(preflight_read_only(&wire, &ctx(), None))
+        .await
+        .unwrap();
+    assert_eq!(p.violations().count(), 0, "access reviews cannot see it");
+    assert!(p.reads_allowed, "{p:?}");
+    assert!(!p.writes_denied, "wildcard read passed: {p:?}");
+    let bad: Vec<_> = p.rule_violations().collect();
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert_eq!(bad[0].namespace, WRITER_NS);
+    assert_eq!(bad[0].write_grants.len(), 1, "{bad:?}");
+    assert!(
+        bad[0].write_grants[0].starts_with("get,list,watch on"),
+        "{bad:?}"
     );
 }
 
