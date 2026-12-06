@@ -3,9 +3,11 @@
 //! `acl(5)` (kernel `posix_acl_create_masq`), exactly what `mkdir(2)` below a
 //! directory carrying a default ACL produces.
 //!
-//! Used only to *prove* that a just-created directory's permission bits were
-//! narrowed by its parent's default ACL (and not by anything else) before
-//! the requested mode is re-applied (see `crate::resolve`).
+//! Used only to detect a parent default ACL that would strip requested bits,
+//! and then to *prove* that a just-created directory is exactly what an
+//! owner-read-only (`0400`) `mkdir(2)` below it produces (and not anything
+//! swapped in) before the requested mode is re-applied (see
+//! `crate::resolve`).
 
 #![forbid(unsafe_code)]
 

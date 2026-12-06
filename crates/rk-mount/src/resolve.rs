@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat, StatxFlags};
 
 use crate::acl;
 use crate::error::{Errno, Error, Result};
@@ -301,21 +301,25 @@ pub fn resolve_internal_in_root(root: impl AsFd, rel: &str) -> Result<Resolved> 
 /// `doSafeMakeDir`, which re-applies the requested mode to every component it
 /// creates — `mode`'s `S_ISGID` is added below a non-`setgid` existing prefix,
 /// and permission bits that the parent's POSIX default ACL masked away are
-/// restored (see `settle_created_mode`). Ownership is whatever the
-/// filesystem assigns — the caller's fsuid, or e.g. the anonymous UID of a
-/// root-squashed NFS export — and is deliberately not checked.
+/// restored (see `settle_created_mode` and `create_under_default_acl`).
+/// Ownership is whatever the filesystem assigns — the caller's fsuid, or
+/// e.g. the anonymous UID of a root-squashed NFS export — and is not checked
+/// except before restoring default-ACL-masked bits.
 ///
 /// That post-creation step is **add-only and proof-gated**: it runs only for
 /// a name this call's `mkdirat` created (never after `EEXIST`), only on an
-/// empty directory, never clears or narrows a bit, never touches a directory
-/// whose `rwx` bits differ from `mode` unless the parent's default ACL
-/// predicts exactly those bits and ACLs, and never widens a directory that
-/// has no group or other access at all. A directory that a writer swaps in
-/// under a just-created name — in particular an empty private `0700`
-/// directory owned by the same UID — is therefore opened like a pre-existing
-/// one and keeps its mode. There is no staging directory and no rename, so
-/// no stray entry is left behind on any error or retry (a failing `fchmod`
-/// leaves only the requested component itself, which a retry adopts).
+/// empty directory, and never clears or narrows a bit. Access bits are only
+/// ever added below a *restricting* default ACL (one that masks requested
+/// bits yet still grants group or other access), where the component is
+/// created owner-read-only (`0400`) and re-moded only once that exact
+/// `0400` inode, owned by our euid, born (`STATX_BTIME`, else `ctime`) after
+/// the `mkdirat` began, carrying exactly the inherited ACLs, is proven to
+/// hold the name. A directory that a writer swaps in under a just-created
+/// name — an empty private `0700`, or an ACL-masked `02750` with the same
+/// inherited ACL — is therefore opened like a pre-existing one and keeps
+/// its mode. There is no staging directory and no rename, so no stray entry
+/// is left behind on any error or retry (a failing `fchmod` leaves only the
+/// requested component itself, which a retry adopts).
 ///
 /// # Errors
 /// As [`resolve_subpath_beneath`]; [`Error::WrongType`] if an existing
@@ -395,17 +399,22 @@ const STRICT_RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS);
 
-/// Creates the single component `parent/name` with `mode` (see
-/// [`ensure_dir_beneath`]) and pins whatever directory then holds that name
-/// with a strict `O_PATH | O_NOFOLLOW` open beneath `parent`.
+/// Creates the single component `parent/name` (see [`ensure_dir_beneath`])
+/// and returns an fd on whatever directory then holds that name, opened
+/// strictly (`RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW`) beneath `parent`.
 ///
 /// If a concurrent creator won the name (`EEXIST`) the directory is adopted
-/// exactly like a pre-existing component and never modified. Only when this
-/// call's `mkdirat` created the name does [`settle_created_mode`] inspect the
-/// pinned inode — which a writer of `parent` may have swapped — and add
-/// missing requested bits only under its proofs. `before_open` runs between
-/// the `mkdirat` and the open (a no-op outside tests, where it injects that
-/// race). `path` names the component in errors.
+/// exactly like a pre-existing component and never modified. Otherwise:
+///
+/// * **no restricting default ACL** on `parent`: `mkdirat` with `mode`
+///   itself, an `O_PATH` pin, and [`settle_created_mode`] at most *adds* a
+///   missing `S_ISGID` / `S_ISVTX` — never an access bit;
+/// * **restricting default ACL** ([`restricting_default_acl`]):
+///   [`create_under_default_acl`], the only path that may add access bits.
+///
+/// `before_open` runs between the `mkdirat` and the open (a no-op outside
+/// tests, where it injects a writer of `parent` swapping the name). `path`
+/// names the component in errors.
 fn create_dir_component(
     parent: BorrowedFd<'_>,
     name: &str,
@@ -413,27 +422,38 @@ fn create_dir_component(
     mode: Mode,
     mut before_open: impl FnMut(BorrowedFd<'_>, &str),
 ) -> Result<OwnedFd> {
-    let parent_before = fs::fstat(parent).map_err(Error::sys("fstat(parent dir)"))?;
+    if let Some(default) = restricting_default_acl(parent, mode) {
+        return create_under_default_acl(parent, &default, name, path, mode, before_open);
+    }
     let made = mkdirat_exact(parent, name, mode)?;
     before_open(parent, name);
-    let pinned = openat2_retry(
+    let pinned = pin_dir(parent, name, path)?;
+    if made == Mkdir::Created {
+        settle_created_mode(pinned.as_fd(), mode)?;
+    }
+    Ok(pinned)
+}
+
+/// Strict `O_PATH | O_DIRECTORY | O_NOFOLLOW` pin of `parent/name`.
+fn pin_dir(parent: BorrowedFd<'_>, name: &str, path: &str) -> Result<OwnedFd> {
+    openat2_retry(
         parent,
         name,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW,
         Mode::empty(),
         STRICT_RESOLVE,
     )
-    .map_err(|errno| match errno {
+    .map_err(|errno| map_created_err(path, errno))
+}
+
+fn map_created_err(path: &str, errno: Errno) -> Error {
+    match errno {
         Errno::NOTDIR => Error::WrongType {
             path: path.to_owned(),
             expected: "directory",
         },
         _ => map_resolve_err(path, "openat2(created dir)")(errno),
-    })?;
-    if made == Mkdir::Created {
-        settle_created_mode(parent, &parent_before, pinned.as_fd(), mode)?;
     }
-    Ok(pinned)
 }
 
 /// Permission bits (`S_IRWXUGO`): what the umask or a default ACL can mask.
@@ -443,87 +463,185 @@ const SHARED_PERM_BITS: u32 = 0o077;
 /// Special bits that may be *added* to a directory this call created:
 /// `S_ISGID` (which `mkdir(2)` only ever inherits) and `S_ISVTX`.
 const ADDABLE_SPECIAL_BITS: u32 = 0o3000;
+/// Creation mode below a restricting default ACL: owner read only. The ACL
+/// masks it to exactly `0400` (plus an inherited `S_ISGID`), which neither a
+/// private `0700` nor an ACL-masked `0750` directory that a writer of the
+/// parent could swap in matches.
+const PROBE_MODE: u32 = 0o400;
+
+/// `(want, have, target)`: the requested mode, the current mode and the
+/// add-only target (requested `rwx` bits, inherited and requested special
+/// bits). `None` if there is nothing to add or a bit would be cleared or
+/// narrowed.
+fn add_only_target(mode: Mode, st: &Stat) -> Option<(u32, u32, u32)> {
+    let want = mode.as_raw_mode() & 0o7777;
+    let have = st.st_mode & 0o7777;
+    let target = (want & PERM_BITS) | ((have | want) & ADDABLE_SPECIAL_BITS);
+    (target != have && have & !target == 0).then_some((want, have, target))
+}
 
 /// Re-applies `mode` to the directory pinned at a name this call's `mkdirat`
-/// just created — upstream `doSafeMakeDir`'s `fchmod` — but only where that
-/// provably cannot widen a directory a writer of `parent` swapped in:
+/// just created (no restricting default ACL) — upstream `doSafeMakeDir`'s
+/// `fchmod` — but only where no access bit changes at all:
 ///
 /// * the change only **adds** bits: inherited `setgid` and every existing
 ///   bit are kept, nothing is cleared or narrowed;
-/// * the directory is empty (read through `"."` of the pinned inode, which no
-///   writer can swap);
-/// * **Case A** — its `rwx` bits already equal `mode`'s, and only `S_ISGID`
-///   (a non-`setgid` existing prefix: `mkdir(2)` never takes it from
-///   `mode`) or `S_ISVTX` is missing: no access bit changes at all, so a
-///   swapped private `0700` directory (`rwx` differ) never qualifies;
-/// * **Case B** — its `rwx` bits differ: re-applied only if the parent's
-///   POSIX default ACL explains them exactly ([`default_acl_explains`]).
+/// * its `rwx` bits already equal `mode`'s, and only `S_ISGID` (a
+///   non-`setgid` existing prefix: `mkdir(2)` never takes it from `mode`) or
+///   `S_ISVTX` is missing — so a swapped private `0700` directory never
+///   qualifies;
+/// * the directory is empty (read through `"."` of the pinned inode, which
+///   no writer can swap).
 ///
-/// Anything else — no default ACL, unreadable ACLs, a non-empty or foreign
-/// directory — is adopted unchanged like a pre-existing component (the
-/// pre-`fchmod` behavior). `fchmod` on the reopened fd (the caller's own
-/// fsuid: owner, or `CAP_FOWNER`, also on a root-squashed export where the
-/// server maps it to the directory's anonymous owner) is the only failure
-/// reported.
-fn settle_created_mode(
-    parent: BorrowedFd<'_>,
-    parent_before: &Stat,
-    pinned: BorrowedFd<'_>,
-    mode: Mode,
-) -> Result<()> {
-    let want = mode.as_raw_mode() & 0o7777;
+/// Anything else — including `rwx` bits masked by a default ACL that is not
+/// restricting (fully private) or that appeared after the check — is adopted
+/// unchanged like a pre-existing component. `fchmod` on the reopened fd (the
+/// caller's own fsuid: owner, or `CAP_FOWNER`, also on a root-squashed
+/// export where the server maps it to the directory's anonymous owner) is
+/// the only failure reported.
+fn settle_created_mode(pinned: BorrowedFd<'_>, mode: Mode) -> Result<()> {
     let st = fs::fstat(pinned).map_err(Error::sys("fstat(created dir)"))?;
-    let have = st.st_mode & 0o7777;
-    let target = (want & PERM_BITS) | ((have | want) & ADDABLE_SPECIAL_BITS);
-    // Add-only: nothing to add, or a bit would be cleared/narrowed.
-    if target == have || have & !target != 0 {
+    let Some((want, have, target)) = add_only_target(mode, &st) else {
+        return Ok(());
+    };
+    if have & PERM_BITS != want & PERM_BITS {
         return Ok(());
     }
     let Some(dir) = reopen_empty_dir(pinned) else {
         return Ok(());
     };
-    let rwx_exact = have & PERM_BITS == want & PERM_BITS;
-    if !rwx_exact && !default_acl_explains(parent, parent_before, &st, dir.as_fd(), want) {
-        return Ok(());
-    }
     fs::fchmod(&dir, Mode::from_raw_mode(target)).map_err(Error::sys("fchmod(created dir)"))
 }
 
-/// `true` only if `parent`'s POSIX default ACL accounts exactly for the
-/// state of the empty directory `dir` (`st`), i.e. it is indistinguishable
-/// from what `mkdirat(parent, _, want)` itself produced (`acl(5)`):
+/// `parent`'s POSIX default ACL if it is *restricting* for `mode` (`acl(5)`):
+/// it masks away some requested `rwx` bit while the masked result still
+/// grants group or other access (a fully private result is left exactly as
+/// the ACL makes it: it is indistinguishable from a swapped private
+/// directory), and it masks [`PROBE_MODE`] to itself. `mode` must request
+/// group or other access and owner read. `None` (the normal path) otherwise,
+/// or if the ACL cannot be read.
+fn restricting_default_acl(parent: BorrowedFd<'_>, mode: Mode) -> Option<acl::Acl> {
+    let want = mode.as_raw_mode() & PERM_BITS;
+    if want & SHARED_PERM_BITS == 0 || want & PROBE_MODE != PROBE_MODE {
+        return None;
+    }
+    let parent_dir = reopen_dir(parent)?;
+    let Ok(Some(default)) = acl::read(parent_dir.as_fd(), acl::DEFAULT) else {
+        return None;
+    };
+    let masked = acl::inherit(&default, want)?.perm_bits;
+    let probe = acl::inherit(&default, PROBE_MODE)?.perm_bits;
+    (masked != want && masked & SHARED_PERM_BITS != 0 && probe == PROBE_MODE).then_some(default)
+}
+
+/// [`create_dir_component`] below `parent`'s restricting default ACL
+/// `default` (Astra R4, Rule 2). With `mkdirat(mode)` the ACL-masked result
+/// (e.g. `02750` under `u::rwx,g::r-x,o::---`) would be indistinguishable
+/// from an empty `02750` directory another pod on the shared volume renamed
+/// onto `name` (same inherited ACL, fresh `ctime`). Instead:
 ///
-/// 1. its `rwx` bits equal the ACL-masked `want` ([`acl::inherit`]) — so
-///    under `u::rwx,g::r-x,o::---` a swapped `0700` directory (`!= 0750`)
-///    never qualifies;
-/// 2. those bits grant group or other access: a directory created private
-///    (e.g. `g::---,o::---`) is indistinguishable from a swapped private
-///    directory and stays as the default ACL made it;
-/// 3. its `ctime` is not older than `parent`'s before the `mkdirat`;
-/// 4. its access ACL is exactly the inherited one (none when
-///    mode-equivalent), and its default ACL is exactly `parent`'s.
-fn default_acl_explains(
+/// 1. `mkdirat` with [`PROBE_MODE`], so this call's directory is `0400`
+///    (`02400` below a `setgid` parent);
+/// 2. open `name` directly from `parent` with `O_RDONLY | O_DIRECTORY |
+///    O_NOFOLLOW | O_NONBLOCK` — reopening `"."` of an `O_PATH` pin needs
+///    search (`x`) permission, which a `0400` directory denies a non-root
+///    caller, while `O_RDONLY` needs only the owner `r`; `O_DIRECTORY` fails
+///    a FIFO with `ENOTDIR` before any blocking open;
+/// 3. `fchmod` that fd add-only to `mode` only if [`default_acl_explains`]
+///    proves it is the directory this `mkdirat` created.
+///
+/// `EEXIST`, a holder of `name` we cannot read (`EACCES`), or any failed
+/// proof: the holder is adopted completely untouched. A failed proof on our
+/// own directory leaves it `0400`, which fails closed on first use. The
+/// returned fd is that `O_RDONLY` directory fd (usable as a dirfd exactly
+/// like an `O_PATH` pin), or an `O_PATH` pin when adopting.
+fn create_under_default_acl(
     parent: BorrowedFd<'_>,
+    default: &acl::Acl,
+    name: &str,
+    path: &str,
+    mode: Mode,
+    mut before_open: impl FnMut(BorrowedFd<'_>, &str),
+) -> Result<OwnedFd> {
+    let parent_before = fs::fstat(parent).map_err(Error::sys("fstat(parent dir)"))?;
+    let made = mkdirat_exact(parent, name, Mode::from_raw_mode(PROBE_MODE))?;
+    before_open(parent, name);
+    if made == Mkdir::Exists {
+        return pin_dir(parent, name, path);
+    }
+    let dir = match openat2_retry(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        STRICT_RESOLVE,
+    ) {
+        Ok(dir) => dir,
+        // Unreadable to us, so not the `0400` directory this call created.
+        Err(Errno::ACCESS) => return pin_dir(parent, name, path),
+        Err(errno) => return Err(map_created_err(path, errno)),
+    };
+    let st = fs::fstat(&dir).map_err(Error::sys("fstat(created dir)"))?;
+    let proven = add_only_target(mode, &st)
+        .filter(|_| default_acl_explains(&parent_before, default, &st, dir.as_fd()));
+    if let Some((_, _, target)) = proven {
+        fs::fchmod(&dir, Mode::from_raw_mode(target)).map_err(Error::sys("fchmod(created dir)"))?;
+    }
+    Ok(dir)
+}
+
+/// `true` only if the directory `dir` (`st`) is provably the one
+/// `mkdirat(parent, _, PROBE_MODE)` just created below `parent`'s default
+/// ACL `default` (`acl(5)`):
+///
+/// 1. its `rwx` bits equal the ACL-masked [`PROBE_MODE`] (`0400`): no
+///    swapped private `0700` or ACL-masked `0750` directory matches;
+/// 2. it is owned by our euid: no other (non-root) pod's directory is ever
+///    re-moded;
+/// 3. it was born no earlier than `parent`'s `ctime` before the `mkdirat`
+///    ([`born_since`]);
+/// 4. it has no entry besides `.` and `..`;
+/// 5. its access ACL is exactly the inherited one (none when
+///    mode-equivalent), and its default ACL is exactly `default`.
+fn default_acl_explains(
     parent_before: &Stat,
+    default: &acl::Acl,
     st: &Stat,
     dir: BorrowedFd<'_>,
-    want: u32,
 ) -> bool {
-    let Some(parent_dir) = reopen_dir(parent) else {
+    let Some(probe) = acl::inherit(default, PROBE_MODE) else {
         return false;
     };
-    let Ok(Some(default)) = acl::read(parent_dir.as_fd(), acl::DEFAULT) else {
+    st.st_mode & PERM_BITS == probe.perm_bits
+        && st.st_uid == rustix::process::geteuid().as_raw()
+        && born_since(parent_before, st, dir)
+        && is_empty_dir(dir)
+        && acl::read(dir, acl::ACCESS) == Ok(probe.access)
+        && matches!(acl::read(dir, acl::DEFAULT), Ok(Some(ref d)) if d == default)
+}
+
+/// `true` if `dir` (`st`) was not created before `parent_before` was taken:
+/// its `ctime` is not older, and — wherever the filesystem reports a birth
+/// time (`STATX_BTIME`: ext4, xfs, btrfs, NFSv4) — neither is its
+/// `stx_btime`, which `rename(2)` never updates, so a pre-existing directory
+/// renamed into place is rejected. Without `STATX_BTIME` (e.g. tmpfs) the
+/// `ctime` check stands alone; a failing `statx` fails closed.
+fn born_since(parent_before: &Stat, st: &Stat, dir: BorrowedFd<'_>) -> bool {
+    let floor = ctime(parent_before);
+    if ctime(st) < floor {
         return false;
-    };
-    let Some(inherited) = acl::inherit(&default, want) else {
-        return false;
-    };
-    let have = st.st_mode & PERM_BITS;
-    have == inherited.perm_bits
-        && have & SHARED_PERM_BITS != 0
-        && ctime(st) >= ctime(parent_before)
-        && acl::read(dir, acl::ACCESS) == Ok(inherited.access)
-        && acl::read(dir, acl::DEFAULT) == Ok(Some(default))
+    }
+    match fs::statx(dir, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME) {
+        Ok(stx) if stx.stx_mask & StatxFlags::BTIME.bits() != 0 => {
+            let btime = (
+                i128::from(stx.stx_btime.tv_sec),
+                i128::from(stx.stx_btime.tv_nsec),
+            );
+            btime >= floor
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 /// `(st_ctime, st_ctime_nsec)`, widened losslessly on every architecture.
@@ -544,18 +662,30 @@ fn reopen_dir(pinned: BorrowedFd<'_>) -> Option<OwnedFd> {
     .ok()
 }
 
-/// [`reopen_dir`], returned only if the directory has no entry besides `.`
-/// and `..` (by `getdents`, not `st_nlink`, which e.g. btrfs keeps at 1).
+/// [`reopen_dir`], returned only if the directory is empty ([`is_empty_dir`]).
 fn reopen_empty_dir(pinned: BorrowedFd<'_>) -> Option<OwnedFd> {
     let dir = reopen_dir(pinned)?;
-    for entry in fs::Dir::read_from(&dir).ok()? {
-        let entry = entry.ok()?;
+    is_empty_dir(dir.as_fd()).then_some(dir)
+}
+
+/// `true` if the readable directory fd `dir` has no entry besides `.` and
+/// `..` — by `getdents` (not `st_nlink`, which e.g. btrfs keeps at 1) on a
+/// `dup` of `dir` itself, never on a reopened `"."`, whose lookup needs
+/// search permission a `0400` directory denies a non-root caller.
+fn is_empty_dir(dir: BorrowedFd<'_>) -> bool {
+    let Ok(entries) = rustix::io::dup(dir).and_then(fs::Dir::new) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {
-            return None;
+            return false;
         }
     }
-    Some(dir)
+    true
 }
 
 #[cfg(test)]
@@ -946,6 +1076,94 @@ mod tests {
         std::fs::remove_dir_all(&t).ok();
     }
 
+    /// Astra R4 P1 (Rule 2, shared volume with a restricting default ACL):
+    /// below a `02770` root with default ACL `u::rwx,g::r-x,o::---`, an empty
+    /// `02750` directory that inherited the same default ACL is renamed onto
+    /// the just-created name (refreshing its `ctime`). It is never widened to
+    /// `02770`, and our own renamed-away directory keeps its `02400` creation
+    /// mode; an unswapped creation still ends up `02770`.
+    #[test]
+    fn swapped_02750_dir_under_default_acl_is_never_widened() {
+        let t = scratch("acl2750");
+        set_mode(&t, 0o2770);
+        if !set_default_acl(&t, &minimal_acl(7, 5, 0)) {
+            return;
+        }
+        std::fs::create_dir(t.join("victim")).unwrap();
+        assert_eq!(mode_of(&t.join("victim")), 0o2750, "fixture: ACL-masked");
+        let root = open_dir(&t);
+        let want = Mode::from_raw_mode(0o2770);
+        let Some(res) = with_thread_umask(0o022, || {
+            create_dir_component(root.as_fd(), "target", "target", want, |parent, name| {
+                fs::renameat(parent, name, parent, "ours").unwrap();
+                fs::renameat(parent, "victim", parent, name).unwrap();
+            })
+        }) else {
+            return;
+        };
+        assert!(same_file(&res.unwrap(), &t.join("target")));
+        assert_eq!(mode_of(&t.join("target")), 0o2750, "never widened");
+        assert_eq!(mode_of(&t.join("ours")), 0o2400, "probe mode, untouched");
+        let Some(fresh) = with_thread_umask(0o022, || {
+            create_dir_component(root.as_fd(), "fresh", "fresh", want, |_, _| {})
+        }) else {
+            return;
+        };
+        assert!(same_file(&fresh.unwrap(), &t.join("fresh")));
+        assert_eq!(mode_of(&t.join("fresh")), 0o2770, "unswapped: re-moded");
+        assert_eq!(entries(&t), set(["fresh", "ours", "target"]));
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// The `STATX_BTIME` proof: an empty `02400` directory with the inherited
+    /// ACL and our own euid — identical to what the probe `mkdirat` makes —
+    /// that existed before the creation and is renamed onto the name (fresh
+    /// `ctime`) is rejected by its older birth time and never widened.
+    /// Skipped where the filesystem reports no birth time (`ctime` only).
+    #[test]
+    fn pre_existing_probe_mode_dir_is_rejected_by_birth_time() {
+        use std::os::unix::fs::DirBuilderExt;
+        let t = scratch("aclbtime");
+        set_mode(&t, 0o2770);
+        if !set_default_acl(&t, &minimal_acl(7, 5, 0)) {
+            return;
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o400)
+            .create(t.join("victim"))
+            .unwrap();
+        assert_eq!(mode_of(&t.join("victim")), 0o2400, "fixture: probe-like");
+        let stx = fs::statx(
+            open_dir(&t.join("victim")),
+            c"",
+            AtFlags::EMPTY_PATH,
+            fs::StatxFlags::BTIME,
+        )
+        .unwrap();
+        if stx.stx_mask & fs::StatxFlags::BTIME.bits() == 0 {
+            eprintln!("skipping: no STATX_BTIME on {}", t.display());
+            std::fs::remove_dir_all(&t).ok();
+            return;
+        }
+        // Move the parent's ctime past the victim's birth (coarse clocks).
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        set_mode(&t, 0o2770);
+        let root = open_dir(&t);
+        let want = Mode::from_raw_mode(0o2770);
+        let Some(res) = with_thread_umask(0o022, || {
+            create_dir_component(root.as_fd(), "target", "target", want, |parent, name| {
+                fs::renameat(parent, name, parent, "ours").unwrap();
+                fs::renameat(parent, "victim", parent, name).unwrap();
+            })
+        }) else {
+            return;
+        };
+        assert!(same_file(&res.unwrap(), &t.join("target")));
+        assert_eq!(mode_of(&t.join("target")), 0o2400, "older btime: untouched");
+        assert_eq!(mode_of(&t.join("ours")), 0o2400);
+        std::fs::remove_dir_all(&t).ok();
+    }
+
     /// Astra R2/R3 Rule 2 under a default ACL: an empty private `0700`
     /// directory (owned by our own euid) swapped in under a just-created
     /// name keeps `0700` whether or not the parent has the default ACL
@@ -982,7 +1200,8 @@ mod tests {
                 };
                 assert!(same_file(&res.unwrap(), &t.join(target)), "{victim}");
                 assert_eq!(mode_of(&t.join(target)), 0o700, "acl={with_acl} {victim}");
-                let created = if with_acl { 0o2750 } else { 0o2770 };
+                // Below the restricting ACL ours was made `0400` (`02400`).
+                let created = if with_acl { 0o2400 } else { 0o2770 };
                 assert_eq!(mode_of(&t.join(ours)), created, "acl={with_acl} {ours}");
             }
             assert_eq!(entries(&t), set(["o1", "o2", "t1", "t2"]));

@@ -31,7 +31,10 @@
 //! non-`setgid` parent, and bits masked by the parent's POSIX default ACL
 //! (which replaces the umask at creation, `acl(5)`) — are restored only by
 //! the add-only, proof-gated follow-up in `crate::resolve`
-//! (`settle_created_mode`), and only for a `Mkdir::Created` result.
+//! (`settle_created_mode`; below a restricting default ACL,
+//! `create_under_default_acl`, which creates with owner-read-only `0400` so
+//! the new inode is distinguishable from any directory swapped in), and only
+//! for a `Mkdir::Created` result.
 //!
 //! It is the only `unsafe` in the crate (`unsafe_code = "deny"` at package
 //! level, `#![forbid(unsafe_code)]` in every other module).
