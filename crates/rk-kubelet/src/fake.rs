@@ -1239,10 +1239,10 @@ struct RtState {
     hold_log_drain: HashSet<String>,
     /// Container IDs that simulate a protocol v1 runtime peer (`logs_drained = None`).
     unknown_log_drain: HashSet<String>,
-    /// Optional allow-list of non-default runtime handlers configured on this
-    /// fake runtime (`None` = accept any handler; `Some(set)` = accept only
-    /// `""` and handlers in `set`, entered via [`FakeRuntime::allow_runtime_handler`]).
-    supported_handlers: Option<BTreeSet<String>>,
+    /// Non-default runtime handlers explicitly configured on this fake runtime
+    /// (empty = fail closed on any non-default handler, matching real runtimes;
+    /// add handlers via [`FakeRuntime::allow_runtime_handler`]).
+    supported_handlers: BTreeSet<String>,
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
@@ -1368,7 +1368,7 @@ impl FakeRuntime {
                     transient_unreadable_on_remove: HashSet::new(),
                     hold_log_drain: HashSet::new(),
                     unknown_log_drain: HashSet::new(),
-                    supported_handlers: None,
+                    supported_handlers: BTreeSet::new(),
                     create_races: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                 }),
@@ -1444,13 +1444,11 @@ impl FakeRuntime {
     }
 
     /// Configures a non-default CRI runtime handler as supported by this fake
-    /// runtime (empty/default handler `""` is always supported). Calling this
-    /// switches the fake runtime into allow-list mode so unconfigured
-    /// non-default handlers are rejected with [`ErrorKind::Unsupported`].
+    /// runtime (empty/default handler `""` is always supported; any other
+    /// handler is rejected with [`ErrorKind::Unsupported`] unless allowed here).
     pub fn allow_runtime_handler(&self, handler: impl Into<String>) {
         lock(&self.inner.state)
             .supported_handlers
-            .get_or_insert_with(BTreeSet::new)
             .insert(handler.into());
     }
 
@@ -1844,10 +1842,7 @@ impl PodRuntime for FakeRuntime {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
         } else if !cfg.runtime_handler.is_empty()
-            && st
-                .supported_handlers
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&cfg.runtime_handler))
+            && !st.supported_handlers.contains(&cfg.runtime_handler)
         {
             Err(err(
                 ErrorKind::Unsupported,

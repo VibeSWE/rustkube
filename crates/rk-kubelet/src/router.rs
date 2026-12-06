@@ -916,11 +916,17 @@ mod tests {
     use super::*;
     use crate::fake::FakeRuntime;
 
+    fn alt_runtime(handler: &str) -> Arc<FakeRuntime> {
+        let rt = Arc::new(FakeRuntime::default());
+        rt.allow_runtime_handler(handler);
+        rt
+    }
+
     fn router() -> RuntimeRouter<FakeRuntime, FakeRuntime> {
         RuntimeRouter::new(Arc::new(FakeRuntime::default()))
             .with_default_handler("runc")
             .expect("runc")
-            .with_handler("cri:/run/x.sock", Arc::new(FakeRuntime::default()))
+            .with_handler("cri:/run/x.sock", alt_runtime("cri:/run/x.sock"))
             .expect("cri")
     }
 
@@ -992,7 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn rediscovers_owners_after_restart_and_fans_out_teardown() {
-        let alt = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("cri:/run/x.sock");
         let def = Arc::new(FakeRuntime::default());
         alt.create_sandbox(&sandbox("p", "cri:/run/x.sock"))
             .await
@@ -1025,7 +1031,7 @@ mod tests {
     #[tokio::test]
     async fn pod_observation_is_owner_scoped_and_survives_a_down_alternate() {
         let def = Arc::new(FakeRuntime::default());
-        let alt = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
         let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
             .with_default_handler("runc")
             .expect("runc")
@@ -1098,7 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn cold_start_never_creates_a_second_live_sandbox() {
         let def = Arc::new(FakeRuntime::default());
-        let alt = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
         alt.create_sandbox(&sandbox("p", "kata"))
             .await
             .expect("live sandbox on A");
@@ -1149,7 +1155,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_inventory_and_container_listing_never_deadlock() {
         let def = Arc::new(FakeRuntime::default());
-        let alt = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
         for i in 0..16 {
             let uid = format!("p{i}");
             let (rt, handler) = if i % 2 == 0 {
@@ -1211,7 +1217,7 @@ mod tests {
     #[tokio::test]
     async fn router_enforces_owner_and_preserves_conflicting_default_handler() {
         let def = Arc::new(FakeRuntime::default());
-        let alt = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
 
         // 1. Alternate owns a Ready legacy sandbox with `runtime_handler: None`.
         alt.create_sandbox(&sandbox("alt-legacy", "kata"))

@@ -38,6 +38,7 @@ fn running(h: &Harness, name: &str) -> bool {
 #[tokio::test(start_paused = true)]
 async fn runtime_class_handler_reaches_the_sandbox_config() {
     let h = Harness::start().await;
+    h.rt.allow_runtime_handler("cri:/run/containerd/containerd.sock");
     h.api
         .create(&runtime_class(
             "delegated",
@@ -86,6 +87,7 @@ async fn missing_runtime_class_fails_closed_then_recovers() {
     );
     assert!(!running(&h, "norc"));
 
+    h.rt.allow_runtime_handler("runc");
     h.api
         .create(&runtime_class("missing", "runc"))
         .expect("runtimeclass");
@@ -156,6 +158,8 @@ async fn runtime_owned_network_without_ip_recreates_the_sandbox() {
 #[tokio::test(start_paused = true)]
 async fn restart_adoption_rejects_a_sandbox_of_another_handler() {
     let mut h = Harness::start().await;
+    h.rt.allow_runtime_handler("h1");
+    h.rt.allow_runtime_handler("h2");
     h.api
         .create(&runtime_class("rc", "h1"))
         .expect("runtimeclass");
@@ -271,6 +275,7 @@ async fn native_pods_run_and_reconcile_while_an_alternate_runtime_is_down() {
     let api = FakeApiServer::new(Arc::clone(&clock));
     let native = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
     let alt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    alt.allow_runtime_handler("kata");
     // e.g. an optional `kata=cri:<socket>` whose socket is gone.
     alt.set_healthy(false);
     let router = RuntimeRouter::new(Arc::clone(&native))
