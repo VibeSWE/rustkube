@@ -4821,6 +4821,105 @@ def remote_report(returncode: int, stdout: str) -> dict[str, Any]:
     return report
 
 
+_LOCAL_DEFER_SIGNALS: tuple[int, ...] = tuple(
+    s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None
+)
+
+
+class _defer_local_signals:
+    """Defer Python-level SIGINT/SIGTERM/SIGHUP handling across indivisible local
+    acquisition boundaries (`subprocess.Popen`, `Thread.start()`).
+
+    Uses Python `signal.signal()` handlers (never `pthread_sigmask`), so spawned
+    child processes automatically reset caught handlers to `SIG_DFL` across
+    `exec()` and NEVER inherit blocked signals. Signals currently set to
+    `SIG_IGN` are left untouched. On exit, original handlers are always restored
+    first; if any signal arrived and no exception is already propagating, it is
+    re-delivered cleanly.
+    """
+
+    def __init__(self, signals: tuple[int, ...] = _LOCAL_DEFER_SIGNALS) -> None:
+        self._signals = signals
+        self._saved: list[tuple[int, Any]] = []
+        self._pending: list[tuple[int, Any]] = []
+        self._active = False
+
+    def _on_signal(self, signum: int, frame: Any) -> None:
+        self._pending.append((signum, frame))
+
+    def _restore(self) -> None:
+        pending_exc: BaseException | None = None
+        for sig, prev in reversed(self._saved):
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+            except BaseException as exc:
+                if pending_exc is None:
+                    pending_exc = exc
+                try:
+                    signal.signal(sig, prev)
+                except BaseException:
+                    pass
+        if pending_exc is not None:
+            raise pending_exc
+
+    def __enter__(self) -> "_defer_local_signals":
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        try:
+            for sig in self._signals:
+                cur = signal.getsignal(sig)
+                if cur is None or cur == signal.SIG_IGN:
+                    continue
+                self._saved.append((sig, cur))
+                prev = signal.signal(sig, self._on_signal)
+                self._saved[-1] = (sig, prev)
+        except BaseException:
+            try:
+                self._restore()
+            finally:
+                self._saved.clear()
+                self._pending.clear()
+            raise
+        self._active = True
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if not self._active:
+            return
+        saved_map = dict(self._saved)
+        try:
+            self._restore()
+        finally:
+            self._active = False
+            self._saved.clear()
+            pending = list(self._pending)
+            self._pending.clear()
+        if exc_type is None and pending:
+            for signum, frame in pending:
+                orig = saved_map.get(signum)
+                if callable(orig):
+                    orig(signum, frame)
+                elif signum == signal.SIGINT:
+                    signal.default_int_handler(signum, frame)
+                elif orig == signal.SIG_DFL:
+                    os.kill(os.getpid(), signum)
+
+
+def _thread_was_started(thread: threading.Thread | None, started_flag: bool) -> bool:
+    if thread is None:
+        return False
+    if started_flag or thread.is_alive() or thread.ident is not None:
+        return True
+    started_ev = getattr(thread, "_started", None)
+    return bool(
+        started_ev is not None
+        and callable(getattr(started_ev, "is_set", None))
+        and started_ev.is_set()
+    )
+
+
 def run_remote(
     args: argparse.Namespace,
     stage_base: str = DEFAULT_SSH_STAGE_BASE,
@@ -4856,12 +4955,13 @@ def run_remote(
 
     try:
         try:
-            proc = subprocess.Popen(
-                [*ssh_cmd, remote_cmd],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            with _defer_local_signals():
+                proc = subprocess.Popen(
+                    [*ssh_cmd, remote_cmd],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
         except OSError as exc:
             raise VerificationError(f"failed to invoke ssh: {exc}") from exc
 
@@ -4917,10 +5017,12 @@ def run_remote(
 
         writer = threading.Thread(target=pump_stdin, name="rk-ssh-tar-writer", daemon=True)
         err_reader = threading.Thread(target=drain_stderr, name="rk-ssh-stderr-reader", daemon=True)
-        writer.start()
-        writer_started = True
-        err_reader.start()
-        err_started = True
+        with _defer_local_signals():
+            writer.start()
+            writer_started = True
+        with _defer_local_signals():
+            err_reader.start()
+            err_started = True
 
         if ssh_proc.stdout is not None:
             try:
@@ -4950,12 +5052,8 @@ def run_remote(
                     proc.stdout.close()
                 except (OSError, ValueError):
                     pass
-            writer_active = writer is not None and (
-                writer_started or writer.is_alive() or writer.ident is not None
-            )
-            err_active = err_reader is not None and (
-                err_started or err_reader.is_alive() or err_reader.ident is not None
-            )
+            writer_active = _thread_was_started(writer, writer_started)
+            err_active = _thread_was_started(err_reader, err_started)
             if not writer_active and proc.stdin is not None:
                 try:
                     proc.stdin.close()

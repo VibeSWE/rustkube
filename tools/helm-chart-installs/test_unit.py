@@ -4794,5 +4794,350 @@ class TestR13FinalBlockers(_RemoteStageHelpers, unittest.TestCase):
             self.assertEqual(list(base_real.iterdir()), [])
 
 
+class TestR14LocalSignalAtomicity(_RemoteStageHelpers, unittest.TestCase):
+    """Fail-before regression tests for the 2 Astra R13 local-signal-boundary
+    P1 blockers in run_remote() (Popen return and Thread.start() pre-ident)."""
+
+    def test_r14_sigint_during_popen_return_still_terminates_and_reaps_child(self) -> None:
+        """P1-1: Real SIGINT (and SignalGuard SIGTERM) delivered right before
+        subprocess.Popen returns MUST still assign proc, terminate & reap the
+        real child process, close all pipes, and restore signal handlers."""
+        self.assertIs(
+            threading.current_thread(),
+            threading.main_thread(),
+            "real signal delivery test must run on the main thread",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = self._make_bin_dir(root)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            real_popen = subprocess.Popen
+
+            def _guard_sigterm(signum: int, _frame: Any) -> None:
+                raise SystemExit(128 + signum)
+
+            cases: list[tuple[str, int, type[BaseException], Any]] = [
+                ("sigint-default", signal.SIGINT, KeyboardInterrupt, None),
+                ("sigterm-callable", signal.SIGTERM, SystemExit, _guard_sigterm),
+            ]
+            for label, signum, expected_exc, custom_handler in cases:
+                with self.subTest(case=label):
+                    orig_int = signal.getsignal(signal.SIGINT)
+                    orig_term = signal.getsignal(signal.SIGTERM)
+                    spawned: list[subprocess.Popen[bytes]] = []
+                    if custom_handler is not None:
+                        signal.signal(signum, custom_handler)
+                    expected_after = signal.getsignal(signum)
+
+                    def wrapping_popen(argv: list[str], **kw: Any) -> subprocess.Popen[bytes]:
+                        p = real_popen(
+                            [sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"],
+                            **kw,
+                        )
+                        spawned.append(p)
+                        # Deliver the real OS signal right before returning the
+                        # live Popen handle (before `proc = ...` binds it).
+                        os.kill(os.getpid(), signum)
+                        return p
+
+                    try:
+                        with (
+                            mock.patch.object(subprocess, "Popen", side_effect=wrapping_popen),
+                            mock.patch.object(sys, "stderr", io.StringIO()),
+                        ):
+                            with self.assertRaises(expected_exc) as ctx:
+                                mod.run_remote(args, upload_kbps=0)
+                        if expected_exc is SystemExit:
+                            self.assertEqual(ctx.exception.code, 128 + signum)
+
+                        self.assertEqual(len(spawned), 1, f"{label}: expected exactly one spawned child")
+                        child = spawned[0]
+                        self.assertIsNotNone(
+                            child.poll(),
+                            f"{label}: child pid {child.pid} survived signal during Popen return",
+                        )
+                        with self.assertRaises(
+                            ProcessLookupError,
+                            msg=f"{label}: child pid {child.pid} was not reaped after signal during Popen return",
+                        ):
+                            os.kill(child.pid, 0)
+                        self.assertIsNotNone(child.stdin)
+                        self.assertIsNotNone(child.stdout)
+                        self.assertIsNotNone(child.stderr)
+                        if child.stdin is not None:
+                            self.assertTrue(child.stdin.closed, f"{label}: proc.stdin must be closed")
+                        if child.stdout is not None:
+                            self.assertTrue(child.stdout.closed, f"{label}: proc.stdout must be closed")
+                        if child.stderr is not None:
+                            self.assertTrue(child.stderr.closed, f"{label}: proc.stderr must be closed")
+                        self.assertEqual(
+                            signal.getsignal(signum),
+                            expected_after,
+                            f"{label}: original signal handler must be restored",
+                        )
+                    finally:
+                        signal.signal(signal.SIGINT, orig_int)
+                        signal.signal(signal.SIGTERM, orig_term)
+                        for p in spawned:
+                            if p.poll() is None:
+                                p.kill()
+                                p.wait(timeout=2.0)
+                            for st in (p.stdin, p.stdout, p.stderr):
+                                if st is not None and not st.closed:
+                                    try:
+                                        st.close()
+                                    except (OSError, ValueError):
+                                        pass
+
+    def test_r14_sigint_during_thread_start_pre_ident_still_joins_worker_before_closing_pipe(self) -> None:
+        """P1-2: Real SIGINT delivered during Thread.start() AFTER the native OS
+        thread has launched but BEFORE ident/_started is published MUST defer
+        until start() completes so cleanup joins the live worker (both
+        err_reader and writer) before closing pipes — zero ValueError on closed
+        files and SSH cleanly terminated & reaped."""
+        self.assertIs(
+            threading.current_thread(),
+            threading.main_thread(),
+            "real signal delivery test must run on the main thread",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = self._make_bin_dir(root)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            real_popen = subprocess.Popen
+            real_start = threading.Thread.start
+
+            for target_name in ("rk-ssh-stderr-reader", "rk-ssh-tar-writer"):
+                with self.subTest(worker=target_name):
+                    orig_int = signal.getsignal(signal.SIGINT)
+                    orig_term = signal.getsignal(signal.SIGTERM)
+                    orig_excepthook = threading.excepthook
+                    spawned: list[subprocess.Popen[Any]] = []
+                    timers: list[threading.Timer] = []
+                    thread_exceptions: list[threading.ExceptHookArgs] = []
+                    stdin_close_threads: list[str] = []
+                    stderr_close_threads: list[str] = []
+                    threads_seen: dict[str, threading.Thread] = {}
+                    os_thread_booting = threading.Event()
+                    allow_publish = threading.Event()
+                    worker_published_ident = threading.Event()
+                    worker_exited = threading.Event()
+
+                    class TrackingPipe:
+                        def __init__(self, real_pipe: Any, log_list: list[str]) -> None:
+                            self._real = real_pipe
+                            self._log = log_list
+
+                        @property
+                        def closed(self) -> bool:
+                            return bool(self._real.closed)
+
+                        def read(self, n: int = -1) -> bytes:
+                            return bytes(self._real.read(n))
+
+                        def write(self, data: bytes) -> int:
+                            return int(self._real.write(data))
+
+                        def flush(self) -> None:
+                            self._real.flush()
+
+                        def close(self) -> None:
+                            self._log.append(threading.current_thread().name)
+                            self._real.close()
+
+                    def capture_excepthook(hook_args: threading.ExceptHookArgs) -> None:
+                        thread_exceptions.append(hook_args)
+
+                    def wrapping_popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                        p = real_popen(
+                            [sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"],
+                            **kw,
+                        )
+                        p.stdin = TrackingPipe(p.stdin, stdin_close_threads)  # type: ignore[assignment]
+                        p.stderr = TrackingPipe(p.stderr, stderr_close_threads)  # type: ignore[assignment]
+                        spawned.append(p)
+                        return p
+
+                    def wrapped_start(self_t: threading.Thread) -> None:
+                        threads_seen[self_t.name] = self_t
+                        if self_t.name != target_name:
+                            real_start(self_t)
+                            return
+
+                        orig_set_ident = self_t._set_ident  # type: ignore[attr-defined]
+                        orig_wait = self_t._started.wait  # type: ignore[attr-defined]
+                        orig_run = self_t.run
+
+                        def gated_set_ident() -> None:
+                            os_thread_booting.set()
+                            allow_publish.wait(timeout=3.0)
+                            orig_set_ident()
+                            worker_published_ident.set()
+
+                        def tracked_run() -> None:
+                            try:
+                                orig_run()
+                            finally:
+                                worker_exited.set()
+
+                        def interrupting_wait(timeout: float | None = None) -> bool:
+                            # Wait until the real native OS thread has entered
+                            # _bootstrap_inner() but has NOT yet published ident
+                            # or set _started.
+                            self.assertTrue(
+                                os_thread_booting.wait(timeout=3.0),
+                                f"{target_name}: native OS thread did not begin bootstrapping",
+                            )
+                            self.assertIsNone(self_t.ident, f"{target_name}: expected pre-ident state")
+                            self.assertFalse(
+                                self_t._started.is_set(),  # type: ignore[attr-defined]
+                                f"{target_name}: expected _started unset before SIGINT",
+                            )
+                            self.assertFalse(self_t.is_alive(), f"{target_name}: expected is_alive()==False pre-ident")
+                            timer = threading.Timer(0.05, allow_publish.set)
+                            timer.start()
+                            timers.append(timer)
+                            os.kill(os.getpid(), signal.SIGINT)
+                            return bool(orig_wait(timeout))
+
+                        self_t._set_ident = gated_set_ident  # type: ignore[attr-defined]
+                        self_t.run = tracked_run  # type: ignore[method-assign]
+                        self_t._started.wait = interrupting_wait  # type: ignore[attr-defined]
+                        real_start(self_t)
+
+                    def slow_stream(fileobj: Any, _bdir: pathlib.Path | None = None) -> None:
+                        fileobj.write(b"Z" * (128 * 1024))
+
+                    threading.excepthook = capture_excepthook
+                    try:
+                        with (
+                            mock.patch.object(subprocess, "Popen", side_effect=wrapping_popen),
+                            mock.patch.object(threading.Thread, "start", wrapped_start),
+                            mock.patch.object(mod, "stream_stage_tar", side_effect=slow_stream),
+                            mock.patch.object(sys, "stderr", io.StringIO()),
+                        ):
+                            with self.assertRaises(KeyboardInterrupt):
+                                mod.run_remote(args, upload_kbps=16)
+
+                        # Snapshot worker state IMMEDIATELY after run_remote()
+                        # unwinds — before any delayed timer could finish!
+                        published_at_exit = worker_published_ident.is_set()
+                        exited_at_exit = worker_exited.is_set()
+                        target_t = threads_seen.get(target_name)
+                        self.assertIsNotNone(target_t)
+                        alive_at_exit = target_t.is_alive() if target_t is not None else True
+
+                        # Let any leaked thread (under mutation) finish so its
+                        # ValueError: read of closed file is captured cleanly.
+                        allow_publish.set()
+                        worker_exited.wait(timeout=2.0)
+
+                        self.assertEqual(
+                            thread_exceptions,
+                            [],
+                            f"{target_name}: worker thread crashed with uncaught exception(s): "
+                            + ", ".join(repr(e.exc_value) for e in thread_exceptions),
+                        )
+                        self.assertTrue(
+                            published_at_exit,
+                            f"{target_name}: Thread.start() must complete publishing ident before SIGINT unwinds",
+                        )
+                        self.assertTrue(
+                            exited_at_exit,
+                            f"{target_name}: run_remote() exited before joining live worker thread",
+                        )
+                        self.assertFalse(
+                            alive_at_exit,
+                            f"{target_name}: worker thread was still alive after run_remote() unwound",
+                        )
+                        self.assertEqual(len(spawned), 1)
+                        child = spawned[0]
+                        self.assertIsNotNone(child.poll(), f"{target_name}: SSH child must be terminated & reaped")
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(child.pid, 0)
+                        self.assertTrue(child.stdin.closed, f"{target_name}: proc.stdin must be closed")
+                        self.assertTrue(child.stdout.closed, f"{target_name}: proc.stdout must be closed")
+                        self.assertTrue(child.stderr.closed, f"{target_name}: proc.stderr must be closed")
+                        self.assertEqual(
+                            stdin_close_threads,
+                            ["rk-ssh-tar-writer"],
+                            f"{target_name}: writer thread must exclusively close proc.stdin (got {stdin_close_threads})",
+                        )
+                        if target_name == "rk-ssh-stderr-reader":
+                            self.assertTrue(
+                                bool(stderr_close_threads) and stderr_close_threads[0] == "rk-ssh-stderr-reader",
+                                f"err_reader must close proc.stderr before main thread touches it (got {stderr_close_threads})",
+                            )
+                        self.assertEqual(signal.getsignal(signal.SIGINT), orig_int)
+                        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_term)
+                    finally:
+                        allow_publish.set()
+                        for tm in timers:
+                            tm.cancel()
+                        worker_exited.wait(timeout=2.0)
+                        threading.excepthook = orig_excepthook
+                        signal.signal(signal.SIGINT, orig_int)
+                        signal.signal(signal.SIGTERM, orig_term)
+                        for p in spawned:
+                            if p.poll() is None:
+                                p.kill()
+                                p.wait(timeout=2.0)
+                            for st in (p.stdin, p.stdout, p.stderr):
+                                if st is not None and not st.closed:
+                                    try:
+                                        st.close()
+                                    except (OSError, ValueError):
+                                        pass
+
+    def test_r14_defer_local_signals_preserves_sig_ign_child_sigmask_and_started_fallback(self) -> None:
+        """Verify _defer_local_signals() leaves SIG_IGN untouched, never
+        blocks SIGINT/SIGTERM in spawned children (exec resets caught handlers
+        to SIG_DFL), and _thread_was_started() honors _started.is_set()."""
+        orig_term = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with mod._defer_local_signals():
+                self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+                # Spawn a child while SIGINT is deferred and verify neither
+                # SIGINT nor SIGTERM is blocked in the child's OS signal mask.
+                probe = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        "-c",
+                        "import json, signal; "
+                        "m = signal.pthread_sigmask(signal.SIG_BLOCK, set()); "
+                        "print(json.dumps(sorted(int(s) for s in m)))",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=True,
+                )
+                blocked = set(json.loads(probe.stdout))
+                self.assertNotIn(int(signal.SIGINT), blocked)
+                self.assertNotIn(int(signal.SIGTERM), blocked)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGTERM, orig_term)
+
+        # Defense-in-depth fallback: _started.is_set() alone marks thread active.
+        class _FakeThread:
+            ident = None
+
+            def __init__(self, started: bool) -> None:
+                self._started = threading.Event()
+                if started:
+                    self._started.set()
+
+            def is_alive(self) -> bool:
+                return False
+
+        self.assertFalse(mod._thread_was_started(_FakeThread(False), False))  # type: ignore[arg-type]
+        self.assertTrue(mod._thread_was_started(_FakeThread(True), False))  # type: ignore[arg-type]
+        self.assertFalse(mod._thread_was_started(None, True))
+
+
 if __name__ == "__main__":
     unittest.main()
