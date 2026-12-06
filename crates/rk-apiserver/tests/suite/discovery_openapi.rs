@@ -1736,10 +1736,17 @@ fn builtin_schemas_carry_upstream_required_descriptions_defaults() {
     ] {
         let p = &doc["io.k8s.api.core.v1.ContainerPort"]["properties"]["protocol"];
         assert_eq!(p["default"], "TCP", "{what}");
+        // A live 1.37 server (OpenAPIEnums on) appends the `+enum` values.
         assert_eq!(
-            p["description"], "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".",
+            p["description"],
+            "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".\n\n\
+             Possible enum values:\n \
+             - `\"SCTP\"` is the SCTP protocol.\n \
+             - `\"TCP\"` is the TCP protocol.\n \
+             - `\"UDP\"` is the UDP protocol.",
             "{what}"
         );
+        assert_eq!(p["enum"], json!(["SCTP", "TCP", "UDP"]), "{what}");
         assert!(
             doc["io.k8s.api.core.v1.Pod"]["description"]
                 .as_str()

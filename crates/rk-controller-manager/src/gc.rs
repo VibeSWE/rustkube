@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
+use rk_api_core::ObjectReference;
 use rk_api_meta::{DeleteOptions, ObjectMeta, OwnerReference, Preconditions, write_json_string};
 use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
@@ -339,6 +340,47 @@ pub struct DependencyGraph {
     /// observer currently see at these coordinates" without scanning the
     /// whole graph (UID-less deletions, same-coordinates UID replacement).
     by_coords: HashMap<String, BTreeSet<Arc<str>>>,
+    /// `OwnerRefInvalidNamespace` reports not yet emitted as Events
+    /// ([`Self::take_invalid_namespace_refs`]).
+    invalid_namespace: Vec<InvalidNamespaceRef>,
+}
+
+/// One upstream `reportInvalidNamespaceOwnerRef`
+/// (pkg/controller/garbagecollector/graph_builder.go:505-535): a dependent
+/// referencing an OBSERVED namespaced owner from another namespace (or from
+/// cluster scope).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvalidNamespaceRef {
+    /// The dependent (`Event.involvedObject`, no `resourceVersion`).
+    pub involved: ObjectReference,
+    /// `ownerRef [<apiVersion>/<kind>, namespace: <dependent ns>, name:
+    /// <name>, uid: <uid>] does not exist in namespace "<dependent ns>"`.
+    pub message: String,
+}
+
+impl InvalidNamespaceRef {
+    /// Upstream builds the report from the dependent's FIRST owner reference
+    /// with the invalid owner's UID; no such reference, no report.
+    fn of(dep: &GcNode, owner_uid: &str) -> Option<Self> {
+        let r = dep.owners.iter().find(|r| r.uid == owner_uid)?;
+        // graph.go:36 `objectReference.String()`, with the dependent's
+        // namespace (graph_builder.go:526-532).
+        let message = format!(
+            "ownerRef [{}/{}, namespace: {}, name: {}, uid: {}] does not exist in namespace {:?}",
+            r.api_version, r.kind, dep.namespace, r.name, r.uid, dep.namespace
+        );
+        Some(Self {
+            involved: ObjectReference {
+                kind: dep.kind.clone(),
+                api_version: dep.api_version.clone(),
+                namespace: dep.namespace.clone(),
+                name: dep.name.clone(),
+                uid: dep.uid.to_string(),
+                ..ObjectReference::default()
+            },
+            message,
+        })
+    }
 }
 
 impl DependencyGraph {
@@ -358,6 +400,11 @@ impl DependencyGraph {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Drains the pending `OwnerRefInvalidNamespace` reports.
+    pub fn take_invalid_namespace_refs(&mut self) -> Vec<InvalidNamespaceRef> {
+        core::mem::take(&mut self.invalid_namespace)
     }
 
     /// Clones the node for `uid`.
@@ -393,10 +440,13 @@ impl DependencyGraph {
             match self.nodes.get_mut(owner.uid.as_str()) {
                 Some(o) => {
                     let coords_match = ref_matches_node(owner, o);
-                    if o.observed
-                        && ((!o.namespace.is_empty() && o.namespace != dep.namespace)
-                            || !coords_match)
-                    {
+                    let wrong_ns = !o.namespace.is_empty() && o.namespace != dep.namespace;
+                    if o.observed && (wrong_ns || !coords_match) {
+                        if wrong_ns {
+                            // graph_builder.go:472-478: definitely wrong.
+                            self.invalid_namespace
+                                .extend(InvalidNamespaceRef::of(dep, &owner.uid));
+                        }
                         verify = true;
                         continue;
                     }
@@ -541,6 +591,7 @@ impl DependencyGraph {
         kind: &str,
         dependents: &mut BTreeSet<Arc<str>>,
         out: &mut Vec<GcKey>,
+        reports: &mut Vec<InvalidNamespaceRef>,
     ) {
         let real = GcNode {
             api_version: api_version.to_owned(),
@@ -564,9 +615,11 @@ impl DependencyGraph {
                     mismatching = true;
                 }
             }
-            if (!meta.namespace.is_empty() && dn.namespace != meta.namespace)
-                || (referenced && !matching)
-            {
+            if !meta.namespace.is_empty() && dn.namespace != meta.namespace {
+                // graph_builder.go:737-746 ("bad child -> good parent").
+                reports.extend(InvalidNamespaceRef::of(dn, &meta.uid));
+                invalid.push(Arc::clone(d));
+            } else if referenced && !matching {
                 invalid.push(Arc::clone(d));
             } else if mismatching {
                 verify.push(Arc::clone(d));
@@ -627,7 +680,16 @@ impl DependencyGraph {
             .map(|p| p.dependents.clone())
             .unwrap_or_default();
         if prev.as_ref().is_some_and(|p| !p.observed) {
-            self.reconcile_virtual_dependents(meta, api_version, kind, &mut dependents, &mut out);
+            let mut reports = Vec::new();
+            self.reconcile_virtual_dependents(
+                meta,
+                api_version,
+                kind,
+                &mut dependents,
+                &mut out,
+                &mut reports,
+            );
+            self.invalid_namespace.extend(reports);
         }
         let node = GcNode {
             uid: Arc::clone(&uid),
@@ -4074,6 +4136,20 @@ where
         key: GcKey,
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
+        // Every report enqueues its dependent, so draining here emits each
+        // one promptly (upstream records it inline in the graph builder).
+        for r in self
+            .state
+            .with_graph(DependencyGraph::take_invalid_namespace_refs)
+        {
+            self.ctx.emit_event(
+                "garbage-collector-controller",
+                r.involved,
+                "Warning",
+                "OwnerRefInvalidNamespace",
+                r.message,
+            );
+        }
         if !self.state.monitors_synced() {
             self.state.reconcile_typed_gates();
         }
@@ -4200,6 +4276,74 @@ mod tests {
                 .collect(),
             ..ObjectMeta::default()
         }
+    }
+
+    /// CD6: upstream `reportInvalidNamespaceOwnerRef` (graph_builder.go:478
+    /// "good parent -> bad child" and :746 "bad child -> good parent"):
+    /// a dependent referencing an OBSERVED namespaced owner from another
+    /// namespace, or from cluster scope, yields exactly one Warning
+    /// `OwnerRefInvalidNamespace` report on the dependent.
+    #[test]
+    fn invalid_namespace_owner_refs_are_reported() {
+        let in_ns = |m: ObjectMeta, ns: &str| ObjectMeta {
+            namespace: ns.to_owned(),
+            ..m
+        };
+        let want = |ns: &str| InvalidNamespaceRef {
+            involved: ObjectReference {
+                kind: "ConfigMap".to_owned(),
+                api_version: "v1".to_owned(),
+                namespace: ns.to_owned(),
+                name: "d-x".to_owned(),
+                uid: "d-x".to_owned(),
+                ..ObjectReference::default()
+            },
+            message: format!(
+                "ownerRef [v1/ConfigMap, namespace: {ns}, name: o-x, uid: o-x] does not exist in namespace {ns:?}"
+            ),
+        };
+        // Owner first, then a cross-namespace / cluster-scoped dependent.
+        for ns in ["cd-gc2", ""] {
+            let mut g = DependencyGraph::new();
+            g.observe(&in_ns(meta("o-x", &[]), "cd-gc"), None, "v1", "ConfigMap");
+            let keys = g.observe(
+                &in_ns(meta("d-x", &[("o-x", false)]), ns),
+                None,
+                "v1",
+                "ConfigMap",
+            );
+            assert!(keys.contains(&GcKey::Delete(Arc::from("d-x"))), "{keys:?}");
+            assert_eq!(g.take_invalid_namespace_refs(), vec![want(ns)], "{ns:?}");
+            assert!(g.take_invalid_namespace_refs().is_empty(), "drained");
+        }
+        // Dependent first (virtual owner), then the owner is observed.
+        let mut g = DependencyGraph::new();
+        g.observe(
+            &in_ns(meta("d-x", &[("o-x", false)]), "cd-gc2"),
+            None,
+            "v1",
+            "ConfigMap",
+        );
+        assert!(g.take_invalid_namespace_refs().is_empty());
+        g.observe(&in_ns(meta("o-x", &[]), "cd-gc"), None, "v1", "ConfigMap");
+        assert_eq!(g.take_invalid_namespace_refs(), vec![want("cd-gc2")]);
+        // Same namespace, or a cluster-scoped owner: valid, no report.
+        let mut g = DependencyGraph::new();
+        g.observe(&in_ns(meta("o-x", &[]), "cd-gc"), None, "v1", "ConfigMap");
+        g.observe(
+            &in_ns(meta("d-x", &[("o-x", false)]), "cd-gc"),
+            None,
+            "v1",
+            "ConfigMap",
+        );
+        g.observe(&in_ns(meta("o-c", &[]), ""), None, "v1", "ConfigMap");
+        g.observe(
+            &in_ns(meta("d-c", &[("o-c", false)]), "any"),
+            None,
+            "v1",
+            "ConfigMap",
+        );
+        assert!(g.take_invalid_namespace_refs().is_empty());
     }
 
     #[test]

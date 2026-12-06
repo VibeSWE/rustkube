@@ -109,11 +109,14 @@ fn validate_protocol(protocol: &str, path: &FieldPath) -> ErrorList {
 }
 
 /// `ValidateNonSpecialIP` / `ValidateEndpointIP`: a valid IP outside the
-/// unspecified, loopback and link-local (unicast / multicast) ranges.
+/// unspecified, loopback and link-local (unicast / multicast) ranges
+/// (parsed with `netutils.ParseIPSloppy`, so leading-zero IPv4 octets are
+/// left to [`is_valid_ip_for_legacy_field`]; pkg/apis/core/validation/
+/// validation.go:8748-8768).
 #[must_use]
 pub fn validate_non_special_ip(ip: &str, path: &FieldPath) -> ErrorList {
     use std::net::IpAddr;
-    let Ok(addr) = ip.parse::<IpAddr>() else {
+    let Some(addr) = parse_ip_sloppy(ip) else {
         return FieldError::invalid(path, ip, "must be a valid IP address").into();
     };
     let first6 = |a: std::net::Ipv6Addr| a.segments().first().copied().unwrap_or_default();

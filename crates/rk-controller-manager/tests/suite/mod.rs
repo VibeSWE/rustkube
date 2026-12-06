@@ -966,7 +966,7 @@ async fn namespace_deletion_removes_content_then_finalizes() {
         let cond = |t: &str| ns.status.conditions.iter().find(|c| c.type_ == t).cloned();
         server.list::<Pod>(Some("doomed")).is_empty()
             && server.get::<ConfigMap>("doomed", "cfg").is_none()
-            && cond("NamespaceContentRemaining").is_some_and(|c| c.status == "True" && c.message.contains("configmaps has 1 resource instances"))
+            && cond("NamespaceContentRemaining").is_some_and(|c| c.status == "True" && c.message == "Some resources are remaining: configmaps. has 1 resource instances")
             && cond("NamespaceFinalizersRemaining").is_some_and(|c| {
                 c.status == "True" && c.message == "Some content in the namespace has finalizers remaining: example.com/hold in 1 resource instances"
             })

@@ -555,13 +555,6 @@ fn decode_patched_kind<K: ApiKind>(
     )
 }
 
-fn query_verbose(target: &str) -> bool {
-    target.split_once('?').is_some_and(|(_, q)| {
-        q.split('&')
-            .any(|kv| kv == "verbose" || kv.starts_with("verbose="))
-    })
-}
-
 pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
     ListParams {
         label_selector: q.label_selector.to_owned(),
@@ -1429,7 +1422,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.non_resource(info, req)
+                Box::pin(self.non_resource(info, req)).await
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -1475,7 +1468,11 @@ where
         )
     }
 
-    fn non_resource(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
+    async fn non_resource(
+        &self,
+        info: &RequestInfo<'_>,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
@@ -1505,14 +1502,72 @@ where
                 let issuer = self.token_issuer.as_deref();
                 return crate::oidc::serve(issuer, info.non_resource, req.method, req.accept);
             }
+            // component-base metrics/prometheus/slis/routes.go:42 (any
+            // method; non-resource RBAC on the path like every route).
+            NonResourcePath::Metrics if info.path == "/metrics/slis" => {
+                let mut r = RestResponse {
+                    code: 200,
+                    content_type: "text/plain; version=0.0.4; charset=utf-8; escaping=underscores",
+                    body: discovery::health_slis().into_bytes(),
+                    headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+                    ..RestResponse::default()
+                };
+                if let Some(t) = discovery::process_start_unix() {
+                    r.headers.push(("Process-Start-Time-Unix", t.to_string()));
+                }
+                return Ok(RestReply::Response(r));
+            }
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),
             NonResourcePath::Readyz => (Health::Readyz, "/readyz"),
             _ => return Err(ApiError::route_not_found()),
         };
         let sub = info.path.strip_prefix(root).unwrap_or("").trim_matches('/');
-        let (code, body) = discovery::health(kind, sub, query_verbose(req.target), self.is_ready());
-        Ok(text(code, body, "text/plain; charset=utf-8"))
+        let query = req.target.split_once('?').map_or("", |(_, q)| q);
+        let readiness = self.readiness();
+        let mut state = discovery::HealthState {
+            storage: None,
+            starting: readiness.state() == crate::Readiness::NOT_READY,
+            shutting_down: readiness.is_shutting_down(),
+        };
+        if discovery::health_uses_storage(kind, sub, query) {
+            state.storage = self.storage_health().await.err();
+        }
+        let h = discovery::health(kind, sub, query, &state);
+        let mut r = RestResponse {
+            code: h.code,
+            content_type: "text/plain; charset=utf-8",
+            body: h.body.into_bytes(),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        };
+        if h.nosniff {
+            r.headers
+                .push(("X-Content-Type-Options", "nosniff".to_owned()));
+        }
+        Ok(RestReply::Response(r))
+    }
+
+    /// The `etcd` / `etcd-readiness` probe: a linearizable `ReadIndex`
+    /// round trip through the store (Raft quorum in a replicated
+    /// deployment) bounded by upstream's 2 s
+    /// `--etcd-healthcheck-timeout` / `--etcd-readycheck-timeout`
+    /// (staging/src/k8s.io/apiserver/pkg/storage/storagebackend/config.go:41-42;
+    /// the probe itself is factory/etcd3.go:153 `newETCD3Check`). Outside
+    /// a Tokio runtime (embedded executors, DST) there is no timer, so the
+    /// probe is awaited unbounded there.
+    async fn storage_health(&self) -> Result<(), String> {
+        let probe = self.store().read_index();
+        let res = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::time::timeout(std::time::Duration::from_secs(2), probe).await
+        } else {
+            Ok(probe.await)
+        };
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("context deadline exceeded".to_owned()),
+        }
     }
 
     /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over

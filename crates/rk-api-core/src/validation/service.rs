@@ -5,9 +5,9 @@ use std::net::IpAddr;
 
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain, is_valid_cidr,
-    is_valid_ip, is_valid_ip_for_legacy_field, is_valid_port_num, name_is_dns_label,
-    parse_ip_sloppy, validate_dns1123_label, validate_dns1123_subdomain, validate_labels,
-    validate_object_meta, validate_object_meta_update, validate_qualified_name,
+    is_valid_ip_for_legacy_field, is_valid_port_num, name_is_dns_label, parse_ip_sloppy,
+    validate_dns1123_label, validate_dns1123_subdomain, validate_labels, validate_object_meta,
+    validate_object_meta_update, validate_qualified_name,
 };
 
 use super::{validate_non_special_ip, validate_port_num_or_name, validate_protocol};
@@ -62,11 +62,12 @@ fn go_quote(s: &str) -> String {
     format!("{s:?}")
 }
 
-/// `%#v` of the `core.ServicePort{Protocol, Port}` duplicate key.
+/// JSON rendering (as `field.Duplicate` prints a struct) of the
+/// `core.ServicePort{Protocol, Port}` duplicate key.
 fn port_key_go_syntax(protocol: &str, port: i32) -> BadValue {
     BadValue::GoSyntax(format!(
-        "core.ServicePort{{Name:\"\", Protocol:{}, AppProtocol:(*string)(nil), Port:{port}, \
-         TargetPort:intstr.IntOrString{{Type:0, IntVal:0, StrVal:\"\"}}, NodePort:0}}",
+        "{{\"Name\":\"\",\"Protocol\":{},\"AppProtocol\":null,\"Port\":{port},\
+         \"TargetPort\":0,\"NodePort\":0}}",
         go_quote(protocol)
     ))
 }
@@ -249,13 +250,6 @@ fn validate_ip_families(spec: &ServiceSpec) -> ErrorList {
             errs.push(FieldError::duplicate(&fp.index(i), f));
         }
     }
-    if spec.ip_families.len() > 2 {
-        errs.push(FieldError::invalid(
-            &fp,
-            ip_list(&spec.ip_families),
-            "may only hold up to 2 values",
-        ));
-    }
     if let Some(p) = spec.ip_family_policy.as_deref() {
         const POLICIES: [&str; 3] = ["PreferDualStack", "RequireDualStack", "SingleStack"];
         if !POLICIES.contains(&p) {
@@ -285,10 +279,10 @@ fn validate_cluster_ip_values(spec: &ServiceSpec, path: &FieldPath, errs: &mut E
             }
             continue;
         }
-        let msgs = is_valid_ip(ip);
-        if !msgs.is_empty() {
+        let ip_errs = is_valid_ip_for_legacy_field(&path.index(i), ip, &[]);
+        if !ip_errs.is_empty() {
             bad = true;
-            errs.append(invalid_each(&path.index(i), ip, msgs));
+            errs.append(ip_errs);
         }
     }
     if spec.cluster_ips.len() > 2 {
@@ -357,11 +351,11 @@ fn validate_external_ips(spec: &ServiceSpec) -> ErrorList {
     let mut errs = ErrorList::new();
     for (i, ip) in spec.external_ips.iter().enumerate() {
         let ip_path = path.index(i);
-        let msgs = is_valid_ip(ip);
-        if msgs.is_empty() {
+        let ip_errs = is_valid_ip_for_legacy_field(&ip_path, ip, &[]);
+        if ip_errs.is_empty() {
             errs.append(validate_non_special_ip(ip, &ip_path));
         } else {
-            errs.append(invalid_each(&ip_path, ip, msgs));
+            errs.append(ip_errs);
         }
     }
     errs
@@ -556,7 +550,7 @@ fn validate_internal_traffic(spec: &ServiceSpec) -> ErrorList {
         _ => {}
     }
     if let Some(td) = spec.traffic_distribution.as_deref() {
-        const TD: [&str; 3] = ["PreferClose", "PreferSameNode", "PreferSameZone"];
+        const TD: [&str; 3] = ["PreferClose", "PreferSameZone", "PreferSameNode"];
         if !TD.contains(&td) {
             errs.push(FieldError::not_supported(
                 &sp.child("trafficDistribution"),
