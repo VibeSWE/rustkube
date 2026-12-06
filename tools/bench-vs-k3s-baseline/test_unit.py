@@ -202,6 +202,21 @@ def rk_nodes(**kw: Any) -> List[Dict[str, Any]]:
     return [rk_node(n, **kw) for n in NODE_NAMES]
 
 
+def rk_cluster_per_pod(rt_pp: float) -> Dict[str, Any]:
+    """Merged candidate whose every node reports the paired per-pod runtime share `rt_pp` (median of its own
+    per-interval runtime PSS / pod-count ratios), independent of its final runtime PSS and pod count."""
+    nodes = rk_nodes()
+    for node in nodes:
+        node["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+    return merged(nodes)
+
+
+def rk_shim_cluster(shim_each: int) -> Dict[str, Any]:
+    """Merged candidate with ONE real per-pod shim (shim_each bytes) per node: per-node paired shim share
+    shim_each / 23 pods on top of the ~89 KiB runtime share."""
+    return merged([rk_node(n, shim_count=1, shim_pss_each=shim_each) for n in NODE_NAMES])
+
+
 def merged_allow_dups(hosts: Tuple[str, ...]) -> Dict[str, Any]:
     """Harness merge with its duplicate/empty-identity guard switched off (forged-cluster fixture)."""
     return measure.merge_node_reports([rk_node(h) for h in hosts], allow_duplicate_nodes=True, allow_skips=False)
@@ -352,12 +367,20 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
             ("latency", "api", "writes", "count"), 0)), "FAIL", ("bench_api_write_p95_normal", "FAIL")),
         ("api_unavailable", lambda m: c(m, k3s_cluster(), _cand_with(
             ("latency", "api", "available"), False)), "FAIL", ("bench_api_write_p95_normal", "FAIL")),
-        ("per_pod_exactly_1mib", lambda m: c(m, k3s_cluster(), _cand_with(
-            ("shim_accounting", "per_pod_runtime_amortized_pss_bytes"), float(MIB))), "FAIL",
+        ("per_pod_exactly_1mib", lambda m: c(m, k3s_cluster(), rk_cluster_per_pod(float(MIB))), "FAIL",
          ("bench_per_pod_overhead", "FAIL")),
-        ("per_pod_just_under", lambda m: c(m, k3s_cluster(), _cand_with(
-            ("shim_accounting", "per_pod_runtime_amortized_pss_bytes"), float(MIB) - 1.0)), "PASS",
+        ("per_pod_just_under", lambda m: c(m, k3s_cluster(), rk_cluster_per_pod(float(MIB) - 1.0)), "PASS",
          ("bench_per_pod_overhead", "PASS")),
+        # a merged scalar that contradicts the per-node paired ratios is never trusted (Astra R5 P1-1)
+        ("per_pod_merged_scalar_contradicts_nodes", lambda m: c(m, k3s_cluster(), _cand_with(
+            ("shim_accounting", "per_pod_runtime_amortized_pss_bytes"), float(MIB) - 1.0)), "FAIL",
+         ("bench_per_pod_overhead", "FAIL")),
+        # the shim share counts on single-node captures and on the merged worst node alike
+        ("per_pod_single_node_shim_counts", lambda m: c(m, k3s_cluster(), set_path(rk_node(NODE_NAMES[0]), (
+            "summary", "shim_accounting", "per_pod_shim_pss_bytes"), float(MIB))), "FAIL",
+         ("bench_per_pod_overhead", "FAIL")),
+        ("per_pod_merged_worst_node_shim_counts", lambda m: c(m, k3s_cluster(), rk_shim_cluster(22 * MIB)),
+         "FAIL", ("bench_per_pod_overhead", "FAIL")),
         ("per_pod_zero_pods", lambda m: c(m, k3s_cluster(), _cand_with(
             ("shim_accounting", "pod_count"), 0)), "FAIL", ("bench_per_pod_overhead", "FAIL")),
         ("per_pod_shim_counts", lambda m: c(m, k3s_cluster(), _cand_with(
@@ -470,7 +493,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
-    ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios()
+    ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios() + astra_r5_scenarios()
 
 
 # ---------------------------------------------------------------------------
@@ -635,9 +658,10 @@ def astra_r2_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
             1, "per_pod_runtime_amortized_pss_bytes", None)), "FAIL", None),
         ("r2_p1_2_bool_pod_count", lambda m: n(m, r2_shim(1, "pod_count", True)), "FAIL", None),
         ("r2_p1_2_fractional_pod_count", lambda m: n(m, r2_shim(1, "pod_count", 22.5)), "FAIL", None),
-        ("r2_p1_2_zero_pod_peer_allowed", lambda m: n(m, r2_shim(2, "per_pod_runtime_amortized_pss_bytes", None,
-                                                                 r2_shim(2, "pod_count", 0))), "PASS",
-         (pp, "PASS")),
+        # (R2 allowed a 0-pod peer by amortizing its runtime PSS over OTHER nodes' pods; since R5 P1-1 that
+        # unpaired division is gone and a node without its own paired ratio fails the per-pod gate closed.)
+        ("r2_p1_2_zero_pod_peer_fails_closed", lambda m: n(m, r2_shim(
+            2, "per_pod_runtime_amortized_pss_bytes", None, r2_shim(2, "pod_count", 0))), "FAIL", (pp, "FAIL")),
         # --- P1-3: core PSS present, > 0 and equal to its included roles on EVERY node ---
         ("r2_p1_3_control_108mib_fails", lambda m: n(m, r2_core_nodes()), "FAIL", (pss, "FAIL")),
         ("r2_p1_3_peer_core_pss_zero", lambda m: n(m, r2_core_nodes(excl=0)), "FAIL", None),
@@ -874,9 +898,19 @@ def astra_r3_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
 
 
 def phase0_k3s_node(hostname: str, **kw: Any) -> Dict[str, Any]:
-    """Archived Phase-0 per-node K3s capture: written before `pod_count_node_name` existed (R2)."""
+    """Archived Phase-0 per-node K3s capture: written before `pod_count_node_name` existed (R2). Its pod
+    count is the local /proc shim count (one containerd shim per pod sandbox), which needs no node scope."""
     rep = k3s_node(hostname, **kw)
     del rep["summary"]["shim_accounting"]["pod_count_node_name"]
+    rep["summary"]["shim_accounting"]["pod_count_source"] = "shim_process_count"
+    return rep
+
+
+def phase0_k3s_metric_node(hostname: str) -> Dict[str, Any]:
+    """Archived Phase-0 capture whose pod count is a kubelet gauge with NO recorded node scope (Astra R5
+    P1-4): it may have been a peer's gauge selected via --node-name; the hostname is never substituted."""
+    rep = phase0_k3s_node(hostname)
+    rep["summary"]["shim_accounting"]["pod_count_source"] = "metrics_kubelet_running_pods"
     return rep
 
 
@@ -1111,6 +1145,500 @@ def astra_r4_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
         ("r4_p1_9_array_pod_source_typed", r4_typed_rejection, "FAIL", None),
         ("r4_p1_9_internal_error_published", r4_internal_error_published, "FAIL", None),
         ("r4_p1_10_missing_peer_path_not_leaked", r4_missing_peer_path_leak, "FAIL", None),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Astra R5 P1 repros (shared by AstraR5BlockerTests and the mutation table)
+# ---------------------------------------------------------------------------
+
+
+def _real(mod: Any) -> Any:
+    return mod._mod if isinstance(mod, _Proxy) else mod
+
+
+def r5_nodes_per_pod(rt_pp: float, idx: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Astra R5 P1-1 repro: every node (or only node `idx`) reports a paired per-pod runtime median of
+    `rt_pp` (e.g. 2 MiB/pod), while its final runtime PSS (2 MiB) / final pod count (23) is only ~89 KiB."""
+    nodes = rk_nodes()
+    for i, node in enumerate(nodes):
+        if idx is None or i == idx:
+            node["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+    return nodes
+
+
+def r5_zero_ratio_positive_memory(field: str, shim: bool) -> List[Dict[str, Any]]:
+    """A node whose paired per-pod ratio is 0 next to positive measured memory (it would hide that memory)."""
+    nodes = [rk_node(n, shim_count=1, shim_pss_each=22 * MIB) for n in NODE_NAMES] if shim else rk_nodes()
+    nodes[1]["summary"]["shim_accounting"][field] = 0.0
+    return nodes
+
+
+def r5_merged_node_without_pods() -> Dict[str, Any]:
+    """Pre-merged candidate whose node #2 has no pods of its own (its runtime was amortized elsewhere)."""
+    rep = rk_cluster()
+    sh = rep["summary"]["shim_accounting"]
+    sh["node_per_pod"][2]["pod_count"] = 0
+    sh["pod_count"] -= 23
+    return rep
+
+
+def r5_archived_rate_inflated() -> Dict[str, Any]:
+    """Astra R5 P1-2 repro: the archived merge claims 210 writes/s; its per-node captures total 2.1/s."""
+    rep = phase0_archived_merge()
+    rep["summary"]["latency"]["api"]["writes"]["rate_per_sec"] = 210.0
+    return rep
+
+
+def r5_baseline_coverage_rates(rate: float) -> Dict[str, Any]:
+    """Astra R5 P1-3 repro: three node coverage entries at `rate` writes/s each (7.0 -> 21/s) under a merged
+    summary that still claims 2.1 writes/s."""
+    rep = k3s_cluster()
+    for cov in rep["summary"]["latency"]["api"]["node_coverage"]:
+        cov["writes"]["rate_per_sec"] = rate
+    return rep
+
+
+def r5_baseline_count_inflated() -> Dict[str, Any]:
+    rep = k3s_cluster()
+    rep["summary"]["latency"]["api"]["writes"]["count"] *= 10
+    return rep
+
+
+def r5_archived_metric_nodes() -> List[Dict[str, Any]]:
+    """Astra R5 P1-4 repro: three archived captures whose kubelet-gauge pod counts never recorded their node
+    scope; each could be the SAME peer's gauge selected via --node-name."""
+    return [phase0_k3s_metric_node(n) for n in NODE_NAMES]
+
+
+def r5_candidate_shim_count_without_name() -> List[Dict[str, Any]]:
+    """Candidate captures (never archived) with a local shim_process_count pod count but no recorded scope."""
+    nodes = [rk_node(n, shim_count=23, shim_pss_each=8 * KIB) for n in NODE_NAMES]
+    for node in nodes:
+        sh = node["summary"]["shim_accounting"]
+        sh["pod_count_source"] = "shim_process_count"
+        del sh["pod_count_node_name"]
+    return nodes
+
+
+def _blk_bits(text: str) -> int:
+    try:
+        return int(text.strip(), 16)
+    except ValueError:
+        return -1
+
+
+_SIGBLK_CHILD = ("print([ln for ln in open('/proc/self/status') if ln.startswith('SigBlk:')][0].split()[1])")
+
+
+def r5_child_signal_mask(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-5(b): even with SIGINT/SIGTERM blocked in the caller's mask, the spawned child starts with
+    both unblocked (so it can terminate gracefully on the teardown SIGTERM)."""
+    real = _real(mod)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, cb.CANCEL_SIGNALS)
+    try:
+        rc, out, _err = real._run([sys.executable, "-c", _SIGBLK_CHILD], timeout=60)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    blk = _blk_bits(out) if rc == 0 else -1
+    want_clear = (1 << (signal.SIGINT - 1)) | (1 << (signal.SIGTERM - 1))
+    ok = blk >= 0 and not blk & want_clear
+    return {"verdict": "PASS" if ok else "CHILD-MASKED", "errors": [f"rc={rc} SigBlk={blk:#x}"]}
+
+
+# The leader exits 0 only once its grandchild ignores SIGTERM (readiness line), so only SIGKILL of the whole
+# group -- sent while the leader is still unreaped -- can end the grandchild.
+_GRANDCHILD_SPAWNER = (
+    "import subprocess, sys\n"
+    "p = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, "
+    "signal.SIG_IGN); print(1, flush=True); time.sleep(600)'], stdin=subprocess.DEVNULL, "
+    "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+    "p.stdout.readline()\n"
+    "print(p.pid, flush=True)\n"
+)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    return raw[raw.rfind(b")") + 2:].split()[0] not in (b"Z", b"X")
+
+
+def r5_successful_leader_grandchild(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-5(a): a SUCCESSFUL leader (exit 0) leaves a SIGTERM-ignoring grandchild in its group. The
+    leader must stay unreaped (PGID pinned) through TERM -> KILL of the whole group; the grandchild is gone."""
+    real = _real(mod)
+    saved = real.KILL_GRACE_SEC
+    real.KILL_GRACE_SEC = 0.2
+    try:
+        rc, out, _err = real._run([sys.executable, "-c", _GRANDCHILD_SPAWNER], timeout=60)
+    finally:
+        real.KILL_GRACE_SEC = saved
+    try:
+        pid = int(out.split()[0])
+    except (ValueError, IndexError):
+        return {"verdict": "NO-GRANDCHILD", "errors": [out]}
+    alive = _pid_alive(pid)
+    if alive:
+        os.kill(pid, signal.SIGKILL)
+    return {"verdict": "GROUP-LEAKED" if alive else ("PASS" if rc == 0 else f"RC{rc}"), "errors": []}
+
+
+def _swap_cleanup(mod: Any, sub: bool) -> Dict[str, Any]:
+    """Astra R5 P1-6: an entry is swapped for a look-alike between the identity check and its rmdir. The
+    pinned descriptor (still open) reports st_nlink != 0 afterwards, so cleanup must report it."""
+    real = _real(mod)
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = pathlib.Path(tmp) / "p"
+        parent.mkdir(mode=0o700)
+        cap = real.PrivateCaptureDir(str(parent)).open()
+        if sub:
+            os.mkdir("subdir", 0o700, dir_fd=cap.fd)
+        target = "subdir" if sub else cap.name
+        swapped: List[str] = []
+        real_rmdir = os.rmdir
+        # the pinned original is moved OUT of the capture dir, so nothing but the nlink check can notice
+        away_fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+
+        def swapping_rmdir(path: Any, *a: Any, dir_fd: Optional[int] = None, **kw: Any) -> None:
+            if path == target and not swapped:
+                os.rename(path, "swapped-original", src_dir_fd=dir_fd, dst_dir_fd=away_fd)
+                os.mkdir(path, 0o700, dir_fd=dir_fd)
+                swapped.append(path)
+            real_rmdir(path, *a, dir_fd=dir_fd, **kw)
+
+        try:
+            with unittest.mock.patch.object(real.os, "rmdir", swapping_rmdir):
+                problem = cap.cleanup()
+        finally:
+            os.close(away_fd)
+    if not swapped:
+        return {"verdict": "NOT-REACHED", "errors": []}
+    return {"verdict": "FAIL" if problem else "UNDETECTED", "errors": [problem or ""]}
+
+
+def _mount_cleanup(mod: Any, top: bool) -> Dict[str, Any]:
+    """Astra R5 P1-6: a directory on another mount (fdinfo mnt_id differs) is never descended or removed."""
+    real = _real(mod)
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = pathlib.Path(tmp) / "p"
+        parent.mkdir(mode=0o700)
+        cap = real.PrivateCaptureDir(str(parent)).open()
+        top_fd, parent_fd = cap.fd, cap.parent_fd
+        if not top:
+            os.mkdir("subdir", 0o700, dir_fd=cap.fd)
+            (parent / str(cap.name) / "subdir" / "keep").write_text("x", encoding="utf-8")
+
+        def fake_mnt(fd: int) -> int:
+            if top:
+                return 4242 if fd == top_fd else 1
+            return 1 if fd in (top_fd, parent_fd) else 4242
+
+        with unittest.mock.patch.object(real, "_fd_mount_id", fake_mnt):
+            problem = cap.cleanup()
+        kept = (parent / str(cap.name)).is_dir() if top else (parent / str(cap.name) / "subdir" / "keep").exists()
+    ok = kept and "mount point" in (problem or "")
+    return {"verdict": "PASS" if ok else "MOUNT-CROSSED", "errors": [problem or ""]}
+
+
+def r5_clean_cleanup(mod: Any) -> Dict[str, Any]:
+    """Control: an untouched capture dir (with a nested subdir) is removed and verified (nlink == 0)."""
+    real = _real(mod)
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = pathlib.Path(tmp) / "p"
+        parent.mkdir(mode=0o700)
+        cap = real.PrivateCaptureDir(str(parent)).open()
+        os.mkdir("a", 0o700, dir_fd=cap.fd)
+        (parent / str(cap.name) / "a" / "f").write_text("x", encoding="utf-8")
+        problem = cap.cleanup()
+        gone = not (parent / str(cap.name)).exists()
+    ok = problem is None and gone and cap.removed and cap.fd == -1 and cap.parent_fd == -1
+    return {"verdict": "PASS" if ok else "NOT-CLEANED", "errors": [problem or ""]}
+
+
+def cli_rc_report(mod: Any, nodes: List[Dict[str, Any]], *, prior: Optional[Dict[str, Any]] = None
+                  ) -> Tuple[int, Dict[str, Any]]:
+    """`mod.main` on temp files; returns (exit code, published report or {"verdict": "ABSENT"})."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        base, ver, out = root / "k3s.json", root / "v.json", root / "out.json"
+        base.write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+        ver.write_text(json.dumps(RK_VERSION), encoding="utf-8")
+        if prior is not None:
+            out.write_text(json.dumps(prior), encoding="utf-8")
+        argv = ["--baseline-report", str(base)]
+        for i, node in enumerate(nodes):
+            p = root / f"node{i}.json"
+            p.write_text(json.dumps(node), encoding="utf-8")
+            argv += ["--rustkube-node-report", str(p)]
+        argv += ["--server-version-json", str(ver), "--report-out", str(out), "--quiet"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = mod.main(argv)
+        rep = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {"verdict": "ABSENT"}
+    return rc, rep
+
+
+def _with_safety_handlers(fn: Callable[[], Any]) -> Any:
+    """Record (never die from) SIGINT/SIGTERM that a mutant fails to defer."""
+    seen: List[int] = []
+    prev = {s: signal.signal(s, lambda n, _f: seen.append(n)) for s in cb.CANCEL_SIGNALS}
+    try:
+        return fn()
+    finally:
+        for s, h in prev.items():
+            signal.signal(s, h)
+
+
+def _cancel_verdict(rc: int, rep: Dict[str, Any], signame: str) -> Dict[str, Any]:
+    cancelled = any(f"cancelled by {signame}" in e for e in rep.get("errors") or [])
+    if not cancelled or rc != 1:
+        return {"verdict": f"UNCANCELLED-rc{rc}-{rep.get('verdict')}", "errors": rep.get("errors")}
+    return {"verdict": rep.get("verdict"), "errors": rep.get("errors")}
+
+
+def r5_sigterm_during_comparison(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-7 repro: SIGTERM arrives while the verdict is being computed (after any child ran)."""
+    real = _real(mod)
+    orig = real.parity_checks
+
+    def term_then_compare(*a: Any, **kw: Any) -> Any:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return orig(*a, **kw)
+
+    real.parity_checks = term_then_compare
+    try:
+        rc, rep = _with_safety_handlers(lambda: cli_rc_report(mod, rk_nodes(), prior={"verdict": "PASS"}))
+    finally:
+        real.parity_checks = orig
+    return _cancel_verdict(rc, rep, "SIGTERM")
+
+
+def r5_sigterm_without_report_out(mod: Any) -> Dict[str, Any]:
+    """Cancellation with no --report-out: the exit status alone must still be FAIL."""
+    real = _real(mod)
+    orig = real.parity_checks
+
+    def term_then_compare(*a: Any, **kw: Any) -> Any:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return orig(*a, **kw)
+
+    def run() -> int:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            argv = ["--baseline-report", str(root / "k3s.json"), "--server-version-json", str(root / "v.json")]
+            (root / "k3s.json").write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+            (root / "v.json").write_text(json.dumps(RK_VERSION), encoding="utf-8")
+            for i, node in enumerate(rk_nodes()):
+                (root / f"n{i}.json").write_text(json.dumps(node), encoding="utf-8")
+                argv += ["--rustkube-node-report", str(root / f"n{i}.json")]
+            return mod.main(argv + ["--quiet"])
+
+    real.parity_checks = term_then_compare
+    try:
+        rc = _with_safety_handlers(run)
+    finally:
+        real.parity_checks = orig
+    return {"verdict": "FAIL" if rc == 1 else f"EXIT{rc}", "errors": []}
+
+
+def r5_sigint_during_publication(mod: Any) -> Dict[str, Any]:
+    """SIGINT arrives while the (PASS) report is being published: the committed artifact must be FAIL."""
+    real = _real(mod)
+    orig = real.write_report
+    calls: List[int] = []
+
+    def int_then_write(path: Any, report: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            os.kill(os.getpid(), signal.SIGINT)
+        orig(path, report)
+
+    real.write_report = int_then_write
+    try:
+        rc, rep = _with_safety_handlers(lambda: cli_rc_report(mod, rk_nodes()))
+    finally:
+        real.write_report = orig
+    return _cancel_verdict(rc, rep, "SIGINT")
+
+
+def r5_dir_fsync_failure(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-7: the destination directory fsync after os.replace fails -> exit FAIL, PASS retracted."""
+    real_fsync = os.fsync
+
+    def failing_dir_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "simulated EIO on directory fsync")
+        real_fsync(fd)
+
+    with unittest.mock.patch.object(_real(mod).os, "fsync", failing_dir_fsync):
+        rc, rep = cli_rc_report(mod, rk_nodes())
+    if rc != 1:
+        return {"verdict": f"EXIT{rc}", "errors": rep.get("errors")}
+    if rep.get("verdict") == "PASS":
+        return {"verdict": "STALE-PASS", "errors": rep.get("errors")}
+    return {"verdict": "FAIL", "errors": rep.get("errors")}
+
+
+def r5_report_out_followed_by_flag(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-8 repro: `--report-out result.json --report-out --quiet` (usage error, exit 2) must
+    invalidate result.json and never create a file named `--quiet`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        base, out = root / "k3s.json", root / "result.json"
+        base.write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+        out.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        code: Any = None
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                mod.main(["--baseline-report", str(base), "--report-out", str(out), "--report-out", "--quiet"])
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            os.chdir(cwd)
+        stray = (root / "--quiet").exists()
+        verdict = json.loads(out.read_text(encoding="utf-8")).get("verdict")
+    ok = code == 2 and verdict == "FAIL" and not stray
+    return {"verdict": "FAIL" if ok else f"code={code}-result={verdict}-stray={stray}", "errors": []}
+
+
+R5_HOST_KEY = "bench-node-a"
+
+
+def r5_object_version_nodes(value: Any = None) -> List[Dict[str, Any]]:
+    nodes = rk_nodes()
+    nodes[0]["target"]["version"] = {R5_HOST_KEY: "v1.37.3"} if value is None else value
+    return nodes
+
+
+def r5_object_version(mod: Any) -> Dict[str, Any]:
+    """Astra R5 P1-9 repro: an object-valued target.version (keyed by a hostname) is a typed validation error,
+    never published."""
+    rep = cli_report(mod, nodes=r5_object_version_nodes())
+    typed = any("target.version must be a non-empty string (got dict)" in e for e in rep.get("errors") or [])
+    return {"verdict": rep.get("verdict") if typed else f"UNTYPED-{rep.get('verdict')}", "errors": rep.get("errors")}
+
+
+def r5_provenance_published_typed(mod: Any) -> Dict[str, Any]:
+    """Even when validation fails, an object-valued version is never copied into the published provenance."""
+    cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.3"})
+    rep = mod.compare(k3s_cluster(), cand, mod.verify_rustkube_identity(RK_VERSION))
+    bad = [side for side in ("baseline_k3s", "rustkube")
+           if not isinstance((rep.get(side) or {}).get("version"), (str, type(None)))]
+    return {"verdict": "PUBLISHED-OBJECT" if bad else rep.get("verdict"), "errors": rep.get("errors")}
+
+
+def r5_redact_keys(mod: Any) -> Dict[str, Any]:
+    names = [f"{R5_HOST_KEY}.lan", R5_HOST_KEY]
+    out = mod.redact({R5_HOST_KEY: {f"{R5_HOST_KEY}.lan": [R5_HOST_KEY, {R5_HOST_KEY: 1}]}}, names)
+    return {"verdict": "LEAK" if R5_HOST_KEY in json.dumps(out) else "FAIL", "errors": []}
+
+
+def _vn_archived(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Direct pre-merge validation of archived K3s per-node captures (archived_scope=True)."""
+    errs = mod.validate_node_reports(nodes, 1, target="k3s", label=mod.BASELINE_NODE_LABEL, archived_scope=True)
+    return {"verdict": "FAIL" if errs else "PASS", "errors": errs}
+
+
+def astra_r5_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def c(mod: Any, base: Any, cand: Any, **kw: Any) -> Dict[str, Any]:
+        return mod.compare(base, cand, mod.verify_rustkube_identity(RK_VERSION), **kw)
+
+    def n(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return cli_report(mod, nodes=nodes)
+
+    pp = "bench_per_pod_overhead"
+    rec = ("summary", "shim_accounting", "node_pod_count_node_name_recorded")
+
+    def short_provenance() -> Dict[str, Any]:
+        rep = k3s_cluster()
+        sh = rep["summary"]["shim_accounting"]
+        for key in ("node_pod_count_sources", "node_pod_count_node_names", "node_pod_count_node_name_recorded"):
+            sh[key] = sh[key][:2]
+        return rep
+
+    def lifetime_coverage() -> Dict[str, Any]:
+        rep = rk_cluster()
+        rep["summary"]["latency"]["api"]["node_coverage"][2]["window"] = "cumulative"
+        return rep
+
+    return [
+        # --- earlier-round checks that the R5 merged-path checks would otherwise mask (kept directly killable) ---
+        ("r5_per_pod_zero_pods_single_node", lambda m: c(m, k3s_cluster(), set_path(rk_node(NODE_NAMES[0]), (
+            "summary", "shim_accounting", "pod_count"), 0)), "FAIL", (pp, "FAIL")),
+        ("r5_premerge_fractional_pod_count", lambda m: _vn(m, r2_shim(1, "pod_count", 22.5)), "FAIL", None),
+        ("r5_premerge_negative_runtime_pss", lambda m: _vn(m, r2_shim(2, "runtime_daemon_pss_bytes", -2 * MIB)),
+         "FAIL", None),
+        ("r5_premerge_runtime_mirror_zeroed", lambda m: _vn(m, r2_shim(2, "runtime_daemon_pss_bytes", 0)),
+         "FAIL", None),
+        ("r5_premerge_null_runtime_ratio_with_pods", lambda m: _vn(m, r2_shim(
+            1, "per_pod_runtime_amortized_pss_bytes", None)), "FAIL", None),
+        ("r5_merged_provenance_two_entries", lambda m: c(m, short_provenance(), rk_cluster()), "FAIL", None),
+        ("r5_merged_coverage_lifetime_window", lambda m: c(m, k3s_cluster(), lifetime_coverage()), "FAIL", None),
+        # --- R5 P1-1: merged per-pod overhead = worst node's PAIRED per-interval ratio ---
+        ("r5_p1_1_cli_three_nodes_2mib_per_pod", lambda m: n(m, r5_nodes_per_pod(2.0 * MIB)), "FAIL", (pp, "FAIL")),
+        ("r5_p1_1_one_node_2mib_per_pod", lambda m: c(m, k3s_cluster(), merged(r5_nodes_per_pod(2.0 * MIB, 2))),
+         "FAIL", (pp, "FAIL")),
+        ("r5_p1_1_paired_ratio_under_limit_ok", lambda m: n(m, r5_nodes_per_pod(900.0 * KIB)), "PASS", (pp, "PASS")),
+        ("r5_p1_1_zero_shim_ratio_hides_shim_pss", lambda m: n(m, r5_zero_ratio_positive_memory(
+            "per_pod_shim_pss_bytes", True)), "FAIL", (pp, "FAIL")),
+        ("r5_p1_1_premerge_zero_shim_ratio_rejected", lambda m: _vn(m, r5_zero_ratio_positive_memory(
+            "per_pod_shim_pss_bytes", True)), "FAIL", None),
+        ("r5_p1_1_premerge_zero_runtime_ratio_rejected", lambda m: _vn(m, r5_zero_ratio_positive_memory(
+            "per_pod_runtime_amortized_pss_bytes", False)), "FAIL", None),
+        ("r5_p1_1_merged_node_without_pods", lambda m: c(m, k3s_cluster(), r5_merged_node_without_pods()), "FAIL",
+         (pp, "FAIL")),
+        ("r5_p1_1_merged_pod_count_contradicts_nodes", lambda m: c(m, k3s_cluster(), set_path(
+            rk_cluster(), ("summary", "shim_accounting", "pod_count"), 70)), "FAIL", (pp, "FAIL")),
+        ("r5_p1_1_merged_without_node_per_pod", lambda m: c(m, k3s_cluster(), del_path(
+            rk_cluster(), ("summary", "shim_accounting", "node_per_pod"))), "FAIL", (pp, "FAIL")),
+        # --- R5 P1-2: archive corroboration covers the summed per-family rates ---
+        ("r5_p1_2_archived_rate_inflated", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=r5_archived_rate_inflated(), base_nodes=phase0_k3s_nodes()), "FAIL", None),
+        # --- R5 P1-3: merged summary must equal the aggregate of its own node coverage ---
+        ("r5_p1_3_baseline_coverage_contradicts_rate", lambda m: c(m, r5_baseline_coverage_rates(7.0),
+                                                                   rk_cluster()), "FAIL", None),
+        ("r5_p1_3_baseline_coverage_consistent_ok", lambda m: c(m, r5_baseline_coverage_rates(0.7), rk_cluster()),
+         "PASS", None),
+        ("r5_p1_3_baseline_count_contradicts", lambda m: c(m, r5_baseline_count_inflated(), rk_cluster()),
+         "FAIL", None),
+        # --- R5 P1-4: a missing pod-count node scope is never reconstructed from the hostname ---
+        ("r5_p1_4_archived_metric_nodes_unscoped", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=None, base_nodes=r5_archived_metric_nodes()), "FAIL", None),
+        ("r5_p1_4_premerge_archived_metric_nodes_rejected", lambda m: _vn_archived(m, r5_archived_metric_nodes()),
+         "FAIL", None),
+        ("r5_p1_4_premerge_archived_shim_count_nodes_ok", lambda m: _vn_archived(m, phase0_k3s_nodes()),
+         "PASS", None),
+        ("r5_p1_4_premerged_unscoped_metric_baseline", lambda m: c(m, merged(r5_archived_metric_nodes()),
+                                                                   rk_cluster()), "FAIL", None),
+        ("r5_p1_4_merged_recorded_flags_missing", lambda m: c(m, del_path(k3s_cluster(), rec), rk_cluster()),
+         "FAIL", None),
+        ("r5_p1_4_candidate_shim_count_without_name", lambda m: n(m, r5_candidate_shim_count_without_name()),
+         "FAIL", None),
+        # --- R5 P1-5: unblocked child signal mask; leader unreaped through every group signal ---
+        ("r5_p1_5_child_signal_mask_clean", r5_child_signal_mask, "PASS", None),
+        ("r5_p1_5_successful_leader_group_reaped", r5_successful_leader_grandchild, "PASS", None),
+        # --- R5 P1-6: descriptor-pinned cleanup, mount checks, post-rmdir nlink verification ---
+        ("r5_p1_6_top_dir_swapped_before_rmdir", lambda m: _swap_cleanup(m, sub=False), "FAIL", None),
+        ("r5_p1_6_subdir_swapped_before_rmdir", lambda m: _swap_cleanup(m, sub=True), "FAIL", None),
+        ("r5_p1_6_top_dir_other_mount", lambda m: _mount_cleanup(m, top=True), "PASS", None),
+        ("r5_p1_6_subdir_other_mount", lambda m: _mount_cleanup(m, top=False), "PASS", None),
+        ("r5_p1_6_clean_cleanup_verified", r5_clean_cleanup, "PASS", None),
+        # --- R5 P1-7: one commit boundary for cancellation, durability and exit status ---
+        ("r5_p1_7_sigterm_during_comparison", r5_sigterm_during_comparison, "FAIL", None),
+        ("r5_p1_7_sigint_during_publication", r5_sigint_during_publication, "FAIL", None),
+        ("r5_p1_7_sigterm_without_report_out_exits_fail", r5_sigterm_without_report_out, "FAIL", None),
+        ("r5_p1_7_dir_fsync_failure_retracts_pass", r5_dir_fsync_failure, "FAIL", None),
+        # --- R5 P1-8: --report-out followed by another flag ---
+        ("r5_p1_8_report_out_followed_by_flag", r5_report_out_followed_by_flag, "FAIL", None),
+        # --- R5 P1-9: strictly typed provenance; keys redacted too ---
+        ("r5_p1_9_object_version_typed", r5_object_version, "FAIL", None),
+        ("r5_p1_9_provenance_published_typed", r5_provenance_published_typed, "FAIL", None),
+        ("r5_p1_9_redact_dict_keys", r5_redact_keys, "FAIL", None),
     ]
 
 
@@ -1426,10 +1954,12 @@ class BehaviorTests(unittest.TestCase):
             self.assertEqual(run_compare(base, rk_cluster())["verdict"], "FAIL", fam)
 
     def test_min_latency_samples_knob(self) -> None:
-        rep = run_compare(k3s_cluster(), _cand_with(("latency", "api", "writes", "count"), 99),
-                          min_samples=100)
+        # the floor applies per merged node (coverage) and the merged count must stay their sum (R5 P1-3)
+        def cand(per_node: int) -> Dict[str, Any]:
+            return merged([rk_node(n, api_writes=_lat(5.0, 14.0, 22.0, per_node, 0.7)) for n in NODE_NAMES])
+        rep = run_compare(k3s_cluster(), cand(99), min_samples=100)
         self.assertEqual(gate(rep, "bench_api_write_p95_normal")["status"], "FAIL")
-        rep = run_compare(k3s_cluster(), _cand_with(("latency", "api", "writes", "count"), 100), min_samples=100)
+        rep = run_compare(k3s_cluster(), cand(100), min_samples=100)
         self.assertEqual(gate(rep, "bench_api_write_p95_normal")["status"], "PASS")
 
     def test_non_rustkube_targets_rejected(self) -> None:
@@ -1724,7 +2254,9 @@ class AstraR2BlockerTests(unittest.TestCase):
     def test_p1_1_pod_count_override_would_flip_2048_to_89_kib(self) -> None:
         self.assertAlmostEqual(self._merged_per_pod_kib(r2_per_pod_nodes()), 2048.0, places=2)
         forged = r2_cli_override_pods()
-        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 89.04, places=2)  # what R2 accepted
+        # R2 accepted 89.04 KiB (summed runtime / forged summed pods); since R5 P1-1 the merge keeps each node's
+        # paired ratio, so a forged denominator on one node can no longer dilute the cluster figure.
+        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 2048.0, places=2)
         errs = cb.validate_node_reports(forged, 1)
         self.assertTrue(any("cli_override" in e and "#0" in e for e in errs), errs)
         self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
@@ -1774,7 +2306,8 @@ class AstraR2BlockerTests(unittest.TestCase):
 
     def test_p1_2_negative_runtime_peer_would_flip_2048_to_682_kib(self) -> None:
         forged = r2_negative_runtime_peer()
-        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 682.67, places=2)  # what R2 accepted
+        # R2 accepted 682.67 KiB (negative peer runtime in the summed numerator); paired ratios keep 2048 KiB.
+        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 2048.0, places=2)
         errs = cb.validate_node_reports(forged, 1)
         self.assertIn("rustkube node report #2: shim_accounting.runtime_daemon_pss_bytes negative", errs)
         self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
@@ -1932,7 +2465,8 @@ class AstraR3BlockerTests(unittest.TestCase):
         merged_forged = merged(copy.deepcopy(forged))
         msh = merged_forged["summary"]["shim_accounting"]
         self.assertEqual(msh["model"], "per_pod_shim")
-        self.assertAlmostEqual(msh["per_pod_shim_pss_bytes"], round(12 * MIB / 69, 2), places=2)
+        # worst-node paired ratio (R5 P1-1): node A's own 12 MiB / 23 pods, never 12 MiB / 69 cluster pods
+        self.assertAlmostEqual(msh["per_pod_shim_pss_bytes"], round(12 * MIB / 23, 2), places=2)
 
     # --- R3 P1-4 ---------------------------------------------------------------------------
     def test_p1_4_merged_baseline_requires_pod_sources_and_valid_node_names(self) -> None:
@@ -2489,8 +3023,9 @@ class AstraR4BlockerTests(unittest.TestCase):
         base, errs = cb.reconstruct_baseline(None, copy.deepcopy(nodes), 1)
         self.assertEqual(errs, [])
         sh = base["summary"]["shim_accounting"]
-        self.assertEqual(sh["node_pod_count_sources"], ["metrics_kubelet_running_pods"] * 3)
+        self.assertEqual(sh["node_pod_count_sources"], ["shim_process_count"] * 3)
         self.assertEqual(sh["node_pod_count_node_names"], [None] * 3)
+        self.assertEqual(sh["node_pod_count_node_name_recorded"], [False] * 3)
         self.assertEqual(len(base["summary"]["latency"]["api"]["node_coverage"]), 3)
         self.assertEqual(cb.validate_report(base, "k3s baseline", "k3s"), [])
         # (c) ... and the archived merge + its per-node captures qualify, field-for-field corroborated.
@@ -2512,8 +3047,8 @@ class AstraR4BlockerTests(unittest.TestCase):
         _, errs = cb.reconstruct_baseline(copy.deepcopy(archived), r4_phase0_nodes_reordered(), 1)
         self.assertTrue(any("merged_nodes differ" in e for e in errs), errs)
         _, errs = cb.reconstruct_baseline(None, r4_phase0_kubectl_scoped_without_name(), 1)
-        self.assertTrue(any("kubectl_node_scoped pod count without a recorded pod_count_node_name" in e
-                            for e in errs), errs)
+        self.assertTrue(any("pod_count_node_name missing: the 'kubectl_node_scoped' pod count has no recorded "
+                            "node scope" in e for e in errs), errs)
         # The relaxation never applies to RustKube candidate nodes.
         cand = rk_nodes()
         del cand[0]["summary"]["shim_accounting"]["pod_count_node_name"]
@@ -2536,7 +3071,8 @@ class AstraR4BlockerTests(unittest.TestCase):
         cand = set_path(rk_cluster(), ("summary", "latency", "api", "writes", "rate_per_sec"), 0.0)
         g = gate(run_compare(k3s_cluster(), cand), "bench_api_write_p95_normal")
         self.assertEqual(g["status"], "FAIL")
-        self.assertIn("no writes observed", g["detail"])
+        # (since R5 P1-3 a zero merged rate over positive node rates is a self-contradiction)
+        self.assertIn("contradicts the sum of its per-node coverage rates", g["detail"])
         # Inequivalent workload (2x the baseline write rate) cannot pass; within tolerance it can.
         g = gate(run_compare(k3s_cluster(), r4_rk_writes_rate(1.4)), "bench_api_write_p95_normal")
         self.assertEqual(g["status"], "FAIL")
@@ -2836,6 +3372,296 @@ class AstraR4BlockerTests(unittest.TestCase):
         self.assertIn("--baseline-node-report[1]: file not found", json.loads(out.read_text())["errors"])
 
 
+class AstraR5BlockerTests(unittest.TestCase):
+    """Astra R5 P1 regression tests (each P1 has a direct repro; scenarios also feed the mutation table)."""
+
+    setUp = CliTests.setUp
+    tearDown = CliTests.tearDown
+    _write = CliTests._write
+    _node_args = CliTests._node_args
+    _main = CliTests._main
+
+    # --- P1-1 ---------------------------------------------------------------------------
+    def test_p1_1_three_nodes_at_2mib_per_pod_fail_at_2mib_not_89kib(self) -> None:
+        nodes = r5_nodes_per_pod(2.0 * MIB)
+        for node in nodes:  # the trap: final runtime PSS / final pod count is only ~89 KiB on every node
+            sh = node["summary"]["shim_accounting"]
+            self.assertAlmostEqual(sh["runtime_daemon_pss_bytes"] / sh["pod_count"] / KIB, 89.04, places=2)
+        rep = merged(copy.deepcopy(nodes))
+        sh = rep["summary"]["shim_accounting"]
+        self.assertEqual(sh["per_pod_aggregation"], "worst_node_paired_ratio")
+        self.assertEqual(sh["per_pod_runtime_amortized_pss_bytes"], 2.0 * MIB)
+        self.assertEqual([e["node_index"] for e in sh["node_per_pod"]], [0, 1, 2])
+        total, problem, parts = cb.per_pod_overhead_bytes(rep)
+        self.assertIsNone(problem)
+        self.assertAlmostEqual((total or 0.0) / KIB, 2048.0, places=2)
+        self.assertEqual(parts["aggregation"], "worst_node_paired_ratio")
+        out = cli_report(cb, nodes=nodes)
+        g = gate(out, "bench_per_pod_overhead")
+        self.assertEqual((out["verdict"], g["status"], g["actual"]), ("FAIL", "FAIL", 2048.0))
+        self.assertIn("worst merged node", g["detail"])
+        # one heavy node is enough: the worst node's paired ratio is the cluster figure
+        total, _p, parts = cb.per_pod_overhead_bytes(merged(r5_nodes_per_pod(2.0 * MIB, 1)))
+        self.assertEqual((round((total or 0.0) / KIB, 2), parts["worst_node_index"]), (2048.0, 1))
+
+    def test_p1_1_merged_figures_never_trusted_over_per_node_pairs(self) -> None:
+        for rep, needle in ((r5_merged_node_without_pods(), "no pods to pair"),
+                            (set_path(rk_cluster(), ("summary", "shim_accounting", "pod_count"), 70),
+                             "!= sum of node_per_pod pod counts"),
+                            (del_path(rk_cluster(), ("summary", "shim_accounting", "node_per_pod")),
+                             "node_per_pod missing"),
+                            (set_path(rk_cluster(), ("summary", "shim_accounting",
+                                                     "per_pod_runtime_amortized_pss_bytes"), 1.0),
+                             "contradict the worst-node paired ratios")):
+            total, problem, _parts = cb.per_pod_overhead_bytes(rep)
+            self.assertIsNone(total)
+            self.assertIn(needle, problem or "")
+            self.assertEqual(gate(run_compare(k3s_cluster(), rep), "bench_per_pod_overhead")["status"], "FAIL")
+        # a node without its own paired ratio leaves the cluster figure unknown (never dropped from it)
+        nodes = rk_nodes()
+        nodes[2]["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = None
+        self.assertIsNone(merged(nodes)["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"])
+
+    # --- P1-2 ---------------------------------------------------------------------------
+    def test_p1_2_archived_rate_corroborated_against_per_node_captures(self) -> None:
+        for fam in ("all", "writes", "reads"):
+            self.assertIn(("summary", "latency", "api", fam, "rate_per_sec"), cb.ARCHIVED_MERGE_CORROBORATED_PATHS)
+        _base, errs = cb.reconstruct_baseline(r5_archived_rate_inflated(), phase0_k3s_nodes(), 1)
+        self.assertIn("--baseline-report (archived merged): summary.latency.api.writes.rate_per_sec does not match "
+                      "the re-merge of its per-node captures", errs)
+        self.assertEqual(cli_report(cb, nodes=rk_nodes(), base=r5_archived_rate_inflated(),
+                                    base_nodes=phase0_k3s_nodes())["verdict"], "FAIL")
+        _base, errs = cb.reconstruct_baseline(phase0_archived_merge(), phase0_k3s_nodes(), 1)
+        self.assertEqual(errs, [])
+
+    # --- P1-3 ---------------------------------------------------------------------------
+    def test_p1_3_premerged_summary_must_match_its_node_coverage(self) -> None:
+        rep = run_compare(r5_baseline_coverage_rates(7.0), rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertIn("k3s baseline: latency.api.writes.rate_per_sec (2.1000/s) contradicts the sum of its per-node "
+                      "coverage rates (21.0000/s)", rep["errors"])
+        self.assertEqual(run_compare(r5_baseline_coverage_rates(0.7), rk_cluster())["verdict"], "PASS")
+        rep = run_compare(r5_baseline_count_inflated(), rk_cluster())
+        self.assertIn("k3s baseline: latency.api.writes.count (1800000) contradicts the sum of its per-node "
+                      "coverage counts (180000)", rep["errors"])
+        # only 4-decimal merge rounding is tolerated
+        api = k3s_cluster()["summary"]["latency"]["api"]
+        api["writes"]["rate_per_sec"] += 0.00005
+        self.assertEqual(cb.merged_coverage_consistency_problems(api, api["node_coverage"]), [])
+        api["writes"]["rate_per_sec"] += 0.001
+        self.assertEqual(len(cb.merged_coverage_consistency_problems(api, api["node_coverage"])), 1)
+
+    # --- P1-4 ---------------------------------------------------------------------------
+    def test_p1_4_unrecorded_pod_scope_never_taken_from_hostname(self) -> None:
+        errs = cb.validate_node_reports(r5_archived_metric_nodes(), 1, target="k3s",
+                                        label=cb.BASELINE_NODE_LABEL, archived_scope=True)
+        for i in range(3):
+            self.assertTrue(any(e.startswith(f"k3s baseline node report #{i}: shim_accounting.pod_count_node_name "
+                                             "missing: the 'metrics_kubelet_running_pods' pod count") for e in errs),
+                            errs)
+        # the local /proc shim count needs no gauge scope and claims no node identity
+        node = phase0_k3s_node(NODE_NAMES[0])
+        self.assertEqual(cb.validate_node_pod_accounting(node, "n", archived_scope=True), ([], None))
+        self.assertTrue(cb.validate_node_pod_accounting(node, "n")[0])  # never for non-archived inputs
+        # the merge keeps "missing" distinguishable from a recorded "no --node-name override" (null)
+        m = merged(r5_archived_metric_nodes())
+        self.assertEqual(m["summary"]["shim_accounting"]["node_pod_count_node_name_recorded"], [False] * 3)
+        self.assertEqual(k3s_cluster()["summary"]["shim_accounting"]["node_pod_count_node_name_recorded"],
+                         [True] * 3)
+        rep = run_compare(m, rk_cluster())
+        self.assertIn("k3s baseline: merged node(s) #[0, 1, 2] never recorded their pod-count node scope "
+                      "(pod_count_node_name missing; a peer gauge cannot be ruled out)", rep["errors"])
+        self.assertEqual(cli_report(cb, nodes=rk_nodes(), base=None,
+                                    base_nodes=r5_archived_metric_nodes())["verdict"], "FAIL")
+        self.assertEqual(cli_report(cb, nodes=r5_candidate_shim_count_without_name())["verdict"], "FAIL")
+
+    # --- P1-5 ---------------------------------------------------------------------------
+    _GRACEFUL_CHILD = (
+        "import signal, sys, time\n"
+        "def on_term(*_a):\n"
+        "    open(sys.argv[1], 'w').write('graceful')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "open(sys.argv[1] + '.ready', 'w').write([l for l in open('/proc/self/status') "
+        "if l.startswith('SigBlk:')][0].split()[1])\n"
+        "time.sleep(600)\n"
+    )
+
+    def test_p1_5_spawned_child_receives_sigterm_cleanly(self) -> None:
+        for caller_blocked in (False, True):
+            marker = self.root / f"graceful-{caller_blocked}"
+            old = signal.pthread_sigmask(signal.SIG_BLOCK if caller_blocked else signal.SIG_UNBLOCK,
+                                         cb.CANCEL_SIGNALS)
+            try:
+                t0 = time.monotonic()
+                rc, _out, err = cb._run([sys.executable, "-c", self._GRACEFUL_CHILD, str(marker)], timeout=2.0)
+                elapsed = time.monotonic() - t0
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
+            self.assertEqual((rc, err), (124, "timed out after 2s"))
+            self.assertEqual(_blk_bits(pathlib.Path(f"{marker}.ready").read_text(encoding="utf-8"))
+                             & ((1 << (signal.SIGINT - 1)) | (1 << (signal.SIGTERM - 1))), 0)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "graceful")  # SIGTERM handled, not SIGKILLed
+            self.assertLess(elapsed, 2.0 + cb.KILL_GRACE_SEC)  # no SIGKILL escalation was needed
+        # no OS-level deferral is left behind in the caller either
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []) & set(cb.CANCEL_SIGNALS), set())
+
+    def test_p1_5_leader_kept_unreaped_across_every_group_signal(self) -> None:
+        calls: List[Tuple[int, int, bool]] = []
+        real_killpg = os.killpg
+
+        def recording_killpg(pgid: int, sig: int) -> None:
+            calls.append((pgid, sig, os.path.exists(f"/proc/{pgid}")))  # zombie leader still pins the PGID
+            real_killpg(pgid, sig)
+
+        saved = cb.KILL_GRACE_SEC
+        cb.KILL_GRACE_SEC = 0.2
+        try:
+            with unittest.mock.patch.object(cb.os, "killpg", recording_killpg):
+                rc, out, _err = cb._run([sys.executable, "-c", _GRANDCHILD_SPAWNER], timeout=60)
+        finally:
+            cb.KILL_GRACE_SEC = saved
+        grandchild = int(out.split()[0])
+        self.assertEqual(rc, 0)  # a SUCCESSFUL leader (the R5 repro: returncode 0 before teardown)
+        self.assertEqual([c[1] for c in calls], [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(all(c[2] for c in calls), calls)
+        leader = calls[0][0]
+        self.assertFalse(os.path.exists(f"/proc/{leader}"))  # reaped exactly once, after the last signal
+        self.assertFalse(_pid_alive(grandchild))
+
+    def test_p1_5_reaped_leader_is_terminal(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        proc.wait()  # reaped elsewhere: its PGID may now be recycled
+        with unittest.mock.patch.object(cb.os, "killpg") as killpg:
+            self.assertFalse(cb._signal_group(proc.pid, signal.SIGTERM))
+            cb._terminate_process_group(proc)
+        killpg.assert_not_called()
+        self.assertTrue(cb._leader_exited_nowait(proc.pid))  # ECHILD is terminal
+
+    # --- P1-6 ---------------------------------------------------------------------------
+    def test_p1_6_cleanup_keeps_both_descriptors_and_verifies_nlink(self) -> None:
+        parent = self.root / "pp"
+        parent.mkdir(mode=0o700)
+        cap = cb.PrivateCaptureDir(str(parent)).open()
+        os.mkdir("nested", 0o700, dir_fd=cap.fd)
+        (parent / str(cap.name) / "nested" / "f").write_text("x", encoding="utf-8")
+        pathlib.Path(cap.child_output_path()).write_text("{}", encoding="utf-8")
+        seen: List[Tuple[Any, bool, bool]] = []
+        real_rmdir = os.rmdir
+
+        def checking_rmdir(path: Any, *a: Any, dir_fd: Optional[int] = None, **kw: Any) -> None:
+            alive = []
+            for fd in (cap.parent_fd, cap.fd):
+                try:
+                    os.fstat(fd)
+                    alive.append(True)
+                except OSError:
+                    alive.append(False)
+            seen.append((path, alive[0], alive[1]))
+            real_rmdir(path, *a, dir_fd=dir_fd, **kw)
+
+        with unittest.mock.patch.object(cb.os, "rmdir", checking_rmdir):
+            self.assertIsNone(cap.cleanup())
+        self.assertEqual(seen, [("nested", True, True), (cap.name, True, True)])
+        self.assertTrue(cap.removed)
+        self.assertEqual((cap.fd, cap.parent_fd), (-1, -1))
+        self.assertEqual(os.listdir(parent), [])
+        # an entry swapped between the identity check and the rmdir is detected via the pinned fd's nlink
+        top = _swap_cleanup(cb, sub=False)
+        self.assertEqual(top["verdict"], "FAIL")
+        self.assertIn("replaced before removal", top["errors"][0])
+        sub = _swap_cleanup(cb, sub=True)
+        self.assertEqual(sub["verdict"], "FAIL")
+        self.assertIn("changed while it was being cleaned", sub["errors"][0])
+        # entries on another mount (fdinfo mnt_id) are neither descended nor removed
+        self.assertEqual(_mount_cleanup(cb, top=True)["verdict"], "PASS")
+        self.assertEqual(_mount_cleanup(cb, top=False)["verdict"], "PASS")
+        dfd = os.open(str(self.root), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertIsInstance(cb._fd_mount_id(dfd), int)  # Linux exposes mnt_id in fdinfo
+        finally:
+            os.close(dfd)
+
+    # --- P1-7 ---------------------------------------------------------------------------
+    def test_p1_7_cancellation_deferred_across_whole_main_and_overrides_stale_pass(self) -> None:
+        handlers: List[Any] = []
+        real_rc = cb._run_comparison
+
+        def spy(*a: Any, **kw: Any) -> Any:
+            handlers.append(signal.getsignal(signal.SIGTERM))
+            return real_rc(*a, **kw)
+
+        with unittest.mock.patch.object(cb, "_run_comparison", spy):
+            rc, rep = self._main("--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"))
+        self.assertTrue(getattr(handlers[0], "__self__", None).__class__ is cb.CancelGuard, handlers)
+        res = r5_sigterm_during_comparison(cb)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertTrue(res["errors"][0].startswith("comparison cancelled by SIGTERM before its verdict was committed"))
+        self.assertEqual(r5_sigint_during_publication(cb)["verdict"], "FAIL")
+        self.assertEqual(r5_sigterm_without_report_out(cb)["verdict"], "FAIL")
+        for s in cb.CANCEL_SIGNALS:  # handlers restored after main
+            self.assertIs(signal.getsignal(s), signal.default_int_handler if s == signal.SIGINT else signal.SIG_DFL)
+
+    def test_p1_7_directory_fsync_failure_retracts_pass_and_exits_fail(self) -> None:
+        real_fsync = os.fsync
+        dir_syncs: List[int] = []
+
+        def counting(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_syncs.append(fd)
+            real_fsync(fd)
+
+        with unittest.mock.patch.object(cb.os, "fsync", counting):
+            rc, rep = self._main("--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"))
+        self.assertEqual(len(dir_syncs), 1)  # destination directory fsynced after os.replace
+        res = r5_dir_fsync_failure(cb)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertIn(cb.RETRACTED_PASS_ERROR, res["errors"])
+
+    # --- P1-8 ---------------------------------------------------------------------------
+    def test_p1_8_report_out_followed_by_flag_invalidates_previous_path(self) -> None:
+        self.assertEqual(r5_report_out_followed_by_flag(cb)["verdict"], "FAIL")
+        result = self.root / "result.json"
+        result.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(SCRIPT), "--baseline-report", self.base, "--report-out",
+                               "result.json", "--report-out", "--quiet"], cwd=str(self.root),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=120)
+        self.assertEqual(proc.returncode, 2, proc.stderr.decode()[-2000:])
+        rep = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual((rep["verdict"], rep["mode"]), ("FAIL", "usage_error"))
+        self.assertFalse((self.root / "--quiet").exists())
+        for argv, want in ((["--report-out", "a", "--report-out", "--quiet"], "a"), (["--report-out", "-5"], "-5"),
+                           (["--report-out"], None), (["--report-out", ""], None), (["--report-out=--x"], "--x"),
+                           (["--report-out", "a", "--", "--report-out", "b"], "a")):
+            self.assertEqual(cb._prescan_report_out(argv), want, argv)
+
+    # --- P1-9 ---------------------------------------------------------------------------
+    def test_p1_9_provenance_strictly_typed_and_keys_redacted(self) -> None:
+        for value, tname in (({R5_HOST_KEY: "v1"}, "dict"), (["v1"], "list"), (3, "int"), (True, "bool"),
+                             ("", "str"), ("  ", "str"), (None, "NoneType")):
+            rep = cli_report(cb, nodes=r5_object_version_nodes(value) if value is not None else
+                             set_path(rk_nodes(), (0, "target", "version"), None))
+            self.assertEqual(rep["verdict"], "FAIL", value)
+            self.assertIn(f"rustkube node report #0: target.version must be a non-empty string (got {tname})",
+                          rep["errors"])
+        for path in (("target", "node_role"), ("mode",), ("captured_at_utc",)):
+            errs = cb.validate_report(set_path(rk_node(NODE_NAMES[0]), path, {"x": 1}), "r", "rustkube")
+            self.assertIn(f"r: {'.'.join(path)} must be a non-empty string (got dict)", errs)
+        errs = cb.validate_report(set_path(rk_node(NODE_NAMES[0]), ("capture", "duration_actual_sec"), "1"),
+                                  "r", "rustkube")
+        self.assertIn("r: capture.duration_actual_sec non_numeric", errs)
+        # a hostname used as an OBJECT KEY is redacted like any value, and never published at all here
+        cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.3"})
+        rep = run_compare(k3s_cluster(), cand)
+        self.assertIsNone(rep["rustkube"]["version"])
+        self.assertNotIn(R5_HOST_KEY, json.dumps(rep))
+        self.assertEqual(r5_redact_keys(cb)["verdict"], "FAIL")
+        self.assertEqual(cb.redact({R5_HOST_KEY: R5_HOST_KEY, 1: [R5_HOST_KEY]}, [R5_HOST_KEY]),
+                         {"<redacted-host>": "<redacted-host>", 1: ["<redacted-host>"]})
+
+
 # (description, exact unique substring of compare_baseline.py, replacement)
 MUTATIONS: List[Tuple[str, str, str]] = [
     ("pss gate <= becomes <", "ok = mib <= PSS_3NODE_LIMIT_MIB", "ok = mib < PSS_3NODE_LIMIT_MIB"),
@@ -2873,8 +3699,10 @@ MUTATIONS: List[Tuple[str, str, str]] = [
      "        elif False:\n            errors.append(f\"--measure-arg #{i} ({shown}) is not an allowed"),
     ("zero pss accepted", "    elif not pss:\n", "    elif False:\n"),
     ("write p95 <= becomes <", "ok = v <= API_WRITE_P95_LIMIT_MS", "ok = v < API_WRITE_P95_LIMIT_MS"),
-    ("write sample floor dropped", "if cproblem is not None or (cnt or 0) < min_samples:",
-     "if cproblem is not None:"),
+    # ("write sample floor dropped" in the write gate is an equivalent mutant since Astra R5 P1-3: the gate's
+    # observation check requires >= min_samples writes per node -- merged: on every node coverage entry, whose
+    # sum must equal the merged count -- so the gate-local floor is defense in depth, asserted directly in
+    # BehaviorTests.test_min_latency_samples_knob.)
     # ("api availability ignored" in the write gate is an equivalent mutant since Astra R4: the gate's
     # `write_throughput_problem` requires an observed, available API window on both sides.)
     ("per-pod strict < becomes <=", "ok = v < PER_POD_OVERHEAD_LIMIT_BYTES", "ok = v <= PER_POD_OVERHEAD_LIMIT_BYTES"),
@@ -3067,6 +3895,101 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     # Astra R4 P1-10: input errors name the role/index only, never the raw path.
     ("R4 P1-10 raw path echoed", "        raise InputError(f\"{what}: file not found\") from None",
      "        raise InputError(f\"{what}: file not found: {path}\") from None"),
+    # Astra R5 P1-1: merged per-pod overhead = worst node's PAIRED ratio, recomputed from node_per_pod.
+    ("R5 P1-1 merged per-pod recomputation dropped",
+     "    if report.get(\"mode\") == \"merged_cluster\":\n        total, problem, worst = merged_per_pod_overhead(",
+     "    if False:\n        total, problem, worst = merged_per_pod_overhead("),
+    ("R5 P1-1 merged scalar vs node ratios unchecked",
+     "    if (abs(merged_shim_pp - max(t[1] for t in totals)) > PER_POD_MERGE_TOL_BYTES\n",
+     "    if False and (abs(merged_shim_pp - max(t[1] for t in totals)) > PER_POD_MERGE_TOL_BYTES\n"),
+    ("R5 P1-1 first node instead of worst node",
+     "    worst = max(range(len(totals)), key=lambda k: totals[k][0])", "    worst = 0"),
+    ("R5 P1-1 merged node without pods accepted",
+     "        if pp is not None or not pods:\n            return None, (f\"merged node #{i} pod_count",
+     "        if False:\n            return None, (f\"merged node #{i} pod_count"),
+    ("R5 P1-1 merged pod count vs node sum unchecked", "    if pods_sum != merged_pods:", "    if False:"),
+    ("R5 P1-1 node_per_pod presence unchecked",
+     "    if (not isinstance(entries, list) or not entries or not isinstance(merged_nodes, list)\n"
+     "            or len(entries) != len(merged_nodes)):",
+     "    if False:"),
+    ("R5 P1-1 zero paired ratio with positive memory accepted",
+     "            if not ratio and mem_p is None and (mem_v or 0.0) > 0.0:", "            if False:"),
+    ("R5 P1-1 merged worst node drops shim share",
+     "        totals.append(((sv or 0.0) + (rv or 0.0), sv or 0.0, rv or 0.0))",
+     "        totals.append(((rv or 0.0), sv or 0.0, rv or 0.0))"),
+    # Astra R5 P1-2: archive corroboration includes the summed per-family rate_per_sec.
+    ("R5 P1-2 archived rate_per_sec not corroborated",
+     "    for f in (\"p50_ms\", \"p95_ms\", \"p99_ms\", \"count\", \"rate_per_sec\")",
+     "    for f in (\"p50_ms\", \"p95_ms\", \"p99_ms\", \"count\")"),
+    # Astra R5 P1-3: merged rate/count must equal the sum of the merged report's own node coverage.
+    ("R5 P1-3 merged coverage consistency not applied",
+     "        problems.extend(merged_coverage_consistency_problems(api, cov))", "        pass"),
+    ("R5 P1-3 merged rate vs node-rate sum unchecked",
+     "            if abs((m_rate or 0.0) - total) > MERGED_RATE_ABS_TOL + MERGED_RATE_REL_TOL * total:",
+     "            if False:"),
+    ("R5 P1-3 merged rate tolerance loosened to 1000%", "MERGED_RATE_REL_TOL = 1e-6", "MERGED_RATE_REL_TOL = 10.0"),
+    ("R5 P1-3 merged count vs node-count sum unchecked",
+     "        elif (m_cnt or 0) != sum(v or 0 for v, _p in node_cnts):", "        elif False:"),
+    # Astra R5 P1-4: a missing pod_count_node_name is never reconstructed from the measured hostname.
+    ("R5 P1-4 archived metric scope reconstructed from hostname",
+     "        if archived_scope and src == SHIM_PROCESS_COUNT_POD_SOURCE:", "        if archived_scope:"),
+    ("R5 P1-4 merged unrecorded node scopes accepted", "        if unscoped:\n", "        if False:\n"),
+    ("R5 P1-4 merged recorded flags optional",
+     "        if (not isinstance(recorded, list) or len(recorded) != len(per_node)\n"
+     "                or not all(isinstance(x, bool) for x in recorded)):",
+     "        if not isinstance(recorded, list):\n            recorded = [True] * len(per_node)\n        if False:"),
+    # Astra R5 P1-5: unblocked child mask; leader kept unreaped across every group signal.
+    ("R5 P1-5 child inherits caller's blocked mask",
+     "    return signal.pthread_sigmask(signal.SIG_UNBLOCK, CANCEL_SIGNALS)", "    return None"),
+    ("R5 P1-5 leader reaped before group signals (poll)",
+     "                if _await_leader_exit(proc.pid, pidfd, min(_POLL_SLICE_SEC, remaining)):",
+     "                if proc.poll() is not None or time.sleep(0.01):"),
+    ("R5 P1-5 non-reaping wait reaps (WNOWAIT dropped)",
+     "        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)",
+     "        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)"),
+    ("R5 P1-5 SIGKILL escalation dropped",
+     "            if _signal_group(pgid, signal.SIGKILL):  # stragglers and a leader that ignored SIGTERM",
+     "            if False:  # stragglers and a leader that ignored SIGTERM"),
+    # Astra R5 P1-6: fd-pinned cleanup, mount checks, st_nlink == 0 after rmdir.
+    ("R5 P1-6 top-level post-rmdir nlink unchecked", "                        if os.fstat(self.fd).st_nlink != 0:",
+     "                        if False:"),
+    ("R5 P1-6 subdir post-rmdir nlink unchecked", "                if os.fstat(cfd).st_nlink != 0:",
+     "                if False:"),
+    ("R5 P1-6 subdir mount check dropped", "                if _mount_problem(dir_fd, cfd):",
+     "                if False:"),
+    ("R5 P1-6 top-level mount check dropped", "                    elif _mount_problem(self.parent_fd, self.fd):",
+     "                    elif False:"),
+    ("R5 P1-6 mnt_id ignored", "    return pm is not None and cm is not None and pm != cm", "    return False"),
+    # Astra R5 P1-7: one commit boundary (whole-lifecycle deferral, durable publication, exit status).
+    ("R5 P1-7 recorded cancellation ignored at commit",
+     "    if guard.received:\n        report, cancelled = cancellation_report(",
+     "    if False:\n        report, cancelled = cancellation_report("),
+    ("R5 P1-7 cancellation during publication ignored", "            if guard.received and not cancelled:",
+     "            if False:"),
+    ("R5 P1-7 directory fsync dropped", "    try:\n        _fsync_dir(path.parent)\n    except OSError:",
+     "    try:\n        pass\n    except OSError:"),
+    ("R5 P1-7 non-durable PASS not retracted",
+     "        if report.get(\"verdict\") != \"FAIL\":\n            try:\n                retracted",
+     "        if False:\n            try:\n                retracted"),
+    ("R5 P1-7 publication failure exits PASS", "            return report, 1", "            return report, 0"),
+    ("R5 P1-7 deferral limited to child runs",
+     "    with CancelGuard() as guard:\n        return _main_guarded(argv, guard)",
+     "    guard = CancelGuard()\n    if True:\n        return _main_guarded(argv, guard)"),
+    # Astra R5 P1-8: option-looking --report-out values are never report paths.
+    ("R5 P1-8 option-looking --report-out value accepted",
+     "    return isinstance(val, str) and bool(val) and (not val.startswith(\"-\") "
+     "or bool(_NEGATIVE_NUMBER_RE.match(val)))",
+     "    return isinstance(val, str) and bool(val)"),
+    # Astra R5 P1-9: strictly typed provenance; dict keys redacted.
+    ("R5 P1-9 provenance type checks not applied",
+     "    errors.extend(f\"{role}: {p}\" for p in provenance_problems(report))\n", ""),
+    ("R5 P1-9 provenance string type unchecked", "        if not present or not _nonempty_str(raw):",
+     "        if not present:"),
+    ("R5 P1-9 untyped provenance published", "        \"version\": s(t.get(\"version\")),",
+     "        \"version\": t.get(\"version\"),"),
+    ("R5 P1-9 dict keys not redacted",
+     "        return {(_redact_str(k, names, secrets) if isinstance(k, str) else k): redact(v, names, secrets)",
+     "        return {k: redact(v, names, secrets)"),
 ]
 
 

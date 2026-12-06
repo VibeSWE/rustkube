@@ -1912,6 +1912,7 @@ def run_synthetic_probe(
 
     latencies_ms: List[float] = []
     errors = 0
+    redirect_refusals: List[str] = []
     opener = _no_redirect_opener(ssl_ctx)
     for _ in range(max(1, count)):
         t0 = time.perf_counter()
@@ -1926,13 +1927,21 @@ def run_synthetic_probe(
                     latencies_ms.append(dt_ms)
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
+                if str(getattr(exc, "msg", "") or "").startswith("redirect_refused:"):
+                    redirect_refusals.append(f"redirect_refused:{exc.code}")
                 exc.close()
             errors += 1
 
     if not latencies_ms:
+        # Keep the diagnostic (Astra R5): a refused 3xx is reported as `redirect_refused:<code>`, never
+        # collapsed into the generic all-probes-failed summary (the redirect target is never recorded).
         return {
             "available": False,
-            "reason": f"all_{count}_probes_failed",
+            "reason": (
+                f"{redirect_refusals[0]} ({len(redirect_refusals)}/{max(1, count)} probes)"
+                if redirect_refusals
+                else f"all_{count}_probes_failed"
+            ),
             "url": clean_url,
             "p50_ms": None,
             "p95_ms": None,
@@ -5190,6 +5199,50 @@ def merge_node_reports(
         else "per_pod_shim"
     )
 
+    # Per-pod shares are PAIRED ratios (Astra R5 P1-1): each node's `per_pod_*` is the median of its own
+    # per-interval (memory / that interval's pod count) ratios, so the cluster figure is the worst node's
+    # paired ratio. Dividing the summed median memory by the summed final pod counts would pair memory
+    # with an unrelated denominator (e.g. 3 x 2 MiB/pod reported as ~89 KiB/pod). A node without a finite
+    # paired ratio makes the cluster figure unknown (None), never silently dropped from the aggregate.
+    # A zero paired ratio next to positive memory on a node with pods is a contradiction (it would hide that
+    # memory, Astra R3 P1-3): the ratio is unknown, never 0.
+    ratio_memory = {
+        "per_pod_shim_pss_bytes": "shim_total_pss_bytes",
+        "per_pod_shim_rss_bytes": "shim_total_rss_bytes",
+        "per_pod_runtime_amortized_pss_bytes": "runtime_daemon_pss_bytes",
+    }
+
+    def _node_ratio(r: Dict[str, Any], field: str) -> Optional[float]:
+        sh = r["summary"]["shim_accounting"]
+        val = sh.get(field)
+        if isinstance(val, bool):
+            return None
+        f = safe_float(val)
+        if f is None or not math.isfinite(f) or f < 0.0:
+            return None
+        mem = safe_float(sh.get(ratio_memory[field]))
+        if f == 0.0 and (mem or 0.0) > 0.0 and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
+            return None
+        return f
+
+    node_per_pod = [
+        {
+            "node_index": idx,
+            "pod_count": r["summary"]["shim_accounting"].get("pod_count"),
+            "pod_count_source": r["summary"]["shim_accounting"].get("pod_count_source"),
+            "per_pod_shim_pss_bytes": _node_ratio(r, "per_pod_shim_pss_bytes"),
+            "per_pod_shim_rss_bytes": _node_ratio(r, "per_pod_shim_rss_bytes"),
+            "per_pod_runtime_amortized_pss_bytes": _node_ratio(r, "per_pod_runtime_amortized_pss_bytes"),
+        }
+        for idx, r in enumerate(reports)
+    ]
+
+    def _worst_paired(field: str) -> Optional[float]:
+        vals = [n[field] for n in node_per_pod]
+        if not vals or any(v is None for v in vals):
+            return None
+        return round(max(vals), 2)
+
     shim_acc = {
         "model": model,
         "pod_count": pod_count,
@@ -5199,6 +5252,12 @@ def merge_node_reports(
         "node_pod_count_node_names": [
             r["summary"]["shim_accounting"].get("pod_count_node_name") for r in reports
         ],
+        # Whether each node capture RECORDED its pod-count node scope (Astra R5 P1-4): a legacy capture
+        # without the field and a capture that recorded "no --node-name override" (null) must stay
+        # distinguishable after the merge; a missing scope is never filled in from the hostname.
+        "node_pod_count_node_name_recorded": [
+            "pod_count_node_name" in r["summary"]["shim_accounting"] for r in reports
+        ],
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim_pss,
         "shim_total_rss_bytes": shim_rss,
@@ -5207,16 +5266,19 @@ def merge_node_reports(
         ),
         "per_pod_shim_pss_bytes": 0.0
         if (model == "zero_shim" and shim_pss == 0)
-        else (round(shim_pss / pod_count, 2) if pod_count else None),
+        else _worst_paired("per_pod_shim_pss_bytes"),
         "per_pod_shim_rss_bytes": 0.0
         if (model == "zero_shim" and shim_rss == 0)
-        else (round(shim_rss / pod_count, 2) if pod_count else None),
+        else _worst_paired("per_pod_shim_rss_bytes"),
         "runtime_daemon_process_count": sum(
             r["summary"]["shim_accounting"]["runtime_daemon_process_count"] for r in reports
         ),
         "runtime_daemon_pss_bytes": rt_pss,
         "runtime_daemon_rss_bytes": rt_rss,
-        "per_pod_runtime_amortized_pss_bytes": round(rt_pss / pod_count, 2) if pod_count else None,
+        "per_pod_runtime_amortized_pss_bytes": _worst_paired("per_pod_runtime_amortized_pss_bytes"),
+        "per_pod_aggregation": "worst_node_paired_ratio",
+        # index-aligned with `merged_nodes` (no hostnames): consumers recompute the cluster figure from it
+        "node_per_pod": node_per_pod,
     }
 
     # Conservative cluster latency = worst-node (max) p50/p95/p99 across nodes

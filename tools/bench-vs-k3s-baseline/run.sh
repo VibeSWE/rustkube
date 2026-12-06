@@ -24,6 +24,8 @@
 #   # when its per-node captures are supplied too (re-merged and field-for-field
 #   # corroborated). The write-latency SLO also needs an observed, positive write rate
 #   # on both sides within --throughput-tolerance-pct (default 10) of each other.
+#   # Archived captures without a recorded pod_count_node_name qualify only with a local
+#   # shim_process_count pod count (a kubelet gauge could have been a peer's).
 #
 #   # (a) live: verify the shipped release binary + serving identity, capture THIS
 #   #     node (single-node capture), merge with the 2 peer nodes' captures, compare.

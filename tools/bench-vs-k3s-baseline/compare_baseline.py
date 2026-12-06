@@ -47,6 +47,17 @@ equivalent positive write throughput on both sides; core RSS must be >= core PSS
 it) inside an identity-pinned private directory; and every input/validation error is published as an
 atomic FAIL report that never echoes input paths.
 
+Astra R5: merged per-pod overhead is the worst node's PAIRED per-interval ratio (recomputed from
+`shim_accounting.node_per_pod`; never summed runtime PSS / summed final pod count); archive corroboration
+covers the per-family `rate_per_sec`; a merged report's rate/count must equal the sum of its own per-node
+coverage; a missing `pod_count_node_name` is never reconstructed from the hostname (archived captures
+qualify only with a local `shim_process_count` pod count); SIGINT/SIGTERM are deferred by a Python-level
+guard (never blocked in the OS mask children inherit) for the whole `main()`, the child's group is signalled
+only while its unreaped leader pins the PGID, and one commit boundary (durable publish incl. directory
+fsync) decides verdict and exit status; capture cleanup stays descriptor-pinned through a verified rmdir;
+a `--report-out` followed by another flag is never a report path; provenance fields are strictly typed and
+redaction covers dict keys.
+
 `--measure-arg` is restricted to `MEASURE_ARG_VALUE_FLAGS` / `MEASURE_ARG_BOOL_FLAGS`
 (metrics/probe tuning only); mode, target, identity, pod-count/node-scope, process-discovery
 and output flags of measure.py are harness-owned and rejected as usage errors.
@@ -79,6 +90,7 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -145,6 +157,8 @@ LATENCY_PERCENTILE_FIELDS = ("p50_ms", "p95_ms", "p99_ms")
 
 # Astra R4 P1-1: summary fields an archived merged baseline must share with the in-repo re-merge of
 # the per-node captures it was built from (pure sums / worst-node maxima in every harness version).
+# Astra R5 P1-2: the summed per-family interval throughput (`rate_per_sec`) is corroborated too, so an
+# archive cannot claim a 100x heavier write workload than its own per-node captures observed.
 ARCHIVED_MERGE_CORROBORATED_PATHS: Tuple[Tuple[str, ...], ...] = (
     ("target", "node_count"),
     ("capture", "sample_count"),
@@ -165,7 +179,7 @@ ARCHIVED_MERGE_CORROBORATED_PATHS: Tuple[Tuple[str, ...], ...] = (
 ) + tuple(
     ("summary", "latency", "api", fam, f)
     for fam in ("all", "writes", "reads")
-    for f in ("p50_ms", "p95_ms", "p99_ms", "count")
+    for f in ("p50_ms", "p95_ms", "p99_ms", "count", "rate_per_sec")
 )
 
 RUSTKUBE_COMPILER = "rustc"
@@ -420,6 +434,40 @@ def latency_observation_problems(report: Any, min_samples: int) -> List[str]:
             problems.append(f"merged node #{i}: latency.api.node_coverage entry malformed")
             continue
         problems.extend(f"merged node #{i}: {p}" for p in api_observation_problems(entry, min_samples))
+    if not problems:
+        problems.extend(merged_coverage_consistency_problems(api, cov))
+    return problems
+
+
+# Astra R5 P1-3: merged `rate_per_sec` is a 4-decimal rounded sum of the per-node rates; allow only that
+# rounding (plus a relative float epsilon), never a different workload.
+MERGED_RATE_ABS_TOL = 1e-4
+MERGED_RATE_REL_TOL = 1e-6
+
+
+def merged_coverage_consistency_problems(api: Dict[str, Any], cov: Sequence[Any]) -> List[str]:
+    """A merged summary must be the aggregate of its own per-node coverage (Astra R5 P1-3): per family the
+    merged `count` equals the sum of the node counts and the merged `rate_per_sec` equals the sum of the
+    node rates. A pre-merged report claiming 2.1 writes/s over nodes that each observed 7 writes/s (or
+    vice versa) contradicts itself and is rejected instead of being compared."""
+    problems: List[str] = []
+    for fam in REQUIRED_LATENCY_FAMILIES:
+        m_rate, mrp = number_at(api, (fam, "rate_per_sec"))
+        m_cnt, mcp = count_at(api, (fam, "count"))
+        node_rates = [number_at(e, (fam, "rate_per_sec")) for e in cov]
+        node_cnts = [count_at(e, (fam, "count")) for e in cov]
+        if mrp is not None or any(p is not None for _v, p in node_rates):
+            problems.append(f"latency.api.{fam}.rate_per_sec unusable on the merged summary or a node coverage entry")
+        else:
+            total = sum(v or 0.0 for v, _p in node_rates)
+            if abs((m_rate or 0.0) - total) > MERGED_RATE_ABS_TOL + MERGED_RATE_REL_TOL * total:
+                problems.append(f"latency.api.{fam}.rate_per_sec ({m_rate or 0.0:.4f}/s) contradicts the sum of its "
+                                f"per-node coverage rates ({total:.4f}/s)")
+        if mcp is not None or any(p is not None for _v, p in node_cnts):
+            problems.append(f"latency.api.{fam}.count unusable on the merged summary or a node coverage entry")
+        elif (m_cnt or 0) != sum(v or 0 for v, _p in node_cnts):
+            problems.append(f"latency.api.{fam}.count ({m_cnt}) contradicts the sum of its per-node coverage counts "
+                            f"({sum(v or 0 for v, _p in node_cnts)})")
     return problems
 
 
@@ -454,6 +502,38 @@ def core_rss_problems(mem: Any) -> List[str]:
     return problems
 
 
+# Published provenance fields (`_provenance`) and their strict types (Astra R5 P1-9): an object/array/
+# number/bool where a string belongs is a validation error, never copied into the published report.
+PROVENANCE_STR_FIELDS: Tuple[Tuple[str, ...], ...] = (
+    ("target", "version"),
+    ("target", "node_role"),
+    ("mode",),
+    ("captured_at_utc",),
+)
+PROVENANCE_NUMBER_FIELDS: Tuple[Tuple[str, ...], ...] = (
+    ("capture", "duration_actual_sec"),
+)
+
+
+def _nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def provenance_problems(report: Dict[str, Any]) -> List[str]:
+    """Strict type checks of every provenance field the comparison publishes (Astra R5 P1-9)."""
+    problems: List[str] = []
+    for path in PROVENANCE_STR_FIELDS:
+        present, raw = _get_path(report, path)
+        if not present or not _nonempty_str(raw):
+            problems.append(f"{'.'.join(path)} must be a non-empty string (got "
+                            f"{'missing' if not present else type(raw).__name__})")
+    for path in PROVENANCE_NUMBER_FIELDS:
+        _v, problem = number_at(report, path)
+        if problem is not None:
+            problems.append(f"{'.'.join(path)} {problem}")
+    return problems
+
+
 def validate_report(report: Any, role: str, expected_target: str,
                     min_samples: int = DEFAULT_MIN_LATENCY_SAMPLES) -> List[str]:
     """Structural + provenance validation of one measure.py report. Returns errors."""
@@ -477,6 +557,7 @@ def validate_report(report: Any, role: str, expected_target: str,
     detected = report["target"].get("detected")
     if detected != expected_target:
         errors.append(f"{role}: target.detected={detected!r} (expected {expected_target!r})")
+    errors.extend(f"{role}: {p}" for p in provenance_problems(report))
     sc, problem = count_at(report, ("capture", "sample_count"))
     if problem is not None:
         errors.append(f"{role}: capture.sample_count {problem}")
@@ -574,6 +655,17 @@ def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
         if not isinstance(per_names, list) or len(per_names) != len(per_node):
             errors.append(f"{role}: shim_accounting.node_pod_count_node_names missing or length mismatch")
             return errors
+        recorded = shim.get("node_pod_count_node_name_recorded")
+        if (not isinstance(recorded, list) or len(recorded) != len(per_node)
+                or not all(isinstance(x, bool) for x in recorded)):
+            errors.append(f"{role}: shim_accounting.node_pod_count_node_name_recorded missing or malformed "
+                          "(re-merge the per-node captures with the in-repo harness)")
+            return errors
+        unscoped = [i for i, (s, rec) in enumerate(zip(per_node, recorded))
+                    if not rec and s != SHIM_PROCESS_COUNT_POD_SOURCE]
+        if unscoped:
+            errors.append(f"{role}: merged node(s) #{unscoped} never recorded their pod-count node scope "
+                          "(pod_count_node_name missing; a peer gauge cannot be ruled out)")
         seen_scopes: Dict[str, int] = {}
         for i, (s, scoped) in enumerate(zip(per_node, per_names)):
             hn = merged_nodes[i] if isinstance(merged_nodes, list) and i < len(merged_nodes) else None
@@ -676,9 +768,12 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str,
     """Validate one node's shim/runtime/pod-count inputs to the merged per-pod metric.
 
     `archived_scope` (archived Phase-0 K3s per-node captures only, Astra R4 P1-1): those captures predate
-    the `pod_count_node_name` field. A missing field is reconstructed as "this host" ONLY for sources whose
-    scope is node-local by construction (`metrics_kubelet_running_pods`, `shim_process_count`); a
-    `kubectl_node_scoped` count without its recorded node name stays unverifiable and is rejected.
+    the `pod_count_node_name` field. A missing field is NEVER reconstructed from the measured hostname
+    (Astra R5 P1-4): a kubelet gauge (`metrics_kubelet_running_pods`) or kubectl count may have been
+    selected for a PEER node via measure.py `--node-name`, so three capture hosts would only appear to prove
+    three distinct pod-count scopes. The relaxation covers only `shim_process_count`, which counts this
+    host's own /proc shim processes (no node selection is involved; pod_count == shim_process_count ==
+    by_role.pod_shim.count is enforced) and claims no gauge node identity (scope key None).
 
     Returns (errors, node-scope key used for the cross-node distinctness check).
     """
@@ -726,10 +821,17 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str,
         errors.append(f"{role}: shim_accounting positive shim PSS/RSS requires shim_process_count > 0")
     pods, pproblem = count_at(shim, ("pod_count",))
     if pproblem is None and pods:
-        for field in ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes"):
-            _v, problem = number_at(shim, (field,))
+        for field, mem_field in (("per_pod_shim_pss_bytes", "shim_total_pss_bytes"),
+                                 ("per_pod_runtime_amortized_pss_bytes", "runtime_daemon_pss_bytes")):
+            ratio, problem = number_at(shim, (field,))
             if problem is not None:
                 errors.append(f"{role}: shim_accounting.{field} {problem} with pod_count={pods}")
+                continue
+            mem_v, mem_p = number_at(shim, (mem_field,))
+            # a zero paired per-pod ratio next to positive memory would hide that memory (Astra R5 P1-1)
+            if not ratio and mem_p is None and (mem_v or 0.0) > 0.0:
+                errors.append(f"{role}: shim_accounting.{field} == 0 with {mem_field} > 0 and pod_count={pods} "
+                              "(paired per-pod ratio contradicts the measured memory)")
     src = shim.get("pod_count_source")
     if src not in NODE_POD_SOURCES:
         errors.append(f"{role}: shim_accounting.pod_count_source={src!r} is not a measured node-local "
@@ -751,12 +853,15 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str,
     host = node.get("host")
     hn = host.get("hostname") if isinstance(host, dict) else None
     if "pod_count_node_name" not in shim:
-        # archived: reconstructed as "this host"; a kubectl_node_scoped count is still rejected just below
-        # (it needs its recorded node name), and an unknown source was already rejected above.
-        if not archived_scope:
-            errors.append(f"{role}: shim_accounting.pod_count_node_name missing (capture predates pod-count "
-                          "node-scope provenance; re-capture with the in-repo harness)")
+        if archived_scope and src == SHIM_PROCESS_COUNT_POD_SOURCE:
+            # local /proc shim count: self-scoped by construction, no node identity is claimed or fabricated
             return errors, None
+        errors.append(f"{role}: shim_accounting.pod_count_node_name missing: the {src!r} pod count has no "
+                      "recorded node scope (it may be a peer node's gauge selected via --node-name; the "
+                      "measured hostname is never substituted). Re-capture with the in-repo harness"
+                      + ("" if not archived_scope else
+                         " (archived captures qualify only with a local shim_process_count pod count)"))
+        return errors, None
     scoped = shim.get("pod_count_node_name")
     if src in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:
         errors.append(f"{role}: {src} pod count without a recorded pod_count_node_name")
@@ -1052,8 +1157,56 @@ def _criterion(gid: str) -> str:
     raise KeyError(gid)
 
 
+# measure.merge_node_reports rounds the worst-node paired ratios to 2 decimals.
+PER_POD_MERGE_TOL_BYTES = 0.011
+
+
+def merged_per_pod_overhead(shim: Dict[str, Any], merged_nodes: Any, merged_shim_pp: float, merged_rt_pp: float,
+                            merged_pods: int) -> Tuple[Optional[float], Optional[str], Dict[str, Any]]:
+    """Cluster per-pod overhead of a merged report from its per-node PAIRED ratios (Astra R5 P1-1).
+
+    Every node's `per_pod_*` share is the median of its own per-interval (memory / that interval's pod
+    count) ratios, so the cluster figure is the WORST node's paired shim + runtime share, recomputed from
+    `shim_accounting.node_per_pod` (one entry per merged node, each with pods). Dividing summed runtime PSS
+    by the summed final pod count is never used: it pairs memory with an unrelated denominator. The merged
+    scalars and pod count must agree with the per-node entries (a contradicting pre-merged report fails).
+    """
+    entries = shim.get("node_per_pod")
+    if (not isinstance(entries, list) or not entries or not isinstance(merged_nodes, list)
+            or len(entries) != len(merged_nodes)):
+        return None, ("shim_accounting.node_per_pod missing or not one entry per merged node (per-node paired "
+                      "per-pod ratios are required; re-merge with the in-repo harness)"), {}
+    totals: List[Tuple[float, float, float]] = []
+    pods_sum = 0
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("node_index") != i:
+            return None, f"shim_accounting.node_per_pod #{i} malformed", {}
+        pods, pp = count_at(entry, ("pod_count",))
+        if pp is not None or not pods:
+            return None, (f"merged node #{i} pod_count {pp or 0}: no pods to pair its runtime/shim memory with "
+                          "(every merged node needs its own paired per-pod ratio)"), {}
+        sv, sp = number_at(entry, ("per_pod_shim_pss_bytes",))
+        rv, rp = number_at(entry, ("per_pod_runtime_amortized_pss_bytes",))
+        if sp is not None or rp is not None:
+            return None, (f"merged node #{i} per-pod ratio unusable (shim {sp or 'ok'}, runtime {rp or 'ok'})"), {}
+        pods_sum += pods or 0
+        totals.append(((sv or 0.0) + (rv or 0.0), sv or 0.0, rv or 0.0))
+    worst = max(range(len(totals)), key=lambda k: totals[k][0])
+    if (abs(merged_shim_pp - max(t[1] for t in totals)) > PER_POD_MERGE_TOL_BYTES
+            or abs(merged_rt_pp - max(t[2] for t in totals)) > PER_POD_MERGE_TOL_BYTES):
+        return None, ("merged per-pod shares contradict the worst-node paired ratios of shim_accounting."
+                      "node_per_pod"), {}
+    if pods_sum != merged_pods:
+        return None, (f"shim_accounting.pod_count ({merged_pods}) != sum of node_per_pod pod counts "
+                      f"({pods_sum})"), {}
+    return totals[worst][0], None, {"worst_node_index": worst, "per_pod_shim_pss_bytes": totals[worst][1],
+                                    "per_pod_runtime_amortized_pss_bytes": totals[worst][2],
+                                    "aggregation": "worst_node_paired_ratio"}
+
+
 def per_pod_overhead_bytes(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str], Dict[str, Any]]:
-    """per-pod overhead = per-pod shim PSS + runtime-daemon PSS amortized over node-local pods."""
+    """per-pod overhead = per-pod shim PSS + runtime-daemon PSS amortized over node-local pods (paired
+    per-interval ratios; merged cluster reports use the worst node's paired ratio, Astra R5 P1-1)."""
     shim = (report.get("summary") or {}).get("shim_accounting")
     parts: Dict[str, Any] = {"pod_count": None, "per_pod_shim_pss_bytes": None,
                              "per_pod_runtime_amortized_pss_bytes": None}
@@ -1073,6 +1226,13 @@ def per_pod_overhead_bytes(report: Dict[str, Any]) -> Tuple[Optional[float], Opt
         return None, f"shim_accounting.per_pod_runtime_amortized_pss_bytes {problem}", parts
     parts["per_pod_shim_pss_bytes"] = shim_pp
     parts["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+    if report.get("mode") == "merged_cluster":
+        total, problem, worst = merged_per_pod_overhead(shim, report.get("merged_nodes"), shim_pp or 0.0,
+                                                        rt_pp or 0.0, pods or 0)
+        if problem is not None:
+            return None, problem, parts
+        parts.update(worst)
+        return total, None, parts
     total = (shim_pp or 0.0) + (rt_pp or 0.0)
     return total, None, parts
 
@@ -1168,10 +1328,12 @@ def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int, baseline
     else:
         v = total or 0.0
         ok = v < PER_POD_OVERHEAD_LIMIT_BYTES
+        scope = (f"worst merged node #{parts['worst_node_index']}, paired per-interval ratios"
+                 if "worst_node_index" in parts else f"over {parts['pod_count']} pods")
         g = _gate(gid, _criterion(gid), "PASS" if ok else "FAIL", v / KIB, limit_kib, "<", "KiB",
                   f"({parts['per_pod_shim_pss_bytes']:.1f} B shim + "
-                  f"{parts['per_pod_runtime_amortized_pss_bytes']:.1f} B runtime amortized over "
-                  f"{parts['pod_count']} pods) < {limit_kib:.0f} KiB")
+                  f"{parts['per_pod_runtime_amortized_pss_bytes']:.1f} B runtime amortized; {scope}) "
+                  f"{'<' if ok else '>='} {limit_kib:.0f} KiB")
         g["components"] = parts
         gates.append(g)
     return gates
@@ -1477,114 +1639,260 @@ class CaptureCancelled(Exception):
             return f"signal {self.signum}"
 
 
-def _process_group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
+class CancelGuard:
+    """Python-level SIGINT/SIGTERM deferral (Astra R5 P1-5 / P1-7).
+
+    While active, SIGINT/SIGTERM only RECORD the signal (nothing is raised mid-operation). The OS signal
+    mask is never used for deferral, so spawned children start with SIGINT/SIGTERM unblocked and, since
+    exec resets caught dispositions to SIG_DFL, with default handling. Re-entrant: a nested guard (e.g.
+    `_run` inside `main`) shares the outermost guard's record, so one cancellation is seen everywhere.
+    Handlers can only be installed on the main thread; elsewhere the guard is inert.
+    """
+
+    _active: Optional["CancelGuard"] = None
+
+    def __init__(self) -> None:
+        self.received: List[int] = []
+        self._prev: Dict[int, Any] = {}
+        self._owner = False
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        self.received.append(signum)
+
+    def __enter__(self) -> "CancelGuard":
+        outer = CancelGuard._active
+        if outer is not None:
+            self.received = outer.received  # shared record
+            return self
+        if threading.current_thread() is threading.main_thread():
+            for s in CANCEL_SIGNALS:
+                self._prev[s] = signal.signal(s, self._on_signal)
+            self._owner = True
+            CancelGuard._active = self
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        if self._owner:
+            CancelGuard._active = None
+            for s, handler in self._prev.items():
+                if handler is not None:
+                    signal.signal(s, handler)
+            self._owner = False
         return False
-    except PermissionError:
+
+
+def _unblock_cancel_signals() -> Any:
+    """Unblock SIGINT/SIGTERM in the spawning thread for the duration of a spawn (Astra R5 P1-5): the child
+    inherits the spawning thread's mask across fork+exec, so even a mask inherited from OUR parent is never
+    passed on. A signal pending meanwhile is delivered to the active CancelGuard (recorded, not raised)."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "pthread_sigmask"):
+        return None
+    return signal.pthread_sigmask(signal.SIG_UNBLOCK, CANCEL_SIGNALS)
+
+
+def _restore_signal_mask(old_mask: Any) -> None:
+    if old_mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _leader_exited_nowait(pid: int) -> bool:
+    """True once the group leader has exited, WITHOUT reaping it (`WNOWAIT`): an unreaped zombie keeps
+    owning its PID and therefore the PGID, so the group id can never be recycled while we signal it.
+    ECHILD (already reaped elsewhere) is terminal and reported as exited."""
+    try:
+        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
         return True
-    return True
+    return res is not None
 
 
-def _terminate_process_group(proc: "subprocess.Popen[bytes]", grace: float = KILL_GRACE_SEC) -> None:
-    """SIGTERM the child's whole process group, escalate to SIGKILL, reap the leader, and wait (bounded)
-    until no group member (e.g. an orphaned grandchild being reaped by init) is left."""
-    pgid = proc.pid  # start_new_session=True: the child leads its own session and process group
+def _leader_reaped(pid: int) -> bool:
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    return False
+
+
+def _live_group_members(pgid: int, leader: int) -> Optional[List[int]]:
+    """Live (non-zombie) members of process group `pgid` other than its (possibly zombie) leader, from
+    /proc; None when /proc is unavailable."""
     try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(pgid, signal.SIGKILL)  # stragglers and a leader that ignored SIGTERM
-    except ProcessLookupError:
-        pass
-    proc.wait()
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
-            try:
-                pipe.close()
-            except OSError:
-                pass
-    deadline = time.monotonic() + GROUP_REAP_TIMEOUT_SEC
-    while _process_group_alive(pgid) and time.monotonic() < deadline:
+        pids = [int(d) for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return None
+    out: List[int] = []
+    for pid in pids:
+        if pid == leader:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue  # exited meanwhile
+        fields = raw[raw.rfind(b")") + 2:].split()
+        if len(fields) < 3:
+            continue
+        state, pgrp = fields[0], fields[2]
+        if pgrp == str(pgid).encode() and state not in (b"Z", b"X"):
+            out.append(pid)
+    return out
+
+
+def _group_finished(pgid: int) -> bool:
+    """Leader exited (zombie, still unreaped) and no other live member is left in its process group."""
+    if not _leader_exited_nowait(pgid):
+        return False
+    members = _live_group_members(pgid, pgid)
+    return members is not None and not members
+
+
+def _wait_group_finished(pgid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if _group_finished(pgid):
+            return True
+        if _leader_reaped(pgid) or time.monotonic() >= deadline:
+            return False
         time.sleep(0.01)
 
 
-def _drain_pending(sigs: Sequence[int]) -> List[int]:
-    """Consume (never deliver) cancel signals that arrived while they were blocked."""
-    got: List[int] = []
-    if not (hasattr(signal, "sigpending") and hasattr(signal, "sigtimedwait")):
-        return got
-    for s in sigs:
-        while s in signal.sigpending():
-            if signal.sigtimedwait([s], 0) is None:
-                break
-            got.append(s)
-    return got
+def _signal_group(pgid: int, sig: int) -> bool:
+    """Signal the process group only while its leader is still unreaped (PGID pinned). ESRCH and an
+    already-reaped leader are terminal: False, and no further group signal is ever sent."""
+    if _leader_reaped(pgid):
+        return False
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _terminate_process_group(proc: "subprocess.Popen[bytes]", grace: Optional[float] = None) -> None:
+    """SIGTERM the child's whole process group, wait (bounded) for it, escalate to SIGKILL, wait until no
+    live member is left, then reap the leader exactly ONCE (Astra R5 P1-5).
+
+    The leader is never reaped before the last group signal and group-empty check: `_run` waits for it with
+    `WNOWAIT`, so a successful child is still an unreaped zombie here and its PGID cannot be recycled by an
+    unrelated process group in between (no `killpg` on a reused PGID)."""
+    pgid = proc.pid  # start_new_session=True: the child leads its own session and process group
+    grace = KILL_GRACE_SEC if grace is None else grace
+    if proc.returncode is None:
+        if _signal_group(pgid, signal.SIGTERM):
+            _wait_group_finished(pgid, grace)
+            if _signal_group(pgid, signal.SIGKILL):  # stragglers and a leader that ignored SIGTERM
+                _wait_group_finished(pgid, GROUP_REAP_TIMEOUT_SEC)
+        try:
+            proc.wait()  # the single reap, after the last group signal
+        except ChildProcessError:
+            pass
+
+
+def _start_reader(pipe: Any, sink: List[bytes]) -> Optional[threading.Thread]:
+    """Drain a child pipe on a thread (reads never reap the leader, unlike `communicate`). The caller closes
+    the pipe only after this thread finished, so a read can never hit a closed or recycled descriptor."""
+    if pipe is None:
+        return None
+    fd = pipe.fileno()
+
+    def pump() -> None:
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            sink.append(chunk)
+
+    t = threading.Thread(target=pump, name="rk-bench-pipe", daemon=True)
+    t.start()
+    return t
+
+
+def _await_leader_exit(pid: int, pidfd: Optional[int], timeout: float) -> bool:
+    if pidfd is not None:
+        try:
+            ready, _w, _x = select.select([pidfd], [], [], timeout)
+        except OSError:
+            ready = []
+        return bool(ready) or _leader_exited_nowait(pid)
+    if _leader_exited_nowait(pid):
+        return True
+    time.sleep(min(timeout, 0.02))
+    return _leader_exited_nowait(pid)
 
 
 def _run(cmd: Sequence[str], timeout: float, *, pass_fds: Sequence[int] = ()) -> Tuple[int, str, str]:
-    """Run a child in an OWNED process group (Astra R4 P1-7).
+    """Run a child in an OWNED process group (Astra R4 P1-7, R5 P1-5).
 
-    SIGINT/SIGTERM are blocked across spawn + handler registration (a signal arriving then is deferred,
-    not lost) and across teardown. The handler only records the signal; the wait loop notices it, and
-    teardown always SIGTERMs -> SIGKILLs and reaps the entire child process group (also on timeout and on
-    any exception) before the caller's cleanup runs. A recorded signal is then raised as
-    `CaptureCancelled`, so the caller can publish a FAIL verdict instead of dying mid-run.
+    SIGINT/SIGTERM are deferred by a Python-level `CancelGuard` (shared with `main`), never by blocking them
+    in the OS mask, so the child starts with them unblocked and can terminate gracefully. The leader is
+    waited for without being reaped; teardown always SIGTERMs -> SIGKILLs the entire group while the leader
+    still pins the PGID, then reaps it once (also on timeout, cancellation and any exception). A recorded
+    signal is raised as `CaptureCancelled` so the caller publishes a FAIL verdict instead of dying mid-run.
     """
-    in_main = threading.current_thread() is threading.main_thread()
-    can_mask = in_main and hasattr(signal, "pthread_sigmask")
-    received: List[int] = []
-    prev_handlers: Dict[int, Any] = {}
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS) if can_mask else None
-    proc: Optional["subprocess.Popen[bytes]"] = None
-    try:
+    with CancelGuard() as guard:
+        if guard.received:
+            raise CaptureCancelled(guard.received[0])  # cancellation pending: never start another child
+        proc: Optional["subprocess.Popen[bytes]"] = None
+        pidfd: Optional[int] = None
+        readers: List[Tuple[Any, threading.Thread]] = []
+        out: List[bytes] = []
+        err: List[bytes] = []
+        status = "exited"
         try:
-            proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True, pass_fds=tuple(pass_fds))
-        except FileNotFoundError:
-            return 127, "", "executable not found"
-        except PermissionError:
-            return 126, "", "executable not runnable"
-        if in_main:
-            def _on_signal(signum: int, _frame: Any) -> None:
-                received.append(signum)
-
-            for s in CANCEL_SIGNALS:
-                prev_handlers[s] = signal.signal(s, _on_signal)
-        if can_mask:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)  # deferred signals are delivered now
-        deadline = time.monotonic() + timeout
-        while True:
-            if received:
-                return 130, "", "cancelled"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return 124, "", f"timed out after {timeout:.0f}s"
+            old_mask = _unblock_cancel_signals()
             try:
-                out, err = proc.communicate(timeout=min(_POLL_SLICE_SEC, remaining))
-            except subprocess.TimeoutExpired:
-                continue
-            return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
-    finally:
-        if can_mask:
-            signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)  # defer signals during teardown
-        try:
-            if proc is not None:
-                _terminate_process_group(proc)
+                proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, start_new_session=True, pass_fds=tuple(pass_fds))
+            except FileNotFoundError:
+                return 127, "", "executable not found"
+            except PermissionError:
+                return 126, "", "executable not runnable"
+            finally:
+                _restore_signal_mask(old_mask)
+            if hasattr(os, "pidfd_open"):
+                try:
+                    pidfd = os.pidfd_open(proc.pid)
+                except OSError:
+                    pidfd = None
+            for pipe, sink in ((proc.stdout, out), (proc.stderr, err)):
+                t = _start_reader(pipe, sink)
+                if t is not None:
+                    readers.append((pipe, t))
+            deadline = time.monotonic() + timeout
+            while True:
+                if guard.received:
+                    status = "cancelled"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status = "timeout"
+                    break
+                if _await_leader_exit(proc.pid, pidfd, min(_POLL_SLICE_SEC, remaining)):
+                    break
         finally:
-            for s, handler in prev_handlers.items():
-                signal.signal(s, handler)
-            if can_mask:
-                received.extend(_drain_pending(CANCEL_SIGNALS))
-                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        if received:
-            raise CaptureCancelled(received[0])
+            if proc is not None:
+                try:
+                    _terminate_process_group(proc)
+                finally:
+                    for pipe, t in readers:
+                        t.join(timeout=KILL_GRACE_SEC)
+                        if not t.is_alive():  # never close a descriptor a reader may still be blocked on
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    if pidfd is not None:
+                        os.close(pidfd)
+        if guard.received:
+            raise CaptureCancelled(guard.received[0])
+        if status == "timeout":
+            return 124, "", f"timed out after {timeout:.0f}s"
+        rc = proc.returncode if proc is not None and proc.returncode is not None else 1
+        return rc, b"".join(out).decode("utf-8", "replace"), b"".join(err).decode("utf-8", "replace")
 
 
 CAPTURE_FILE_NAME = "rustkube-capture.json"
@@ -1619,6 +1927,66 @@ def trusted_parent_problem(st: os.stat_result) -> Optional[str]:
     return None
 
 
+MAX_CLEANUP_DEPTH = 16
+
+
+def _fd_mount_id(fd: int) -> Optional[int]:
+    """Mount ID of an open descriptor (`/proc/self/fdinfo/<fd>` `mnt_id:`), None when unavailable."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _mount_problem(parent_fd: int, child_fd: int) -> bool:
+    """True when `child_fd` sits on a different mount than `parent_fd` (never descend into / remove it)."""
+    if os.fstat(parent_fd).st_dev != os.fstat(child_fd).st_dev:
+        return True
+    pm, cm = _fd_mount_id(parent_fd), _fd_mount_id(child_fd)
+    return pm is not None and cm is not None and pm != cm
+
+
+def _remove_tree_fd(dir_fd: int, depth: int = 0) -> Optional[str]:
+    """Empty a pinned directory through its descriptor (never by pathname). Subdirectories are opened
+    `O_DIRECTORY|O_NOFOLLOW`, must keep the identity seen by lstat, must be on the same mount, and are
+    removed only when their own pinned descriptor reports `st_nlink == 0` after the rmdir."""
+    problem: Optional[str] = None
+    for entry in _listdir_fd(dir_fd):
+        try:
+            est = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(est.st_mode):
+                os.unlink(entry, dir_fd=dir_fd)
+                continue
+            if depth >= MAX_CLEANUP_DEPTH:
+                problem = "private capture directory nested too deeply to clean"
+                continue
+            cfd = os.open(entry, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            try:
+                cst = os.fstat(cfd)
+                if (cst.st_dev, cst.st_ino) != (est.st_dev, est.st_ino):
+                    problem = "private capture directory changed while it was being cleaned"
+                    continue
+                if _mount_problem(dir_fd, cfd):
+                    problem = "private capture directory contains a mount point (not descended)"
+                    continue
+                sub = _remove_tree_fd(cfd, depth + 1)
+                if sub:
+                    problem = sub
+                    continue
+                os.rmdir(entry, dir_fd=dir_fd)
+                if os.fstat(cfd).st_nlink != 0:
+                    problem = "private capture directory changed while it was being cleaned"
+            finally:
+                os.close(cfd)
+        except OSError:
+            problem = problem or "private capture directory could not be fully cleaned"
+    return problem
+
+
 class PrivateCaptureDir:
     """Owner-only live-capture directory pinned by identity for the whole run (Astra R4 P1-8).
 
@@ -1627,7 +1995,8 @@ class PrivateCaptureDir:
     (`/proc/self/fd/N/<file>`, inherited via `pass_fds`), the parent reads the capture back through the
     same descriptor (`O_NOFOLLOW`, regular file, owned by us, single link), `verify()` detects an entry
     swapped under the pathname, and cleanup unlinks only through the pinned descriptors and removes the
-    directory entry only while it still has the pinned identity (a foreign swapped entry is left alone).
+    directory entry only while it still has the pinned identity (a foreign swapped entry is left alone);
+    since Astra R5 P1-6 both descriptors stay open until the removal is verified (`st_nlink == 0`).
     """
 
     def __init__(self, parent: Optional[str] = None) -> None:
@@ -1636,6 +2005,7 @@ class PrivateCaptureDir:
         self.fd = -1
         self.name: Optional[str] = None
         self.ident: Optional[Tuple[int, int]] = None
+        self.removed = False
 
     def open(self) -> "PrivateCaptureDir":
         try:
@@ -1717,38 +2087,50 @@ class PrivateCaptureDir:
             raise InputError(f"{what}: invalid JSON at line {exc.lineno} col {exc.colno}") from None
 
     def cleanup(self) -> Optional[str]:
-        """Unlink through the pinned descriptor; rmdir only the entry that still has the pinned identity."""
+        """Remove the capture directory through pinned descriptors only (Astra R5 P1-6).
+
+        BOTH the trusted parent and the pinned directory descriptor stay open through the recursive
+        deletion and the final `rmdir(name, dir_fd=parent_fd)`: subdirectories are descended only via
+        `O_DIRECTORY|O_NOFOLLOW` descriptors on the same mount (`st_dev` + fdinfo `mnt_id`), the entry is
+        removed only while it still has the pinned identity, and success requires the pinned descriptor to
+        report `st_nlink == 0` AFTER the rmdir (the removed entry really was our directory, not a
+        replacement swapped in between the check and the rmdir). Descriptors are closed only afterwards.
+        """
         problem: Optional[str] = None
-        if self.fd >= 0:
-            try:
-                for entry in _listdir_fd(self.fd):
-                    try:
-                        est = os.stat(entry, dir_fd=self.fd, follow_symlinks=False)
-                        if stat.S_ISDIR(est.st_mode):
-                            os.rmdir(entry, dir_fd=self.fd)
-                        else:
-                            os.unlink(entry, dir_fd=self.fd)
-                    except OSError:
-                        problem = "private capture directory could not be fully cleaned"
-            except OSError:
-                problem = "private capture directory could not be listed for cleanup"
-            os.close(self.fd)
-            self.fd = -1
-        if self.parent_fd >= 0:
-            if self.name is not None and self.ident is not None:
+        try:
+            if self.fd >= 0:
+                try:
+                    problem = _remove_tree_fd(self.fd)
+                except OSError:
+                    problem = "private capture directory could not be listed for cleanup"
+            if self.parent_fd >= 0 and self.name is not None and self.ident is not None and self.fd >= 0:
                 try:
                     st = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
-                    if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.ident:
-                        os.rmdir(self.name, dir_fd=self.parent_fd)
-                    else:
+                    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != self.ident:
                         problem = ("private capture directory entry was swapped during the run; the foreign "
                                    "entry was left untouched")
+                    elif _mount_problem(self.parent_fd, self.fd):
+                        problem = "private capture directory is a mount point (left untouched)"
+                    else:
+                        os.rmdir(self.name, dir_fd=self.parent_fd)
+                        if os.fstat(self.fd).st_nlink != 0:
+                            problem = ("private capture directory entry was replaced before removal (the pinned "
+                                       "directory still exists)")
+                        else:
+                            self.removed = True
                 except FileNotFoundError:
                     problem = "private capture directory entry disappeared during the run"
                 except OSError:
                     problem = problem or "private capture directory could not be removed"
-            os.close(self.parent_fd)
-            self.parent_fd = -1
+        finally:
+            for attr in ("fd", "parent_fd"):
+                fd = getattr(self, attr)
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    setattr(self, attr, -1)
         return problem
 
 
@@ -1900,28 +2282,40 @@ def _hostnames(*reports: Any) -> List[str]:
     return sorted(set(names), key=len, reverse=True)
 
 
+def _redact_str(text: str, names: Sequence[str], secrets: Sequence[str]) -> str:
+    s = text
+    for sec in secrets:
+        if sec:
+            s = s.replace(sec, "<redacted>")
+    for n in names:
+        s = re.sub(re.escape(n), "<redacted-host>", s)
+    return s
+
+
 def redact(obj: Any, names: Sequence[str], secrets: Sequence[str] = ()) -> Any:
+    """Recursively redact hostnames/secrets in dict KEYS and values (Astra R5 P1-9: a hostname used as an
+    object key must not survive verbatim)."""
     if isinstance(obj, dict):
-        return {k: redact(v, names, secrets) for k, v in obj.items()}
+        return {(_redact_str(k, names, secrets) if isinstance(k, str) else k): redact(v, names, secrets)
+                for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact(v, names, secrets) for v in obj]
     if isinstance(obj, str):
-        s = obj
-        for sec in secrets:
-            if sec:
-                s = s.replace(sec, "<redacted>")
-        for n in names:
-            s = re.sub(re.escape(n), "<redacted-host>", s)
-        return s
+        return _redact_str(obj, names, secrets)
     if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
         return None
     return obj
 
 
-def write_report(path: pathlib.Path, report: Dict[str, Any]) -> None:
-    """Atomic strict-JSON write (NaN/Infinity can never reach the artifact)."""
-    payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _fsync_dir(directory: pathlib.Path) -> None:
+    dfd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _replace_atomically(path: pathlib.Path, payload: str) -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1934,6 +2328,34 @@ def write_report(path: pathlib.Path, report: Dict[str, Any]) -> None:
             os.unlink(tmp)
         except OSError:
             pass
+        raise
+
+
+RETRACTED_PASS_ERROR = "report publication not durable (directory fsync failed): PASS retracted"
+
+
+def write_report(path: pathlib.Path, report: Dict[str, Any]) -> None:
+    """Atomic, DURABLE strict-JSON write (NaN/Infinity can never reach the artifact).
+
+    The payload is fsynced, renamed over `path`, and the destination directory is fsynced after the rename
+    (Astra R5 P1-7). If that directory fsync fails, the publication is not durable: a just-published PASS is
+    retracted (overwritten by a FAIL, or removed) and the OSError propagates, so the caller exits FAIL.
+    """
+    payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_atomically(path, payload)
+    try:
+        _fsync_dir(path.parent)
+    except OSError:
+        if report.get("verdict") != "FAIL":
+            try:
+                retracted = failure_report(str(report.get("mode") or "report"), [RETRACTED_PASS_ERROR])
+                _replace_atomically(path, json.dumps(retracted, indent=2, allow_nan=False) + "\n")
+            except Exception:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
         raise
 
 
@@ -2046,15 +2468,27 @@ def _provenance(rep: Any) -> Dict[str, Any]:
         return {}
     t = rep.get("target") if isinstance(rep.get("target"), dict) else {}
     c = rep.get("capture") if isinstance(rep.get("capture"), dict) else {}
+
+    def s(val: Any) -> Optional[str]:  # only well-typed scalars are ever published (Astra R5 P1-9)
+        return val if isinstance(val, str) else None
+
+    def n(obj: Any, key: str) -> Optional[float]:
+        v, problem = number_at(obj, (key,))
+        return v if problem is None else None
+
+    def i(obj: Any, key: str) -> Optional[int]:
+        v, problem = count_at(obj, (key,))
+        return v if problem is None else None
+
     return {
-        "detected": t.get("detected"),
-        "version": t.get("version"),
-        "node_count": t.get("node_count"),
-        "node_role": t.get("node_role"),
-        "mode": rep.get("mode"),
-        "captured_at_utc": rep.get("captured_at_utc"),
-        "capture_duration_actual_sec": c.get("duration_actual_sec"),
-        "capture_sample_count": c.get("sample_count"),
+        "detected": s(t.get("detected")),
+        "version": s(t.get("version")),
+        "node_count": i(t, "node_count"),
+        "node_role": s(t.get("node_role")),
+        "mode": s(rep.get("mode")),
+        "captured_at_utc": s(rep.get("captured_at_utc")),
+        "capture_duration_actual_sec": n(c, "duration_actual_sec"),
+        "capture_sample_count": i(c, "sample_count"),
         "distinct_node_identities": distinct_node_identities(rep)[0],
     }
 
@@ -2126,17 +2560,34 @@ class _PublishingParser(argparse.ArgumentParser):
         return super().error(message)
 
 
+# argparse accepts a separate option value starting with '-' only when it looks like a negative number.
+_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def _report_out_value_ok(val: Optional[str]) -> bool:
+    """Whether argparse would bind `val` as the value of a preceding `--report-out` (Astra R5 P1-8): an
+    option-looking token such as `--quiet` is never a report path."""
+    return isinstance(val, str) and bool(val) and (not val.startswith("-") or bool(_NEGATIVE_NUMBER_RE.match(val)))
+
+
 def _prescan_report_out(argv: Sequence[str]) -> Optional[str]:
+    """Last VALID `--report-out` path in argv, used to publish FAIL on a usage error. A `--report-out`
+    followed by another flag (or nothing) is skipped, so `--report-out result.json --report-out --quiet`
+    invalidates result.json and never creates a file named `--quiet` (Astra R5 P1-8)."""
     out: Optional[str] = None
     toks = list(argv)
     for i, tok in enumerate(toks):
         if tok == "--":
             break
-        if tok == "--report-out" and i + 1 < len(toks):
-            out = toks[i + 1]
+        if tok == "--report-out":
+            val = toks[i + 1] if i + 1 < len(toks) else None
+            if _report_out_value_ok(val):
+                out = val
         elif tok.startswith("--report-out="):
-            out = tok.split("=", 1)[1]
-    return out or None
+            val = tok.split("=", 1)[1]
+            if val:
+                out = val
+    return out
 
 
 def failure_report(mode: str, errors: Sequence[str]) -> Dict[str, Any]:
@@ -2380,27 +2831,77 @@ def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool
     return redact(report, redact_names, secrets=_secret_tokens(args))
 
 
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+def cancellation_report(mode: str, signum: int, prior: Optional[Dict[str, Any]] = None,
+                        secrets: Sequence[str] = ()) -> Dict[str, Any]:
+    """FAIL report for a cancellation; keeps the (already redacted) errors of the superseded report."""
+    prior_errors = [e for e in _as_list((prior or {}).get("errors")) if isinstance(e, str)]
+    return redact(failure_report(mode, [
+        f"comparison cancelled by {_signal_name(signum)} before its verdict was committed: no verdict can PASS",
+        *prior_errors]), [], secrets=secrets)
+
+
+def commit_verdict(report: Dict[str, Any], guard: "CancelGuard", report_out: Optional[str], mode: str,
+                   secrets: Sequence[str] = ()) -> Tuple[Dict[str, Any], int]:
+    """The ONE commit boundary shared by cancellation, durability and exit status (Astra R5 P1-7).
+
+    A SIGINT/SIGTERM recorded at any point before the verdict is durably published (capture, comparison,
+    cleanup, verdict finalization or the publication itself) turns the verdict into a cancellation FAIL;
+    publication is atomic and durable (file + directory fsync); a publication error exits FAIL (and a PASS
+    that could not be made durable is retracted by `write_report`). The returned exit status always matches
+    the committed verdict; a signal arriving after the commit point cannot change either.
+    """
+    cancelled = False
+    if guard.received:
+        report, cancelled = cancellation_report(mode, guard.received[0], report, secrets), True
+    if report_out:
+        try:
+            write_report(pathlib.Path(report_out), report)
+            if guard.received and not cancelled:  # arrived during publication: re-publish FAIL
+                report, cancelled = cancellation_report(mode, guard.received[0], report, secrets), True
+                write_report(pathlib.Path(report_out), report)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR: report publication failed ({type(exc).__name__}); verdict not "
+                             "committed, exit FAIL\n")
+            return report, 1
+    return report, (0 if report.get("verdict") == "PASS" and not cancelled else 1)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # SIGINT/SIGTERM are deferred (recorded, never raised mid-way) for the WHOLE lifecycle -- parsing,
+    # capture, comparison, cleanup, verdict finalization and publication -- not only while a child runs
+    # (Astra R5 P1-7); `commit_verdict` turns any recorded signal into a published FAIL.
+    with CancelGuard() as guard:
+        return _main_guarded(argv, guard)
+
+
+def _main_guarded(argv: Optional[Sequence[str]], guard: "CancelGuard") -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     parser.report_out_hint = _prescan_report_out(argv_list)  # type: ignore[attr-defined]
     args = parser.parse_args(argv_list)
     parser.report_out_hint = args.report_out  # type: ignore[attr-defined]
     live_mode, report_mode = _usage_checks(parser, args)
+    mode = "live" if live_mode else "report"
 
     try:
         report = _run_comparison(args, live_mode, report_mode)
     except Exception as exc:
         # Every validation/input failure ends in an atomic FAIL publication, never a crash that leaves a
         # stale PASS report behind (Astra R4 P1-9). Only the exception type is reported (no input echo).
-        report = redact(failure_report("live" if live_mode else "report", [
+        report = redact(failure_report(mode, [
             f"input rejected: unexpected {type(exc).__name__} while validating inputs (malformed report?)"]),
             [], secrets=_secret_tokens(args))
-    if args.report_out:
-        write_report(pathlib.Path(args.report_out), report)
+    report, rc = commit_verdict(report, guard, args.report_out, mode, _secret_tokens(args))
     if not args.quiet:
         sys.stdout.write(format_text(report))
-    return 0 if report["verdict"] == "PASS" else 1
+    return rc
 
 
 if __name__ == "__main__":

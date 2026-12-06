@@ -2129,12 +2129,14 @@ kubelet_running_pods{node="node-3"} 22
         merged_rep = measure.merge_node_reports([r1, r2, r3])
         msh = merged_rep["summary"]["shim_accounting"]
         self.assertEqual(msh["model"], "per_pod_shim")
-        self.assertGreater(msh["per_pod_shim_pss_bytes"], 0.0)
-        self.assertAlmostEqual(
-            msh["per_pod_shim_pss_bytes"],
-            round(250 * measure.MIB / msh["pod_count"], 2),
-            places=2,
-        )
+        self.assertEqual(msh["shim_total_pss_bytes"], 250 * measure.MIB)
+        # Astra R5 P1-1: per-pod shares are per-node PAIRED ratios; node-1's 0.0 ratio next to 250 MiB of shim
+        # PSS is a contradiction, so the cluster share is unknown (fail closed) -- never 0.0, never hidden.
+        self.assertIsNone(msh["per_pod_shim_pss_bytes"])
+        self.assertIsNone(msh["node_per_pod"][0]["per_pod_shim_pss_bytes"])
+        r1["summary"]["shim_accounting"]["per_pod_shim_pss_bytes"] = round(250 * measure.MIB / 26, 2)
+        msh = measure.merge_node_reports([r1, r2, r3])["summary"]["shim_accounting"]
+        self.assertAlmostEqual(msh["per_pod_shim_pss_bytes"], round(250 * measure.MIB / 26, 2), places=2)
 
         # Genuine zero-shim rustkube (0 count, 0 PSS, 0 RSS) remains zero_shim with 0.0 per-pod shim PSS
         merged_clean = measure.merge_node_reports(
@@ -2255,6 +2257,9 @@ class TestAstraR4Fixes(unittest.TestCase):
             syn = measure.run_synthetic_probe(f"http://127.0.0.1:{port}{path}", count=2, timeout=5.0)
             self.assertFalse(syn["available"], path)
             self.assertEqual(syn["errors"], 2, path)
+            # Astra R5: the refusal is the diagnostic, never collapsed into all_N_probes_failed
+            self.assertEqual(syn["reason"], "redirect_refused:302 (2/2 probes)", path)
+            self.assertNotIn("192.0.2.10", json.dumps(syn))
         self.assertEqual(peer.hits, 0)  # type: ignore[attr-defined]
         # control: the peer itself is reachable, so a 0 hit count above means "not followed"
         parsed, statuses = measure.scrape_metrics_endpoints([f"http://127.0.0.1:{peer_port}/metrics"])
@@ -2355,6 +2360,49 @@ class TestAstraR4Fixes(unittest.TestCase):
         for c in cov:
             self.assertEqual(sorted(c["writes"]), ["count", "p50_ms", "p95_ms", "p99_ms", "rate_per_sec"])
         self.assertNotIn("cov-node", json.dumps(cov))  # index-aligned with merged_nodes, no hostnames
+
+
+class TestAstraR5Fixes(unittest.TestCase):
+    """Astra R5 P1-1 / P1-4 harness fixes (merge keeps paired per-pod ratios and pod-scope provenance)."""
+
+    def _nodes(self, rt_pp: float) -> list:
+        make = TestReviewRegressionFixes._make_valid_rk_report
+        reports = [make(self, hostname=h) for h in ("pp-node-a", "pp-node-b", "pp-node-c")]
+        for r in reports:
+            r["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+        return reports
+
+    def test_r5_p1_1_merge_keeps_worst_node_paired_per_pod_ratio(self) -> None:
+        # Each node: 2 MiB runtime median, 26 final pods (~78.8 KiB), but a 2 MiB/pod PAIRED interval median.
+        reports = self._nodes(2.0 * measure.MIB)
+        sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+        self.assertEqual(sh["per_pod_runtime_amortized_pss_bytes"], 2.0 * measure.MIB)
+        self.assertNotAlmostEqual(sh["per_pod_runtime_amortized_pss_bytes"],
+                                  sh["runtime_daemon_pss_bytes"] / sh["pod_count"], places=0)
+        self.assertEqual(sh["per_pod_aggregation"], "worst_node_paired_ratio")
+        self.assertEqual([e["node_index"] for e in sh["node_per_pod"]], [0, 1, 2])
+        self.assertEqual([e["pod_count"] for e in sh["node_per_pod"]], [26, 26, 26])
+        self.assertNotIn("pp-node", json.dumps(sh["node_per_pod"]))  # index-aligned, no hostnames
+        # the worst node decides; a node without a finite paired ratio makes the figure unknown
+        reports = self._nodes(100.0 * measure.KIB)
+        reports[1]["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = 700.0 * measure.KIB
+        sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+        self.assertEqual(sh["per_pod_runtime_amortized_pss_bytes"], 700.0 * measure.KIB)
+        for bad in (None, float("nan"), -1.0, True):
+            reports = self._nodes(100.0 * measure.KIB)
+            reports[2]["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = bad
+            sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+            self.assertIsNone(sh["per_pod_runtime_amortized_pss_bytes"], bad)
+        # zero-shim RustKube nodes keep a 0.0 shim share
+        self.assertEqual(sh["per_pod_shim_pss_bytes"], 0.0)
+
+    def test_r5_p1_4_merge_records_whether_pod_scope_was_recorded(self) -> None:
+        reports = self._nodes(100.0 * measure.KIB)  # legacy captures: no pod_count_node_name at all
+        reports[1]["summary"]["shim_accounting"]["pod_count_node_name"] = None  # recorded: no override
+        reports[2]["summary"]["shim_accounting"]["pod_count_node_name"] = "pp-node-c"
+        sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+        self.assertEqual(sh["node_pod_count_node_name_recorded"], [False, True, True])
+        self.assertEqual(sh["node_pod_count_node_names"], [None, None, "pp-node-c"])
 
 
 if __name__ == "__main__":
