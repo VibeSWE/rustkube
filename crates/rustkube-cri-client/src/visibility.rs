@@ -24,8 +24,13 @@
 //! Anything else (no peer PID, unreadable `/proc`, a private staging mount,
 //! no receiving mount) is [`StagingVisibility::Unproven`] and the backend
 //! refuses the mount (fail closed). After staging, [`verify_staged_entry`]
-//! additionally stats the staged entry through the runtime's own filesystem
-//! view (`/proc/<pid>/root`) and requires the pinned `(st_dev, st_ino)`.
+//! additionally stats each staged entry through the runtime's own
+//! filesystem view (`/proc/<pid>/root`) and requires the pinned
+//! `(st_dev, st_ino)` in **both** visible outcomes: a peer sharing the mount
+//! namespace may still have another root (`chroot`), and the `mountinfo`
+//! proof covers only the staging root, not nested mounts beneath it. A
+//! lookup that fails for any reason (`PermissionDenied`, `Unsupported`, ...)
+//! fails closed.
 //! The `/proc` reads go through the injectable [`MountNamespaceProbe`] seam.
 
 use std::io;
@@ -38,8 +43,12 @@ pub type MountNsId = (u64, u64);
 /// Whether mounts staged beneath a staging root reach the CRI runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StagingVisibility {
-    /// The runtime shares the kubelet's mount namespace.
-    SameNamespace,
+    /// The runtime shares the kubelet's mount namespace (its root may still
+    /// differ: [`verify_staged_entry`] re-checks each staged entry).
+    SameNamespace {
+        /// The runtime process whose view [`verify_staged_entry`] checks.
+        pid: u32,
+    },
     /// Another namespace that receives the staging root's mount events
     /// (shared peer group `group`).
     Propagated {
@@ -54,10 +63,21 @@ pub enum StagingVisibility {
 }
 
 impl StagingVisibility {
-    /// `true` when a staged mount is proven visible to the runtime.
+    /// `true` when the staging root is proven visible to the runtime (each
+    /// staged entry still needs [`verify_staged_entry`]).
     #[must_use]
     pub fn is_visible(&self) -> bool {
         !matches!(self, Self::Unproven(_))
+    }
+
+    /// The runtime process whose filesystem view each staged entry is
+    /// verified in (`None` when [`Self::Unproven`]).
+    #[must_use]
+    pub fn peer_pid(&self) -> Option<u32> {
+        match self {
+            Self::SameNamespace { pid } | Self::Propagated { pid, .. } => Some(*pid),
+            Self::Unproven(_) => None,
+        }
     }
 }
 
@@ -78,11 +98,11 @@ pub trait MountNamespaceProbe: Send + Sync + core::fmt::Debug {
     /// `(st_dev, st_ino)` of the absolute `path` as process `pid` resolves
     /// it in its own mount namespace and root (`/proc/<pid>/root<path>`,
     /// the last component not followed). The default cannot inspect
-    /// another process (`Unsupported`).
+    /// another process (`Unsupported`), so [`verify_staged_entry`] refuses
+    /// every staged entry through it.
     ///
     /// # Errors
-    /// The lookup failing; `PermissionDenied` / `Unsupported` mean the
-    /// peer's view cannot be inspected at all.
+    /// The lookup failing (any failure fails the staging gate closed).
     fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
         let _unused = (pid, path);
         Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -225,7 +245,7 @@ pub fn staging_visibility(
         }
     };
     if own == peer {
-        return StagingVisibility::SameNamespace;
+        return StagingVisibility::SameNamespace { pid };
     }
     let read = |p: Option<u32>| probe.mountinfo(p).map(|t| parse_mountinfo(&t));
     let (ours, theirs) = match (read(None), read(Some(pid))) {
@@ -267,10 +287,12 @@ pub fn staging_visibility(
 /// Proves that the staged entry `staged` (an absolute path) resolves, in
 /// the filesystem view of the CRI runtime process `pid`
 /// ([`MountNamespaceProbe::stat_in_root`]), to the pinned inode `pinned`
-/// (`(st_dev, st_ino)`). A view that cannot be inspected at all
-/// (`PermissionDenied` / `Unsupported`) leaves the `mountinfo` proof of
-/// [`staging_visibility`] standing; any other failure or another inode
-/// fails closed.
+/// (`(st_dev, st_ino)`). Required for every staged entry whatever
+/// [`staging_visibility`] proved (Astra R5 P1): the same mount namespace
+/// does not imply the same root, and `mountinfo` cannot show which inode
+/// the runtime sees beneath a nested mount. Only an affirmative match
+/// passes: another inode or **any** lookup failure (including
+/// `PermissionDenied` / `Unsupported`) fails closed.
 ///
 /// # Errors
 /// Why the runtime is not proven to see the pinned inode at `staged`.
@@ -288,16 +310,8 @@ pub fn verify_staged_entry(
             pinned.0,
             pinned.1
         )),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
         Err(e) => Err(format!(
-            "the CRI runtime (pid {pid}) cannot resolve {}: {e}",
+            "the CRI runtime (pid {pid}) is not proven to resolve {} to the pinned volume root: {e}",
             staged.display()
         )),
     }
@@ -370,7 +384,11 @@ mod tests {
         };
         assert_eq!(
             staging_visibility(&same, Some(42), root),
-            StagingVisibility::SameNamespace
+            StagingVisibility::SameNamespace { pid: 42 }
+        );
+        assert_eq!(
+            staging_visibility(&same, Some(42), root).peer_pid(),
+            Some(42)
         );
         assert!(!staging_visibility(&same, None, root).is_visible());
 
@@ -496,9 +514,9 @@ mod tests {
         }
     }
 
-    /// Astra R4 P1: the staged entry must resolve to the pinned inode in
-    /// the runtime's own filesystem view; an uninspectable view keeps the
-    /// `mountinfo` proof, anything else fails closed.
+    /// Astra R4/R5 P1: the staged entry must affirmatively resolve to the
+    /// pinned inode in the runtime's own filesystem view; another inode or
+    /// any lookup failure (an uninspectable view included) fails closed.
     #[test]
     fn staged_entry_must_be_the_pinned_inode_in_the_runtime_view() {
         let staged = Path::new("/run/s/0");
@@ -506,17 +524,53 @@ mod tests {
         assert_eq!(check(Ok((7, 9))), Ok(()));
         let other = check(Ok((7, 10))).expect_err("another inode");
         assert!(other.contains("another inode"), "{other}");
-        assert!(check(Err(io::ErrorKind::NotFound)).is_err(), "not seen");
-        assert_eq!(check(Err(io::ErrorKind::PermissionDenied)), Ok(()));
-        assert_eq!(check(Err(io::ErrorKind::Unsupported)), Ok(()));
-        // The default probe cannot inspect a peer.
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+        ] {
+            let why = check(Err(kind)).expect_err("unproven");
+            assert!(why.contains("not proven"), "{kind:?}: {why}");
+        }
+        // The default probe cannot inspect a peer: refused.
         let default = Fake {
             own: (1, 1),
             peer: (1, 1),
             own_info: "",
             peer_info: "",
         };
-        assert_eq!(verify_staged_entry(&default, 42, staged, (7, 9)), Ok(()));
+        assert!(verify_staged_entry(&default, 42, staged, (7, 9)).is_err());
+    }
+
+    /// Astra R5 P1: a peer in the **same** mount namespace (e.g. under a
+    /// `chroot`) is proven only at the namespace level; its staged entries
+    /// still need the inode match, and a missing or other entry fails.
+    #[test]
+    fn a_same_namespace_peer_still_needs_the_staged_inode() {
+        #[derive(Debug)]
+        struct Chrooted(Result<(u64, u64), io::ErrorKind>);
+        impl MountNamespaceProbe for Chrooted {
+            fn mount_ns(&self, _: Option<u32>) -> io::Result<MountNsId> {
+                Ok((4, 1))
+            }
+            fn mountinfo(&self, _: Option<u32>) -> io::Result<String> {
+                Ok(OWN.to_owned())
+            }
+            fn stat_in_root(&self, pid: u32, _: &Path) -> io::Result<(u64, u64)> {
+                assert_eq!(pid, 42);
+                self.0.map_err(io::Error::from)
+            }
+        }
+        let root = Path::new("/run/rustkube/cri-staging");
+        let staged = root.join("o/p/c/0");
+        let gate = |probe: &Chrooted| {
+            let v = staging_visibility(probe, Some(42), root);
+            assert_eq!(v, StagingVisibility::SameNamespace { pid: 42 });
+            verify_staged_entry(probe, v.peer_pid().expect("pid"), &staged, (7, 9))
+        };
+        assert_eq!(gate(&Chrooted(Ok((7, 9)))), Ok(()));
+        assert!(gate(&Chrooted(Err(io::ErrorKind::NotFound))).is_err());
+        assert!(gate(&Chrooted(Ok((7, 10)))).is_err());
     }
 
     #[test]

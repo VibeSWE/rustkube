@@ -2741,18 +2741,46 @@ async fn staging_cleanup_is_scoped_to_the_backend_owner() {
     srv.stop().await;
 }
 
-/// A CRI runtime in another mount namespace (pid given) with either no
-/// propagation from the staging root's mount or a slave of it; with
-/// `elsewhere` its own view resolves every staged path to another inode.
+/// What the CRI runtime's own filesystem view resolves a staged path to.
+#[derive(Clone, Copy, Debug)]
+enum PeerView {
+    /// The kubelet's own inode (`symlink_metadata` here): the pinned root.
+    Pinned,
+    /// Another inode.
+    Elsewhere,
+    /// The lookup fails (`NotFound` under a `chroot`, `PermissionDenied`,
+    /// `Unsupported`, ...).
+    Fails(std::io::ErrorKind),
+}
+
+/// A CRI runtime (pid given) in another mount namespace with either no
+/// propagation from the staging root's mount or a slave of it — or, with
+/// `same_ns`, in the kubelet's namespace — whose own view resolves every
+/// staged path as `view` says.
 #[derive(Debug)]
 struct OtherMountNamespace {
     propagated: bool,
-    elsewhere: bool,
+    view: PeerView,
+    same_ns: bool,
+}
+
+impl OtherMountNamespace {
+    fn new(propagated: bool, view: PeerView) -> Self {
+        Self {
+            propagated,
+            view,
+            same_ns: false,
+        }
+    }
 }
 
 impl MountNamespaceProbe for OtherMountNamespace {
     fn mount_ns(&self, pid: Option<u32>) -> std::io::Result<(u64, u64)> {
-        Ok(if pid.is_some() { (9, 2) } else { (9, 1) })
+        Ok(if pid.is_some() && !self.same_ns {
+            (9, 2)
+        } else {
+            (9, 1)
+        })
     }
 
     fn mountinfo(&self, pid: Option<u32>) -> std::io::Result<String> {
@@ -2764,12 +2792,26 @@ impl MountNamespaceProbe for OtherMountNamespace {
         .to_owned())
     }
 
-    fn stat_in_root(&self, _pid: u32, _path: &std::path::Path) -> std::io::Result<(u64, u64)> {
-        if self.elsewhere {
-            Ok((0, 0))
-        } else {
-            Err(std::io::ErrorKind::Unsupported.into())
+    fn stat_in_root(&self, _pid: u32, path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        match self.view {
+            PeerView::Pinned => std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())),
+            PeerView::Elsewhere => Ok((0, 0)),
+            PeerView::Fails(kind) => Err(kind.into()),
         }
+    }
+}
+
+/// Asserts that no staged entry is left in `dir` (absent or empty); any
+/// other `read_dir` failure is surfaced.
+fn assert_nothing_staged(dir: &std::path::Path) {
+    match std::fs::read_dir(dir) {
+        Ok(mut d) => assert!(d.next().is_none(), "nothing left staged in {dir:?}"),
+        Err(e) => assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "read_dir {dir:?}: {e}"
+        ),
     }
 }
 
@@ -2791,10 +2833,7 @@ async fn staged_mounts_require_proven_runtime_visibility() {
     };
     let hidden = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
         .expect("connect")
-        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
-            propagated: false,
-            elsewhere: false,
-        }));
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace::new(false, PeerView::Pinned)));
     hidden
         .create_sandbox(&sandbox("u", hidden.handler()))
         .await
@@ -2817,10 +2856,7 @@ async fn staged_mounts_require_proven_runtime_visibility() {
 
     let shared = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
         .expect("connect")
-        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
-            propagated: true,
-            elsewhere: false,
-        }));
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace::new(true, PeerView::Pinned)));
     shared
         .create_sandbox(&sandbox("w", shared.handler()))
         .await
@@ -2834,41 +2870,52 @@ async fn staged_mounts_require_proven_runtime_visibility() {
         }
     }
 
-    // Astra R4 P1: propagation proven by `mountinfo`, but the runtime's own
-    // view resolves the staged pathname to another inode: refused.
-    let elsewhere = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
-        .expect("connect")
-        .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
-            propagated: true,
-            elsewhere: true,
-        }));
-    elsewhere
-        .create_sandbox(&sandbox("x", elsewhere.handler()))
-        .await
-        .expect("sandbox");
-    let before = srv.mock.count("CreateContainer");
-    let c = hostpath("x");
-    let e = elsewhere
-        .create_container(&c)
-        .await
-        .expect_err("another inode in the runtime's view");
-    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
-    if has_cap_sys_admin() {
-        assert!(e.detail().contains("another inode"), "{e}");
-    } else {
-        assert!(e.detail().contains("cannot stage"), "{e}");
+    // Astra R4/R5 P1: visibility proven (propagated `mountinfo`, or the
+    // same mount namespace under another root), but the runtime's own view
+    // resolves the staged pathname to another inode, nothing, or cannot be
+    // inspected at all: refused (`Volume`) before `CreateContainer`.
+    use std::io::ErrorKind::{NotFound, PermissionDenied, Unsupported};
+    let refused = [
+        (false, PeerView::Elsewhere, "another inode"),
+        (false, PeerView::Fails(PermissionDenied), "not proven"),
+        (false, PeerView::Fails(Unsupported), "not proven"),
+        (true, PeerView::Elsewhere, "another inode"),
+        (true, PeerView::Fails(NotFound), "not proven"),
+        (true, PeerView::Fails(Unsupported), "not proven"),
+    ];
+    for (n, (same_ns, view, why)) in refused.into_iter().enumerate() {
+        let uid = format!("x{n}");
+        let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+            .expect("connect")
+            .with_mount_namespace_probe(Arc::new(OtherMountNamespace {
+                propagated: true,
+                view,
+                same_ns,
+            }));
+        rt.create_sandbox(&sandbox(&uid, rt.handler()))
+            .await
+            .expect("sandbox");
+        let before = srv.mock.count("CreateContainer");
+        let c = hostpath(&uid);
+        let e = rt
+            .create_container(&c)
+            .await
+            .expect_err("staged inode not proven in the runtime's view");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{view:?}: {e}");
+        if has_cap_sys_admin() {
+            assert!(e.detail().contains("would not be visible"), "{e}");
+            assert!(e.detail().contains(why), "{view:?}: {e}");
+        } else {
+            assert!(e.detail().contains("cannot stage"), "{e}");
+        }
+        assert_eq!(
+            srv.mock.count("CreateContainer"),
+            before,
+            "refused before create"
+        );
+        assert_nothing_staged(&rt.staging_dir(&uid, Some(&c.id)).expect("dir"));
+        rt.remove_sandbox(&uid).await.expect("remove sandbox");
     }
-    assert_eq!(
-        srv.mock.count("CreateContainer"),
-        before,
-        "refused before create"
-    );
-    assert!(
-        !std::fs::read_dir(elsewhere.staging_dir("x", Some(&c.id)).expect("dir"))
-            .is_ok_and(|mut d| d.next().is_some()),
-        "nothing left staged"
-    );
-    elsewhere.remove_sandbox("x").await.expect("remove sandbox");
 
     // Detach any staged mount before the mock goes (privileged runs).
     shared.remove_sandbox("w").await.expect("remove sandbox");

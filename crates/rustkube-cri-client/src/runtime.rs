@@ -114,9 +114,9 @@
 //! is only handed over when [`crate::visibility::staging_visibility`]
 //! proves the runtime (the socket's `SO_PEERCRED` peer) shares that
 //! namespace or receives propagation from the staging root's mount at the
-//! same filesystem location, and (in another namespace) each staged entry
-//! resolves to the pinned inode through the runtime's own filesystem view
-//! ([`crate::visibility::verify_staged_entry`]).
+//! same filesystem location, and (in either case) each staged entry
+//! affirmatively resolves to the pinned inode through the runtime's own
+//! filesystem view ([`crate::visibility::verify_staged_entry`]).
 //!
 //! A mount that can be neither handed over nor (visibly) staged (e.g. no
 //! `CAP_SYS_ADMIN` to stage) is rejected with [`ErrorKind::Volume`] before
@@ -1417,8 +1417,8 @@ impl CriPodRuntime {
     /// staging directory `dir` (opened on first use) and proves the staged
     /// path is itself a private path naming the pinned inode — refused up
     /// front when the staged mount is not proven visible to the runtime,
-    /// and afterwards when the runtime in another mount namespace resolves
-    /// the staged path to another inode
+    /// and afterwards unless the runtime (same or other mount namespace)
+    /// affirmatively resolves the staged path to the pinned inode
     /// ([`crate::visibility::verify_staged_entry`]).
     fn stage_mount(
         &self,
@@ -1428,15 +1428,20 @@ impl CriPodRuntime {
         visibility: &StagingVisibility,
         dir: &mut Option<PrivateDir>,
     ) -> Result<Mount> {
-        if let StagingVisibility::Unproven(why) = visibility {
-            return Err(kerr(
+        let not_visible = |why: String| {
+            kerr(
                 ErrorKind::Volume,
                 format!(
                     "a mount staged under {} would not be visible to the CRI runtime: {why}",
                     self.cfg.staging_root.display()
                 ),
-            ));
-        }
+            )
+        };
+        let pid = match visibility {
+            StagingVisibility::SameNamespace { pid }
+            | StagingVisibility::Propagated { pid, .. } => *pid,
+            StagingVisibility::Unproven(why) => return Err(not_visible(why.clone())),
+        };
         if dir.is_none() {
             *dir = Some(self.container_staging(&cfg.pod_uid, &cfg.id)?);
         }
@@ -1448,29 +1453,14 @@ impl CriPodRuntime {
             ..m.clone()
         };
         staged.verify_private_host_path(&self.cfg.staging_root)?;
-        // Astra R4 P1: the runtime itself must resolve the staged pathname
-        // to the pinned inode (its own root and mount namespace).
-        if let StagingVisibility::Propagated { pid, .. } = visibility {
-            let not_visible = |why: String| {
-                kerr(
-                    ErrorKind::Volume,
-                    format!(
-                        "a mount staged under {} would not be visible to the CRI runtime: {why}",
-                        self.cfg.staging_root.display()
-                    ),
-                )
-            };
-            let pinned = staged.pinned_id().ok_or_else(|| {
-                not_visible("the pinned volume root cannot be identified".to_owned())
-            })?;
-            crate::visibility::verify_staged_entry(
-                self.probe.as_ref(),
-                *pid,
-                &staged.host_path,
-                pinned,
-            )
+        // Astra R4/R5 P1: in the same namespace (whose root may differ) as
+        // in a propagated one (nested mounts), the runtime itself must
+        // affirmatively resolve the staged pathname to the pinned inode.
+        let pinned = staged
+            .pinned_id()
+            .ok_or_else(|| not_visible("the pinned volume root cannot be identified".to_owned()))?;
+        crate::visibility::verify_staged_entry(self.probe.as_ref(), pid, &staged.host_path, pinned)
             .map_err(not_visible)?;
-        }
         Ok(staged)
     }
 
