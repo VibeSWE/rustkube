@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
-# RustKube Phase-2 build-graph gate `test-controller-runtime-operator`:
-# Builds the live `rk-apiserver` TLS/HTTP2 harness example (`client_go_harness`)
-# and runs the real Go `sigs.k8s.io/controller-runtime` operator + dynamic &
-# metadata client test suite (`go test -v -race ./...`).
+# RustKube Phase-2 build-graph gate `test-controller-runtime-operator`
+# (shipped-server definition of done): runs a real Go
+# `sigs.k8s.io/controller-runtime` operator plus client-go dynamic / metadata
+# client suite (`go test -race ./...`) against the RELEASE
+# `rustkube-server-single` binary. Each test boots
+# `rustkube-server-single server --single-node` (durable RaftStore, real HTTPS,
+# the admin mTLS kubeconfig the server writes) and talks to it only through
+# that kubeconfig: CRD install + watch/cache, reconciler with finalizers,
+# `/status` and `/scale` subresources, SSA, OwnerReference GC of CR children,
+# CRD conversion webhooks, dynamic / metadata clients, RESTMapper, leader
+# election, and admission webhooks whenever admissionregistration.k8s.io/v1
+# is served.
 #
 # Environment knobs:
-#   RK_HARNESS_PROFILE=debug|release   Cargo profile for `client_go_harness` (default: debug)
-#   RK_APISERVER_HARNESS_BIN=<path>    Use a pre-built harness binary instead of running cargo
-#   CARGO_TARGET_DIR=<dir>             Honoured: the binary path comes from cargo's JSON artifacts
-#   GO_TEST_FLAGS="..."                Extra flags forwarded to `go test` (default: "-v -race -count=1 -timeout 5m")
+#   RK_SERVER_SINGLE_BIN=<path>      Use a pre-built release binary (skips cargo)
+#   RK_OPERATOR_WEBHOOK_HOST=<ip>    Address the operator's webhook server binds
+#                                    (default: first non-loopback IPv4; the shipped
+#                                    server refuses loopback webhook destinations)
+#   RK_OPERATOR_ARTIFACTS_DIR=<dir>  Keep server.log + audit.log of failed runs there
+#   GO_TEST_FLAGS="..."              Flags for `go test`
+#                                    (default: "-v -race -count=1 -timeout 8m")
 #
 # Usage:
 #   tools/controller-runtime-operator/run.sh [extra go test args...]
@@ -18,53 +29,36 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/../.." && pwd))
 
 # Ensure Go is discoverable on standard Linux and ephemeral sandbox install paths.
-export PATH="$PATH:/usr/local/go/bin:${HOME:-}/.local/go/bin:${HOME:-}/go/bin"
+export PATH="$PATH:/usr/local/go/bin:${HOME:-}/.local/go/bin:${HOME:-}/.local/bin:${HOME:-}/go/bin"
 
 if ! command -v go >/dev/null 2>&1; then
     echo "ERROR: 'go' toolchain not found in PATH (checked PATH, /usr/local/go/bin, ~/.local/go/bin)" >&2
     exit 1
 fi
 
-profile="${RK_HARNESS_PROFILE:-debug}"
-if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
-    echo "==> [test-controller-runtime-operator] building rk-apiserver example client_go_harness (profile=${profile})"
-    cargo_args=(build --locked -p rk-apiserver --example client_go_harness --message-format=json-render-diagnostics)
-    target_subdir=debug
-    if [[ "$profile" == "release" ]]; then
-        cargo_args+=(--release)
-        target_subdir=release
-    fi
-    # Resolve the built executable from Cargo's own JSON artifact messages so a
-    # custom CARGO_TARGET_DIR / build.target-dir is honoured; human-readable
-    # diagnostics still go to stderr.
-    cargo_json=$(cd "$repo_root" && cargo "${cargo_args[@]}")
-    harness_bin=$(printf '%s\n' "$cargo_json" \
-        | grep '"reason":"compiler-artifact"' \
-        | grep '"name":"client_go_harness"' \
-        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' \
-        | tail -n 1 || true)
-    if [[ -z "$harness_bin" ]]; then
-        harness_bin="${CARGO_TARGET_DIR:-${repo_root}/target}/${target_subdir}/examples/client_go_harness"
-        echo "WARN: cargo did not report a client_go_harness executable; falling back to ${harness_bin}" >&2
-    fi
-else
-    harness_bin="${RK_APISERVER_HARNESS_BIN}"
+server_bin="${RK_SERVER_SINGLE_BIN:-}"
+if [[ -z "$server_bin" ]]; then
+    echo "==> [test-controller-runtime-operator] building rustkube-server-single (release)"
+    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single --bin rustkube-server-single)
+    target_dir=$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    server_bin="$target_dir/release/rustkube-server-single"
 fi
-
-if [[ ! -x "$harness_bin" ]]; then
-    echo "ERROR: harness binary not found or not executable: ${harness_bin}" >&2
+if [[ ! -x "$server_bin" ]]; then
+    echo "ERROR: release binary not found or not executable: ${server_bin}" >&2
     exit 1
 fi
-
 if command -v realpath >/dev/null 2>&1; then
-    harness_bin=$(realpath "$harness_bin")
-else
-    harness_bin="$(cd "$(dirname "$harness_bin")" && pwd)/$(basename "$harness_bin")"
+    server_bin=$(realpath "$server_bin")
 fi
+export RK_SERVER_SINGLE_BIN="$server_bin"
 
-export RK_APISERVER_HARNESS_BIN="$harness_bin"
-
+echo "==> [test-controller-runtime-operator] server under test: ${server_bin}"
+echo "    version: $("$server_bin" --version 2>&1 | head -n 1)"
+if command -v sha256sum >/dev/null 2>&1; then
+    echo "    sha256:  $(sha256sum "$server_bin" | cut -d' ' -f1)"
+fi
 echo "==> [test-controller-runtime-operator] running controller-runtime operator suite ($(go version))"
 # shellcheck disable=SC2086
-go_flags="${GO_TEST_FLAGS:--v -race -count=1 -timeout 5m}"
+go_flags="${GO_TEST_FLAGS:--v -race -count=1 -timeout 8m}"
 (cd "$script_dir" && go test ${go_flags} ./... "$@")
