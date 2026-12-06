@@ -113,6 +113,10 @@ RUN_DIR_PREFIX = "rk-helm-run-"
 DEFAULT_WORK_DIR = "/tmp/rk-helm-chart-installs"
 DEFAULT_SSH_STAGE_BASE = "/var/lib/rustkube-helm-chart-installs-stage"
 REMOTE_STAGE_RUN_PREFIX = "run-"
+DEFAULT_CHILD_PG_GRACE_S = 75.0
+DEFAULT_SSH_UPLOAD_KBPS = 1536
+SSH_UPLOAD_CHUNK_BYTES = 32 * 1024
+SSH_UPLOAD_RATE_ENV = "RK_HELM_SSH_UPLOAD_KBPS"
 ARTIFACT_FRAME_PREFIX = "__RK_HELM_ARTIFACT_"
 ALLOWED_ARTIFACT_KINDS = frozenset({"meta", "report", "evidence"})
 # Real mode: runtime socket directory and cgroup parent, `<prefix><random>`
@@ -4008,14 +4012,116 @@ def _validate_artifact_nonce(nonce: str) -> str:
     return nonce
 
 
+def resolve_ssh_upload_bps(upload_kbps: float | None = None) -> float:
+    """Resolve the SSH tar upload rate limit in bytes/sec (`0.0` = unthrottled).
+
+    Defaults to `DEFAULT_SSH_UPLOAD_KBPS` (1536 KiB/s = 1.5 MiB/s) so large
+    uploads do not stall QEMU virtio-net queues; overridable via
+    `RK_HELM_SSH_UPLOAD_KBPS` or the `upload_kbps` argument."""
+    if upload_kbps is None:
+        raw = os.environ.get(SSH_UPLOAD_RATE_ENV)
+        if raw is None or not raw.strip():
+            kbps = float(DEFAULT_SSH_UPLOAD_KBPS)
+        else:
+            try:
+                kbps = float(raw.strip())
+            except ValueError as exc:
+                raise VerificationError(f"invalid {SSH_UPLOAD_RATE_ENV}={raw!r}: expected non-negative number") from exc
+    else:
+        kbps = float(upload_kbps)
+    check(kbps >= 0.0 and kbps == kbps and kbps != float("inf"), f"invalid SSH upload rate {kbps!r} KiB/s")
+    return kbps * 1024.0
+
+
+class _UploadCancelled(Exception):
+    """Raised inside the SSH stdin writer thread when upload cancellation is signalled."""
+
+
+class _PacedWriter:
+    """Chunked, token-bucket-paced writer for SSH tar uploads.
+
+    Writes in `chunk_size` (32 KiB) slices at `bytes_per_sec` (`0.0` =
+    unthrottled). Uses `cancel_event.wait(...)` in short slices so cancellation
+    wakes the writer promptly without the main thread ever closing `proc.stdin`."""
+
+    def __init__(
+        self,
+        stream: Any,
+        bytes_per_sec: float = 0.0,
+        *,
+        chunk_size: int = SSH_UPLOAD_CHUNK_BYTES,
+        cancel_event: threading.Event | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._stream = stream
+        self._rate = float(bytes_per_sec)
+        self._chunk_size = max(1, int(chunk_size))
+        self._cancel = cancel_event
+        self._clock = clock
+        self._capacity = float(self._chunk_size)
+        self._tokens = float(self._chunk_size)
+        self._last_t = self._clock()
+
+    def _consume(self, nbytes: int) -> None:
+        if self._rate <= 0.0 or nbytes <= 0:
+            return
+        while True:
+            if self._cancel is not None and self._cancel.is_set():
+                raise _UploadCancelled()
+            now = self._clock()
+            elapsed = max(0.0, now - self._last_t)
+            self._last_t = now
+            self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+            if self._tokens >= nbytes:
+                self._tokens -= nbytes
+                return
+            wait_s = (nbytes - self._tokens) / self._rate
+            if self._cancel is not None:
+                if self._cancel.wait(min(wait_s, 0.05)):
+                    raise _UploadCancelled()
+            else:
+                time.sleep(min(wait_s, 0.05))
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        view = memoryview(data).cast("B")
+        total = len(view)
+        offset = 0
+        while offset < total:
+            if self._cancel is not None and self._cancel.is_set():
+                raise _UploadCancelled()
+            end = min(offset + self._chunk_size, total)
+            piece = bytes(view[offset:end])
+            self._consume(len(piece))
+            written = self._stream.write(piece)
+            if written is None:
+                written = len(piece)
+            if written <= 0:
+                raise OSError(errno.EIO, "short write to SSH stdin")
+            if self._rate > 0.0:
+                flush_fn = getattr(self._stream, "flush", None)
+                if flush_fn is not None:
+                    flush_fn()
+            offset += written
+        return total
+
+    def flush(self) -> None:
+        if self._cancel is not None and self._cancel.is_set():
+            return
+        flush_fn = getattr(self._stream, "flush", None)
+        if flush_fn is not None:
+            flush_fn()
+
+
 _REMOTE_RUN_PY = textwrap.dedent(
     r"""
-    import base64, errno, json, os, re, signal, stat, subprocess, sys, tarfile
+    import base64, errno, json, os, re, signal, stat, subprocess, sys, tarfile, time
 
     DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     ALLOWED_TOP_DIRS = ("tools", "chart", "bin")
     RUN_NAME_RE = re.compile(r"run-[0-9a-f]{24}")
     NONCE_RE = re.compile(r"[0-9a-f]{32}")
+    DEFAULT_CHILD_PG_GRACE_S = 75.0
+    CHILD_PG_KILL_WAIT_S = 15.0
 
 
     class _Interrupted(BaseException):
@@ -4279,23 +4385,73 @@ _REMOTE_RUN_PY = textwrap.dedent(
                 os.unlink(name, dir_fd=dir_fd)
 
 
-    def terminate_child_pg(child, grace_s=5.0):
-        if child.poll() is not None:
+    def child_pg_grace_s():
+        raw = os.environ.get("RK_HELM_CHILD_PG_GRACE_S")
+        if not raw:
+            return DEFAULT_CHILD_PG_GRACE_S
+        try:
+            val = float(raw)
+        except ValueError:
+            return DEFAULT_CHILD_PG_GRACE_S
+        if val > 0.0 and val == val and val <= 3600.0:
+            return val
+        return DEFAULT_CHILD_PG_GRACE_S
+
+
+    def pg_alive(pgid):
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+
+    def terminate_child_pg(child, grace_s=None):
+        if grace_s is None:
+            grace_s = child_pg_grace_s()
+        pgid = child.pid
+        if child.poll() is not None and not pg_alive(pgid):
             return
         try:
-            os.killpg(child.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             pass
+        deadline = time.monotonic() + grace_s
+        while True:
+            leader_done = child.poll() is not None
+            if leader_done and not pg_alive(pgid):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if not leader_done:
+                try:
+                    child.wait(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(min(0.05, remaining))
         try:
-            child.wait(timeout=grace_s)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        child.wait()
+        kill_deadline = time.monotonic() + CHILD_PG_KILL_WAIT_S
+        while True:
+            leader_done = child.poll() is not None
+            if leader_done and not pg_alive(pgid):
+                return
+            remaining = kill_deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise OSError(errno.EBUSY, f"child process group {pgid} did not exit after SIGKILL")
+            if not leader_done:
+                try:
+                    child.wait(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(min(0.05, remaining))
 
 
     def emit_frame(nonce, kind, payload):
@@ -4325,6 +4481,7 @@ _REMOTE_RUN_PY = textwrap.dedent(
         want_evidence = want_ev_flag == "1"
 
         in_cleanup = False
+        in_critical = False
         interrupted_sig = None
         handled_sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -4332,7 +4489,7 @@ _REMOTE_RUN_PY = textwrap.dedent(
             nonlocal interrupted_sig
             if interrupted_sig is None:
                 interrupted_sig = signum
-            if not in_cleanup:
+            if not in_cleanup and not in_critical:
                 raise _Interrupted(signum)
 
         for sig in handled_sigs:
@@ -4343,6 +4500,8 @@ _REMOTE_RUN_PY = textwrap.dedent(
         base_st = None
         stage_st = None
         run_created = False
+        stage_verified = False
+        child = None
         child_rc = None
         report_bytes = None
         evidence_bytes = None
@@ -4356,32 +4515,46 @@ _REMOTE_RUN_PY = textwrap.dedent(
             finally:
                 os.close(parent_fd)
 
+            if interrupted_sig is not None:
+                raise _Interrupted(interrupted_sig)
+            in_critical = True
             try:
-                os.mkdir(run_name, 0o700, dir_fd=base_fd)
-            except OSError as exc:
-                fail(f"cannot create exclusive stage run dir {stage_path}: {exc}")
-            run_created = True
-            stage_fd = os.open(run_name, DIR_FLAGS, dir_fd=base_fd)
-            stage_st = os.fstat(stage_fd)
-            if not stat.S_ISDIR(stage_st.st_mode):
-                fail(f"stage run dir {stage_path} is not a directory")
-            if stage_st.st_uid != 0:
-                fail(f"stage run dir {stage_path} owned by uid {stage_st.st_uid}, expected 0")
-            if stage_st.st_gid != 0:
-                os.fchown(stage_fd, 0, 0)
+                if interrupted_sig is not None:
+                    raise _Interrupted(interrupted_sig)
+                try:
+                    os.mkdir(run_name, 0o700, dir_fd=base_fd)
+                except OSError as exc:
+                    fail(f"cannot create exclusive stage run dir {stage_path}: {exc}")
+                run_created = True
+                stage_fd = os.open(run_name, DIR_FLAGS, dir_fd=base_fd)
                 stage_st = os.fstat(stage_fd)
-            if stage_st.st_gid != 0:
-                fail(f"stage run dir {stage_path} owned by gid {stage_st.st_gid}, expected 0")
-            if (stage_st.st_mode & 0o7777) != 0o700:
-                fail(f"stage run dir {stage_path} must have mode 0700 (got {oct(stage_st.st_mode & 0o7777)})")
-            if stage_st.st_dev != base_st.st_dev:
-                fail(f"stage run dir {stage_path} crossed filesystem boundary")
+                if not stat.S_ISDIR(stage_st.st_mode):
+                    fail(f"stage run dir {stage_path} is not a directory")
+                if stage_st.st_dev != base_st.st_dev:
+                    fail(f"stage run dir {stage_path} crossed filesystem boundary")
+                if stage_st.st_uid != 0:
+                    fail(f"stage run dir {stage_path} owned by uid {stage_st.st_uid}, expected 0")
+                if stage_st.st_gid != 0:
+                    os.fchown(stage_fd, 0, 0)
+                    stage_st = os.fstat(stage_fd)
+                if stage_st.st_dev != base_st.st_dev:
+                    fail(f"stage run dir {stage_path} crossed filesystem boundary")
+                if stage_st.st_uid != 0 or stage_st.st_gid != 0:
+                    fail(f"stage run dir {stage_path} must be owned by 0:0 (got {stage_st.st_uid}:{stage_st.st_gid})")
+                if (stage_st.st_mode & 0o7777) != 0o700:
+                    fail(f"stage run dir {stage_path} must have mode 0700 (got {oct(stage_st.st_mode & 0o7777)})")
+                stage_verified = True
+            finally:
+                in_critical = False
+            if interrupted_sig is not None:
+                raise _Interrupted(interrupted_sig)
 
-            extract_tar_stream(stage_fd, stage_st.st_dev, sys.stdin.buffer)
-            verify_staged_script(stage_fd, stage_st.st_dev, rel_script)
+            extract_tar_stream(stage_fd, base_st.st_dev, sys.stdin.buffer)
+            verify_staged_script(stage_fd, base_st.st_dev, rel_script)
 
             child_cmd = [
                 sys.executable,
+                "-I",
                 "-B",
                 f"{stage_path}/{rel_script}",
                 "--node-local",
@@ -4395,50 +4568,72 @@ _REMOTE_RUN_PY = textwrap.dedent(
             child_cmd += child_extra
 
             child_env = dict(os.environ)
+            child_env.pop("RK_HELM_CHILD_PG_GRACE_S", None)
             child_env["PYTHONDONTWRITEBYTECODE"] = "1"
             sys.stdout.flush()
             sys.stderr.flush()
-            child = subprocess.Popen(
-                child_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=sys.stdout,
-                stderr=sys.stderr,
-                cwd=stage_path,
-                env=child_env,
-                start_new_session=True,
-                close_fds=True,
-                umask=0o022,
-            )
+            if interrupted_sig is not None:
+                raise _Interrupted(interrupted_sig)
+            in_critical = True
             try:
-                child_rc = child.wait()
-            except _Interrupted:
-                in_cleanup = True
-                for sig in handled_sigs:
-                    signal.signal(sig, signal.SIG_IGN)
-                terminate_child_pg(child)
-                raise
+                if interrupted_sig is not None:
+                    raise _Interrupted(interrupted_sig)
+                child = subprocess.Popen(
+                    child_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=sys.stdout,
+                    stderr=sys.stderr,
+                    cwd=stage_path,
+                    env=child_env,
+                    start_new_session=True,
+                    close_fds=True,
+                    umask=0o022,
+                )
+            finally:
+                in_critical = False
+            if interrupted_sig is not None:
+                raise _Interrupted(interrupted_sig)
+            child_rc = child.wait()
 
-            report_bytes = read_stage_artifact(stage_fd, stage_st.st_dev, "report.json")
+            report_bytes = read_stage_artifact(stage_fd, base_st.st_dev, "report.json")
             if want_evidence:
-                evidence_bytes = read_stage_artifact(stage_fd, stage_st.st_dev, "evidence.json")
+                evidence_bytes = read_stage_artifact(stage_fd, base_st.st_dev, "evidence.json")
         finally:
             in_cleanup = True
+            in_critical = False
             for sig in handled_sigs:
                 signal.signal(sig, signal.SIG_IGN)
+            child_pg_gone = True
             try:
-                if run_created and base_fd is not None and base_st is not None:
-                    if stage_fd is None:
-                        stage_fd = os.open(run_name, DIR_FLAGS, dir_fd=base_fd)
-                        stage_st = os.fstat(stage_fd)
-                        if not stat.S_ISDIR(stage_st.st_mode) or stage_st.st_uid != 0 or stage_st.st_dev != base_st.st_dev:
-                            raise OSError(errno.EPERM, f"refusing to clean unexpected stage dir {stage_path}")
-                    purge_dir_fd(stage_fd, stage_st.st_dev)
+                if child is not None:
+                    terminate_child_pg(child)
+            except BaseException as exc:
+                child_pg_gone = False
+                cleanup_error = f"child process-group cleanup failed: {exc}"
+                sys.stderr.write(f"remote stage cleanup failed for {stage_path}: {cleanup_error}\n")
+                sys.stderr.flush()
+            try:
+                if (
+                    child_pg_gone
+                    and run_created
+                    and stage_verified
+                    and stage_fd is not None
+                    and base_fd is not None
+                    and base_st is not None
+                ):
+                    cur_st = os.fstat(stage_fd)
+                    if not stat.S_ISDIR(cur_st.st_mode) or cur_st.st_uid != 0 or cur_st.st_dev != base_st.st_dev:
+                        raise OSError(errno.EPERM, f"refusing to clean unexpected stage dir {stage_path}")
+                    purge_dir_fd(stage_fd, base_st.st_dev)
                     os.rmdir(run_name, dir_fd=base_fd)
                     if os.fstat(stage_fd).st_nlink != 0:
                         raise OSError(errno.EBUSY, f"stage dir {stage_path} still linked after rmdir")
             except BaseException as exc:
-                cleanup_error = str(exc)
-                sys.stderr.write(f"remote stage cleanup failed for {stage_path}: {cleanup_error}\n")
+                if cleanup_error is None:
+                    cleanup_error = str(exc)
+                else:
+                    cleanup_error = f"{cleanup_error}; {exc}"
+                sys.stderr.write(f"remote stage cleanup failed for {stage_path}: {exc}\n")
                 sys.stderr.flush()
             finally:
                 if stage_fd is not None:
@@ -4542,7 +4737,7 @@ def remote_run_script(
     qchild = " ".join(shlex.quote(x) for x in remote_argv(args))
     prefix = "sudo -n env " if use_sudo else ""
     return (
-        f"{prefix}PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
+        f"{prefix}PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c {qcode} "
         f"{qbase} {qrun} {qnonce} {qev} {qrel} -- {qchild}"
     )
 
@@ -4615,12 +4810,17 @@ def remote_report(returncode: int, stdout: str) -> dict[str, Any]:
     return report
 
 
-def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BASE) -> dict[str, Any]:
+def run_remote(
+    args: argparse.Namespace,
+    stage_base: str = DEFAULT_SSH_STAGE_BASE,
+    upload_kbps: float | None = None,
+) -> dict[str, Any]:
     ssh_host = cds.validate_ssh_host(args.ssh_host)
     bin_dir = pathlib.Path(args.bin_dir).resolve()
     for b in cds.REQUIRED_BINS:
         check((bin_dir / b).is_file(), f"missing local binary {bin_dir / b}")
     clean_base = _validate_stage_base(stage_base)
+    upload_bps = resolve_ssh_upload_bps(upload_kbps)
     ssh_cmd = cds.build_ssh_base_cmd(ssh_host, args.ssh_config)
     run_name = make_run_name()
     nonce = make_artifact_nonce()
@@ -4646,14 +4846,19 @@ def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BAS
     stdin_fatal_exc: BaseException | None = None
     stderr_tail = bytearray()
     stdout_chunks: list[bytes] = []
+    cancel_event = threading.Event()
 
     def pump_stdin() -> None:
         nonlocal stdin_pipe_err, stdin_fatal_exc
         stream = proc.stdin
         if stream is None:
             return
+        paced = _PacedWriter(stream, upload_bps, cancel_event=cancel_event)
         try:
-            stream_stage_tar(stream, bin_dir)
+            stream_stage_tar(paced, bin_dir)
+            paced.flush()
+        except _UploadCancelled:
+            pass
         except (BrokenPipeError, OSError) as exc:
             stdin_pipe_err = exc
         except BaseException as exc:
@@ -4661,7 +4866,7 @@ def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BAS
         finally:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     def drain_stderr() -> None:
@@ -4686,7 +4891,7 @@ def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BAS
         finally:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     writer = threading.Thread(target=pump_stdin, name="rk-ssh-tar-writer", daemon=True)
@@ -4705,15 +4910,11 @@ def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BAS
             finally:
                 try:
                     proc.stdout.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
         rc = proc.wait()
     except BaseException:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        cancel_event.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -4725,6 +4926,8 @@ def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BAS
         err_reader.join(timeout=2.0)
         raise
     else:
+        if rc != 0:
+            cancel_event.set()
         writer.join()
         err_reader.join()
 

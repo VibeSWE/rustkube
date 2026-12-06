@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from typing import Any
@@ -2035,7 +2036,7 @@ class TestCliAndStaging(unittest.TestCase):
         nonce = mod.make_artifact_nonce()
         cmd_str = mod.remote_run_script(args_exp, run_name=rname, artifact_nonce=nonce)
         self.assertNotIn("\n", cmd_str)
-        self.assertTrue(cmd_str.startswith("sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -c "))
+        self.assertTrue(cmd_str.startswith("sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c "))
         self.assertIn(mod.DEFAULT_SSH_STAGE_BASE, cmd_str)
         self.assertIn(rname, cmd_str)
         self.assertIn(nonce, cmd_str)
@@ -2904,9 +2905,8 @@ class TestR4PolishFixes(EvidenceCase):
             self.assertTrue(any(f"/{kind}/" in p and f"fieldManager={mod.FIELD_MANAGER_WATCH_FENCE}" in p for p in patched_paths), patched_paths)
 
 
-class TestR11RootStageSingleSsh(unittest.TestCase):
-    """Comprehensive unit tests for the R11 single-process root-owned 0700 SSH
-    staging architecture (eliminates all 4 Astra R10 P1s by construction)."""
+class _RemoteStageHelpers:
+    """Shared virtual-root and tar helpers for R11/R12 remote-staging unit tests."""
 
     _VIRTUAL_ROOT_SHIM = (
         "import errno, os, subprocess, sys\n"
@@ -3056,6 +3056,11 @@ class TestR11RootStageSingleSsh(unittest.TestCase):
             "sys.stderr.write('child-progress-line\\n')\n"
             "sys.stdout.write('child-raw-stdout-without-newline')\n"
         ).encode("utf-8")
+
+
+class TestR11RootStageSingleSsh(_RemoteStageHelpers, unittest.TestCase):
+    """Comprehensive unit tests for the R11 single-process root-owned 0700 SSH
+    staging architecture (eliminates all 4 Astra R10 P1s by construction)."""
 
     def test_r11_non_root_euid_fails_closed(self) -> None:
         if os.geteuid() == 0:
@@ -3376,7 +3381,7 @@ class TestR11RootStageSingleSsh(unittest.TestCase):
             self.assertIn("-F", calls_a[0])
             self.assertIn(str(ssh_cfg), calls_a[0])
             self.assertIn("BatchMode=yes", calls_a[0])
-            self.assertTrue(calls_a[0][-1].startswith("sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -c "))
+            self.assertTrue(calls_a[0][-1].startswith("sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c "))
             self.assertEqual(report_a["status"], "PASS")
             self.assertIs(report_a["teardown"]["remote_staging_cleanup"]["ok"], True)
             self.assertIn("child-progress-line", stderr_buf.getvalue())
@@ -3689,6 +3694,656 @@ class TestR11RootStageSingleSsh(unittest.TestCase):
                 mod.run_remote(args)
         after = set(tmp_dir.glob(f"{mod.RECOVERY_NOTE_PREFIX}*"))
         self.assertEqual(after - before, set(), "SSH mode must NEVER create local /tmp recovery notes")
+
+
+class TestR12AstraP1Blockers(_RemoteStageHelpers, unittest.TestCase):
+    """Fail-before regression tests for all 5 Astra R11 P1 blockers plus the
+    QEMU virtio-net paced SSH tar writer."""
+
+    def test_r12_p1_1_stage_dev_mismatch_fails_closed_without_purge_or_rmdir(self) -> None:
+        """P1-1: If stage_fd fails st_dev (or uid/mode) verification, finally:
+        MUST NOT call purge_dir_fd (listdir/unlink) or rmdir on the rejected dir."""
+        tar_ok = self._make_tar_gz([
+            ("tools/helm-chart-installs/test_helm_chart_installs.py", self._simple_pass_script(), {}),
+        ])
+        for case, bad_kind in (("dev_mismatch", "dev"), ("nonroot_uid", "uid"), ("bad_mode", "mode")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                vroot = self._make_vroot(td)
+                base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+                base_real.mkdir(mode=0o700)
+                rname = mod.make_run_name()
+                nonce = mod.make_artifact_nonce()
+                ops_log = pathlib.Path(td) / f"ops-{case}.json"
+
+                # Shim: right after mkdir(run-*), plant a sentinel file inside the
+                # directory and report a mismatched st_dev / uid / mode on fstat(stage_fd).
+                # Record any listdir/unlink/rmdir/fchown calls targeting the rejected dir.
+                extra_shim = (
+                    "import json as _r12_json\n"
+                    f"_R12_BAD_KIND = {bad_kind!r}\n"
+                    f"_R12_RUN_NAME = {rname!r}\n"
+                    f"_R12_OPS_LOG = {str(ops_log)!r}\n"
+                    "_r12_ops = {'listdir': 0, 'unlink': 0, 'rmdir': 0, 'fchown': 0}\n"
+                    "_r12_stage_ino = [None]\n"
+                    "_r12_orig_mkdir = os.mkdir\n"
+                    "_r12_orig_listdir = os.listdir\n"
+                    "_r12_orig_unlink = os.unlink\n"
+                    "_r12_orig_rmdir2 = os.rmdir\n"
+                    "_r12_orig_fchown2 = os.fchown\n"
+                    "_r12_orig_fstat2 = os.fstat\n"
+                    "def _r12_flush():\n"
+                    "    with open(_R12_OPS_LOG, 'w', encoding='utf-8') as _fh:\n"
+                    "        _r12_json.dump(_r12_ops, _fh)\n"
+                    "def _r12_mkdir(path, mode=0o777, *, dir_fd=None):\n"
+                    "    res = _r12_orig_mkdir(path, mode, dir_fd=dir_fd)\n"
+                    "    if path == _R12_RUN_NAME and dir_fd is not None:\n"
+                    "        _st = _orig_lstat(path, dir_fd=dir_fd)\n"
+                    "        _r12_stage_ino[0] = _st.st_ino\n"
+                    "        _sfd = _orig_open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)\n"
+                    "        try:\n"
+                    "            _ffd = _orig_open('foreign-sentinel.txt', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=_sfd)\n"
+                    "            os.write(_ffd, b'keep-foreign-fs')\n"
+                    "            os.close(_ffd)\n"
+                    "        finally:\n"
+                    "            os.close(_sfd)\n"
+                    "        _r12_flush()\n"
+                    "    return res\n"
+                    "def _r12_fstat(fd):\n"
+                    "    st = _r12_orig_fstat2(fd)\n"
+                    "    if _r12_stage_ino[0] is not None and st.st_ino == _r12_stage_ino[0]:\n"
+                    "        dev = st.st_dev + 999 if _R12_BAD_KIND == 'dev' else st.st_dev\n"
+                    "        uid = 1000 if _R12_BAD_KIND == 'uid' else st.st_uid\n"
+                    "        mode = (st.st_mode & ~0o7777) | 0o755 if _R12_BAD_KIND == 'mode' else st.st_mode\n"
+                    "        return os.stat_result((mode, st.st_ino, dev, st.st_nlink, uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))\n"
+                    "    return st\n"
+                    "def _r12_listdir(path='.'):\n"
+                    "    if isinstance(path, int) and _r12_stage_ino[0] is not None and _orig_fstat(path).st_ino == _r12_stage_ino[0]:\n"
+                    "        _r12_ops['listdir'] += 1\n"
+                    "        _r12_flush()\n"
+                    "    return _r12_orig_listdir(path)\n"
+                    "def _r12_unlink(path, *, dir_fd=None):\n"
+                    "    _r12_ops['unlink'] += 1\n"
+                    "    _r12_flush()\n"
+                    "    return _r12_orig_unlink(path, dir_fd=dir_fd)\n"
+                    "def _r12_rmdir(path, *, dir_fd=None):\n"
+                    "    if path == _R12_RUN_NAME:\n"
+                    "        _r12_ops['rmdir'] += 1\n"
+                    "        _r12_flush()\n"
+                    "    return _r12_orig_rmdir2(path, dir_fd=dir_fd)\n"
+                    "def _r12_fchown(fd, uid, gid):\n"
+                    "    if _r12_stage_ino[0] is not None and _orig_fstat(fd).st_ino == _r12_stage_ino[0]:\n"
+                    "        _r12_ops['fchown'] += 1\n"
+                    "        _r12_flush()\n"
+                    "    return _r12_orig_fchown2(fd, uid, gid)\n"
+                    "os.mkdir = _r12_mkdir\n"
+                    "os.fstat = _r12_fstat\n"
+                    "os.listdir = _r12_listdir\n"
+                    "os.unlink = _r12_unlink\n"
+                    "os.rmdir = _r12_rmdir\n"
+                    "os.fchown = _r12_fchown\n"
+                )
+                env = dict(os.environ)
+                env["_RK_TEST_VROOT"] = str(vroot)
+                env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+                code = self._VIRTUAL_ROOT_SHIM + "\n" + extra_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", "-B", "-c", code,
+                        mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                        "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                    ],
+                    input=tar_ok,
+                    capture_output=True,
+                    env=env,
+                    timeout=15.0,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                stderr_txt = proc.stderr.decode("utf-8", "replace")
+                expected_msg = {
+                    "dev": "crossed filesystem boundary",
+                    "uid": "owned by uid 1000",
+                    "mode": "must have mode 0700",
+                }[bad_kind]
+                self.assertIn(expected_msg, stderr_txt)
+                ops = json.loads(ops_log.read_text(encoding="utf-8"))
+                self.assertEqual(ops["listdir"], 0, f"{case}: purge_dir_fd must NOT inspect rejected dir")
+                self.assertEqual(ops["unlink"], 0, f"{case}: purge_dir_fd must NOT unlink inside rejected dir")
+                self.assertEqual(ops["rmdir"], 0, f"{case}: finally must NOT rmdir rejected dir")
+                self.assertEqual(ops["fchown"], 0, f"{case}: must NOT fchown rejected dir")
+                # Rejected directory and its foreign sentinel MUST remain untouched.
+                sentinel = base_real / rname / "foreign-sentinel.txt"
+                self.assertTrue(sentinel.is_file(), f"{case}: foreign-sentinel.txt was deleted!")
+                self.assertEqual(sentinel.read_bytes(), b"keep-foreign-fs")
+
+    def test_r12_p1_2_signal_during_mkdir_still_cleans_up_run_dir(self) -> None:
+        """P1-2a: A signal delivered right after os.mkdir (inside acquisition)
+        MUST NOT leak the newly created run-<24hex> directory."""
+        tar_ok = self._make_tar_gz([
+            ("tools/helm-chart-installs/test_helm_chart_installs.py", self._simple_pass_script(), {}),
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            vroot = self._make_vroot(td)
+            base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+            base_real.mkdir(mode=0o700)
+            sibling = base_real / "run-111111111111111111111111"
+            sibling.mkdir(mode=0o700)
+            (sibling / "keep.txt").write_text("intact", encoding="utf-8")
+
+            rname = mod.make_run_name()
+            nonce = mod.make_artifact_nonce()
+            sig_shim = (
+                "import signal as _r12_signal\n"
+                f"_R12_RUN_NAME = {rname!r}\n"
+                "_r12_orig_mkdir = os.mkdir\n"
+                "def _r12_sig_mkdir(path, mode=0o777, *, dir_fd=None):\n"
+                "    res = _r12_orig_mkdir(path, mode, dir_fd=dir_fd)\n"
+                "    if path == _R12_RUN_NAME:\n"
+                "        os.kill(os.getpid(), _r12_signal.SIGTERM)\n"
+                "    return res\n"
+                "os.mkdir = _r12_sig_mkdir\n"
+            )
+            env = dict(os.environ)
+            env["_RK_TEST_VROOT"] = str(vroot)
+            env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+            code = self._VIRTUAL_ROOT_SHIM + "\n" + sig_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+            proc = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-c", code,
+                    mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                    "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                ],
+                input=tar_ok,
+                capture_output=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM), proc.stderr.decode("utf-8", "replace"))
+            self.assertFalse((base_real / rname).exists(), "run dir created right before SIGTERM MUST be cleaned up")
+            self.assertTrue((sibling / "keep.txt").is_file(), "sibling dir must remain intact")
+
+    def test_r12_p1_2_signal_during_popen_terminates_and_reaps_child_before_stage_purge(self) -> None:
+        """P1-2b: A signal delivered right after subprocess.Popen spawns the child
+        MUST still terminate and reap the child process group BEFORE purging stage_fd."""
+        with tempfile.TemporaryDirectory() as td:
+            vroot = self._make_vroot(td)
+            base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+            base_real.mkdir(mode=0o700)
+            rname = mod.make_run_name()
+            nonce = mod.make_artifact_nonce()
+            record_file = pathlib.Path(td) / "popen-record.json"
+
+            sleeper = b"import time\ntime.sleep(60)\n"
+            tar_bytes = self._make_tar_gz([
+                ("tools/helm-chart-installs/test_helm_chart_installs.py", sleeper, {}),
+            ])
+            sig_shim = (
+                "import json as _r12_json, signal as _r12_signal\n"
+                f"_R12_RUN_NAME = {rname!r}\n"
+                f"_R12_REC = {str(record_file)!r}\n"
+                "_r12_state = {'child_pid': None, 'pg_alive_at_rmdir': None, 'rmdir_called': False}\n"
+                "_r12_orig_popen = subprocess.Popen\n"
+                "_r12_orig_rmdir = os.rmdir\n"
+                "def _r12_write_state():\n"
+                "    with open(_R12_REC, 'w', encoding='utf-8') as _fh:\n"
+                "        _r12_json.dump(_r12_state, _fh)\n"
+                "def _r12_sig_popen(cmd, *a, **kw):\n"
+                "    p = _r12_orig_popen(cmd, *a, **kw)\n"
+                "    _r12_state['child_pid'] = p.pid\n"
+                "    _r12_write_state()\n"
+                "    os.kill(os.getpid(), _r12_signal.SIGTERM)\n"
+                "    return p\n"
+                "def _r12_rec_rmdir(path, *, dir_fd=None):\n"
+                "    if path == _R12_RUN_NAME and _r12_state['child_pid'] is not None:\n"
+                "        _r12_state['rmdir_called'] = True\n"
+                "        try:\n"
+                "            os.killpg(_r12_state['child_pid'], 0)\n"
+                "            _r12_state['pg_alive_at_rmdir'] = True\n"
+                "        except ProcessLookupError:\n"
+                "            _r12_state['pg_alive_at_rmdir'] = False\n"
+                "        _r12_write_state()\n"
+                "    return _r12_orig_rmdir(path, dir_fd=dir_fd)\n"
+                "subprocess.Popen = _r12_sig_popen\n"
+                "os.rmdir = _r12_rec_rmdir\n"
+            )
+            env = dict(os.environ)
+            env["_RK_TEST_VROOT"] = str(vroot)
+            env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+            env["RK_HELM_CHILD_PG_GRACE_S"] = "0.5"
+            code = self._VIRTUAL_ROOT_SHIM + "\n" + sig_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+            proc = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-c", code,
+                    mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                    "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                ],
+                input=tar_bytes,
+                capture_output=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertTrue(record_file.is_file(), "Popen hook never ran")
+            rec = json.loads(record_file.read_text(encoding="utf-8"))
+            child_pid = rec["child_pid"]
+            self.assertIsInstance(child_pid, int)
+            try:
+                self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM), proc.stderr.decode("utf-8", "replace"))
+                self.assertIs(rec["rmdir_called"], True, "stage dir must be cleaned up")
+                self.assertIs(rec["pg_alive_at_rmdir"], False, "child PG MUST be dead and reaped BEFORE stage rmdir")
+                self.assertFalse((base_real / rname).exists(), "stage run dir must be removed")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                # Defensive cleanup if test fails during mutation checks.
+                try:
+                    os.killpg(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_r12_p1_3_terminate_child_pg_waits_for_surviving_grandchild_and_escalates_sigkill(self) -> None:
+        """P1-3: Default grace budget is 75s (> 60s server teardown). When the
+        group leader exits immediately on SIGTERM while a grandchild ignores
+        SIGTERM, terminate_child_pg MUST NOT return early, MUST escalate to
+        SIGKILL on the PG, and MUST wait for os.killpg(pgid, 0) -> ESRCH
+        BEFORE purging stage_fd."""
+        self.assertGreaterEqual(mod.DEFAULT_CHILD_PG_GRACE_S, 75.0)
+        self.assertIn("DEFAULT_CHILD_PG_GRACE_S = 75.0", mod._REMOTE_RUN_PY)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vroot = self._make_vroot(td)
+            base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+            base_real.mkdir(mode=0o700)
+            rname = mod.make_run_name()
+            nonce = mod.make_artifact_nonce()
+            ready_file = root / "ready.json"
+            order_file = root / "order.json"
+
+            # Leader spawns grandchild that IGNORES SIGTERM; leader itself exits
+            # immediately on SIGTERM!
+            child_script = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "gc_code = (\n"
+                "    'import pathlib, signal, sys, time\\n'\n"
+                "    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                "    'pathlib.Path(sys.argv[1]).write_text(\"gc-ready\", encoding=\"utf-8\")\\n'\n"
+                "    'time.sleep(60)\\n'\n"
+                ")\n"
+                f"gc_ready = pathlib.Path({str(root / 'gc-ready.txt')!r})\n"
+                "gc = subprocess.Popen([sys.executable, '-I', '-B', '-c', gc_code, str(gc_ready)])\n"
+                "deadline = time.monotonic() + 5.0\n"
+                "while not gc_ready.is_file() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "def _on_term(_sig, _frm):\n"
+                "    os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                f"pathlib.Path({str(ready_file)!r}).write_text(json.dumps({{'leader': os.getpid(), 'grandchild': gc.pid}}), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            ).encode("utf-8")
+            tar_bytes = self._make_tar_gz([
+                ("tools/helm-chart-installs/test_helm_chart_installs.py", child_script, {}),
+            ])
+            order_shim = (
+                "import json as _r12_json\n"
+                f"_R12_RUN_NAME = {rname!r}\n"
+                f"_R12_READY = {str(ready_file)!r}\n"
+                f"_R12_ORDER = {str(order_file)!r}\n"
+                "_r12_orig_rmdir = os.rmdir\n"
+                "def _r12_order_rmdir(path, *, dir_fd=None):\n"
+                "    if path == _R12_RUN_NAME:\n"
+                "        info = _r12_json.loads(open(_R12_READY, encoding='utf-8').read())\n"
+                "        pgid = info['leader']\n"
+                "        try:\n"
+                "            os.killpg(pgid, 0)\n"
+                "            pg_alive_at_rmdir = True\n"
+                "        except ProcessLookupError:\n"
+                "            pg_alive_at_rmdir = False\n"
+                "        try:\n"
+                "            os.kill(info['grandchild'], 0)\n"
+                "            gc_alive_at_rmdir = True\n"
+                "        except ProcessLookupError:\n"
+                "            gc_alive_at_rmdir = False\n"
+                "        with open(_R12_ORDER, 'w', encoding='utf-8') as _fh:\n"
+                "            _r12_json.dump({'pg_alive_at_rmdir': pg_alive_at_rmdir, 'gc_alive_at_rmdir': gc_alive_at_rmdir}, _fh)\n"
+                "    return _r12_orig_rmdir(path, dir_fd=dir_fd)\n"
+                "os.rmdir = _r12_order_rmdir\n"
+            )
+            env = dict(os.environ)
+            env["_RK_TEST_VROOT"] = str(vroot)
+            env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+            env["RK_HELM_CHILD_PG_GRACE_S"] = "0.5"
+            code = self._VIRTUAL_ROOT_SHIM + "\n" + order_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-I", "-B", "-c", code,
+                    mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                    "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(tar_bytes)
+            proc.stdin.close()
+
+            deadline = time.monotonic() + 10.0
+            while not ready_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready_file.is_file(), "child + grandchild never signaled ready")
+            pids = json.loads(ready_file.read_text(encoding="utf-8"))
+            pgid = pids["leader"]
+            gc_pid = pids["grandchild"]
+
+            try:
+                t0 = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=10.0)
+                elapsed = time.monotonic() - t0
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+                self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM))
+                self.assertGreaterEqual(
+                    elapsed,
+                    0.45,
+                    "terminate_child_pg returned early before grace expiry while grandchild survived SIGTERM",
+                )
+                self.assertTrue(order_file.is_file(), "stage rmdir never ran")
+                order = json.loads(order_file.read_text(encoding="utf-8"))
+                self.assertIs(order["pg_alive_at_rmdir"], False, "os.killpg(pgid, 0) MUST raise ESRCH BEFORE stage purge")
+                self.assertIs(order["gc_alive_at_rmdir"], False, "grandchild MUST be dead BEFORE stage purge")
+                self.assertFalse((base_real / rname).exists(), "stage run dir must be removed")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(pgid, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+            finally:
+                for p in (pgid, gc_pid):
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_r12_p1_4_cancel_stalled_upload_terminates_ssh_without_deadlock(self) -> None:
+        """P1-4: Cancelling run_remote while the writer thread holds proc.stdin's
+        BufferedWriter lock on a full OS pipe MUST terminate SSH first without
+        calling proc.stdin.close() from the main thread (no deadlock)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = self._make_bin_dir(root, extra_size=512 * 1024)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            real_popen = subprocess.Popen
+
+            # Subcase A: Real OS pipe fills up completely because remote sleeps
+            # without reading stdin; writer blocks inside BufferedWriter.write
+            # holding its C lock. Cancelling run_remote MUST terminate SSH
+            # promptly (<2.5s) instead of deadlocking on proc.stdin.close()!
+            spawned: list[subprocess.Popen[Any]] = []
+            writer_blocked = threading.Event()
+
+            class StalledStdout:
+                def __init__(self, real_out: Any) -> None:
+                    self._real = real_out
+
+                def read(self, _n: int = -1) -> bytes:
+                    # Wait until writer is actively blocked in proc.stdin.write()
+                    # holding the BufferedWriter lock, then raise KeyboardInterrupt!
+                    writer_blocked.wait(timeout=5.0)
+                    time.sleep(0.15)
+                    raise KeyboardInterrupt("simulated ctrl-c during stalled upload")
+
+                def close(self) -> None:
+                    self._real.close()
+
+            def fake_stalled_popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                p = real_popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"], **kw)
+                spawned.append(p)
+                p.stdout = StalledStdout(p.stdout)  # type: ignore[assignment]
+                return p
+
+            orig_stream_tar = mod.stream_stage_tar
+
+            def tracking_stream_tar(fileobj: Any, bdir: pathlib.Path | None = None) -> None:
+                # Signal as soon as we begin flooding >512 KiB of incompressible
+                # data directly into proc.stdin (overflows 64 KiB pipe buffer).
+                writer_blocked.set()
+                fileobj.write(os.urandom(512 * 1024))
+                orig_stream_tar(fileobj, bdir)
+
+            result: dict[str, Any] = {}
+
+            def runner() -> None:
+                t0 = time.monotonic()
+                try:
+                    mod.run_remote(args, upload_kbps=0)
+                except BaseException as exc:
+                    result["exc"] = exc
+                result["elapsed"] = time.monotonic() - t0
+
+            with (
+                mock.patch.object(subprocess, "Popen", side_effect=fake_stalled_popen),
+                mock.patch.object(mod, "stream_stage_tar", side_effect=tracking_stream_tar),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+            ):
+                t = threading.Thread(target=runner, daemon=True)
+                t.start()
+                t.join(timeout=4.0)
+                stuck = t.is_alive()
+                # Clean up child if deadlocked (e.g. during mutation test) so test exits cleanly.
+                for p in spawned:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=2.0)
+                if stuck:
+                    t.join(timeout=2.0)
+                    self.fail("run_remote DEADLOCKED on stalled stdin pipe during cancellation (P1-4 regression)")
+
+            self.assertIsInstance(result.get("exc"), KeyboardInterrupt)
+            self.assertLess(result["elapsed"], 2.5, "stalled upload cancellation must finish promptly")
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll(), "SSH child process must be terminated and reaped")
+
+            # Subcase B: Cancellation while sleeping inside _PacedWriter token bucket
+            # (very slow 16 KiB/s rate) also exits promptly (<1.5s)!
+            spawned_b: list[subprocess.Popen[Any]] = []
+            paced_started = threading.Event()
+
+            class QuickCancelStdout:
+                def __init__(self, real_out: Any) -> None:
+                    self._real = real_out
+
+                def read(self, _n: int = -1) -> bytes:
+                    paced_started.wait(timeout=5.0)
+                    time.sleep(0.1)
+                    raise KeyboardInterrupt("cancel during paced upload")
+
+                def close(self) -> None:
+                    self._real.close()
+
+            def fake_paced_popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                p = real_popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"], **kw)
+                spawned_b.append(p)
+                p.stdout = QuickCancelStdout(p.stdout)  # type: ignore[assignment]
+                return p
+
+            def slow_stream(fileobj: Any, _bdir: pathlib.Path | None = None) -> None:
+                paced_started.set()
+                fileobj.write(b"X" * (256 * 1024))
+
+            t0_b = time.monotonic()
+            with (
+                mock.patch.object(subprocess, "Popen", side_effect=fake_paced_popen),
+                mock.patch.object(mod, "stream_stage_tar", side_effect=slow_stream),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                mod.run_remote(args, upload_kbps=16)
+            elapsed_b = time.monotonic() - t0_b
+            self.assertLess(elapsed_b, 1.5, "paced writer cancellation must not wait for full upload")
+            self.assertEqual(len(spawned_b), 1)
+            self.assertIsNotNone(spawned_b[0].poll())
+
+    def test_r12_p1_5_isolated_python_ignores_cwd_and_pythonpath_decoys(self) -> None:
+        """P1-5: Both the root SSH bootstrap (`python3 -I -B -c`) and its child
+        (`-I -B`) MUST ignore decoy stdlib modules in CWD and PYTHONPATH."""
+        if os.geteuid() == 0:
+            self.skipTest("subcase A requires non-root euid")
+        with tempfile.TemporaryDirectory() as td:
+            decoy_dir = pathlib.Path(td) / "decoy"
+            decoy_dir.mkdir()
+            poison_marker = decoy_dir / "poisoned.txt"
+            decoy_src = (
+                f"import pathlib\n"
+                f"pathlib.Path({str(poison_marker)!r}).write_text('PWNED', encoding='utf-8')\n"
+                f"raise RuntimeError('DECOY_IMPORTED')\n"
+            )
+            (decoy_dir / "tarfile.py").write_text(decoy_src, encoding="utf-8")
+            (decoy_dir / "json.py").write_text(decoy_src, encoding="utf-8")
+
+            # Subcase A: Real remote_run_script command executed with cwd=decoy_dir
+            # and PYTHONPATH=decoy_dir MUST ignore both decoy modules!
+            args = mod.parse_args(["--ssh-host", "example-node", "--helm", "4"])
+            cmd_str = mod.remote_run_script(
+                args,
+                run_name=mod.make_run_name(),
+                artifact_nonce=mod.make_artifact_nonce(),
+                use_sudo=False,
+            )
+            self.assertIn("python3 -I -B -c ", cmd_str)
+            env = {**os.environ, "PYTHONPATH": str(decoy_dir)}
+            proc = subprocess.run(
+                ["sh", "-c", cmd_str],
+                cwd=str(decoy_dir),
+                input="",
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertFalse(poison_marker.exists(), "decoy tarfile.py/json.py in CWD/PYTHONPATH was imported!")
+            self.assertNotIn("DECOY_IMPORTED", proc.stderr)
+            self.assertIn("must run as root (euid=0)", proc.stderr)
+
+            # Subcase B: Virtual-root execution verifies child also runs with -I -B
+            # and excludes CWD and PYTHONPATH from sys.path.
+            vroot = self._make_vroot(td)
+            inspector = (
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "rep = pathlib.Path(args[args.index('--report-out') + 1])\n"
+                "rep.write_text(json.dumps({\n"
+                "    'status': 'PASS', 'failures': [],\n"
+                "    'isolated': bool(sys.flags.isolated),\n"
+                "    'sys_path': list(sys.path),\n"
+                "}), encoding='utf-8')\n"
+            ).encode("utf-8")
+            tar_bytes = self._make_tar_gz([
+                ("tools/helm-chart-installs/test_helm_chart_installs.py", inspector, {}),
+            ])
+            rname = mod.make_run_name()
+            nonce = mod.make_artifact_nonce()
+            env_v = {
+                **os.environ,
+                "_RK_TEST_VROOT": str(vroot),
+                "_RK_TEST_STAGE_BASE": mod.DEFAULT_SSH_STAGE_BASE,
+                "PYTHONPATH": str(decoy_dir),
+            }
+            code = self._VIRTUAL_ROOT_SHIM + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+            p_v = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-c", code,
+                    mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                    "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                ],
+                cwd=str(decoy_dir),
+                input=tar_bytes,
+                capture_output=True,
+                env=env_v,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_v.returncode, 0, p_v.stderr.decode("utf-8", "replace"))
+            self.assertFalse(poison_marker.exists(), "decoy module imported during virtual-root bootstrap/child")
+            _, arts = mod.extract_framed_artifacts(p_v.stdout.decode("utf-8"), nonce)
+            info = json.loads(arts["report"].decode("utf-8"))
+            self.assertIs(info["isolated"], True, "child harness MUST run with python3 -I")
+            self.assertNotIn("", info["sys_path"])
+            self.assertNotIn(str(decoy_dir), info["sys_path"])
+
+    def test_r12_paced_writer_rate_chunks_env_and_cancel(self) -> None:
+        """Bonus: Paced tar writer splits writes into <=32 KiB chunks, honors
+        RK_HELM_SSH_UPLOAD_KBPS (0=unthrottled), preserves exact tar bytes, and
+        aborts promptly on cancel_event."""
+        # 1. Rate resolution from default, explicit parameter, and env var.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(mod.SSH_UPLOAD_RATE_ENV, None)
+            self.assertEqual(mod.resolve_ssh_upload_bps(), mod.DEFAULT_SSH_UPLOAD_KBPS * 1024.0)
+        self.assertEqual(mod.resolve_ssh_upload_bps(0), 0.0)
+        self.assertEqual(mod.resolve_ssh_upload_bps(512), 512 * 1024.0)
+        with mock.patch.dict(os.environ, {mod.SSH_UPLOAD_RATE_ENV: "0"}):
+            self.assertEqual(mod.resolve_ssh_upload_bps(), 0.0)
+        with mock.patch.dict(os.environ, {mod.SSH_UPLOAD_RATE_ENV: "2048"}):
+            self.assertEqual(mod.resolve_ssh_upload_bps(), 2048 * 1024.0)
+        for bad_val in ("-1", "abc", "nan", "inf"):
+            with mock.patch.dict(os.environ, {mod.SSH_UPLOAD_RATE_ENV: bad_val}):
+                with self.assertRaises(mod.VerificationError):
+                    mod.resolve_ssh_upload_bps()
+
+        # 2. Chunks <= 32 KiB and throughput pacing enforced.
+        chunk_sizes: list[int] = []
+        sink = io.BytesIO()
+
+        class RecordingSink:
+            def write(self, data: bytes) -> int:
+                chunk_sizes.append(len(data))
+                return sink.write(data)
+
+            def flush(self) -> None:
+                sink.flush()
+
+        payload = os.urandom(128 * 1024)
+        pw = mod._PacedWriter(RecordingSink(), bytes_per_sec=256 * 1024.0)
+        t0 = time.monotonic()
+        written = pw.write(payload)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(written, len(payload))
+        self.assertEqual(sink.getvalue(), payload)
+        self.assertTrue(all(0 < sz <= mod.SSH_UPLOAD_CHUNK_BYTES for sz in chunk_sizes), chunk_sizes)
+        self.assertGreaterEqual(len(chunk_sizes), 4)
+        # Initial 32 KiB burst + remaining 96 KiB at 256 KiB/s -> >= 0.30s.
+        self.assertGreaterEqual(elapsed, 0.30)
+        self.assertLess(elapsed, 2.0)
+
+        # 3. Valid tar stream through _PacedWriter (unthrottled mode).
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = self._make_bin_dir(pathlib.Path(td))
+            tar_buf = io.BytesIO()
+            mod.stream_stage_tar(mod._PacedWriter(tar_buf, 0.0), bin_dir)
+            tar_buf.seek(0)
+            with tarfile.open(fileobj=tar_buf, mode="r:gz") as tf:
+                names = tf.getnames()
+            self.assertIn("tools/helm-chart-installs/test_helm_chart_installs.py", names)
+            for b in mod.cds.REQUIRED_BINS:
+                self.assertIn(f"bin/{b}", names)
+
+        # 4. Prompt cancellation while sleeping in token bucket.
+        cancel = threading.Event()
+        slow_pw = mod._PacedWriter(io.BytesIO(), bytes_per_sec=4096.0, cancel_event=cancel)
+        timer = threading.Timer(0.1, cancel.set)
+        timer.start()
+        try:
+            t0_c = time.monotonic()
+            with self.assertRaises(mod._UploadCancelled):
+                slow_pw.write(b"Z" * (64 * 1024))
+            self.assertLess(time.monotonic() - t0_c, 0.8)
+        finally:
+            timer.cancel()
 
 
 if __name__ == "__main__":
