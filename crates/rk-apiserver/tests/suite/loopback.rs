@@ -292,7 +292,7 @@ fn loopback_impersonation_requires_impersonate_permission() {
             .unwrap_err();
         assert!(err.is_forbidden(), "{err:?}");
         assert!(
-            format!("{err:?}").contains("cannot impersonate resource"),
+            format!("{err:?}").contains("cannot impersonate-on:user-info:create resource"),
             "{err:?}"
         );
         // admin may impersonate alice (but cannot write as itself).

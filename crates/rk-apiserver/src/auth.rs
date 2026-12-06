@@ -12,17 +12,20 @@
 //!   the next request, a storage error fails the token request closed
 //!   instead of falling back to "allow", and an extraneous bearer header
 //!   can never fail a request a client certificate already authenticated.
-//! * [`impersonate`] is upstream `filters.WithImpersonation`: the original
-//!   caller must be authorized for verb `impersonate` on `users` (or
-//!   `serviceaccounts` in the target namespace), every `groups`, every
-//!   `userextras/<key>` value and the `uids` entry **before** the identity
-//!   switches; `Impersonate-Uid` / `-Group` / `-Extra-*` without a user is
-//!   a `400 Bad Request` (upstream `impersonation.go`).
+//! * [`impersonate_constrained`] is upstream
+//!   `filters/impersonation.WithConstrainedImpersonation` (KEP-5284, Beta
+//!   default-on since Kubernetes v1.36: `pkg/features/kube_features.go:2375-2378`,
+//!   `staging/src/k8s.io/apiserver/pkg/features/kube_features.go:102,367-370`):
+//!   evaluates constrained modes in order (`associated-node`, `arbitrary-node`,
+//!   `serviceaccount`, `user-info`) using `impersonate-on:<mode>:<verb>` and
+//!   `impersonate:<mode>` on `authentication.k8s.io`, falling back to legacy
+//!   `impersonate` ([`impersonate`]); `Impersonate-Uid` / `-Group` / `-Extra-*`
+//!   without a user is a `400 Bad Request`.
 
 use core::future::Future;
 use core::pin::Pin;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use rk_api_core::{Node, Pod, Secret, ServiceAccount};
@@ -357,6 +360,110 @@ const AUTHENTICATION_GROUP: &str = "authentication.k8s.io";
 const ALL_AUTHENTICATED: &str = "system:authenticated";
 const ALL_UNAUTHENTICATED: &str = "system:unauthenticated";
 const ANONYMOUS: &str = "system:anonymous";
+const NODES_GROUP: &str = "system:nodes";
+const NODE_USERNAME_PREFIX: &str = "system:node:";
+const SERVICE_ACCOUNT_PREFIX: &str = "system:serviceaccount:";
+const SYSTEM_PRIVILEGED_GROUP: &str = "system:masters";
+/// Extra key passed to the authorizer during `associated-node` constrained
+/// impersonation (`staging/src/k8s.io/apiserver/pkg/endpoints/filters/impersonation/mode.go:162`).
+pub const ASSOCIATED_NODE_KEYS_EXTRA: &str = "authentication.kubernetes.io/associated-node-keys";
+/// Upstream `manyAuthorizationChecksInLoop` (`mode.go:424`).
+const MANY_AUTHZ_CHECKS_IN_LOOP: usize = 4;
+/// Upstream `modeIndexCache` capacity (`cache.go:78`).
+const MODE_INDEX_CACHE_CAPACITY: usize = 10_000;
+
+/// Constraint string for associated-node constrained impersonation.
+pub const CONSTRAINT_ASSOCIATED_NODE: &str = "impersonate:associated-node";
+/// Constraint string for arbitrary-node constrained impersonation.
+pub const CONSTRAINT_ARBITRARY_NODE: &str = "impersonate:arbitrary-node";
+/// Constraint string for serviceaccount constrained impersonation.
+pub const CONSTRAINT_SERVICE_ACCOUNT: &str = "impersonate:serviceaccount";
+/// Constraint string for user-info constrained impersonation.
+pub const CONSTRAINT_USER_INFO: &str = "impersonate:user-info";
+
+/// Successful impersonation result carrying both the resulting [`Identity`]
+/// and the KEP-5284 audit constraint (`""` for legacy `impersonate`,
+/// `"impersonate:<mode>"` for constrained modes; upstream
+/// `staging/src/k8s.io/apiserver/pkg/audit/context.go:149-154`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImpersonationOutcome {
+    /// Impersonated identity under which the request executes.
+    pub identity: Identity,
+    /// Audit constraint (`""` for legacy impersonation).
+    pub constraint: &'static str,
+}
+
+/// Target request attributes for KEP-5284 `impersonate-on:<mode>:<verb>`
+/// authorization (`staging/src/k8s.io/apiserver/pkg/endpoints/filters/impersonation/constrained_impersonation.go:91`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImpersonationTarget {
+    /// Kubernetes or HTTP verb (`get`, `list`, `watch`, `create`, `update`, ...).
+    pub verb: String,
+    /// `true` for API resource requests, `false` for non-resource paths.
+    pub resource_request: bool,
+    /// API group (`""` for core v1).
+    pub api_group: String,
+    /// Plural resource name (`pods`, `configmaps`, ...).
+    pub resource: String,
+    /// Optional subresource (`status`, `log`, ...).
+    pub subresource: String,
+    /// Namespace (`""` for cluster-scoped or all-namespace requests).
+    pub namespace: String,
+    /// Object name (`""` for collections).
+    pub name: String,
+    /// Request URL path.
+    pub path: String,
+}
+
+/// Bounded username-to-last-successful-mode cache (upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/filters/impersonation/cache.go:44-80`).
+#[derive(Debug, Default)]
+pub(crate) struct ImpersonationModeCache {
+    inner: Mutex<ModeCacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct ModeCacheInner {
+    map: HashMap<u128, usize>,
+    order: VecDeque<u128>,
+}
+
+impl ImpersonationModeCache {
+    fn key(username: &str) -> u128 {
+        // 128-bit FNV-1a (matches upstream `modeIndexCacheKey`, `cache.go:60-71`).
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut h = OFFSET;
+        for &b in username.as_bytes() {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h
+    }
+
+    pub(crate) fn get(&self, username: &str) -> Option<usize> {
+        let k = Self::key(username);
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .get(&k)
+            .copied()
+    }
+
+    pub(crate) fn set(&self, username: &str, idx: usize) {
+        let k = Self::key(username);
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.map.insert(k, idx).is_none() {
+            if g.order.len() >= MODE_INDEX_CACHE_CAPACITY {
+                if let Some(old) = g.order.pop_front() {
+                    g.map.remove(&old);
+                }
+            }
+            g.order.push_back(k);
+        }
+    }
+}
 
 /// A requested impersonation (`Impersonate-*` headers, or the Loopback
 /// `RequestContext::impersonate`).
@@ -461,13 +568,217 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Upstream `WithImpersonation`: authorizes every requested attribute for
-/// `caller` (verb `impersonate`) and returns the impersonated identity.
+/// Upstream `WithImpersonation` (legacy mode only): authorizes every requested
+/// attribute for `caller` (verb `impersonate`) and returns the impersonated
+/// identity. HTTP and Loopback ingress use [`ApiPipeline::impersonate_for_request`]
+/// / [`impersonate_constrained`] (KEP-5284, default-on since Kubernetes v1.36).
 pub fn impersonate(
     authz: &dyn Authorizer,
     caller: &Identity,
     req: &ImpersonationRequest,
 ) -> ApiResult<Identity> {
+    validate_impersonation_preconditions(req)?;
+    authorize_mode_state(authz, caller, req, "impersonate", false, "").map(|o| o.identity)
+}
+
+/// Upstream `WithConstrainedImpersonation` (KEP-5284, Beta default-on since
+/// Kubernetes v1.36; `staging/src/k8s.io/apiserver/pkg/endpoints/filters/impersonation/constrained_impersonation.go`
+/// and `mode.go`).
+///
+/// Evaluates the five impersonation modes in upstream order
+/// (`associated-node`, `arbitrary-node`, `serviceaccount`, `user-info`,
+/// `legacy`) and returns the impersonated identity plus its audit constraint
+/// (`""` when legacy `impersonate` authorized the request).
+pub fn impersonate_constrained(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    req: &ImpersonationRequest,
+    target: &ImpersonationTarget,
+) -> ApiResult<ImpersonationOutcome> {
+    impersonate_constrained_with_cache(authz, caller, req, target, None)
+}
+
+pub(crate) fn impersonate_constrained_with_cache(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    req: &ImpersonationRequest,
+    target: &ImpersonationTarget,
+    cache: Option<&ImpersonationModeCache>,
+) -> ApiResult<ImpersonationOutcome> {
+    validate_impersonation_preconditions(req)?;
+    const MODES: [ImpersonationMode; 5] = [
+        ImpersonationMode::AssociatedNode,
+        ImpersonationMode::ArbitraryNode,
+        ImpersonationMode::ServiceAccount,
+        ImpersonationMode::UserInfo,
+        ImpersonationMode::Legacy,
+    ];
+    let mut first_err: Option<ApiError> = None;
+    let cached_idx = cache.and_then(|c| c.get(&caller.username));
+    if let Some(idx) = cached_idx {
+        if let Some(&mode) = MODES.get(idx) {
+            match check_impersonation_mode(mode, authz, caller, req, target) {
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => {}
+                Err(e) => first_err = Some(e),
+            }
+        }
+    }
+    for (i, &mode) in MODES.iter().enumerate() {
+        if cached_idx == Some(i) {
+            continue;
+        }
+        match check_impersonation_mode(mode, authz, caller, req, target) {
+            Ok(Some(outcome)) => {
+                if let Some(c) = cache {
+                    c.set(&caller.username, i);
+                }
+                return Ok(outcome);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| ApiError::internal("all impersonation modes failed")))
+}
+
+/// Classifies an HTTP / Loopback `(method, target)` pair into an
+/// [`ImpersonationTarget`] for KEP-5284 `impersonate-on:<mode>:<verb>` checks,
+/// matching the routing and verb classification of `ApiPipeline::handle`.
+#[must_use]
+pub fn request_target_from_http(method: rk_wire::Method, target: &str) -> ImpersonationTarget {
+    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+    let mut scratch = rk_wire::UrlScratch::new();
+    let mut path_only_fallback = false;
+    let parsed = match rk_wire::parse_request(method, no_frag, &mut scratch) {
+        Ok(info) => Some(info),
+        Err(_) => {
+            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+            scratch.reset();
+            path_only_fallback = true;
+            rk_wire::parse_request(method, raw_path, &mut scratch).ok()
+        }
+    };
+    let Some(info) = parsed else {
+        let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+        return ImpersonationTarget {
+            verb: http_method_verb(method).to_owned(),
+            resource_request: false,
+            path: raw_path.to_owned(),
+            ..ImpersonationTarget::default()
+        };
+    };
+    let mut verb = match info.verb {
+        rk_wire::Verb::Unknown => http_method_verb(method).to_owned(),
+        v => v.as_str().to_owned(),
+    };
+    if info.is_resource_request() {
+        // Mirror `named_watch_info` (`rest.rs:835-853`): a named `GET ?watch=true`
+        // (and path-only fallback with a raw `watch` flag) is verb `watch`.
+        if info.subresource.is_empty() && !info.name.is_empty() && info.verb == rk_wire::Verb::Get {
+            if let Some((_, raw_q)) = no_frag.split_once('?') {
+                let mut qbuf = Vec::new();
+                if let Ok(q) = rk_wire::url::parse_query_for(raw_q, &mut qbuf, rk_wire::Verb::Watch)
+                {
+                    if q.watch() {
+                        verb = rk_wire::Verb::Watch.as_str().to_owned();
+                    }
+                } else if path_only_fallback && query_has_watch_flag(raw_q) {
+                    verb = rk_wire::Verb::Watch.as_str().to_owned();
+                }
+            }
+        } else if path_only_fallback
+            && info.subresource.is_empty()
+            && matches!(info.verb, rk_wire::Verb::Get | rk_wire::Verb::List)
+            && no_frag
+                .split_once('?')
+                .is_some_and(|(_, raw_q)| query_has_watch_flag(raw_q))
+        {
+            verb = rk_wire::Verb::Watch.as_str().to_owned();
+        }
+        let is_cluster_scoped =
+            crate::registry::lookup(info.api_group, info.api_version, info.resource)
+                .is_some_and(|def| !def.namespaced);
+        let namespace = if is_cluster_scoped {
+            String::new()
+        } else {
+            info.namespace.to_owned()
+        };
+        return ImpersonationTarget {
+            verb,
+            resource_request: true,
+            api_group: info.api_group.to_owned(),
+            resource: info.resource.to_owned(),
+            subresource: info.subresource.to_owned(),
+            namespace,
+            name: info.name.as_ref().to_owned(),
+            path: info.path.to_owned(),
+        };
+    }
+    ImpersonationTarget {
+        verb,
+        resource_request: false,
+        path: info.path.to_owned(),
+        ..ImpersonationTarget::default()
+    }
+}
+
+fn http_method_verb(method: rk_wire::Method) -> &'static str {
+    match method {
+        rk_wire::Method::Get | rk_wire::Method::Head => "get",
+        rk_wire::Method::Post => "post",
+        rk_wire::Method::Put => "put",
+        rk_wire::Method::Patch => "patch",
+        rk_wire::Method::Delete => "delete",
+        rk_wire::Method::Options => "options",
+        rk_wire::Method::Other => "other",
+    }
+}
+
+fn query_has_watch_flag(raw_query: &str) -> bool {
+    raw_query.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        k == "watch" && matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True")
+    })
+}
+
+impl<S: KvStore> ApiPipeline<S> {
+    /// Async KEP-5284 `WithConstrainedImpersonation` against this pipeline's
+    /// authorizer, refreshing any dirty / in-flight RBAC state first and using
+    /// the pipeline's per-requestor last-mode cache.
+    pub async fn impersonate_for_request(
+        &self,
+        caller: &Identity,
+        req: &ImpersonationRequest,
+        method: rk_wire::Method,
+        target: &str,
+    ) -> ApiResult<ImpersonationOutcome> {
+        self.ensure_rbac_fresh().await?;
+        let target_attrs = request_target_from_http(method, target);
+        impersonate_constrained_with_cache(
+            &*self.authz,
+            caller,
+            req,
+            &target_attrs,
+            Some(&self.rbac_sync.impersonation_modes),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImpersonationMode {
+    AssociatedNode,
+    ArbitraryNode,
+    ServiceAccount,
+    UserInfo,
+    Legacy,
+}
+
+fn validate_impersonation_preconditions(req: &ImpersonationRequest) -> ApiResult<()> {
     if req.user.is_empty() {
         // Upstream `impersonation.go`: `responsewriters.BadRequest`.
         return Err(ApiError::bad_request(
@@ -484,47 +795,232 @@ pub fn impersonate(
              impersonated"
         )));
     }
-    let probe = Identity {
-        username: req.user.clone(),
-        ..Identity::default()
+    Ok(())
+}
+
+/// Upstream `onlyUsernameSet` (`mode.go:635-637`).
+fn only_username_set(req: &ImpersonationRequest) -> bool {
+    req.uid.as_deref().is_none_or(str::is_empty) && req.groups.is_empty() && req.extra.is_empty()
+}
+
+/// Upstream `isNodeUsername` (`mode.go:604-614`): `"system:node:<dns1123>"`.
+fn is_node_username(username: &str) -> Option<&str> {
+    let name = username.strip_prefix(NODE_USERNAME_PREFIX)?;
+    rk_api_meta::validation::name_is_dns_subdomain(name, false)
+        .is_empty()
+        .then_some(name)
+}
+
+/// Upstream `serviceaccount.SplitUsername` (`serviceaccount/util.go:107-124`).
+fn split_service_account_username(username: &str) -> Option<(&str, &str)> {
+    let rest = username.strip_prefix(SERVICE_ACCOUNT_PREFIX)?;
+    let (ns, name) = rest.split_once(':')?;
+    if name.contains(':') {
+        return None;
+    }
+    if !rk_api_meta::validation::name_is_dns_label(ns, false).is_empty() {
+        return None;
+    }
+    if !rk_api_meta::validation::name_is_dns_subdomain(name, false).is_empty() {
+        return None;
+    }
+    Some((ns, name))
+}
+
+/// Upstream `getExtraValue` (`mode.go:627-633`): exact single-value extra.
+fn get_extra_value<'a>(id: &'a Identity, key: &str) -> &'a str {
+    match id.extra.get(key).map(Vec::as_slice) {
+        Some([single]) => single.as_str(),
+        _ => "",
+    }
+}
+
+/// Upstream `requesterAssociatedWithRequestedNodeUsername` (`mode.go:616-625`).
+fn requester_associated_with_node(caller: &Identity, wanted_username: &str) -> bool {
+    let Some(node_name) = is_node_username(wanted_username) else {
+        return false;
     };
-    let sa = probe.service_account_parts();
-    let allow = |group: &str, resource: &str, sub: &str, ns: &str, name: &str| {
+    if split_service_account_username(&caller.username).is_none() {
+        return false;
+    }
+    get_extra_value(caller, rk_authn::EXTRA_NODE_NAME) == node_name
+}
+
+/// Upstream `associatedNodeImpersonationRequestorUserInfo.GetExtra` (`mode.go:154-164`).
+fn associated_node_caller(caller: &Identity) -> Identity {
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        ASSOCIATED_NODE_KEYS_EXTRA.to_owned(),
+        caller.extra.keys().cloned().collect(),
+    );
+    Identity {
+        username: caller.username.clone(),
+        uid: caller.uid.clone(),
+        groups: caller.groups.clone(),
+        extra,
+    }
+}
+
+fn check_impersonation_mode(
+    mode: ImpersonationMode,
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    req: &ImpersonationRequest,
+    target: &ImpersonationTarget,
+) -> ApiResult<Option<ImpersonationOutcome>> {
+    match mode {
+        ImpersonationMode::AssociatedNode => {
+            if !only_username_set(req) || !requester_associated_with_node(caller, &req.user) {
+                return Ok(None);
+            }
+            let wrapped = associated_node_caller(caller);
+            check_impersonate_on(authz, &wrapped, "associated-node", target)?;
+            // `associatedNodeImpersonationAttributes.GetName()` overrides `Name`
+            // to `"*"` for `impersonate:associated-node` (`mode.go:143-148`).
+            check(
+                authz,
+                &AuthzAttributes {
+                    identity: &wrapped,
+                    verb: CONSTRAINT_ASSOCIATED_NODE,
+                    resource_request: true,
+                    api_group: AUTHENTICATION_GROUP,
+                    resource: "nodes",
+                    subresource: "",
+                    namespace: "",
+                    name: "*",
+                    path: "",
+                },
+            )?;
+            Ok(Some(ImpersonationOutcome {
+                identity: Identity {
+                    username: req.user.clone(),
+                    uid: String::new(),
+                    groups: vec![NODES_GROUP.to_owned(), ALL_AUTHENTICATED.to_owned()],
+                    extra: BTreeMap::new(),
+                },
+                constraint: CONSTRAINT_ASSOCIATED_NODE,
+            }))
+        }
+        ImpersonationMode::ArbitraryNode => {
+            if !only_username_set(req) || is_node_username(&req.user).is_none() {
+                return Ok(None);
+            }
+            check_impersonate_on(authz, caller, "arbitrary-node", target)?;
+            authorize_mode_state(
+                authz,
+                caller,
+                req,
+                CONSTRAINT_ARBITRARY_NODE,
+                true,
+                CONSTRAINT_ARBITRARY_NODE,
+            )
+            .map(Some)
+        }
+        ImpersonationMode::ServiceAccount => {
+            if !only_username_set(req) || split_service_account_username(&req.user).is_none() {
+                return Ok(None);
+            }
+            check_impersonate_on(authz, caller, "serviceaccount", target)?;
+            authorize_mode_state(
+                authz,
+                caller,
+                req,
+                CONSTRAINT_SERVICE_ACCOUNT,
+                true,
+                CONSTRAINT_SERVICE_ACCOUNT,
+            )
+            .map(Some)
+        }
+        ImpersonationMode::UserInfo => {
+            if is_node_username(&req.user).is_some()
+                || split_service_account_username(&req.user).is_some()
+            {
+                return Ok(None);
+            }
+            check_impersonate_on(authz, caller, "user-info", target)?;
+            authorize_mode_state(
+                authz,
+                caller,
+                req,
+                CONSTRAINT_USER_INFO,
+                true,
+                CONSTRAINT_USER_INFO,
+            )
+            .map(Some)
+        }
+        ImpersonationMode::Legacy => {
+            authorize_mode_state(authz, caller, req, "impersonate", false, "").map(Some)
+        }
+    }
+}
+
+/// Upstream `impersonateOnAttributes` (`mode.go:289-291, 548-557`).
+fn check_impersonate_on(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    mode: &str,
+    target: &ImpersonationTarget,
+) -> ApiResult<()> {
+    let verb = format!("impersonate-on:{mode}:{}", target.verb);
+    check(
+        authz,
+        &AuthzAttributes {
+            identity: caller,
+            verb: &verb,
+            resource_request: target.resource_request,
+            api_group: &target.api_group,
+            resource: &target.resource,
+            subresource: &target.subresource,
+            namespace: &target.namespace,
+            name: &target.name,
+            path: &target.path,
+        },
+    )
+}
+
+/// Upstream `impersonationModeState.check` (`mode.go:339-498`).
+fn authorize_mode_state(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    req: &ImpersonationRequest,
+    verb: &str,
+    constrained: bool,
+    constraint: &'static str,
+) -> ApiResult<ImpersonationOutcome> {
+    let user_and_group_group = if constrained {
+        AUTHENTICATION_GROUP
+    } else {
+        ""
+    };
+    let mut groups =
+        authorize_imp_username(authz, caller, req, verb, user_and_group_group, constrained)?;
+    if let Some(uid) = req.uid.as_deref().filter(|u| !u.is_empty()) {
         check(
             authz,
             &AuthzAttributes {
                 identity: caller,
-                verb: "impersonate",
+                verb,
                 resource_request: true,
-                api_group: group,
-                resource,
-                subresource: sub,
-                namespace: ns,
-                name,
+                api_group: AUTHENTICATION_GROUP,
+                resource: "uids",
+                subresource: "",
+                namespace: "",
+                name: uid,
                 path: "",
             },
-        )
-    };
-    match sa {
-        Some((ns, name)) => allow("", "serviceaccounts", "", ns, name)?,
-        None => allow("", "users", "", "", &req.user)?,
+        )?;
     }
-    for g in &req.groups {
-        allow("", "groups", "", "", g)?;
-    }
-    for (k, vs) in &req.extra {
-        for v in vs {
-            allow(AUTHENTICATION_GROUP, "userextras", k, "", v)?;
-        }
-    }
-    if let Some(uid) = &req.uid {
-        allow(AUTHENTICATION_GROUP, "uids", "", "", uid)?;
-    }
-    let mut groups = req.groups.clone();
-    if let (Some((ns, _)), true) = (sa, groups.is_empty()) {
-        groups.push("system:serviceaccounts".to_owned());
-        groups.push(format!("system:serviceaccounts:{ns}"));
-    }
+    authorize_imp_groups(
+        authz,
+        caller,
+        &req.groups,
+        verb,
+        user_and_group_group,
+        constrained,
+    )?;
+    authorize_imp_extra(authz, caller, &req.extra, verb, constrained)?;
+
+    // System group defaulting (`mode.go:370-374`).
     if req.user == ANONYMOUS {
         if !groups.iter().any(|g| g == ALL_UNAUTHENTICATED) {
             groups.push(ALL_UNAUTHENTICATED.to_owned());
@@ -535,12 +1031,349 @@ pub fn impersonate(
     {
         groups.push(ALL_AUTHENTICATED.to_owned());
     }
-    Ok(Identity {
-        username: req.user.clone(),
-        uid: req.uid.clone().unwrap_or_default(),
-        groups,
-        extra: req.extra.clone(),
+
+    Ok(ImpersonationOutcome {
+        identity: Identity {
+            username: req.user.clone(),
+            uid: req.uid.clone().unwrap_or_default(),
+            groups,
+            extra: req.extra.clone(),
+        },
+        constraint,
     })
+}
+
+/// Upstream `impersonationModeState.authorizeUsername` (`mode.go:378-412`).
+fn authorize_imp_username(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    req: &ImpersonationRequest,
+    verb: &str,
+    api_group: &str,
+    constrained: bool,
+) -> ApiResult<Vec<String>> {
+    let mut groups = req.groups.clone();
+    let mut user_resource = "users";
+    let mut user_ns = "";
+    let mut user_name = req.user.as_str();
+    if constrained {
+        if let Some(node_name) = is_node_username(&req.user) {
+            user_resource = "nodes";
+            user_name = node_name;
+            if !req.groups.is_empty() {
+                let attrs = AuthzAttributes {
+                    identity: caller,
+                    verb,
+                    resource_request: true,
+                    api_group,
+                    resource: user_resource,
+                    subresource: "",
+                    namespace: "",
+                    name: user_name,
+                    path: "",
+                };
+                return Err(forbidden(
+                    &attrs,
+                    &format!(
+                        "when impersonating a node, cannot impersonate groups {:?}",
+                        req.groups
+                    ),
+                ));
+            }
+            groups = vec![NODES_GROUP.to_owned()];
+        }
+    }
+    if let Some((sa_ns, sa_name)) = split_service_account_username(&req.user) {
+        user_resource = "serviceaccounts";
+        user_ns = sa_ns;
+        user_name = sa_name;
+        if constrained && !req.groups.is_empty() {
+            let attrs = AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group,
+                resource: user_resource,
+                subresource: "",
+                namespace: user_ns,
+                name: user_name,
+                path: "",
+            };
+            return Err(forbidden(
+                &attrs,
+                &format!(
+                    "when impersonating a service account, cannot impersonate groups {:?}",
+                    req.groups
+                ),
+            ));
+        }
+        if req.groups.is_empty() {
+            groups = vec![
+                "system:serviceaccounts".to_owned(),
+                format!("system:serviceaccounts:{sa_ns}"),
+            ];
+        }
+    }
+    check(
+        authz,
+        &AuthzAttributes {
+            identity: caller,
+            verb,
+            resource_request: true,
+            api_group,
+            resource: user_resource,
+            subresource: "",
+            namespace: user_ns,
+            name: user_name,
+            path: "",
+        },
+    )?;
+    Ok(groups)
+}
+
+/// Upstream `impersonationModeState.authorizeGroups` (`mode.go:426-461`).
+fn authorize_imp_groups(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    groups: &[String],
+    verb: &str,
+    api_group: &str,
+    constrained: bool,
+) -> ApiResult<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    if constrained {
+        if groups.iter().any(String::is_empty) {
+            let attrs = AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group,
+                resource: "groups",
+                subresource: "",
+                namespace: "",
+                name: "",
+                path: "",
+            };
+            return Err(forbidden(
+                &attrs,
+                "impersonating the empty string group is not allowed",
+            ));
+        }
+        if groups.iter().any(|g| g == SYSTEM_PRIVILEGED_GROUP) {
+            let attrs = AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group,
+                resource: "groups",
+                subresource: "",
+                namespace: "",
+                name: SYSTEM_PRIVILEGED_GROUP,
+                path: "",
+            };
+            return Err(forbidden(
+                &attrs,
+                "impersonating the system:masters group is not allowed",
+            ));
+        }
+    }
+    let wildcard_allowed = constrained
+        && groups.len() >= MANY_AUTHZ_CHECKS_IN_LOOP
+        && check(
+            authz,
+            &AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group,
+                resource: "groups",
+                subresource: "",
+                namespace: "",
+                name: "*",
+                path: "",
+            },
+        )
+        .is_ok();
+    if !wildcard_allowed {
+        for g in groups {
+            check(
+                authz,
+                &AuthzAttributes {
+                    identity: caller,
+                    verb,
+                    resource_request: true,
+                    api_group,
+                    resource: "groups",
+                    subresource: "",
+                    namespace: "",
+                    name: g,
+                    path: "",
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `impersonationModeState.authorizeExtra` (`mode.go:463-498`).
+fn authorize_imp_extra(
+    authz: &dyn Authorizer,
+    caller: &Identity,
+    extra: &BTreeMap<String, Vec<String>>,
+    verb: &str,
+    constrained: bool,
+) -> ApiResult<()> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    if constrained {
+        if let Err(msg) = validate_constrained_extra(extra) {
+            let attrs = AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group: AUTHENTICATION_GROUP,
+                resource: "userextras",
+                subresource: "",
+                namespace: "",
+                name: "",
+                path: "",
+            };
+            return Err(forbidden(&attrs, &msg));
+        }
+    }
+    let wildcard_allowed = constrained
+        && is_large_extra(extra)
+        && check(
+            authz,
+            &AuthzAttributes {
+                identity: caller,
+                verb,
+                resource_request: true,
+                api_group: AUTHENTICATION_GROUP,
+                resource: "userextras",
+                subresource: "*",
+                namespace: "",
+                name: "*",
+                path: "",
+            },
+        )
+        .is_ok();
+    if !wildcard_allowed {
+        for (k, vs) in extra {
+            for v in vs {
+                check(
+                    authz,
+                    &AuthzAttributes {
+                        identity: caller,
+                        verb,
+                        resource_request: true,
+                        api_group: AUTHENTICATION_GROUP,
+                        resource: "userextras",
+                        subresource: k,
+                        namespace: "",
+                        name: v,
+                        path: "",
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `validateExtra` (`mode.go:500-520`) + `IsDomainPrefixedPath`
+/// (`apimachinery/pkg/util/validation/validation.go:96-118`).
+fn validate_constrained_extra(extra: &BTreeMap<String, Vec<String>>) -> Result<(), String> {
+    for (key, values) in extra {
+        if key.is_empty() {
+            return Err("impersonating the empty string key in extra is not allowed".to_owned());
+        }
+        validate_domain_prefixed_path(key)?;
+        if key.chars().any(char::is_uppercase) {
+            return Err(format!(
+                "impersonating a non-lowercase key in extra is not allowed: {key:?}"
+            ));
+        }
+        if values.is_empty() {
+            return Err("impersonating empty values in extra is not allowed".to_owned());
+        }
+        if values.iter().any(String::is_empty) {
+            return Err("impersonating the empty string value in extra is not allowed".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn validate_domain_prefixed_path(key: &str) -> Result<(), String> {
+    let Some((host, path)) = key.split_once('/') else {
+        return Err(format!(
+            "impersonating an invalid key in extra is not allowed: extra.key: Invalid value: \
+             {key:?}: must be a domain-prefixed path (such as \"acme.io/foo\")"
+        ));
+    };
+    if host.is_empty() || path.is_empty() {
+        return Err(format!(
+            "impersonating an invalid key in extra is not allowed: extra.key: Invalid value: \
+             {key:?}: must be a domain-prefixed path (such as \"acme.io/foo\")"
+        ));
+    }
+    let host_errs = rk_api_meta::validation::name_is_dns_subdomain(host, false);
+    if let Some(first) = host_errs.first() {
+        return Err(format!(
+            "impersonating an invalid key in extra is not allowed: extra.key: Invalid value: \
+             {host:?}: {first}"
+        ));
+    }
+    if !path.bytes().all(is_http_path_byte) {
+        return Err(format!(
+            "impersonating an invalid key in extra is not allowed: extra.key: Invalid value: \
+             {path:?}: Invalid path"
+        ));
+    }
+    Ok(())
+}
+
+/// Upstream `httpPathFmt` (`[A-Za-z0-9/\-._~%!$&'()*+,;=:]`).
+const fn is_http_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'/' | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+        )
+}
+
+/// Upstream `isLargeExtra` (`mode.go:522-534`).
+fn is_large_extra(extra: &BTreeMap<String, Vec<String>>) -> bool {
+    if extra.len() >= MANY_AUTHZ_CHECKS_IN_LOOP {
+        return true;
+    }
+    let mut count = 0usize;
+    for values in extra.values() {
+        count = count.saturating_add(values.len());
+        if count >= MANY_AUTHZ_CHECKS_IN_LOOP {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,5 +1845,291 @@ mod tests {
         assert_eq!(c.serviceaccount.uid, "u");
         assert!(peek_bound_claims(Some("Bearer abcdef.0123456789abcdef")).is_none());
         assert!(peek_bound_claims(None).is_none());
+    }
+
+    struct FnAuthz<F>(F);
+    impl<F: Fn(&AuthzAttributes<'_>) -> Decision + Send + Sync> Authorizer for FnAuthz<F> {
+        fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+            (self.0)(attrs)
+        }
+    }
+
+    #[test]
+    fn rb4_constrained_impersonation_user_info_and_validation() {
+        let list_pods =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
+        assert!(list_pods.resource_request);
+        assert_eq!(list_pods.verb, "list");
+        assert_eq!(list_pods.api_group, "");
+        assert_eq!(list_pods.resource, "pods");
+        assert_eq!(list_pods.namespace, "cimp");
+
+        let list_cms =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/configmaps");
+
+        // 1. user-info mode (CI1 allow, CI2 missing impersonate-on, CI3 missing user).
+        let authz = FnAuthz(|a: &AuthzAttributes<'_>| {
+            let allow = match a.verb {
+                "impersonate-on:user-info:list" => {
+                    a.resource_request
+                        && a.api_group.is_empty()
+                        && a.resource == "pods"
+                        && a.namespace == "cimp"
+                }
+                "impersonate:user-info" => {
+                    a.api_group == AUTHENTICATION_GROUP
+                        && a.resource == "users"
+                        && a.name == "carol"
+                }
+                _ => false,
+            };
+            if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let proxy = Identity::new("system:serviceaccount:cimp:proxy");
+        let carol_req = ImpersonationRequest {
+            user: "carol".into(),
+            ..ImpersonationRequest::default()
+        };
+        let out = impersonate_constrained(&authz, &proxy, &carol_req, &list_pods).unwrap();
+        assert_eq!(out.identity.username, "carol");
+        assert_eq!(out.identity.groups, ["system:authenticated"]);
+        assert_eq!(out.constraint, CONSTRAINT_USER_INFO);
+
+        // CI2: no impersonate-on:user-info:list on configmaps.
+        let err = impersonate_constrained(&authz, &proxy, &carol_req, &list_cms).unwrap_err();
+        assert_eq!(err.code(), 403);
+        assert!(
+            err.message()
+                .contains("cannot impersonate-on:user-info:list resource \"configmaps\""),
+            "{}",
+            err.message()
+        );
+
+        // CI3: dave not granted impersonate:user-info.
+        let dave_req = ImpersonationRequest {
+            user: "dave".into(),
+            ..ImpersonationRequest::default()
+        };
+        let err = impersonate_constrained(&authz, &proxy, &dave_req, &list_pods).unwrap_err();
+        assert_eq!(err.code(), 403);
+        assert!(
+            err.message().contains(
+                "users.authentication.k8s.io \"dave\" is forbidden: User \"system:serviceaccount:cimp:proxy\" cannot impersonate:user-info resource \"users\" in API group \"authentication.k8s.io\""
+            ),
+            "{}",
+            err.message()
+        );
+
+        // user-info rejects system:masters and non-domain-prefixed extra keys.
+        let allow_user_info = FnAuthz(|a: &AuthzAttributes<'_>| {
+            if a.verb == "impersonate-on:user-info:list" || a.verb == "impersonate:user-info" {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let masters_req = ImpersonationRequest {
+            user: "carol".into(),
+            groups: vec!["system:masters".into()],
+            ..ImpersonationRequest::default()
+        };
+        let err = impersonate_constrained(&allow_user_info, &proxy, &masters_req, &list_pods)
+            .unwrap_err();
+        assert_eq!(err.code(), 403);
+        assert!(
+            err.message()
+                .contains("impersonating the system:masters group is not allowed"),
+            "{}",
+            err.message()
+        );
+        let mut bad_extra_req = ImpersonationRequest {
+            user: "carol".into(),
+            ..ImpersonationRequest::default()
+        };
+        bad_extra_req
+            .extra
+            .insert("nodomain".into(), vec!["v".into()]);
+        let err = impersonate_constrained(&allow_user_info, &proxy, &bad_extra_req, &list_pods)
+            .unwrap_err();
+        assert_eq!(err.code(), 403);
+        assert!(
+            err.message()
+                .contains("impersonating an invalid key in extra is not allowed"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn rb4_constrained_impersonation_node_and_sa_modes() {
+        let list_pods =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
+        let proxy = Identity::new("system:serviceaccount:cimp:proxy");
+
+        // 2. serviceaccount mode.
+        let sa_authz = FnAuthz(|a: &AuthzAttributes<'_>| {
+            let allow = match a.verb {
+                "impersonate-on:serviceaccount:list" => {
+                    a.resource == "pods" && a.namespace == "cimp"
+                }
+                "impersonate:serviceaccount" => {
+                    a.api_group == AUTHENTICATION_GROUP
+                        && a.resource == "serviceaccounts"
+                        && a.namespace == "cimp"
+                        && a.name == "worker"
+                }
+                _ => false,
+            };
+            if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let sa_req = ImpersonationRequest {
+            user: "system:serviceaccount:cimp:worker".into(),
+            ..ImpersonationRequest::default()
+        };
+        let out = impersonate_constrained(&sa_authz, &proxy, &sa_req, &list_pods).unwrap();
+        assert_eq!(out.constraint, CONSTRAINT_SERVICE_ACCOUNT);
+        assert_eq!(
+            out.identity.groups,
+            [
+                "system:serviceaccounts",
+                "system:serviceaccounts:cimp",
+                "system:authenticated"
+            ]
+        );
+
+        // 3. arbitrary-node mode.
+        let arb_node_authz = FnAuthz(|a: &AuthzAttributes<'_>| {
+            let allow = match a.verb {
+                "impersonate-on:arbitrary-node:list" => a.resource == "pods",
+                "impersonate:arbitrary-node" => {
+                    a.api_group == AUTHENTICATION_GROUP && a.resource == "nodes" && a.name == "n1"
+                }
+                _ => false,
+            };
+            if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let node_req = ImpersonationRequest {
+            user: "system:node:n1".into(),
+            ..ImpersonationRequest::default()
+        };
+        let out = impersonate_constrained(&arb_node_authz, &proxy, &node_req, &list_pods).unwrap();
+        assert_eq!(out.constraint, CONSTRAINT_ARBITRARY_NODE);
+        assert_eq!(
+            out.identity.groups,
+            ["system:nodes", "system:authenticated"]
+        );
+
+        // 4. associated-node mode: authorizer receives name="*" and associated-node-keys extra.
+        let assoc_authz = FnAuthz(|a: &AuthzAttributes<'_>| {
+            let has_keys = a
+                .identity
+                .extra
+                .get(ASSOCIATED_NODE_KEYS_EXTRA)
+                .is_some_and(|ks| ks.iter().any(|k| k == rk_authn::EXTRA_NODE_NAME));
+            let allow = has_keys
+                && match a.verb {
+                    "impersonate-on:associated-node:list" => a.resource == "pods",
+                    "impersonate:associated-node" => {
+                        a.api_group == AUTHENTICATION_GROUP
+                            && a.resource == "nodes"
+                            && a.name == "*"
+                    }
+                    _ => false,
+                };
+            if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let mut node_sa = Identity::new("system:serviceaccount:kube-system:agent");
+        node_sa
+            .extra
+            .insert(rk_authn::EXTRA_NODE_NAME.into(), vec!["n1".into()]);
+        let out = impersonate_constrained(&assoc_authz, &node_sa, &node_req, &list_pods).unwrap();
+        assert_eq!(out.constraint, CONSTRAINT_ASSOCIATED_NODE);
+        assert_eq!(out.identity.username, "system:node:n1");
+        assert_eq!(
+            out.identity.groups,
+            ["system:nodes", "system:authenticated"]
+        );
+        // A different node (n2) does not match associated-node.
+        let other_node = ImpersonationRequest {
+            user: "system:node:n2".into(),
+            ..ImpersonationRequest::default()
+        };
+        assert_eq!(
+            impersonate_constrained(&assoc_authz, &node_sa, &other_node, &list_pods)
+                .unwrap_err()
+                .code(),
+            403
+        );
+    }
+
+    #[test]
+    fn rb4_constrained_impersonation_legacy_fallback_and_cache() {
+        let list_pods =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
+        let proxy = Identity::new("system:serviceaccount:cimp:proxy");
+        let carol_req = ImpersonationRequest {
+            user: "carol".into(),
+            ..ImpersonationRequest::default()
+        };
+        let dave_req = ImpersonationRequest {
+            user: "dave".into(),
+            ..ImpersonationRequest::default()
+        };
+
+        // 5. Legacy fallback still works with empty constraint and caches legacy mode.
+        let legacy_authz = FnAuthz(|a: &AuthzAttributes<'_>| {
+            if a.verb == "impersonate"
+                && a.api_group.is_empty()
+                && a.resource == "users"
+                && a.name == "carol"
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        });
+        let cache = ImpersonationModeCache::default();
+        let out = impersonate_constrained_with_cache(
+            &legacy_authz,
+            &proxy,
+            &carol_req,
+            &list_pods,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(out.constraint, "");
+        assert_eq!(out.identity.username, "carol");
+        // Subsequent failure by same caller tries cached legacy mode first.
+        let err = impersonate_constrained_with_cache(
+            &legacy_authz,
+            &proxy,
+            &dave_req,
+            &list_pods,
+            Some(&cache),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), 403);
+        assert!(
+            err.message()
+                .contains("cannot impersonate resource \"users\""),
+            "{}",
+            err.message()
+        );
     }
 }

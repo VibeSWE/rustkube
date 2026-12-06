@@ -645,8 +645,15 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request(&caller, &imp, method, target)
+                    .await
+                {
+                    Ok(o) => {
+                        crate::audit::record_impersonation_constraint(o.constraint);
+                        o.identity
+                    }
                     Err(e) => {
                         let code = e.code();
                         let reason = e.status().message.clone();
@@ -862,6 +869,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason,
+                impersonation_constraint: c.impersonation_constraint,
             }
         }
         None => {
@@ -887,6 +895,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason: outcome.reason,
+                impersonation_constraint: String::new(),
             }
         }
     };

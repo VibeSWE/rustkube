@@ -82,7 +82,7 @@ pub use aggregation::{
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
-    ImpersonationRequest,
+    ImpersonationOutcome, ImpersonationRequest, ImpersonationTarget,
 };
 pub use catalog::{
     ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
