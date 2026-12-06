@@ -14,7 +14,9 @@ from __future__ import annotations
 import ast
 import collections
 import contextlib
+import datetime
 import errno
+import http.server
 import inspect
 import io
 import json
@@ -115,6 +117,10 @@ class Cluster:
         self.commits = 0
         self.commit_step = 40
         self.commit_latency_ms = 20.0
+        #: per-scrape [(latency_ms, commits), ...] overriding step/latency
+        self.commit_mix: Optional[list[tuple[float, int]]] = None
+        #: finite `le` bounds (RustKube's ladder carries the exact 0.25 SLO bound)
+        self.commit_bounds = ["0.005", "0.025", "0.1", "0.25", "0.5", "1"]
         self.commit_buckets: dict[str, int] = {}
         self.items: dict[str, list[dict[str, Any]]] = {p: [] for p in ss.DEFAULT_QUIESCE_PATHS}
         self.rv = 100
@@ -127,6 +133,8 @@ class Cluster:
         #: `auth can-i --list` extras per namespace: (resource, urls, names, verbs) table cells.
         self.ns_rules: dict[str, list[tuple[str, str, str, str]]] = {}
         self.list_incomplete: set[str] = set()
+        #: extra collections served whole (e.g. K3s ETCDSnapshotFile objects)
+        self.raw_lists: dict[str, list[Any]] = {}
         self.list_fail: set[str] = set()
         self.namespaces_unlistable = False
         #: rules listing omits non-read cluster verbs (an authorizer that
@@ -162,11 +170,12 @@ class Cluster:
         """RustKube-shaped cumulative `etcd_request_duration_seconds` buckets:
         each scrape adds `commit_step` write commits at `commit_latency_ms`
         (plus an unrelated read series the harness must ignore)."""
-        bounds = ["0.005", "0.025", "0.1", "0.25", "0.5", "1", "+Inf"]
-        for bound in bounds:
-            if bound == "+Inf" or self.commit_latency_ms / 1000.0 <= float(bound):
-                self.commit_buckets[bound] = self.commit_buckets.get(bound, 0) + self.commit_step
-        self.commits += self.commit_step
+        bounds = [*self.commit_bounds, "+Inf"]
+        for latency_ms, n in self.commit_mix or [(self.commit_latency_ms, self.commit_step)]:
+            for bound in bounds:
+                if bound == "+Inf" or latency_ms / 1000.0 <= float(bound):
+                    self.commit_buckets[bound] = self.commit_buckets.get(bound, 0) + n
+            self.commits += n
         out = ["# TYPE etcd_request_duration_seconds histogram"]
         for bound in bounds:
             out.append('etcd_request_duration_seconds_bucket{operation="update",group="coordination.k8s.io",'
@@ -237,6 +246,8 @@ class Cluster:
 
     def get_raw(self, path: str) -> tuple[int, str, str]:
         base, _, query = path.partition("?")
+        if base in self.raw_lists:
+            return 0, json.dumps({"kind": "List", "metadata": {}, "items": self.raw_lists[base]}), ""
         if base == "/api/v1/namespaces" and query:
             if self.namespaces_unlistable:
                 return 1, "", "Error from server (Forbidden): namespaces is forbidden"
@@ -296,6 +307,8 @@ class World:
         self.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["/opt/rk/bin/rk-shadow-mirror", "mirror"])
         self.out = io.StringIO()
         self.err = io.StringIO()
+        #: extra Env members (co-resident voter seams: euid, $HOME, bind probe, load)
+        self.env_extra: dict[str, Any] = {}
 
     def set_proc(self, pid: int, rss_kib: int, fds: int, argv: list[str], state: str = "S") -> None:
         d = os.path.join(self.proc_root, str(pid))
@@ -395,7 +408,8 @@ class World:
                       now=lambda: self.now, sleep=self.slept.append, proc_root=self.proc_root,
                       disk_usage=lambda p: DiskUsage(self.total, self.total - self.free, self.free),
                       execv=lambda path, argv: self.execs.append((path, list(argv))),
-                      unit_dirs=lambda scope: list(self.unit_dirs), stdout=self.out, stderr=self.err)
+                      unit_dirs=lambda scope: list(self.unit_dirs), stdout=self.out, stderr=self.err,
+                      **self.env_extra)
 
     def kubectl_subcommands(self) -> list[list[str]]:
         out = []
@@ -417,7 +431,13 @@ class Base(unittest.TestCase):
         os.makedirs(self.state)
         self.wal = os.path.join(self.tmp, "data", "store", "wal")
         os.makedirs(self.wal)
-        self._file("data/store/wal/seg-000001", "x" * 4096)
+        self._file("data/store/wal/seg-0001.wal", "x" * 4096)
+        #: three armed K3s-health watchdog state dirs (one per voter host)
+        self.wd_dirs = [os.path.join(self.tmp, f"wd-{i}", "rk-shadow", "watchdog") for i in (1, 2, 3)]
+        for d in self.wd_dirs:
+            os.makedirs(d)
+            with open(os.path.join(d, ss.WATCHDOG_BASELINE), "w") as fh:
+                json.dump({"schema": ss.WATCHDOG_SCHEMA, "ts": 0, "k3s_nrestarts": 2}, fh)
         bindir = os.path.join(self.tmp, "bin")
         os.makedirs(bindir)
         self.bin = self._file("bin/rk-shadow-mirror", "#!/bin/sh\nexit 0\n", 0o755)
@@ -428,8 +448,8 @@ class Base(unittest.TestCase):
                            can_i={})
         self.w.clusters[(os.path.realpath(self.src_kc), "")] = self.src
         self.w.clusters[(os.path.realpath(self.tgt_kc), "")] = self.tgt
-        self.metrics_url = "http://127.0.0.1:9474/metrics"
-        self.readyz_url = "http://127.0.0.1:9474/readyz"
+        self.metrics_url = f"http://{ss.DEFAULT_STATUS_ADDR}/metrics"
+        self.readyz_url = f"http://{ss.DEFAULT_STATUS_ADDR}/readyz"
         self.w.http[self.metrics_url] = (200, METRICS)
         self.w.http[self.readyz_url] = (200, "ok\n")
         #: three control-plane voters serving their RustKube smaps_rollup
@@ -462,7 +482,7 @@ class Base(unittest.TestCase):
         return out
 
     def health_common(self) -> list[str]:
-        return [*self.common(), *self.cp_args()]
+        return [*self.common(), *self.cp_args(), *self.wd_args()]
 
     @staticmethod
     def cluster_ident(cl: Cluster) -> dict[str, Any]:
@@ -483,7 +503,18 @@ class Base(unittest.TestCase):
         return ["--source-kubeconfig", self.src_kc, "--target-kubeconfig", self.tgt_kc,
                 "--mirror-bin", self.bin, "--state-dir", self.state]
 
+    def wd_args(self) -> list[str]:
+        return [a for d in self.wd_dirs for a in ("--watchdog-dir", d)]
+
+    def beat(self, ts: Optional[float] = None) -> None:
+        """Every watchdog heartbeat as of `ts` (default: now)."""
+        for d in self.wd_dirs:
+            with open(os.path.join(d, ss.WATCHDOG_HEARTBEAT), "w") as fh:
+                json.dump({"schema": ss.WATCHDOG_SCHEMA, "ts": self.w.now if ts is None else ts}, fh)
+
     def run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        if getattr(self, "auto_beat", True) and hasattr(self, "wd_dirs"):
+            self.beat()  # the watchdog timers keep ticking while the harness runs
         self.w.out = io.StringIO()
         self.w.err = io.StringIO()
         rc = ss.main(argv, self.w.env())
@@ -830,7 +861,7 @@ class RenderUnitTests(RenderHelpers):
         self.assertEqual(parsed["--source-kubeconfig"], self.src_kc)
         self.assertEqual(parsed["--target-kubeconfig"], self.tgt_kc)
         self.assertEqual(parsed["--source-context"], "src-ctx")
-        self.assertEqual(parsed["--status-addr"], "127.0.0.1:9474")
+        self.assertEqual(parsed["--status-addr"], "127.0.0.1:27443")
         self.assertEqual(parsed["--max-concurrency"], "8")
         self.assertEqual(parsed["--list-page-size"], "500")
         self.assertEqual(parsed["--reconcile-interval-secs"], "300")
@@ -1152,6 +1183,7 @@ def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 
         "schema": ss.LEDGER_SCHEMA, "ts": ts, "time": ss.iso(ts), "healthy": healthy,
         "identity": IDENT_A if identity is None else identity,
         "slo_digest": DEFAULT_SLO_DIGEST,
+        "watchdog": {"armed": 3, "fresh": 3, "tripped": [], "errors": [], "sources": {}},
         "violations": [] if healthy else [{"slo": slo, "detail": "x"}],
         "mirror": {"readyz_status": 200 if healthy else 503, "metrics": metrics},
         "process": {"rss_bytes": rss, "open_fds": 40},
@@ -1189,35 +1221,57 @@ class ReportHelpers(Base):
         return [synth_record(start + i * self.STEP, drift=(1 if i % 6 == 0 else None), **kw) for i in range(-1, n)]
 
     def report(self, *extra: str) -> tuple[int, dict[str, Any]]:
-        rc, out, _ = self.run_main(["soak-report", "--state-dir", self.state, *extra])
+        rc, out, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, *extra])
         return rc, json.loads(out)
 
 
 class SoakReportTests(ReportHelpers):
-    def test_thirty_day_pass(self) -> None:
-        recs = self.series(30.0)
+    def test_seventy_two_hour_pass(self) -> None:
+        self.assertEqual(ss.DEFAULT_SLO["soak_target_days"], 3.0)
+        recs = self.series(3.0)
         self.write(recs)
         self.w.now = recs[-1]["ts"] + 60
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
         self.assertEqual(rc, 0)
-        self.assertEqual(rep["current_healthy_streak_secs"], 30 * 86400)
+        self.assertEqual(rep["soak_target_secs"], 72 * 3600)
+        self.assertEqual(rep["current_healthy_streak_secs"], 72 * 3600)
         # only the baseline sample (no predecessor window) is not healthy time
         self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - self.STEP)
         self.assertEqual(rep["soak_progress_pct"], 100.0)
         self.assertTrue(rep["drift"]["cadence_ok"])
         self.assertEqual(rep["drift"]["max_transient_objects"], 1)
 
-    def test_in_progress_before_thirty_days(self) -> None:
-        recs = self.series(10.0)
+    def test_in_progress_before_seventy_two_hours(self) -> None:
+        recs = self.series(1.0)
         self.write(recs)
         self.w.now = recs[-1]["ts"] + 1
         rc, rep = self.report()
         self.assertEqual((rc, rep["verdict"]), (3, "IN_PROGRESS"))
         self.assertAlmostEqual(rep["soak_progress_pct"], 100 / 3, places=3)
+        # 72 h minus one sample interval is still IN_PROGRESS
+        recs = self.series(3.0 - self.STEP / 86400)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 1
+        self.assertEqual(self.report()[1]["verdict"], "IN_PROGRESS")
+
+    def test_soak_target_floor_is_seventy_two_hours(self) -> None:
+        for low in ("2.99", "1", "0"):
+            with self.assertRaises(ss.SoakError):
+                ss.merge_slo(ss.DEFAULT_SLO, None, [f"soak_target_days={low}"])
+            with self.assertRaises(ss.SoakError):
+                ss.merge_slo(ss.DEFAULT_SLO, {"soak_target_days": float(low)})
+        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, ["soak_target_days=3"])["soak_target_days"], 3.0)
+        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, ["soak_target_days=30"])["soak_target_days"], 30.0)
+        recs = self.series(1.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"]
+        rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--slo", "soak_target_days=1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("floor", err)
 
     def test_unhealthy_snapshot_resets_streak_and_uptime(self) -> None:
-        recs = self.series(31.0)
+        recs = self.series(4.0)
         bad = 2 * 86400 // int(self.STEP)
         recs[bad] = synth_record(recs[bad]["ts"], healthy=False)
         self.write(recs)
@@ -1230,15 +1284,15 @@ class SoakReportTests(ReportHelpers):
         self.assertEqual(rep["lag"]["max_unhealthy_watchers"], 2)
 
     def test_monitoring_gap_breaks_streak(self) -> None:
-        recs = self.series(20.0) + self.series(15.0, start=self.T0 + 20 * 86400 + 3600)[1:]
+        recs = self.series(2.0) + self.series(1.5, start=self.T0 + 2 * 86400 + 3600)[1:]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertEqual(rep["monitoring_gaps"], 1)
         self.assertEqual(rep["unknown_gap_secs"], 3600)
-        self.assertEqual(rep["current_healthy_streak_secs"], 15 * 86400)
-        self.assertEqual(rep["longest_healthy_streak_secs"], 20 * 86400)
+        self.assertEqual(rep["current_healthy_streak_secs"], 1.5 * 86400)
+        self.assertEqual(rep["longest_healthy_streak_secs"], 2 * 86400)
         self.assertLess(rep["uptime_pct"], 100.0)
 
     def test_latest_unhealthy_fails(self) -> None:
@@ -1296,7 +1350,7 @@ class SoakReportTests(ReportHelpers):
         self.assertTrue(any("drift_verify_max_interval_secs=0" in r for r in rep["reasons"]))
 
     def test_empty_or_missing_ledger(self) -> None:
-        rc, _, _ = self.run_main(["soak-report", "--state-dir", self.state])
+        rc, _, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state])
         self.assertEqual(rc, 1)
         self.write([])
         rc, rep = self.report()
@@ -1345,9 +1399,9 @@ class RollbackTests(RollbackHelpers):
             self.assertTrue(steps[name]["ok"], name)
         fdir = rep["forensics_dir"]
         self.assertTrue(fdir.startswith(os.path.join(self.state, "forensics", "rollback-")))
-        for f in ("soak-ledger.jsonl", "journal.txt", "target-wal/seg-000001", "rollback-report.json"):
+        for f in ("soak-ledger.jsonl", "journal.txt", "target-wal/seg-0001.wal", "rollback-report.json"):
             self.assertTrue(os.path.isfile(os.path.join(fdir, f)), f)
-        self.assertEqual(rep["manifest"]["target-wal/seg-000001"]["bytes"], 4096)
+        self.assertEqual(rep["manifest"]["target-wal/seg-0001.wal"]["bytes"], 4096)
         self.assertEqual(read(os.path.join(fdir, "soak-ledger.jsonl")), read(self.ledger))
         self.assertEqual(self.w.slept, [20.0])
         stop = [c for c in self.w.calls if c[0] == "systemctl" and "stop" in c]
@@ -1848,15 +1902,15 @@ class P1SoakReportTests(ReportHelpers):
         self.assertEqual(self.report("--slo", "max_clock_skew_secs=120")[1]["verdict"], "PASS")
 
     def test_identity_change_resets_streak(self) -> None:
-        recs = self.series(20.0)
+        recs = self.series(4.0)
         # B's first sample (its baseline) is measured against A's last: no window
-        recs += [dict(r, identity=IDENT_B) for r in self.series(15.0, start=recs[-1]["ts"] + 2 * self.STEP)]
+        recs += [dict(r, identity=IDENT_B) for r in self.series(2.0, start=recs[-1]["ts"] + 2 * self.STEP)]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertEqual(rep["identity_changes"], 1)
-        self.assertEqual(rep["current_healthy_streak_secs"], 15 * 86400)
+        self.assertEqual(rep["current_healthy_streak_secs"], 2 * 86400)
         self.assertEqual(rep["current_identity"], IDENT_B)
         # A's baseline window, the A->B change, and B's baseline window never count
         self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - 3 * self.STEP)
@@ -2182,7 +2236,7 @@ class R2NumericStrictnessTests(HealthHelpers):
         recs = [synth_record(self.w.now + 86400 * i) for i in range(3)]
         with open(self.ledger, "w") as fh:
             fh.write("".join(json.dumps(r) + "\n" for r in recs))
-        rc, _, err = self.run_main(["soak-report", "--state-dir", self.state, "--slo", "max_clock_skew_secs=1e999"])
+        rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--slo", "max_clock_skew_secs=1e999"])
         self.assertEqual(rc, 2, err)
         cfg = self._file("inf.json", '{"state_dir": "%s", "slo": {"max_clock_skew_secs": 1e999}}' % self.state)
         rc, _, err = self.run_main(["soak-report", "--config", cfg])
@@ -2345,7 +2399,7 @@ class R2WalMeasurementTests(HealthHelpers):
         os.chmod(self.wal, 0o600)  # listable, entries not stat-able
         size, err = ss.dir_size(self.wal)
         self.assertIsNone(size)
-        self.assertIn("seg-000001", err)
+        self.assertIn("seg-0001.wal", err)
         os.chmod(self.wal, 0o700)
         self.assertEqual(ss.dir_size(self.wal), (4096, ""))
 
@@ -2371,7 +2425,7 @@ class R2WalStatMockTests(Base):
         real = os.lstat
 
         def flaky(path: Any, *a: Any, **k: Any) -> Any:
-            if str(path).endswith("seg-000001"):
+            if str(path).endswith("seg-0001.wal"):
                 raise PermissionError(13, "Permission denied", str(path))
             return real(path, *a, **k)
 
@@ -2382,7 +2436,7 @@ class R2WalStatMockTests(Base):
 
     def test_walk_error_invalidates(self) -> None:
         def broken_walk(top: Any, onerror: Any = None, **_k: Any) -> Any:
-            yield top, [], ["seg-000001"]
+            yield top, [], ["seg-0001.wal"]
             onerror(PermissionError(13, "Permission denied", os.path.join(top, "sub")))
 
         with unittest.mock.patch.object(ss.os, "walk", broken_walk):
@@ -2981,7 +3035,7 @@ class R3NumericOverflowTests(HealthHelpers):
         ledger2 = ss.read_ledger(self.ledger)
         self.assertEqual((len(ledger2.records), ledger2.malformed_lines), (2, 5))
         # soak-report must NOT crash with OverflowError; reports FAIL due to malformed lines
-        rc_rep, out_rep, _ = self.run_main(["soak-report", "--state-dir", self.state])
+        rc_rep, out_rep, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state])
         rep = json.loads(out_rep)
         self.assertEqual((rc_rep, rep["verdict"]), (1, "FAIL"))
         self.assertEqual(rep["malformed_lines"], 5)
@@ -3318,7 +3372,7 @@ class R4WalZeroTests(HealthHelpers):
     """R4 P1-6: an unconfigured dir or an unpopulated 0 gauge is never a WAL size."""
 
     def empty_wal(self) -> None:
-        os.unlink(os.path.join(self.wal, "seg-000001"))
+        os.unlink(os.path.join(self.wal, "seg-0001.wal"))
 
     def test_zero_wal_refused_in_health_preflight_and_template(self) -> None:
         self.empty_wal()
@@ -3338,7 +3392,7 @@ class R4WalZeroTests(HealthHelpers):
         tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
         self.assertIn(ss.PLACEHOLDER_MARK, tmpl["target_wal_dir"], "template must make the operator set it")
         # a populated WAL (dir or > 0 gauge) is a measurement
-        self._file("data/store/wal/seg-000002", "y" * 10)
+        self._file("data/store/wal/seg-0002.wal", "y" * 10)
         rc, rec = self.sample(**self.progress(2))
         self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (10, "target_wal_dir"))
 
@@ -3453,7 +3507,7 @@ class R4AtomicPublishTests(ReportHelpers):
 
         out = os.path.join(self.tmp, "report.json")
         with unittest.mock.patch.object(ss.os, "write", short):
-            rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+            rc, stdout, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--report-out", out])
         self.assertEqual(rc, 0)
         self.assertEqual(read(out), stdout, "the published file is the complete report")
         self.assertGreater(len(sizes), 10)
@@ -3477,14 +3531,14 @@ class R4AtomicPublishTests(ReportHelpers):
                              ("replace", unittest.mock.patch.object(ss.os, "replace", lambda *_a: enospc(0, b"")))):
             with self.subTest(failing=label):
                 with patch:
-                    rc, stdout, err = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+                    rc, stdout, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--report-out", out])
                 self.assertEqual(rc, 1)
                 rep = json.loads(stdout)
                 self.assertEqual(rep["verdict"], "FAIL", "verdict and exit status agree")
                 self.assertTrue(any("cannot publish" in r for r in rep["reasons"]))
                 self.assertEqual(read(out), "PREVIOUS REPORT\n", "destination untouched")
                 self.assertEqual(sorted(os.listdir(outdir)), ["report.json"], "temp file removed")
-        rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+        rc, stdout, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--report-out", out])
         self.assertEqual((rc, read(out)), (0, stdout))
 
 
@@ -3756,7 +3810,7 @@ class R5ControlPlanePssReportTests(ReportHelpers):
                 self.assertNotEqual(rep["verdict"], "PASS")
                 self.assertIn("control_plane_pss_total", rep["evidence_rejections"])
         # a looser report SLO cannot raise the 96 MiB ceiling
-        rc, _ = self.run_main(["soak-report", "--state-dir", self.state, "--slo",
+        rc, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--slo",
                                f"max_control_plane_pss_bytes={1024 * ss.MIB}"])[:2]
         self.assertEqual(rc, 2)
 
@@ -3912,12 +3966,12 @@ class R5WalDirTests(RollbackHelpers, HealthHelpers):
     apiserver gauge never stands in for it; an empty WAL is never backed up."""
 
     def empty_wal(self) -> None:
-        os.unlink(os.path.join(self.wal, "seg-000001"))
+        os.unlink(os.path.join(self.wal, "seg-0001.wal"))
 
     def test_empty_configured_dir_never_falls_back_to_gauge(self) -> None:
         self.prime()
         self.empty_wal()
-        self._file("data/store/wal/seg-000002", "")  # a 0-byte segment is not WAL bytes
+        self._file("data/store/wal/seg-0002.wal", "")  # a 0-byte segment is not WAL bytes
         self.assertIn("apiserver_storage_db_total_size_in_bytes{cluster=\"a\"} 1048576", self.tgt.metrics)
         rc, rec = self.sample(**self.progress(1))
         self.assertEqual(rc, 1)
@@ -3925,7 +3979,7 @@ class R5WalDirTests(RollbackHelpers, HealthHelpers):
         self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (None, None))
         self.assertFalse(ss.has_wal_bytes(self.wal))
         # a symlink has a non-zero link size but is not WAL content
-        os.symlink(self.unit_file, os.path.join(self.wal, "seg-link"))
+        os.symlink(self.unit_file, os.path.join(self.wal, "seg-0003.wal"))
         self.assertGreater(ss.dir_size(self.wal)[0], 0)
         rc, rec = self.sample(**self.progress(2))
         self.assertIn("wal_dir_empty", self.slos(rec))
@@ -3940,6 +3994,700 @@ class R5WalDirTests(RollbackHelpers, HealthHelpers):
         self.assertFalse(steps["wal_snapshot"]["ok"])
         self.assertIn("no WAL bytes", steps["wal_snapshot"]["detail"])
         self.assertFalse(os.path.exists(os.path.join(rep["forensics_dir"], "target-wal")))
+
+
+class R6CanonicalWalSegmentTests(RollbackHelpers, HealthHelpers):
+    """R6 P1-2: only a non-empty regular canonical rk-wal ring segment
+    (``seg-NNNN.wal`` directly inside the dir) proves a populated WAL - in
+    preflight, check-health and the rollback copy. Probe files and junk never do."""
+
+    JUNK = {".rk-wal-probe-1234": 4096, "seg-000001": 4096, "seg-1.wal": 4096, "seg-0001.wal.tmp": 4096,
+            "seg-00a1.wal": 4096, "seg-12345678901.wal": 4096, "seg-0001.WAL": 4096, "junk.wal": 4096,
+            "seg-0002.wal": 0}
+
+    def junk_only_wal(self) -> None:
+        os.unlink(os.path.join(self.wal, "seg-0001.wal"))
+        for name, size in self.JUNK.items():
+            self._file(os.path.join("data", "store", "wal", name), "z" * size)
+        nested = os.path.join(self.wal, "nested")
+        os.makedirs(nested)
+        self._file(os.path.join("data", "store", "wal", "nested", "seg-0005.wal"), "n" * 4096)
+        os.symlink(os.path.join(nested, "seg-0005.wal"), os.path.join(self.wal, "seg-0003.wal"))
+        self.assertGreater(ss.dir_size(self.wal)[0], 4096 * 8)
+
+    def test_segment_name_mirrors_rk_wal_parse_segment_name(self) -> None:
+        for name, slot in {"seg-0000.wal": 0, "seg-0001.wal": 1, "seg-9999.wal": 9999, "seg-10000.wal": 10000,
+                           "seg-4294967295.wal": 2**32 - 1}.items():
+            self.assertEqual(ss.wal_segment_slot(name), slot, name)
+        for name in ("seg-000001", "seg-000001.wal", "seg-1.wal", "seg-001.wal", "seg-0001.wal.tmp",
+                     "seg-00a1.wal", "seg-4294967296.wal", "seg-+001.wal", "seg- 001.wal", "seg-\u0661234.wal",
+                     ".rk-wal-probe-1234", "xseg-0001.wal", "seg-0001.walx", "seg-.wal", "junk.wal"):
+            self.assertIsNone(ss.wal_segment_slot(name), name)
+        self.assertTrue(ss.has_wal_bytes(self.wal))
+
+    def test_probe_and_junk_files_fail_preflight(self) -> None:
+        self.junk_only_wal()
+        self.assertFalse(ss.has_wal_bytes(self.wal))
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["target_wal_size"]["ok"])
+        self.assertIn("canonical seg-NNNN.wal", checks["target_wal_size"]["detail"])
+        # a real canonical segment beside the junk passes
+        self._file("data/store/wal/seg-0007.wal", "w" * 4096)
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertTrue(checks["target_wal_size"]["ok"], checks["target_wal_size"])
+
+    def test_probe_and_junk_files_fail_check_health(self) -> None:
+        self.prime()
+        self.junk_only_wal()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertIn("wal_dir_empty", self.slos(rec))
+        self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (None, None))
+        self._file("data/store/wal/seg-0007.wal", "w" * 4096)
+        rc, rec = self.sample(**self.progress(2))
+        self.assertNotIn("wal_dir_empty", self.slos(rec))
+        self.assertEqual(rec["storage"]["wal_source"], "target_wal_dir")
+
+    def test_probe_and_junk_files_fail_rollback_snapshot(self) -> None:
+        self.junk_only_wal()
+        rc, rep = self.rollback()
+        steps = {s["name"]: s for s in rep["steps"]}
+        self.assertEqual(rc, 1)
+        self.assertTrue(steps["systemctl_stop"]["ok"])
+        self.assertFalse(steps["wal_snapshot"]["ok"])
+        self.assertIn("canonical seg-NNNN.wal", steps["wal_snapshot"]["detail"])
+        self.assertFalse(os.path.exists(os.path.join(rep["forensics_dir"], "target-wal")))
+
+    def test_rollback_copy_without_canonical_segment_fails(self) -> None:
+        def junk_copy(src: str, dst: str, symlinks: bool = False, **_k: Any) -> str:
+            os.makedirs(dst)
+            with open(os.path.join(dst, ".rk-wal-probe-1"), "w") as fh:
+                fh.write("p" * 8192)
+            return dst
+
+        with unittest.mock.patch.object(ss.shutil, "copytree", junk_copy):
+            rc, rep = self.rollback()
+        steps = {s["name"]: s for s in rep["steps"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(steps["wal_snapshot"]["ok"])
+        self.assertIn("WAL copy holds no non-empty canonical", steps["wal_snapshot"]["detail"])
+
+
+class _RedirectingStatusHandler(http.server.BaseHTTPRequestHandler):
+    """Loopback test server: ``/smaps_rollup`` serves a real rollup,
+    ``/direct/<v>/smaps_rollup`` serves one per voter, ``/<code>/<v>/...``
+    answers ``<code>`` with ``Location: /smaps_rollup``."""
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        parts = self.path.strip("/").split("/")
+        if parts == ["smaps_rollup"] or (len(parts) == 3 and parts[0] == "direct"):
+            body = smaps_rollup(28 * 1024).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        code = int(parts[0]) if parts and parts[0].isdigit() else 404
+        self.send_response(code)
+        self.send_header("Location", "/smaps_rollup")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_a: Any) -> None:
+        pass
+
+
+class R6RedirectRefusalTests(HealthHelpers):
+    """R6 P1-3: voter/metrics GETs never follow a redirect - 3 distinct PSS
+    URLs 302-redirected to ONE /smaps_rollup are refused, never 3 voters."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingStatusHandler)
+        self.server.daemon_threads = True
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        fake = self.w.http_get
+
+        def route(url: str, timeout: float, accept: str = "") -> tuple[Optional[int], str]:
+            if url.startswith(self.base):
+                return ss._default_http_get(url, timeout, accept)  # the REAL production GET
+            return fake(url, timeout, accept)
+
+        self.w.http_get = route  # type: ignore[method-assign]
+
+    def use_cp(self, prefix: str) -> None:
+        self.cp_urls = {f"cp-{i}": f"{self.base}/{prefix}/v{i}/smaps_rollup" for i in (1, 2, 3)}
+        self.assertEqual(len({ss.canonical_pss_url(u) for u in self.cp_urls.values()}), 3)
+
+    def test_real_302_from_three_urls_to_one_rollup_rejected(self) -> None:
+        self.use_cp("direct")
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])  # the real non-redirecting GET reads 3 voters
+        self.assertEqual(rec["control_plane"]["pss_total_bytes"], 84 * ss.MIB)
+        self.use_cp("302")
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 1)
+        self.assertFalse(rec["healthy"])
+        self.assertIn("control_plane_pss_unmonitored", self.slos(rec))
+        self.assertNotIn("pss_total_bytes", rec["control_plane"])
+        self.assertEqual(rec["control_plane"]["pss_bytes"], {"cp-1": None, "cp-2": None, "cp-3": None})
+        details = " ".join(v["detail"] for v in rec["violations"])
+        self.assertIn("-> 302", details)
+
+    def test_every_3xx_refused_by_default_get(self) -> None:
+        st, body = ss._default_http_get(f"{self.base}/smaps_rollup", 5.0)
+        self.assertEqual((st, ss.parse_smaps_pss(body)), (200, 28 * ss.MIB))
+        for code in (300, 301, 302, 303, 304, 305, 307, 308):
+            with self.subTest(code=code):
+                st, body = ss._default_http_get(f"{self.base}/{code}/v1/smaps_rollup", 5.0)
+                self.assertEqual(st, code)
+                self.assertIsNone(ss.parse_smaps_pss(body))
+                self.assertIn("refused", body)
+
+
+class R6PublicationCommitPointTests(ReportHelpers):
+    """R6 P1-4: os.replace -> directory fsync -> verdict emitted AND flushed
+    is ONE signal-deferred commit point. A signal before the replace aborts
+    (nothing published); one after it never yields a -15 exit with an empty
+    stdout once PASS is on disk."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        recs = self.series(30.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        self.outdir = os.path.join(self.tmp, "published")
+        os.makedirs(self.outdir)
+        self.out = os.path.join(self.outdir, "report.json")
+
+    def run_child(self, hook: str) -> subprocess.CompletedProcess[str]:
+        """soak-report in a REAL child process (default SIGTERM disposition,
+        piped block-buffered stdout); `hook` names the step that SIGTERMs it."""
+        code = "\n".join([
+            "import os, signal, sys",
+            f"sys.path.insert(0, {HERE!r})",
+            "import shadow_soak as ss",
+            "real_fsync_dir, real_write_all = ss._fsync_dir, ss.write_all",
+            "def term():",
+            "    os.kill(os.getpid(), signal.SIGTERM)",
+            "def fsync_dir(path):",
+            "    term()  # arrives DURING the post-replace directory fsync",
+            "    real_fsync_dir(path)",
+            "def write_all(fd, data):",
+            "    term()  # arrives BEFORE the replace",
+            "    real_write_all(fd, data)",
+            f"if {hook!r} == 'fsync':",
+            "    ss._fsync_dir = fsync_dir",
+            f"elif {hook!r} == 'write':",
+            "    ss.write_all = write_all",
+            f"env = ss.Env(now=lambda: {self.w.now!r})",
+            f"sys.exit(ss.main(['soak-report', *{self.wd_args()!r}, '--state-dir', {self.state!r}, "
+            f"'--report-out', {self.out!r}], env))",
+        ])
+        return subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, timeout=120, check=False)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigtimedwait"), "needs sigmask")
+    def test_sigterm_during_post_replace_dir_fsync_keeps_verdict_and_exit_code(self) -> None:
+        clean = self.run_child("none")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(json.loads(clean.stdout)["verdict"], "PASS")
+        os.unlink(self.out)
+        proc = self.run_child("fsync")
+        self.assertEqual(proc.returncode, 0, f"a SIGTERM after the commit point never yields -15: {proc.stderr}")
+        self.assertTrue(proc.stdout, "the committed verdict reached the piped stdout")
+        self.assertEqual(json.loads(proc.stdout)["verdict"], "PASS")
+        self.assertEqual(read(self.out), proc.stdout, "file on disk == emitted verdict")
+        self.assertIn("arrived after", proc.stderr)
+        self.assertEqual(sorted(os.listdir(self.outdir)), ["report.json"])
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigpending"), "needs sigmask")
+    def test_sigterm_before_replace_aborts_with_nothing_written(self) -> None:
+        proc = self.run_child("write")
+        self.assertEqual(proc.returncode, -signal.SIGTERM, proc.stderr)
+        self.assertFalse(os.path.exists(self.out), "nothing published")
+        self.assertEqual(os.listdir(self.outdir), [], "temp file removed")
+        self.assertEqual(json.loads(proc.stdout)["verdict"], "FAIL", "the emitted verdict is the FAIL")
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "needs sigmask")
+    def test_verdict_flushed_with_signals_still_deferred(self) -> None:
+        events: list[tuple[str, bool]] = []
+
+        class Recorder(io.StringIO):
+            def write(self, text: str) -> int:
+                events.append(("write", signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+                return super().write(text)
+
+            def flush(self) -> None:
+                events.append(("flush", signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+                super().flush()
+
+        rec = Recorder()
+        env = self.w.env()
+        env.stdout = rec
+        rc = ss.main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--report-out", self.out], env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(rec.getvalue())["verdict"], "PASS")
+        self.assertIn(("flush", True), events, "stdout flushed INSIDE the deferred commit point")
+        self.assertLess(events.index(("write", True)), events.index(("flush", True)))
+        self.assertFalse(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []), "mask restored")
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigtimedwait"), "needs sigmask")
+    def test_consume_only_takes_deferred_termination_signals(self) -> None:
+        got: list[int] = []
+        old = signal.signal(signal.SIGTERM, lambda s, _f: got.append(s))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with ss.signals_deferred():
+            self.assertEqual(ss.consume_deferred_signals(), [])
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertEqual(ss.deferred_signals_pending(), [signal.SIGTERM])
+            self.assertEqual(ss.consume_deferred_signals(), [signal.SIGTERM])
+            self.assertEqual(ss.deferred_signals_pending(), [])
+        self.assertEqual(got, [], "consumed, never delivered")
+
+
+def split_hist(bounds: list[str], fast: int, slow: int, fast_s: float = 0.1, slow_s: float = 0.39) -> dict[str, Any]:
+    """Cumulative commit histogram of `fast` commits at `fast_s` + `slow` at `slow_s`."""
+    rows = [[b, (fast if fast_s <= float(b) else 0) + (slow if slow_s <= float(b) else 0)] for b in bounds]
+    return {"buckets": [*rows, ["+Inf", fast + slow]], "count": fast + slow}
+
+
+class R6ExactCommitSloTests(HealthHelpers):
+    """R6 P1-1: the 250 ms commit SLO is signed off by an EXACT count in the
+    exact ``le="0.25"`` bucket (>= 95 % of the window's commits), never by a
+    p95 interpolated across a wider bucket."""
+
+    RK_LADDER = ["0.005", "0.025", "0.05", "0.1", "0.2", "0.25", "0.4", "0.6", "0.8", "1"]
+    OLD_LADDER = ["0.005", "0.025", "0.05", "0.1", "0.2", "0.4", "0.6", "0.8", "1"]
+
+    @staticmethod
+    def zero(h: dict[str, Any]) -> dict[str, Any]:
+        return {"buckets": [[b, 0] for b, _ in h["buckets"]], "count": 0}
+
+    def test_94_at_100ms_plus_6_at_390ms_fails(self) -> None:
+        for ladder in (self.RK_LADDER, self.OLD_LADDER):
+            with self.subTest(exact_bucket="0.25" in ladder):
+                cur = split_hist(ladder, 94, 6)
+                commits, p95, err = ss.commit_window(cur, self.zero(cur))
+                self.assertEqual((commits, err), (100, ""))
+                within, werr = ss.commit_slo_count(cur, self.zero(cur), 0.25)
+                if "0.25" in ladder:
+                    self.assertEqual((within, werr), (94, ""))
+                    self.assertFalse(ss.p95_within_slo(commits, within), "6 % above 250 ms")
+                else:
+                    # interpolation inside 0.2..0.4 claims p95 ~= 0.233 s <= 0.25 s: never trusted
+                    self.assertLessEqual(p95, 0.25)
+                    self.assertIsNone(within)
+                    self.assertIn("no exact le=0.25 bucket", werr)
+
+    def test_exact_count_boundary(self) -> None:
+        cur = split_hist(self.RK_LADDER, 95, 5)
+        within, _ = ss.commit_slo_count(cur, self.zero(cur), 0.25)
+        self.assertEqual(within, 95)
+        self.assertTrue(ss.p95_within_slo(100, 95))
+        self.assertFalse(ss.p95_within_slo(100, 94))
+        self.assertTrue(ss.p95_within_slo(20, 19))
+        self.assertFalse(ss.p95_within_slo(19, 18))
+        for total, within in ((0, 0), (10, 11), (10, -1)):
+            self.assertFalse(ss.p95_within_slo(total, within), (total, within))
+        # a commit exactly AT 250 ms is within (le is inclusive)
+        cur = split_hist(self.RK_LADDER, 0, 100, slow_s=0.25)
+        self.assertEqual(ss.commit_slo_count(cur, self.zero(cur), 0.25)[0], 100)
+
+    def test_check_health_94_6_split_violates(self) -> None:
+        self.tgt.commit_bounds = list(self.RK_LADDER)
+        self.tgt.commit_mix = [(100.0, 94), (390.0, 6)]
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertIn("commit_p95", self.slos(rec))
+        self.assertEqual(rec["derived"]["commit_within_slo"], 94)
+        self.tgt.commit_mix = [(100.0, 95), (390.0, 5)]
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 0, rec["violations"])
+
+    def test_check_health_without_exact_bucket_violates(self) -> None:
+        self.tgt.commit_bounds = list(self.OLD_LADDER)
+        self.tgt.commit_mix = [(100.0, 94), (390.0, 6)]
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertIn("commit_slo_bucket_missing", self.slos(rec))
+        self.assertLessEqual(rec["derived"]["commit_p95_secs"], 0.25, "interpolation alone would have passed")
+        self.tgt.commit_mix = [(20.0, 40)]  # even an all-fast window cannot be counted exactly
+        rc, rec = self.sample(**self.progress(2))
+        self.assertIn("commit_slo_bucket_missing", self.slos(rec))
+
+
+class R6ReportExactCommitSloTests(ReportHelpers):
+    """R6 P1-1 in soak-report: the raw re-derivation uses the same exact count."""
+
+    def run_with(self, hist: Any) -> tuple[int, dict[str, Any]]:
+        recs = self.series(30.0)
+        for r in recs:
+            k = int(r["target"]["commit_hist"]["count"]) // 40
+            r["target"]["commit_hist"] = hist(k)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        return self.report()
+
+    def test_split_and_missing_bucket_rejected(self) -> None:
+        ok_ladder = ["0.005", "0.025", "0.1", "0.25", "0.5"]
+        rc, rep = self.run_with(lambda k: split_hist(ok_ladder, 95 * k, 5 * k))
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+        cases = {
+            "94/6 split": lambda k: split_hist(ok_ladder, 94 * k, 6 * k),
+            "no 0.25 bucket": lambda k: split_hist(["0.005", "0.025", "0.1", "0.2", "0.4"], 95 * k, 5 * k),
+        }
+        for label, hist in cases.items():
+            with self.subTest(case=label):
+                rc, rep = self.run_with(hist)
+                self.assertNotEqual(rep["verdict"], "PASS")
+                self.assertIn("commit_p95_raw", rep["evidence_rejections"])
+
+
+class R6RollbackCommitPointTests(RollbackHelpers):
+    """R6 P1-4 for the rollback report: a SIGTERM during the post-rename
+    directory fsync is consumed after the commit point - the report stays
+    published, stdout carries it, and the exit code is the report's."""
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigtimedwait"), "needs sigmask")
+    def test_sigterm_during_rollback_report_fsync_consumed(self) -> None:
+        got: list[int] = []
+        old = signal.signal(signal.SIGTERM, lambda s, _f: got.append(s))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        real = ss._fsync_dir
+        fired: list[str] = []
+
+        def fsync_term(path: str) -> None:
+            if not fired:
+                fired.append(path)
+                os.kill(os.getpid(), signal.SIGTERM)
+            real(path)
+
+        with unittest.mock.patch.object(ss, "_fsync_dir", fsync_term):
+            rc, rep = self.rollback()
+        self.assertEqual(rc, 0, json.dumps(rep["steps"], indent=1))
+        self.assertTrue(fired)
+        self.assertEqual(got, [], "consumed after the commit point, never delivered")
+        published = os.path.join(rep["forensics_dir"], "rollback-report.json")
+        self.assertEqual(json.loads(read(published))["ok"], True)
+
+
+class WatchdogHelpers(Base):
+    """A fake voter host for the K3s-health kill-switch watchdog: K3s unit
+    state, load average and the user manager's rk-shadow-* units."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.whome = os.path.join(self.tmp, "whome")
+        os.makedirs(self.whome)
+        self.wdir = os.path.join(self.whome, "rk-shadow", "watchdog")
+        self.nrestarts: Any = 2
+        self.nrestarts_rc = 0
+        self.k3s_active = "active"
+        self.load: Any = (1.0, 1.0, 1.0)
+        self.ncpu: Any = 4
+        self.euid = 1000
+        self.envvars: dict[str, str] = {}
+        self.units = {"rk-shadow-node-1.service": "active", "rk-shadow-watchdog.timer": "active",
+                      "rk-shadow-watchdog.service": "active", "rk-shadow-mirror.service": "active",
+                      "rk-shadow-extra.service": "active"}
+        self.wd_calls: list[list[str]] = []
+        self.on_stop: Any = None
+        self.w.env_extra = {"geteuid": lambda: self.euid, "getenv": self.envvars.get, "home": lambda: self.whome,
+                            "loadavg": lambda: self.load, "cpu_count": lambda: self.ncpu}
+        self._orig_run = self.w.run
+        self.w.run = self.wd_run  # type: ignore[method-assign]
+
+    def wd_run(self, argv: list[str], timeout: float) -> tuple[int, str, str]:
+        if argv[:1] != ["systemctl"]:
+            return self._orig_run(argv, timeout)
+        self.wd_calls.append(list(argv))
+        if tuple(argv) == ss.K3S_NRESTARTS_ARGV:
+            return self.nrestarts_rc, f"{self.nrestarts}\n", ("Failed to connect to bus" if self.nrestarts_rc else "")
+        if tuple(argv) == ss.K3S_ACTIVE_ARGV:
+            return (0 if self.k3s_active == "active" else 3), f"{self.k3s_active}\n", ""
+        if argv[:3] == ["systemctl", "--user", "list-units"]:
+            return 0, "".join(f"{u} loaded {st} running x\n" for u, st in self.units.items()), ""
+        if argv[:2] == ["systemctl", "--user"] and argv[3:4] == ["--"]:
+            verb, unit = argv[2], argv[4]
+            if verb == "stop":
+                if self.on_stop:
+                    self.on_stop(unit)
+                self.units[unit] = "inactive"
+            if verb == "is-active":
+                st = self.units.get(unit, "inactive")
+                return (0 if st == "active" else 3), st + "\n", ""
+            return 0, "", ""
+        return 1, "", f"unexpected {argv!r}"
+
+    def wd(self, cmd: str, *extra: str) -> tuple[int, dict[str, Any], str]:
+        rc, out, err = self.run_main([cmd, "--home", self.whome, *extra])
+        return rc, (json.loads(out) if out.strip() else {}), err
+
+    def arm(self) -> dict[str, Any]:
+        rc, doc, err = self.wd("watchdog-arm")
+        self.assertEqual(rc, 0, err + json.dumps(doc))
+        return doc
+
+    def tick(self) -> tuple[int, dict[str, Any]]:
+        rc, doc, _ = self.wd("watchdog-tick", "--voter-unit", "rk-shadow-node-1.service")
+        return rc, doc
+
+    def stops(self) -> list[str]:
+        return [c[4] for c in self.wd_calls if c[:3] == ["systemctl", "--user", "stop"]]
+
+    def tripped(self) -> dict[str, Any]:
+        return json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)))
+
+
+class WatchdogTickTests(WatchdogHelpers):
+    """The 30 s K3s-health kill switch: 3 triggers, healthy no-op, durable
+    reason, fail closed, user units only, never touching K3s itself."""
+
+    def assert_k3s_read_only(self) -> None:
+        for argv in self.wd_calls:
+            if "k3s" in argv:
+                self.assertIn(tuple(argv), (ss.K3S_NRESTARTS_ARGV, ss.K3S_ACTIVE_ARGV), argv)
+            else:
+                self.assertEqual(argv[:2], ["systemctl", "--user"], argv)
+                self.assertRegex(argv[-1], r"^rk-shadow-")
+
+    def test_healthy_tick_is_a_noop_with_heartbeat(self) -> None:
+        doc = self.arm()
+        self.assertEqual((doc["baseline"]["k3s_nrestarts"], doc["kept"]), (2, False))
+        self.load = (6.0, 1.0, 1.0)  # exactly 1.5 x 4 cores: not above the limit
+        rc, doc = self.tick()
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(self.stops(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)))
+        beat = json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_HEARTBEAT)))
+        self.assertEqual((beat["ts"], beat["k3s_nrestarts"]), (self.w.now, 2))
+        self.assertEqual(self.units["rk-shadow-node-1.service"], "active")
+        self.assert_k3s_read_only()
+
+    def check_trip(self, trigger: str) -> dict[str, Any]:
+        rc, doc = self.tick()
+        self.assertEqual(rc, 1, doc)
+        rec = self.tripped()
+        self.assertEqual(rec["trigger"], trigger, rec)
+        self.assertEqual(oct(os.stat(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)).st_mode & 0o777), "0o600")
+        self.assertEqual(sorted(self.stops()), sorted(["rk-shadow-node-1.service", "rk-shadow-watchdog.timer",
+                                                       "rk-shadow-mirror.service", "rk-shadow-extra.service",
+                                                       *ss.HEALTH_UNITS]))
+        self.assertNotIn("rk-shadow-watchdog.service", self.stops(), "never kills its own running tick")
+        self.assertTrue(all(st == "inactive" for u, st in self.units.items() if u != "rk-shadow-watchdog.service"))
+        self.assertTrue(doc["all_stopped"])
+        result = json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_STOP_RESULT)))
+        self.assertTrue(result["tripped"])
+        self.assert_k3s_read_only()
+        return rec
+
+    def test_trigger_k3s_nrestarts_increased(self) -> None:
+        self.arm()
+        self.nrestarts = 3
+        rec = self.check_trip("k3s_restarted")
+        self.assertIn("2 at soak start -> 3", rec["triggers"][0]["detail"])
+
+    def test_trigger_k3s_not_active(self) -> None:
+        for state in ("activating", "failed", "inactive", "deactivating", ""):
+            with self.subTest(state=state):
+                self.tearDown_trip()
+                self.arm()
+                self.k3s_active = state
+                self.check_trip("k3s_not_active")
+
+    def tearDown_trip(self) -> None:
+        for name in os.listdir(self.wdir) if os.path.isdir(self.wdir) else []:
+            os.unlink(os.path.join(self.wdir, name))
+        self.wd_calls.clear()
+        self.k3s_active, self.nrestarts, self.load, self.ncpu = "active", 2, (1.0, 1.0, 1.0), 4
+        for u in self.units:
+            self.units[u] = "active"
+
+    def test_trigger_host_load_above_one_and_a_half_times_nproc(self) -> None:
+        self.arm()
+        self.load = (6.01, 1.0, 1.0)
+        rec = self.check_trip("host_overloaded")
+        self.assertIn("1.5 x 4 cores", rec["triggers"][0]["detail"])
+
+    def test_unreadable_state_fails_closed(self) -> None:
+        cases = {"nrestarts unreadable": ("nrestarts_rc", 1, "k3s_nrestarts_unreadable"),
+                 "nrestarts garbage": ("nrestarts", "n/a", "k3s_nrestarts_unreadable"),
+                 "no loadavg": ("load", None, "host_load_unreadable"),
+                 "no cpu count": ("ncpu", None, "host_load_unreadable")}
+        for label, (attr, value, trigger) in cases.items():
+            with self.subTest(label):
+                self.tearDown_trip()
+                self.nrestarts_rc = 0
+                self.arm()
+                setattr(self, attr, value)
+                self.check_trip(trigger)
+        self.tearDown_trip()
+        self.check_trip("watchdog_baseline_missing")  # never armed: voters never run unguarded
+
+    def test_first_reason_is_durable_and_kept(self) -> None:
+        self.arm()
+        self.nrestarts = 3
+        self.check_trip("k3s_restarted")
+        first = read(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED))
+        for u in self.units:
+            self.units[u] = "active"  # something restarted the units
+        self.wd_calls.clear()
+        self.nrestarts, self.load = 2, (99.0, 1.0, 1.0)
+        rc, _ = self.tick()
+        self.assertEqual(rc, 1)
+        self.assertEqual(read(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)), first, "first reason never overwritten")
+        self.assertIn("rk-shadow-node-1.service", self.stops(), "a tripped switch keeps stopping the units")
+        self.assertFalse([c for c in self.wd_calls if "k3s" in c], "no K3s probing once tripped")
+        rc, doc, _ = self.wd("watchdog-arm")
+        self.assertEqual(rc, 1, "a tripped switch is never silently re-armed")
+        self.assertIn("already tripped", doc["reason"])
+
+    def test_arm_refuses_unhealthy_k3s_and_keeps_soak_start_baseline(self) -> None:
+        self.k3s_active = "activating"
+        rc, doc, _ = self.wd("watchdog-arm")
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+        self.k3s_active = "active"
+        self.arm()
+        self.assertTrue(self.arm()["kept"], "re-deploy keeps the soak-start baseline")
+        self.nrestarts = 5
+        rc, doc, _ = self.wd("watchdog-arm")
+        self.assertEqual(rc, 1, "K3s restarted since soak start: never re-baselined")
+
+    def test_refuses_root_or_sudo(self) -> None:
+        for euid, env in ((0, {}), (1000, {"SUDO_USER": "op"})):
+            with self.subTest(euid=euid, env=env):
+                self.euid = euid
+                self.envvars.clear()
+                self.envvars.update(env)
+                for cmd in ("watchdog-arm", "watchdog-tick"):
+                    rc, _, err = self.wd(cmd)
+                    self.assertEqual(rc, 2, err)
+        self.assertEqual(self.wd_calls, [])
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigtimedwait"), "needs sigmask")
+    def test_sigterm_during_trip_never_interrupts_record_or_teardown(self) -> None:
+        got: list[int] = []
+        old = signal.signal(signal.SIGTERM, lambda s, _f: got.append(s))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        self.arm()
+        self.nrestarts = 4
+        real = ss.write_all
+        sent: list[bool] = []
+
+        def term_then_write(fd: int, data: bytes) -> None:
+            if not sent:
+                sent.append(True)
+                os.kill(os.getpid(), signal.SIGTERM)  # arrives while the reason is being recorded
+            real(fd, data)
+
+        seen_during_stop: list[list[int]] = []
+        self.on_stop = lambda unit: seen_during_stop.append(list(got))
+        with unittest.mock.patch.object(ss, "write_all", term_then_write):
+            self.check_trip("k3s_restarted")
+        self.assertTrue(sent)
+        self.assertTrue(seen_during_stop and all(s == [] for s in seen_during_stop), "teardown ran to completion")
+        self.assertEqual(got, [], "consumed after the record + teardown, never mid-way")
+        self.assertFalse(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []), "mask restored")
+
+    def test_kill_switch_shell_and_python_stop_the_watchdog(self) -> None:
+        node = ss.VoterNode("node-1", (), self.whome, os.path.join(self.whome, "rk-shadow", "node-1"), {})
+        self.assertEqual(ss.kill_switch_units(node, "rk-shadow-mirror.service")[-2:],
+                         ["rk-shadow-watchdog.timer", "rk-shadow-watchdog.service"])
+        self.assertIn("watchdog", ss.VOTER_RESERVED_NODE_PREFIXES)
+
+
+class WatchdogHealthTests(HealthHelpers):
+    """check-health: a tripped, unarmed or silent watchdog is never healthy."""
+
+    def test_tripped_unarmed_or_stale_watchdog_is_unhealthy(self) -> None:
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual((rec["watchdog"]["armed"], rec["watchdog"]["fresh"], rec["watchdog"]["tripped"]),
+                         (3, 3, []))
+        with open(os.path.join(self.wd_dirs[1], ss.WATCHDOG_TRIPPED), "w") as fh:
+            json.dump({"trigger": "k3s_restarted", "triggers": [{"trigger": "k3s_restarted"}]}, fh)
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 1)
+        self.assertIn("k3s_watchdog_tripped", self.slos(rec))
+        self.assertIn("k3s_restarted", " ".join(v["detail"] for v in rec["violations"]))
+        os.unlink(os.path.join(self.wd_dirs[1], ss.WATCHDOG_TRIPPED))
+        os.unlink(os.path.join(self.wd_dirs[2], ss.WATCHDOG_BASELINE))
+        rc, rec = self.sample(**self.progress(3))
+        self.assertIn("k3s_watchdog_unmonitored", self.slos(rec))
+        with open(os.path.join(self.wd_dirs[2], ss.WATCHDOG_BASELINE), "w") as fh:
+            json.dump({"k3s_nrestarts": 0}, fh)
+        self.auto_beat = False
+        self.beat(self.w.now - 3600)
+        rc, rec = self.sample(**self.progress(4))
+        self.assertIn("k3s_watchdog_unmonitored", self.slos(rec))
+        self.assertIn("heartbeat", " ".join(v["detail"] for v in rec["violations"]))
+        rc, out, _ = self.run_main(["check-health", *self.common(), *self.cp_args(), "--target-wal-dir", self.wal])
+        self.assertIn("k3s_watchdog_unmonitored", self.slos(json.loads(out)), "no watchdog source at all")
+
+    def test_unreadable_trip_record_counts_as_tripped(self) -> None:
+        self._file(os.path.relpath(os.path.join(self.wd_dirs[0], ss.WATCHDOG_TRIPPED), self.tmp), "{torn")
+        rc, rec = self.sample(**self.progress(1))
+        self.assertIn("k3s_watchdog_tripped", self.slos(rec))
+
+
+class WatchdogReportTests(ReportHelpers):
+    """soak-report: a trip in the ledger OR on any host now is a FAIL."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.recs = self.series(30.0)
+        self.w.now = self.recs[-1]["ts"] + 60
+
+    def test_trip_on_any_host_or_in_ledger_fails_sign_off(self) -> None:
+        self.write(self.recs)
+        rc, rep = self.report()
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+        with open(os.path.join(self.wd_dirs[2], ss.WATCHDOG_TRIPPED), "w") as fh:
+            json.dump({"trigger": "host_overloaded"}, fh)
+        rc, rep = self.report()
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertIn("TRIPPED", " ".join(rep["reasons"]))
+        os.unlink(os.path.join(self.wd_dirs[2], ss.WATCHDOG_TRIPPED))
+        recs = json.loads(json.dumps(self.recs))
+        recs[len(recs) // 2]["watchdog"]["tripped"] = ["node-2"]
+        self.write(recs)
+        rc, rep = self.report()
+        self.assertEqual(rep["verdict"], "FAIL", "a trip earlier in the soak is never forgiven")
+        self.assertIn("TRIPPED K3s-health kill switch", " ".join(rep["reasons"]))
+
+    def test_unverifiable_watchdogs_fail_sign_off(self) -> None:
+        self.write(self.recs)
+        rc, out, _ = self.run_main(["soak-report", "--state-dir", self.state])
+        rep = json.loads(out)
+        self.assertEqual(rep["verdict"], "FAIL", "no watchdog source: unverifiable")
+        os.unlink(os.path.join(self.wd_dirs[0], ss.WATCHDOG_BASELINE))
+        rc, rep = self.report()
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertIn("2/3 K3s watchdogs armed", " ".join(rep["reasons"]))
+        with open(os.path.join(self.wd_dirs[0], ss.WATCHDOG_BASELINE), "w") as fh:
+            json.dump({"k3s_nrestarts": 2}, fh)
+        self.assertEqual(self.report()[1]["verdict"], "PASS")
+        recs = json.loads(json.dumps(self.recs))
+        for r in recs:
+            r.pop("watchdog")  # samples taken without watchdog evidence never count
+        self.write(recs)
+        rc, rep = self.report()
+        self.assertNotEqual(rep["verdict"], "PASS")
+        self.assertIn("k3s_watchdog", rep["evidence_rejections"])
 
 
 class R5AtomicPublisherTests(ReportHelpers):
@@ -3959,7 +4707,7 @@ class R5AtomicPublisherTests(ReportHelpers):
             fh.write("PREVIOUS REPORT\n")
 
     def publish(self) -> tuple[int, dict[str, Any]]:
-        rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", self.out])
+        rc, stdout, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--report-out", self.out])
         return rc, json.loads(stdout)
 
     @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigpending"), "needs sigmask")
@@ -4064,6 +4812,1101 @@ class R5RollbackReportPublishTests(RollbackHelpers):
         names = os.listdir(rep["forensics_dir"])
         self.assertNotIn("rollback-report.json", names)
         self.assertFalse([n for n in names if ".tmp." in n], names)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-06 decision: 72 h live shadow soak with 3 unprivileged user-mode
+# voters co-resident with K3s (Guardrails 1-4). Hosts are RFC 2606 names.
+# ---------------------------------------------------------------------------
+
+K3S_PORTS = (6443, 2379, 2380, 10250, 10259, 10257, 8472, 51820, 51821)
+REMOTE = {n: ["ssh", "-o", "BatchMode=yes", f"node-{n}.example.invalid"] for n in (2, 3)}
+SERVER_BIN = "/opt/rk/bin/rustkube-server-single"
+SERVER_HELP = """Usage: rustkube-server-single server [OPTIONS]
+
+Options:
+  --disable-agent              Control plane only (no kubelet, no proxy)
+  --data-dir <PATH>            Data root
+  --bind-addr <ADDR:PORT>      HTTPS API listen address
+  --raft-bind-addr <ADDR:PORT> Raft listen address
+  --no-metrics                 Disable dedicated metrics listener
+  --node-name <NAME>           Node name
+  -h, --help                   Show this help message
+"""
+SS_HEADER = "Netid State  Recv-Q Send-Q      Local Address:Port    Peer Address:Port Process\n"
+#: K3s owns its own ports on the shared host: those never conflict with ours.
+SS_CLEAN = SS_HEADER + (
+    "udp   UNCONN 0      0           127.0.0.54:53           0.0.0.0:*\n"
+    "udp   UNCONN 0      0              0.0.0.0:8472         0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096           0.0.0.0:6443         0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096         127.0.0.1:2379         0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096                 *:10250              *:*\n"
+    "tcp   LISTEN 0      4096              [::]:22              [::]:*\n"
+    "tcp   LISTEN 0      4096           0.0.0.0:16443        0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096           0.0.0.0:17001        0.0.0.0:*\n"
+)
+
+
+def iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def snapshot_item(node: str, ts: float, name: Optional[str] = None, size: Any = "8388608", ready: Any = True,
+                  created: Any = None) -> dict[str, Any]:
+    return {"apiVersion": "k3s.cattle.io/v1", "kind": "ETCDSnapshotFile",
+            "metadata": {"name": f"local-etcd-snapshot-{node}-{int(ts)}"},
+            "spec": {"snapshotName": name or f"etcd-snapshot-{node}-{int(ts)}", "nodeName": node,
+                     "location": f"file:///var/lib/rancher/k3s/server/db/snapshots/etcd-snapshot-{node}"},
+            "status": {"creationTime": created if created is not None else iso_utc(ts), "readyToUse": ready,
+                       "size": size}}
+
+
+class VoterHelpers(Base):
+    """A fake 3-host co-resident deployment: node-1 local, node-2/3 over ssh."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.home)
+        self.euid = 1000
+        self.envvars: dict[str, str] = {}
+        self.bindable: dict[int, tuple[bool, str]] = {}
+        self.load: Optional[tuple[float, float, float]] = (0.2, 0.2, 0.2)
+        self.w.env_extra = {"geteuid": lambda: self.euid, "getenv": self.envvars.get, "home": lambda: self.home,
+                            "port_bindable": lambda p: self.bindable.get(p, (True, "bindable")),
+                            "loadavg": lambda: self.load, "cpu_count": lambda: 4}
+        self.hosts: dict[tuple[str, ...], dict[str, Any]] = {}
+        for prefix, home in (((), self.home), (tuple(REMOTE[2]), "/home/op"), (tuple(REMOTE[3]), "/home/op")):
+            self.hosts[prefix] = {"uid": "1000", "home": home, "ss": SS_CLEAN, "ss_rc": 0, "help": SERVER_HELP,
+                                  "units": {}, "stay_active": set()}
+        self.voter_calls: list[tuple[tuple[str, ...], list[str]]] = []
+        self.snap_ages = {1: 3600.0, 2: 7200.0, 3: 0.0}
+        self.snap_override: dict[int, Any] = {}
+        self.probe_out: tuple[int, str, str] = (0, "[]", "")
+        self._orig_run = self.w.run
+        self.w.run = self.voter_run  # type: ignore[method-assign]
+
+    # -- fake hosts
+    VOTER_PROGS = ("id", "printenv", "ss", "systemd-run", "mkdir", "rm", "snapshot-probe")
+
+    def voter_run(self, argv: list[str], timeout: float) -> tuple[int, str, str]:
+        if argv[0] == "ssh":
+            prefix, inner = tuple(argv[:-1]), shlex.split(argv[-1])
+        elif argv[0] in self.VOTER_PROGS or argv[0] in (SERVER_BIN, ss.WATCHDOG_DEFAULT_PYTHON) or \
+                (argv[:2] == ["systemctl", "--user"] and "--" in argv):
+            prefix, inner = (), list(argv)
+        else:
+            return self._orig_run(argv, timeout)
+        self.voter_calls.append((prefix, inner))
+        host = self.hosts.get(prefix)
+        if host is None:
+            return 255, "", "ssh: Could not resolve hostname"
+        if inner == ["snapshot-probe"]:
+            return self.probe_out
+        if inner == ["id", "-u"]:
+            return 0, host["uid"] + "\n", ""
+        if inner == ["printenv", "HOME"]:
+            return 0, host["home"] + "\n", ""
+        if inner == ["ss", "-ltnu"]:
+            return host["ss_rc"], host["ss"], ("ss: cannot open netlink" if host["ss_rc"] else "")
+        if inner[:1] == [ss.WATCHDOG_DEFAULT_PYTHON] and inner[3:4] == ["watchdog-arm"]:
+            rc = host.get("arm_rc", 0)
+            return rc, json.dumps({"ok": rc == 0}), ("refusing to arm: K3s is not healthy" if rc else "")
+        if inner[:1] == [SERVER_BIN] and inner[-1] == "--help":
+            return 0, host["help"], ""
+        if inner[:2] == ["systemctl", "--user"]:
+            verb, unit = inner[2], inner[-1]
+            if verb == "is-active":
+                state = host["units"].get(unit, "inactive")
+                return (0 if state == "active" else 3), state + "\n", ""
+            if verb == "stop":
+                if unit not in host["stay_active"]:
+                    host["units"][unit] = "inactive"
+                return 0, "", ""
+            if verb == "reset-failed":
+                return 0, "", ""
+            return 1, "", "unsupported"
+        if inner[0] == "systemd-run":
+            unit = next(a.split("=", 1)[1] for a in inner if a.startswith("--unit="))
+            host["units"][unit + ".service"] = "active"
+            return 0, f"Running as unit: {unit}.service\n", ""
+        if inner[0] in ("mkdir", "rm"):
+            return 0, "", ""
+        return 127, "", f"unexpected voter command {inner!r}"
+
+    # -- config
+    def snap_file(self, n: int) -> str:
+        path = os.path.join(self.tmp, f"snapshots-{n}.json")
+        doc = self.snap_override.get(n)
+        if doc is None:
+            doc = {"kind": "ETCDSnapshotFileList", "items": [
+                snapshot_item(f"k3s-{n}", self.w.now - self.snap_ages[n] - 21600),
+                snapshot_item(f"k3s-{n}", self.w.now - self.snap_ages[n])]}
+        with open(path, "w") as fh:
+            fh.write(doc if isinstance(doc, str) else json.dumps(doc))
+        return path
+
+    def node_cfg(self, n: int) -> dict[str, Any]:
+        return {"name": f"node-{n}", "exec_prefix": [] if n == 1 else list(REMOTE[n]),
+                "home": self.home if n == 1 else "/home/op",
+                "k3s_snapshot": {"kind": "json", "path": self.snap_file(n), "node_name": f"k3s-{n}"}}
+
+    def voters(self, **over: Any) -> dict[str, Any]:
+        cfg: dict[str, Any] = {"server_bin": SERVER_BIN, "server_subcommand": ["server"],
+                               "nodes": [self.node_cfg(n) for n in (1, 2, 3)]}
+        cfg.update(over)
+        return cfg
+
+    def plan(self, **over: Any) -> ss.VoterPlan:
+        return ss.parse_voter_plan(self.voters(**over), ss.DEFAULT_STATUS_ADDR)
+
+    def config(self, voters: Optional[dict[str, Any]] = None, **top: Any) -> str:
+        doc = {"voters": voters if voters is not None else self.voters(), **top}
+        return self._file(f"cfg-{len(os.listdir(self.tmp))}.json", json.dumps(doc))
+
+    def voter_cmd(self, cmd: str, *extra: str, voters: Optional[dict[str, Any]] = None,
+                  **top: Any) -> tuple[int, dict[str, Any], str]:
+        rc, out, err = self.run_main([cmd, "--config", self.config(voters, **top), *extra])
+        return rc, (json.loads(out) if out.strip() else {}), err
+
+    def vchecks(self, doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return {c["name"]: c for c in doc.get("checks", [])}
+
+    def failed(self, doc: dict[str, Any]) -> set[str]:
+        return {c["name"] for c in doc.get("checks", []) if not c["ok"]}
+
+    def launches(self) -> list[tuple[tuple[str, ...], list[str]]]:
+        """Voter launches (the watchdog timers: :meth:`wd_launches`)."""
+        return [(p, a) for p, a in self.voter_calls if a[:1] == ["systemd-run"]
+                and f"--unit={ss.WATCHDOG_UNIT}" not in a]
+
+    def wd_launches(self) -> list[tuple[tuple[str, ...], list[str]]]:
+        return [(p, a) for p, a in self.voter_calls if a[:1] == ["systemd-run"] and f"--unit={ss.WATCHDOG_UNIT}" in a]
+
+    def all_argvs(self) -> list[list[str]]:
+        return [list(c) for c in self.w.calls] + [list(p) + a for p, a in self.voter_calls]
+
+
+class VoterPortGuardrailTests(VoterHelpers):
+    """Guardrail 2: K3s port blocklist, defaults, live `ss -ltnu` + bind probe."""
+
+    def test_blocklist_is_exactly_the_k3s_ports(self) -> None:
+        self.assertEqual(ss.K3S_FORBIDDEN_PORTS, frozenset(K3S_PORTS))
+
+    def test_every_k3s_port_rejected_for_api_raft_and_status(self) -> None:
+        for port in K3S_PORTS:
+            with self.subTest(port=port):
+                self.assertIn("K3s", ss.port_problem("p", port))
+                for key in ("api_port", "raft_port"):
+                    with self.assertRaises(ss.SoakError):
+                        ss.parse_voter_plan(self.voters(**{key: port}), ss.DEFAULT_STATUS_ADDR)
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(self.voters(), f"127.0.0.1:{port}")
+                rc, _, err = self.voter_cmd("voter-preflight", "--status-addr", f"127.0.0.1:{port}")
+                self.assertEqual(rc, 2, err)
+                rc, _, err = self.run_main(["render-unit", *self.common(), "--status-addr", f"127.0.0.1:{port}"])
+                self.assertEqual(rc, 2, err)
+        self.assertEqual(self.launches(), [])
+
+    def test_mirror_gate_refuses_k3s_status_port(self) -> None:
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal,
+                                    "--status-addr", "127.0.0.1:10250"])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["status_port_not_k3s"]["ok"])
+        self.assertTrue(checks["status_port_not_k3s"]["fatal"])
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal])
+        self.assertTrue({c["name"]: c for c in json.loads(out)["checks"]}["status_port_not_k3s"]["ok"])
+
+    def test_config_time_launch_validation(self) -> None:
+        """The composed launch argv is validated when the config is parsed,
+        not only at deploy time (a K3s port or privileged word hidden in
+        extra_args never yields a plan)."""
+        for extra in (["--join=peer.example.invalid:6443"], ["--peer-url", "http://peer.example.invalid:2379"],
+                      ["--x=[::]:10250"], ["sudo"], ["--note=k3s"]):
+            with self.subTest(extra=extra), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(extra_args=extra), ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual(ss.parse_voter_plan(self.voters(extra_args=["--log-level=info"]),
+                                             ss.DEFAULT_STATUS_ADDR).extra_args, ("--log-level=info",))
+
+    def test_default_ports_accepted_and_non_colliding(self) -> None:
+        plan = self.plan()
+        self.assertEqual(plan.ports, {"api": 26543, "raft": 27101, "mirror_status": 27443})
+        self.assertEqual(ss.DEFAULT_STATUS_ADDR, "127.0.0.1:27443")
+        self.assertEqual(ss.parse_args(["check-health"]).status_addr, "127.0.0.1:27443")
+        self.assertEqual(ss.parse_args(["rollback"]).status_addr, "127.0.0.1:27443")
+        for port in (26543, 27101, 27443):
+            self.assertEqual(ss.port_problem("p", port), "")
+        tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
+        self.assertEqual((tmpl["voters"]["api_port"], tmpl["voters"]["raft_port"], tmpl["status_addr"]),
+                         (26543, 27101, "127.0.0.1:27443"))
+
+    def test_template_voters_section(self) -> None:
+        text = read(os.path.join(HERE, "soak-config.template.json"))
+        tmpl = json.loads(text)
+        self.assertEqual((tmpl["systemd_scope"], tmpl["slo"]["soak_target_days"]), ("user", 3))
+        with self.assertRaises(ss.SoakError):
+            ss.parse_voter_plan(tmpl["voters"], tmpl["status_addr"])
+        filled = json.loads(text.replace("REPLACE_ME", "op"))
+        plan = ss.parse_voter_plan(filled["voters"], filled["status_addr"])
+        self.assertEqual(plan.ports, {"api": 26543, "raft": 27101, "mirror_status": 27443})
+        self.assertEqual([n.unit for n in plan.nodes], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+        self.assertEqual(plan.snapshot_max_age_secs, 21600)
+        self.assertEqual([n.cpu_quota for n in plan.nodes], ["200%"] * 3)
+        # no real host, domain or address in the committed template
+        for word in re.findall(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
+            self.assertTrue(word.endswith((".invalid", ".io", ".json", ".kubeconfig", ".service", ".sh", ".py",
+                                           ".cattle.io")) or "REPLACE_ME" in word, word)
+        self.assertFalse(re.search(r"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)\d{1,3}(\.\d{1,3}){3}\b", text))
+
+    def test_ports_distinct_integer_unprivileged(self) -> None:
+        for over in ({"api_port": 27101}, {"raft_port": 27443}, {"api_port": 80}, {"raft_port": 70000},
+                     {"api_port": True}, {"api_port": "26543"}, {"raft_port": 0}):
+            with self.subTest(over=over), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(**over), ss.DEFAULT_STATUS_ADDR)
+
+    def test_parse_ss_listeners_any_address_family(self) -> None:
+        got, err = ss.parse_ss_listeners(SS_HEADER + (
+            "tcp LISTEN 0 4096 0.0.0.0:26543 0.0.0.0:*\n"
+            "tcp LISTEN 0 4096 [::]:27101 [::]:*\n"
+            "tcp LISTEN 0 4096 *:27443 *:*\n"
+            "udp UNCONN 0 0 [fe80::1%eth0]:546 [::]:*\n"
+            "udp UNCONN 0 0 127.0.0.1%lo:323 0.0.0.0:*\n"
+            "tcp LISTEN 0 128 [::ffff:192.0.2.7]:9000 *:*\n"))
+        self.assertEqual(err, "")
+        self.assertEqual(sorted(got), [323, 546, 9000, 26543, 27101, 27443])
+        self.assertEqual(ss.parse_ss_listeners(SS_HEADER), ({}, ""))
+        for bad in ("", "tcp LISTEN 0 1 0.0.0.0:1 0.0.0.0:*\n", SS_HEADER + "tcp LISTEN 0 1 0.0.0.0:x 0.0.0.0:*\n",
+                    SS_HEADER + "garbage\n", SS_HEADER + "raw UNCONN 0 0 0.0.0.0:1 0.0.0.0:*\n"):
+            self.assertIsNone(ss.parse_ss_listeners(bad)[0], bad)
+
+    def test_clean_hosts_pass_every_voter_check(self) -> None:
+        rc, doc, err = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertEqual(self.failed(doc), set())
+        names = set(self.vchecks(doc))
+        for n in (1, 2, 3):
+            for c in ("launch_argv", "non_root", "home", "ports_free_ss", "unit_not_running", "server_flags",
+                      "k3s_snapshot_fresh"):
+                self.assertIn(f"node-{n}:{c}", names)
+        self.assertIn("node-1:ports_bindable", names)
+        self.assertNotIn("node-2:ports_bindable", names, "bind probe only on this host")
+        ss_hosts = [p for p, a in self.voter_calls if a == ["ss", "-ltnu"]]
+        self.assertEqual(sorted(ss_hosts), sorted(self.hosts), "`ss -ltnu` on EVERY host")
+        self.assertEqual(self.launches(), [], "voter-preflight never starts anything")
+
+    def test_ss_conflict_v4_v6_wildcard_udp_scoped_fails_closed(self) -> None:
+        rows = ("tcp LISTEN 0 4096 0.0.0.0:26543 0.0.0.0:*", "tcp LISTEN 0 4096 [::]:27101 [::]:*",
+                "tcp LISTEN 0 4096 *:27443 *:*", "udp UNCONN 0 0 127.0.0.1:26543 0.0.0.0:*",
+                "tcp LISTEN 0 128 [fe80::1%eth0]:27101 [::]:*", "tcp LISTEN 0 4096 192.0.2.7:27443 0.0.0.0:*",
+                "udp UNCONN 0 0 [::]:27101 [::]:*")
+        for host_n, prefix in ((1, ()), (3, tuple(REMOTE[3]))):
+            for row in rows:
+                with self.subTest(host=host_n, row=row):
+                    self.voter_calls.clear()
+                    self.hosts[prefix]["ss"] = SS_CLEAN + row + "\n"
+                    rc, doc, _ = self.voter_cmd("voter-deploy")
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(self.failed(doc), {f"node-{host_n}:ports_free_ss"})
+                    self.assertIn("refusing", self.vchecks(doc)[f"node-{host_n}:ports_free_ss"]["detail"])
+                    self.assertEqual(self.launches(), [], "nothing starts on an occupied port")
+                    # the owner of the port is never touched
+                    self.assertFalse([a for _, a in self.voter_calls if a[0] in ("kill", "fuser", "rm", "mkdir")
+                                      or a[2:3] == ["stop"]])
+            self.hosts[prefix]["ss"] = SS_CLEAN
+
+    def test_ss_failure_or_unreadable_output_fails_closed(self) -> None:
+        for case in ("rc", "rc-clean-output", "no-header", "garbage", "empty"):
+            with self.subTest(case=case):
+                host = self.hosts[tuple(REMOTE[2])]
+                # a failed `ss` is never trusted, even when its stdout looks clean
+                host["ss_rc"], host["ss"] = {"rc": (1, ""), "rc-clean-output": (1, SS_CLEAN), "no-header": (0, "tcp LISTEN 0 1 0.0.0.0:22 0.0.0.0:*\n"),
+                                             "garbage": (0, SS_HEADER + "%%% ??\n"), "empty": (0, "")}[case]
+                rc, doc, _ = self.voter_cmd("voter-preflight")
+                self.assertEqual(rc, 1)
+                self.assertIn("node-2:ports_free_ss", self.failed(doc))
+        self.hosts[tuple(REMOTE[2])]["ss_rc"] = 0
+        del self.hosts[tuple(REMOTE[3])]  # unreachable host: ssh fails -> refused
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 1)
+        self.assertIn("node-3:ports_free_ss", self.failed(doc))
+
+    def test_live_bind_probe_on_local_host(self) -> None:
+        self.bindable[27101] = (False, "bind tcp [0.0.0.0]:27101: [Errno 98] Address already in use")
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.failed(doc), {"node-1:ports_bindable"})
+        self.assertEqual(self.launches(), [])
+
+    def test_default_port_bindable_detects_a_real_listener(self) -> None:
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
+            ok, detail = ss._default_port_bindable(port)
+            self.assertFalse(ok, detail)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("0.0.0.0", 0))
+            ok, detail = ss._default_port_bindable(sock.getsockname()[1])
+            self.assertFalse(ok, detail)
+
+    def test_coresident_preflight_probes_mirror_status_port(self) -> None:
+        self.hosts[()]["ss"] = SS_CLEAN + "tcp LISTEN 0 4096 127.0.0.1:27443 0.0.0.0:*\n"
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal,
+                                    "--config", self.config(systemd_scope="user")])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["local:ports_free_ss"]["ok"])
+        self.hosts[()]["ss"] = SS_CLEAN
+        self.bindable[27443] = (False, "in use")
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal,
+                                    "--config", self.config(systemd_scope="user")])
+        self.assertEqual(rc, 1)
+        self.assertFalse({c["name"]: c for c in json.loads(out)["checks"]}["local:ports_bindable"]["ok"])
+
+
+class VoterLaunchGuardrailTests(VoterHelpers):
+    """Guardrails 1+2: the exact capped user-unit launch, --disable-agent,
+    non-root, never sudo / K3s / system scope."""
+
+    def expected_launch(self, n: int, home: str, quota: str = "200%") -> list[str]:
+        return ["systemd-run", "--user", f"--unit=rk-shadow-node-{n}", "-p", f"CPUQuota={quota}", "-p", "MemoryMax=2G",
+                "--", "nice", "-n", "10", "ionice", "-c2", "-n7", SERVER_BIN, "server", "--disable-agent",
+                "--no-metrics", "--data-dir", f"{home}/rk-shadow/node-{n}", "--bind-addr", "0.0.0.0:26543",
+                "--raft-bind-addr", "0.0.0.0:27101"]
+
+    def test_launch_argv_is_exact(self) -> None:
+        plan = self.plan()
+        for node, n in zip(plan.nodes, (1, 2, 3)):
+            argv = ss.voter_launch_argv(plan, node)
+            self.assertEqual(argv, self.expected_launch(n, node.home))
+            self.assertEqual(ss.voter_argv_problems(argv), [])
+            self.assertTrue(ss.VOTER_UNIT_NAME.match(node.unit))
+
+    def test_refused_watchdog_arm_starts_nothing_on_that_host(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["arm_rc"] = 1  # e.g. K3s not active there
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(doc["started"], ["rk-shadow-node-1", "node-1:rk-shadow-watchdog"])
+        self.assertEqual([p for p, _ in self.launches()], [()], "no voter on the host whose watchdog refused")
+        self.assertFalse(self.hosts[tuple(REMOTE[2])]["units"])
+
+    def test_watchdog_paths_validated(self) -> None:
+        for key, bad in (("harness_path", "relative/shadow_soak.py"), ("harness_path", "/opt/x/other.py"),
+                         ("harness_path", "/opt/a b/shadow_soak.py"), ("harness_path", "/opt/x/../shadow_soak.py"),
+                         ("python", "python3"), ("python", "/usr/bin/sudo"), ("python", 3)):
+            with self.subTest(key=key, bad=bad), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(**{key: bad}), ss.DEFAULT_STATUS_ADDR)
+        cfg = self.voters()
+        cfg["nodes"][2]["harness_path"] = "/srv/rk/tools/shadow-soak/shadow_soak.py"
+        plan = ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual(ss.watchdog_arm_argv(plan, plan.nodes[2])[2], "/srv/rk/tools/shadow-soak/shadow_soak.py")
+        cfg["nodes"][2]["harness_path"] = "/srv/rk/k3s"
+        with self.assertRaises(ss.SoakError):
+            ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        with self.assertRaises(ss.SoakError):
+            ss.parse_voter_plan(self.voters(nodes=[dict(self.node_cfg(1), name="watchdog-1"), self.node_cfg(2),
+                                                   self.node_cfg(3)]), ss.DEFAULT_STATUS_ADDR)
+
+    def test_per_voter_cpu_quota_override(self) -> None:
+        """A 4-core host may tighten its voter to 150 %; 8+-core hosts keep
+        the 200 % cap; a section-level default applies to unset nodes."""
+        cfg = self.voters()
+        cfg["nodes"][1]["cpu_quota"] = "150%"
+        rc, doc, err = self.voter_cmd("voter-deploy", voters=cfg)
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        launches = self.launches()
+        for (prefix, argv), n, quota in zip(launches, (1, 2, 3), ("200%", "150%", "200%")):
+            self.assertEqual(argv, self.expected_launch(n, self.hosts[prefix]["home"], quota))
+            self.assertEqual(ss.voter_argv_problems(argv), [])
+        cfg = self.voters(cpu_quota="150%")
+        cfg["nodes"][2]["cpu_quota"] = "200%"
+        plan = ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual([n.cpu_quota for n in plan.nodes], ["150%", "150%", "200%"])
+        self.assertEqual(ss.voter_launch_argv(plan, plan.nodes[0])[3:5], ["-p", "CPUQuota=150%"])
+        self.assertEqual(ss.parse_voter_plan(self.voters(cpu_quota="100%"), ss.DEFAULT_STATUS_ADDR)
+                         .nodes[0].cpu_quota, "100%")
+        for bad in ("201%", "400%", "99%", "50%", "0%", "150", "1.5", "150 %", "15O%", 150, None, True, "%"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(self.voters(cpu_quota=bad), ss.DEFAULT_STATUS_ADDR)
+                cfg = self.voters()
+                cfg["nodes"][0]["cpu_quota"] = bad
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+
+    def test_deploy_starts_exactly_the_capped_user_units(self) -> None:
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertEqual(doc["started"], [u for n in (1, 2, 3) for u in (f"rk-shadow-node-{n}",
+                                                                          f"node-{n}:rk-shadow-watchdog")])
+        launches = self.launches()
+        self.assertEqual([p for p, _ in launches], [(), tuple(REMOTE[2]), tuple(REMOTE[3])])
+        for (prefix, argv), n in zip(launches, (1, 2, 3)):
+            self.assertEqual(argv, self.expected_launch(n, self.hosts[prefix]["home"]))
+        mkdirs = [(p, a) for p, a in self.voter_calls if a[0] == "mkdir"]
+        self.assertEqual(mkdirs[1], (tuple(REMOTE[2]), ["mkdir", "-p", "-m", "0700", "--", "/home/op/rk-shadow/node-2"]))
+        order = [a[3] if a[0] == ss.WATCHDOG_DEFAULT_PYTHON else a[2] if a[0] == "systemd-run" else a[0]
+                 for p, a in self.voter_calls if p == tuple(REMOTE[2])
+                 and a[0] in ("mkdir", "systemd-run", ss.WATCHDOG_DEFAULT_PYTHON)]
+        # data dir, THEN the K3s baseline, THEN the voter, THEN its 30 s K3s-health watchdog timer
+        self.assertEqual(order, ["mkdir", "watchdog-arm", "--unit=rk-shadow-node-2", "--unit=rk-shadow-watchdog"])
+        harness = os.path.abspath(ss.__file__)
+        for (prefix, argv), n in zip(self.wd_launches(), (1, 2, 3)):
+            home = self.hosts[prefix]["home"]
+            self.assertEqual(argv, ["systemd-run", "--user", "--unit=rk-shadow-watchdog", "--on-active=30s",
+                                    "--on-unit-active=30s", "--timer-property=AccuracySec=1s", "--",
+                                    ss.WATCHDOG_DEFAULT_PYTHON, "-I", harness, "watchdog-tick", "--home", home,
+                                    "--voter-unit", f"rk-shadow-node-{n}.service"])
+        self.assertEqual(ss.node_argv(self.plan().nodes[1], ["printenv", "HOME"]),
+                         [*REMOTE[2], "printenv HOME"])
+        self.assertEqual(ss.node_argv(self.plan().nodes[1], ["rm", "-rf", "--", "/home/op/a b"]),
+                         [*REMOTE[2], "rm -rf -- '/home/op/a b'"])
+        self.assert_no_privileged_or_k3s_argv()
+
+    def assert_no_privileged_or_k3s_argv(self) -> None:
+        banned = {"sudo", "doas", "su", "pkexec", "run0", "k3s", "containerd", "ctr", "crictl", "iptables",
+                  "ip6tables", "nft", "docker"}
+        for argv in self.all_argvs():
+            words = {os.path.basename(w) for a in argv for w in re.split(r"[\s=;|&]+", a) if w}
+            self.assertFalse(words & banned, argv)
+            if argv[:1] == ["systemctl"] or "systemctl" in argv:
+                self.assertIn("--user", argv)
+            self.assertNotIn("--system", argv)
+
+    def test_dry_run_and_failed_preflight_start_nothing(self) -> None:
+        rc, doc, _ = self.voter_cmd("voter-deploy", "--dry-run")
+        self.assertEqual((rc, doc["dry_run"], doc["started"]), (0, True, []))
+        self.assertEqual(self.launches(), [])
+        self.snap_ages[2] = 21601.0
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual((rc, doc["preflight_ok"]), (1, False))
+        self.assertEqual(self.launches(), [])
+        self.assertFalse([a for _, a in self.voter_calls if a[0] == "mkdir"])
+
+    def test_running_unit_is_never_doubled(self) -> None:
+        self.hosts[tuple(REMOTE[3])]["units"]["rk-shadow-node-3.service"] = "active"
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.failed(doc), {"node-3:unit_not_running"})
+        self.assertEqual(self.launches(), [])
+
+    def test_validator_rejects_every_unsafe_launch_shape(self) -> None:
+        good = self.expected_launch(1, self.home)
+        cut = good.index("--")
+
+        def without(*drop: str) -> list[str]:
+            return [a for a in good if a not in drop]
+
+        cases = {
+            "no --disable-agent": without("--disable-agent"),
+            "system scope": ["systemd-run", "--system", *good[2:]],
+            "no --user": [good[0], *good[2:]],
+            "uid switch": [*good[:2], "--uid=0", *good[2:]],
+            "cpu below one CPU": [a.replace("CPUQuota=200%", "CPUQuota=99%") for a in good],
+            "cpu above cap": [a.replace("CPUQuota=200%", "CPUQuota=201%") for a in good],
+            "cpu not a percent": [a.replace("CPUQuota=200%", "CPUQuota=2") for a in good],
+            "cpu twice": [*good[:cut], "-p", "CPUQuota=150%", *good[cut:]],
+            "cpu missing": [a for i, a in enumerate(good) if i not in (3, 4)],
+            "memory below cap": [a.replace("MemoryMax=2G", "MemoryMax=1G") for a in good],
+            "extra throttle": [*good[:cut], "-p", "CPUWeight=1", *good[cut:]],
+            "memory high": [*good[:cut], "--property=MemoryHigh=512M", *good[cut:]],
+            "no nice": [*good[:cut + 1], *good[cut + 7:]],
+            "idle io class": [a.replace("-c2", "-c3") for a in good],
+            "bad unit": [a.replace("--unit=rk-shadow-node-1", "--unit=k3s") for a in good],
+            "uppercase unit": [a.replace("--unit=rk-shadow-node-1", "--unit=rk-shadow-Node") for a in good],
+            "two units": [*good[:3], "--unit=rk-shadow-x", *good[3:]],
+            "sudo": [*good[:cut + 1], "sudo", *good[cut + 1:]],
+            "k3s binary": [a.replace(SERVER_BIN, "/usr/local/bin/k3s") for a in good],
+            "relative binary": [a.replace(SERVER_BIN, "rustkube-server-single") for a in good],
+            "spawn runtime": [*good, "--spawn-runtime"],
+            "agent join": [*good, "--enable-agent-join"],
+            "k3s port": [*good, "--advertise-addr", "0.0.0.0:6443"],
+            "no separator": without("--"),
+        }
+        for label, argv in cases.items():
+            with self.subTest(label):
+                self.assertTrue(ss.voter_argv_problems(argv), label)
+
+    def test_config_refuses_privileged_k3s_or_harness_owned_values(self) -> None:
+        bad_nodes = [
+            {"exec_prefix": ["sudo", "-u", "op"]},
+            {"exec_prefix": ["ssh", "node-2.example.invalid", "sudo"]},
+            {"exec_prefix": ["ssh", "-o", "RemoteCommand=sudo -i", "node-2.example.invalid"]},
+            {"exec_prefix": ["bash", "node-2.example.invalid"]},
+            {"exec_prefix": ["ssh", "-o", "BatchMode=yes"] + ["-t"]},
+            {"exec_prefix": "ssh node-2"},
+            {"name": "mirror"}, {"name": "soak-health"}, {"name": "Node-2"}, {"name": "../x"}, {"name": ""},
+            {"k3s_snapshot": {"kind": "cmd", "argv": ["sudo", "k3s", "etcd-snapshot", "ls", "-o", "json"]}},
+            {"k3s_snapshot": {"kind": "cmd", "argv": ["kubectl", "get", "etcdsnapshotfiles", "-o", "json"]}},
+            {"k3s_snapshot": {"kind": "cmd", "argv": ["ssh", "node-2.example.invalid", "k3s", "etcd-snapshot"]}},
+            {"k3s_snapshot": {"kind": "api"}}, {"k3s_snapshot": {"kind": "dir", "path": "relative"}},
+            {"k3s_snapshot": {"kind": "s3"}}, {"k3s_snapshot": None},
+        ]
+        for over in bad_nodes:
+            with self.subTest(node=over):
+                cfg = self.voters()
+                cfg["nodes"][1].update(over)
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        for over in ({"server_bin": "/usr/local/bin/k3s"}, {"server_bin": "rustkube-server-single"},
+                     {"extra_args": ["--data-dir=/var/lib/rancher/x"]}, {"extra_args": ["--disable-agent"]},
+                     {"extra_args": ["--spawn-runtime"]}, {"extra_args": ["--metrics-bind-addr", "0.0.0.0:1"]},
+                     {"extra_args": ["--bind-addr=0.0.0.0:1"]}, {"api_bind_flag": "--data-dir"},
+                     {"raft_bind_flag": "--bind-addr"}, {"nodes": []}, {"surprise": 1},
+                     {"server_bin": "/REPLACE_ME/bin/rustkube-server-single"},
+                     {"nodes": [self.node_cfg(1), self.node_cfg(1), self.node_cfg(3)]}):
+            with self.subTest(over=over), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(**over), ss.DEFAULT_STATUS_ADDR)
+        two_local = self.voters()
+        two_local["nodes"][1]["exec_prefix"] = []
+        with self.assertRaises(ss.SoakError):
+            ss.parse_voter_plan(two_local, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual(ss.parse_voter_plan(self.voters(extra_args=["--node-name=cp-1"]),
+                                             ss.DEFAULT_STATUS_ADDR).extra_args, ("--node-name=cp-1",))
+
+    def test_root_or_sudo_refused_locally_and_remotely(self) -> None:
+        self.euid = 0
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.failed(doc), {"node-1:non_root"})
+        self.assertTrue(self.vchecks(doc)["node-1:non_root"]["fatal"])
+        self.euid = 1000
+        self.envvars["SUDO_UID"] = "1000"
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(self.failed(doc), {"node-1:non_root"})
+        del self.envvars["SUDO_UID"]
+        self.hosts[tuple(REMOTE[2])]["uid"] = "0"
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual((rc, self.failed(doc)), (1, {"node-2:non_root"}))
+        self.hosts[tuple(REMOTE[2])]["uid"] = "not-a-uid"
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(self.failed(doc), {"node-2:non_root"})
+        self.assertEqual(self.launches(), [])
+
+    def test_server_must_advertise_disable_agent(self) -> None:
+        self.hosts[tuple(REMOTE[3])]["help"] = SERVER_HELP.replace("  --disable-agent", "  --enable-thing")
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.failed(doc), {"node-3:server_flags"})
+        self.assertIn("--disable-agent", self.vchecks(doc)["node-3:server_flags"]["detail"])
+        self.assertEqual(self.launches(), [])
+
+    def test_coresident_preflight_requires_user_scope_and_non_root(self) -> None:
+        base = ["preflight", *self.common(), "--target-wal-dir", self.wal]
+        rc, out, _ = self.run_main([*base, "--config", self.config(systemd_scope="user")])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 0, json.dumps(checks, indent=1))
+        for name in ("coresident_user_scope", "coresident_non_root", "node-1:k3s_snapshot_fresh",
+                     "node-3:k3s_snapshot_fresh", "local:ports_free_ss"):
+            self.assertTrue(checks[name]["ok"], name)
+        rc, out, _ = self.run_main([*base, "--config", self.config(systemd_scope="system")])
+        self.assertEqual(rc, 1)
+        self.assertFalse({c["name"]: c for c in json.loads(out)["checks"]}["coresident_user_scope"]["ok"])
+        self.euid = 0
+        rc, out, _ = self.run_main([*base, "--config", self.config(systemd_scope="user")])
+        self.assertEqual(rc, 1)
+        self.assertFalse({c["name"]: c for c in json.loads(out)["checks"]}["coresident_non_root"]["ok"])
+        # without a `voters` section preflight is unchanged (no co-resident checks)
+        self.euid = 1000
+        rc, out, _ = self.run_main(base)
+        self.assertNotIn("coresident_user_scope", {c["name"] for c in json.loads(out)["checks"]})
+
+
+class VoterDataDirGuardrailTests(VoterHelpers):
+    """Guardrail 2: data dirs strictly under $HOME/rk-shadow/."""
+
+    def test_data_dir_rule(self) -> None:
+        h = "/home/op"
+        self.assertEqual(ss.voter_data_dir_problem("/home/op/rk-shadow/node-1", h), "")
+        self.assertEqual(ss.voter_data_dir_problem("/home/op/rk-shadow/node-1/data", h), "")
+        for bad in ("", None, "/", "/home/op", "/home/op/rk-shadow", "/home/op/rk-shadow/", "/home/op/rk-shadowx/a",
+                    "/home/op/other/node-1", "/home/op/rk-shadow/../x", "/home/op/rk-shadow//node-1",
+                    "rk-shadow/node-1", "/var/lib/rancher/k3s/rk", "/etc/rk-shadow/node-1",
+                    "/home/op/rk-shadow/node\n1"):
+            self.assertTrue(ss.voter_data_dir_problem(bad, h), bad)
+        for bad_home in ("/", "", "relative", "/root", "/etc", "/var/lib/rancher/k3s", "/home/op/", "/home/../etc",
+                         "/run/user/1000", "/usr/local"):
+            self.assertTrue(ss.voter_data_dir_problem(f"{bad_home}/rk-shadow/n", bad_home), bad_home)
+
+    def test_config_refuses_data_dir_outside_home_rk_shadow(self) -> None:
+        for data_dir in ("/var/lib/rancher/k3s/server/db", "/", "/etc/rk", "/home/op/rk-shadow",
+                         "/home/op/elsewhere/node-2", "/home/op/rk-shadow/../.ssh"):
+            with self.subTest(data_dir=data_dir):
+                cfg = self.voters()
+                cfg["nodes"][1]["data_dir"] = data_dir
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+                rc, _, err = self.voter_cmd("voter-deploy", voters=cfg)
+                self.assertEqual(rc, 2, err)
+        cfg = self.voters()
+        cfg["nodes"][1]["home"] = "/var/lib/rancher"
+        with self.assertRaises(ss.SoakError):
+            ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual(self.launches(), [])
+
+    def test_local_symlink_escape_and_home_mismatch_refused(self) -> None:
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        os.makedirs(os.path.join(self.home, "rk-shadow"))
+        os.symlink(outside, os.path.join(self.home, "rk-shadow", "node-1"))
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual((rc, self.failed(doc)), (1, {"node-1:home"}))
+        os.unlink(os.path.join(self.home, "rk-shadow", "node-1"))
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 0, self.failed(doc))
+        self.hosts[tuple(REMOTE[2])]["home"] = "/home/someone-else"
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual((rc, self.failed(doc)), (1, {"node-2:home"}))
+        self.hosts[tuple(REMOTE[2])]["home"] = "/home/op"
+        cfg = self.voters()  # configured home = the real $HOME ...
+        real_home, self.home = self.home, outside  # ... but this host's $HOME differs
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual((rc, self.failed(doc)), (1, {"node-1:home"}))
+        self.home = real_home
+
+
+class VoterSnapshotGuardrailTests(VoterHelpers):
+    """Guardrail 3: every K3s server's newest scheduled etcd snapshot <= 6 h."""
+
+    def snap_failed(self, doc: dict[str, Any]) -> set[str]:
+        return {n for n in self.failed(doc) if n.endswith(":k3s_snapshot_fresh")}
+
+    def test_six_hours_passes_six_hours_plus_one_second_fails_on_any_server(self) -> None:
+        self.assertEqual(ss.K3S_SNAPSHOT_MAX_AGE_SECS, 21600)
+        self.snap_ages = {1: 21600.0, 2: 21600.0, 3: 21600.0}
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual((rc, self.snap_failed(doc)), (0, set()), self.failed(doc))
+        for n in (1, 2, 3):
+            with self.subTest(server=n):
+                self.snap_ages = {1: 0.0, 2: 60.0, 3: 3600.0}
+                self.snap_ages[n] = 21601.0
+                rc, doc, _ = self.voter_cmd("voter-preflight")
+                self.assertEqual((rc, self.snap_failed(doc)), (1, {f"node-{n}:k3s_snapshot_fresh"}))
+                self.assertIn("> 21600s", self.vchecks(doc)[f"node-{n}:k3s_snapshot_fresh"]["detail"])
+
+    def test_missing_unreadable_empty_or_unusable_snapshots_fail_closed(self) -> None:
+        now = self.w.now
+        cases = {
+            "missing file": None,
+            "not json": "{not json",
+            "no items": {"items": []},
+            "zero size": {"items": [snapshot_item("k3s-2", now, size="0")]},
+            "unknown size": {"items": [snapshot_item("k3s-2", now, size="12 parsecs")]},
+            "not ready": {"items": [snapshot_item("k3s-2", now, ready=False)]},
+            "errored": {"items": [dict(snapshot_item("k3s-2", now), status={
+                "creationTime": iso_utc(now), "readyToUse": True, "size": "1", "error": {"message": "x"}})]},
+            "on-demand only": {"items": [snapshot_item("k3s-2", now, name="on-demand-k3s-2-1")]},
+            "other node only": {"items": [snapshot_item("k3s-1", now)]},
+            # naive local time of a FRESH snapshot: only the missing zone makes it unusable
+            "zone-less time": {"items": [snapshot_item(
+                "k3s-2", now, created=datetime.datetime.fromtimestamp(now - 60).isoformat())]},
+            "garbage time": {"items": [snapshot_item("k3s-2", now, created="yesterday")]},
+            "future beyond skew": {"items": [snapshot_item("k3s-2", now - 3600),
+                                             snapshot_item("k3s-2", now + 61)]},
+            "not a list": {"items": {"a": 1}},
+        }
+        for label, doc in cases.items():
+            with self.subTest(label):
+                cfg = self.voters()
+                if doc is None:
+                    cfg["nodes"][1]["k3s_snapshot"]["path"] = os.path.join(self.tmp, "absent.json")
+                else:
+                    self.snap_override[2] = doc
+                    cfg = self.voters()
+                rc, out, _ = self.voter_cmd("voter-preflight", voters=cfg)
+                self.assertEqual((rc, self.snap_failed(out)), (1, {"node-2:k3s_snapshot_fresh"}), label)
+                self.snap_override.pop(2, None)
+        self.snap_override[2] = {"items": [snapshot_item("k3s-2", now + 30)]}  # within 60 s skew
+        rc, out, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 0, self.failed(out))
+
+    def test_zone_less_timestamp_refused(self) -> None:
+        naive = datetime.datetime.fromtimestamp(self.w.now - 60).isoformat()
+        self.assertIsNone(ss._parse_snapshot_ts(naive))
+        self.assertEqual(ss._parse_snapshot_ts(iso_utc(self.w.now - 60)), self.w.now - 60)
+
+    def test_freshness_helper_bounds(self) -> None:
+        now, prefix = 1_000_000.0, "etcd-snapshot-"
+        e = lambda age, **kw: {"name": kw.get("name", "etcd-snapshot-a"), "created": now - age,  # noqa: E731
+                               "size": kw.get("size", 5), "ready": kw.get("ready", True)}
+        self.assertTrue(ss.snapshot_freshness([e(21600)], prefix, now, 21600, 60)[0])
+        self.assertFalse(ss.snapshot_freshness([e(21600.5)], prefix, now, 21600, 60)[0])
+        self.assertTrue(ss.snapshot_freshness([e(90000), e(10)], prefix, now, 21600, 60)[0], "newest counts")
+        self.assertFalse(ss.snapshot_freshness([e(10, size=0), e(90000)], prefix, now, 21600, 60)[0])
+        self.assertFalse(ss.snapshot_freshness([e(10, ready=False)], prefix, now, 21600, 60)[0])
+        self.assertFalse(ss.snapshot_freshness([], prefix, now, 21600, 60)[0])
+        self.assertFalse(ss.snapshot_freshness([e(-61)], prefix, now, 21600, 60)[0])
+        self.assertTrue(ss.snapshot_freshness([e(-59)], prefix, now, 21600, 60)[0])
+
+    def test_max_age_can_tighten_never_loosen(self) -> None:
+        for bad in (21601, 86400, 0, -1, "6h", True):
+            with self.subTest(bad=bad), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(k3s_snapshot_max_age_secs=bad), ss.DEFAULT_STATUS_ADDR)
+        self.snap_ages = {1: 3600.0, 2: 60.0, 3: 3601.0}
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=self.voters(k3s_snapshot_max_age_secs=3600))
+        self.assertEqual(self.snap_failed(doc), {"node-3:k3s_snapshot_fresh"})
+
+    def test_dir_probe_uses_regular_file_mtimes(self) -> None:
+        d = os.path.join(self.tmp, "snapdir")
+        os.makedirs(d)
+        fresh = os.path.join(d, "etcd-snapshot-k3s-2-1790000000")
+        with open(fresh, "wb") as fh:
+            fh.write(b"\0" * 64)
+        cfg = self.voters()
+        cfg["nodes"][1]["k3s_snapshot"] = {"kind": "dir", "path": d}
+        os.utime(fresh, (self.w.now - 600, self.w.now - 600))
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(rc, 0, self.failed(doc))
+        os.utime(fresh, (self.w.now - 21601, self.w.now - 21601))
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-2:k3s_snapshot_fresh"})
+        # a symlink (here to a FRESH file outside the dir) or an empty file never counts
+        outside = os.path.join(self.tmp, "etcd-snapshot-outside")
+        with open(outside, "wb") as fh:
+            fh.write(b"\0" * 64)
+        os.utime(outside, (self.w.now - 60, self.w.now - 60))
+        os.symlink(outside, os.path.join(d, "etcd-snapshot-link"))
+        empty = os.path.join(d, "etcd-snapshot-empty")
+        open(empty, "w").close()
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-2:k3s_snapshot_fresh"})
+        cfg["nodes"][1]["k3s_snapshot"]["path"] = os.path.join(self.tmp, "no-such-dir")
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-2:k3s_snapshot_fresh"})
+
+    def test_cmd_probe(self) -> None:
+        cfg = self.voters()
+        cfg["nodes"][2]["k3s_snapshot"] = {"kind": "cmd", "argv": ["snapshot-probe"], "node_name": "k3s-3"}
+        self.probe_out = (0, json.dumps({"items": [snapshot_item("k3s-3", self.w.now - 60)]}), "")
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(rc, 0, self.failed(doc))
+        self.probe_out = (1, "", "permission denied")
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-3:k3s_snapshot_fresh"})
+        self.probe_out = (0, "not json", "")
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-3:k3s_snapshot_fresh"})
+
+    def test_api_probe_reads_etcdsnapshotfiles_read_only(self) -> None:
+        cfg = self.voters()
+        for n in (1, 2, 3):
+            cfg["nodes"][n - 1]["k3s_snapshot"] = {"kind": "api", "node_name": f"k3s-{n}"}
+        self.src.raw_lists[ss.K3S_SNAPSHOT_API_PATH] = [snapshot_item(f"k3s-{n}", self.w.now - 600 * n)
+                                                         for n in (1, 2, 3)]
+        rc, doc, _ = self.voter_cmd("voter-preflight", "--source-kubeconfig", self.src_kc, voters=cfg)
+        self.assertEqual(rc, 0, self.failed(doc))
+        self.assert_never_mutates_clusters()
+        self.src.raw_lists[ss.K3S_SNAPSHOT_API_PATH][1] = snapshot_item("k3s-2", self.w.now - 30000)
+        rc, doc, _ = self.voter_cmd("voter-preflight", "--source-kubeconfig", self.src_kc, voters=cfg)
+        self.assertEqual(self.snap_failed(doc), {"node-2:k3s_snapshot_fresh"})
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)  # no kubeconfig: fail closed
+        self.assertEqual(len(self.snap_failed(doc)), 3)
+
+    def test_coresident_mirror_preflight_refuses_stale_snapshot(self) -> None:
+        self.snap_ages[1] = 21601.0
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal,
+                                    "--config", self.config(systemd_scope="user")])
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["ok"]), (1, False))
+        self.assertEqual({c["name"] for c in doc["checks"] if not c["ok"]}, {"node-1:k3s_snapshot_fresh"})
+        self.assertIsNone(doc["identity_pin"], "a failed preflight never re-pins")
+
+
+class KillSwitchTests(VoterHelpers):
+    """Guardrail 3: one-command kill switch, rk-shadow-* user units only."""
+
+    def systemctl_calls(self) -> list[tuple[tuple[str, ...], list[str]]]:
+        return [(p, a) for p, a in self.voter_calls if a[:1] == ["systemctl"]]
+
+    def test_stops_and_resets_only_rk_shadow_user_units_on_every_host(self) -> None:
+        for prefix in self.hosts:
+            self.hosts[prefix]["units"]["rk-shadow-mirror.service"] = "active"
+        self.hosts[tuple(REMOTE[2])]["units"]["rk-shadow-node-2.service"] = "active"
+        rc, doc, err = self.voter_cmd("kill-switch")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        calls = self.systemctl_calls()
+        self.assertTrue(calls)
+        for prefix, argv in calls:
+            self.assertEqual(argv[:2], ["systemctl", "--user"])
+            self.assertEqual(argv[3], "--")
+            self.assertRegex(argv[4], ss.KILL_SWITCH_UNIT)
+        for n, prefix in ((1, ()), (2, tuple(REMOTE[2])), (3, tuple(REMOTE[3]))):
+            stopped = [a[4] for p, a in calls if p == prefix and a[2] == "stop"]
+            self.assertEqual(stopped, [f"rk-shadow-node-{n}.service", "rk-shadow-mirror.service",
+                                       "rk-shadow-soak-health.timer", "rk-shadow-soak-health.service",
+                                       "rk-shadow-watchdog.timer", "rk-shadow-watchdog.service"])
+            reset = [a[4] for p, a in calls if p == prefix and a[2] == "reset-failed"]
+            self.assertEqual(reset, stopped)
+            self.assertEqual(self.hosts[prefix]["units"].get(f"rk-shadow-node-{n}.service", "inactive"), "inactive")
+        self.assertFalse([a for _, a in self.voter_calls if a[0] == "rm"], "no --purge-data: data kept")
+        self.assertFalse([c for c in self.w.calls if os.path.basename(c[0]) == "systemctl"])
+        self.assertEqual(doc["purge_data"], False)
+
+    def test_refuses_any_non_rk_shadow_unit(self) -> None:
+        node = self.plan().nodes[0]
+        for unit in ("k3s.service", "containerd.service", "rk-shadow-mirror", "rk-shadow-../x.service",
+                     "rk-shadow-Node.service", "k3s-agent.service", "rk-shadow-.service", "sshd.service"):
+            with self.subTest(unit=unit):
+                with self.assertRaises(ss.SoakError):
+                    ss.user_systemctl(node, "stop", unit)
+                with self.assertRaises(ss.SoakError):
+                    ss.kill_switch_units(node, unit)
+        with self.assertRaises(ss.SoakError):
+            ss.user_systemctl(node, "disable", "rk-shadow-node-1.service")
+        rc, _, err = self.voter_cmd("kill-switch", "--mirror-unit", "k3s.service")
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.systemctl_calls(), [], "refused before ANY systemctl call")
+
+    def test_unit_still_active_fails(self) -> None:
+        host = self.hosts[tuple(REMOTE[3])]
+        host["units"]["rk-shadow-node-3.service"] = "active"
+        host["stay_active"].add("rk-shadow-node-3.service")
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 1)
+        bad = {s["name"] for s in doc["steps"] if not s["ok"]}
+        self.assertEqual(bad, {"node-3:inactive:rk-shadow-node-3.service", "node-3:purge"})
+        rms = [(p, a) for p, a in self.voter_calls if a[0] == "rm"]
+        self.assertNotIn(tuple(REMOTE[3]), [p for p, _ in rms], "an active voter's data is never purged")
+        self.assertEqual(len(rms), 2)
+
+    def test_purge_only_on_request_only_under_home_rk_shadow(self) -> None:
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 0, doc)
+        rms = [(p, a) for p, a in self.voter_calls if a[0] == "rm"]
+        self.assertEqual(rms, [((), ["rm", "-rf", "--one-file-system", "--", f"{self.home}/rk-shadow/node-1"]),
+                               (tuple(REMOTE[2]), ["rm", "-rf", "--one-file-system", "--", "/home/op/rk-shadow/node-2"]),
+                               (tuple(REMOTE[3]), ["rm", "-rf", "--one-file-system", "--", "/home/op/rk-shadow/node-3"])])
+        # purge happens only after the node's units are proven stopped
+        idx_stop = max(i for i, (p, a) in enumerate(self.voter_calls) if p == () and a[2:3] == ["is-active"])
+        idx_rm = next(i for i, (p, a) in enumerate(self.voter_calls) if p == () and a[0] == "rm")
+        self.assertLess(idx_stop, idx_rm)
+        for bad in ("/", "", self.home, f"{self.home}/rk-shadow", "/var/lib/rancher/k3s", f"{self.home}/x"):
+            node = ss.VoterNode("node-1", (), self.home, bad, {})
+            with self.subTest(bad=bad), self.assertRaises(ss.SoakError):
+                ss.purge_argv(node)
+        with self.assertRaises(ss.SoakError):
+            ss.purge_argv(ss.VoterNode("node-1", (), "/", "/rk-shadow/node-1", {}))
+
+    def test_purge_refused_when_remote_home_differs(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["home"] = "/home/other"
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 1)
+        self.assertEqual({s["name"] for s in doc["steps"] if not s["ok"]}, {"node-2:purge"})
+        self.assertNotIn(tuple(REMOTE[2]), [p for p, a in self.voter_calls if a[0] == "rm"])
+
+    def test_kill_switch_refuses_root_or_sudo(self) -> None:
+        self.euid = 0
+        rc, _, err = self.voter_cmd("kill-switch")
+        self.assertEqual(rc, 2, err)
+        self.euid = 1000
+        self.envvars["SUDO_USER"] = "op"
+        rc, _, err = self.voter_cmd("kill-switch")
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.voter_calls, [])
+
+    def test_purge_is_never_a_config_key_and_dry_run_changes_nothing(self) -> None:
+        rc, _, err = self.voter_cmd("kill-switch", purge_data=True)
+        self.assertEqual(rc, 2, err)
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data", "--dry-run")
+        self.assertEqual((rc, doc["dry_run"]), (0, True))
+        self.assertEqual(self.voter_calls, [])
+
+
+class KillSwitchShellTests(unittest.TestCase):
+    """`kill-switch.sh`: same guardrails without Python, run against fake
+    `systemctl` / `rm` on PATH (the fake rm only ever deletes inside the
+    test directory)."""
+
+    SCRIPT = os.path.join(HERE, "kill-switch.sh")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="shadow-soak-ks-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        for d in ("rk-shadow/node-1/store", "rk-shadow/node-2/store", "keep", "escape"):
+            os.makedirs(os.path.join(self.home, d))
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.script = self.SCRIPT
+        self._exe("systemctl", f"""#!/bin/sh
+echo "systemctl $*" >> "{self.log}"
+case "$*" in
+  *list-units*)
+    printf '%s\\n' 'rk-shadow-node-1.service loaded active running voter' \\
+      'k3s.service loaded active running Lightweight Kubernetes' \\
+      'rk-shadow-mirror.service loaded failed failed mirror' \\
+      '● rk-shadow-soak-health.timer loaded active waiting timer' \\
+      'containerd.service loaded active running containerd'
+    exit 0 ;;
+  *is-active*)
+    for u in $STILL_ACTIVE; do case "$*" in *" $u") exit 0 ;; esac; done
+    exit 3 ;;
+esac
+exit 0
+""")
+        self._exe("rm", f"""#!/bin/sh
+echo "rm $*" >> "{self.log}"
+for a in "$@"; do last="$a"; done
+case "$last" in
+  "{self.tmp}"/*) exec /bin/rm "$@" ;;
+esac
+exit 0
+""")
+        self._exe("ssh", f"""#!/bin/sh
+echo "ssh $*" >> "{self.log}"
+exit 0
+""")
+
+    def _exe(self, name: str, body: str) -> None:
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as fh:
+            fh.write(body)
+        os.chmod(path, 0o755)
+
+    def run_ks(self, *args: str, **env_over: str) -> tuple[int, str, list[str]]:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "STILL_ACTIVE": ""}
+        env.update(env_over)
+        proc = subprocess.run(["bash", self.script, *args], capture_output=True, text=True, env=env, timeout=60)
+        calls = read(self.log).splitlines() if os.path.exists(self.log) else []
+        return proc.returncode, proc.stdout + proc.stderr, calls
+
+    def test_bash_syntax_and_static_guards(self) -> None:
+        for name in ("kill-switch.sh", "run.sh"):
+            proc = subprocess.run(["bash", "-n", os.path.join(HERE, name)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.access(self.SCRIPT, os.X_OK))
+        text = read(self.SCRIPT)
+        rm_lines = [ln.strip() for ln in text.splitlines() if re.match(r"\s*rm\s", ln)]
+        self.assertEqual(rm_lines, ['rm -rf --one-file-system -- "${target:?}"'])
+        self.assertIn('target="${root:?}/${n:?}"', text)
+        self.assertIn('root="${HOME:?}/rk-shadow"', text)
+        self.assertIn("unit_re='^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(service|timer)$'", text)
+        self.assertIn("((EUID == 0))", text)
+        code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+        for word in ("sudo", "k3s", "containerd", "iptables", "nft", "docker", "--system"):
+            self.assertFalse([ln for ln in code if re.search(rf"(^|[\s;&|(]){re.escape(word)}(\s|$)", ln)], word)
+
+    def test_stops_only_rk_shadow_units_and_keeps_data(self) -> None:
+        rc, out, calls = self.run_ks("node-1")
+        self.assertEqual(rc, 0, out)
+        stops = [c.split(" -- ")[1] for c in calls if c.startswith("systemctl --user stop")]
+        self.assertEqual(stops, ["rk-shadow-node-1.service", "rk-shadow-mirror.service", "rk-shadow-soak-health.timer"])
+        self.assertFalse([c for c in calls if "k3s" in c or "containerd" in c], calls)
+        self.assertTrue(all("--user" in c for c in calls if c.startswith("systemctl")))
+        self.assertFalse([c for c in calls if c.startswith("rm ")])
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "rk-shadow", "node-1", "store")))
+
+    def test_purge_deletes_only_named_node_dirs(self) -> None:
+        rc, out, calls = self.run_ks("--purge-data", "node-1")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "rk-shadow", "node-1")))
+        for keep in ("rk-shadow/node-2/store", "keep", "escape"):
+            self.assertTrue(os.path.isdir(os.path.join(self.home, keep)), keep)
+        self.assertEqual([c for c in calls if c.startswith("rm ")],
+                         [f"rm -rf --one-file-system -- {self.home}/rk-shadow/node-1"])
+
+    def test_purge_refusals(self) -> None:
+        cases = [((("--purge-data", "../escape"),), {}, 2), ((("--purge-data", "mirror"),), {}, 2),
+                 ((("--purge-data", "watchdog"),), {}, 2),
+                 ((("--purge-data", "node-1"),), {"HOME": "/"}, 2), ((("--purge-data", "node-1"),), {"HOME": ""}, 2),
+                 ((("--purge-data", "node-1"),), {"SUDO_UID": "1000"}, 2),
+                 ((("--purge-data", "node-1"),), {"STILL_ACTIVE": "rk-shadow-node-1.service"}, 1)]
+        for (args,), env_over, want in cases:
+            with self.subTest(args=args, env=env_over):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                rc, out, calls = self.run_ks(*args, **env_over)
+                self.assertEqual(rc, want, out)
+                self.assertFalse([c for c in calls if c.startswith("rm ")], calls)
+                self.assertTrue(os.path.isdir(os.path.join(self.home, "rk-shadow", "node-1", "store")))
+                self.assertTrue(os.path.isdir(os.path.join(self.home, "escape")))
+
+    def test_unit_still_active_after_stop_fails(self) -> None:
+        rc, out, calls = self.run_ks("node-1", STILL_ACTIVE="rk-shadow-mirror.service")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rk-shadow-mirror.service is STILL active", out)
+        self.assertIn("stopped rk-shadow-node-1.service", out)
+        self.assertFalse([c for c in calls if c.startswith("rm ")])
+
+    def test_purge_never_follows_a_symlink(self) -> None:
+        shutil.rmtree(os.path.join(self.home, "rk-shadow", "node-1"))
+        os.symlink(os.path.join(self.home, "keep"), os.path.join(self.home, "rk-shadow", "node-1"))
+        rc, out, calls = self.run_ks("--purge-data", "node-1")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(os.path.islink(os.path.join(self.home, "rk-shadow", "node-1")))
+        self.assertFalse([c for c in calls if c.startswith("rm ")])
+
+    def test_hosts_run_the_script_over_ssh_batch_mode(self) -> None:
+        rc, out, calls = self.run_ks("--host", "node-2.example.invalid", "--host", "node-3.example.invalid",
+                                     "--purge-data", "node-2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([c for c in calls if c.startswith("ssh ")],
+                         ["ssh -o BatchMode=yes -- node-2.example.invalid bash -s -- --purge-data node-2",
+                          "ssh -o BatchMode=yes -- node-3.example.invalid bash -s -- --purge-data node-2"])
+        self.assertFalse([c for c in calls if c.startswith(("systemctl", "rm "))], "nothing runs locally")
+        rc, _, _ = self.run_ks("--host", "-oProxyCommand=x")
+        self.assertEqual(rc, 2)
+
+
+class ContentionReportingTests(VoterHelpers, HealthHelpers):
+    """Guardrail 4: host load annotates a p95 breach; it never waives it."""
+
+    def test_p95_breach_on_loaded_host_is_annotated_and_still_fails(self) -> None:
+        self.prime()
+        self.tgt.commit_latency_ms = 400.0
+        self.load = (8.0, 6.0, 4.0)  # 2.0 per CPU on 4 CPUs
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertFalse(rec["healthy"])
+        self.assertIn("commit_p95", self.slos(rec))
+        self.assertEqual(rec["host"]["load_per_cpu"], 2.0)
+        warn = rec["contention_warning"]
+        self.assertEqual(warn["max_commit_p95_secs"], 0.25)
+        self.assertGreater(warn["commit_p95_secs"], 0.25)
+        self.assertIn("NOT waived", warn["detail"])
+
+    def test_p95_breach_on_idle_host_has_no_contention_excuse(self) -> None:
+        self.prime()
+        self.tgt.commit_latency_ms = 400.0
+        self.load = (1.0, 1.0, 1.0)  # 0.25 per CPU
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertIn("commit_p95", self.slos(rec))
+        self.assertNotIn("contention_warning", rec)
+
+    def test_loaded_host_within_slo_is_healthy_without_warning(self) -> None:
+        self.prime()
+        self.load = (16.0, 16.0, 16.0)
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertNotIn("contention_warning", rec)
+        self.assertEqual(rec["host"]["loadavg"], [16.0, 16.0, 16.0])
+        self.load = None
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertIn("error", rec["host"])
+
+    def test_report_surfaces_contention_and_never_counts_it(self) -> None:
+        recs = [synth_record(1_790_000_000.0 + i * 600, drift=(1 if i % 6 == 0 else None)) for i in range(-1, 20)]
+        bad = dict(recs[10], healthy=False, violations=[{"slo": "commit_p95", "detail": "p95 0.4s > 0.25s"}],
+                   contention_warning={"load_per_cpu": 2.0, "detail": "x"})
+        forged = dict(recs[15], contention_warning={"load_per_cpu": 3.0, "detail": "y"})
+        recs[10], recs[15] = bad, forged
+        with open(self.ledger, "wb") as fh:
+            for r in recs:
+                fh.write((json.dumps(r) + "\n").encode())
+        self.w.now = recs[-1]["ts"]
+        rc, out, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state])
+        rep = json.loads(out)
+        self.assertEqual(rep["contention"]["samples_with_warning"], 2)
+        self.assertEqual(rep["contention"]["commit_p95_violations"], 1)
+        self.assertEqual(rep["contention"]["latest_warning"]["load_per_cpu"], 3.0)
+        self.assertEqual(rep["evidence_rejections"].get("contention_warning"), 1)
+        self.assertEqual(rep["violation_counts"], {"commit_p95": 1})
+        self.assertLess(rep["current_healthy_streak_secs"], 5 * 600)
 
 
 if __name__ == "__main__":

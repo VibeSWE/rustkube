@@ -143,10 +143,63 @@ pub const APISERVER_DURATION_BUCKETS: BucketSpec<23> = BucketSpec::new_nanos(
     ],
 );
 
-/// Upstream Kubernetes 23-bucket etcd / storage request latency ladder (5 ms to 60 s).
+/// Storage commit latency ladder (24 buckets, 5 ms to 60 s): the upstream Kubernetes
+/// 23-bucket etcd ladder (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`)
+/// plus an **exact `0.25` s boundary** ([`ETCD_COMMIT_SLO_BUCKET_NANOS`]).
 ///
-/// Matches `staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`.
-pub const ETCD_DURATION_BUCKETS: BucketSpec<23> = APISERVER_DURATION_BUCKETS;
+/// The shadow-soak control-plane gate signs off "p95 commit <= 250 ms" by counting the
+/// commits in the `le="0.25"` bucket. Upstream jumps from `0.2` to `0.4`, where any
+/// interpolated p95 inside that bucket is a guess (94 commits at 100 ms + 6 at 390 ms
+/// interpolate to ~233 ms although the true p95 is 390 ms), so the bound must exist.
+pub const ETCD_DURATION_BUCKETS: BucketSpec<24> = BucketSpec::new_nanos(
+    [
+        5 * MS,
+        25 * MS,
+        50 * MS,
+        100 * MS,
+        200 * MS,
+        ETCD_COMMIT_SLO_BUCKET_NANOS,
+        400 * MS,
+        600 * MS,
+        800 * MS,
+        SEC,
+        1_250 * MS,
+        1_500 * MS,
+        2 * SEC,
+        3 * SEC,
+        4 * SEC,
+        5 * SEC,
+        6 * SEC,
+        8 * SEC,
+        10 * SEC,
+        15 * SEC,
+        20 * SEC,
+        30 * SEC,
+        45 * SEC,
+        60 * SEC,
+    ],
+    [
+        "0.005", "0.025", "0.05", "0.1", "0.2", "0.25", "0.4", "0.6", "0.8", "1", "1.25", "1.5",
+        "2", "3", "4", "5", "6", "8", "10", "15", "20", "30", "45", "60",
+    ],
+);
+
+/// The `250 ms` storage commit SLO boundary (`le="0.25"`) of [`ETCD_DURATION_BUCKETS`].
+pub const ETCD_COMMIT_SLO_BUCKET_NANOS: u64 = 250 * MS;
+
+const _: () = assert!(matches!(
+    ETCD_DURATION_BUCKETS.bounds,
+    [
+        _,
+        _,
+        _,
+        _,
+        200_000_000,
+        ETCD_COMMIT_SLO_BUCKET_NANOS,
+        400_000_000,
+        ..
+    ]
+));
 
 /// Upstream Kubernetes `ExponentialBuckets(0.001, 2, 15)` latency ladder (1 ms to 16.384 s).
 ///
@@ -1276,7 +1329,7 @@ impl ApiserverMetrics {
 #[derive(Debug)]
 pub struct EtcdMetrics {
     /// `etcd_request_duration_seconds{operation,group,resource}`.
-    pub request_duration_seconds: LabeledTable<Histogram64<23>, 3>,
+    pub request_duration_seconds: LabeledTable<Histogram64<24>, 3>,
     /// `apiserver_storage_objects{resource}`.
     pub object_counts: LabeledTable<Gauge, 1>,
     /// `apiserver_storage_db_total_size_in_bytes`.
@@ -2270,9 +2323,24 @@ mod tests {
     }
 
     #[test]
+    fn etcd_ladder_is_upstream_plus_exact_commit_slo_bound() {
+        let upstream: Vec<u64> = APISERVER_DURATION_BUCKETS.bounds.to_vec();
+        let mut expected = upstream;
+        expected.push(ETCD_COMMIT_SLO_BUCKET_NANOS);
+        expected.sort_unstable();
+        assert_eq!(ETCD_DURATION_BUCKETS.bounds.to_vec(), expected);
+        let pos = ETCD_DURATION_BUCKETS
+            .bounds
+            .iter()
+            .position(|&b| b == 250 * MS)
+            .expect("exact 250 ms bound");
+        assert_eq!(ETCD_DURATION_BUCKETS.le_labels.get(pos), Some(&"0.25"));
+    }
+
+    #[test]
     fn all_canonical_bucket_specs_match_le_labels_and_lengths() {
         assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
-        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 23);
+        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 24);
         assert_eq!(SCHEDULER_DURATION_BUCKETS.bounds.len(), 15);
         assert_eq!(PROMETHEUS_DEF_BUCKETS.bounds.len(), 11);
         assert_eq!(KUBELET_PLEG_RELIST_BUCKETS.bounds.len(), 11);

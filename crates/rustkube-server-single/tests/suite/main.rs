@@ -18161,6 +18161,10 @@ async fn storage_commit_histogram_is_served_on_metrics_for_real_writes() {
     );
     assert!(sum > 0.0, "_sum must carry the measured commit latency");
     assert!(buckets.len() > 1, "finite buckets and +Inf: {buckets:?}");
+    assert!(
+        buckets.iter().any(|b| b.0 == "0.25"),
+        "the shipped commit histogram must carry the exact le=\"0.25\" SLO bucket: {buckets:?}"
+    );
     assert_eq!(buckets.last().map(|b| b.0.as_str()), Some("+Inf"));
     assert_eq!(buckets.last().map(|b| b.1), Some(count_after));
     assert!(

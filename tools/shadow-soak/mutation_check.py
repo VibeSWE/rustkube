@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Mutation check for `shadow_soak.py`: each mutation disables one safety
-check or SLO rule; `test_unit.py` must fail ("KILLED") for every one of them.
+"""Mutation check for `shadow_soak.py` and `kill-switch.sh`: each mutation
+disables one safety check, SLO rule or co-resident voter guardrail;
+`test_unit.py` must fail ("KILLED") for every one of them.
 
 Run: ``python3 tools/shadow-soak/mutation_check.py`` (exit 0 = all killed).
 Each mutant runs in a private temporary copy; the checkout is never modified.
@@ -17,8 +18,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-#: (id, exact original snippet, replacement). Each snippet must occur once.
-MUTATIONS: list[tuple[str, str, str]] = [
+#: (id, exact original snippet, replacement[, file]). Each snippet must occur
+#: exactly once in its file (default ``shadow_soak.py``).
+MUTATIONS: list[tuple[str, ...]] = [
     ("kubectl-allowlist-open", 'raise SoakError(f"refusing non-read-only kubectl invocation {args!r}")', "return"),
     ("same-kubeconfig-allowed", 'if same_file and (src.context or "") == (tgt.context or ""):', "if False:"),
     ("same-endpoint-allowed", "if normalize_endpoint(s_url) == normalize_endpoint(t_url):", "if False:"),
@@ -362,10 +364,11 @@ MUTATIONS: list[tuple[str, str, str]] = [
      "    if False:\n        reasons.append(drift_detail)"),
     ("r4-4-latest-evidence-not-required", "    elif not qualified[-1]:", "    elif False:"),
     # -- R4 P1-5: target writes, p95 commit latency, 3-node PSS
-    ("r4-5-commit-p95-ignored", '        elif p95 > slo["max_commit_p95_secs"]:', "        elif False:"),
+    ("r4-5-commit-p95-ignored", "            elif not p95_within_slo(commits, within):", "            elif False:"),
     ("r4-5-idle-window-ok", '        elif commits <= 0:\n            violate("commit_p95_unmeasured"',
      '        elif False:\n            violate("commit_p95_unmeasured"'),
-    ("r4-5-unbounded-p95-ok", "        elif p95 is None:\n", "        elif False:\n"),
+    ("r4-5-slo-bucket-missing-ok", '            if within is None:\n                violate("commit_slo_bucket_missing"',
+     '            if False:\n                violate("commit_slo_bucket_missing"'),
     ("r4-5-histogram-missing-ok", '                violate("commit_latency_unmonitored", herr)', "                pass"),
     ("r4-5-write-stall-ignored", '    if derived["target_write_stall_secs"] > slo["max_target_write_stall_secs"]:', "    if False:"),
     ("r4-5-source-progress-is-write-progress",
@@ -382,7 +385,8 @@ MUTATIONS: list[tuple[str, str, str]] = [
     # -- R4 P1-6: an unmeasured zero WAL is refused
     ("r4-6-health-zero-wal-dir-ok", "            elif wal_bytes <= 0 or not has_wal_bytes(ns.target_wal_dir):",
      "            elif False:"),
-    ("r4-6-preflight-zero-wal-dir-ok", "            elif size <= 0:\n", "            elif False:\n"),
+    ("r4-6-preflight-zero-wal-dir-ok", "            elif size <= 0 or not has_wal_bytes(ns.target_wal_dir):\n",
+     "            elif False:\n"),
     # -- R4 P1-7: stop first, signal-shielded, forensic failures recorded
     ("r4-7-signals-not-deferred", '    if not hasattr(signal, "pthread_sigmask"):\n        yield',
      "    if True:\n        yield"),
@@ -481,6 +485,275 @@ MUTATIONS: list[tuple[str, str, str]] = [
      '                               json.dumps(report, indent=2, sort_keys=True) + "\\n", exclusive=True, mode=0o600)',
      '                _write_excl(os.path.join(fdir, "rollback-report.json"),\n'
      '                            (json.dumps(report, indent=2, sort_keys=True) + "\\n").encode())'),
+    # == 2026-12-06: 72 h soak + 3 co-resident user-mode voters next to K3s ==
+    # -- 72 h default and graph floor
+    ("v-default-30-days", '    "soak_target_days": 3.0,  # 72 h', '    "soak_target_days": 30.0,  # 72 h'),
+    ("v-floor-ignored", "        if floor is not None and slo[key] < floor:", "        if False:"),
+    # -- Guardrail 2: K3s port blocklist, distinct ports, live ss + bind probes
+    ("v-forbidden-port-allowed", "    if port in K3S_FORBIDDEN_PORTS:\n        return f\"{name} {port} is a K3s",
+     "    if False:\n        return f\"{name} {port} is a K3s"),
+    ("v-forbidden-port-set-shrunk", "(6443, 2379, 2380, 10250, 10259, 10257, 8472, 51820, 51821)",
+     "(6443, 2379, 2380, 10250, 10259, 10257, 8472, 51820)"),
+    ("v-unprivileged-range-ignored", "    if not 1024 <= port <= 65535:", "    if False:"),
+    ("v-ports-not-distinct", "    if len(set(ports.values())) != len(ports):", "    if False:"),
+    ("v-default-api-port-colliding", "DEFAULT_VOTER_API_PORT = 26543", "DEFAULT_VOTER_API_PORT = 16443"),
+    ("v-default-status-port-legacy", "DEFAULT_STATUS_PORT = 27443", "DEFAULT_STATUS_PORT = 9474"),
+    ("v-status-port-k3s-ok-gate", 'checks.append(Check("status_port_not_k3s", not sproblem,',
+     'checks.append(Check("status_port_not_k3s", True,'),
+    ("v-status-port-k3s-ok-render", "    if render_port_problem:\n        raise SoakError(render_port_problem)",
+     "    if False:\n        raise SoakError(render_port_problem)"),
+    ("v-ss-conflict-ignored", "    if busy:\n        return Check(name, False, f\"port(s) already bound",
+     "    if False:\n        return Check(name, False, f\"port(s) already bound"),
+    ("v-ss-rc-ignored", "    if rc != 0:\n        return Check(name, False, f\"`ss -ltnu` exited",
+     "    if False:\n        return Check(name, False, f\"`ss -ltnu` exited"),
+    ("v-ss-header-optional", '    if not lines or lines[0].split()[:1] != ["Netid"]:', "    if not lines:"),
+    ("v-ss-bad-row-skipped", '            return None, f"unparseable `ss -ltnu` row {line[:160]!r}"', "            continue"),
+    ("v-ss-udp-ignored", 'if len(cols) < 6 or cols[0] not in ("tcp", "udp"):', 'if len(cols) < 6 or cols[0] != "tcp":'),
+    ("v-ss-not-on-every-host", "        checks.append(check_ports_free_ss(env, node, plan.ports))",
+     "        if node.local:\n            checks.append(check_ports_free_ss(env, node, plan.ports))"),
+    ("v-bind-probe-skipped", "        if node.local:\n            checks.append(check_ports_bindable",
+     "        if False:\n            checks.append(check_ports_bindable"),
+    ("v-bind-probe-ignored", 'return Check(f"{node.name}:ports_bindable", not busy,',
+     'return Check(f"{node.name}:ports_bindable", True,'),
+    ("v-default-bindable-lax", "                sock.bind((host, port))\n            except OSError as exc:\n                return False,",
+     "                sock.bind((host, port))\n            except OSError as exc:\n                return True,"),
+    ("v-coresident-status-port-unprobed", "    checks.append(check_ports_free_ss(env, here, status))\n", ""),
+    # -- Guardrails 1+2: exact capped user unit, --disable-agent, never root/sudo/K3s
+    ("v-disable-agent-optional", "    if VOTER_DISABLE_AGENT_FLAG not in server[1:]:", "    if False:"),
+    ("v-disable-agent-dropped", "VOTER_DISABLE_AGENT_FLAG, \"--no-metrics\",\n", "\"--no-metrics\",\n"),
+    ("v-system-scope-ok", '    if head[:2] != ["systemd-run", "--user"]:', '    if head[:1] != ["systemd-run"]:'),
+    ("v-launch-system-scope", '["systemd-run", "--user", f"--unit={node.unit}"', '["systemd-run", f"--unit={node.unit}"'),
+    ("v-identity-options-ok", '    if any(a in ("--system", "-M", "--machine",', '    if False and any(a in ("--system", "-M", "--machine",'),
+    ("v-cgroup-props-unchecked", '    if len(props) != 2 or props.count(f"MemoryMax={VOTER_MEMORY_MAX}") != 1',
+     '    if False and len(props) != 2 or False and props.count(f"MemoryMax={VOTER_MEMORY_MAX}") != 1'),
+    ("v-cpu-quota-lowered", 'VOTER_CPU_QUOTA = "200%"', 'VOTER_CPU_QUOTA = "100%"'),
+    ("v-memory-max-lowered", 'VOTER_MEMORY_MAX = "2G"', 'VOTER_MEMORY_MAX = "1G"'),
+    ("v-nice-prefix-unchecked", "    if tuple(tail[:len(VOTER_NICE_PREFIX)]) != VOTER_NICE_PREFIX:", "    if False:"),
+    ("v-unit-name-unchecked", 'if len(units) != 1 or not VOTER_UNIT_NAME.match(units[0].split("=", 1)[1]):',
+     "if len(units) != 1:"),
+    ("v-server-bin-unchecked", "    if not server or not os.path.isabs(server[0]) or os.path.basename(server[0]) not in",
+     "    if False and os.path.basename(server[0]) not in"),
+    ("v-forbidden-server-flags-ok", "    if bad_flags:\n        problems.append", "    if False:\n        problems.append"),
+    ("v-forbidden-tokens-ignored", "                hits.append(arg)\n                break", "                break"),
+    ("v-k3s-port-arg-ok", '            problems.append(f"argument {a!r} names K3s port {p}")', "            pass"),
+    ("v-exec-prefix-any", 'if prefix[0] != "ssh" or len(prefix) < 2', 'if False and prefix[0] != "ssh" or len(prefix) < 2'),
+    ("v-extra-args-reserved-ok", "        if flag in reserved:", "        if False:"),
+    ("v-config-launch-unvalidated", "        problems = voter_argv_problems(voter_launch_argv(plan, node))\n        if problems:\n            raise",
+     "        problems = []\n        if problems:\n            raise"),
+    ("v-reserved-node-names-ok", "                or name.startswith(VOTER_RESERVED_NODE_PREFIXES) or", "                or"),
+    ("v-placeholders-ok", '        raise SoakError(f"voters section still contains {PLACEHOLDER_MARK}")', "        pass"),
+    ("v-same-host-twice-ok", "    if len({n.exec_prefix for n in nodes}) != len(nodes):", "    if False:"),
+    ("v-root-allowed-local", "        ok = euid != 0 and not sudo\n", "        ok = not sudo\n"),
+    ("v-sudo-allowed-local", "        ok = euid != 0 and not sudo\n", "        ok = euid != 0\n"),
+    ("v-root-allowed-remote", "    ok = int(uid) != 0", "    ok = True"),
+    ("v-unit-active-ok", '    ok = state == "inactive"', "    ok = True"),
+    ("v-server-help-ignored", "    return Check(name, not missing,", "    return Check(name, True,"),
+    ("v-remote-unquoted", "[*node.exec_prefix, shlex.join(argv)]", "[*node.exec_prefix, *argv]"),
+    ("v-deploy-without-preflight", '    if ok and not _strict_bool(ns, "dry_run"):', '    if not _strict_bool(ns, "dry_run"):'),
+    ("v-deploy-dry-run-launches", '    if ok and not _strict_bool(ns, "dry_run"):', "    if ok:"),
+    ("v-coresident-not-wired", "        checks += coresident_mirror_checks(ns, env)", "        pass"),
+    ("v-coresident-user-scope-ignored",
+     'Check("coresident_user_scope", getattr(ns, "systemd_scope", "system") == "user",',
+     'Check("coresident_user_scope", True,'),
+    ("v-coresident-root-ok", 'checks.append(Check("coresident_non_root", euid != 0 and not sudo,',
+     'checks.append(Check("coresident_non_root", True,'),
+    # -- Guardrail 2: data dirs strictly under $HOME/rk-shadow/
+    ("v-data-dir-outside-home", '    if not path.startswith(root + "/"):\n        return f"voter data dir {path!r} is outside',
+     '    if False:\n        return f"voter data dir {path!r} is outside'),
+    ("v-data-dir-root-itself", '    if not path.startswith(root + "/"):\n        return f"voter data dir {path!r} is outside',
+     '    if not path.startswith(root):\n        return f"voter data dir {path!r} is outside'),
+    ("v-data-dir-unnormalized-ok", " or not os.path.isabs(path) or posixpath.normpath(path) != path:",
+     " or not os.path.isabs(path):"),
+    ("v-home-forbidden-prefix-ignored", '            return f"home {home!r} is under the forbidden system/K3s root {root}"',
+     "            pass"),
+    ("v-home-slash-ok", 'or posixpath.normpath(home) != home or home == "/":', "or posixpath.normpath(home) != home:"),
+    ("v-symlink-escape-allowed", '    if root == "/" or not real.startswith(root + "/"):', "    if False:"),
+    ("v-local-home-unchecked", "        ok = live == os.path.realpath(node.home)", "        ok = True"),
+    ("v-remote-home-unchecked", "    ok = live == node.home\n", "    ok = True\n"),
+    # -- Guardrail 3: K3s etcd snapshot <= 6 h on EVERY server, fail closed
+    ("v-snapshot-max-age-7h", "K3S_SNAPSHOT_MAX_AGE_SECS = 6 * 3600", "K3S_SNAPSHOT_MAX_AGE_SECS = 7 * 3600"),
+    ("v-snapshot-age-ignored", "    if age > max_age:", "    if age > max_age * 2:"),
+    ("v-snapshot-age-off-by-one", "    if age > max_age:", "    if age >= max_age:"),
+    ("v-snapshot-max-age-loosenable", "not 0 < max_age <= K3S_SNAPSHOT_MAX_AGE_SECS:", "not 0 < max_age:"),
+    ("v-snapshot-future-ok", "    if future_dated:\n", "    if False:\n"),
+    ("v-snapshot-empty-size-ok", '\n              and isinstance(e["size"], int) and e["size"] > 0]', "]"),
+    ("v-snapshot-not-ready-ok", 'usable = [e for e in cands if e["created"] is not None and e["ready"]',
+     'usable = [e for e in cands if e["created"] is not None'),
+    ("v-snapshot-crd-not-ready-ok", 'ready = status.get("readyToUse") is True and not status.get("error")',
+     "ready = True"),
+    ("v-snapshot-prefix-ignored", 'if isinstance(e.get("name"), str) and e["name"].startswith(prefix)]',
+     'if isinstance(e.get("name"), str)]'),
+    ("v-snapshot-node-filter-ignored", "        if node_name is not None and node != node_name:", "        if False:"),
+    ("v-snapshot-zoneless-ok", "    if dt.tzinfo is None:\n        return None", "    if False:\n        return None"),
+    ("v-snapshot-newest-not-max", 'newest = max(usable, key=lambda e: e["created"])',
+     'newest = min(usable, key=lambda e: e["created"])'),
+    ("v-snapshot-missing-ok", 'checks.append(Check(name, False, f"{err} (fail closed)"))',
+     'checks.append(Check(name, True, f"{err} (fail closed)"))'),
+    ("v-snapshot-dir-follows-symlinks", "                st = de.stat(follow_symlinks=False)",
+     "                st = de.stat(follow_symlinks=True)"),
+    ("v-voter-snapshots-skipped", "    checks += check_k3s_snapshots(env, ns, plan, skew)", "    pass"),
+    ("v-coresident-snapshots-skipped",
+     '    checks += check_k3s_snapshots(env, ns, plan, float(slo["max_clock_skew_secs"]))\n    return checks',
+     "    return checks"),
+    ("v-snapshot-cmd-privileged-ok",
+     '            return f"k3s_snapshot argv carries forbidden (privileged / K3s / kubectl) words: {bad}"', "            pass"),
+    # -- Guardrail 3: kill switch (Python)
+    ("v-kill-switch-any-unit", "    if not KILL_SWITCH_UNIT.match(unit):\n        raise SoakError(f\"refusing to touch unit",
+     "    if False:\n        raise SoakError(f\"refusing to touch unit"),
+    ("v-kill-switch-units-unchecked", "    bad = [u for u in units if not KILL_SWITCH_UNIT.match(u)]", "    bad = []"),
+    ("v-kill-switch-regex-wide",
+     'KILL_SWITCH_UNIT = re.compile(r"^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(?:service|timer)$")',
+     'KILL_SWITCH_UNIT = re.compile(r"^[A-Za-z0-9./_-]+$")'),
+    ("v-kill-switch-root-ok", '    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):\n'
+     '        raise SoakError("kill-switch refuses root', '    if False:\n        raise SoakError("kill-switch refuses root'),
+    ("v-kill-switch-any-verb", '    if verb not in ("stop", "reset-failed", "is-active"):', "    if False:"),
+    ("v-kill-switch-skips-voter", '    units = [f"{node.unit}.service", mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]',
+     "    units = [mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]"),
+    ("v-kill-switch-skips-mirror", '    units = [f"{node.unit}.service", mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]',
+     '    units = [f"{node.unit}.service", *HEALTH_UNITS, *WATCHDOG_UNITS]'),
+    ("v-kill-switch-active-ok", '            stopped = state in ("inactive", "failed", "unknown")', "            stopped = True"),
+    ("v-purge-without-flag", "        if not purge:\n            continue", "        if False:\n            continue"),
+    ("v-purge-while-active", "        if not node_ok:\n", "        if False:\n"),
+    ("v-purge-home-unchecked", "        live = check_node_home(env, node)\n        if not live.ok:",
+     "        live = check_node_home(env, node)\n        if False:"),
+    ("v-purge-path-unchecked", "    if problem:\n        raise SoakError(f\"refusing to purge", "    if False:\n        raise SoakError(f\"refusing to purge"),
+    ("v-purge-config-key", '    if "purge_data" in cfg:', "    if False:"),
+    # -- Guardrail 4: contention annotated, never waived
+    ("v-contention-waives", '    if warning is not None:\n        rec["contention_warning"] = warning\n',
+     '    if warning is not None:\n        rec["contention_warning"] = warning\n'
+     '        violations[:] = [v for v in violations if v["slo"] != "commit_p95"]\n'),
+    ("v-contention-not-annotated", '    if warning is not None:\n        rec["contention_warning"] = warning\n',
+     '    if False:\n        rec["contention_warning"] = warning\n'),
+    ("v-contention-any-load", "    if not is_finite_number(lpc) or lpc < CONTENTION_LOAD_PER_CPU:", "    if not is_finite_number(lpc):"),
+    ("v-contention-without-breach", '    if not any(v.get("slo") == "commit_p95" for v in violations):\n        return None',
+     "    if False:\n        return None"),
+    ("v-contention-report-counts-healthy", '    if rec.get("contention_warning") is not None:\n        # Guardrail 4',
+     "    if False:\n        # Guardrail 4"),
+    ("v-contention-report-hidden",
+     '"samples_with_warning": sum(1 for r in recs if r.get("contention_warning") is not None),',
+     '"samples_with_warning": 0,'),
+    # -- kill-switch.sh (same guardrails without Python)
+    ("sh-unit-regex-wide", "unit_re='^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(service|timer)$'", "unit_re='.*'", "kill-switch.sh"),
+    ("sh-root-check-removed", "if ((EUID == 0)) || [[ -n ${SUDO_UID:-} || -n ${SUDO_USER:-} ]]; then", "if false; then",
+     "kill-switch.sh"),
+    ("sh-home-check-removed", '  [[ ${HOME:-} == /* && ${HOME} != / ]] || die', "  true || die", "kill-switch.sh"),
+    ("sh-rm-guard-removed", 'rm -rf --one-file-system -- "${target:?}"', 'rm -rf --one-file-system -- "${target}"',
+     "kill-switch.sh"),
+    ("sh-target-guard-removed", 'target="${root:?}/${n:?}"', 'target="${root}/${n}"', "kill-switch.sh"),
+    ("sh-purge-without-flag", "if ((purge)); then\n  [[", "if true; then\n  [[", "kill-switch.sh"),
+    ("sh-purge-active-ok", '    if systemctl --user is-active --quiet -- "rk-shadow-${n}.service"; then',
+     "    if false; then", "kill-switch.sh"),
+    ("sh-symlink-ok", "    if [[ -L $target ]]; then", "    if false; then", "kill-switch.sh"),
+    ("sh-node-name-unchecked", '[[ $1 =~ $node_re && $1 != mirror* && $1 != soak* && $1 != watchdog* ]] || die', "true || die",
+     "kill-switch.sh"),
+    ("sh-host-option-injection", '[[ $2 != -* && -n $2 ]] || die', "true || die", "kill-switch.sh"),
+    ("sh-still-active-ok", '    echo "kill-switch: ${u} is STILL active" >&2\n    rc=1',
+     '    echo "kill-switch: ${u} is STILL active" >&2', "kill-switch.sh"),
+    # -- R6 P1-1: exact le="0.25" bucket + exact-count (>= 95 %) commit SLO sign-off
+    ("r6-1-slo-rule-90pct", "return total > 0 and 0 <= within <= total and 20 * (total - within) <= total",
+     "return total > 0 and 0 <= within <= total and 10 * (total - within) <= total"),
+    ("r6-1-wider-bucket-counts", 'if b != "+Inf" and float(b) == float(slo_secs):',
+     'if b != "+Inf" and float(b) >= float(slo_secs):'),
+    ("r6-1-raw-count-skipped", "        if within is None or not p95_within_slo(commits, within):",
+     "        if within is None:"),
+    ("r6-1-raw-bucket-missing-ok", "        if within is None or not p95_within_slo(commits, within):",
+     "        if within is not None and not p95_within_slo(commits, within):"),
+    # -- R6 P1-2: only a non-empty regular canonical seg-NNNN.wal proves a WAL
+    ("r6-2-any-name-is-segment", "        if wal_segment_slot(ent.name) is None:\n            continue",
+     "        if False:\n            continue"),
+    ("r6-2-noncanonical-padding-ok", 'if slot > U32_MAX or f"{slot:04d}" != digits:', "if slot > U32_MAX:"),
+    ("r6-2-u32-unbounded", 'if slot > U32_MAX or f"{slot:04d}" != digits:', 'if f"{slot:04d}" != digits:'),
+    ("r6-2-segment-symlink-followed", "            st = os.lstat(os.path.join(path, ent.name))",
+     "            st = os.stat(os.path.join(path, ent.name))"),
+    ("r6-2-empty-segment-ok", "        if stat.S_ISREG(st.st_mode) and st.st_size > 0:\n            return True\n    return False",
+     "        if stat.S_ISREG(st.st_mode) and st.st_size >= 0:\n            return True\n    return False"),
+    ("r6-2-preflight-segment-unchecked", "            elif size <= 0 or not has_wal_bytes(ns.target_wal_dir):",
+     "            elif size <= 0:"),
+    ("r6-2-rollback-copy-unchecked", "if copied is None or copied <= 0 or not has_wal_bytes(wal_copy):",
+     "if copied is None or copied <= 0:"),
+    # -- R6 P1-3: no redirect is ever followed (any 3xx fails closed)
+    ("r6-3-redirects-followed",
+     "_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())",
+     "_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPRedirectHandler())"),
+    ("r6-3-redirect-request-follows", "        return None\n\n\n# Every voter",
+     "        return super().redirect_request(req, fp, code, msg, headers, newurl)\n\n\n# Every voter"),
+    ("r6-3-3xx-not-refused", "        if 300 <= exc.code < 400:", "        if False:"),
+    # -- R6 P1-4: one definitive, signal-deferred publication commit point
+    ("r6-4-late-signals-not-consumed", '    if not hasattr(signal, "sigtimedwait"):\n        return []\n    got',
+     '    if True:\n        return []\n    got'),
+    ("r6-4-report-late-signal-delivered", "        if ns.report_out:\n            late = consume_deferred_signals()",
+     "        if False:\n            late = consume_deferred_signals()"),
+    ("r6-4-rollback-late-signal-delivered", "        if published:\n            late = consume_deferred_signals()",
+     "        if False:\n            late = consume_deferred_signals()"),
+    ("r6-4-verdict-not-flushed", "        env.out(text)\n        env.flush_out()\n", "        env.out(text)\n"),
+    ("r6-4-flush-out-noop", "                stream.flush()\n            except (OSError, ValueError):\n                pass\n\n    def exec_replace",
+     "                pass\n            except (OSError, ValueError):\n                pass\n\n    def exec_replace"),
+    ("r6-4-fail-verdict-not-flushed",
+     '                env.log(f"error: report not published to {ns.report_out}: {exc}")\n                env.flush_out()',
+     '                env.log(f"error: report not published to {ns.report_out}: {exc}")'),
+    # -- per-voter cpu_quota: tighten-only within [100%, 200%]
+    ("v-cpu-quota-ceiling-open", "VOTER_CPU_QUOTA_MAX_PCT = 200", "VOTER_CPU_QUOTA_MAX_PCT = 400"),
+    ("v-cpu-quota-floor-open", "VOTER_CPU_QUOTA_MIN_PCT = 100", "VOTER_CPU_QUOTA_MIN_PCT = 1"),
+    ("v-cpu-quota-node-override-ignored", '        quota = raw.get("cpu_quota", default_quota)',
+     "        quota = default_quota"),
+    ("v-cpu-quota-section-default-ignored", '    default_quota = cfg.get("cpu_quota", VOTER_CPU_QUOTA)',
+     "    default_quota = VOTER_CPU_QUOTA"),
+    ("v-cpu-quota-launch-fixed", 'f"CPUQuota={node.cpu_quota}"', 'f"CPUQuota={VOTER_CPU_QUOTA}"'),
+    ("v-cpu-quota-validator-any", "            or cpu_quota_problem(cpu[0]) or any(", "            or any("),
+    # -- K3s-health kill-switch watchdog (30 s user timer per voter host)
+    ("wd-nrestarts-change-ignored", '    elif k3s["nrestarts"] != base:', "    elif False:"),
+    ("wd-nrestarts-unreadable-ok", '    elif k3s["nrestarts"] is None:\n        out.append({"trigger": "k3s_nrestarts_unreadable",',
+     '    elif False:\n        out.append({"trigger": "k3s_nrestarts_unreadable",'),
+    ("wd-not-active-ignored", '    if not k3s["active"]:\n        out.append({"trigger": "k3s_not_active"',
+     '    if False:\n        out.append({"trigger": "k3s_not_active"'),
+    ("wd-active-means-not-failed", '"active": rc2 == 0 and state == "active"', '"active": state != "failed"'),
+    ("wd-load-ignored", "    elif lpc > WATCHDOG_LOAD_FACTOR:", "    elif False:"),
+    ("wd-load-factor-loosened", "WATCHDOG_LOAD_FACTOR = 1.5", "WATCHDOG_LOAD_FACTOR = 2.0"),
+    ("wd-load-at-limit-trips", "    elif lpc > WATCHDOG_LOAD_FACTOR:", "    elif lpc >= WATCHDOG_LOAD_FACTOR:"),
+    ("wd-baseline-missing-ok", "    if not (isinstance(base, int) and not isinstance(base, bool) and base >= 0):",
+     "    if False:"),
+    ("wd-trip-not-recorded", '        if tstatus == "missing":\n            now = env.now()\n            record =',
+     '        if False:\n            now = env.now()\n            record ='),
+    ("wd-record-aborts-on-signal", "exclusive=True, mode=0o600, abort_on_signal=False)\n            except FileExistsError:",
+     "exclusive=True, mode=0o600, abort_on_signal=True)\n            except FileExistsError:"),
+    ("wd-trip-not-deferred", '    with signals_deferred():\n        record_error = ""',
+     '    with contextlib.nullcontext():\n        record_error = ""'),
+    ("wd-late-signal-delivered", '        env.flush_out()\n        consume_deferred_signals()\n    env.log("K3S WATCHDOG',
+     '        env.flush_out()\n    env.log("K3S WATCHDOG'),
+    ("wd-existing-trip-ignored", "    tstatus, previous = _read_local_json(tripped_path)",
+     '    tstatus, previous = "missing", None'),
+    ("wd-stops-itself", "        if u not in units and u != WATCHDOG_UNITS[1] and KILL_SWITCH_UNIT.match(u):",
+     "        if u not in units and KILL_SWITCH_UNIT.match(u):"),
+    ("wd-only-listed-units", '    for u in [*extra, *listed, "rk-shadow-mirror.service", *HEALTH_UNITS, WATCHDOG_UNITS[0]]:',
+     "    for u in [*listed]:"),
+    ("wd-root-ok", '    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):\n        raise SoakError(f"{what}',
+     '    if False:\n        raise SoakError(f"{what}'),
+    ("wd-arm-over-trip", '    if tstatus != "missing":\n        result.update(ok=False, reason=f"kill switch already tripped',
+     '    if False:\n        result.update(ok=False, reason=f"kill switch already tripped'),
+    ("wd-arm-unhealthy-k3s", '    if not k3s["active"] or k3s["nrestarts"] is None:\n        result.update(ok=False, reason=f"refusing to arm',
+     '    if False:\n        result.update(ok=False, reason=f"refusing to arm'),
+    ("wd-arm-rebaselines", '        same = base.get("k3s_nrestarts") == k3s["nrestarts"] and',
+     "        same = True or"),
+    ("wd-health-trip-ignored", '    if wd["tripped"]:\n        violate("k3s_watchdog_tripped"',
+     '    if False:\n        violate("k3s_watchdog_tripped"'),
+    ("wd-health-unmonitored-ok", "    elif watchdog_problems(wd, True):\n        violate(", "    elif False:\n        violate("),
+    ("wd-stale-heartbeat-ok", "        fresh = age is not None and abs(age) <= WATCHDOG_STALE_SECS", "        fresh = True"),
+    ("wd-torn-trip-record-ok", '        if tstatus != "missing":\n            ev["tripped"].append(name)',
+     '        if tstatus == "ok":\n            ev["tripped"].append(name)'),
+    ("wd-sample-evidence-skipped", '    if watchdog_problems(rec.get("watchdog"), True):\n        p.append("k3s_watchdog")',
+     '    if False:\n        p.append("k3s_watchdog")'),
+    ("wd-ledger-trip-forgiven", "    if ledger_trips:\n        reasons.append(", "    if False:\n        reasons.append("),
+    ("wd-report-time-unchecked", "    for problem in watchdog_problems(watchdog, False):", "    for problem in []:"),
+    ("wd-kill-switch-skips-watchdog", "*HEALTH_UNITS, *WATCHDOG_UNITS]", "*HEALTH_UNITS]"),
+    ("wd-deploy-no-arm", "            rc, out, err = env.run(node_argv(node, watchdog_arm_argv(plan, node)), 60.0)",
+     '            rc, out, err = 0, "", ""'),
+    ("wd-deploy-no-timer", "            rc, out, err = env.run(node_argv(node, watchdog_timer_argv(plan, node)), 60.0)",
+     '            rc, out, err = 0, "", ""'),
+    ("wd-refused-arm-continues", '            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))\n            if rc != 0:\n                break',
+     '            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))'),
+    ("wd-reserved-name-ok", 'VOTER_RESERVED_NODE_PREFIXES = ("mirror", "soak", "watchdog")', 'VOTER_RESERVED_NODE_PREFIXES = ("mirror", "soak")'),
+    ("wd-harness-any-file", "    if basename is not None and posixpath.basename(path) != basename:", "    if False:"),
+    ("sh-watchdog-node-ok", "&& $1 != soak* && $1 != watchdog* ]]", "&& $1 != soak* ]]", "kill-switch.sh"),
 ]
 
 
@@ -494,14 +767,14 @@ def run_tests(workdir: str) -> tuple[int, str]:
     return proc.returncode, " ".join(lines)
 
 
-def make_copy(root: str, name: str, mutate: tuple[str, str] | None) -> str:
+def make_copy(root: str, name: str, mutate: tuple[str, ...] | None) -> str:
     dst = os.path.join(root, name)
     shutil.copytree(HERE, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     if mutate:
-        path = os.path.join(dst, "shadow_soak.py")
+        old, new, target = (*mutate, "shadow_soak.py")[:3]
+        path = os.path.join(dst, target)
         with open(path, encoding="utf-8") as fh:
             src = fh.read()
-        old, new = mutate
         count = src.count(old)
         if count != 1:
             raise SystemExit(f"mutation {name}: snippet occurs {count} times (must be exactly 1): {old!r}")
@@ -517,12 +790,17 @@ def main() -> int:
         if rc != 0:
             print("baseline must pass before mutants mean anything")
             return 1
-        dirs = {mid: make_copy(root, mid, (old, new)) for mid, old, new in MUTATIONS}
+        ids = [m[0] for m in MUTATIONS]
+        if len(set(ids)) != len(ids):
+            raise SystemExit("duplicate mutation ids")
+        dirs = {m[0]: make_copy(root, m[0], tuple(m[1:])) for m in MUTATIONS}
         survived = []
-        workers = max(2, min(8, os.cpu_count() or 2))
+        # At most 2 test suites at once by default (shared hosts also run K3s;
+        # run it capped: `run.sh mutation`); SHADOW_SOAK_MUT_WORKERS overrides.
+        workers = int(os.environ.get("SHADOW_SOAK_MUT_WORKERS", "0")) or 2
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {mid: pool.submit(run_tests, d) for mid, d in dirs.items()}
-            for mid, _old, _new in MUTATIONS:
+            for mid in ids:
                 rc, summary = futures[mid].result()
                 status = "KILLED" if rc != 0 else "SURVIVED"
                 if rc == 0:

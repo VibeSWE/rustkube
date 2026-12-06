@@ -36,12 +36,12 @@ pub use encode::{
 };
 pub use k8s::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, ApiserverMetrics, ContainerState,
-    DEFAULT_APISERVER_COMPONENT, DEFAULT_SCHEDULER_PROFILE, ETCD_DURATION_BUCKETS, EtcdMetrics,
-    EtcdOp, FlowControlRejectReason, HttpCode, KUBELET_PLEG_RELIST_BUCKETS,
-    KUBELET_POD_START_BUCKETS, KubeletMetrics, MetricsRegistry, PROMETHEUS_DEF_BUCKETS,
-    PROXY_DURATION_BUCKETS, PendingQueue, ProxyMetrics, RequestKind, RequestScope, RustKubeMetrics,
-    SCHEDULER_DURATION_BUCKETS, ScheduleResult, SchedulerMetrics, Subsystem,
-    WORKQUEUE_DURATION_BUCKETS, WorkqueueHandle, WorkqueueMetrics, names,
+    DEFAULT_APISERVER_COMPONENT, DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS,
+    ETCD_DURATION_BUCKETS, EtcdMetrics, EtcdOp, FlowControlRejectReason, HttpCode,
+    KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, KubeletMetrics, MetricsRegistry,
+    PROMETHEUS_DEF_BUCKETS, PROXY_DURATION_BUCKETS, PendingQueue, ProxyMetrics, RequestKind,
+    RequestScope, RustKubeMetrics, SCHEDULER_DURATION_BUCKETS, ScheduleResult, SchedulerMetrics,
+    Subsystem, WORKQUEUE_DURATION_BUCKETS, WorkqueueHandle, WorkqueueMetrics, names,
 };
 pub use labels::{
     EnumCounterTable, EnumGaugeTable, EnumHistogramTable, LabelEnum, LabeledTable, SeriesId,

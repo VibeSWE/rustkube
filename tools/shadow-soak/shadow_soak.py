@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""30-day K3s -> RustKube shadow soak harness for `rk-shadow-mirror`
-(build-graph node `dogfood-shadow-control-plane`).
+"""72-hour K3s -> RustKube shadow soak harness for `rk-shadow-mirror`
+(build-graph node `dogfood-shadow-control-plane`), with three co-resident
+unprivileged user-mode RustKube voters next to K3s (2026-12-06 decision:
+72 h live shadow soak - ``soak_target_days`` >= 3 is the floor - plus a
+fresh restorable K3s etcd snapshot gates cutover; no 30-day soak gate).
 
 This module IS the runbook (AGENTS.md forbids standalone `.md` reports): every
 operational step, SLO threshold, alert rule and rollback procedure is an
@@ -53,7 +56,9 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    the control-plane gate (target write progress = mirror write counters AND
    target ``etcd_request_duration_seconds`` write commits moving; per-window
    p95 commit latency <= ``max_commit_p95_secs`` <= 250 ms from a COHERENT
-   delta of two comparable histogram scrapes - no baseline, a reset or an
+   delta of two comparable histogram scrapes, signed off by an EXACT count
+   (>= 95 % of the window's commits in the ``le="0.25"`` bucket; no exact
+   bucket = refused, never interpolated) - no baseline, a reset or an
    impossible bucket delta fails closed; COMBINED PSS of the 3 voters
    <= 96 MiB via ``--control-plane-pss NODE=URL`` with 3 distinct canonical
    endpoints), stamps the SLO digest,
@@ -61,7 +66,7 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    a probe fails or crashes - and exits 1 on any violation (that exit status
    is the alert rule: wire it to ``OnFailure=`` or any pager).
 4. ``soak-report`` - folds the ledger into a sign-off JSON: uptime %, the
-   continuous healthy streak versus the 30-day target (reset whenever the
+   continuous healthy streak versus the 72-hour target (reset whenever the
    source or target identity changes), max drift / lag, error delta,
    restarts, RSS / WAL growth; samples dated beyond ``max_clock_skew_secs``
    in the future FAIL it, and only samples bound to complete identities
@@ -92,6 +97,57 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    ``resourceVersion`` over a quiet window), and only then preserves a
    forensic bundle (ledger, journal, target WAL copy, sha256 manifest) under
    ``<state-dir>/forensics/``.
+
+Co-resident voters (the three mini PCs that also run K3s; every host, path
+and port is a parameter of the config ``"voters"`` section - nothing about a
+real host lives in this file):
+
+6. ``voter-preflight`` - read-only guardrail gate (also folded into
+   ``preflight`` whenever the config has a ``"voters"`` section):
+   *Guardrail 1, never touch K3s*: zero ``sudo``/``doas``/``su``/``pkexec``/
+   ``run0``, zero ``k3s``/``containerd``/``ctr``/``crictl``/``iptables``/
+   ``nft``/``docker`` in any argv the harness builds or is configured with;
+   every host runs the voter as a non-root user (``euid != 0``, no ``sudo``
+   session); the voter argv carries ``--disable-agent`` (no kubelet, no
+   proxy). *Guardrail 2*: the launch command is exactly
+   ``systemd-run --user --unit=rk-shadow-<node> -p CPUQuota=<cpu_quota>
+   -p MemoryMax=2G -- nice -n 10 ionice -c2 -n7 <server> ... --disable-agent``
+   (``cpu_quota`` per voter, default and ceiling ``200%``, e.g. ``150%`` on a
+   4-core host, never below ``100%``; no other cgroup property throttles it),
+   data dirs strictly under ``$HOME/rk-shadow/``, and every API / Raft /
+   mirror-status port is outside the K3s blocklist
+   (:data:`K3S_FORBIDDEN_PORTS`) and proven free on EVERY host by a
+   read-only ``ss -ltnu`` (TCP and UDP, any address) plus, on the local host,
+   a live bind probe - an occupied port is refused, its owner never touched.
+   *Guardrail 3*: every configured K3s server reports a scheduled etcd
+   snapshot no older than 6 h (:data:`K3S_SNAPSHOT_MAX_AGE_SECS`; missing,
+   unreadable, empty, not-ready or future-dated beyond the clock-skew SLO
+   fails closed).
+7. ``voter-deploy`` - runs that gate and only then starts the three voters
+   (``mkdir -m 0700`` of the data dir, ``watchdog-arm`` on that host, then
+   the ``systemd-run --user`` line, then the host's K3s watchdog timer).
+8. ``kill-switch`` (and the dependency-free ``kill-switch.sh``) - ONE command
+   that stops and ``reset-failed``s every ``rk-shadow-<node>`` voter unit and
+   the ``rk-shadow-mirror`` user unit on every host (any other unit name is
+   refused), and deletes voter data dirs only with ``--purge-data`` (never
+   outside ``$HOME/rk-shadow/``). It is the blunt emergency stop; for a
+   forensic, zero-writer-proven stop of the mirror use ``rollback``.
+9. ``watchdog-arm`` / ``watchdog-tick`` - the K3s-health kill switch, one
+   per voter host as the ``rk-shadow-watchdog`` user timer (every 30 s, no
+   sudo, no system unit). ``watchdog-arm`` records the K3s ``NRestarts``
+   baseline at soak start; each tick, with read-only ``systemctl show k3s``
+   / ``systemctl is-active k3s`` and the 1-minute load average, trips when
+   NRestarts changed, K3s is not ``active`` or load > 1.5 x cores (any
+   unreadable value trips too): it FIRST durably records the reason in
+   ``~/rk-shadow/watchdog/TRIPPED.json``, THEN stops every ``rk-shadow-*``
+   user unit of the host. ``check-health`` marks a sample unhealthy unless all
+   3 watchdogs are armed, ticking and untripped, and ``soak-report`` FAILs on a
+   trip recorded in the ledger or present on any host at report time.
+
+*Guardrail 4, honest contention*: ``check-health`` annotates each sample
+with the host load average and, when the p95 commit latency exceeds
+``max_commit_p95_secs`` while the host is loaded, a ``contention_warning`` -
+the ``commit_p95`` violation itself is never waived.
 
 Safety invariants (enforced in code, covered by ``test_unit.py`` and by
 ``mutation_check.py``; none rely on ``assert`` so ``python -O`` keeps them):
@@ -147,7 +203,8 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 TOOL_NAME = "rk-shadow-soak"
 #: Kept out of `__doc__`, which `python -OO` strips.
-DESCRIPTION = "30-day K3s -> RustKube shadow soak harness for rk-shadow-mirror"
+DESCRIPTION = ("72-hour K3s -> RustKube shadow soak harness for rk-shadow-mirror "
+               "(3 co-resident user-mode voters next to K3s)")
 LEDGER_SCHEMA = "rk-shadow-soak.ledger/v1"
 REPORT_SCHEMA = "rk-shadow-soak.report/v1"
 ROLLBACK_SCHEMA = "rk-shadow-soak.rollback/v1"
@@ -330,12 +387,12 @@ MIB = 1024 ** 2
 #: three control-plane voters' RustKube servers (not a per-node limit).
 CONTROL_PLANE_PSS_CEILING_BYTES = 96 * MIB
 
-#: 30-day soak SLOs. Override per key with config `"slo": {...}` or
+#: 72-hour soak SLOs. Override per key with config `"slo": {...}` or
 #: `--slo key=value`. Every snapshot that violates one is UNHEALTHY and
 #: resets the continuous-healthy streak `soak-report` measures.
 DEFAULT_SLO: dict[str, Any] = {
     # sign-off
-    "soak_target_days": 30.0,
+    "soak_target_days": 3.0,  # 72 h (2026-12-06 decision); SLO_FLOORS forbids less
     "max_snapshot_gap_secs": 900.0,
     "drift_verify_max_interval_secs": 86400.0,
     # readiness / lag (mirror gauges)
@@ -387,6 +444,10 @@ REPORT_ONLY_SLO_KEYS = frozenset(("soak_target_days", "max_snapshot_gap_secs",
 #: "3-node PSS <= 96 MiB hard gate"): a CLI/config value above one is refused.
 SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25,
                                   "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES}
+#: The graph-enforced sign-off floor: the soak runs at least 72 h
+#: (``soak_target_days >= 3``); a CLI/config value below one is refused.
+SOAK_TARGET_FLOOR_DAYS = 3.0
+SLO_FLOORS: dict[str, float] = {"soak_target_days": SOAK_TARGET_FLOOR_DAYS}
 
 #: The control-plane gate is a 3-voter cluster: exactly this many
 #: `--control-plane-pss NAME=URL` sources, each serving one node's RustKube
@@ -426,6 +487,90 @@ SYSTEM_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/li
                     "/usr/lib/systemd/system", "/lib/systemd/system")
 
 # ---------------------------------------------------------------------------
+# Co-resident voter guardrails (2026-12-06: 3 user-mode voters next to K3s)
+# ---------------------------------------------------------------------------
+
+#: Ports owned by K3s and its CNI on the shared hosts: 6443 apiserver,
+#: 2379/2380 embedded etcd client/peer, 10250 kubelet, 10259 scheduler,
+#: 10257 controller-manager, 8472 flannel VXLAN, 51820/51821 flannel
+#: WireGuard (v4/v6). No voter API, Raft or mirror-status port may be one.
+K3S_FORBIDDEN_PORTS = frozenset((6443, 2379, 2380, 10250, 10259, 10257, 8472, 51820, 51821))
+#: Non-colliding defaults (16443 / 17001 were found in LISTEN on the hosts).
+DEFAULT_VOTER_API_PORT = 26543
+DEFAULT_VOTER_RAFT_PORT = 27101
+DEFAULT_STATUS_PORT = 27443
+DEFAULT_STATUS_ADDR = f"127.0.0.1:{DEFAULT_STATUS_PORT}"
+#: The default per-voter CPU cap (and the CEILING: a per-voter ``cpu_quota``
+#: may only tighten it, e.g. ``150%`` on a 4-core host, never below
+#: :data:`VOTER_CPU_QUOTA_MIN_PCT` - one full CPU - so an artificially starved
+#: voter never masquerades as a RustKube latency regression). No other cgroup
+#: property (CPUWeight, MemoryHigh, IOWeight, ...) may throttle a voter.
+VOTER_CPU_QUOTA = "200%"
+VOTER_CPU_QUOTA_MAX_PCT = 200
+VOTER_CPU_QUOTA_MIN_PCT = 100
+VOTER_MEMORY_MAX = "2G"
+#: `nice -n 10 ionice -c2 -n7`: K3s keeps CPU/IO priority on a contended host.
+VOTER_NICE_PREFIX = ("nice", "-n", "10", "ionice", "-c2", "-n7")
+VOTER_DISABLE_AGENT_FLAG = "--disable-agent"
+#: Harness-owned server flags: never taken from `extra_args`.
+VOTER_HARNESS_SERVER_FLAGS = (VOTER_DISABLE_AGENT_FLAG, "--no-metrics", "--data-dir")
+#: Server flags a co-resident voter must never carry (container runtime,
+#: agent enrolment, an unprobed metrics listener).
+VOTER_FORBIDDEN_SERVER_FLAGS = ("--spawn-runtime", "--enable-agent-join", "--bootstrap-token",
+                                "--bootstrap-token-file", "--metrics-bind-addr")
+VOTER_SERVER_BIN_NAMES = ("rustkube-server-single", "rustkube")
+#: `systemd-run --unit=` of a voter, and its node-name part.
+VOTER_UNIT_NAME = re.compile(r"^rk-shadow-[a-z0-9][a-z0-9.-]*$")
+VOTER_NODE_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
+#: Node names that would alias the mirror / health units.
+VOTER_RESERVED_NODE_PREFIXES = ("mirror", "soak", "watchdog")
+#: The ONLY units `kill-switch` ever stops / resets.
+KILL_SWITCH_UNIT = re.compile(r"^rk-shadow-[a-z0-9][a-z0-9.-]*\.(?:service|timer)$")
+HEALTH_UNITS = ("rk-shadow-soak-health.timer", "rk-shadow-soak-health.service")
+#: K3s-health kill-switch watchdog (one per voter host, user timer, every
+#: WATCHDOG_INTERVAL_SECS): stops every rk-shadow-* user unit and durably
+#: records why when K3s restarted / is not active / the host is overloaded.
+WATCHDOG_UNIT = "rk-shadow-watchdog"
+WATCHDOG_UNITS = (f"{WATCHDOG_UNIT}.timer", f"{WATCHDOG_UNIT}.service")
+WATCHDOG_INTERVAL_SECS = 30
+#: Trip when the 1-minute load average exceeds this many times the core count.
+WATCHDOG_LOAD_FACTOR = 1.5
+#: A heartbeat older than this (4 missed ticks) means the watchdog is not running.
+WATCHDOG_STALE_SECS = 120.0
+WATCHDOG_DIRNAME = "watchdog"
+WATCHDOG_SCHEMA = "rk-shadow-watchdog/v1"
+WATCHDOG_BASELINE = "baseline.json"
+WATCHDOG_HEARTBEAT = "heartbeat.json"
+WATCHDOG_TRIPPED = "TRIPPED.json"
+WATCHDOG_STOP_RESULT = "stop-result.json"
+#: The ONLY system-manager commands the harness ever runs, both READ-ONLY
+#: queries of the K3s unit (never start/stop/restart/reload/enable).
+K3S_NRESTARTS_ARGV = ("systemctl", "show", "k3s", "-p", "NRestarts", "--value")
+K3S_ACTIVE_ARGV = ("systemctl", "is-active", "k3s")
+WATCHDOG_DEFAULT_PYTHON = "/usr/bin/python3"
+#: Voter data lives strictly under `$HOME/<VOTER_DATA_ROOT>/`.
+VOTER_DATA_ROOT = "rk-shadow"
+#: Roots a voter home / data dir can never be under (K3s, system state).
+FORBIDDEN_DATA_PREFIXES = ("/etc", "/var/lib/rancher", "/var/lib/kubelet", "/var/lib/containerd",
+                           "/var/lib/docker", "/var/lib/cni", "/run", "/proc", "/sys", "/dev", "/boot",
+                           "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt/cni", "/root")
+#: Argv words that escalate privilege / touch K3s or the host network. None
+#: may appear in any argv the voter section builds or is configured with.
+PRIVILEGE_ESCALATION_TOKENS = frozenset(("sudo", "doas", "su", "pkexec", "run0", "setpriv", "machinectl"))
+K3S_TOUCH_TOKENS = frozenset(("k3s", "k3s-killall.sh", "k3s-uninstall.sh", "containerd", "ctr", "crictl",
+                              "iptables", "ip6tables", "iptables-legacy", "iptables-nft", "iptables-restore",
+                              "ip6tables-restore", "nft", "docker", "dockerd", "kubectl", "systemctl"))
+#: Guardrail 3: newest scheduled K3s etcd snapshot of EVERY server <= 6 h old.
+K3S_SNAPSHOT_MAX_AGE_SECS = 6 * 3600
+K3S_SNAPSHOT_PREFIX = "etcd-snapshot-"
+K3S_SNAPSHOT_API_PATH = "/apis/k3s.cattle.io/v1/etcdsnapshotfiles"
+VOTER_SNAPSHOT_KINDS = ("api", "dir", "json", "cmd")
+#: Guardrail 4: 1-min load average per CPU at/above which a p95 violation is
+#: annotated as host contention (annotation only - never a waiver).
+CONTENTION_LOAD_PER_CPU = 1.0
+VOTER_SCHEMA = "rk-shadow-soak.voters/v1"
+
+# ---------------------------------------------------------------------------
 # Errors and environment seam (everything external is injectable for tests).
 # ---------------------------------------------------------------------------
 
@@ -455,15 +600,36 @@ def _default_run(argv: list[str], timeout: float) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follow a 3xx: `redirect_request` declining makes urllib surface
+    the redirect itself as an `HTTPError`, which `_default_http_get` refuses."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+# Every voter / mirror / metrics GET goes through this opener: no redirect is
+# ever followed (3 voter PSS URLs redirected to ONE /smaps_rollup must never
+# read as 3 voters) and no proxy from the environment is consulted.
+_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
+
+
 def _default_http_get(url: str, timeout: float, accept: str = "") -> tuple[Optional[int], str]:
-    """Plain GET; returns (status, body) or (None, error) when unreachable."""
+    """Plain non-redirecting GET; returns (status, body) or (None, error)
+    when unreachable. ANY 3xx is refused (fail closed): its status comes
+    back with a refusal body and is never followed."""
     req = urllib.request.Request(url, method="GET")
     if accept:
         req.add_header("Accept", accept)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+            if not 200 <= resp.status < 300:
+                return resp.status, f"refused non-2xx HTTP {resp.status} from {url}"
             return resp.status, resp.read(4 * MIB).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            return exc.code, f"refused HTTP {exc.code} redirect from {url} to {exc.headers.get('Location', '?')!r}"
         return exc.code, exc.read(4 * MIB).decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return None, str(exc)
@@ -475,6 +641,37 @@ def _default_tcp_open(host: str, port: int, timeout: float) -> bool:
             return True
     except OSError:
         return False
+
+
+def _default_port_bindable(port: int) -> tuple[bool, str]:
+    """Live probe: can THIS host bind ``port`` on the TCP and UDP wildcard
+    (IPv4, and IPv6 when the host has it)? Any failure is "occupied" (fail
+    closed). The probe sockets are closed immediately; nothing that already
+    owns the port is ever touched."""
+    for fam, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            try:
+                sock = socket.socket(fam, kind)
+            except OSError as exc:
+                if fam == socket.AF_INET6:
+                    break  # no IPv6 on this host: nothing can listen there
+                return False, f"cannot create probe socket: {exc}"
+            try:
+                if fam == socket.AF_INET6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind((host, port))
+            except OSError as exc:
+                return False, f"bind {'tcp' if kind == socket.SOCK_STREAM else 'udp'} [{host}]:{port}: {exc}"
+            finally:
+                sock.close()
+    return True, "bindable"
+
+
+def _default_loadavg() -> Optional[tuple[float, float, float]]:
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None
 
 
 @dataclasses.dataclass
@@ -493,11 +690,27 @@ class Env:
     #: systemd unit search path per scope ("system"/"user"); None = the
     #: standard systemd directories (see :func:`default_unit_dirs`).
     unit_dirs: Optional[Callable[[str], list[str]]] = None
+    #: co-resident voter guardrails (local host identity, ports, load)
+    geteuid: Callable[[], int] = os.geteuid
+    getenv: Callable[[str], Optional[str]] = os.environ.get
+    home: Callable[[], str] = lambda: os.path.expanduser("~")
+    port_bindable: Callable[[int], tuple[bool, str]] = _default_port_bindable
+    loadavg: Callable[[], Optional[tuple[float, float, float]]] = _default_loadavg
+    cpu_count: Callable[[], Optional[int]] = os.cpu_count
     stdout: Any = None
     stderr: Any = None
 
     def out(self, text: str) -> None:
         (self.stdout or sys.stdout).write(text)
+
+    def flush_out(self) -> None:
+        """Flush stdout/stderr NOW (a piped stdout is block-buffered: a
+        verdict still in the buffer is lost if a signal ends the process)."""
+        for stream in (self.stdout or sys.stdout, self.stderr or sys.stderr):
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
 
     def exec_replace(self, path: str, argv: list[str]) -> None:
         """`execv` after flushing buffered output (the journal must see the
@@ -1038,6 +1251,9 @@ def merge_slo(base: dict[str, Any], overrides: Optional[dict[str, Any]], kv: Ite
         ceiling = SLO_CEILINGS.get(key)
         if ceiling is not None and slo[key] > ceiling:
             raise SoakError(f"SLO {key!r}={slo[key]!r} exceeds the control-plane gate ceiling {ceiling!r}")
+        floor = SLO_FLOORS.get(key)
+        if floor is not None and slo[key] < floor:
+            raise SoakError(f"SLO {key!r}={slo[key]!r} is below the graph-enforced floor {floor!r} (72 h soak)")
     return slo
 
 
@@ -1203,7 +1419,8 @@ def _add_mirror_shape(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-concurrency", type=int, default=MIRROR_DEFAULT_MAX_CONCURRENCY)
     p.add_argument("--list-page-size", type=int, default=MIRROR_DEFAULT_LIST_PAGE_SIZE)
     p.add_argument("--reconcile-interval-secs", type=int, default=MIRROR_DEFAULT_RECONCILE_SECS)
-    p.add_argument("--status-addr", default="127.0.0.1:9474", help="mirror /healthz /readyz /metrics bind (loopback only)")
+    p.add_argument("--status-addr", default=DEFAULT_STATUS_ADDR,
+                   help="mirror /healthz /readyz /metrics bind (loopback only, never a K3s port)")
     p.add_argument("--exclusive-passive-target", action="store_true", default=False,
                    help="operator attestation forwarded as --exclusive-passive-target")
 
@@ -1224,6 +1441,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_state(pf)
     pf.add_argument("--run-as-user", default="rk-shadow")
     pf.add_argument("--target-metrics-path", default="/metrics")
+    pf.add_argument("--systemd-scope", choices=("system", "user"), default="system",
+                    help="co-resident mode (config `voters`) requires `user`")
 
     sv = sub.add_parser("start-verified",
                         help="(systemd ExecStart) re-verify clusters + credentials, then exec rk-shadow-mirror")
@@ -1271,6 +1490,8 @@ def build_parser() -> argparse.ArgumentParser:
     ch.add_argument("--verify-every-secs", type=non_negative_finite_float, default=3600.0,
                     help="skip drift verify when the ledger holds one newer than this")
     ch.add_argument("--http-timeout", type=non_negative_finite_float, default=10.0)
+    ch.add_argument("--watchdog-dir", action="append", default=[], metavar="DIR",
+                    help="a local K3s-watchdog state dir to verify (besides every voter of the config `voters`)")
     ch.add_argument("--control-plane-pss", action="append", default=[], metavar="NODE=URL",
                     help=f"one per control-plane node (exactly {CONTROL_PLANE_NODES}): http(s) URL serving that "
                          "node's RustKube server /proc/<pid>/smaps_rollup")
@@ -1280,6 +1501,8 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--state-dir", default=None)
     sr.add_argument("--ledger-out", default=None, help="ledger to read (default <state-dir>/soak-ledger.jsonl)")
     sr.add_argument("--report-out", default=None, help="also write the JSON report here")
+    sr.add_argument("--watchdog-dir", action="append", default=[], metavar="DIR",
+                    help="a local K3s-watchdog state dir to verify (besides every voter of the config `voters`)")
     sr.add_argument("--allow-stale", action="store_true", default=False,
                     help="sign off a ledger whose last sample is older than max_snapshot_gap_secs")
 
@@ -1290,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_state(rb)
     rb.add_argument("--mirror-unit", default="rk-shadow-mirror.service")
     rb.add_argument("--systemd-scope", choices=("system", "user"), default="system")
-    rb.add_argument("--status-addr", default="127.0.0.1:9474")
+    rb.add_argument("--status-addr", default=DEFAULT_STATUS_ADDR)
     rb.add_argument("--metrics-url", default=None)
     rb.add_argument("--readyz-url", default=None)
     rb.add_argument("--ledger-out", default=None)
@@ -1300,6 +1523,32 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--disable", action="store_true", default=False, help="also `systemctl disable` the unit")
     rb.add_argument("--dry-run", action="store_true", default=False, help="print the plan; change nothing")
     rb.add_argument("--skip-wal-copy", action="store_true", default=False)
+
+    def _add_voters(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", help="JSON config with a `voters` section (required)")
+        p.add_argument("--kubectl", default="kubectl", help="kubectl binary (read-only; `api` snapshot probe)")
+        p.add_argument("--slo", action="append", default=[], metavar="KEY=VALUE", help="override one SLO")
+        p.add_argument("--status-addr", default=DEFAULT_STATUS_ADDR, help="mirror status bind (port is probed too)")
+        p.add_argument("--source-kubeconfig", default=None, help="read-only K3s kubeconfig (`api` snapshot probe)")
+        p.add_argument("--source-context")
+
+    vp = sub.add_parser("voter-preflight", help="co-resident voter guardrails (read-only)")
+    _add_voters(vp)
+    vd = sub.add_parser("voter-deploy", help="voter-preflight, then start the 3 user-mode voters")
+    _add_voters(vd)
+    vd.add_argument("--dry-run", action="store_true", default=False, help="print the plan; start nothing")
+    ks = sub.add_parser("kill-switch", help="stop + reset every rk-shadow-* user unit on every voter host")
+    ks.add_argument("--config", help="JSON config with a `voters` section (required)")
+    ks.add_argument("--mirror-unit", default="rk-shadow-mirror.service")
+    ks.add_argument("--status-addr", default=DEFAULT_STATUS_ADDR)
+    ks.add_argument("--purge-data", action="store_true", default=False,
+                    help="also delete each voter data dir (only ever under $HOME/rk-shadow/)")
+    ks.add_argument("--dry-run", action="store_true", default=False, help="print the plan; change nothing")
+    wa = sub.add_parser("watchdog-arm", help="(per host, at soak start) record the K3s NRestarts baseline")
+    wa.add_argument("--home", default=None, help="this user's $HOME (state under <home>/rk-shadow/watchdog)")
+    wt = sub.add_parser("watchdog-tick", help="(per host, user timer every 30 s) K3s-health kill switch")
+    wt.add_argument("--home", default=None, help="this user's $HOME (state under <home>/rk-shadow/watchdog)")
+    wt.add_argument("--voter-unit", action="append", default=[], help="this host's voter unit (also stopped)")
     return parser
 
 
@@ -1364,6 +1613,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     slo_cfg = cfg.pop("slo", None)
     if slo_cfg is not None and not isinstance(slo_cfg, dict):
         raise SoakError("config key 'slo' must be a JSON object")
+    voters_cfg = cfg.pop("voters", None)
+    if voters_cfg is not None and not isinstance(voters_cfg, dict):
+        raise SoakError("config key 'voters' must be a JSON object")
+    if "purge_data" in cfg:
+        raise SoakError("--purge-data is a command-line decision only (never a config key)")
     dests = _all_dests(parser)
     known = set().union(*dests.values())
     unknown = sorted(set(cfg) - known)
@@ -1379,6 +1633,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             sp.set_defaults(**{k: v for k, v in cfg.items() if k in dests[argv[0]]})
     ns = parser.parse_args(argv)
     ns.slo_config = slo_cfg
+    ns.voters_config = voters_cfg
     return ns
 
 
@@ -1834,17 +2089,49 @@ def dir_size(path: str) -> tuple[Optional[int], str]:
     return total, ""
 
 
+WAL_SEGMENT_PREFIX = "seg-"  # rk-wal device::SEGMENT_PREFIX
+WAL_SEGMENT_SUFFIX = ".wal"  # rk-wal device::SEGMENT_SUFFIX
+U32_MAX = 2**32 - 1
+
+
+def wal_segment_slot(name: str) -> Optional[int]:
+    """Ring slot of a CANONICAL rk-wal segment entry name, else ``None``.
+
+    Mirrors `rk_wal::device::parse_segment_name`: ``seg-`` + >= 4 ASCII
+    digits + ``.wal``, the digits a u32 whose ``{:04}`` rendering is exactly
+    the digits (so ``seg-000001.wal``, ``seg-1.wal``, ``seg-0001.wal.tmp`` and
+    ``.rk-wal-probe-*`` are all NOT segments)."""
+    if not (name.startswith(WAL_SEGMENT_PREFIX) and name.endswith(WAL_SEGMENT_SUFFIX)):
+        return None
+    digits = name[len(WAL_SEGMENT_PREFIX):len(name) - len(WAL_SEGMENT_SUFFIX)]
+    if len(digits) < 4 or any(c not in "0123456789" for c in digits):
+        return None
+    slot = int(digits)
+    if slot > U32_MAX or f"{slot:04d}" != digits:
+        return None
+    return slot
+
+
 def has_wal_bytes(path: str) -> bool:
-    """True when `path` holds at least one non-empty REGULAR file (a symlink
-    or an empty segment is never WAL content)."""
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                st = os.lstat(os.path.join(root, name))
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-                return True
+    """True when `path` DIRECTLY holds at least one canonical rk-wal segment
+    (``seg-NNNN.wal``, see `wal_segment_slot`) that is a non-empty REGULAR
+    file (lstat: a symlink never counts). Probe files (``.rk-wal-probe-*``),
+    temp segments, junk and anything in a subdirectory never satisfy it - a
+    directory without a real ring segment is not a RustKube WAL."""
+    try:
+        with os.scandir(path) as it:
+            entries = list(it)
+    except OSError:
+        return False
+    for ent in entries:
+        if wal_segment_slot(ent.name) is None:
+            continue
+        try:
+            st = os.lstat(os.path.join(path, ent.name))
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            return True
     return False
 
 
@@ -1876,6 +2163,8 @@ def cluster_gate(ns: argparse.Namespace, env: Env) -> tuple[list[Check], Optiona
             checks.append(Check(f"{key}_file", True, "ok"))
     checks.append(Check("status_addr_loopback", is_loopback_hostport(ns.status_addr),
                         f"--status-addr {ns.status_addr} must be a loopback ip:port", fatal=True))
+    sproblem = port_problem("--status-addr port", hostport_port(ns.status_addr))
+    checks.append(Check("status_port_not_k3s", not sproblem, sproblem or "ok", fatal=True))
     if not all(c.ok for c in checks if c.name.endswith("_kubeconfig_file")) or bad:
         return checks, None
     src = ReadOnlyKubectl(env, ns.kubectl, ns.source_kubeconfig, ns.source_context)
@@ -1924,12 +2213,12 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
             size, serr = dir_size(ns.target_wal_dir)
             if size is None:
                 checks.append(Check("target_wal_size", False, serr))
-            elif size <= 0:
+            elif size <= 0 or not has_wal_bytes(ns.target_wal_dir):
                 # A running RustKube target always has WAL records (bootstrap
                 # namespaces): 0 bytes is a wrong/unpopulated dir, never "small".
                 checks.append(Check("target_wal_size", False,
-                                    f"{ns.target_wal_dir} holds 0 bytes: not a populated RustKube WAL "
-                                    "(unmeasured zero refused)"))
+                                    f"{ns.target_wal_dir} holds {size} bytes and no non-empty canonical "
+                                    "seg-NNNN.wal segment: not a populated RustKube WAL (refused)"))
             else:
                 checks.append(Check("target_wal_size", size <= slo["max_wal_bytes"],
                                     f"{size} bytes" + (f" (> max_wal_bytes {slo['max_wal_bytes']})"
@@ -1954,6 +2243,10 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
                 checks.append(Check("target_wal_size", False,
                                     f"no --target-wal-dir and target {metrics_path} lacks a populated (> 0, finite) "
                                     f"apiserver_storage_db_total_size_in_bytes (got {metric!r}); set --target-wal-dir"))
+    if ns.voters_config is not None:
+        # co-resident mode (3 voters next to K3s): user scope, non-root, free
+        # mirror status port, fresh K3s etcd snapshots on every server
+        checks += coresident_mirror_checks(ns, env)
     ok = all(c.ok for c in checks)
     pin_path = None
     if ok and ident is not None:
@@ -2078,6 +2371,9 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
         raise SoakError("source and target kubeconfig/context are identical; refusing")
     if not is_loopback_hostport(ns.status_addr):
         raise SoakError(f"--status-addr {ns.status_addr} must bind loopback")
+    render_port_problem = port_problem("--status-addr port", hostport_port(ns.status_addr))
+    if render_port_problem:
+        raise SoakError(render_port_problem)
     if not ns.run_as_user or ns.run_as_user in ("root", "0"):
         raise SoakError("refusing to render a unit running as root")
     if not re.match(r"^[a-z_][a-z0-9_-]*$", ns.run_as_user):
@@ -2239,6 +2535,28 @@ def deferred_signals_pending() -> list[int]:
     return sorted(int(s) for s in signal.sigpending() if s in DEFERRED_SIGNALS)
 
 
+def consume_deferred_signals() -> list[int]:
+    """Consume (``sigtimedwait``, zero timeout) every deferred termination
+    signal pending on this thread; returns their numbers.
+
+    Called ONLY inside :func:`signals_deferred` and only AFTER a publication's
+    commit point (``os.replace`` + directory ``fsync`` + verdict emitted and
+    flushed): the published verdict is final, so a SIGTERM that arrived after
+    the rename must not turn the run into a ``-15`` exit that contradicts the
+    file on disk - the command returns the verdict's exit code instead."""
+    if not hasattr(signal, "sigtimedwait"):
+        return []
+    got: list[int] = []
+    while True:
+        pending = deferred_signals_pending()
+        if not pending:
+            return got
+        info = signal.sigtimedwait(pending, 0)
+        if info is None:
+            return got
+        got.append(int(info.si_signo))
+
+
 def _retract_publication(path: str, parent: str) -> None:
     """Best effort after a failure AFTER the rename (e.g. directory `fsync`
     EIO): remove the just-published file so no verdict survives on disk
@@ -2264,7 +2582,8 @@ def _retract_publication(path: str, parent: str) -> None:
         pass
 
 
-def publish_atomic(path: str, content: str, exclusive: bool = False, mode: int = 0o644) -> None:
+def publish_atomic(path: str, content: str, exclusive: bool = False, mode: int = 0o644,
+                   abort_on_signal: bool = True) -> None:
     """THE publisher of every harness output file (soak report, rollback
     report, identity pin, rendered units).
 
@@ -2277,7 +2596,9 @@ def publish_atomic(path: str, content: str, exclusive: bool = False, mode: int =
     directory. Any failure unlinks the temp file; a failure after the rename
     retracts the destination (:func:`_retract_publication`). Every failure
     propagates as OSError - callers turn it into a non-zero exit and print
-    their stdout only after this returns (durable commit)."""
+    their stdout only after this returns (durable commit). With
+    ``abort_on_signal=False`` (the K3s watchdog's trip record) a pending
+    signal never abandons the write: the safety record always lands."""
     data = content.encode()
     parent = os.path.dirname(os.path.abspath(path))
     tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
@@ -2290,7 +2611,7 @@ def publish_atomic(path: str, content: str, exclusive: bool = False, mode: int =
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            pending = deferred_signals_pending()
+            pending = deferred_signals_pending() if abort_on_signal else []
             if pending:
                 raise PublishInterrupted(errno.EINTR, f"termination signal(s) {pending} pending: "
                                                       f"{path} not published")
@@ -2603,6 +2924,49 @@ def _valid_hist(h: Any) -> bool:
     return not hist_problem(h)
 
 
+def _commit_deltas(cur: Any, prev: Any) -> tuple[Optional[list[tuple[str, float]]], float, str]:
+    """``(rows, total, problem)``: the per-bucket window delta between two
+    coherent snapshots with identical layouts (see :func:`commit_window`)."""
+    cerr = hist_problem(cur)
+    if cerr:
+        return None, 0.0, f"current commit histogram incoherent: {cerr}"
+    perr = hist_problem(prev)
+    if perr:
+        return None, 0.0, f"no comparable baseline commit histogram ({perr}): first sample, probe gap or bad baseline"
+    if [b for b, _ in cur["buckets"]] != [b for b, _ in prev["buckets"]]:
+        return None, 0.0, "commit histogram bucket layout changed since the baseline"
+    deltas = [float(c) - float(p) for (_, c), (_, p) in zip(cur["buckets"], prev["buckets"])]
+    d_count = float(cur["count"]) - float(prev["count"])
+    if d_count < 0 or any(d < 0 for d in deltas):
+        return None, 0.0, "commit histogram reset (negative bucket or _count delta): target restarted?"
+    if any(b < a for a, b in zip(deltas, deltas[1:])):
+        return None, 0.0, f"impossible commit histogram delta (not cumulative): {deltas}"
+    if deltas[-1] != d_count:
+        return None, 0.0, f"impossible commit histogram delta: +Inf delta {deltas[-1]:g} != _count delta {d_count:g}"
+    return [(b, d) for (b, _), d in zip(cur["buckets"], deltas)], d_count, ""
+
+
+def commit_slo_count(cur: Any, prev: Any, slo_secs: float) -> tuple[Optional[int], str]:
+    """``(commits_within_slo, problem)``: the window's commits in the bucket
+    whose bound is EXACTLY ``slo_secs`` (``le="0.25"`` for the 250 ms gate).
+    No such bucket -> ``(None, reason)``: a p95 interpolated across a wider
+    bucket (e.g. ``0.2..0.4``) can never sign off (fail closed)."""
+    rows, _total, problem = _commit_deltas(cur, prev)
+    if rows is None:
+        return None, problem
+    for b, d in rows:
+        if b != "+Inf" and float(b) == float(slo_secs):
+            return int(d), ""
+    return None, (f"commit histogram has no exact le={slo_secs:g} bucket (bounds "
+                  f"{[b for b, _ in rows][:30]}): the p95 <= {slo_secs:g}s SLO cannot be counted exactly; refusing")
+
+
+def p95_within_slo(total: int, within: int) -> bool:
+    """At least 95 % of the window's commits are within the SLO bound, i.e.
+    at most 5 % exceed it (exact integer arithmetic, no interpolation)."""
+    return total > 0 and 0 <= within <= total and 20 * (total - within) <= total
+
+
 def commit_window(cur: Any, prev: Any) -> tuple[int, Optional[float], str]:
     """``(commits, p95_secs, problem)`` for the window between two scrapes.
 
@@ -2613,25 +2977,12 @@ def commit_window(cur: Any, prev: Any) -> tuple[int, Optional[float], str]:
     deltas (``0 <= d[i] <= d[i+1]``) and the ``+Inf`` delta EQUAL to the
     ``_count`` delta. p95 is `histogram_quantile`-style linear interpolation
     over that delta; ``None`` when the window has no commits or the p95 lies
-    in the ``+Inf`` bucket (unbounded)."""
-    cerr = hist_problem(cur)
-    if cerr:
-        return 0, None, f"current commit histogram incoherent: {cerr}"
-    perr = hist_problem(prev)
-    if perr:
-        return 0, None, f"no comparable baseline commit histogram ({perr}): first sample, probe gap or bad baseline"
-    if [b for b, _ in cur["buckets"]] != [b for b, _ in prev["buckets"]]:
-        return 0, None, "commit histogram bucket layout changed since the baseline"
-    deltas = [float(c) - float(p) for (_, c), (_, p) in zip(cur["buckets"], prev["buckets"])]
-    d_count = float(cur["count"]) - float(prev["count"])
-    if d_count < 0 or any(d < 0 for d in deltas):
-        return 0, None, "commit histogram reset (negative bucket or _count delta): target restarted?"
-    if any(b < a for a, b in zip(deltas, deltas[1:])):
-        return 0, None, f"impossible commit histogram delta (not cumulative): {deltas}"
-    if deltas[-1] != d_count:
-        return 0, None, f"impossible commit histogram delta: +Inf delta {deltas[-1]:g} != _count delta {d_count:g}"
-    rows = [(b, d) for (b, _), d in zip(cur["buckets"], deltas)]
-    total = d_count
+    in the ``+Inf`` bucket (unbounded). The interpolated p95 is an ESTIMATE
+    for the ledger only: sign-off counts commits in the exact SLO bucket
+    (:func:`commit_slo_count`, :func:`p95_within_slo`)."""
+    rows, total, problem = _commit_deltas(cur, prev)
+    if rows is None:
+        return 0, None, problem
     if total <= 0:
         return 0, None, ""
     rank = 0.95 * total
@@ -2929,7 +3280,8 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             elif wal_bytes <= 0 or not has_wal_bytes(ns.target_wal_dir):
                 # A live RustKube WAL is never empty: 0 is a wrong/unpopulated
                 # dir (unmeasured), not a small WAL.
-                rec["storage"]["wal_dir_error"] = f"{ns.target_wal_dir} holds 0 bytes (unpopulated, no WAL file)"
+                rec["storage"]["wal_dir_error"] = (f"{ns.target_wal_dir} holds {wal_bytes} bytes and no non-empty "
+                                                   "canonical seg-NNNN.wal segment (unpopulated)")
                 violate("wal_dir_empty", rec["storage"]["wal_dir_error"])
                 wal_bytes = None
             else:
@@ -3074,10 +3426,16 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             violate("commit_window_invalid", cproblem)
         elif commits <= 0:
             violate("commit_p95_unmeasured", "no target commits in this window: idle target")
-        elif p95 is None:
-            violate("commit_p95", "p95 commit latency unbounded (above the largest finite bucket)")
-        elif p95 > slo["max_commit_p95_secs"]:
-            violate("commit_p95", f"p95 commit latency {p95:.4f}s > {slo['max_commit_p95_secs']:g}s")
+        else:
+            # Sign-off is an exact COUNT in the SLO bucket, never interpolation.
+            within, werr = commit_slo_count(hist, prev_hist, slo["max_commit_p95_secs"])
+            derived["commit_within_slo"] = within
+            if within is None:
+                violate("commit_slo_bucket_missing", werr)
+            elif not p95_within_slo(commits, within):
+                est = f"{p95:.4f}s" if p95 is not None else "unbounded (+Inf bucket)"
+                violate("commit_p95", f"{commits - within}/{commits} commits above {slo['max_commit_p95_secs']:g}s "
+                                      f"(> 5%): p95 commit latency exceeds the SLO (interpolated estimate {est})")
     writes = None
     if values and all(n in values for n in MIRROR_WRITE_COUNTERS):
         writes = sum(values[n] for n in MIRROR_WRITE_COUNTERS)
@@ -3115,9 +3473,58 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             derived["rss_baseline_bytes"] = int(base)
             if rss > base * (1 + slo["rss_growth_max_ratio"]) and rss - base > slo["rss_growth_min_bytes"]:
                 violate("rss_leak", f"rss {rss} grew > {slo['rss_growth_max_ratio'] * 100:.0f}% over baseline {int(base)}")
+    # Guardrail 4: honest contention reporting. The host load is telemetry;
+    # a p95 breach on a loaded (co-resident build) host is ANNOTATED, never
+    # waived - the `commit_p95` violation above stands either way.
+    # K3s-health kill switch: every voter host's watchdog must be armed and
+    # ticking; a recorded trip makes this (and every later) sample unhealthy.
+    wd = watchdog_evidence(env, ns, require_fresh=True)
+    rec["watchdog"] = wd
+    if wd["tripped"]:
+        violate("k3s_watchdog_tripped", watchdog_problems(wd, True)[0])
+    elif watchdog_problems(wd, True):
+        violate("k3s_watchdog_unmonitored", "; ".join(watchdog_problems(wd, True))[:500])
+    rec["host"] = host_load_sample(env)
+    warning = contention_warning(rec["host"], violations, derived.get("commit_p95_secs"),
+                                 float(slo["max_commit_p95_secs"]))
+    if warning is not None:
+        rec["contention_warning"] = warning
     rec["violations"] = violations
     rec["healthy"] = not violations
     return rec
+
+
+def host_load_sample(env: Env) -> dict[str, Any]:
+    """``{"loadavg": [1m, 5m, 15m], "ncpu": n, "load_per_cpu": 1m/n}`` of the
+    host running check-health, or ``{"error": ...}`` (telemetry only)."""
+    try:
+        load = env.loadavg()
+        ncpu = env.cpu_count()
+    except OSError as exc:
+        return {"error": f"load average unavailable: {exc}"[:200]}
+    if load is None or len(load) != 3 or not all(is_finite_number(x) and x >= 0 for x in load):
+        return {"error": "load average unavailable"}
+    if not isinstance(ncpu, int) or isinstance(ncpu, bool) or ncpu <= 0:
+        return {"loadavg": [float(x) for x in load], "error": "cpu count unavailable"}
+    return {"loadavg": [float(x) for x in load], "ncpu": ncpu, "load_per_cpu": float(load[0]) / ncpu}
+
+
+def contention_warning(host: dict[str, Any], violations: list[dict[str, str]], p95: Any,
+                       limit: float) -> Optional[dict[str, Any]]:
+    """A ``contention_warning`` when (and only when) this sample breached
+    ``commit_p95`` while the host's 1-minute load per CPU was at least
+    :data:`CONTENTION_LOAD_PER_CPU`. Pure annotation: never removes or
+    softens a violation."""
+    if not any(v.get("slo") == "commit_p95" for v in violations):
+        return None
+    lpc = host.get("load_per_cpu")
+    if not is_finite_number(lpc) or lpc < CONTENTION_LOAD_PER_CPU:
+        return None
+    return {"commit_p95_secs": p95 if is_finite_number(p95) else None, "max_commit_p95_secs": limit,
+            "load_per_cpu": lpc, "loadavg": host.get("loadavg"),
+            "detail": (f"p95 commit latency above {limit:g}s while host load is {lpc:.2f}/CPU "
+                       f"(>= {CONTENTION_LOAD_PER_CPU:g}): co-resident contention likely; the commit_p95 "
+                       "violation is NOT waived")}
 
 
 def cmd_check_health(ns: argparse.Namespace, env: Env) -> int:
@@ -3217,8 +3624,11 @@ def raw_window_problems(rec: dict[str, Any], prev: Optional[dict[str, Any]], slo
         p.append("commit_window_raw")
     elif commits <= 0:
         p.append("target_commits_flat")
-    elif not _num_le(p95, min(slo["max_commit_p95_secs"], SLO_CEILINGS["max_commit_p95_secs"])):
-        p.append("commit_p95_raw")
+    else:
+        within, _werr = commit_slo_count(_raw_hist(rec), _raw_hist(prev),
+                                         min(slo["max_commit_p95_secs"], SLO_CEILINGS["max_commit_p95_secs"]))
+        if within is None or not p95_within_slo(commits, within):
+            p.append("commit_p95_raw")
     prev_nr = (prev.get("process") or {}).get("n_restarts") if isinstance(prev.get("process"), dict) else None
     cur_nr = (rec.get("process") or {}).get("n_restarts") if isinstance(rec.get("process"), dict) else None
     if is_finite_number(prev_nr) and is_finite_number(cur_nr) and cur_nr > prev_nr:
@@ -3254,8 +3664,14 @@ def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any],
     p: list[str] = []
     if identity_key(rec.get("identity")) is None:
         p.append("identity")
+    if rec.get("contention_warning") is not None:
+        # Guardrail 4: a contention annotation never turns a p95 breach
+        # into healthy soak time, whatever the record's own flag says.
+        p.append("contention_warning")
     if rec.get("slo_digest") != slo_digest(slo):
         p.append("slo_digest")
+    if watchdog_problems(rec.get("watchdog"), True):
+        p.append("k3s_watchdog")
     mirror = rec.get("mirror") if isinstance(rec.get("mirror"), dict) else {}
     m = mirror.get("metrics") if isinstance(mirror.get("metrics"), dict) else {}
     if mirror.get("readyz_status") != 200:
@@ -3317,7 +3733,8 @@ def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any],
     return p
 
 
-def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: bool = False) -> dict[str, Any]:
+def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: bool = False,
+                 watchdog: Any = None) -> dict[str, Any]:
     recs = ledger.records
     target_secs = float(slo["soak_target_days"]) * 86400.0
     max_gap = float(slo["max_snapshot_gap_secs"])
@@ -3497,6 +3914,13 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         },
         "violation_counts": violation_counts,
         "evidence_rejections": evidence_counts,
+        # Guardrail 4: contention is surfaced, never subtracted from failures
+        "contention": {
+            "samples_with_warning": sum(1 for r in recs if r.get("contention_warning") is not None),
+            "commit_p95_violations": violation_counts.get("commit_p95", 0),
+            "latest_warning": next((r["contention_warning"] for r in reversed(recs)
+                                    if r.get("contention_warning") is not None), None),
+        },
         "control_plane": {
             "max_commit_p95_secs": mx(("derived", "commit_p95_secs")),
             "max_target_write_stall_secs": mx(("derived", "target_write_stall_secs")),
@@ -3516,6 +3940,15 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
                        + ", ".join(sample_evidence_problems(recs[-1], slo, recs[-2] if len(recs) > 1 else None)))
     if interval <= 0:
         reasons.append(drift_detail)
+    # K3s-health kill switch: a trip recorded in ANY sample, or present on
+    # any voter host now (verified at report time), is a FAIL - never PASS.
+    ledger_trips = [r for r in recs if isinstance(r.get("watchdog"), dict) and r["watchdog"].get("tripped")]
+    if ledger_trips:
+        reasons.append(f"{len(ledger_trips)} sample(s) recorded a TRIPPED K3s-health kill switch (first at "
+                       f"{iso(float(ledger_trips[0]['ts']))}): {watchdog_problems(ledger_trips[0]['watchdog'], False)[0]}")
+    report["watchdog"] = watchdog
+    for problem in watchdog_problems(watchdog, False):
+        reasons.append(f"K3s watchdog at report time: {problem}")
     if ledger.malformed_lines:
         reasons.append(f"{ledger.malformed_lines} malformed ledger lines")
     if stale and not allow_stale:
@@ -3543,11 +3976,17 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
     path = _ledger_path(ns)
     if not os.path.exists(path):
         raise SoakError(f"ledger {path} does not exist", EXIT_FAIL)
-    report = build_report(read_ledger(path), slo, env.now(), ns.allow_stale)
+    report = build_report(read_ledger(path), slo, env.now(), ns.allow_stale,
+                          watchdog_evidence(env, ns, require_fresh=False))
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    # Termination signals stay deferred until stdout is written, and stdout is
-    # written only AFTER the durable commit: a run either publishes and then
-    # prints its verdict, or prints FAIL with nothing (new) published.
+    # ONE definitive commit point, with termination signals deferred across
+    # all of it: temp write + fsync -> (a signal pending HERE aborts: nothing
+    # published, FAIL) -> os.replace -> directory fsync -> verdict emitted AND
+    # flushed -> signals that arrived after the replace consumed. A run either
+    # prints FAIL with nothing (new) published, or publishes, prints that same
+    # verdict and exits with ITS code - never a -15 with an empty stdout after
+    # a PASS reached the disk.
+    late: list[int] = []
     with signals_deferred():
         if ns.report_out:
             try:
@@ -3560,8 +3999,15 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
                 report["report_out_error"] = str(exc)
                 env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
                 env.log(f"error: report not published to {ns.report_out}: {exc}")
+                env.flush_out()
                 return EXIT_FAIL
         env.out(text)
+        env.flush_out()
+        if ns.report_out:
+            late = consume_deferred_signals()
+    if late:
+        env.log(f"termination signal(s) {late} arrived after {ns.report_out} was committed; "
+                f"exiting with the published {report['verdict']} verdict")
     return {"PASS": EXIT_OK, "IN_PROGRESS": EXIT_IN_PROGRESS}.get(report["verdict"], EXIT_FAIL)
 
 
@@ -3922,8 +4368,9 @@ def collect_forensics(ns: argparse.Namespace, env: Env, fdir: str, steps: list[C
             elif need <= 0 or not has_wal_bytes(ns.target_wal_dir):
                 # An empty configured WAL dir is a wrong/unpopulated path: a
                 # 0-byte copy is never a certified forensic backup.
-                steps.append(Check("wal_snapshot", False, f"{ns.target_wal_dir} holds no WAL bytes ({need} bytes, no "
-                                                          "non-empty WAL file): refusing an empty WAL backup"))
+                steps.append(Check("wal_snapshot", False,
+                                   f"{ns.target_wal_dir} holds no WAL bytes ({need} bytes, no non-empty canonical "
+                                   "seg-NNNN.wal segment): refusing an empty WAL backup"))
             elif free < need * 1.1 + 64 * MIB:
                 steps.append(Check("wal_snapshot", False, f"need {need} bytes (+10%), only {free} free; not copied"))
             else:
@@ -3935,7 +4382,8 @@ def collect_forensics(ns: argparse.Namespace, env: Env, fdir: str, steps: list[C
                 else:
                     copied, cerr = dir_size(wal_copy)
                     if copied is None or copied <= 0 or not has_wal_bytes(wal_copy):
-                        steps.append(Check("wal_snapshot", False, f"WAL copy holds no WAL bytes ({copied!r} {cerr})"))
+                        steps.append(Check("wal_snapshot", False, "WAL copy holds no non-empty canonical "
+                                                                  f"seg-NNNN.wal segment ({copied!r} {cerr})"))
                     else:
                         steps.append(Check("wal_snapshot", True,
                                            f"{copied} bytes copied after the mirror stopped (crash-consistent; "
@@ -4077,19 +4525,1159 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
               "plan": plan, "steps": [c.as_dict() for c in steps], "manifest": manifest}
     # 5. the rollback report goes through the SAME atomic publisher as the
     # soak report (never written in place); stdout follows the durable commit.
+    # Same definitive commit point as soak-report: publish, emit + flush, and
+    # consume signals that arrived after the rename - all with signals deferred.
+    late: list[int] = []
     with signals_deferred():
+        published = False
         if bundle:
             try:
                 publish_atomic(os.path.join(fdir, "rollback-report.json"),
                                json.dumps(report, indent=2, sort_keys=True) + "\n", exclusive=True, mode=0o600)
+                published = True
             except OSError as exc:
                 ok = False
                 report["ok"] = False
                 report["report_write_error"] = str(exc)
         env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        env.flush_out()
+        if published:
+            late = consume_deferred_signals()
+    if late:
+        env.log(f"termination signal(s) {late} arrived after the rollback report was committed; "
+                "exiting with its result")
     if not ok:
         env.log("rollback NOT certified: " + "; ".join(f"{c.name}: {c.detail}" for c in steps if not c.ok)[:2000])
     return EXIT_OK if ok else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# Co-resident voters: voter-preflight / voter-deploy / kill-switch
+# ---------------------------------------------------------------------------
+
+
+def hostport_port(addr: Any) -> Optional[int]:
+    """The port of ``host:port`` / ``[v6]:port`` (None when malformed)."""
+    if not isinstance(addr, str):
+        return None
+    _host, sep, port = addr.rpartition(":")
+    return int(port) if sep and re.fullmatch(r"[0-9]{1,5}", port) else None
+
+
+def port_problem(name: str, port: Any) -> str:
+    """Config-time port rule for every voter API / Raft / mirror-status port:
+    an unprivileged integer port that is NOT a K3s/flannel port."""
+    if not isinstance(port, int) or isinstance(port, bool):
+        return f"{name} must be an integer port, got {port!r}"
+    if port in K3S_FORBIDDEN_PORTS:
+        return f"{name} {port} is a K3s/CNI port (forbidden: {sorted(K3S_FORBIDDEN_PORTS)}); refusing"
+    if not 1024 <= port <= 65535:
+        return f"{name} {port} must be an unprivileged port in 1024..65535"
+    return ""
+
+
+def _clean_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not any(ord(c) < 0x20 or c == "\x7f" for c in value)
+
+
+def forbidden_argv_tokens(argv: Iterable[str]) -> list[str]:
+    """Guardrail 1: every word (also inside ``-o Opt=value`` / ``a;b``
+    strings) that would escalate privilege or touch K3s / host networking."""
+    banned = PRIVILEGE_ESCALATION_TOKENS | K3S_TOUCH_TOKENS
+    hits = []
+    for arg in argv:
+        for word in re.split(r"[\s=;|&`$()<>'\",:]+", str(arg)):
+            if word and os.path.basename(word) in banned:
+                hits.append(arg)
+                break
+    return hits
+
+
+def home_problem(home: Any) -> str:
+    if not isinstance(home, str) or not os.path.isabs(home) or posixpath.normpath(home) != home or home == "/":
+        return f"home {home!r} must be an absolute, normalized directory other than /"
+    for root in FORBIDDEN_DATA_PREFIXES:
+        if home == root or home.startswith(root + "/"):
+            return f"home {home!r} is under the forbidden system/K3s root {root}"
+    return ""
+
+
+def voter_data_root(home: str) -> str:
+    return posixpath.join(home, VOTER_DATA_ROOT)
+
+
+def voter_data_dir_problem(path: Any, home: Any) -> str:
+    """Guardrail 2: a voter data dir is an absolute, normalized path STRICTLY
+    below ``<home>/rk-shadow/`` (never the root itself, never `/`, never a
+    K3s or system path). Purge applies the same rule before deleting."""
+    hp = home_problem(home)
+    if hp:
+        return hp
+    if not isinstance(path, str) or not path:
+        return "voter data dir is empty"
+    if not _clean_str(path) or not os.path.isabs(path) or posixpath.normpath(path) != path:
+        return f"voter data dir {path!r} must be an absolute, normalized path"
+    root = voter_data_root(home)
+    if not path.startswith(root + "/"):
+        return f"voter data dir {path!r} is outside {root}/"
+    return ""
+
+
+def voter_data_dir_live_problem(path: str, home: str) -> str:
+    """Local-host extra: no symlink may lead the data dir out of
+    ``$HOME/rk-shadow/`` (the root itself may be a symlink to an NVMe mount,
+    which must not be a forbidden root either)."""
+    root = os.path.realpath(voter_data_root(home))
+    real = os.path.realpath(path)
+    for bad in FORBIDDEN_DATA_PREFIXES:
+        if root == bad or root.startswith(bad + "/"):
+            return f"{voter_data_root(home)} resolves into forbidden root {bad}"
+    if root == "/" or not real.startswith(root + "/"):
+        return f"voter data dir {path!r} resolves to {real!r}, outside {root}/"
+    return ""
+
+
+def exec_prefix_problem(prefix: Any) -> str:
+    """``[]`` = this host; otherwise ``["ssh", <options>..., <destination>]``.
+    Never a privilege-escalation or K3s word anywhere in it."""
+    if not isinstance(prefix, list) or not all(_clean_str(a) for a in prefix):
+        return f"exec_prefix must be a list of non-empty strings, got {prefix!r}"
+    if not prefix:
+        return ""
+    if prefix[0] != "ssh" or len(prefix) < 2 or prefix[-1].startswith("-"):
+        return f"exec_prefix {prefix!r} must be [] or [\"ssh\", <options>..., <destination>]"
+    bad = forbidden_argv_tokens(prefix)
+    if bad:
+        return f"exec_prefix carries forbidden (privileged / K3s) words: {bad}"
+    return ""
+
+
+@dataclasses.dataclass(frozen=True)
+class VoterNode:
+    name: str
+    exec_prefix: tuple[str, ...]
+    home: str
+    data_dir: str
+    snapshot: dict[str, Any]
+    #: systemd ``CPUQuota`` of this voter's unit (:func:`cpu_quota_problem`)
+    cpu_quota: str = VOTER_CPU_QUOTA
+    #: absolute path of THIS harness on that host (runs its K3s watchdog)
+    harness_path: str = ""
+
+    @property
+    def unit(self) -> str:
+        return f"rk-shadow-{self.name}"
+
+    @property
+    def local(self) -> bool:
+        return not self.exec_prefix
+
+
+@dataclasses.dataclass(frozen=True)
+class VoterPlan:
+    server_bin: str
+    server_subcommand: tuple[str, ...]
+    bind_host: str
+    api_port: int
+    raft_port: int
+    status_port: int
+    api_bind_flag: str
+    raft_bind_flag: str
+    extra_args: tuple[str, ...]
+    snapshot_max_age_secs: float
+    snapshot_prefix: str
+    nodes: tuple[VoterNode, ...]
+    #: interpreter of each host's K3s-health watchdog timer
+    python: str = WATCHDOG_DEFAULT_PYTHON
+
+    @property
+    def ports(self) -> dict[str, int]:
+        return {"api": self.api_port, "raft": self.raft_port, "mirror_status": self.status_port}
+
+
+VOTER_KEYS = frozenset(("server_bin", "server_subcommand", "bind_host", "api_port", "raft_port", "api_bind_flag",
+                        "raft_bind_flag", "extra_args", "k3s_snapshot_max_age_secs", "k3s_snapshot_name_prefix",
+                        "cpu_quota", "python", "harness_path", "nodes"))
+VOTER_NODE_KEYS = frozenset(("name", "exec_prefix", "home", "data_dir", "k3s_snapshot", "cpu_quota",
+                             "harness_path"))
+
+
+def abs_exec_path_problem(key: str, path: Any, basename: Optional[str] = None) -> str:
+    """``""`` for an absolute, normalized, whitespace-free path (with the
+    given basename, when set) free of forbidden words."""
+    if not _clean_str(path) or not os.path.isabs(path) or posixpath.normpath(path) != path \
+            or any(c.isspace() for c in path):
+        return f"{key} {path!r} must be an absolute, normalized path without whitespace"
+    if basename is not None and posixpath.basename(path) != basename:
+        return f"{key} {path!r} must name {basename}"
+    if forbidden_argv_tokens([path]):
+        return f"{key} {path!r} names a forbidden (privileged / K3s) program"
+    return ""
+
+
+def cpu_quota_problem(quota: Any) -> str:
+    """``""`` when `quota` is a whole-percent systemd ``CPUQuota`` within
+    [:data:`VOTER_CPU_QUOTA_MIN_PCT`, :data:`VOTER_CPU_QUOTA_MAX_PCT`] %."""
+    if not isinstance(quota, str) or not re.fullmatch(r"[1-9][0-9]{0,3}%", quota):
+        return f"cpu_quota {quota!r} must be a whole percentage such as '150%'"
+    pct = int(quota[:-1])
+    if not VOTER_CPU_QUOTA_MIN_PCT <= pct <= VOTER_CPU_QUOTA_MAX_PCT:
+        return (f"cpu_quota {quota} outside [{VOTER_CPU_QUOTA_MIN_PCT}%, {VOTER_CPU_QUOTA_MAX_PCT}%] "
+                "(Guardrail 2: may only tighten the 200% cap, never below one CPU)")
+    return ""
+
+
+def _placeholders_in(value: Any) -> bool:
+    if isinstance(value, str):
+        return PLACEHOLDER_MARK in value
+    if isinstance(value, dict):
+        return any(_placeholders_in(k) or _placeholders_in(v) for k, v in value.items() if not str(k).startswith("_"))
+    if isinstance(value, list):
+        return any(_placeholders_in(v) for v in value)
+    return False
+
+
+def snapshot_spec_problem(spec: Any) -> str:
+    if not isinstance(spec, dict):
+        return "k3s_snapshot must be an object with a `kind`"
+    kind = spec.get("kind")
+    keys = {k for k in spec if not str(k).startswith("_")}
+    allowed = {"api": {"kind", "node_name"}, "dir": {"kind", "path"}, "json": {"kind", "path", "node_name"},
+               "cmd": {"kind", "argv", "node_name"}}.get(kind)
+    if allowed is None:
+        return f"k3s_snapshot.kind must be one of {list(VOTER_SNAPSHOT_KINDS)}, got {kind!r}"
+    if keys - allowed:
+        return f"k3s_snapshot ({kind}) has unknown keys {sorted(keys - allowed)}"
+    if "node_name" in spec and not _clean_str(spec["node_name"]):
+        return "k3s_snapshot.node_name must be a non-empty string"
+    if kind == "api" and "node_name" not in spec:
+        return "k3s_snapshot kind `api` needs node_name (the K3s Node of this server)"
+    if kind in ("dir", "json") and not (_clean_str(spec.get("path")) and os.path.isabs(spec["path"])):
+        return f"k3s_snapshot kind `{kind}` needs an absolute path"
+    if kind == "cmd":
+        argv = spec.get("argv")
+        if not isinstance(argv, list) or not argv or not all(_clean_str(a) for a in argv):
+            return "k3s_snapshot kind `cmd` needs a non-empty argv list of strings"
+        bad = forbidden_argv_tokens(argv)
+        if bad:
+            return f"k3s_snapshot argv carries forbidden (privileged / K3s / kubectl) words: {bad}"
+    return ""
+
+
+def parse_voter_plan(cfg: Any, status_addr: Any) -> VoterPlan:
+    """Strict, fail-closed parse of the config ``voters`` section (raises
+    :class:`SoakError`): exactly 3 distinct nodes / hosts, no ``REPLACE_ME``,
+    every port outside :data:`K3S_FORBIDDEN_PORTS` and pairwise distinct,
+    data dirs under ``<home>/rk-shadow/``, no forbidden argv words."""
+    if not isinstance(cfg, dict):
+        raise SoakError("co-resident voters need a config `voters` object (see soak-config.template.json)")
+    cfg = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    unknown = sorted(set(cfg) - VOTER_KEYS)
+    if unknown:
+        raise SoakError(f"unknown voters keys: {unknown}")
+    if _placeholders_in(cfg):
+        raise SoakError(f"voters section still contains {PLACEHOLDER_MARK}")
+    server_bin = cfg.get("server_bin")
+    if not _clean_str(server_bin) or not os.path.isabs(server_bin) \
+            or os.path.basename(server_bin) not in VOTER_SERVER_BIN_NAMES:
+        raise SoakError(f"voters.server_bin {server_bin!r} must be an absolute path to one of {VOTER_SERVER_BIN_NAMES}")
+    sub = cfg.get("server_subcommand", ["server"])
+    extra = cfg.get("extra_args", [])
+    for key, val in (("server_subcommand", sub), ("extra_args", extra)):
+        if not isinstance(val, list) or not all(_clean_str(a) for a in val):
+            raise SoakError(f"voters.{key} must be a list of non-empty strings")
+    bind_host = cfg.get("bind_host", "0.0.0.0")
+    flags = {k: cfg.get(k, d) for k, d in (("api_bind_flag", "--bind-addr"), ("raft_bind_flag", "--raft-bind-addr"))}
+    for key, val in [("bind_host", bind_host), *flags.items()]:
+        if not _clean_str(val) or any(c.isspace() for c in val):
+            raise SoakError(f"voters.{key} must be a non-empty string without whitespace")
+    for key, val in flags.items():
+        if not re.fullmatch(r"--[a-z0-9][a-z0-9-]*", val) or val in VOTER_HARNESS_SERVER_FLAGS:
+            raise SoakError(f"voters.{key} {val!r} must be a --long-flag other than {VOTER_HARNESS_SERVER_FLAGS}")
+    if flags["api_bind_flag"] == flags["raft_bind_flag"]:
+        raise SoakError("voters.api_bind_flag and raft_bind_flag must differ")
+    reserved = set(VOTER_HARNESS_SERVER_FLAGS) | set(VOTER_FORBIDDEN_SERVER_FLAGS) | set(flags.values())
+    for arg in extra:
+        flag = arg.split("=", 1)[0]
+        if flag in reserved:
+            raise SoakError(f"voters.extra_args may not carry {flag} (harness-owned or forbidden for a voter)")
+    ports = {"voters.api_port": cfg.get("api_port", DEFAULT_VOTER_API_PORT),
+             "voters.raft_port": cfg.get("raft_port", DEFAULT_VOTER_RAFT_PORT),
+             "--status-addr port": hostport_port(status_addr)}
+    for name, port in ports.items():
+        problem = port_problem(name, port)
+        if problem:
+            raise SoakError(problem)
+    if len(set(ports.values())) != len(ports):
+        raise SoakError(f"voter API, Raft and mirror-status ports must be distinct, got {ports}")
+    max_age = cfg.get("k3s_snapshot_max_age_secs", K3S_SNAPSHOT_MAX_AGE_SECS)
+    if not is_finite_number(max_age) or not 0 < max_age <= K3S_SNAPSHOT_MAX_AGE_SECS:
+        raise SoakError(f"voters.k3s_snapshot_max_age_secs must be in (0, {K3S_SNAPSHOT_MAX_AGE_SECS}] (6 h), "
+                        f"got {max_age!r}")
+    prefix = cfg.get("k3s_snapshot_name_prefix", K3S_SNAPSHOT_PREFIX)
+    if not _clean_str(prefix):
+        raise SoakError("voters.k3s_snapshot_name_prefix must be a non-empty string")
+    raw_nodes = cfg.get("nodes")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) != CONTROL_PLANE_NODES:
+        raise SoakError(f"voters.nodes must list exactly {CONTROL_PLANE_NODES} nodes (one per mini PC)")
+    default_quota = cfg.get("cpu_quota", VOTER_CPU_QUOTA)
+    qproblem = cpu_quota_problem(default_quota)
+    if qproblem:
+        raise SoakError(f"voters.{qproblem}")
+    python = cfg.get("python", WATCHDOG_DEFAULT_PYTHON)
+    default_harness = cfg.get("harness_path", os.path.abspath(__file__))
+    for key, val, base in (("voters.python", python, None), ("voters.harness_path", default_harness,
+                                                             "shadow_soak.py")):
+        problem = abs_exec_path_problem(key, val, base)
+        if problem:
+            raise SoakError(problem)
+    nodes: list[VoterNode] = []
+    for raw in raw_nodes:
+        if not isinstance(raw, dict):
+            raise SoakError("each voters.nodes entry must be an object")
+        raw = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+        unknown = sorted(set(raw) - VOTER_NODE_KEYS)
+        if unknown:
+            raise SoakError(f"unknown voters.nodes keys: {unknown}")
+        name = raw.get("name")
+        if not isinstance(name, str) or not VOTER_NODE_NAME.match(name) \
+                or name.startswith(VOTER_RESERVED_NODE_PREFIXES) or not VOTER_UNIT_NAME.match(f"rk-shadow-{name}"):
+            raise SoakError(f"voter node name {name!r} must match {VOTER_NODE_NAME.pattern} and not start with "
+                            f"{VOTER_RESERVED_NODE_PREFIXES}")
+        prefix_problem = exec_prefix_problem(raw.get("exec_prefix", []))
+        if prefix_problem:
+            raise SoakError(f"voter {name}: {prefix_problem}")
+        home = raw.get("home")
+        data_dir = raw.get("data_dir", posixpath.join(voter_data_root(home), name) if isinstance(home, str) else None)
+        problem = voter_data_dir_problem(data_dir, home)
+        if problem:
+            raise SoakError(f"voter {name}: {problem}")
+        sproblem = snapshot_spec_problem(raw.get("k3s_snapshot"))
+        if sproblem:
+            raise SoakError(f"voter {name}: {sproblem}")
+        quota = raw.get("cpu_quota", default_quota)
+        qproblem = cpu_quota_problem(quota)
+        if qproblem:
+            raise SoakError(f"voter {name}: {qproblem}")
+        harness = raw.get("harness_path", default_harness)
+        hproblem = abs_exec_path_problem("harness_path", harness, "shadow_soak.py")
+        if hproblem:
+            raise SoakError(f"voter {name}: {hproblem}")
+        nodes.append(VoterNode(name, tuple(raw.get("exec_prefix", [])), home, data_dir, dict(raw["k3s_snapshot"]),
+                               quota, harness))
+    if len({n.name for n in nodes}) != len(nodes):
+        raise SoakError("voter node names must be distinct")
+    if len({n.exec_prefix for n in nodes}) != len(nodes):
+        raise SoakError("each voter must run on its own host (distinct exec_prefix; at most one local node)")
+    plan = VoterPlan(server_bin, tuple(sub), bind_host, ports["voters.api_port"], ports["voters.raft_port"],
+                     ports["--status-addr port"], flags["api_bind_flag"], flags["raft_bind_flag"], tuple(extra),
+                     float(max_age), prefix, tuple(nodes), python)
+    for node in nodes:
+        problems = voter_argv_problems(voter_launch_argv(plan, node))
+        if problems:
+            raise SoakError(f"voter {node.name}: launch command refused: {problems}")
+    return plan
+
+
+def node_argv(node: VoterNode, argv: list[str]) -> list[str]:
+    """Run ``argv`` on the node's host: as-is locally, or as ONE shell-quoted
+    remote command string after the ssh prefix (no remote word splitting of
+    config values)."""
+    return list(argv) if node.local else [*node.exec_prefix, shlex.join(argv)]
+
+
+def voter_server_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+    return [plan.server_bin, *plan.server_subcommand, VOTER_DISABLE_AGENT_FLAG, "--no-metrics",
+            "--data-dir", node.data_dir, plan.api_bind_flag, f"{plan.bind_host}:{plan.api_port}",
+            plan.raft_bind_flag, f"{plan.bind_host}:{plan.raft_port}", *plan.extra_args]
+
+
+def voter_launch_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+    """Guardrail 2: the ONLY way a voter is started."""
+    return ["systemd-run", "--user", f"--unit={node.unit}", "-p", f"CPUQuota={node.cpu_quota}",
+            "-p", f"MemoryMax={VOTER_MEMORY_MAX}", "--", *VOTER_NICE_PREFIX, *voter_server_argv(plan, node)]
+
+
+def voter_argv_problems(argv: list[str]) -> list[str]:
+    """Independent validator of a composed voter launch argv (Guardrails 1+2)."""
+    problems: list[str] = []
+    if "--" not in argv:
+        return ["no `--` between systemd-run options and the command"]
+    cut = argv.index("--")
+    head, tail = argv[:cut], argv[cut + 1:]
+    if head[:2] != ["systemd-run", "--user"]:
+        problems.append("must start `systemd-run --user` (user manager, never the system one)")
+    if any(a in ("--system", "-M", "--machine", "-H", "--host", "--scope", "--uid", "--gid")
+           or a.startswith(("--system", "--machine=", "--host=", "--uid=", "--gid=")) for a in head):
+        problems.append("system scope / remote / identity-changing systemd-run option refused")
+    units = [a for a in head if a.startswith("--unit=")]
+    if len(units) != 1 or not VOTER_UNIT_NAME.match(units[0].split("=", 1)[1]):
+        problems.append(f"exactly one --unit=rk-shadow-<node> required, got {units}")
+    props = [head[i + 1] for i, a in enumerate(head[:-1]) if a == "-p"]
+    cpu = [p.split("=", 1)[1] for p in props if p.startswith("CPUQuota=")]
+    if len(props) != 2 or props.count(f"MemoryMax={VOTER_MEMORY_MAX}") != 1 or len(cpu) != 1 \
+            or cpu_quota_problem(cpu[0]) or any(a.startswith(("--property", "-p")) and a != "-p" for a in head):
+        problems.append(f"cgroup properties must be exactly CPUQuota=<{VOTER_CPU_QUOTA_MIN_PCT}%.."
+                        f"{VOTER_CPU_QUOTA_MAX_PCT}%> and MemoryMax={VOTER_MEMORY_MAX}, got {props}")
+    if tuple(tail[:len(VOTER_NICE_PREFIX)]) != VOTER_NICE_PREFIX:
+        problems.append(f"command must start {' '.join(VOTER_NICE_PREFIX)}")
+    server = tail[len(VOTER_NICE_PREFIX):]
+    if not server or not os.path.isabs(server[0]) or os.path.basename(server[0]) not in VOTER_SERVER_BIN_NAMES:
+        problems.append(f"server binary must be an absolute {VOTER_SERVER_BIN_NAMES} path")
+    if VOTER_DISABLE_AGENT_FLAG not in server[1:]:
+        problems.append(f"voter argv lacks {VOTER_DISABLE_AGENT_FLAG} (no kubelet, no proxy)")
+    bad_flags = sorted({a.split("=", 1)[0] for a in server[1:]} & set(VOTER_FORBIDDEN_SERVER_FLAGS))
+    if bad_flags:
+        problems.append(f"forbidden voter server flags {bad_flags}")
+    bad = forbidden_argv_tokens(argv)
+    if bad:
+        problems.append(f"forbidden (privileged / K3s) words {bad}")
+    for a in server[1:]:
+        p = hostport_port(a)
+        if p is not None and p in K3S_FORBIDDEN_PORTS:
+            problems.append(f"argument {a!r} names K3s port {p}")
+    return problems
+
+
+def parse_ss_listeners(text: str) -> tuple[Optional[dict[int, list[str]]], str]:
+    """``ss -ltnu`` -> {port: [socket descriptions]} for EVERY listening TCP /
+    bound UDP socket on ANY address (v4, v6, wildcard, scoped). Missing header
+    or any unparseable row -> ``(None, reason)`` (fail closed)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[0].split()[:1] != ["Netid"]:
+        return None, "`ss -ltnu` output has no `Netid` header (unreadable)"
+    out: dict[int, list[str]] = {}
+    for line in lines[1:]:
+        cols = line.split()
+        if len(cols) < 6 or cols[0] not in ("tcp", "udp"):
+            return None, f"unparseable `ss -ltnu` row {line[:160]!r}"
+        _host, sep, port = cols[4].rpartition(":")
+        if not sep or not re.fullmatch(r"[0-9]{1,5}", port):
+            return None, f"unparseable local address in `ss -ltnu` row {line[:160]!r}"
+        out.setdefault(int(port), []).append(f"{cols[0]} {cols[1]} {cols[4]}")
+    return out, ""
+
+
+def check_ports_free_ss(env: Env, node: VoterNode, ports: dict[str, int]) -> Check:
+    """Read-only `ss -ltnu` on the node's host: refuse when ANY chosen port
+    is already bound/listening there (never stops or alters its owner)."""
+    rc, out, err = env.run(node_argv(node, ["ss", "-ltnu"]), 30.0)
+    name = f"{node.name}:ports_free_ss"
+    if rc != 0:
+        return Check(name, False, f"`ss -ltnu` exited {rc}: {(err or out).strip()[:200]} (fail closed)")
+    listeners, perr = parse_ss_listeners(out)
+    if listeners is None:
+        return Check(name, False, perr)
+    busy = {f"{label}:{port}": listeners[port] for label, port in ports.items() if port in listeners}
+    if busy:
+        return Check(name, False, f"port(s) already bound on {node.name}: {busy}; refusing (owner left untouched)")
+    return Check(name, True, f"{sorted(ports.values())} free")
+
+
+def check_ports_bindable(env: Env, node: VoterNode, ports: dict[str, int]) -> Check:
+    """Live bind probe (this host only)."""
+    busy = {}
+    for label, port in ports.items():
+        ok, detail = env.port_bindable(port)
+        if not ok:
+            busy[f"{label}:{port}"] = detail
+    return Check(f"{node.name}:ports_bindable", not busy,
+                 f"cannot bind {busy}; refusing" if busy else f"{sorted(ports.values())} bindable")
+
+
+def check_node_non_root(env: Env, node: VoterNode) -> Check:
+    name = f"{node.name}:non_root"
+    if node.local:
+        euid = env.geteuid()
+        sudo = [k for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND") if env.getenv(k)]
+        ok = euid != 0 and not sudo
+        return Check(name, ok, f"euid={euid}" + (f"; running under sudo ({sudo})" if sudo else "")
+                     + ("" if ok else "; refusing: voters are unprivileged user units"), fatal=not ok)
+    rc, out, err = env.run(node_argv(node, ["id", "-u"]), 30.0)
+    uid = out.strip()
+    if rc != 0 or not re.fullmatch(r"[0-9]{1,10}", uid):
+        return Check(name, False, f"`id -u` on {node.name} failed ({rc}): {(err or out).strip()[:200]}")
+    ok = int(uid) != 0
+    return Check(name, ok, f"remote euid={uid}" + ("" if ok else "; refusing root"), fatal=not ok)
+
+
+def check_node_home(env: Env, node: VoterNode) -> Check:
+    name = f"{node.name}:home"
+    if node.local:
+        live = os.path.realpath(env.home())
+        ok = live == os.path.realpath(node.home)
+        detail = f"$HOME={live}" if ok else f"$HOME={live} != configured home {node.home}"
+        if ok:
+            lp = voter_data_dir_live_problem(node.data_dir, node.home)
+            ok, detail = (False, lp) if lp else (True, f"{detail}; data dir {node.data_dir}")
+        return Check(name, ok, detail, fatal=not ok)
+    rc, out, err = env.run(node_argv(node, ["printenv", "HOME"]), 30.0)
+    live = out.strip()
+    if rc != 0:
+        return Check(name, False, f"`printenv HOME` on {node.name} failed ({rc}): {(err or out).strip()[:200]}")
+    ok = live == node.home
+    return Check(name, ok, f"remote $HOME={live!r}" + ("" if ok else f" != configured home {node.home!r}"),
+                 fatal=not ok)
+
+
+def _parse_snapshot_ts(raw: Any) -> Optional[float]:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw) if is_finite_number(raw) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None  # a zone-less timestamp is ambiguous: refuse
+    return dt.timestamp()
+
+
+_SIZE_UNITS = {"": 1, "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4,
+               "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 ** 4}
+
+
+def _parse_snapshot_size(raw: Any) -> Optional[int]:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        m = re.fullmatch(r"([0-9]{1,19})(Ki|Mi|Gi|Ti|k|M|G|T)?", raw)
+        if m:
+            return int(m.group(1)) * _SIZE_UNITS[m.group(2) or ""]
+    return None
+
+
+def parse_snapshot_doc(doc: Any, node_name: Optional[str]) -> tuple[Optional[list[dict[str, Any]]], str]:
+    """K3s ``ETCDSnapshotFile`` objects (``k3s.cattle.io/v1``: ``spec.
+    snapshotName/nodeName``, ``status.creationTime/size/readyToUse/error``)
+    as a List, or flat ``{"name", "created", "size"[, "node", "ready"]}``
+    entries. With ``node_name`` only that K3s node's snapshots count."""
+    items = doc.get("items") if isinstance(doc, dict) else doc
+    if not isinstance(items, list):
+        return None, "snapshot document is neither a JSON list nor an object with items[]"
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            return None, "snapshot entry is not an object"
+        if "spec" in it or "status" in it:
+            spec, status = it.get("spec"), it.get("status")
+            if not isinstance(spec, dict) or not isinstance(status, dict):
+                return None, "ETCDSnapshotFile without spec/status objects"
+            name, node = spec.get("snapshotName"), spec.get("nodeName")
+            created, size = status.get("creationTime"), status.get("size")
+            ready = status.get("readyToUse") is True and not status.get("error")
+        else:
+            name, node = it.get("name"), it.get("node", it.get("nodeName"))
+            created, size = it.get("created"), it.get("size")
+            ready = it.get("ready", True) is True and not it.get("error")
+        if node_name is not None and node != node_name:
+            continue
+        out.append({"name": name, "created": _parse_snapshot_ts(created), "size": _parse_snapshot_size(size),
+                    "ready": ready})
+    return out, ""
+
+
+def snapshot_entries_from_dir(path: str) -> tuple[Optional[list[dict[str, Any]]], str]:
+    entries: list[dict[str, Any]] = []
+    try:
+        with os.scandir(path) as it:
+            for de in it:
+                st = de.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    entries.append({"name": de.name, "created": st.st_mtime, "size": st.st_size, "ready": True})
+    except OSError as exc:
+        return None, f"cannot read snapshot dir {path}: {exc}"
+    return entries, ""
+
+
+def snapshot_freshness(entries: list[dict[str, Any]], prefix: str, now: float, max_age: float,
+                       skew: float) -> tuple[bool, str]:
+    """Guardrail 3 verdict for ONE K3s server: its newest scheduled
+    (``prefix``-named), ready, non-empty snapshot is at most ``max_age``
+    seconds old. No snapshot, only unusable ones, or ANY snapshot dated more
+    than ``skew`` into the future (clocks disagree: age ambiguous) fails."""
+    cands = [e for e in entries if isinstance(e.get("name"), str) and e["name"].startswith(prefix)]
+    if not cands:
+        return False, f"no scheduled K3s etcd snapshot ({prefix}*) found"
+    future_dated = [e["name"] for e in cands if e["created"] is not None and e["created"] > now + skew]
+    if future_dated:
+        return False, (f"snapshot(s) {future_dated[:3]} dated more than {skew:g}s in the future: clock skew makes "
+                       "freshness ambiguous; refusing")
+    usable = [e for e in cands if e["created"] is not None and e["ready"]
+              and isinstance(e["size"], int) and e["size"] > 0]
+    if not usable:
+        return False, (f"{len(cands)} scheduled snapshot(s) but none usable (unparseable/zone-less time, "
+                       "missing or zero size, not readyToUse, or error)")
+    newest = max(usable, key=lambda e: e["created"])
+    age = now - newest["created"]
+    if age > max_age:
+        return False, f"newest scheduled snapshot {newest['name']} is {age:.0f}s old (> {max_age:.0f}s); refusing"
+    return True, f"newest scheduled snapshot {newest['name']} is {max(age, 0.0):.0f}s old (<= {max_age:.0f}s)"
+
+
+def snapshot_entries(env: Env, ns: argparse.Namespace, node: VoterNode) -> tuple[Optional[list[dict[str, Any]]], str]:
+    spec = node.snapshot
+    kind = spec["kind"]
+    if kind == "dir":
+        return snapshot_entries_from_dir(spec["path"])
+    if kind == "json":
+        try:
+            with open(spec["path"], encoding="utf-8") as fh:
+                doc = strict_json_loads(fh.read())
+        except (OSError, ValueError) as exc:
+            return None, f"cannot read snapshot JSON {spec['path']}: {exc}"
+        return parse_snapshot_doc(doc, spec.get("node_name"))
+    if kind == "cmd":
+        rc, out, err = env.run(list(spec["argv"]), 60.0)
+        if rc != 0:
+            return None, f"snapshot probe exited {rc}: {(err or out).strip()[:200]}"
+        try:
+            doc = strict_json_loads(out)
+        except ValueError as exc:
+            return None, f"snapshot probe output is not JSON: {exc}"
+        return parse_snapshot_doc(doc, spec.get("node_name"))
+    # api: ETCDSnapshotFile objects through the read-only source kubeconfig
+    if not getattr(ns, "source_kubeconfig", None):
+        return None, "k3s_snapshot kind `api` needs --source-kubeconfig (read-only K3s credentials)"
+    kc = ReadOnlyKubectl(env, ns.kubectl, ns.source_kubeconfig, getattr(ns, "source_context", None))
+    items, lerr = list_all_items(kc, K3S_SNAPSHOT_API_PATH)
+    if items is None:
+        return None, lerr
+    return parse_snapshot_doc({"items": items}, spec.get("node_name"))
+
+
+def check_k3s_snapshots(env: Env, ns: argparse.Namespace, plan: VoterPlan, skew: float) -> list[Check]:
+    """Guardrail 3 for EVERY configured K3s server (one per voter host)."""
+    checks = []
+    now = env.now()
+    for node in plan.nodes:
+        name = f"{node.name}:k3s_snapshot_fresh"
+        try:
+            entries, err = snapshot_entries(env, ns, node)
+        except SoakError as exc:
+            entries, err = None, str(exc)
+        if entries is None:
+            checks.append(Check(name, False, f"{err} (fail closed)"))
+            continue
+        ok, detail = snapshot_freshness(entries, plan.snapshot_prefix, now, plan.snapshot_max_age_secs, skew)
+        checks.append(Check(name, ok, detail))
+    return checks
+
+
+def check_server_help(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
+    """The server binary on that host must advertise every flag the voter
+    argv passes - above all ``--disable-agent``."""
+    server = voter_server_argv(plan, node)
+    rc, out, err = env.run(node_argv(node, [plan.server_bin, *plan.server_subcommand, "--help"]), 30.0)
+    name = f"{node.name}:server_flags"
+    if rc != 0:
+        return Check(name, False, f"`{os.path.basename(plan.server_bin)} --help` exited {rc}: "
+                                  f"{(err or out).strip()[:200]}")
+    advertised = parse_usage_flags(out)
+    needed = {a.split("=", 1)[0] for a in server[1:] if a.startswith("--")}
+    missing = sorted(needed - advertised)
+    return Check(name, not missing, f"server does not advertise {missing}; refusing" if missing
+                 else f"all {len(needed)} flags advertised (incl. {VOTER_DISABLE_AGENT_FLAG})", fatal=bool(missing))
+
+
+def check_unit_inactive(env: Env, node: VoterNode) -> Check:
+    rc, out, err = env.run(user_systemctl(node, "is-active", f"{node.unit}.service"), 30.0)
+    state = out.strip()
+    ok = state == "inactive"
+    return Check(f"{node.name}:unit_not_running", ok,
+                 f"{node.unit}.service is {state or (err or '').strip()[:120]!r}"
+                 + ("" if ok else "; refusing to start a second voter (run kill-switch first)"))
+
+
+def voter_guardrail_checks(ns: argparse.Namespace, env: Env, plan: VoterPlan) -> list[Check]:
+    """All voter-preflight checks on every node (read-only)."""
+    slo = merge_slo(DEFAULT_SLO, getattr(ns, "slo_config", None), getattr(ns, "slo", []) or [])
+    checks: list[Check] = []
+    for node in plan.nodes:
+        argv = voter_launch_argv(plan, node)
+        problems = voter_argv_problems(argv)
+        checks.append(Check(f"{node.name}:launch_argv", not problems, "; ".join(problems) or shlex.join(argv),
+                            fatal=bool(problems)))
+        checks.append(check_node_non_root(env, node))
+        checks.append(check_node_home(env, node))
+        checks.append(check_ports_free_ss(env, node, plan.ports))
+        if node.local:
+            checks.append(check_ports_bindable(env, node, plan.ports))
+        checks.append(check_unit_inactive(env, node))
+        checks.append(check_server_help(env, plan, node))
+    skew = float(slo["max_clock_skew_secs"])
+    checks += check_k3s_snapshots(env, ns, plan, skew)
+    return checks
+
+
+def coresident_mirror_checks(ns: argparse.Namespace, env: Env) -> list[Check]:
+    """`preflight` in co-resident mode (config has `voters`): user scope,
+    non-root, mirror status port free on this host, K3s snapshots fresh."""
+    checks = [Check("coresident_user_scope", getattr(ns, "systemd_scope", "system") == "user",
+                    f"--systemd-scope {getattr(ns, 'systemd_scope', None)!r} (co-resident mode needs `user`)",
+                    fatal=True)]
+    euid = env.geteuid()
+    sudo = [k for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND") if env.getenv(k)]
+    checks.append(Check("coresident_non_root", euid != 0 and not sudo,
+                        f"euid={euid}" + (f"; under sudo ({sudo})" if sudo else ""), fatal=True))
+    try:
+        plan = parse_voter_plan(ns.voters_config, ns.status_addr)
+    except SoakError as exc:
+        checks.append(Check("voters_config", False, str(exc), fatal=True))
+        return checks
+    here = VoterNode("local", (), plan.nodes[0].home, plan.nodes[0].data_dir, {})
+    status = {"mirror_status": plan.status_port}
+    checks.append(check_ports_free_ss(env, here, status))
+    checks.append(check_ports_bindable(env, here, status))
+    slo = merge_slo(DEFAULT_SLO, ns.slo_config, ns.slo)
+    checks += check_k3s_snapshots(env, ns, plan, float(slo["max_clock_skew_secs"]))
+    return checks
+
+
+def _voter_plan(ns: argparse.Namespace) -> VoterPlan:
+    return parse_voter_plan(ns.voters_config, getattr(ns, "status_addr", DEFAULT_STATUS_ADDR))
+
+
+def cmd_voter_preflight(ns: argparse.Namespace, env: Env) -> int:
+    plan = _voter_plan(ns)
+    checks = voter_guardrail_checks(ns, env, plan)
+    ok = all(c.ok for c in checks)
+    env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "voter-preflight", "ok": ok, "ports": plan.ports,
+                        "launch": {n.name: node_argv(n, voter_launch_argv(plan, n)) for n in plan.nodes},
+                        "checks": [c.as_dict() for c in checks]}, indent=2, sort_keys=True) + "\n")
+    return EXIT_OK if ok else EXIT_FAIL
+
+
+def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
+    """voter-preflight; only when EVERY check passes, start the voters."""
+    plan = _voter_plan(ns)
+    checks = voter_guardrail_checks(ns, env, plan)
+    ok = all(c.ok for c in checks)
+    started: list[str] = []
+    steps: list[Check] = []
+    if ok and not _strict_bool(ns, "dry_run"):
+        for node in plan.nodes:
+            argv = voter_launch_argv(plan, node)
+            problems = voter_argv_problems(argv)
+            if problems:  # re-validated right before exec
+                steps.append(Check(f"{node.name}:launch", False, "; ".join(problems)))
+                break
+            rc, out, err = env.run(node_argv(node, ["mkdir", "-p", "-m", "0700", "--", node.data_dir]), 30.0)
+            if rc != 0:
+                steps.append(Check(f"{node.name}:data_dir", False, f"mkdir exited {rc}: {(err or out).strip()[:200]}"))
+                break
+            # K3s-health kill switch FIRST: baseline captured before the voter
+            # can disturb K3s; a refused arm starts nothing on this host.
+            rc, out, err = env.run(node_argv(node, watchdog_arm_argv(plan, node)), 60.0)
+            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))
+            if rc != 0:
+                break
+            rc, out, err = env.run(node_argv(node, argv), 60.0)
+            steps.append(Check(f"{node.name}:launch", rc == 0, (err or out).strip()[:300] or f"started {node.unit}"))
+            if rc != 0:
+                break
+            started.append(node.unit)
+            rc, out, err = env.run(node_argv(node, watchdog_timer_argv(plan, node)), 60.0)
+            steps.append(Check(f"{node.name}:watchdog_timer", rc == 0,
+                               (err or out).strip()[:300] or f"started {WATCHDOG_UNIT}.timer"))
+            if rc != 0:
+                break
+            started.append(f"{node.name}:{WATCHDOG_UNIT}")
+    deployed = ok and not _strict_bool(ns, "dry_run") and len(started) == 2 * len(plan.nodes)
+    env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "voter-deploy", "ok": deployed or (ok and ns.dry_run),
+                        "dry_run": ns.dry_run, "preflight_ok": ok, "started": started,
+                        "launch": {n.name: node_argv(n, voter_launch_argv(plan, n)) for n in plan.nodes},
+                        "watchdog": {n.name: node_argv(n, watchdog_timer_argv(plan, n)) for n in plan.nodes},
+                        "checks": [c.as_dict() for c in checks], "steps": [c.as_dict() for c in steps]},
+                       indent=2, sort_keys=True) + "\n")
+    if steps and not all(c.ok for c in steps):
+        env.log("voter deploy stopped part-way; run `shadow_soak.py kill-switch --config ...` to roll back")
+    return EXIT_OK if deployed or (ok and ns.dry_run) else EXIT_FAIL
+
+
+def kill_switch_units(node: VoterNode, mirror_unit: str) -> list[str]:
+    units = [f"{node.unit}.service", mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]
+    bad = [u for u in units if not KILL_SWITCH_UNIT.match(u)]
+    if bad:
+        raise SoakError(f"kill-switch refuses non rk-shadow-* units {bad}")
+    return units
+
+
+def user_systemctl(node: VoterNode, verb: str, unit: str) -> list[str]:
+    """`systemctl --user <verb> -- <unit>`: refuses any non-`rk-shadow-*` unit."""
+    if not KILL_SWITCH_UNIT.match(unit):
+        raise SoakError(f"refusing to touch unit {unit!r}: only rk-shadow-* user units")
+    if verb not in ("stop", "reset-failed", "is-active"):
+        raise SoakError(f"refusing systemctl verb {verb!r}")
+    return node_argv(node, ["systemctl", "--user", verb, "--", unit])
+
+
+def purge_argv(node: VoterNode) -> list[str]:
+    """`rm -rf` of ONE voter data dir, after the same rule as config time."""
+    problem = voter_data_dir_problem(node.data_dir, node.home)
+    if problem:
+        raise SoakError(f"refusing to purge {node.data_dir!r}: {problem}")
+    return node_argv(node, ["rm", "-rf", "--one-file-system", "--", node.data_dir])
+
+
+def cmd_kill_switch(ns: argparse.Namespace, env: Env) -> int:
+    """ONE command: on every voter host stop + reset-failed the voter unit,
+    the mirror unit and the health timer (user units only), prove none is
+    still active, and only with --purge-data delete the voter data dirs."""
+    if not isinstance(ns.voters_config, dict):
+        raise SoakError("kill-switch needs a config `voters` section")
+    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):
+        raise SoakError("kill-switch refuses root / sudo: the voters are the operator's own user units")
+    plan = _voter_plan(ns)
+    purge = _strict_bool(ns, "purge_data")
+    steps: list[Check] = []
+    plans = {n.name: kill_switch_units(n, ns.mirror_unit) for n in plan.nodes}
+    if _strict_bool(ns, "dry_run"):
+        env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "kill-switch", "dry_run": True, "ok": True,
+                            "units": plans, "purge": [n.data_dir for n in plan.nodes] if purge else []},
+                           indent=2, sort_keys=True) + "\n")
+        return EXIT_OK
+    for node in plan.nodes:
+        node_ok = True
+        for unit in plans[node.name]:
+            rc, out, err = env.run(user_systemctl(node, "stop", unit), 120.0)
+            if rc not in (0, 5):  # 5 = unit not loaded: nothing to stop
+                steps.append(Check(f"{node.name}:stop:{unit}", False, f"exited {rc}: {(err or out).strip()[:200]}"))
+            env.run(user_systemctl(node, "reset-failed", unit), 30.0)
+            rc, out, _ = env.run(user_systemctl(node, "is-active", unit), 30.0)
+            state = out.strip()
+            stopped = state in ("inactive", "failed", "unknown")
+            node_ok = node_ok and stopped
+            steps.append(Check(f"{node.name}:inactive:{unit}", stopped, state or f"is-active exited {rc}"))
+        if not purge:
+            continue
+        if not node_ok:
+            steps.append(Check(f"{node.name}:purge", False, "units still active; data kept"))
+            continue
+        live = check_node_home(env, node)
+        if not live.ok:
+            steps.append(Check(f"{node.name}:purge", False, f"home check failed, data kept: {live.detail}"))
+            continue
+        rc, out, err = env.run(purge_argv(node), 300.0)
+        steps.append(Check(f"{node.name}:purge", rc == 0, f"removed {node.data_dir}" if rc == 0
+                           else f"rm exited {rc}: {(err or out).strip()[:200]}"))
+    ok = all(c.ok for c in steps)
+    env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "kill-switch", "dry_run": False, "ok": ok, "units": plans,
+                        "purge_data": purge, "steps": [c.as_dict() for c in steps]}, indent=2, sort_keys=True) + "\n")
+    return EXIT_OK if ok else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# K3s-health kill-switch watchdog (one per voter host, user timer)
+# ---------------------------------------------------------------------------
+
+
+def watchdog_dir(home: str) -> str:
+    """``<home>/rk-shadow/watchdog``: baseline, heartbeat and trip record."""
+    return posixpath.join(voter_data_root(home), WATCHDOG_DIRNAME)
+
+
+def _refuse_privileged(env: Env, what: str) -> None:
+    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):
+        raise SoakError(f"{what} refuses root / sudo: it only ever touches the operator's own rk-shadow-* user units")
+
+
+def k3s_state(env: Env) -> dict[str, Any]:
+    """READ-ONLY K3s unit state (:data:`K3S_NRESTARTS_ARGV`,
+    :data:`K3S_ACTIVE_ARGV`): ``{"nrestarts": int|None, "active": bool,
+    "state": str}``. Unreadable output is ``None`` / not active."""
+    rc, out, err = env.run(list(K3S_NRESTARTS_ARGV), 15.0)
+    raw = out.strip()
+    nrestarts = int(raw) if rc == 0 and re.fullmatch(r"[0-9]{1,9}", raw) else None
+    rc2, out2, err2 = env.run(list(K3S_ACTIVE_ARGV), 15.0)
+    state = (out2.strip().splitlines() or [""])[0][:60]
+    return {"nrestarts": nrestarts, "nrestarts_raw": (raw or err.strip())[:120], "active": rc2 == 0 and state == "active",
+            "state": state or f"unreadable (is-active exited {rc2}: {err2.strip()[:100]})"}
+
+
+def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any]) -> list[dict[str, str]]:
+    """Every reason to kill the soak NOW (empty = healthy). Fail closed: an
+    unreadable K3s state, baseline or load average is itself a trigger."""
+    out: list[dict[str, str]] = []
+    base = baseline.get("k3s_nrestarts") if isinstance(baseline, dict) else None
+    if not (isinstance(base, int) and not isinstance(base, bool) and base >= 0):
+        out.append({"trigger": "watchdog_baseline_missing",
+                    "detail": "no valid K3s NRestarts baseline (watchdog-arm never ran or its record is corrupt)"})
+    elif k3s["nrestarts"] is None:
+        out.append({"trigger": "k3s_nrestarts_unreadable",
+                    "detail": f"`systemctl show k3s -p NRestarts --value` unreadable: {k3s['nrestarts_raw']!r}"})
+    elif k3s["nrestarts"] != base:
+        out.append({"trigger": "k3s_restarted",
+                    "detail": f"k3s NRestarts {base} at soak start -> {k3s['nrestarts']} now"})
+    if not k3s["active"]:
+        out.append({"trigger": "k3s_not_active", "detail": f"`systemctl is-active k3s` = {k3s['state']!r}"})
+    lpc = host.get("load_per_cpu")
+    if not is_finite_number(lpc):
+        out.append({"trigger": "host_load_unreadable", "detail": str(host.get("error", "no load average"))})
+    elif lpc > WATCHDOG_LOAD_FACTOR:
+        out.append({"trigger": "host_overloaded",
+                    "detail": f"1-min load {host['loadavg'][0]:.2f} > {WATCHDOG_LOAD_FACTOR:g} x {host['ncpu']} cores"})
+    return out
+
+
+def _read_local_json(path: str) -> tuple[str, Any]:
+    """``("ok", doc)``, ``("missing", None)`` or ``("error", reason)``."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(1 * MIB)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        return "error", f"{path}: {exc}"[:300]
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return "error", f"{path}: corrupt JSON ({exc})"[:300]
+    return ("ok", doc) if isinstance(doc, dict) else ("error", f"{path}: not a JSON object")
+
+
+def _watchdog_stop_units(env: Env, extra: Iterable[str]) -> list[Check]:
+    """Stop + reset-failed every loaded rk-shadow-* user unit of THIS host
+    (plus the known voter / mirror / health / watchdog-timer names), except
+    the watchdog's own running service. User units only."""
+    local = VoterNode("local", (), env.home(), "", {})
+    rc, out, _ = env.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+                          "rk-shadow-*"], 30.0)
+    listed = []
+    for line in out.splitlines() if rc == 0 else []:
+        words = line.split()
+        if words and words[0] in ("●", "*"):
+            words = words[1:]
+        if words and KILL_SWITCH_UNIT.match(words[0]):
+            listed.append(words[0])
+    units: list[str] = []
+    for u in [*extra, *listed, "rk-shadow-mirror.service", *HEALTH_UNITS, WATCHDOG_UNITS[0]]:
+        if u not in units and u != WATCHDOG_UNITS[1] and KILL_SWITCH_UNIT.match(u):
+            units.append(u)
+    steps: list[Check] = []
+    for unit in units:
+        rc, out, err = env.run(user_systemctl(local, "stop", unit), 120.0)
+        if rc not in (0, 5):
+            steps.append(Check(f"stop:{unit}", False, f"exited {rc}: {(err or out).strip()[:200]}"))
+        env.run(user_systemctl(local, "reset-failed", unit), 30.0)
+        rc, out, _ = env.run(user_systemctl(local, "is-active", unit), 30.0)
+        state = out.strip()
+        steps.append(Check(f"inactive:{unit}", state in ("inactive", "failed", "unknown"),
+                           state or f"is-active exited {rc}"))
+    return steps
+
+
+def _watchdog_home(ns: argparse.Namespace, env: Env) -> str:
+    home = ns.home or env.home()
+    problem = home_problem(home)
+    if problem:
+        raise SoakError(problem)
+    if os.path.realpath(home) != os.path.realpath(env.home()):
+        raise SoakError(f"--home {home} is not this user's $HOME ({env.home()})")
+    return home
+
+
+def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
+    """Capture the K3s baseline (NRestarts while `active`) at soak start.
+    An existing valid baseline is KEPT (it is the soak-start value); a
+    recorded trip or an unhealthy K3s refuses to arm."""
+    _refuse_privileged(env, "watchdog-arm")
+    d = watchdog_dir(_watchdog_home(ns, env))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    result: dict[str, Any] = {"schema": WATCHDOG_SCHEMA, "mode": "watchdog-arm", "dir": d}
+    tstatus, trip = _read_local_json(os.path.join(d, WATCHDOG_TRIPPED))
+    if tstatus != "missing":
+        result.update(ok=False, reason=f"kill switch already tripped ({tstatus}): {trip!r:.300}; investigate, then "
+                                       f"remove {WATCHDOG_TRIPPED} deliberately before a new soak")
+        env.out(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        return EXIT_FAIL
+    bstatus, base = _read_local_json(os.path.join(d, WATCHDOG_BASELINE))
+    k3s = k3s_state(env)
+    if not k3s["active"] or k3s["nrestarts"] is None:
+        result.update(ok=False, reason=f"refusing to arm: K3s is not healthy ({k3s})")
+    elif bstatus == "error":
+        result.update(ok=False, reason=f"existing baseline unreadable: {base}")
+    elif bstatus == "ok":
+        # re-deploy of a running soak: the soak-start baseline stays, and a K3s
+        # restart since then refuses (the soak was already disturbed)
+        same = base.get("k3s_nrestarts") == k3s["nrestarts"] and not isinstance(base.get("k3s_nrestarts"), bool)
+        result.update(ok=same, baseline=base, kept=True)
+        if not same:
+            result["reason"] = (f"K3s NRestarts {base.get('k3s_nrestarts')!r} at soak start != {k3s['nrestarts']} "
+                                "now: the soak was disturbed; start a new one deliberately")
+    else:
+        now = env.now()
+        base = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "k3s_nrestarts": k3s["nrestarts"],
+                "load_factor": WATCHDOG_LOAD_FACTOR, "interval_secs": WATCHDOG_INTERVAL_SECS}
+        try:
+            publish_atomic(os.path.join(d, WATCHDOG_BASELINE), json.dumps(base, sort_keys=True) + "\n",
+                           exclusive=True, mode=0o600)
+            result.update(ok=True, baseline=base, kept=False)
+        except OSError as exc:
+            result.update(ok=False, reason=f"cannot record baseline: {exc}")
+    env.out(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return EXIT_OK if result["ok"] else EXIT_FAIL
+
+
+def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
+    """One watchdog pass (the user timer runs it every 30 s). Healthy: write
+    the heartbeat. Any trigger (:func:`watchdog_triggers`): with termination
+    signals deferred, FIRST durably record the reason (``TRIPPED.json``,
+    exclusive: the first reason is never overwritten), THEN stop every
+    rk-shadow-* user unit of this host. An existing trip re-stops the units."""
+    _refuse_privileged(env, "watchdog-tick")
+    d = watchdog_dir(_watchdog_home(ns, env))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tripped_path = os.path.join(d, WATCHDOG_TRIPPED)
+    tstatus, previous = _read_local_json(tripped_path)
+    triggers: list[dict[str, str]] = []
+    k3s: dict[str, Any] = {}
+    host: dict[str, Any] = {}
+    if tstatus == "missing":
+        _bstatus, base = _read_local_json(os.path.join(d, WATCHDOG_BASELINE))
+        k3s = k3s_state(env)
+        host = host_load_sample(env)
+        triggers = watchdog_triggers(base, k3s, host)
+        if not triggers:
+            now = env.now()
+            beat = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "k3s_nrestarts": k3s["nrestarts"],
+                    "k3s_state": k3s["state"], "host": host}
+            try:
+                publish_atomic(os.path.join(d, WATCHDOG_HEARTBEAT), json.dumps(beat, sort_keys=True) + "\n",
+                               mode=0o600)
+            except OSError as exc:
+                env.log(f"watchdog heartbeat not written: {exc}")
+                return EXIT_FAIL
+            env.out(json.dumps({"schema": WATCHDOG_SCHEMA, "mode": "watchdog-tick", "ok": True, "heartbeat": beat},
+                               indent=2, sort_keys=True) + "\n")
+            return EXIT_OK
+    with signals_deferred():
+        record_error = ""
+        if tstatus == "missing":
+            now = env.now()
+            record = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "trigger": triggers[0]["trigger"],
+                      "triggers": triggers, "k3s": k3s, "host": host}
+            try:
+                publish_atomic(tripped_path, json.dumps(record, indent=2, sort_keys=True) + "\n",
+                               exclusive=True, mode=0o600, abort_on_signal=False)
+            except FileExistsError:
+                pass  # a concurrent tick recorded first: its reason stands
+            except OSError as exc:
+                record_error = str(exc)[:300]  # still stop: safety first, check-health sees no heartbeat
+        steps = _watchdog_stop_units(env, ns.voter_unit or [])
+        result = {"schema": WATCHDOG_SCHEMA, "mode": "watchdog-tick", "ok": False, "tripped": True,
+                  "triggers": triggers or (previous.get("triggers") if isinstance(previous, dict) else previous),
+                  "record_error": record_error, "stopped": [c.as_dict() for c in steps],
+                  "all_stopped": all(c.ok for c in steps)}
+        try:
+            publish_atomic(os.path.join(d, WATCHDOG_STOP_RESULT), json.dumps(result, indent=2, sort_keys=True)
+                           + "\n", mode=0o600, abort_on_signal=False)
+        except OSError as exc:
+            result["stop_result_error"] = str(exc)[:300]
+        env.out(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        env.flush_out()
+        consume_deferred_signals()
+    env.log("K3S WATCHDOG TRIPPED: " + "; ".join(t["trigger"] for t in triggers or []) + " - rk-shadow-* units stopped")
+    return EXIT_FAIL
+
+
+def watchdog_timer_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+    """The watchdog's user timer on `node` (every 30 s, user manager only)."""
+    return ["systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", f"--on-active={WATCHDOG_INTERVAL_SECS}s",
+            f"--on-unit-active={WATCHDOG_INTERVAL_SECS}s", "--timer-property=AccuracySec=1s", "--",
+            plan.python, "-I", node.harness_path, "watchdog-tick", "--home", node.home,
+            "--voter-unit", f"{node.unit}.service"]
+
+
+def watchdog_arm_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+    return [plan.python, "-I", node.harness_path, "watchdog-arm", "--home", node.home]
+
+
+def _read_node_json(env: Env, node: Optional[VoterNode], path: str) -> tuple[str, Any]:
+    if node is None or node.local:
+        return _read_local_json(path)
+    rc, out, err = env.run(node_argv(node, ["cat", "--", path]), 30.0)
+    if rc != 0:
+        return ("missing", None) if "No such file" in err else ("error", f"cat {path} exited {rc}: {err.strip()[:200]}")
+    try:
+        doc = json.loads(out)
+    except ValueError as exc:
+        return "error", f"{path}: corrupt JSON ({exc})"[:300]
+    return ("ok", doc) if isinstance(doc, dict) else ("error", f"{path}: not a JSON object")
+
+
+def watchdog_sources(ns: argparse.Namespace) -> list[tuple[str, Optional[VoterNode], str]]:
+    """``(name, node or None for this host, dir)`` of every watchdog to
+    verify: each voter of the config `voters` section, plus ``--watchdog-dir``."""
+    out: list[tuple[str, Optional[VoterNode], str]] = []
+    if isinstance(getattr(ns, "voters_config", None), dict):
+        plan = parse_voter_plan(ns.voters_config, getattr(ns, "status_addr", None) or DEFAULT_STATUS_ADDR)
+        out += [(n.name, n, watchdog_dir(n.home)) for n in plan.nodes]
+    for d in getattr(ns, "watchdog_dir", None) or []:
+        out.append((f"dir:{d}", None, str(d)))
+    return out
+
+
+def watchdog_evidence(env: Env, ns: argparse.Namespace, require_fresh: bool) -> dict[str, Any]:
+    """State of every K3s watchdog: ``armed`` (valid baseline), ``fresh``
+    (heartbeat within :data:`WATCHDOG_STALE_SECS`), ``tripped`` (names with
+    a trip record - an unreadable trip record counts as tripped) and
+    ``errors``. Sign-off needs exactly 3 armed (+ fresh), none tripped."""
+    now = env.now()
+    ev: dict[str, Any] = {"sources": {}, "armed": 0, "fresh": 0, "tripped": [], "errors": []}
+    try:
+        sources = watchdog_sources(ns)
+    except SoakError as exc:
+        ev["errors"].append(f"voters config: {exc}"[:300])
+        sources = []
+    seen_dirs = set()
+    for name, node, d in sources:
+        key = (node.exec_prefix if node is not None else (), os.path.normpath(d))
+        if key in seen_dirs:
+            ev["errors"].append(f"{name}: duplicate watchdog source {d}")
+            continue
+        seen_dirs.add(key)
+        src: dict[str, Any] = {"dir": d}
+        tstatus, trip = _read_node_json(env, node, posixpath.join(d, WATCHDOG_TRIPPED))
+        if tstatus != "missing":
+            ev["tripped"].append(name)
+            src["trip"] = trip if tstatus == "ok" else {"trigger": "trip_record_unreadable", "detail": trip}
+        bstatus, base = _read_node_json(env, node, posixpath.join(d, WATCHDOG_BASELINE))
+        armed = bstatus == "ok" and isinstance(base.get("k3s_nrestarts"), int) and base["k3s_nrestarts"] >= 0
+        src["armed"] = armed
+        if armed:
+            ev["armed"] += 1
+        else:
+            ev["errors"].append(f"{name}: not armed ({bstatus}: {base!r:.200})")
+        hstatus, beat = _read_node_json(env, node, posixpath.join(d, WATCHDOG_HEARTBEAT))
+        age = now - float(beat["ts"]) if hstatus == "ok" and is_finite_number(beat.get("ts")) else None
+        src["heartbeat_age_secs"] = age
+        fresh = age is not None and abs(age) <= WATCHDOG_STALE_SECS
+        src["fresh"] = fresh
+        if fresh:
+            ev["fresh"] += 1
+        elif require_fresh:
+            ev["errors"].append(f"{name}: heartbeat {'missing' if age is None else f'{age:.0f}s old'} "
+                                f"(watchdog not running every {WATCHDOG_INTERVAL_SECS}s)")
+        ev["sources"][name] = src
+    return ev
+
+
+def watchdog_problems(ev: Any, require_fresh: bool) -> list[str]:
+    """Why watchdog evidence cannot back a healthy sample / a sign-off."""
+    if not isinstance(ev, dict):
+        return ["k3s watchdog evidence missing"]
+    p = []
+    if ev.get("tripped"):
+        trips = ev.get("sources") or {}
+        p.append("K3s-health kill switch TRIPPED on " + ", ".join(
+            f"{n} ({(trips.get(n) or {}).get('trip', {}).get('trigger', '?')})" for n in ev["tripped"]))
+    if ev.get("armed") != CONTROL_PLANE_NODES or ev.get("errors"):
+        p.append(f"{ev.get('armed')}/{CONTROL_PLANE_NODES} K3s watchdogs armed: {'; '.join(ev.get('errors') or [])}"[:600])
+    if require_fresh and ev.get("fresh") != CONTROL_PLANE_NODES:
+        p.append(f"{ev.get('fresh')}/{CONTROL_PLANE_NODES} K3s watchdog heartbeats fresh")
+    return p
 
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Env], int]] = {
@@ -4099,6 +5687,11 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Env], int]] = {
     "check-health": cmd_check_health,
     "soak-report": cmd_soak_report,
     "rollback": cmd_rollback,
+    "voter-preflight": cmd_voter_preflight,
+    "voter-deploy": cmd_voter_deploy,
+    "kill-switch": cmd_kill_switch,
+    "watchdog-arm": cmd_watchdog_arm,
+    "watchdog-tick": cmd_watchdog_tick,
 }
 
 
