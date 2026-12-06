@@ -19,10 +19,17 @@
 //!   their percent-encoded forms, can never climb above the proxy root;
 //!   encoded `/` / `\` and control bytes are refused).
 
+use std::io::{Read, Write};
+use std::net::IpAddr;
+
+use flate2::Compression;
+use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::write::{DeflateEncoder, GzEncoder};
 use http::HeaderMap;
 use http::header::{self, HeaderName, HeaderValue};
 
 use super::route::hex;
+use crate::aggregation::IdentityHeaders;
 use crate::error::{ApiError, ApiResult};
 
 /// Static hop-by-hop field names (lower-case).
@@ -41,8 +48,9 @@ const HOP_BY_HOP: [&str; 10] = [
 
 /// Every impersonation header starts with this lower-case prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
-/// Front-proxy (`--requestheader-*`) identity headers (lower-case).
-const REMOTE_IDENTITY: [&str; 2] = ["x-remote-user", "x-remote-group"];
+/// Standard front-proxy (`--requestheader-*`) identity headers cleared by
+/// upstream `pkg/endpoints/filters/authentication.go:56-61,93-99` (lower-case).
+const REMOTE_IDENTITY: [&str; 3] = ["x-remote-user", "x-remote-uid", "x-remote-group"];
 /// Front-proxy extra-attribute headers start with this lower-case prefix.
 const REMOTE_EXTRA_PREFIX: &str = "x-remote-extra-";
 
@@ -89,9 +97,18 @@ fn is_identity_header(name: &str) -> bool {
 }
 
 /// Removes the caller's API-server credentials, impersonation headers and
-/// front-proxy identity headers (`X-Remote-User`, `X-Remote-Group`,
-/// `X-Remote-Extra-*`; header names are case-insensitive).
+/// standard front-proxy identity headers (`X-Remote-User`, `X-Remote-Uid`,
+/// `X-Remote-Group`, `X-Remote-Extra-*`; header names are case-insensitive),
+/// matching upstream `pkg/endpoints/filters/authentication.go:90-99` and
+/// `pkg/endpoints/filters/impersonation/impersonation.go:173-180`.
 pub fn strip_credentials(h: &mut HeaderMap) {
+    strip_credentials_with(h, None);
+}
+
+/// Like [`strip_credentials`], and also removes any custom configured
+/// front-proxy request-header names / extra prefixes
+/// (`pkg/endpoints/filters/authentication.go:102-110`).
+pub fn strip_credentials_with(h: &mut HeaderMap, extra_identity: Option<&IdentityHeaders>) {
     h.remove(header::AUTHORIZATION);
     let identity: Vec<HeaderName> = h
         .keys()
@@ -101,6 +118,53 @@ pub fn strip_credentials(h: &mut HeaderMap) {
     for k in identity {
         h.remove(k);
     }
+    if let Some(custom) = extra_identity {
+        custom.strip(h);
+    }
+}
+
+/// Appends `client_ip` to `X-Forwarded-For`, folding any prior values into one
+/// comma+space separated list, matching upstream
+/// `apimachinery/pkg/util/net/http.go:380-391` (`AppendForwardedForHeader`) and
+/// Go `httputil.NewSingleHostReverseProxy`.
+pub fn append_forwarded_for(h: &mut HeaderMap, client_ip: IpAddr) {
+    let mut combined = String::new();
+    for v in h.get_all("x-forwarded-for") {
+        if let Ok(s) = v.to_str() {
+            if !combined.is_empty() {
+                combined.push_str(", ");
+            }
+            combined.push_str(s);
+        }
+    }
+    let ip_str = client_ip.to_string();
+    if !combined.is_empty() {
+        combined.push_str(", ");
+    }
+    combined.push_str(&ip_str);
+    if let Ok(v) = HeaderValue::from_str(&combined) {
+        h.insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+}
+
+/// Computes `X-Forwarded-Uri` like upstream
+/// `apimachinery/pkg/util/proxy/transport.go:86-90`:
+/// `path.Join(prefix, backend_path)` with a trailing `/` preserved when
+/// `backend_path` ends with `/`.
+#[must_use]
+pub fn forwarded_uri(prefix: &str, backend_path: &str) -> String {
+    let base = prefix.trim_end_matches('/');
+    let rel = backend_path.trim_start_matches('/');
+    let mut out = String::with_capacity(base.len() + 1 + rel.len() + 1);
+    out.push_str(base);
+    if !rel.is_empty() {
+        out.push('/');
+        out.push_str(rel);
+    }
+    if backend_path.ends_with('/') && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 /// Removes the backend's CORS policy headers ([`CORS_RESPONSE_HEADERS`]).
@@ -224,40 +288,478 @@ fn decoded_dots(seg: &str) -> ApiResult<Dots> {
     })
 }
 
-/// Rewrites a backend `Location` so redirects stay inside the proxy:
-/// an absolute path, or an absolute URL whose authority is the backend's,
-/// becomes `prefix` + path (+ query / fragment, also when they follow the
-/// authority directly: `http://backend?x=1` → `prefix/?x=1`); other origins
-/// are left untouched.
+/// Parameters for upstream `proxy.Transport.rewriteURL`
+/// (`apimachinery/pkg/util/proxy/transport.go:136-174`).
+#[derive(Clone, Copy, Debug)]
+pub struct UrlRewriter<'a> {
+    /// Scheme of the incoming request URI (`t.Scheme`, empty for origin-form requests).
+    pub scheme: &'a str,
+    /// Host of the incoming request URI (`t.Host`, empty for origin-form requests).
+    pub host: &'a str,
+    /// Proxy prefix (`t.PathPrepend`, without trailing `/`).
+    pub path_prepend: &'a str,
+    /// Backend `req.URL.Host` (`sourceURL.Host`).
+    pub source_url_host: &'a str,
+    /// Incoming `req.Host` (`sourceRequestHost`).
+    pub source_request_host: &'a str,
+}
+
+impl UrlRewriter<'_> {
+    /// Rewrites a single URL string (`Location` header or HTML attribute)
+    /// matching upstream `apimachinery/pkg/util/proxy/transport.go:136-174`.
+    /// Returns `Some(rewritten)` if the URL changed, or `None` if left as-is.
+    #[must_use]
+    pub fn rewrite_str(&self, raw: &str) -> Option<String> {
+        let prefix = self.path_prepend.trim_end_matches('/');
+        // Parse scheme/authority/path/tail like Go `url.Parse` for HTTP(S) and
+        // origin-form paths; protocol-relative (`//other/...`) or relative
+        // paths (`relative/path`, `mailto:...`, `#frag`, `?q`) are left alone
+        // unless their host matches sourceURL.Host or sourceRequestHost.
+        let (orig_scheme, orig_host, path, tail) = split_url_parts(raw)?;
+        let is_different_host = !orig_host.is_empty()
+            && !orig_host.eq_ignore_ascii_case(self.source_url_host)
+            && (self.source_request_host.is_empty()
+                || !orig_host.eq_ignore_ascii_case(self.source_request_host));
+        if is_different_host {
+            return None;
+        }
+        // Absolute URL with matching host but empty path (e.g. `http://10.0.0.1:8080`
+        // or `http://10.0.0.1:8080?x=1`): normalize empty path to `/` so existing
+        // same-origin root redirects stay inside the proxy; bare relative paths
+        // (no host, not starting with `/`) are never rewritten.
+        if orig_host.is_empty() && !path.starts_with('/') {
+            return None;
+        }
+        let keep_req_host = !orig_host.is_empty()
+            && !self.source_request_host.is_empty()
+            && orig_host.eq_ignore_ascii_case(self.source_request_host)
+            && self.scheme.is_empty()
+            && self.host.is_empty();
+        let (new_scheme, new_host) = if keep_req_host {
+            (orig_scheme, orig_host)
+        } else {
+            (self.scheme, self.host)
+        };
+        let effective_path = if path.is_empty() { "/" } else { path };
+        // Upstream `transport.go:164`: do not double-prefix a URL whose path
+        // already begins with `t.PathPrepend`.
+        let new_path = if !prefix.is_empty() && effective_path.starts_with(prefix) {
+            effective_path.to_owned()
+        } else {
+            join_prefix_path(prefix, effective_path)
+        };
+        let mut out = String::with_capacity(
+            new_scheme.len() + new_host.len() + new_path.len() + tail.len() + 4,
+        );
+        if !new_scheme.is_empty() {
+            out.push_str(new_scheme);
+            out.push_str("://");
+            out.push_str(new_host);
+        } else if !new_host.is_empty() {
+            out.push_str("//");
+            out.push_str(new_host);
+        }
+        out.push_str(&new_path);
+        out.push_str(tail);
+        if out == raw { None } else { Some(out) }
+    }
+}
+
+/// Splits a URL into `(scheme, authority, path, query_and_fragment)` for
+/// absolute-path (`/…`), protocol-relative (`//host/…`), or `http(s)://host…`
+/// URLs. Returns `None` for other schemes or relative paths.
+fn split_url_parts(raw: &str) -> Option<(&str, &str, &str, &str)> {
+    let (scheme, after_scheme) = if let Some(rest) = raw.strip_prefix("http://") {
+        ("http", rest)
+    } else if let Some(rest) = raw.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = raw.strip_prefix("//") {
+        ("", rest)
+    } else if raw.starts_with('/') {
+        let (path, tail) = raw.find(['?', '#']).map_or((raw, ""), |i| {
+            (raw.get(..i).unwrap_or(raw), raw.get(i..).unwrap_or(""))
+        });
+        return Some(("", "", path, tail));
+    } else {
+        return None;
+    };
+    let (authority, path_and_tail) =
+        after_scheme
+            .find(['/', '?', '#'])
+            .map_or((after_scheme, ""), |i| {
+                (
+                    after_scheme.get(..i).unwrap_or(after_scheme),
+                    after_scheme.get(i..).unwrap_or(""),
+                )
+            });
+    let (path, tail) = path_and_tail
+        .find(['?', '#'])
+        .map_or((path_and_tail, ""), |i| {
+            (
+                path_and_tail.get(..i).unwrap_or(path_and_tail),
+                path_and_tail.get(i..).unwrap_or(""),
+            )
+        });
+    Some((scheme, authority, path, tail))
+}
+
+/// Joins `prefix` (without trailing `/`) and `orig_path` like Go
+/// `path.Join(t.PathPrepend, url.Path)` while preserving a trailing `/`
+/// (`transport.go:167-171`).
+fn join_prefix_path(prefix: &str, orig_path: &str) -> String {
+    let trailing = orig_path.ends_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for s in prefix.split('/').chain(orig_path.split('/')) {
+        match s {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = String::with_capacity(prefix.len() + orig_path.len() + 2);
+    for s in &segs {
+        out.push('/');
+        out.push_str(s);
+    }
+    if out.is_empty() || (trailing && !out.ends_with('/')) {
+        out.push('/');
+    }
+    out
+}
+
+/// Rewrites a backend `Location` so redirects stay inside the proxy, matching
+/// upstream `apimachinery/pkg/util/proxy/transport.go:108-115,136-174` (never
+/// double-prefixing a `Location` that already starts with `prefix`).
 #[must_use]
 pub fn rewrite_location(
     loc: &HeaderValue,
     backend_authority: &str,
     prefix: &str,
 ) -> Option<HeaderValue> {
+    rewrite_location_with_host(loc, backend_authority, "", "", "", prefix)
+}
+
+/// Full [`rewrite_location`] with incoming request `Host`, scheme, and host
+/// (`apimachinery/pkg/util/proxy/transport.go:136-174`).
+#[must_use]
+pub fn rewrite_location_with_host(
+    loc: &HeaderValue,
+    backend_authority: &str,
+    source_request_host: &str,
+    transport_scheme: &str,
+    transport_host: &str,
+    prefix: &str,
+) -> Option<HeaderValue> {
     let s = loc.to_str().ok()?;
-    let path = if s.starts_with('/') && !s.starts_with("//") {
-        s
-    } else {
-        let rest = s
-            .strip_prefix("http://")
-            .or_else(|| s.strip_prefix("https://"))?;
-        let (authority, path) = rest.find(['/', '?', '#']).map_or((rest, "/"), |i| {
-            (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("/"))
-        });
-        if !authority.eq_ignore_ascii_case(backend_authority) {
-            return None;
-        }
-        path
+    let rw = UrlRewriter {
+        scheme: transport_scheme,
+        host: transport_host,
+        path_prepend: prefix,
+        source_url_host: backend_authority,
+        source_request_host,
     };
-    let mut out = String::with_capacity(prefix.len() + path.len() + 1);
-    out.push_str(prefix.trim_end_matches('/'));
-    if !path.starts_with('/') {
-        // `?query` / `#fragment` right after the authority: the root path.
-        out.push('/');
-    }
-    out.push_str(path);
+    let out = rw.rewrite_str(s)?;
     HeaderValue::from_str(&out).ok()
+}
+
+/// Upstream `apimachinery/pkg/util/proxy/transport.go:43-71` (`atomsToAttrs`):
+/// HTML `(tag, attr)` pairs whose URL values are rewritten under the proxy prefix.
+fn is_rewritable_html_attr(tag: &str, attr: &str) -> bool {
+    match tag {
+        "a" | "area" | "base" | "link" => attr == "href",
+        "applet" => attr == "codebase",
+        "audio" | "embed" | "script" | "source" => attr == "src",
+        "blockquote" | "del" | "ins" | "q" => attr == "cite",
+        "body" => attr == "background",
+        "button" => attr == "formaction",
+        "command" => attr == "icon",
+        "form" => attr == "action",
+        "frame" | "iframe" => matches!(attr, "longdesc" | "src"),
+        "head" => attr == "profile",
+        "html" => attr == "manifest",
+        "img" => matches!(attr, "longdesc" | "src" | "usemap"),
+        "input" => matches!(attr, "src" | "usemap" | "formaction"),
+        "object" => matches!(attr, "classid" | "codebase" | "data" | "usemap"),
+        "video" => matches!(attr, "poster" | "src"),
+        _ => false,
+    }
+}
+
+/// Whether `Content-Type` is `text/html` (ignoring `; charset=...` parameters),
+/// matching upstream `apimachinery/pkg/util/proxy/transport.go:117-122`.
+#[must_use]
+pub fn is_html_content_type(h: &HeaderMap) -> bool {
+    let Some(ct) = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("text/html")
+}
+
+/// Rewrites URL-valued attributes in UTF-8 HTML bytes per upstream
+/// `apimachinery/pkg/util/proxy/transport.go:179-214`.
+#[must_use]
+pub fn rewrite_html(input: &[u8], rewriter: &UrlRewriter<'_>) -> Vec<u8> {
+    let Ok(s) = core::str::from_utf8(input) else {
+        return input.to_vec();
+    };
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len + 64);
+    let mut i = 0;
+
+    while i < len {
+        let Some(rel_lt) = b.get(i..).and_then(|sl| sl.iter().position(|&c| c == b'<')) else {
+            if let Some(rest) = s.get(i..) {
+                out.push_str(rest);
+            }
+            break;
+        };
+        let lt = i + rel_lt;
+        if let Some(text) = s.get(i..lt) {
+            out.push_str(text);
+        }
+        // Comment `<!-- ... -->`
+        if s.get(lt..).is_some_and(|t| t.starts_with("<!--")) {
+            if let Some(end_rel) = s.get(lt + 4..).and_then(|t| t.find("-->")) {
+                let end = lt + 4 + end_rel + 3;
+                if let Some(chunk) = s.get(lt..end) {
+                    out.push_str(chunk);
+                }
+                i = end;
+                continue;
+            }
+            if let Some(rest) = s.get(lt..) {
+                out.push_str(rest);
+            }
+            break;
+        }
+        // Closing tag, doctype, or processing instruction (`</...`, `<!...`, `<?...`)
+        let next_b = b.get(lt + 1).copied();
+        if !next_b.is_some_and(|c| c.is_ascii_alphabetic()) {
+            out.push('<');
+            i = lt + 1;
+            continue;
+        }
+        // Parse tag name
+        let mut p = lt + 1;
+        while b
+            .get(p)
+            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b':')
+        {
+            p += 1;
+        }
+        let tag_raw = s.get(lt + 1..p).unwrap_or("");
+        let tag_lower = tag_raw.to_ascii_lowercase();
+        let Some(tag_end) = find_tag_end(b, p) else {
+            if let Some(rest) = s.get(lt..) {
+                out.push_str(rest);
+            }
+            break;
+        };
+        // Rewrite attributes inside `[p..tag_end]`
+        if let Some(tag_prefix) = s.get(lt..p) {
+            out.push_str(tag_prefix);
+        }
+        rewrite_tag_attrs(s, b, p, tag_end, &tag_lower, rewriter, &mut out);
+        out.push('>');
+        i = tag_end + 1;
+
+        // Raw text elements (`<script>`, `<style>`): skip body until matching
+        // closing tag so URLs inside inline JS/CSS strings are not rewritten.
+        if (tag_lower == "script" || tag_lower == "style")
+            && !s
+                .get(p..tag_end)
+                .is_some_and(|inner| inner.trim_end().ends_with('/'))
+        {
+            let close_pat = if tag_lower == "script" {
+                "</script"
+            } else {
+                "</style"
+            };
+            if let Some(end_idx) = find_ascii_case_insensitive(s, i, close_pat) {
+                if let Some(raw_body) = s.get(i..end_idx) {
+                    out.push_str(raw_body);
+                }
+                i = end_idx;
+            } else {
+                if let Some(rest) = s.get(i..) {
+                    out.push_str(rest);
+                }
+                break;
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+fn find_tag_end(b: &[u8], mut p: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    while let Some(&c) = b.get(p) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'>' => return Some(p),
+            Some(_) | None => {}
+        }
+        p += 1;
+    }
+    None
+}
+
+fn find_ascii_case_insensitive(hay: &str, start: usize, needle_lower: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < start + n.len() {
+        return None;
+    }
+    for pos in start..=(h.len() - n.len()) {
+        let Some(slice) = h.get(pos..pos + n.len()) else {
+            break;
+        };
+        if slice.eq_ignore_ascii_case(n) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn rewrite_tag_attrs(
+    s: &str,
+    b: &[u8],
+    mut p: usize,
+    end: usize,
+    tag_lower: &str,
+    rewriter: &UrlRewriter<'_>,
+    out: &mut String,
+) {
+    while p < end {
+        // Copy leading whitespace or `/`
+        let ws_start = p;
+        while p < end
+            && b.get(p)
+                .is_some_and(|&c| c.is_ascii_whitespace() || c == b'/')
+        {
+            p += 1;
+        }
+        if let Some(ws) = s.get(ws_start..p) {
+            out.push_str(ws);
+        }
+        if p >= end {
+            break;
+        }
+        // Attribute name
+        let name_start = p;
+        while p < end
+            && b.get(p)
+                .is_some_and(|&c| !c.is_ascii_whitespace() && c != b'=' && c != b'/' && c != b'>')
+        {
+            p += 1;
+        }
+        let attr_name = s.get(name_start..p).unwrap_or("");
+        out.push_str(attr_name);
+        let attr_lower = attr_name.to_ascii_lowercase();
+
+        // Optional whitespace before `=`
+        let pre_eq = p;
+        while p < end && b.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+        }
+        if b.get(p) != Some(&b'=') {
+            if let Some(ws) = s.get(pre_eq..p) {
+                out.push_str(ws);
+            }
+            continue;
+        }
+        p += 1; // skip '='
+        while p < end && b.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+        }
+        if let Some(eq_chunk) = s.get(pre_eq..p) {
+            out.push_str(eq_chunk);
+        }
+        if p >= end {
+            break;
+        }
+        // Attribute value (quoted or unquoted)
+        let (quote_ch, val_start, val_end, next_p) = match b.get(p).copied() {
+            Some(q @ (b'"' | b'\'')) => {
+                let vs = p + 1;
+                let mut ve = vs;
+                while ve < end && b.get(ve) != Some(&q) {
+                    ve += 1;
+                }
+                let np = if ve < end { ve + 1 } else { ve };
+                (Some(char::from(q)), vs, ve, np)
+            }
+            _ => {
+                let vs = p;
+                let mut ve = vs;
+                while ve < end && b.get(ve).is_some_and(|&c| !c.is_ascii_whitespace()) {
+                    ve += 1;
+                }
+                (None, vs, ve, ve)
+            }
+        };
+        let raw_val = s.get(val_start..val_end).unwrap_or("");
+        if is_rewritable_html_attr(tag_lower, &attr_lower) {
+            let unescaped = raw_val.replace("&amp;", "&");
+            if let Some(rewritten) = rewriter.rewrite_str(&unescaped) {
+                let escaped = rewritten.replace('&', "&amp;");
+                if let Some(q) = quote_ch {
+                    out.push(q);
+                    out.push_str(&escaped);
+                    out.push(q);
+                } else {
+                    out.push_str(&escaped);
+                }
+                p = next_p;
+                continue;
+            }
+        }
+        if let Some(orig) = s.get(p..next_p) {
+            out.push_str(orig);
+        }
+        p = next_p;
+    }
+}
+
+/// Decompresses (when `encoding` is `"gzip"` or `"deflate"`), rewrites HTML
+/// links via [`rewrite_html`], and re-compresses into the same content coding
+/// (upstream `apimachinery/pkg/util/proxy/transport.go:218-272`). Unknown
+/// encodings pass through untouched.
+///
+/// # Errors
+/// Malformed gzip / deflate payload.
+pub fn rewrite_html_encoded(
+    raw: &[u8],
+    encoding: &str,
+    rewriter: &UrlRewriter<'_>,
+) -> std::io::Result<Vec<u8>> {
+    match encoding {
+        "" => Ok(rewrite_html(raw, rewriter)),
+        "gzip" => {
+            let mut dec = GzDecoder::new(raw);
+            let mut plain = Vec::new();
+            dec.read_to_end(&mut plain)?;
+            let rewritten = rewrite_html(&plain, rewriter);
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&rewritten)?;
+            enc.finish()
+        }
+        "deflate" => {
+            let mut dec = DeflateDecoder::new(raw);
+            let mut plain = Vec::new();
+            dec.read_to_end(&mut plain)?;
+            let rewritten = rewrite_html(&plain, rewriter);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(&rewritten)?;
+            enc.finish()
+        }
+        _ => Ok(raw.to_vec()),
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +781,7 @@ mod tests {
             ("impersonate-user", "root"),
             ("impersonate-extra-scopes", "x"),
             ("x-remote-user", "system:admin"),
+            ("x-remote-uid", "uid-123"),
             ("x-remote-group", "system:masters"),
             ("x-remote-extra-scopes", "all"),
             ("x-remote-extra-", "empty-suffix"),
@@ -374,5 +877,52 @@ mod tests {
         assert!(r("https://example.com/a").is_none());
         assert!(r("//evil.example/a").is_none());
         assert!(r("relative/path").is_none());
+        // Already prefixed Location must NOT be prefixed a second time (`transport.go:164`).
+        assert!(
+            r("/api/v1/namespaces/ns/pods/web:8080/proxy/already").is_none(),
+            "already-prefixed Location must stay unchanged"
+        );
+        // Same-Host (`sourceRequestHost`) redirect is also rewritten (`transport.go:149`).
+        let same_host = rewrite_location_with_host(
+            &HeaderValue::from_static("http://api.example/dashboard"),
+            "10.0.0.1:8080",
+            "api.example",
+            "",
+            "",
+            p,
+        )
+        .unwrap();
+        assert_eq!(
+            same_host,
+            "http://api.example/api/v1/namespaces/ns/pods/web:8080/proxy/dashboard"
+        );
+    }
+
+    #[test]
+    fn rewrites_html_links_and_preserves_scripts_and_prefixed_urls() {
+        let p = "/api/v1/namespaces/default/services/web/proxy";
+        let rw = UrlRewriter {
+            scheme: "",
+            host: "",
+            path_prepend: p,
+            source_url_host: "10.0.0.1:8080",
+            source_request_host: "api.example",
+        };
+        let html = br#"<html><head><link rel="stylesheet" href="/assets/app.css"></head><body><a href="/next/">Next</a><a href="/api/v1/namespaces/default/services/web/proxy/kept">Kept</a><a href="https://other.example/x">Ext</a><img src="http://10.0.0.1:8080/logo.png"><script src="/app.js">const x = '<a href="/not-touched">';</script></body></html>"#;
+        let out = String::from_utf8(rewrite_html(html, &rw)).unwrap();
+        assert!(
+            out.contains(&format!(r#"href="{p}/assets/app.css""#)),
+            "{out}"
+        );
+        assert!(out.contains(&format!(r#"href="{p}/next/""#)), "{out}");
+        assert!(out.contains(&format!(r#"href="{p}/kept""#)), "{out}");
+        assert!(!out.contains(&format!("{p}{p}")), "double-prefixed: {out}");
+        assert!(out.contains(r#"href="https://other.example/x""#), "{out}");
+        assert!(out.contains(&format!(r#"src="{p}/logo.png""#)), "{out}");
+        assert!(out.contains(&format!(r#"src="{p}/app.js""#)), "{out}");
+        assert!(
+            out.contains(r#"const x = '<a href="/not-touched">';"#),
+            "{out}"
+        );
     }
 }

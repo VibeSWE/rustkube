@@ -468,7 +468,7 @@ async fn accept_loop<S>(
             biased;
             _ = &mut shutdown => break,
             res = listener.accept() => {
-                let Ok((stream, _)) = res else {
+                let Ok((stream, peer_addr)) = res else {
                     // PERF-ALLOW(fast-polling-timer): transient accept error backoff
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
@@ -480,7 +480,15 @@ async fn accept_loop<S>(
                 // PERF-ALLOW(spawn-in-loop): one task per accepted connection
                 conns.push(tokio::spawn(async move {
                     match acceptor {
-                        None => Box::pin(serve_conn(TokioIo::new(stream), Vec::new(), shared)).await,
+                        None => {
+                            Box::pin(serve_conn(
+                                TokioIo::new(stream),
+                                peer_addr,
+                                Vec::new(),
+                                shared,
+                            ))
+                            .await;
+                        }
                         Some(a) => {
                             let Ok(Ok(tls)) =
                                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(stream)).await
@@ -493,7 +501,7 @@ async fn accept_loop<S>(
                                 .peer_certificates()
                                 .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
                                 .unwrap_or_default();
-                            Box::pin(serve_conn(TokioIo::new(tls), certs, shared)).await;
+                            Box::pin(serve_conn(TokioIo::new(tls), peer_addr, certs, shared)).await;
                         }
                     }
                 }));
@@ -511,8 +519,12 @@ async fn accept_loop<S>(
     }
 }
 
-async fn serve_conn<S, I>(io: TokioIo<I>, certs: Vec<Vec<u8>>, shared: Arc<Shared<S>>)
-where
+async fn serve_conn<S, I>(
+    io: TokioIo<I>,
+    peer_addr: SocketAddr,
+    certs: Vec<Vec<u8>>,
+    shared: Arc<Shared<S>>,
+) where
     S: KvStore + 'static,
     S::Watch: 'static,
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -527,9 +539,10 @@ where
         .max_concurrent_streams(1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
-    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let shared = Arc::clone(&shared);
         let certs = Arc::clone(&certs);
+        req.extensions_mut().insert(peer_addr);
         async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
     });
     let conn = builder.serve_connection_with_upgrades(io, svc);

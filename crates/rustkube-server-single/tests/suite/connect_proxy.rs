@@ -540,28 +540,57 @@ async fn do2_port_forward_rejects_missing_and_mismatched_uid_before_upgrade() {
     handle.shutdown().await.unwrap();
 }
 
-/// Host's non-loopback IPv4 source address (for global-unicast proxy tests).
+/// Host's bindable global-unicast IPv4 address (for global-unicast proxy tests).
+/// Tries the default-route UDP probe first, then scans Linux `/proc/net/fib_trie`
+/// for any bindable local non-loopback / non-link-local IPv4 address so offline
+/// environments with a local interface IP still work.
 fn routable_ipv4() -> Option<Ipv4Addr> {
-    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    match s.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() => {
-            Some(ip)
+    let is_usable = |ip: Ipv4Addr| {
+        !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_link_local()
+            && !ip.is_broadcast()
+            && !ip.is_multicast()
+            && std::net::TcpListener::bind((ip, 0)).is_ok()
+    };
+    if let Ok(s) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        if s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).is_ok() {
+            if let Ok(SocketAddr::V4(v4)) = s.local_addr() {
+                if is_usable(*v4.ip()) {
+                    return Some(*v4.ip());
+                }
+            }
         }
-        _ => None,
     }
+    if let Ok(trie) = std::fs::read_to_string("/proc/net/fib_trie") {
+        let mut last_ip: Option<Ipv4Addr> = None;
+        for line in trie.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("|-- ") {
+                last_ip = rest.parse::<Ipv4Addr>().ok();
+            } else if t.contains("/32 host LOCAL") {
+                if let Some(ip) = last_ip.take() {
+                    if is_usable(ip) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Finding (2) on the shipped server: `pods/proxy`, `services/proxy`, and
 /// non-kubelet `nodes/proxy` reach `https:` backends with self-signed certs
 /// (no IP SAN, unrelated CA), matching upstream `CreateProxyTransport`
 /// (`pkg/controlplane/apiserver/config.go:433-442`), while kubelet `nodes/proxy`
-/// remains verified mTLS.
+/// remains verified mTLS and leading-zero kubelet port (`0<port>`) does NOT
+/// present the kubelet client cert (`node/strategy.go:281`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn do3_https_proxy_reaches_self_signed_pod_service_and_node_backends() {
-    let Some(host_ip) = routable_ipv4() else {
-        return;
-    };
+    let host_ip = routable_ipv4().expect(
+        "test host must have a bindable global-unicast IPv4 address for shipped HTTPS proxy test",
+    );
     // Unrelated self-signed CA + server cert with DNS CN only (no IP SAN).
     let rogue_ca = rk_authn::ClusterCa::generate(
         &rk_authn::CaBootstrapConfig::default(),
@@ -725,6 +754,38 @@ async fn do3_https_proxy_reaches_self_signed_pod_service_and_node_backends() {
     )
     .await;
     assert_eq!((code, body.as_str()), (200, "ok"));
+
+    // P0-1 on shipped server: leading-zero kubelet port (`https:N:0<port>`)
+    // uses the plain proxy transport with NO kubelet client cert (`node/strategy.go:281`),
+    // so the kubelet rejects it with 401 Unauthorized.
+    let kubelet_port = handle.kubelet_addr().expect("kubelet addr").port();
+    let (code, body) = raw_https_get(
+        addr,
+        &format!("/api/v1/nodes/https:https-proxy-node:0{kubelet_port}/proxy/healthz"),
+        ca,
+        admin,
+    )
+    .await;
+    assert_eq!(
+        code, 401,
+        "leading-zero kubelet port must not send kubelet client cert: {body}"
+    );
+
+    // P1-9 on shipped server: `/nodes/N/proxy/metrics/resource` is backed by
+    // live `CgroupV2StatsSource` (not default empty `StaticStatsSource`),
+    // returning real node CPU / memory metrics on Linux cgroup v2 hosts.
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/nodes/https-proxy-node/proxy/metrics/resource",
+        ca,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.contains("node_memory_working_set_bytes"),
+        "expected live node resource metrics, got: {body}"
+    );
 
     backend_task.abort();
     handle.shutdown().await.unwrap();

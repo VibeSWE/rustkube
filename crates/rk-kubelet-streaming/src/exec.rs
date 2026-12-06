@@ -49,18 +49,22 @@ const PTY_STDIN_MIN_QUEUE_BYTES: usize = 1024 * 1024;
 /// Liveness WebSocket Ping cadence while stdin writes are stalled in backpressure.
 const STALLED_STDIN_PING_INTERVAL: Duration = Duration::from_millis(120);
 const HEADER_STREAM_PROTOCOL: &str = "x-stream-protocol-version";
+const HEADER_ACCEPTED_STREAM_PROTOCOLS: &str = "x-accepted-stream-protocol-versions";
 const HEADER_WS_KEY: &str = "sec-websocket-key";
 const HEADER_WS_VERSION: &str = "sec-websocket-version";
 const HEADER_WS_ACCEPT: &str = "sec-websocket-accept";
 
-/// Rejection reason during HTTP upgrade negotiation (`400 Bad Request` or
-/// `405 Method Not Allowed`).
+/// Rejection reason during HTTP upgrade negotiation (`400 Bad Request`,
+/// `403 Forbidden`, or `405 Method Not Allowed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeError {
-    /// HTTP status code (`400` or `405`).
+    /// HTTP status code (`400`, `403`, or `405`).
     pub status: StatusCode,
     /// Optional `Allow` header value (for `405`).
     pub allow: Option<&'static str>,
+    /// Optional `X-Accepted-Stream-Protocol-Versions` header values (for `403`,
+    /// upstream `k8s.io/streaming/pkg/httpstream/httpstream.go:189-197`).
+    pub accepted_protocols: &'static [&'static str],
     /// Human-readable reason.
     pub reason: String,
 }
@@ -72,6 +76,23 @@ impl UpgradeError {
         Self {
             status: StatusCode::BAD_REQUEST,
             allow: None,
+            accepted_protocols: &[],
+            reason: reason.into(),
+        }
+    }
+
+    /// `403 Forbidden` SPDY subprotocol negotiation failure advertising the
+    /// accepted stream protocols in `X-Accepted-Stream-Protocol-Versions`
+    /// (`k8s.io/streaming/pkg/httpstream/httpstream.go:189-197`).
+    #[cold]
+    pub fn forbidden_protocols(
+        accepted_protocols: &'static [&'static str],
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            allow: None,
+            accepted_protocols,
             reason: reason.into(),
         }
     }
@@ -82,6 +103,7 @@ impl UpgradeError {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
             allow: Some(allow),
+            accepted_protocols: &[],
             reason: reason.into(),
         }
     }
@@ -1056,6 +1078,12 @@ pub(crate) fn upgrade_error_response(err: &UpgradeError) -> Response<ResBody> {
     if let Some(allow) = err.allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
+    }
+    for proto in err.accepted_protocols {
+        resp.headers_mut().append(
+            HeaderName::from_static(HEADER_ACCEPTED_STREAM_PROTOCOLS),
+            HeaderValue::from_static(proto),
+        );
     }
     resp
 }

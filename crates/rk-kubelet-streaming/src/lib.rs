@@ -57,7 +57,7 @@ mod sys;
 
 pub use backend::{
     AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,
-    ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
+    PortForwardTarget, ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
 };
 pub use error::{BackendError, ErrorKind};
 pub use server::{

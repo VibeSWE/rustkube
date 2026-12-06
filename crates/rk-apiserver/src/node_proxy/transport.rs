@@ -58,8 +58,8 @@ pub(crate) type ReqBody = BoxBody<Bytes, BoxError>;
 /// Smallest `max_buf_size` hyper accepts.
 const MIN_HEAD_BYTES: usize = 8192;
 
-/// `502 Bad Gateway` (upstream unreachable, TLS verification failure, bad
-/// upgrade answer).
+/// `502 Bad Gateway` (upstream unreachable on upgrade / stream paths, TLS
+/// verification failure, bad upgrade answer).
 #[cold]
 #[inline(never)]
 pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
@@ -68,6 +68,22 @@ pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
         "BadGateway",
         format!("error dialing backend: {msg}"),
     ))
+}
+
+/// `503 ServiceUnavailable` for ordinary (non-upgrade) proxy transport
+/// failures, matching upstream `apimachinery/pkg/util/proxy/transport.go:104`:
+/// `errors.NewServiceUnavailable(fmt.Sprintf("error trying to reach service: %v", err))`.
+#[cold]
+#[inline(never)]
+pub(crate) fn service_unavailable_reach(err: ApiError) -> ApiError {
+    if err.code() != 502 {
+        return err;
+    }
+    let detail = err
+        .message()
+        .strip_prefix("error dialing backend: ")
+        .unwrap_or_else(|| err.message());
+    ApiError::unavailable(format!("error trying to reach service: {detail}"))
 }
 
 #[cold]
@@ -230,10 +246,41 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    /// Upstream `node/strategy.go:274` (`isProxyableHostname`) and
+    /// `pod/strategy.go:608`: validates that a proxy target resolves exclusively
+    /// to global-unicast addresses BEFORE `proxyRedirectsforRootPath` (`301`).
+    pub(crate) async fn validate_proxyable(&self, up: &Upstream) -> ApiResult<()> {
+        if !up.proxyable_only || self.allow_non_global_unicast {
+            return Ok(());
+        }
+        match &up.host {
+            Host::Ip(ip) => {
+                if !is_global_unicast(*ip) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+            Host::Name(n) => {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((n.as_str(), 0_u16))
+                    .await
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(ApiError::bad_request("no addresses for hostname"));
+                }
+                if addrs.iter().any(|a| !is_global_unicast(a.ip())) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn resolve(&self, up: &Upstream) -> ApiResult<Vec<SocketAddr>> {
+        let port = up.port.dial_port().map_err(bad_gateway)?;
         let addrs: Vec<SocketAddr> = match &up.host {
-            Host::Ip(ip) => vec![SocketAddr::new(*ip, up.port)],
-            Host::Name(n) => tokio::net::lookup_host((n.as_str(), up.port))
+            Host::Ip(ip) => vec![SocketAddr::new(*ip, port)],
+            Host::Name(n) => tokio::net::lookup_host((n.as_str(), port))
                 .await
                 .map_err(|e| bad_gateway(format_args!("resolving {n:?}: {e}")))?
                 .collect(),

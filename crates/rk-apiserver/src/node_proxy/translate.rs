@@ -31,7 +31,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
-use rk_stream::channel::CLOSE_CHANNEL;
 use rk_stream::channel::status;
 use rk_stream::spdy::exec::ExecStreams;
 use rk_stream::spdy::portforward::{self as spdy_pf, PortForwardPairer, PortForwardStreams};
@@ -41,7 +40,7 @@ use rk_stream::ws::channel::{
     serve_exec_with_options,
 };
 use rk_stream::ws::frame::{
-    CLOSE_INTERNAL_ERROR, CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode,
+    CLOSE_INTERNAL_ERROR, CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec,
 };
 use rk_stream::ws::handshake::PortForwardProtocol;
 use rk_stream::{Channel, ChannelMsg, ChannelSet, Role, StreamOptions, StreamProtocol};
@@ -54,8 +53,12 @@ use super::MAX_WS_MESSAGE;
 use super::transport::{Activity, ProxyBody, Tracked, idle_watchdog, stopped};
 use crate::error::{ApiError, ApiResult};
 
-/// The v5 channel protocol (port-forward framing of v4 plus half-close).
-const V5_CHANNEL: &str = "v5.channel.k8s.io";
+/// The v4 base64 channel protocol (upstream CRI `pkg/streaming/portforward/websocket.go:100`).
+pub(crate) const V4_BASE64_CHANNEL: &str = "v4.base64.channel.k8s.io";
+/// SPDY-over-WebSocket tunneling prefix (`apimachinery/pkg/util/portforward/constants.go:22`).
+const SPDY_TUNNEL_PREFIX: &str = "SPDY/3.1+";
+/// Kubernetes subprotocol suffix (`apimachinery/pkg/util/portforward/constants.go:21`).
+const K8S_SUFFIX: &str = ".k8s.io";
 /// Messages queued per bridge direction.
 const QUEUE: usize = 16;
 /// Most error-stream bytes surfaced per forwarded port.
@@ -123,56 +126,109 @@ impl LogFraming {
     }
 }
 
-/// WebSocket port-forward framings the API server terminates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// WebSocket port-forward framings matching upstream
+/// `pkg/registry/core/pod/rest/subresources.go:303` (`SPDY/3.1+*.k8s.io` tunnel)
+/// and CRI `pkg/streaming/portforward/websocket.go:100` (`""`,
+/// `v4.channel.k8s.io`, `v4.base64.channel.k8s.io`).
+///
+/// `v5.channel.k8s.io` is not an upstream port-forward subprotocol and is
+/// rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortForwardFraming {
-    /// `v4.channel.k8s.io` (`v5: false`) or `v5.channel.k8s.io` (`v5: true`,
-    /// with `[255, channel]` half-close) channel framing; requires `?ports=`.
+    /// Binary or base64 v4 channel framing (`""`, `v4.channel.k8s.io`, or
+    /// `v4.base64.channel.k8s.io`); requires `?ports=`.
     Channel {
-        /// `v5.channel.k8s.io`.
-        v5: bool,
+        /// Base64-encoded text frames (`v4.base64.channel.k8s.io`).
+        base64: bool,
+        /// Echo `Sec-WebSocket-Protocol` in `101` (`false` when client offered none).
+        echo_protocol: bool,
     },
-    /// `SPDY/3.1+portforward.k8s.io`: a SPDY session tunnelled through binary
-    /// messages, spliced to the kubelet's SPDY connection as bytes.
-    SpdyTunnel,
+    /// `SPDY/3.1+<proto>.k8s.io`: a SPDY session tunnelled through binary
+    /// WebSocket messages, spliced to the kubelet's SPDY connection as bytes.
+    SpdyTunnel {
+        /// Stripped SPDY protocols (`X-Stream-Protocol-Version`) to offer upstream.
+        spdy_protocols: Vec<String>,
+    },
 }
 
 impl PortForwardFraming {
-    /// The first offered framing (client order).
+    /// Negotiates a WebSocket port-forward framing per upstream
+    /// `subresources.go:303-305`, `streamtunnel.go:119-127`, and CRI
+    /// `portforward/websocket.go:100`.
     ///
     /// # Errors
     /// No supported framing offered (`400`), or channel framing without any
-    /// `?ports=` (`400`, upstream "query parameter \"port\" is required").
+    /// `?ports=` (`400`, upstream `"query parameter \"port\" is required"`).
     pub fn negotiate(offered: &[String], ports: &[u16]) -> ApiResult<Self> {
-        let framing = offered
+        // Upstream `subresources.go:304` checks `IsWebSocketRequestWithTunnelingProtocol`
+        // first (`SPDY/3.1+*.k8s.io`), routing to `TunnelingHandler` which strips the
+        // `SPDY/3.1+` prefix and negotiates `X-Stream-Protocol-Version` with the kubelet.
+        let spdy_protocols: Vec<String> = offered
             .iter()
-            .find_map(|p| match p.trim() {
-                V5_CHANNEL => Some(Self::Channel { v5: true }),
-                p => match PortForwardProtocol::from_name(p)? {
-                    PortForwardProtocol::V4Channel => Some(Self::Channel { v5: false }),
-                    PortForwardProtocol::SpdyTunnel => Some(Self::SpdyTunnel),
-                },
-            })
-            .ok_or_else(|| {
-                ApiError::bad_request(
-                    "none of the offered Sec-WebSocket-Protocol values is supported (want SPDY/3.1+portforward.k8s.io, v5.channel.k8s.io or v4.channel.k8s.io)",
-                )
-            })?;
+            .map(|p| p.trim())
+            .filter(|p| p.starts_with(SPDY_TUNNEL_PREFIX) && p.ends_with(K8S_SUFFIX))
+            .filter_map(|p| p.strip_prefix(SPDY_TUNNEL_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        if !spdy_protocols.is_empty() {
+            return Ok(Self::SpdyTunnel { spdy_protocols });
+        }
+
+        let framing = if offered.is_empty() {
+            Self::Channel {
+                base64: false,
+                echo_protocol: false,
+            }
+        } else {
+            offered
+                .iter()
+                .find_map(|p| match p.trim() {
+                    "" => Some(Self::Channel {
+                        base64: false,
+                        echo_protocol: false,
+                    }),
+                    p if p == PortForwardProtocol::V4Channel.name() => Some(Self::Channel {
+                        base64: false,
+                        echo_protocol: true,
+                    }),
+                    V4_BASE64_CHANNEL => Some(Self::Channel {
+                        base64: true,
+                        echo_protocol: true,
+                    }),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "requested protocol(s) are not supported (want SPDY/3.1+portforward.k8s.io, v4.channel.k8s.io, v4.base64.channel.k8s.io, or empty)",
+                    )
+                })?
+        };
         if matches!(framing, Self::Channel { .. }) && ports.is_empty() {
             return Err(ApiError::bad_request(
-                "query parameter \"ports\" is required for channel port forwarding",
+                "query parameter \"port\" is required",
             ));
         }
         Ok(framing)
     }
 
-    /// The `Sec-WebSocket-Protocol` to echo.
+    /// The `Sec-WebSocket-Protocol` to echo for channel framings (`None` when
+    /// the empty subprotocol was negotiated).
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> Option<&'static str> {
         match self {
-            Self::Channel { v5: true } => V5_CHANNEL,
-            Self::Channel { v5: false } => PortForwardProtocol::V4Channel.name(),
-            Self::SpdyTunnel => PortForwardProtocol::SpdyTunnel.name(),
+            Self::Channel {
+                echo_protocol: false,
+                ..
+            } => None,
+            Self::Channel {
+                base64: false,
+                echo_protocol: true,
+            } => Some(PortForwardProtocol::V4Channel.name()),
+            Self::Channel {
+                base64: true,
+                echo_protocol: true,
+            } => Some(V4_BASE64_CHANNEL),
+            Self::SpdyTunnel { .. } => Some(PortForwardProtocol::SpdyTunnel.name()),
         }
     }
 }
@@ -362,20 +418,18 @@ async fn bridge_exec(session: &Session, ws: ChannelSet, spdy: StreamProtocol, op
 enum Out {
     Data(usize, Bytes),
     Error(usize, Bytes),
-    /// v5: the kubelet ended port `index`'s data stream.
-    Eof(usize),
     Pong(Bytes),
     Close(u16),
 }
 
-/// WebSocket `v4` / `v5.channel.k8s.io` port-forward ⇄ SPDY
-/// `portforward.k8s.io`. The forward ends (normal Close) once the kubelet
-/// ended every port's data stream, or with the client.
+/// WebSocket `""` / `v4.channel.k8s.io` / `v4.base64.channel.k8s.io`
+/// port-forward ⇄ SPDY `portforward.k8s.io`. The forward ends (normal Close)
+/// once the kubelet ended every port's data stream, or with the client.
 pub(crate) async fn port_forward<C, U>(
     client: C,
     upstream: U,
     ports: Vec<u16>,
-    v5: bool,
+    base64: bool,
     mut stop: watch::Receiver<Option<Instant>>,
     idle: Duration,
 ) where
@@ -401,7 +455,6 @@ pub(crate) async fn port_forward<C, U>(
             port,
             rx,
             out_tx.clone(),
-            v5,
         ));
     }
     let all_done = {
@@ -413,10 +466,10 @@ pub(crate) async fn port_forward<C, U>(
         }
     };
     let reader = async move {
-        pf_reader(rd, codec.clone(), (inputs, budget), out_tx, v5).await;
+        pf_reader(rd, codec.clone(), (inputs, budget), out_tx, base64).await;
         core::future::pending::<()>().await;
     };
-    let writer = pf_writer(wr, PortForwardCodec::new(Role::Server, ports).ok(), out_rx);
+    let writer = pf_writer(wr, ports, base64, out_rx);
     let watchdog = idle_watchdog(&activity, idle);
     tokio::select! {
         () = writer => {}
@@ -432,61 +485,110 @@ pub(crate) async fn port_forward<C, U>(
 /// connection's [`PF_UPLOAD_BUDGET`] until the kubelet stream took it.
 type Upload = (Bytes, Option<OwnedSemaphorePermit>);
 
-/// Decodes client messages: data to its port's SPDY stream (a v5
-/// `[255, data channel]` half-closes it), pings answered, Close (or EOF / a
-/// protocol error) ends the forward. Queued upload bytes across all ports
-/// are bounded by the shared `budget` ([`PF_UPLOAD_BUDGET`]).
+/// Decodes a `v4.base64.channel.k8s.io` client frame (`[channel_char, base64...]`)
+/// into the raw `[channel_byte, bytes...]` representation expected by
+/// [`PortForwardCodec`], matching upstream `wsstream/conn.go:375-387,446-452`.
+fn decode_base64_pf_frame(raw: &[u8]) -> Option<Bytes> {
+    let (&ch_byte, rest) = raw.split_first()?;
+    let ch = ch_byte.checked_sub(b'0')?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(rest)
+        .ok()?;
+    let mut out = Vec::with_capacity(1 + decoded.len());
+    out.push(ch);
+    out.extend_from_slice(&decoded);
+    Some(Bytes::from(out))
+}
+
+/// Encodes a channel frame as `v4.base64.channel.k8s.io` text message
+/// (`string('0' + ch) + base64(data)`), matching upstream `wsstream/conn.go:402-407`.
+fn encode_base64_pf_frame(ws: &mut WsCodec, ch: u8, data: &[u8], out: &mut BytesMut) {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    let mut text = String::with_capacity(2 + b64.len());
+    if let Some(c) = char::from_u32(u32::from(b'0') + u32::from(ch)) {
+        text.push(c);
+    } else {
+        return;
+    }
+    text.push_str(&b64);
+    ws.encode(&Message::Text(Bytes::from(text)), out);
+}
+
+/// Decodes client messages: data to its port's SPDY stream, pings answered,
+/// Close (or EOF / a protocol error) ends the forward. Queued upload bytes
+/// across all ports are bounded by the shared `budget` ([`PF_UPLOAD_BUDGET`]).
 async fn pf_reader<R: AsyncRead + Unpin>(
     mut rd: R,
     mut codec: PortForwardCodec,
     (inputs, budget): (Vec<mpsc::Sender<Upload>>, Arc<Semaphore>),
     out: mpsc::Sender<Out>,
-    v5: bool,
+    base64: bool,
 ) {
-    let mut inputs: Vec<Option<mpsc::Sender<Upload>>> = inputs.into_iter().map(Some).collect();
+    let inputs: Vec<Option<mpsc::Sender<Upload>>> = inputs.into_iter().map(Some).collect();
     let mut ws = WsCodec::new(Role::Server, MAX_WS_MESSAGE);
     let mut buf = BytesMut::with_capacity(8 * 1024);
     loop {
         loop {
             match ws.decode(&mut buf) {
-                Ok(Some(Message::Binary(payload)))
-                    if v5 && payload.first() == Some(&CLOSE_CHANNEL) =>
-                {
-                    let &[_, channel] = payload.as_ref() else {
-                        drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
-                        return;
+                Ok(Some(Message::Binary(payload))) => {
+                    let frame = if base64 {
+                        match decode_base64_pf_frame(&payload) {
+                            Some(f) => f,
+                            None => {
+                                drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                                return;
+                            }
+                        }
+                    } else {
+                        payload
                     };
-                    // Error channels are server → client only: ignore.
-                    if channel % 2 == 0 {
-                        if let Some(slot) = inputs.get_mut(usize::from(channel / 2)) {
-                            // Dropping the sender FINs the kubelet's data stream.
-                            *slot = None;
+                    match codec.decode(frame) {
+                        Ok(Some(PortForwardMsg::Data { index, payload })) => {
+                            if let Some(Some(tx)) = inputs.get(index) {
+                                let permit = match u32::try_from(payload.len()) {
+                                    Ok(0) => None,
+                                    Ok(n) => Arc::clone(&budget).acquire_many_owned(n).await.ok(),
+                                    Err(_) => {
+                                        drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                                        return;
+                                    }
+                                };
+                                drop(tx.send((payload, permit)).await);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                            return;
                         }
                     }
                 }
-                Ok(Some(Message::Binary(payload))) => match codec.decode(payload) {
-                    Ok(Some(PortForwardMsg::Data { index, payload })) => {
-                        if let Some(Some(tx)) = inputs.get(index) {
-                            // Every message is at most `MAX_WS_MESSAGE` (<
-                            // the budget), so this always fits eventually.
-                            let permit = match u32::try_from(payload.len()) {
-                                Ok(0) => None,
-                                Ok(n) => Arc::clone(&budget).acquire_many_owned(n).await.ok(),
-                                Err(_) => {
-                                    drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
-                                    return;
-                                }
-                            };
-                            // A finished port drops its receiver: discard.
-                            drop(tx.send((payload, permit)).await);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
+                Ok(Some(Message::Text(payload))) if base64 => {
+                    let Some(frame) = decode_base64_pf_frame(&payload) else {
                         drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
                         return;
+                    };
+                    match codec.decode(frame) {
+                        Ok(Some(PortForwardMsg::Data { index, payload })) => {
+                            if let Some(Some(tx)) = inputs.get(index) {
+                                let permit = match u32::try_from(payload.len()) {
+                                    Ok(0) => None,
+                                    Ok(n) => Arc::clone(&budget).acquire_many_owned(n).await.ok(),
+                                    Err(_) => {
+                                        drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                                        return;
+                                    }
+                                };
+                                drop(tx.send((payload, permit)).await);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                            return;
+                        }
                     }
-                },
+                }
                 Ok(Some(Message::Ping(p))) => drop(out.send(Out::Pong(p)).await),
                 Ok(Some(Message::Text(_) | Message::Pong(_))) => {}
                 Ok(Some(Message::Close(_))) => {
@@ -514,15 +616,26 @@ async fn pf_reader<R: AsyncRead + Unpin>(
 /// Close is sent or the client is gone.
 async fn pf_writer<W: AsyncWrite + Unpin>(
     mut wr: W,
-    codec: Option<PortForwardCodec>,
+    ports: Vec<u16>,
+    base64: bool,
     mut rx: mpsc::Receiver<Out>,
 ) {
-    let Some(mut codec) = codec else {
+    let Ok(mut codec) = PortForwardCodec::new(Role::Server, ports.clone()) else {
         return;
     };
     let mut ws = WsCodec::new(Role::Server, MAX_WS_MESSAGE);
     let mut buf = BytesMut::new();
-    codec.encode_initial(&mut ws, &mut buf);
+    if base64 {
+        for (idx, &port) in ports.iter().enumerate() {
+            let le = port.to_le_bytes();
+            if let (Ok(data_ch), Ok(err_ch)) = (u8::try_from(idx * 2), u8::try_from(idx * 2 + 1)) {
+                encode_base64_pf_frame(&mut ws, data_ch, &le, &mut buf);
+                encode_base64_pf_frame(&mut ws, err_ch, &le, &mut buf);
+            }
+        }
+    } else {
+        codec.encode_initial(&mut ws, &mut buf);
+    }
     if wr.write_all(&buf).await.is_err() || wr.flush().await.is_err() {
         return;
     }
@@ -530,15 +643,32 @@ async fn pf_writer<W: AsyncWrite + Unpin>(
     while let Some(out) = rx.recv().await {
         let mut last = false;
         let encoded = match out {
-            Out::Data(index, data) => codec.encode_data(index, &data, &mut ws, &mut buf),
-            Out::Error(index, text) => codec.encode_error(index, &text, &mut ws, &mut buf),
-            Out::Eof(index) => match u8::try_from(index * 2) {
-                Ok(channel) => {
-                    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, channel]], &mut buf);
-                    Ok(())
+            Out::Data(index, data) => {
+                if base64 {
+                    match u8::try_from(index * 2) {
+                        Ok(ch) => {
+                            encode_base64_pf_frame(&mut ws, ch, &data, &mut buf);
+                            Ok(())
+                        }
+                        Err(_) => return,
+                    }
+                } else {
+                    codec.encode_data(index, &data, &mut ws, &mut buf)
                 }
-                Err(_) => return,
-            },
+            }
+            Out::Error(index, text) => {
+                if base64 {
+                    match u8::try_from(index * 2 + 1) {
+                        Ok(ch) => {
+                            encode_base64_pf_frame(&mut ws, ch, &text, &mut buf);
+                            Ok(())
+                        }
+                        Err(_) => return,
+                    }
+                } else {
+                    codec.encode_error(index, &text, &mut ws, &mut buf)
+                }
+            }
             Out::Pong(p) => {
                 ws.encode(&Message::Pong(p), &mut buf);
                 Ok(())
@@ -566,25 +696,12 @@ async fn pf_writer<W: AsyncWrite + Unpin>(
 /// One forwarded port: a SPDY `data` / `error` stream pair (request id = the
 /// port's index); kubelet data and error text flow to the client, client
 /// data to the kubelet (its end FINs the stream).
-///
-/// The kubelet's `error` stream is read **concurrently** with both data
-/// directions:
-///
-/// * error text (a refused dial, a failed copy), a reset `error` stream or a
-///   reset / failed `data` stream is a failure: the error is delivered on the port's error channel
-///   at once (a reset without text gets a synthesized message) and the
-///   upload is cancelled — a quiet client never waits for its own upload to
-///   end before learning that the port is gone;
-/// * a clean kubelet half-close (`data` FIN, no error text) is not: the
-///   upload keeps flowing until the client ends it (v5 `[255, ch]`, Close or
-///   EOF). Done once both directions ended.
 async fn forward_port(
     session: Session,
     index: usize,
     port: u16,
     mut input: mpsc::Receiver<Upload>,
     out: mpsc::Sender<Out>,
-    v5: bool,
 ) {
     let PortForwardStreams {
         data, mut error, ..
@@ -627,25 +744,20 @@ async fn forward_port(
     let (mut down_done, mut up_done, mut error_done) = (false, false, false);
     let mut text = Vec::new();
     let mut failure: Option<String> = None;
-    while !(down_done && up_done) && failure.is_none() && text.is_empty() {
+    // WebSocket v4 lacks per-channel half-close: once the backend finishes
+    // writing (`down_done`), the port is done (matching `portforward.rs:1028`).
+    while !down_done && failure.is_none() && text.is_empty() {
         tokio::select! {
             r = &mut down, if !down_done => {
                 down_done = true;
-                match r {
-                    Ok(()) => {
-                        if v5 {
-                            drop(out.send(Out::Eof(index)).await);
-                        }
-                    }
-                    Err(e) => failure = Some(e),
+                if let Err(e) = r {
+                    failure = Some(e);
                 }
             }
             () = &mut up, if !up_done => up_done = true,
             chunk = error.recv(), if !error_done => match chunk {
                 Ok(Some(chunk)) => push_error(&mut text, &chunk),
                 Ok(None) => error_done = true,
-                // A reset error stream is a failure, never a clean EOF: the
-                // client learns it at once and the upload is cancelled.
                 Err(e) => {
                     error_done = true;
                     failure = Some(error_reset(&e));
@@ -653,12 +765,6 @@ async fn forward_port(
             },
         }
     }
-    // The rest of the error text within the grace: after a failure (the
-    // kubelet writes it, then closes the error stream; the upload is
-    // cancelled — dropped with this frame), or trailing text once both
-    // directions ended cleanly (a copy that failed late). A reset within the
-    // grace is a failure exactly as in the loop above: the client always gets
-    // an error on the port's error channel, never a silent normal Close.
     if !error_done {
         if let Ok(Err(reason)) =
             tokio::time::timeout(GRACE, read_error(&mut error, &mut text)).await
@@ -673,10 +779,6 @@ async fn forward_port(
     }
     if !text.is_empty() {
         drop(out.send(Out::Error(index, Bytes::from(text))).await);
-    }
-    if v5 && !down_done {
-        // The data channel ends with the failure.
-        drop(out.send(Out::Eof(index)).await);
     }
 }
 
@@ -719,6 +821,7 @@ fn error_reset(e: &dyn core::fmt::Display) -> String {
 ///   kubelet never dials it.
 ///
 /// Ends with either session, at the inactivity deadline, or at shutdown.
+#[allow(dead_code)]
 pub(crate) async fn spdy_port_forward<C, U>(
     client: C,
     upstream: U,
@@ -1202,34 +1305,51 @@ mod tests {
 
     #[test]
     fn port_forward_framings() {
+        // Tunneling protocol takes precedence (`subresources.go:304`), even when
+        // listed after a channel protocol and without `?ports=`.
         let both = offer(&["v4.channel.k8s.io", "SPDY/3.1+portforward.k8s.io"]);
         assert_eq!(
-            PortForwardFraming::negotiate(&both, &[80]).unwrap(),
-            PortForwardFraming::Channel { v5: false }
+            PortForwardFraming::negotiate(&both, &[]).unwrap(),
+            PortForwardFraming::SpdyTunnel {
+                spdy_protocols: vec!["portforward.k8s.io".to_owned()],
+            }
         );
+        // Empty offer selects default binary v4 with no echoed subprotocol.
+        let empty = PortForwardFraming::negotiate(&[], &[80]).unwrap();
         assert_eq!(
-            PortForwardFraming::Channel { v5: false }.name(),
-            "v4.channel.k8s.io"
+            empty,
+            PortForwardFraming::Channel {
+                base64: false,
+                echo_protocol: false
+            }
         );
-        let v5 = offer(&["v5.channel.k8s.io", "v4.channel.k8s.io"]);
-        let f = PortForwardFraming::negotiate(&v5, &[80]).unwrap();
-        assert_eq!(f, PortForwardFraming::Channel { v5: true });
-        assert_eq!(f.name(), "v5.channel.k8s.io");
-        // Channel framing needs ports; the SPDY tunnel carries them in-band.
+        assert_eq!(empty.name(), None);
+        // `v4.channel.k8s.io` and `v4.base64.channel.k8s.io` both work.
+        let v4 = PortForwardFraming::negotiate(&offer(&["v4.channel.k8s.io"]), &[80]).unwrap();
+        assert_eq!(v4.name(), Some("v4.channel.k8s.io"));
+        let b64 =
+            PortForwardFraming::negotiate(&offer(&["v4.base64.channel.k8s.io"]), &[80]).unwrap();
         assert_eq!(
-            PortForwardFraming::negotiate(&both, &[])
+            b64,
+            PortForwardFraming::Channel {
+                base64: true,
+                echo_protocol: true
+            }
+        );
+        assert_eq!(b64.name(), Some("v4.base64.channel.k8s.io"));
+        // `v5.channel.k8s.io` alone is rejected (CRI `websocket.go:100`).
+        assert_eq!(
+            PortForwardFraming::negotiate(&offer(&["v5.channel.k8s.io"]), &[80])
                 .unwrap_err()
                 .code(),
             400
         );
-        let tunnel = offer(&["SPDY/3.1+portforward.k8s.io"]);
+        // Channel framing needs ports.
         assert_eq!(
-            PortForwardFraming::negotiate(&tunnel, &[]).unwrap(),
-            PortForwardFraming::SpdyTunnel
-        );
-        assert_eq!(
-            PortForwardFraming::SpdyTunnel.name(),
-            "SPDY/3.1+portforward.k8s.io"
+            PortForwardFraming::negotiate(&offer(&["v4.channel.k8s.io"]), &[])
+                .unwrap_err()
+                .code(),
+            400
         );
         assert_eq!(
             PortForwardFraming::negotiate(&offer(&["v3.channel.k8s.io"]), &[80])
@@ -1283,7 +1403,7 @@ mod tests {
             client_io,
             up_io,
             vec![PORT],
-            true,
+            false,
             stop,
             Duration::from_secs(30),
         ));
@@ -1296,7 +1416,6 @@ mod tests {
             while !closed {
                 while let Some(msg) = ws.decode(&mut buf).unwrap() {
                     match msg {
-                        Message::Binary(p) if p.first() == Some(&CLOSE_CHANNEL) => {}
                         Message::Binary(p) => {
                             if let Some(PortForwardMsg::Error { index: 0, payload }) =
                                 codec.decode(p).unwrap()
@@ -1333,21 +1452,15 @@ mod tests {
         drop(kubelet.await);
     }
 
-    /// R5 P1: the v5 client half-closes its upload (`[255, 0]`) and the
-    /// kubelet FINs the data stream, so the port waits out the post-data
-    /// grace on its error stream — where the kubelet then **resets** it. The
-    /// reset is a failure there too: the client gets an error on the port's
-    /// error channel before the normal Close, never a silent Close.
+    /// The kubelet FINs its data half and then resets the error stream well
+    /// inside the post-data grace: the client gets an error on the port's error
+    /// channel before the normal Close, never a silent Close.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn port_forward_reports_error_stream_reset_after_both_data_halves_fin() {
         const PORT: u16 = 8080;
         let (client_io, mut client_peer) = duplex(64 * 1024);
         let (up_io, kubelet_io) = duplex(64 * 1024);
-        let kubelet = tokio::spawn(kubelet_pair(kubelet_io, |mut pair| async move {
-            // The client's half-close arrives as a data-stream FIN ...
-            while let Ok(Some(_)) = pair.data.recv().await {}
-            // ... then the kubelet FINs its half, and resets the error stream
-            // well inside the grace that both data halves ending opened.
+        let kubelet = tokio::spawn(kubelet_pair(kubelet_io, |pair| async move {
             pair.data.close().unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
             pair.error
@@ -1360,28 +1473,18 @@ mod tests {
             client_io,
             up_io,
             vec![PORT],
-            true,
+            false,
             stop,
             Duration::from_secs(30),
         ));
         let mut ws = WsCodec::new(Role::Client, MAX_WS_MESSAGE);
-        let mut out = BytesMut::new();
-        ws.encode(
-            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL, 0])),
-            &mut out,
-        );
-        client_peer.write_all(&out).await.unwrap();
         let mut codec = PortForwardCodec::new(Role::Client, vec![PORT]).unwrap();
         let mut buf = BytesMut::new();
-        let (mut error, mut data_eof, mut closed) = (None, false, false);
+        let (mut error, mut closed) = (None, false);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !closed {
                 while let Some(msg) = ws.decode(&mut buf).unwrap() {
                     match msg {
-                        Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 0] => {
-                            data_eof = true;
-                        }
-                        Message::Binary(p) if p.first() == Some(&CLOSE_CHANNEL) => {}
                         Message::Binary(p) => {
                             if let Some(PortForwardMsg::Error { index: 0, payload }) =
                                 codec.decode(p).unwrap()
@@ -1403,7 +1506,6 @@ mod tests {
         })
         .await
         .expect("the forward never closed");
-        assert!(data_eof, "the kubelet's data FIN never reached the client");
         let payload = error.expect("a reset error stream ended in a silent normal Close");
         let text = String::from_utf8_lossy(&payload);
         assert!(

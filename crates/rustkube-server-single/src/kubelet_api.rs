@@ -78,6 +78,7 @@
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,9 +99,13 @@ use rk_kubelet_streaming::auth::{
 };
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogStatus, ContainerRef, PodRef,
-    ProcessIo, StreamRequest, StreamingBackend,
+    PortForwardTarget, ProcessIo, StreamRequest, StreamingBackend,
 };
 use rk_kubelet_streaming::server::TlsMaterial;
+use rk_kubelet_streaming::stats::{
+    CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry, ResourceSnapshot,
+    ResourceStatsSource,
+};
 use rk_kubelet_streaming::{BackendError, ErrorKind, KubeletServer};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
@@ -261,6 +266,11 @@ impl KubeletApiSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
+        let stats: Arc<dyn ResourceStatsSource> = Arc::new(LiveCgroupStatsSource::new(
+            PathBuf::from("/sys/fs/cgroup"),
+            config.rt_pod_cgroup_parent.clone(),
+            pods.clone(),
+        ));
         let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
             runtime,
             pods,
@@ -268,6 +278,7 @@ impl KubeletApiSetup {
         });
         let handle = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
             .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+            .with_stats(stats)
             .serve_on(listener)
             .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
         Ok(KubeletApi(Some(handle)))
@@ -617,13 +628,145 @@ const fn attempt_state_from_container(c: &rk_kubelet::runtime::ContainerInfo) ->
     }
 }
 
+/// Live cgroup v2 [`ResourceStatsSource`] backing `/metrics/resource` on the
+/// shipped kubelet listener: delegates node CPU + memory working set and
+/// running pod/container cgroup v2 metrics (`<rt_pod_cgroup_parent>/pod-<uid>/ctr-<cid>`)
+/// to [`CgroupV2StatsSource`].
+struct LiveCgroupStatsSource {
+    cgroup_root: PathBuf,
+    pod_cgroup_parent: Option<PathBuf>,
+    pods: KubeletPodLookup,
+    inner: CgroupV2StatsSource,
+}
+
+impl LiveCgroupStatsSource {
+    fn new(
+        cgroup_root: PathBuf,
+        pod_cgroup_parent: Option<PathBuf>,
+        pods: KubeletPodLookup,
+    ) -> Self {
+        let inner = CgroupV2StatsSource::new(&cgroup_root);
+        Self {
+            cgroup_root,
+            pod_cgroup_parent,
+            pods,
+            inner,
+        }
+    }
+}
+
+impl ResourceStatsSource for LiveCgroupStatsSource {
+    fn snapshot(&self) -> ResourceSnapshot {
+        let mut entries = Vec::new();
+        if let Some(parent) = &self.pod_cgroup_parent {
+            if let Ok(rel_parent) = parent.strip_prefix(&self.cgroup_root) {
+                for (pod, status) in self.pods.list_pods_and_statuses() {
+                    let uid = pod.metadata.uid.as_str();
+                    if uid.is_empty() {
+                        continue;
+                    }
+                    let pod_rel = rel_parent.join(format!("pod-{uid}"));
+                    let pod_abs = self.cgroup_root.join(&pod_rel);
+                    if !pod_abs.is_dir() {
+                        continue;
+                    }
+                    let mut containers = Vec::new();
+                    for cs in status
+                        .container_statuses
+                        .iter()
+                        .chain(status.init_container_statuses.iter())
+                        .chain(status.ephemeral_container_statuses.iter())
+                    {
+                        if cs.container_id.is_empty() {
+                            continue;
+                        }
+                        let raw_cid = cs
+                            .container_id
+                            .strip_prefix(CONTAINER_ID_PREFIX)
+                            .unwrap_or(cs.container_id.as_str());
+                        let ctr_rel = pod_rel.join(format!("ctr-{raw_cid}"));
+                        let chosen = if self.cgroup_root.join(&ctr_rel).is_dir() {
+                            ctr_rel
+                        } else {
+                            let legacy = pod_rel.join(raw_cid);
+                            if self.cgroup_root.join(&legacy).is_dir() {
+                                legacy
+                            } else {
+                                continue;
+                            }
+                        };
+                        containers.push(ContainerCgroupEntry {
+                            name: cs.name.clone(),
+                            cgroup_rel_path: chosen,
+                            start_time_seconds: None,
+                        });
+                    }
+                    entries.push(PodCgroupEntry {
+                        namespace: pod.metadata.namespace.clone(),
+                        name: pod.metadata.name.clone(),
+                        cgroup_rel_path: Some(pod_rel),
+                        containers,
+                    });
+                }
+            }
+        }
+        self.inner.set_pods(entries);
+        self.inner.snapshot()
+    }
+}
+
+fn stat_netns_dev_ino(path: &std::path::Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Parsed pinned sandbox identity (`<created_ns>` or `<created_ns>:<dev>:<ino>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedSandboxId {
+    created_ns: u64,
+    netns_dev_ino: Option<(u64, u64)>,
+}
+
+impl PinnedSandboxId {
+    fn encode(self) -> String {
+        match self.netns_dev_ino {
+            Some((dev, ino)) => format!("{}:{dev}:{ino}", self.created_ns),
+            None => self.created_ns.to_string(),
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(':');
+        let created_ns = parts.next()?.parse::<u64>().ok()?;
+        let netns_dev_ino = match (parts.next(), parts.next(), parts.next()) {
+            (None, None, None) => None,
+            (Some(d), Some(i), None) => Some((d.parse::<u64>().ok()?, i.parse::<u64>().ok()?)),
+            _ => return None,
+        };
+        Some(Self {
+            created_ns,
+            netns_dev_ino,
+        })
+    }
+}
+
 impl<R: PodRuntime> NodeLogBackend<R> {
-    /// Resolves `(pod_uid, pinned_netns)` for `pod`'s sandbox: the pod must be
-    /// the kubelet's current one by name (upstream `pkg/kubelet/server/server.go:1253`:
-    /// `pod does not exist`), must match any requested UID
-    /// (`pkg/kubelet/server/server.go:1257`: `pod not found`), and must have a
-    /// ready sandbox in the runtime (`pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:346-353`).
-    async fn resolve_sandbox(&self, pod: &PodRef) -> Result<(String, PathBuf), BackendError> {
+    /// Resolves `(pod_uid, pinned_sandbox, pinned_netns)` for `pod`'s sandbox:
+    /// * missing pod in kubelet view -> `404` (`pkg/kubelet/server/server.go:1253`:
+    ///   `pod does not exist`);
+    /// * requested UID mismatch -> `404` (`pkg/kubelet/server/server.go:1257`:
+    ///   `pod not found`);
+    /// * runtime has no ready sandbox yet -> `500 InternalError` matching upstream
+    ///   `pkg/kubelet/kubelet_pods.go:2899` +
+    ///   `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:352` + CRI `errors.go:46`;
+    /// * when `expected_sandbox` is `Some`, requires the active sandbox's
+    ///   `created_ns` (and netns `(dev, ino)` if pinned) to match the exact sandbox
+    ///   selected at session creation (`kuberuntime_sandbox.go:355`), so a
+    ///   replacement sandbox under the same Pod UID never receives new streams.
+    async fn resolve_sandbox(
+        &self,
+        pod: &PodRef,
+        expected_sandbox: Option<&str>,
+    ) -> Result<(String, PinnedSandboxId, PathBuf), BackendError> {
         let Some((current, _status)) = self.pods.pod_and_status(&pod.namespace, &pod.name) else {
             return Err(BackendError::not_found("pod does not exist"));
         };
@@ -631,27 +774,65 @@ impl<R: PodRuntime> NodeLogBackend<R> {
         if uid.is_empty() || pod.uid.as_ref().is_some_and(|u| *u != uid) {
             return Err(BackendError::not_found("pod not found"));
         }
-        let ready = self
+        let expected = match expected_sandbox {
+            Some(raw) => Some(PinnedSandboxId::parse(raw).ok_or_else(|| {
+                BackendError::internal(format!("invalid pinned sandbox id {raw:?}"))
+            })?),
+            None => None,
+        };
+        let sandboxes = self
             .runtime
             .list_sandboxes()
             .await
-            .map_err(runtime_unavailable)?
+            .map_err(runtime_unavailable)?;
+        // Upstream `kuberuntime_sandbox.go:336`: pick newest ready sandbox for Pod UID.
+        let matching = sandboxes
             .into_iter()
-            .any(|s| {
+            .filter(|s| {
                 s.ready && s.pod_uid == uid && s.namespace == pod.namespace && s.name == pod.name
-            });
-        if !ready {
-            return Err(BackendError::not_found(format!(
-                "pod {}/{} ({uid}) has no running sandbox on this node",
+            })
+            .max_by_key(|s| s.created_ns);
+        let Some(sb) = matching else {
+            return Err(BackendError::internal(format!(
+                "failed to find sandboxID for pod {}/{}_{uid}",
                 pod.namespace, pod.name
             )));
-        }
+        };
         let netns = self.runtime.sandbox_netns(&uid);
-        Ok((uid, netns))
+        let netns_for_stat = netns.clone();
+        let netns_dev_ino =
+            tokio::task::spawn_blocking(move || stat_netns_dev_ino(&netns_for_stat))
+                .await
+                .ok()
+                .flatten();
+        if let Some(want) = expected {
+            if sb.created_ns != want.created_ns {
+                return Err(BackendError::internal(format!(
+                    "sandbox for pod {}/{}_{uid} was replaced (pinned {}, current {})",
+                    pod.namespace, pod.name, want.created_ns, sb.created_ns
+                )));
+            }
+            if let (Some(want_di), Some(got_di)) = (want.netns_dev_ino, netns_dev_ino) {
+                if want_di != got_di {
+                    return Err(BackendError::internal(format!(
+                        "sandbox netns for pod {}/{}_{uid} was replaced",
+                        pod.namespace, pod.name
+                    )));
+                }
+            }
+            return Ok((uid, want, netns));
+        }
+        let pinned = PinnedSandboxId {
+            created_ns: sb.created_ns,
+            netns_dev_ino,
+        };
+        Ok((uid, pinned, netns))
     }
 
     async fn sandbox_netns(&self, pod: &PodRef) -> Result<PathBuf, BackendError> {
-        self.resolve_sandbox(pod).await.map(|(_, netns)| netns)
+        self.resolve_sandbox(pod, None)
+            .await
+            .map(|(_, _, netns)| netns)
     }
 }
 
@@ -694,11 +875,28 @@ impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
         pod: &'a PodRef,
     ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
         Box::pin(async move {
-            let (uid, _netns) = self.resolve_sandbox(pod).await?;
+            let (uid, _pinned, _netns) = self.resolve_sandbox(pod, None).await?;
             Ok(PodRef {
                 namespace: pod.namespace.clone(),
                 name: pod.name.clone(),
                 uid: Some(uid),
+            })
+        })
+    }
+
+    fn resolve_port_forward_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        Box::pin(async move {
+            let (uid, pinned, _netns) = self.resolve_sandbox(pod, None).await?;
+            Ok(PortForwardTarget {
+                pod: PodRef {
+                    namespace: pod.namespace.clone(),
+                    name: pod.name.clone(),
+                    uid: Some(uid),
+                },
+                sandbox_id: Some(pinned.encode()),
             })
         })
     }
@@ -712,6 +910,28 @@ impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
             let netns = self.sandbox_netns(pod).await?;
             tokio::task::spawn_blocking(move || {
                 rk_kubelet_streaming::scm::dial_in_netns(&netns, port, NETNS_DIAL_TIMEOUT)
+            })
+            .await
+            .map_err(|_join| BackendError::internal("netns dial task failed"))?
+        })
+    }
+
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async move {
+            let (_uid, pinned, netns) = self
+                .resolve_sandbox(&target.pod, target.sandbox_id.as_deref())
+                .await?;
+            tokio::task::spawn_blocking(move || {
+                rk_kubelet_streaming::scm::dial_in_netns_pinned(
+                    &netns,
+                    pinned.netns_dev_ino,
+                    port,
+                    NETNS_DIAL_TIMEOUT,
+                )
             })
             .await
             .map_err(|_join| BackendError::internal("netns dial task failed"))?
@@ -1565,14 +1785,54 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert_eq!(err.message(), "pod not found");
 
-        // Unpinned request resolves and pins uid1.
+        // Unpinned request resolves and pins uid1 + sandbox_id.
         let unpinned = PodRef {
             namespace: "default".to_owned(),
             name: "web".to_owned(),
             uid: None,
         };
-        let pinned = backend.resolve_port_forward_pod(&unpinned).await.unwrap();
-        assert_eq!(pinned.uid.as_deref(), Some(uid1));
+        let pinned_target = backend
+            .resolve_port_forward_target(&unpinned)
+            .await
+            .unwrap();
+        assert_eq!(pinned_target.pod.uid.as_deref(), Some(uid1));
+        assert!(pinned_target.sandbox_id.is_some());
+
+        // P1-1: Replacing the sandbox while RETAINING the same Pod UID must
+        // reject new streams on the earlier pinned session (`kuberuntime_sandbox.go:355`).
+        fake.remove_sandbox(uid1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid1.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+        let err = backend
+            .resolve_sandbox(&pinned_target.pod, pinned_target.sandbox_id.as_deref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(err.message().contains("replaced"), "{}", err.message());
+
+        // P1-7: Known pod in kubelet view with NO ready sandbox in runtime
+        // returns Internal (HTTP 500, matching `kubelet_pods.go:2899` +
+        // `kuberuntime_sandbox.go:352`), not 404.
+        fake.remove_sandbox(uid1).await.unwrap();
+        let err = backend
+            .resolve_port_forward_target(&unpinned)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(
+            err.message().contains("failed to find sandboxID"),
+            "{}",
+            err.message()
+        );
 
         // After recreation to uid2 (even with uid2's sandbox ready), the pinned
         // PodRef from the earlier session is rejected with "pod not found".
@@ -1591,8 +1851,43 @@ mod tests {
             pods: test_pod_lookup("default", "web", uid2, v1::PodStatus::default()),
             log_root: dir.path().to_path_buf(),
         };
-        let err = backend2.sandbox_netns(&pinned).await.unwrap_err();
+        let err = backend2
+            .sandbox_netns(&pinned_target.pod)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert_eq!(err.message(), "pod not found");
+    }
+
+    #[test]
+    fn live_cgroup_stats_source_reads_real_cgroup_v2_pod_and_node_metrics() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("rk-managed-1");
+        let pod_dir = parent.join("pod-uid-metrics");
+        let ctr_dir = pod_dir.join("ctr-cid-1");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        // Node root stats
+        std::fs::write(root.path().join("cpu.stat"), "usage_usec 2500000\n").unwrap();
+        std::fs::write(root.path().join("memory.current"), "4096000\n").unwrap();
+        std::fs::write(root.path().join("memory.stat"), "inactive_file 1024000\n").unwrap();
+        // Pod stats
+        std::fs::write(pod_dir.join("cpu.stat"), "usage_usec 1500000\n").unwrap();
+        std::fs::write(pod_dir.join("memory.current"), "2048000\n").unwrap();
+        std::fs::write(pod_dir.join("memory.stat"), "inactive_file 512000\n").unwrap();
+        // Container stats
+        std::fs::write(ctr_dir.join("cpu.stat"), "usage_usec 1200000\n").unwrap();
+        std::fs::write(ctr_dir.join("memory.current"), "1024000\n").unwrap();
+        std::fs::write(ctr_dir.join("memory.stat"), "inactive_file 256000\n").unwrap();
+
+        let pods = test_pod_lookup("default", "web", "uid-metrics", running_pod_status("cid-1"));
+        let src = LiveCgroupStatsSource::new(root.path().to_path_buf(), Some(parent), pods);
+        let snap = src.snapshot();
+        assert!(!snap.scrape_error);
+        assert_eq!(snap.node_memory_working_set_bytes, Some(3_072_000));
+        assert_eq!(snap.pods.len(), 1);
+        assert_eq!(snap.pods[0].memory_working_set_bytes, Some(1_536_000));
+        assert_eq!(snap.containers.len(), 1);
+        assert_eq!(snap.containers[0].container, "app");
+        assert_eq!(snap.containers[0].memory_working_set_bytes, Some(768_000));
     }
 }

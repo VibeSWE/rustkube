@@ -875,10 +875,11 @@ async fn handle_port_forward(
         );
         return resp;
     }
-    // Resolve and pin the Pod identity (existence, UID match, ready sandbox) BEFORE
+    // Resolve and pin the Pod identity AND active sandbox (`PodSandboxId`) BEFORE
     // returning `101 Switching Protocols`, matching upstream
-    // `pkg/kubelet/server/server.go:1251-1266` (`getPortForward` -> `GetPortForward`).
-    let pod = match state.dialer.resolve_pod(&pod).await {
+    // `pkg/kubelet/server/server.go:1251-1266` (`getPortForward` -> `GetPortForward`)
+    // and `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355`.
+    let target = match state.dialer.resolve_target(&pod).await {
         Ok(resolved) => resolved,
         Err(err) => {
             let resp = body::from_backend_error(&err);
@@ -895,16 +896,24 @@ async fn handle_port_forward(
         }
     };
     let (resp_upgrade, proto) = match &upgrade {
-        portforward::PortForwardUpgrade::WsChannel { v5: true, .. } => {
-            ("websocket", "v5.channel.k8s.io")
-        }
-        portforward::PortForwardUpgrade::WsChannel { v5: false, .. } => {
-            ("websocket", "v4.channel.k8s.io")
-        }
+        portforward::PortForwardUpgrade::WsChannel {
+            echo_protocol: false,
+            ..
+        } => ("websocket", ""),
+        portforward::PortForwardUpgrade::WsChannel {
+            base64: true,
+            echo_protocol: true,
+            ..
+        } => ("websocket", "v4.base64.channel.k8s.io"),
+        portforward::PortForwardUpgrade::WsChannel {
+            base64: false,
+            echo_protocol: true,
+            ..
+        } => ("websocket", "v4.channel.k8s.io"),
         portforward::PortForwardUpgrade::WsSpdyTunnel { .. } => {
             ("websocket", "SPDY/3.1+portforward.k8s.io")
         }
-        portforward::PortForwardUpgrade::Spdy { .. } => ("SPDY/3.1", "portforward.k8s.io"),
+        portforward::PortForwardUpgrade::Spdy => ("SPDY/3.1", "portforward.k8s.io"),
     };
     let resp = portforward::upgrade_response(&upgrade);
     observe_upgrade(
@@ -933,8 +942,10 @@ async fn handle_port_forward(
         };
         let io = TokioIo::new(upgraded);
         drop(
-            portforward::serve_upgraded_with_shutdown(io, upgrade, pod, dialer, max_ws, shutdown)
-                .await,
+            portforward::serve_upgraded_target_with_shutdown(
+                io, upgrade, target, dialer, max_ws, shutdown,
+            )
+            .await,
         );
     });
     resp
