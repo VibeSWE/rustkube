@@ -185,6 +185,12 @@ pub(crate) fn node_proxy(pki: &ClusterPki) -> Result<Arc<NodeProxy>, ServerError
                 .collect(),
             ..KubeletClientConfig::default()
         },
+        // Upstream `pkg/controlplane/apiserver/config.go:433-442`
+        // (`CreateProxyTransport`: `&tls.Config{InsecureSkipVerify: true}`, used
+        // by `pods/proxy`, `services/proxy`, and non-kubelet `nodes/proxy` ports).
+        // Kubelet connections (`Via::Kubelet`) still strictly verify against the
+        // cluster CA configured above.
+        insecure_skip_tls_verify_backend: true,
         ..NodeProxyConfig::default()
     })
     .map_err(|e| err_server(format!("build kubelet client: {e}")))?;
@@ -612,11 +618,12 @@ const fn attempt_state_from_container(c: &rk_kubelet::runtime::ContainerInfo) ->
 }
 
 impl<R: PodRuntime> NodeLogBackend<R> {
-    /// The pinned network namespace of `pod`'s sandbox. The pod is the
-    /// kubelet's current one by name (upstream `getPortForward`: `pod does not
-    /// exist`), it must carry the UID the kubelet path names, if any (`pod not
-    /// found`), and its sandbox must be ready in the runtime.
-    async fn sandbox_netns(&self, pod: &PodRef) -> Result<PathBuf, BackendError> {
+    /// Resolves `(pod_uid, pinned_netns)` for `pod`'s sandbox: the pod must be
+    /// the kubelet's current one by name (upstream `pkg/kubelet/server/server.go:1253`:
+    /// `pod does not exist`), must match any requested UID
+    /// (`pkg/kubelet/server/server.go:1257`: `pod not found`), and must have a
+    /// ready sandbox in the runtime (`pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:346-353`).
+    async fn resolve_sandbox(&self, pod: &PodRef) -> Result<(String, PathBuf), BackendError> {
         let Some((current, _status)) = self.pods.pod_and_status(&pod.namespace, &pod.name) else {
             return Err(BackendError::not_found("pod does not exist"));
         };
@@ -630,14 +637,21 @@ impl<R: PodRuntime> NodeLogBackend<R> {
             .await
             .map_err(runtime_unavailable)?
             .into_iter()
-            .any(|s| s.ready && s.pod_uid == uid);
+            .any(|s| {
+                s.ready && s.pod_uid == uid && s.namespace == pod.namespace && s.name == pod.name
+            });
         if !ready {
             return Err(BackendError::not_found(format!(
                 "pod {}/{} ({uid}) has no running sandbox on this node",
                 pod.namespace, pod.name
             )));
         }
-        Ok(self.runtime.sandbox_netns(&uid))
+        let netns = self.runtime.sandbox_netns(&uid);
+        Ok((uid, netns))
+    }
+
+    async fn sandbox_netns(&self, pod: &PodRef) -> Result<PathBuf, BackendError> {
+        self.resolve_sandbox(pod).await.map(|(_, netns)| netns)
     }
 }
 
@@ -673,6 +687,20 @@ impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
         _req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
         Box::pin(async { Err(not_served("attach")) })
+    }
+
+    fn resolve_port_forward_pod<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        Box::pin(async move {
+            let (uid, _netns) = self.resolve_sandbox(pod).await?;
+            Ok(PodRef {
+                namespace: pod.namespace.clone(),
+                name: pod.name.clone(),
+                uid: Some(uid),
+            })
+        })
     }
 
     fn dial<'a>(
@@ -1485,5 +1513,86 @@ mod tests {
                 "", "v1", r, s
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn port_forward_resolve_pins_pod_uid_and_rejects_recreated_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid1 = "11111111-1111-1111-1111-111111111111";
+        let uid2 = "22222222-2222-2222-2222-222222222222";
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid1.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+
+        let pods = test_pod_lookup("default", "web", uid1, v1::PodStatus::default());
+        let backend = NodeLogBackend {
+            runtime: Arc::clone(&fake),
+            pods,
+            log_root: dir.path().to_path_buf(),
+        };
+
+        // Missing pod -> NotFound("pod does not exist").
+        let missing = PodRef {
+            namespace: "default".to_owned(),
+            name: "nope".to_owned(),
+            uid: None,
+        };
+        let err = backend
+            .resolve_port_forward_pod(&missing)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.message(), "pod does not exist");
+
+        // Wrong UID -> NotFound("pod not found").
+        let wrong_uid = PodRef {
+            namespace: "default".to_owned(),
+            name: "web".to_owned(),
+            uid: Some(uid2.to_owned()),
+        };
+        let err = backend
+            .resolve_port_forward_pod(&wrong_uid)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.message(), "pod not found");
+
+        // Unpinned request resolves and pins uid1.
+        let unpinned = PodRef {
+            namespace: "default".to_owned(),
+            name: "web".to_owned(),
+            uid: None,
+        };
+        let pinned = backend.resolve_port_forward_pod(&unpinned).await.unwrap();
+        assert_eq!(pinned.uid.as_deref(), Some(uid1));
+
+        // After recreation to uid2 (even with uid2's sandbox ready), the pinned
+        // PodRef from the earlier session is rejected with "pod not found".
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid2.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+        let backend2 = NodeLogBackend {
+            runtime: Arc::clone(&fake),
+            pods: test_pod_lookup("default", "web", uid2, v1::PodStatus::default()),
+            log_root: dir.path().to_path_buf(),
+        };
+        let err = backend2.sandbox_netns(&pinned).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.message(), "pod not found");
     }
 }

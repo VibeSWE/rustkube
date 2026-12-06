@@ -636,6 +636,20 @@ pub trait StreamingBackend: Send + Sync + 'static {
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>>;
 
+    /// Validate that `pod` exists on this node with a ready sandbox before accepting a
+    /// `/portForward` upgrade (upstream `pkg/kubelet/server/server.go:1251-1265`,
+    /// `pkg/kubelet/kubelet_pods.go:2890-2905`,
+    /// `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:346-363`), returning a [`PodRef`]
+    /// pinned to the resolved Pod UID so the upgraded session can never silently alias a
+    /// recreated Pod of the same name.
+    fn resolve_port_forward_pod<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        let pod = pod.clone();
+        Box::pin(async move { Ok(pod) })
+    }
+
     /// A TCP socket connected to `port` on the pod's loopback, dialed inside the pod's
     /// network namespace.
     fn dial<'a>(

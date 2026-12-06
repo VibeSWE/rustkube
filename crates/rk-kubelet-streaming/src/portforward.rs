@@ -69,6 +69,14 @@ pub const SESSION_IN_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The returned [`OwnedFd`] is a connected TCP socket (e.g. received from the runtime
 /// helper over `SCM_RIGHTS` via [`crate::scm::ScmBackend`]).
 pub trait NetnsDialer: Send + Sync + 'static {
+    /// Validate and pin `pod`'s identity before upgrading a `/portForward` session
+    /// (upstream `pkg/kubelet/server/server.go:1251-1265`). Defaults to accepting `pod`
+    /// unchanged for direct test dialers.
+    fn resolve_pod<'a>(&'a self, pod: &'a PodRef) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        let pod = pod.clone();
+        Box::pin(async move { Ok(pod) })
+    }
+
     /// Dial `127.0.0.1:port` inside `pod`'s network namespace.
     fn dial<'a>(
         &'a self,
@@ -98,6 +106,10 @@ impl BackendDialer {
 }
 
 impl NetnsDialer for BackendDialer {
+    fn resolve_pod<'a>(&'a self, pod: &'a PodRef) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        self.backend.resolve_port_forward_pod(pod)
+    }
+
     fn dial<'a>(
         &'a self,
         pod: &'a PodRef,

@@ -443,3 +443,289 @@ async fn do2_port_forward_reaches_the_kubelet_endpoint_and_the_pod_sandbox() {
     drop(tls);
     handle.shutdown().await.unwrap();
 }
+
+/// Sends a SPDY `/portForward/...` upgrade directly to the kubelet endpoint and
+/// returns `(status_code, body)`.
+async fn kubelet_portforward_upgrade(
+    addr: SocketAddr,
+    ca_pem: &str,
+    cert: Option<(&str, &str)>,
+    path: &str,
+) -> (u16, String) {
+    let ip = ServerName::IpAddress(addr.ip().into());
+    let tls = tls_connect(addr, ca_pem, cert, ip).await;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.with_upgrades().await;
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", addr.to_string())
+        .header("connection", "Upgrade")
+        .header("upgrade", "SPDY/3.1")
+        .header("x-stream-protocol-version", "portforward.k8s.io")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = if status == 101 {
+        Bytes::new()
+    } else {
+        resp.into_body().collect().await.unwrap().to_bytes()
+    };
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Finding (1) on the shipped server: the kubelet `/portForward` endpoint
+/// validates pod existence and UID BEFORE returning `101 Switching Protocols`
+/// (`pkg/kubelet/server/server.go:1251-1259`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do2_port_forward_rejects_missing_and_mismatched_uid_before_upgrade() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "pf-id-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let ca = kc.ca_cert_pem.as_str();
+    let apiserver = handle
+        .pki()
+        .issue_client_cert("kube-apiserver-kubelet-client", Vec::new())
+        .unwrap();
+    let client = Some((apiserver.cert_pem.as_str(), apiserver.key_pem.as_str()));
+    let kubelet = handle.kubelet_addr().expect("kubelet endpoint");
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "pf-uid"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod =
+        wait_for_pod_running(&remote, &ctx, "default", "pf-uid", Duration::from_secs(5)).await;
+
+    let (code, body) =
+        kubelet_portforward_upgrade(kubelet, ca, client, "/portForward/default/no-such-pod").await;
+    assert_eq!(code, 404, "missing pod must fail before 101: {body}");
+    assert!(body.contains("pod does not exist"), "{body:?}");
+
+    let (code, body) = kubelet_portforward_upgrade(
+        kubelet,
+        ca,
+        client,
+        "/portForward/default/pf-uid/00000000-0000-0000-0000-000000000000",
+    )
+    .await;
+    assert_eq!(code, 404, "wrong UID must fail before 101: {body}");
+    assert!(body.contains("pod not found"), "{body:?}");
+
+    let (code, _) = kubelet_portforward_upgrade(
+        kubelet,
+        ca,
+        client,
+        &format!("/portForward/default/pf-uid/{}", pod.metadata.uid),
+    )
+    .await;
+    assert_eq!(code, 101, "matching pod + UID must upgrade");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Host's non-loopback IPv4 source address (for global-unicast proxy tests).
+fn routable_ipv4() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() => {
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+/// Finding (2) on the shipped server: `pods/proxy`, `services/proxy`, and
+/// non-kubelet `nodes/proxy` reach `https:` backends with self-signed certs
+/// (no IP SAN, unrelated CA), matching upstream `CreateProxyTransport`
+/// (`pkg/controlplane/apiserver/config.go:433-442`), while kubelet `nodes/proxy`
+/// remains verified mTLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do3_https_proxy_reaches_self_signed_pod_service_and_node_backends() {
+    let Some(host_ip) = routable_ipv4() else {
+        return;
+    };
+    // Unrelated self-signed CA + server cert with DNS CN only (no IP SAN).
+    let rogue_ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .unwrap();
+    let leaf = rogue_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::server(
+                "selfsigned-backend.local",
+                vec!["selfsigned-backend.local".to_owned()],
+                Vec::new(),
+            ),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let backend_listener = tokio::net::TcpListener::bind((host_ip, 0)).await.unwrap();
+    let backend_port = backend_listener.local_addr().unwrap().port();
+    let backend_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = backend_listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let svc =
+                    hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let body = format!("https-backend-ok {}", req.uri());
+                        Ok::<_, core::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(Bytes::from(body)),
+                        ))
+                    });
+                let _served = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "https-proxy-node".to_owned();
+    cfg.node_ip = IpAddr::V4(host_ip);
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let ca = kc.ca_cert_pem.as_str();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/pods",
+        ca,
+        admin,
+        &serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "https-pod", "namespace": "default"},
+            "spec": {
+                "schedulerName": "no-such-scheduler",
+                "automountServiceAccountToken": false,
+                "containers": [{"name": "c", "image": "busybox", "ports": [{"containerPort": backend_port}]}]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let mut pod_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    pod_val["status"] = serde_json::json!({
+        "phase": "Running",
+        "podIP": host_ip.to_string(),
+        "podIPs": [{"ip": host_ip.to_string()}]
+    });
+    let (code, body) = raw_https_method_body(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/pods/https-pod/status",
+        ca,
+        admin,
+        "application/json",
+        &pod_val.to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/services",
+        ca,
+        admin,
+        &serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "https-svc", "namespace": "default"},
+            "spec": {"ports": [{"name": "https", "port": 443, "targetPort": backend_port}]}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        ca,
+        admin,
+        &serde_json::json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "https-svc-1",
+                "namespace": "default",
+                "labels": {"kubernetes.io/service-name": "https-svc"}
+            },
+            "addressType": "IPv4",
+            "endpoints": [{
+                "addresses": [host_ip.to_string()],
+                "conditions": {"ready": true},
+                "targetRef": {"kind": "Pod", "namespace": "default", "name": "https-pod"}
+            }],
+            "ports": [{"name": "https", "port": backend_port, "protocol": "TCP"}]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+
+    for path in [
+        format!("/api/v1/namespaces/default/pods/https:https-pod:{backend_port}/proxy/ping"),
+        "/api/v1/namespaces/default/services/https:https-svc:443/proxy/ping".to_owned(),
+        format!("/api/v1/nodes/https:https-proxy-node:{backend_port}/proxy/ping"),
+    ] {
+        let (code, body) = raw_https_get(addr, &path, ca, admin).await;
+        assert_eq!(code, 200, "{path}: {body}");
+        assert_eq!(body, "https-backend-ok /ping", "{path}");
+    }
+
+    // Verified kubelet `nodes/proxy` still works over cluster-CA mTLS.
+    let (code, body) = raw_https_get(
+        addr,
+        "/api/v1/nodes/https-proxy-node/proxy/healthz",
+        ca,
+        admin,
+    )
+    .await;
+    assert_eq!((code, body.as_str()), (200, "ok"));
+
+    backend_task.abort();
+    handle.shutdown().await.unwrap();
+}

@@ -310,7 +310,8 @@ impl NodeProxy {
         let preferred_address_types = cfg.kubelet.preferred_address_types.clone();
         let default_kubelet_port = cfg.kubelet.default_port;
         let kubelet = TlsConnector::from(tls::kubelet_client(cfg.kubelet)?);
-        let backend = tls::backend_client(cfg.backend_ca)?.map(TlsConnector::from);
+        let backend = tls::backend_client(cfg.backend_ca, cfg.insecure_skip_tls_verify_backend)?
+            .map(TlsConnector::from);
         Ok(Self {
             dialer: Dialer {
                 kubelet,
@@ -833,7 +834,15 @@ impl NodeProxy {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 let node = target::node_of(&pod)?;
                 let k = self.kubelet_of(p, node).await?;
-                let path = format!("/portForward/{ns}/{}", snp.name);
+                // Carry the API-resolved Pod UID on the upstream kubelet route
+                // `/portForward/{ns}/{pod}/{uid}` (`pkg/kubelet/server/server.go:640-645`,
+                // `1251-1259`) so a lagging kubelet informer rejects a predecessor Pod
+                // mismatch before upgrading and the session stays pinned to this Pod UID.
+                let path = if is_kubelet_uid(&pod.metadata.uid) {
+                    format!("/portForward/{ns}/{}/{}", snp.name, pod.metadata.uid)
+                } else {
+                    format!("/portForward/{ns}/{}", snp.name)
+                };
                 kubelet(k, with_query(path, &o.kubelet_query()), None)
             }
             (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
@@ -895,6 +904,11 @@ impl NodeProxy {
         )
         .await
     }
+}
+
+/// Matches `rk_kubelet_streaming::route::is_uid` (ASCII hex + `-`, `1..=64` bytes).
+fn is_kubelet_uid(uid: &str) -> bool {
+    !uid.is_empty() && uid.len() <= 64 && uid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// Step 1: the method verb, plus `create` for streaming subresources.

@@ -875,6 +875,25 @@ async fn handle_port_forward(
         );
         return resp;
     }
+    // Resolve and pin the Pod identity (existence, UID match, ready sandbox) BEFORE
+    // returning `101 Switching Protocols`, matching upstream
+    // `pkg/kubelet/server/server.go:1251-1266` (`getPortForward` -> `GetPortForward`).
+    let pod = match state.dialer.resolve_pod(&pod).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let resp = body::from_backend_error(&err);
+            observe_upgrade(
+                &state,
+                &req_method,
+                &req_path,
+                &req_upgrade,
+                "",
+                "",
+                resp.status(),
+            );
+            return resp;
+        }
+    };
     let (resp_upgrade, proto) = match &upgrade {
         portforward::PortForwardUpgrade::WsChannel { v5: true, .. } => {
             ("websocket", "v5.channel.k8s.io")

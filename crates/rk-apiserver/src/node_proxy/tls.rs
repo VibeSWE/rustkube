@@ -1,11 +1,15 @@
 //! Upstream TLS material: the kubelet client (`KubeletClientConfig`,
-//! verified serving certificate + mTLS client certificate) and the optional
-//! CA bundle for `https:` pod / service / node-port backends.
+//! verified serving certificate + mTLS client certificate) and the TLS client
+//! for `https:` pod / service / non-kubelet node-port proxy backends.
 //!
-//! There is deliberately **no** "skip verification" switch: an empty kubelet
-//! CA bundle is a configuration error, and an `https:` backend without a
-//! configured backend CA bundle is refused (`502`) instead of being dialed
-//! unverified.
+//! Kubelet serving certificates are **always** strictly verified against the
+//! configured kubelet CA bundle (an empty kubelet CA bundle is a configuration
+//! error). For `https:` proxy backends (`pods|services|nodes/proxy` on
+//! non-kubelet ports), callers may supply an explicit `backend_ca` bundle or
+//! opt into `insecure_skip_tls_verify_backend` to match upstream
+//! `pkg/controlplane/apiserver/config.go:433-442` (`CreateProxyTransport`:
+//! `&tls.Config{InsecureSkipVerify: true}`, since pod/service proxying is
+//! IP-based). Without either, `https:` backends are refused (`502`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,8 +84,21 @@ pub struct NodeProxyConfig {
     /// Kubelet client.
     pub kubelet: KubeletClientConfig,
     /// CA bundle for `https:` pod / service / non-kubelet node-port
-    /// backends. Empty = `https:` backends are refused.
+    /// backends. When non-empty, backend serving certificates are verified
+    /// against this bundle; when empty, `https:` backends are refused unless
+    /// [`Self::insecure_skip_tls_verify_backend`] is set.
     pub backend_ca: Vec<CertificateDer<'static>>,
+    /// Skip CA / hostname / expiry verification for `https:` pod, service, and
+    /// non-kubelet node-port proxy backends when [`Self::backend_ca`] is empty,
+    /// matching upstream `pkg/controlplane/apiserver/config.go:433-442`
+    /// (`CreateProxyTransport`: `&tls.Config{InsecureSkipVerify: true}`, used
+    /// by `pkg/registry/core/pod/rest/subresources.go:81`,
+    /// `pkg/registry/core/service/proxy.go:71`, and
+    /// `pkg/registry/core/node/rest/proxy.go:75`).
+    ///
+    /// Never affects kubelet connections (`Via::Kubelet`), which always verify
+    /// against `kubelet.ca` and the node address SAN.
+    pub insecure_skip_tls_verify_backend: bool,
     /// Bound on TCP connect + TLS handshake to any upstream.
     pub dial_timeout: Duration,
     /// Bound on waiting for the upstream response head, counted from the
@@ -124,6 +141,7 @@ impl Default for NodeProxyConfig {
         Self {
             kubelet: KubeletClientConfig::default(),
             backend_ca: Vec::new(),
+            insecure_skip_tls_verify_backend: false,
             dial_timeout: Duration::from_secs(10),
             response_header_timeout: Duration::from_secs(60),
             upload_idle_timeout: Duration::from_secs(120),
@@ -188,17 +206,98 @@ pub(crate) fn kubelet_client(
     Ok(Arc::new(c))
 }
 
-/// The verified `https:` backend client, if a backend CA is configured.
+/// TLS verifier for IP-based `https:` pod / service / non-kubelet node proxy
+/// backends when `insecure_skip_tls_verify_backend` is enabled, matching
+/// upstream `pkg/controlplane/apiserver/config.go:433-442`
+/// (`CreateProxyTransport`: `&tls.Config{InsecureSkipVerify: true}`).
+///
+/// Still rejects malformed leaf DER and enforces TLS 1.2 / 1.3 handshake
+/// proof-of-possession signatures (`verify_tls12_signature`,
+/// `verify_tls13_signature`), while skipping CA chain, IP/DNS SAN, and
+/// validity-window checks.
+#[derive(Debug)]
+struct InsecureBackendCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for InsecureBackendCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        rk_authn::parse_certificate(end_entity.as_ref()).map_err(|_parse_err| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The `https:` proxy-backend client: verified against `ca` when non-empty,
+/// unverified (`InsecureSkipVerify`, matching upstream `CreateProxyTransport`)
+/// when `insecure_skip_verify` is `true`, or `None` when neither is configured.
 pub(crate) fn backend_client(
     ca: Vec<CertificateDer<'static>>,
+    insecure_skip_verify: bool,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, ApiError> {
-    if ca.is_empty() {
+    if !ca.is_empty() {
+        let mut c = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| tls_err("backend tls", &e))?
+            .with_root_certificates(roots(ca, "backend CA")?)
+            .with_no_client_auth();
+        c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        return Ok(Some(Arc::new(c)));
+    }
+    if !insecure_skip_verify {
         return Ok(None);
     }
-    let mut c = rustls::ClientConfig::builder_with_provider(provider())
+    let crypto = provider();
+    let verifier = Arc::new(InsecureBackendCertVerifier {
+        provider: Arc::clone(&crypto),
+    });
+    let mut c = rustls::ClientConfig::builder_with_provider(crypto)
         .with_safe_default_protocol_versions()
         .map_err(|e| tls_err("backend tls", &e))?
-        .with_root_certificates(roots(ca, "backend CA")?)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(Arc::new(c)))

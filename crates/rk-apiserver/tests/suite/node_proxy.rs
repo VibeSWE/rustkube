@@ -4527,3 +4527,365 @@ async fn connect_subresources_are_discoverable_only_with_the_node_proxy() {
         api.shutdown().await;
     }
 }
+
+/// Self-signed TLS HTTP/1.1 backend whose certificate is signed by an
+/// unrelated CA with a DNS CN (`selfsigned-backend.local`, no IP SAN).
+async fn https_self_signed_backend() -> u16 {
+    let other_ca = new_ca();
+    let cert = server_cert(&other_ca, &["selfsigned-backend.local"], &[]);
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_of(&cert)], key_of(&cert))
+        .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                    let body = format!("https-ok {}", req.uri());
+                    Ok::<_, core::convert::Infallible>(Response::new(Full::new(Bytes::from(body))))
+                });
+                let _served = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// Finding (2): upstream `CreateProxyTransport` (`pkg/controlplane/apiserver/config.go:433-442`)
+/// proxies `https:` pod, service, and non-kubelet node ports with `InsecureSkipVerify: true`
+/// while kubelet connections (`Via::Kubelet`) remain strictly verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_proxy_backends_skip_verify_when_configured_while_kubelet_stays_verified() {
+    let Some(host_ip) = routable_ipv4() else {
+        return;
+    };
+    let tls_port = https_self_signed_backend().await;
+
+    // Default `NodeProxyConfig` (`insecure_skip_tls_verify_backend: false`, empty `backend_ca`)
+    // refuses `https:` backends with `502`.
+    let strict = Rig::start().await;
+    strict
+        .add_pod_at(
+            "tlsapp",
+            Some(NODE),
+            &[("app", &[("https", tls_port)])],
+            host_ip,
+        )
+        .await;
+    let (code, _, body) = strict
+        .call(
+            Some("proxier"),
+            "GET",
+            &format!("/api/v1/namespaces/default/pods/https:tlsapp:{tls_port}/proxy/ping"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY, "{body:?}");
+
+    // With `insecure_skip_tls_verify_backend: true`, `https:` pod, service, and
+    // non-kubelet node proxy requests succeed against a self-signed backend whose
+    // certificate has no IP SAN, while an untrusted kubelet is still refused (`502`).
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c| c.insecure_skip_tls_verify_backend = true,
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    rig.add_pod_at(
+        "tlsapp",
+        Some(NODE),
+        &[("app", &[("https", tls_port)])],
+        host_ip,
+    )
+    .await;
+    rig.admin_json(
+        "POST",
+        "/api/v1/namespaces/default/services",
+        &json!({
+            "metadata": {"name": "tlssvc"},
+            "spec": {"ports": [{"name": "https", "port": 443, "targetPort": tls_port}]}
+        }),
+    )
+    .await;
+    rig.admin_json(
+        "POST",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &json!({
+            "metadata": {"name": "tlssvc-1", "labels": {"kubernetes.io/service-name": "tlssvc"}},
+            "addressType": "IPv4",
+            "endpoints": [{
+                "addresses": [host_ip.to_string()],
+                "conditions": {"ready": true},
+                "targetRef": {"kind": "Pod", "namespace": "default", "name": "tlsapp"},
+            }],
+            "ports": [{"name": "https", "port": tls_port, "protocol": "TCP"}],
+        }),
+    )
+    .await;
+    let node_obj = json!({
+        "metadata": {"name": "https-node"},
+        "status": {
+            "addresses": [{"type": "InternalIP", "address": host_ip.to_string()}],
+            "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
+        }
+    });
+    rig.admin_json("POST", "/api/v1/nodes", &node_obj).await;
+    rig.admin_json("PUT", "/api/v1/nodes/https-node/status", &node_obj)
+        .await;
+
+    for path in [
+        format!("/api/v1/namespaces/default/pods/https:tlsapp:{tls_port}/proxy/ping"),
+        "/api/v1/namespaces/default/services/https:tlssvc:443/proxy/ping".to_owned(),
+        format!("/api/v1/nodes/https:https-node:{tls_port}/proxy/ping"),
+    ] {
+        let (code, _, body) = rig.call(Some("proxier"), "GET", &path, &[], b"").await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "{path}: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body.as_ref(), b"https-ok /ping", "{path}");
+    }
+
+    // Kubelet connections (`Via::Kubelet`) MUST still verify the kubelet serving cert!
+    let other_ca = new_ca();
+    let rogue_cert = server_cert(
+        &other_ca,
+        &["localhost"],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let (rogue_port, _, rogue_bytes) = rogue_kubelet(&rogue_cert).await;
+    rig.add_node("rogue-https-node", rogue_port).await;
+    rig.add_pod("on-rogue", Some("rogue-https-node"), &[("app", &[])])
+        .await;
+    let (code, _, _) = rig
+        .call(
+            Some("streamer"),
+            "GET",
+            "/api/v1/namespaces/default/pods/on-rogue/log",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY);
+    assert_eq!(rogue_bytes.load(Ordering::SeqCst), 0);
+}
+
+/// Finding (1): `pods/portforward` carries the API-resolved Pod UID on
+/// `/portForward/{ns}/{pod}/{uid}` (`pkg/kubelet/server/server.go:640-645`, `1251-1259`),
+/// rejects mismatched UIDs before `101 Switching Protocols`, and keeps an open SPDY
+/// session pinned to the original Pod UID across delete + recreate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_binds_session_to_pod_uid_across_recreation() {
+    use std::sync::RwLock;
+
+    struct UidEnforcingBackend {
+        current_uid: Arc<RwLock<Option<String>>>,
+        uid1_port: u16,
+        uid2_port: u16,
+        uid1: String,
+    }
+
+    impl StreamingBackend for UidEnforcingBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn resolve_port_forward_pod<'a>(
+            &'a self,
+            pod: &'a PodRef,
+        ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let pod = pod.clone();
+            Box::pin(async move {
+                let Some(uid) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if pod.uid.as_ref().is_some_and(|req| req != &uid) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                Ok(PodRef {
+                    namespace: pod.namespace,
+                    name: pod.name,
+                    uid: Some(uid),
+                })
+            })
+        }
+
+        fn dial<'a>(
+            &'a self,
+            pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let uid = pod.uid.clone();
+            let target_port = if cur.as_deref() == Some(self.uid1.as_str()) {
+                self.uid1_port
+            } else {
+                self.uid2_port
+            };
+            Box::pin(async move {
+                let Some(cur) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if uid.as_ref().is_some_and(|u| u != &cur) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                let s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, target_port))?;
+                Ok(OwnedFd::from(s))
+            })
+        }
+
+        fn log_target(
+            &self,
+            _target: &ContainerRef,
+            _previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            Err(BackendError::not_found("unused"))
+        }
+    }
+
+    let p_uid1 = echo_server(b"UID1:").await;
+    let p_uid2 = echo_server(b"UID2:").await;
+    let rig = Rig::start().await;
+    rig.add_pod("recreate-me", Some("uid-node"), &[("app", &[])])
+        .await;
+    let pod_json = rig
+        .admin_json(
+            "GET",
+            "/api/v1/namespaces/default/pods/recreate-me",
+            &Value::Null,
+        )
+        .await;
+    let uid1 = pod_json["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!uid1.is_empty());
+
+    let current_uid = Arc::new(RwLock::new(Some(
+        "deadbeef-0000-0000-0000-000000000000".to_owned(),
+    )));
+    let kubelet_cert = server_cert(&rig.ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let backend = Arc::new(UidEnforcingBackend {
+        current_uid: Arc::clone(&current_uid),
+        uid1_port: p_uid1,
+        uid2_port: p_uid2,
+        uid1: uid1.clone(),
+    });
+    let bundle = rk_authn::CaBundle::from_single_der(rig.ca.cert_der()).unwrap();
+    let chain = rk_authn::AuthenticatorChain::new()
+        .with_x509(Arc::new(rk_authn::X509Authenticator::new(bundle)));
+    let lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+        Arc::new(rk_authn::InMemoryBoundObjectStore::new());
+    let authn = Arc::new(KubeletAuthn::new(Arc::new(chain), lookup));
+    let authz = Arc::new(AuthzAdapter::new(Arc::new(
+        rk_authz::PrivilegedGroups::new(vec!["system:masters".to_owned()]),
+    )));
+    let kubelet = KubeletServer::new(
+        "uid-node",
+        TlsMaterial {
+            cert_chain: vec![cert_of(&kubelet_cert)],
+            key: key_of(&kubelet_cert),
+            client_ca: vec![CertificateDer::from(rig.ca.cert_der().to_vec())],
+        },
+        authn,
+        authz,
+        backend,
+    )
+    .unwrap()
+    .bind((Ipv4Addr::LOCALHOST, 0).into())
+    .await
+    .unwrap();
+    rig.add_node("uid-node", kubelet.local_addr().port()).await;
+
+    let pf = "/api/v1/namespaces/default/pods/recreate-me/portforward";
+    let spdy_hdrs = [
+        ("connection", "Upgrade"),
+        ("upgrade", "SPDY/3.1"),
+        ("x-stream-protocol-version", spdy_pf::PROTOCOL_V1),
+    ];
+
+    // 1. Kubelet still caches a stale predecessor UID -> API server sends
+    // `/portForward/default/recreate-me/<uid1>` and kubelet rejects with 404 BEFORE 101!
+    let (code, _, body) = rig
+        .call(Some("streamer"), "POST", pf, &spdy_hdrs, b"")
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::NOT_FOUND,
+        "stale kubelet UID must be rejected before 101: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // 2. Kubelet now holds uid1 -> upgrade succeeds and stream 1 reaches UID1.
+    *current_uid.write().unwrap() = Some(uid1.clone());
+    let resp = rig
+        .send(Some("streamer"), "POST", pf, &spdy_hdrs, b"")
+        .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+    let conn_task = tokio::spawn(conn);
+
+    let mut s1 = spdy_pf::open(&session, 80, "r1").await.unwrap();
+    s1.data.send(b"hello").await.unwrap();
+    s1.data.close().unwrap();
+    let mut got1 = Vec::new();
+    while let Some(c) = s1.data.recv().await.unwrap() {
+        got1.extend_from_slice(&c);
+    }
+    assert_eq!(got1, b"UID1:hello");
+
+    // 3. Pod is deleted & recreated with uid2 while the SPDY session stays open:
+    // stream 2 MUST fail with "pod not found" and MUST NOT reach UID2!
+    *current_uid.write().unwrap() = Some("22222222-2222-2222-2222-222222222222".to_owned());
+    let mut s2 = spdy_pf::open(&session, 80, "r2").await.unwrap();
+    drop(s2.data.send(b"hijack").await);
+    drop(s2.data.close());
+    let mut got2 = Vec::new();
+    while let Ok(Some(c)) = s2.data.recv().await {
+        got2.extend_from_slice(&c);
+    }
+    let mut err2 = Vec::new();
+    while let Some(c) = s2.error.recv().await.unwrap() {
+        err2.extend_from_slice(&c);
+    }
+    assert!(
+        got2.is_empty(),
+        "old port-forward session must never cross into recreated pod UID2: got {got2:?}"
+    );
+    let err2_str = String::from_utf8_lossy(&err2);
+    assert!(
+        err2_str.contains("pod not found"),
+        "expected 'pod not found' on error stream, got: {err2_str:?}"
+    );
+
+    session.close();
+    let _closed = conn_task.await;
+    kubelet.shutdown().await;
+}

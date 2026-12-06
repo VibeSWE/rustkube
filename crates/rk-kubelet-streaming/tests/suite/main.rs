@@ -5174,3 +5174,211 @@ async fn scm_backend_previous_follow_honors_previous_drain_state() {
     let _ = task.await;
     rig.handle.shutdown().await;
 }
+
+// -----------------------------------------------------------------------------
+// 18. Finding (1): `/portForward` resolves & pins Pod UID before `101 Switching Protocols`
+//     (upstream `pkg/kubelet/server/server.go:1251-1266`).
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_resolves_and_pins_pod_uid_before_upgrade() {
+    use std::sync::{Mutex, RwLock};
+
+    struct PinningBackend {
+        current_uid: Arc<RwLock<Option<String>>>,
+        observed_dial_uids: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl StreamingBackend for PinningBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn resolve_port_forward_pod<'a>(
+            &'a self,
+            pod: &'a PodRef,
+        ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let pod = pod.clone();
+            Box::pin(async move {
+                let Some(uid) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if pod.uid.as_ref().is_some_and(|req| req != &uid) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                Ok(PodRef {
+                    namespace: pod.namespace,
+                    name: pod.name,
+                    uid: Some(uid),
+                })
+            })
+        }
+
+        fn dial<'a>(
+            &'a self,
+            pod: &'a PodRef,
+            port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let pod_uid = pod.uid.clone();
+            self.observed_dial_uids
+                .lock()
+                .unwrap()
+                .push(pod_uid.clone());
+            Box::pin(async move {
+                let Some(cur) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if pod_uid.as_ref().is_some_and(|u| u != &cur) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                let s = StdTcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+                Ok(OwnedFd::from(s))
+            })
+        }
+
+        fn log_target(
+            &self,
+            _target: &ContainerRef,
+            _previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            Err(BackendError::not_found("unused"))
+        }
+    }
+
+    let pki = TestPki::new();
+    let current_uid = Arc::new(RwLock::new(None::<String>));
+    let observed_dial_uids = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn StreamingBackend> = Arc::new(PinningBackend {
+        current_uid: Arc::clone(&current_uid),
+        observed_dial_uids: Arc::clone(&observed_dial_uids),
+    });
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+
+    let send_spdy_pf = |path: String| {
+        let pki = &pki;
+        let addr = handle.local_addr();
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = pki
+                .tls_connector(Some(&pki.admin_client))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+            let task = tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header(HOST, "localhost")
+                .header(CONNECTION, "Upgrade")
+                .header(UPGRADE, "SPDY/3.1")
+                .header("X-Stream-Protocol-Version", "portforward.k8s.io")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            (resp, task)
+        }
+    };
+
+    // 1. Missing pod -> 404 BEFORE 101 Switching Protocols.
+    let (resp, _t) = send_spdy_pf("/portForward/default/web".to_owned()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 2. Wrong UID in path -> 404 BEFORE 101 Switching Protocols.
+    *current_uid.write().unwrap() = Some("11111111-1111-1111-1111-111111111111".to_owned());
+    let (resp, _t) =
+        send_spdy_pf("/portForward/default/web/22222222-2222-2222-2222-222222222222".to_owned())
+            .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Path without UID resolves and pins UID-1 into the session; after pod recreation
+    //    to UID-2, subsequent SPDY streams still carry UID-1 and fail with "pod not found".
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let echo_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            });
+        }
+    });
+
+    let (resp, _t) = send_spdy_pf("/portForward/default/web".to_owned()).await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+    let conn_task = tokio::spawn(conn);
+
+    let mut s1 = spdy_pf::open(&session, echo_port, "s1").await.unwrap();
+    s1.data.send(b"ok").await.unwrap();
+    s1.data.close().unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = s1.data.recv().await.unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(got, b"ok");
+
+    *current_uid.write().unwrap() = Some("22222222-2222-2222-2222-222222222222".to_owned());
+    let mut s2 = spdy_pf::open(&session, echo_port, "s2").await.unwrap();
+    drop(s2.data.send(b"cross").await);
+    drop(s2.data.close());
+    let mut got2 = Vec::new();
+    while let Ok(Some(c)) = s2.data.recv().await {
+        got2.extend_from_slice(&c);
+    }
+    assert!(
+        got2.is_empty(),
+        "must not echo bytes from recreated pod: {got2:?}"
+    );
+    let mut err_buf = Vec::new();
+    while let Some(c) = s2.error.recv().await.unwrap() {
+        err_buf.extend_from_slice(&c);
+    }
+    assert!(
+        String::from_utf8_lossy(&err_buf).contains("pod not found"),
+        "expected 'pod not found', got {:?}",
+        String::from_utf8_lossy(&err_buf)
+    );
+    let uids = observed_dial_uids.lock().unwrap().clone();
+    assert_eq!(
+        uids,
+        vec![
+            Some("11111111-1111-1111-1111-111111111111".to_owned()),
+            Some("11111111-1111-1111-1111-111111111111".to_owned()),
+        ],
+        "both dials in the session must stay pinned to UID-1"
+    );
+
+    session.close();
+    let _ = conn_task.await;
+    handle.shutdown().await;
+}
