@@ -1219,6 +1219,27 @@ async fn reconcile_system_node_binding<C: RkClient>(
     Ok(())
 }
 
+/// Steady-state (`v3-complete`) HA restart / Lease-less leader takeover:
+/// reconciles ONLY `ClusterRoleBinding/system:node` to the mode's desired node
+/// subjects (none under `--disable-agent`), stripping every retired
+/// `system:node:<name>` subject while preserving operator-added subjects.
+/// Never creates the binding. Must run with the bootstrap phase gate active.
+///
+/// # Errors
+/// [`ServerError`] on any read / update failure (the caller retries).
+pub(crate) async fn reconcile_steady_system_node_binding<C: RkClient>(
+    client: &C,
+    config: &ServerConfig,
+) -> Result<(), ServerError> {
+    let ctx = RequestContext::new(bootstrap_identity());
+    for crb in bootstrap_cluster_role_bindings_for_mode(&config.node_name, config.disable_agent) {
+        if crb.metadata.name == "system:node" {
+            return reconcile_system_node_binding(client, &ctx, crb, false).await;
+        }
+    }
+    Ok(())
+}
+
 fn is_server_managed_cluster_role(name: &str) -> bool {
     matches!(
         name,

@@ -863,13 +863,16 @@ where
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
         let mut redone: Option<Redone> = None;
+        // Lease-fenced controller writes: the leader-election fence joins the
+        // same atomic batch (see `crate::fence`).
+        let lease_fence = crate::fence::current_storage_fence();
         for _ in 0..FENCE_RETRIES {
             let op = match (enc, &redone) {
                 (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
-            let ops = vec![
+            let mut ops = vec![
                 BatchOp {
                     key: Bytes::copy_from_slice(key.as_bytes()),
                     op,
@@ -880,6 +883,9 @@ where
                     ExpectRev::Exact(Revision(crd.mod_rev)),
                 ),
             ];
+            if let Some(f) = &lease_fence {
+                ops.push(f.check_op());
+            }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             match self.store.batch_txn(req).await {
                 Ok(resp) => {
@@ -890,6 +896,11 @@ where
                 }
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
+            }
+            if let Some(f) = &lease_fence {
+                if self.fence_lost(f).await? {
+                    return Err(crate::fence::fence_conflict(r.gr(), name));
+                }
             }
             if mode == Fence::Strict {
                 return Ok(None);

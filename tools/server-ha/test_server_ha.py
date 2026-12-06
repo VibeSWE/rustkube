@@ -206,6 +206,94 @@ def decode_checkpoint_payload(blob: bytes) -> bytes:
     raise GateError(f"compressed checkpoint has no decodable zstd payload ({'; '.join(errors) or 'no zstd frame'})")
 
 
+# `rk-raft-store` checkpoint store naming (`checkpoint_file_name`):
+# `checkpoint-<20-digit index>.chk` (published) / `.tmp` (in-flight write).
+CHECKPOINT_NAME_PREFIX = "checkpoint-"
+CHECKPOINT_SUFFIX = ".chk"
+CHECKPOINT_TMP_SUFFIX = ".tmp"
+# Reserved index of the HA hard-state sidecar (`ha::persist::HARD_STATE_INDEX`,
+# `u64::MAX`): published through the SAME checkpoint store and naming, but it is
+# the `"HL"` sidecar (`"HL" | term | vote | mark_term | mark_index | lineage |
+# crc32c`), never a snapshot.
+HARD_STATE_INDEX = 2**64 - 1
+HARD_STATE_MAGIC = b"HL"
+HARD_STATE_LEN = 2 + 5 * 8 + 4
+# Inner checkpoint magic of every decoded `RKHS` payload (`encode_checkpoint`).
+INNER_CHECKPOINT_MAGIC = b"RKCK"
+
+
+def _crc32c_table() -> list[int]:
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+        table.append(crc)
+    return table
+
+
+_CRC32C_TABLE = _crc32c_table()
+
+
+def crc32c(data: bytes) -> int:
+    """CRC32C (Castagnoli), as `rk_wal::crc32c`."""
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc = _CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def parse_checkpoint_name(name: str) -> tuple[int, bool] | None:
+    """`(index, is_tmp)` for a canonical checkpoint-store file name, else `None`
+    (mirrors `rk_raft_store::checkpoint::parse_checkpoint_file_name`)."""
+    if not name.startswith(CHECKPOINT_NAME_PREFIX):
+        return None
+    rest = name[len(CHECKPOINT_NAME_PREFIX):]
+    if rest.endswith(CHECKPOINT_SUFFIX):
+        digits, tmp = rest[: -len(CHECKPOINT_SUFFIX)], False
+    elif rest.endswith(CHECKPOINT_TMP_SUFFIX):
+        digits, tmp = rest[: -len(CHECKPOINT_TMP_SUFFIX)], True
+    else:
+        return None
+    if len(digits) != 20 or not all("0" <= c <= "9" for c in digits):
+        return None
+    index = int(digits)
+    if index > HARD_STATE_INDEX:
+        return None
+    return index, tmp
+
+
+def verify_hard_state_sidecar(path: Path, data: bytes) -> None:
+    """Fails closed unless `data` is a well-formed, CRC-valid `"HL"` sidecar."""
+    check(len(data) == HARD_STATE_LEN, f"hard-state sidecar {path} has {len(data)} bytes (expected {HARD_STATE_LEN})")
+    check(data.startswith(HARD_STATE_MAGIC), f"hard-state sidecar {path} lacks the {HARD_STATE_MAGIC!r} magic")
+    body, crc = data[:-4], int.from_bytes(data[-4:], "little")
+    check(crc32c(body) == crc, f"hard-state sidecar {path} fails its CRC32C")
+
+
+def decode_published_checkpoint(path: Path, data: bytes) -> bytes:
+    """Decodes a PUBLISHED `checkpoint-<index>.chk` snapshot or fails closed.
+
+    Identification is by canonical file name, never by content: a truncated,
+    garbage or otherwise unreadable published checkpoint is a gate FAILURE, not
+    a skipped file. HA snapshots are always the zstd-compressed `RKHS` envelope
+    around an `RKCK` checkpoint.
+    """
+    check(
+        data.startswith(SNAPSHOT_MAGIC),
+        f"published checkpoint {path} is not an {SNAPSHOT_MAGIC.decode()} HA snapshot ({len(data)} bytes, starts {data[:8]!r})",
+    )
+    try:
+        payload = decode_checkpoint_payload(data)
+    except GateError as e:
+        raise GateError(f"published checkpoint {path} cannot be decoded: {e}") from e
+    check(
+        payload.startswith(INNER_CHECKPOINT_MAGIC),
+        f"published checkpoint {path} decoded to a non-{INNER_CHECKPOINT_MAGIC.decode()} payload",
+    )
+    return payload
+
+
 def envelope_near_key(blob: bytes, key: bytes) -> bool:
     """True if a KMS v2 envelope prefix sits within `ENVELOPE_WINDOW` bytes of `key`."""
     pos = blob.find(key)
@@ -225,16 +313,27 @@ def inspect_encrypted_store(
 ) -> dict[str, Any]:
     """Fail-closed encryption-at-rest inspection of one voter's HA store dir.
 
-    Requires `store_dir/wal` to hold readable, non-empty WAL segments; decodes
-    every zstd-compressed checkpoint (`RKHS` / zstd magic) and fails if one cannot
-    be decoded; asserts ZERO plaintext `sentinels` in raw files and decoded
-    checkpoints; and asserts a KMS v2 envelope next to `secret_key` in a WAL
-    segment or decoded checkpoint.
+    Requires `store_dir/wal` to hold readable, non-empty WAL segments. Every
+    PUBLISHED checkpoint is identified by its canonical file name
+    (`checkpoint-<20 digits>.chk`, see `parse_checkpoint_name`) and MUST decode
+    (`RKHS` envelope -> zstd -> `RKCK`), otherwise the gate fails closed; the
+    reserved hard-state sidecar index is verified as an `"HL"` sidecar instead;
+    any other `*.chk` / `checkpoint-*` name fails closed. Other files that look
+    compressed (`RKHS` / zstd magic) are decoded too. Asserts ZERO plaintext
+    `sentinels` in raw files and decoded checkpoints, and a KMS v2 envelope next
+    to `secret_key` in a WAL segment or decoded checkpoint.
     """
     check(store_dir.is_dir(), f"HA store dir missing: {store_dir}")
     wal_dir = store_dir / "wal"
     check(wal_dir.is_dir(), f"HA WAL dir missing: {wal_dir}")
-    summary: dict[str, Any] = {"wal_segments": 0, "checkpoints_decoded": 0, "files": 0, "envelope_found_in": []}
+    summary: dict[str, Any] = {
+        "wal_segments": 0,
+        "checkpoints_decoded": 0,
+        "hard_state_sidecars": 0,
+        "checkpoint_tmp_files": 0,
+        "files": 0,
+        "envelope_found_in": [],
+    }
     def _walk_error(err: OSError) -> None:
         raise GateError(f"unreadable directory under {store_dir}: {err}")
 
@@ -251,8 +350,23 @@ def inspect_encrypted_store(
             blobs: list[tuple[str, bytes]] = [("raw", data)]
             if path.parent == wal_dir and data:
                 summary["wal_segments"] += 1
-            if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
-                blobs.append(("decoded-checkpoint", decode_checkpoint_payload(data)))
+            parsed = parse_checkpoint_name(name)
+            if parsed is None:
+                check(
+                    not name.endswith(CHECKPOINT_SUFFIX) and not name.startswith(CHECKPOINT_NAME_PREFIX),
+                    f"non-canonical checkpoint file name {path} (expected {CHECKPOINT_NAME_PREFIX}<20 digits>{CHECKPOINT_SUFFIX})",
+                )
+                if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
+                    blobs.append(("decoded-checkpoint", decode_checkpoint_payload(data)))
+                    summary["checkpoints_decoded"] += 1
+            elif parsed[1]:
+                # In-flight `.tmp` write (never loaded; swept on open): raw scan only.
+                summary["checkpoint_tmp_files"] += 1
+            elif parsed[0] == HARD_STATE_INDEX:
+                verify_hard_state_sidecar(path, data)
+                summary["hard_state_sidecars"] += 1
+            else:
+                blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data)))
                 summary["checkpoints_decoded"] += 1
             for kind, blob in blobs:
                 for needle in sentinels:
@@ -877,9 +991,16 @@ def self_test_store_inspection(tmp: Path) -> None:
         raise GateError(f"store inspection unexpectedly PASSED: {why}")
 
     def checkpoint(payload: bytes) -> bytes:
-        # `RKHS` envelope: magic + version/flags + header words + zstd payload.
+        # `RKHS` envelope: magic + version/flags + header words + zstd(`RKCK` ...).
         header = SNAPSHOT_MAGIC + b"\x01\x00\x04\x00" + os.urandom(48)
-        return header + zstd_compress(payload)
+        return header + zstd_compress(INNER_CHECKPOINT_MAGIC + b"\x01\x00" + payload)
+
+    def sidecar() -> bytes:
+        body = HARD_STATE_MAGIC + os.urandom(40)
+        return body + crc32c(body).to_bytes(4, "little")
+
+    def published(index: int) -> str:
+        return f"{CHECKPOINT_NAME_PREFIX}{index:020}{CHECKPOINT_SUFFIX}"
 
     envelope_record = b"\x0a" + key + b"\x12\x40" + KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
 
@@ -897,7 +1018,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     (leaky / "wal" / "seg-0").write_bytes(envelope_record)
     leaky_ckpt = checkpoint(b"\x0a" + key + b"\x12\x20" + sentinel + b"-plaintext-secret")
     check(sentinel not in leaky_ckpt, "self-test fixture must hide the sentinel behind zstd")
-    (leaky / "checkpoints" / "ckpt-1").write_bytes(leaky_ckpt)
+    (leaky / "checkpoints" / published(1)).write_bytes(leaky_ckpt)
     expect_fail(leaky, "compressed checkpoint with plaintext sentinel")
 
     # Undecodable compressed checkpoint -> FAIL closed.
@@ -905,7 +1026,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     (broken / "wal").mkdir(parents=True)
     (broken / "checkpoints").mkdir()
     (broken / "wal" / "seg-0").write_bytes(envelope_record)
-    (broken / "checkpoints" / "ckpt-1").write_bytes(SNAPSHOT_MAGIC + b"\x01\x00" + ZSTD_FRAME_MAGIC + b"garbage")
+    (broken / "checkpoints" / published(1)).write_bytes(SNAPSHOT_MAGIC + b"\x01\x00" + ZSTD_FRAME_MAGIC + b"garbage")
     expect_fail(broken, "undecodable checkpoint")
 
     # Plaintext sentinel in a raw WAL segment -> FAIL.
@@ -920,12 +1041,72 @@ def self_test_store_inspection(tmp: Path) -> None:
     (no_env / "wal" / "seg-0").write_bytes(b"\x0a" + key + b"\x12\x10" + os.urandom(16))
     expect_fail(no_env, "missing KMS envelope")
 
+    # CRC32C known-answer test (RFC 3720 / iSCSI check value).
+    check(crc32c(b"123456789") == 0xE3069283, "crc32c known-answer mismatch")
+    check(parse_checkpoint_name(published(1)) == (1, False), "canonical name not parsed")
+    check(parse_checkpoint_name(published(HARD_STATE_INDEX)) == (HARD_STATE_INDEX, False), "sidecar name not parsed")
+    check(parse_checkpoint_name("checkpoint-1.chk") is None, "short index accepted")
+
+    # Astra R2 P1 (Rule 5): a canonical PUBLISHED checkpoint truncated to `RK`,
+    # next to a valid WAL envelope -> FAIL (never skipped by a magic sniff).
+    truncated = tmp / "truncated-rk"
+    (truncated / "wal").mkdir(parents=True)
+    (truncated / "checkpoints").mkdir()
+    (truncated / "wal" / "seg-0").write_bytes(envelope_record)
+    (truncated / "checkpoints" / "checkpoint-00000000000000000001.chk").write_bytes(b"RK")
+    expect_fail(truncated, "published checkpoint truncated to b'RK'")
+
+    # Every other unreadable published checkpoint shape -> FAIL.
+    for label, blob in (
+        ("empty", b""),
+        ("garbage", os.urandom(64)),
+        ("bare-zstd-frame", zstd_compress(INNER_CHECKPOINT_MAGIC + envelope_record)),
+        ("corrupt-zstd", SNAPSHOT_MAGIC + b"\x01\x00\x04\x00" + ZSTD_FRAME_MAGIC + os.urandom(32)),
+        ("truncated-zstd", checkpoint(envelope_record + os.urandom(4096))[:-16]),
+        ("non-rkck-payload", SNAPSHOT_MAGIC + b"\x01\x00\x04\x00" + os.urandom(48) + zstd_compress(envelope_record)),
+    ):
+        bad = tmp / f"bad-ckpt-{label}"
+        (bad / "wal").mkdir(parents=True)
+        (bad / "checkpoints").mkdir()
+        (bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (bad / "checkpoints" / published(7)).write_bytes(blob)
+        expect_fail(bad, f"unreadable published checkpoint ({label})")
+
+    # Non-canonical checkpoint names never slip past the scan -> FAIL.
+    for odd in ("checkpoint-1.chk", "snapshot.chk", "checkpoint-00000000000000000001.chk~"):
+        oddly = tmp / f"odd-{odd}"
+        (oddly / "wal").mkdir(parents=True)
+        (oddly / "checkpoints").mkdir()
+        (oddly / "wal" / "seg-0").write_bytes(envelope_record)
+        (oddly / "checkpoints" / odd).write_bytes(checkpoint(envelope_record))
+        expect_fail(oddly, f"non-canonical checkpoint name {odd}")
+
+    # The reserved hard-state sidecar index is an `"HL"` sidecar: a valid one is
+    # accepted (not decoded as a snapshot); a corrupt one -> FAIL.
+    side_ok = tmp / "sidecar-ok"
+    (side_ok / "wal").mkdir(parents=True)
+    (side_ok / "checkpoints").mkdir()
+    (side_ok / "wal" / "seg-0").write_bytes(envelope_record)
+    (side_ok / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
+    side_summary = inspect_encrypted_store(side_ok, sentinels, key)
+    check(side_summary["hard_state_sidecars"] == 1, f"sidecar not verified: {side_summary}")
+    check(side_summary["checkpoints_decoded"] == 0, f"sidecar decoded as a snapshot: {side_summary}")
+    for label, blob in (("truncated", sidecar()[:-1]), ("bad-crc", sidecar()[:-4] + b"\x00\x00\x00\x00"), ("rk", b"RK")):
+        side_bad = tmp / f"sidecar-{label}"
+        (side_bad / "wal").mkdir(parents=True)
+        (side_bad / "checkpoints").mkdir()
+        (side_bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (side_bad / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(blob)
+        expect_fail(side_bad, f"corrupt hard-state sidecar ({label})")
+
     # (c) zstd-compressed checkpoint holding ONLY the KMS envelope -> PASS.
     good = tmp / "good"
     (good / "wal").mkdir(parents=True)
     (good / "checkpoints").mkdir()
     (good / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
-    (good / "checkpoints" / "ckpt-1").write_bytes(checkpoint(envelope_record))
+    (good / "checkpoints" / published(1)).write_bytes(checkpoint(envelope_record))
+    (good / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
+    (good / "checkpoints" / "checkpoint-00000000000000000002.tmp").write_bytes(b"RK")
     summary = inspect_encrypted_store(good, sentinels, key)
     check(summary["checkpoints_decoded"] == 1, f"checkpoint not decoded: {summary}")
     check(any(e.startswith("decoded-checkpoint:") for e in summary["envelope_found_in"]), f"envelope not found in decoded checkpoint: {summary}")

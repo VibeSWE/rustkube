@@ -438,64 +438,79 @@ impl HaCluster {
             data_dirs.insert(id, root.path().join(format!("node-{id}")));
         }
 
-        let initial_cluster = [1u64, 2, 3]
-            .iter()
-            .map(|id| format!("{id}={}", raft_addrs[id]))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let mut procs = BTreeMap::new();
-        for id in [1u64, 2, 3] {
-            let child = Command::new(BIN)
-                .args([
-                    "server",
-                    "--ha-cluster",
-                    "--disable-agent",
-                    "--no-metrics",
-                    "--wal-fdatasync",
-                    "--wal-segment-mib",
-                    "4",
-                    "--wal-slots",
-                    "4",
-                    "--allow-volatile-wal",
-                    "--raft-tick-ms",
-                    "50",
-                    "--leader-elect-lease-duration-ms",
-                    "2000",
-                    "--leader-elect-renew-deadline-ms",
-                    "1500",
-                    "--leader-elect-retry-period-ms",
-                    "400",
-                    "--node-id",
-                    &id.to_string(),
-                    "--node-name",
-                    &format!("cp-{id}"),
-                    "--initial-cluster",
-                    &initial_cluster,
-                    "--bind-addr",
-                    &api_addrs[&id].to_string(),
-                ])
-                .arg("--data-dir")
-                .arg(&data_dirs[&id])
-                .arg("--pki-dir")
-                .arg(&pki_dir)
-                .arg("--kms-key-file")
-                .arg(&kms_key)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            procs.insert(id, child);
-        }
-
-        Self {
+        let mut cluster = Self {
             _root: root,
             pki_dir,
             kms_key,
             raft_addrs,
             api_addrs,
             data_dirs,
-            procs,
+            procs: BTreeMap::new(),
+        };
+        for id in [1u64, 2, 3] {
+            let child = cluster.spawn_voter(id);
+            cluster.procs.insert(id, child);
+        }
+        cluster
+    }
+
+    /// Spawns voter `id` with the cluster's fixed flags, addresses and dirs
+    /// (a restart reuses the same `--data-dir`).
+    fn spawn_voter(&self, id: u64) -> Child {
+        let initial_cluster = [1u64, 2, 3]
+            .iter()
+            .map(|id| format!("{id}={}", self.raft_addrs[id]))
+            .collect::<Vec<_>>()
+            .join(",");
+        Command::new(BIN)
+            .args([
+                "server",
+                "--ha-cluster",
+                "--disable-agent",
+                "--no-metrics",
+                "--wal-fdatasync",
+                "--wal-segment-mib",
+                "4",
+                "--wal-slots",
+                "4",
+                "--allow-volatile-wal",
+                "--raft-tick-ms",
+                "50",
+                "--leader-elect-lease-duration-ms",
+                "2000",
+                "--leader-elect-renew-deadline-ms",
+                "1500",
+                "--leader-elect-retry-period-ms",
+                "400",
+                "--node-id",
+                &id.to_string(),
+                "--node-name",
+                &format!("cp-{id}"),
+                "--initial-cluster",
+                &initial_cluster,
+                "--bind-addr",
+                &self.api_addrs[&id].to_string(),
+            ])
+            .arg("--data-dir")
+            .arg(&self.data_dirs[&id])
+            .arg("--pki-dir")
+            .arg(&self.pki_dir)
+            .arg("--kms-key-file")
+            .arg(&self.kms_key)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// SIGKILLs every voter, then restarts all of them on their existing stores.
+    fn restart_all(&mut self) {
+        for id in [1u64, 2, 3] {
+            self.kill_node(id);
+        }
+        for id in [1u64, 2, 3] {
+            let child = self.spawn_voter(id);
+            self.procs.insert(id, child);
         }
     }
 
@@ -990,5 +1005,185 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
             "default/kubernetes was not re-published for new leader {new_leader_id}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+const SYSTEM_NODE_CRB: &str = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:node";
+
+/// `User` subjects named `system:node:*` (node credentials) on a
+/// `ClusterRoleBinding` JSON body.
+fn node_user_subjects(crb: &Value) -> Vec<String> {
+    crb["subjects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s["kind"] == "User"
+                && s["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("system:node:"))
+        })
+        .filter_map(|s| s["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Polls every voter until all three serve `/readyz` == 200 with exactly one
+/// Raft leader; returns the leader id. On EVERY observation of a ready voter,
+/// `on_ready(voter)` runs first (so callers can assert invariants that must
+/// already hold when readiness flips).
+async fn wait_ha_ready<F, Fut>(cluster: &HaCluster, kc: &AdminKubeconfig, mut on_ready: F) -> u64
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: core::future::Future<Output = ()>,
+{
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut ready = 0usize;
+        let mut leaders = Vec::new();
+        for id in [1u64, 2, 3] {
+            let addr = cluster.api_addrs[&id];
+            if let Ok((200, _, _)) =
+                https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await
+            {
+                Box::pin(on_ready(addr)).await;
+                ready += 1;
+            }
+            if let Some(st) = raft_status(addr, kc).await {
+                if st["role"] == "leader" {
+                    leaders.push(id);
+                }
+            }
+        }
+        if ready == 3 && leaders.len() == 1 {
+            return leaders[0];
+        }
+        assert!(
+            Instant::now() < deadline,
+            "3-voter HA cluster did not converge (ready={ready}, leaders={leaders:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Astra R2 P1 (Rule 2): an HA cluster whose store is already `v3-complete`
+/// but still binds a retired `system:node:<name>` credential on
+/// `ClusterRoleBinding/system:node` (an R1 cluster first bootstrapped WITHOUT
+/// `--disable-agent`) is restarted through the real `server --ha-cluster`
+/// startup path (`ha_server::run_ha_bringup`, `BootstrapPlan::Steady`): the
+/// leader strips the node subject, operator subjects survive, and NO voter
+/// reports `/readyz` 200 while the retired subject is still bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_steady_restart_strips_retired_node_subject_before_readiness() {
+    let mut cluster = HaCluster::start();
+    let kc_deadline = Instant::now() + Duration::from_secs(15);
+    while !cluster.data_dirs[&1].join("admin.kubeconfig").exists() {
+        assert!(
+            Instant::now() < kc_deadline,
+            "node-1 admin.kubeconfig not written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc = cluster.load_admin_kubeconfig(1);
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let leader = Box::pin(wait_ha_ready(&cluster, &kc, |_| async {})).await;
+    let leader_addr = cluster.api_addrs[&leader];
+
+    // Seed the R1 state on the `v3-complete` store: the retired local node's
+    // credential plus an operator-added subject on `system:node`.
+    let (code, _, body) = https_call(
+        leader_addr,
+        "GET",
+        SYSTEM_NODE_CRB,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "GET system:node binding: {body}");
+    let mut crb: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        node_user_subjects(&crb).is_empty(),
+        "fresh --disable-agent binding: {crb}"
+    );
+    crb["subjects"] = json!([
+        { "kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "system:node:cp-1" },
+        { "kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "ops-node-auditor" },
+        { "kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": "ops:node-readers" }
+    ]);
+    let put = serde_json::to_vec(&crb).unwrap();
+    let (code, _, body) = https_call(
+        leader_addr,
+        "PUT",
+        SYSTEM_NODE_CRB,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&put),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "seed retired node subject: {body}");
+
+    // Full-cluster restart on the existing (`v3-complete`) stores.
+    cluster.restart_all();
+
+    // Whenever ANY voter reports ready, the binding it serves (linearizable
+    // read) must already be clean, with operator subjects intact.
+    let ca = kc.ca_cert_pem.clone();
+    let (cert, key) = (kc.client_cert_pem.clone(), kc.client_key_pem.clone());
+    let check_clean = |addr: SocketAddr| {
+        let (ca, cert, key) = (ca.clone(), cert.clone(), key.clone());
+        async move {
+            let (code, _, body) = https_call(
+                addr,
+                "GET",
+                SYSTEM_NODE_CRB,
+                &ca,
+                Some((cert.as_str(), key.as_str())),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 200, "GET system:node on ready voter {addr}: {body}");
+            let crb: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                node_user_subjects(&crb).is_empty(),
+                "voter {addr} reported ready while still binding a retired node credential: {crb}"
+            );
+            let names: Vec<&str> = crb["subjects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["name"].as_str())
+                .collect();
+            assert!(
+                names.contains(&"ops-node-auditor") && names.contains(&"ops:node-readers"),
+                "operator subjects must survive the strip on {addr}: {crb}"
+            );
+        }
+    };
+    let _leader = Box::pin(wait_ha_ready(&cluster, &kc, check_clean)).await;
+
+    // Every voter, after convergence: clean.
+    for id in [1u64, 2, 3] {
+        let (code, _, body) = https_call(
+            cluster.api_addrs[&id],
+            "GET",
+            SYSTEM_NODE_CRB,
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200, "{body}");
+        let crb: Value = serde_json::from_str(&body).unwrap();
+        assert!(node_user_subjects(&crb).is_empty(), "voter {id}: {crb}");
     }
 }

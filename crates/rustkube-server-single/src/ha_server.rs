@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use rk_apiserver::ApiPipeline;
 use rk_authn::ClusterCa;
-use rk_client_api::{Identity, RequestContext};
+use rk_authz::RbacObjectCache;
+use rk_client_api::{Identity, NODE_USER_PREFIX, RequestContext};
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
     endpointslice_controller_identity, run_endpointslice_controller,
@@ -45,7 +46,7 @@ use crate::authz::{
 };
 use crate::bootstrap::{
     bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
-    run_kubernetes_endpoint_slice_reconciler,
+    reconcile_steady_system_node_binding, run_kubernetes_endpoint_slice_reconciler,
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
@@ -63,11 +64,16 @@ use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_
 pub const CONTROLLER_MANAGER_LEASE_NAME: &str = "kube-controller-manager";
 /// Lease name for the HA scheduler (upstream Kubernetes standard).
 pub const SCHEDULER_LEASE_NAME: &str = "kube-scheduler";
+/// Namespace of both HA leader-election Leases
+/// (`LeaderElectionConfig::kube_system`).
+const LEASE_NAMESPACE: &str = "kube-system";
 
 const HA_BOOTSTRAP_POLL: Duration = Duration::from_millis(100);
 const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
-/// Upper bound of one encryption-marker attempt (a ReadIndex without quorum).
-const HA_MARKER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound of one encryption-marker attempt (a ReadIndex without quorum, or
+/// the one-time pre-marker `/registry/secrets/` upgrade audit of an R1 store,
+/// which decrypts every existing KMS envelope).
+const HA_MARKER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
 const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 
@@ -182,6 +188,26 @@ pub(crate) fn build_ha_electors(
     })
 }
 
+/// `--disable-agent` only: the number of `User` `system:node:*` subjects (node
+/// credentials, e.g. the retired local node of an R1 cluster first booted WITH
+/// the agent) still bound by `ClusterRoleBinding/system:node` in `rbac`. Always
+/// `0` when the local agent is enabled. `rbac` is left unchanged.
+fn retired_node_subjects(rbac: &mut RbacObjectCache, config: &ServerConfig) -> usize {
+    if !config.disable_agent {
+        return 0;
+    }
+    let Some(crb) = rbac.remove_cluster_role_binding("system:node") else {
+        return 0;
+    };
+    let retired = crb
+        .subjects
+        .iter()
+        .filter(|s| s.kind == "User" && s.name.starts_with(NODE_USER_PREFIX))
+        .count();
+    rbac.upsert_cluster_role_binding(crb);
+    retired
+}
+
 /// RAII flag guard: sets `flag` to `true` while a leadership term is active and
 /// resets it to `false` on every exit path (normal return, cancellation, panic).
 struct LeadingGuard(Arc<AtomicBool>);
@@ -268,12 +294,32 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             res = Box::pin(load_rbac_for_startup(&store)) => res,
         };
         match startup_rbac {
-            Ok(StartupRbac::Loaded(rbac, BootstrapPlan::Steady)) => {
+            Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady)) => {
                 // Already bootstrapped (steady-state follower or cluster restart).
-                let loaded_rev = store.current_revision();
-                rbac_publisher.publish(&rbac, loaded_rev);
-                bootstrap_reconciled.store(true, Ordering::Release);
-                break;
+                // Under `--disable-agent` the loaded snapshot must NOT still bind
+                // a retired `system:node:<name>` credential (an R1 cluster first
+                // booted WITH the local agent): the Raft leader strips it, and
+                // EVERY voter (leader included) re-loads until the replicated
+                // binding is observed clean before publishing / readiness.
+                if retired_node_subjects(&mut rbac, &config) == 0 {
+                    let loaded_rev = store.current_revision();
+                    rbac_publisher.publish(&rbac, loaded_rev);
+                    bootstrap_reconciled.store(true, Ordering::Release);
+                    break;
+                }
+                if ha_store.leader_hint() == ha_store.id() {
+                    let _active = bootstrap_gate.activate();
+                    let _stripped = tokio::select! {
+                        () = bg_signal.cancelled() => {
+                            drain_join_set(&mut tasks).await;
+                            return;
+                        }
+                        res = Box::pin(reconcile_steady_system_node_binding(
+                            &bootstrap_loopback,
+                            &config,
+                        )) => res,
+                    };
+                }
             }
             Ok(StartupRbac::Loaded(_rbac, plan)) => {
                 // Cluster needs first-boot / upgrade bootstrap: ONLY the Raft leader
@@ -405,7 +451,12 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     tasks.spawn(async move {
         let _res = sched_elector
             .run_loop(sched_sig, move |term| {
-                let fenced = LeaseFencedClient::new(loopback.clone(), term.clone());
+                let fenced = LeaseFencedClient::new(
+                    loopback.clone(),
+                    term.clone(),
+                    LEASE_NAMESPACE,
+                    SCHEDULER_LEASE_NAME,
+                );
                 let opts = scheduler_options.clone();
                 let leading_flag = Arc::clone(&scheduler_leading);
                 async move {
@@ -481,13 +532,24 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     let term_sig = term_ctl.signal();
     let mut term_tasks: JoinSet<()> = JoinSet::new();
     // Every mutation of every term task is checked against THIS term
-    // immediately before dispatch (fails closed once revoked / expired).
-    let fenced = LeaseFencedClient::new(args.loopback.clone(), term.clone());
+    // immediately before dispatch (fails closed once revoked / expired) AND
+    // fenced on the term's Lease `mod_rev` atomically at the store commit.
+    let fenced = LeaseFencedClient::new(
+        args.loopback.clone(),
+        term.clone(),
+        LEASE_NAMESPACE,
+        CONTROLLER_MANAGER_LEASE_NAME,
+    );
 
     // Publish THIS voter's apiserver address behind `default/kubernetes` so
     // in-cluster clients follow Lease takeover.
     term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
-        LeaseFencedClient::new(args.endpoints_loopback.clone(), term.clone()),
+        LeaseFencedClient::new(
+            args.endpoints_loopback.clone(),
+            term.clone(),
+            LEASE_NAMESPACE,
+            CONTROLLER_MANAGER_LEASE_NAME,
+        ),
         args.store.clone(),
         args.config.clone(),
         args.apiserver_port,

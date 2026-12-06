@@ -434,8 +434,28 @@ pub fn encryption_marker_value(
 /// * marker `kms` + voter without KMS: would commit plaintext Secrets.
 /// * marker `kms` + voter KMS that cannot decrypt the cluster canary (different
 ///   key, provider name, or plugin): would commit undecryptable envelopes.
+/// * marker `kms` + voter KMS that CAN decrypt the canary but whose ACTIVE WRITE
+///   key differs from the canary's key id (`Decrypted::stale`, judged against a
+///   freshly polled KMS `Status`): a plugin that keeps key A for reads but
+///   writes with key B would, as leader, commit Secrets that key-A-only peers
+///   cannot read.
 /// * marker `plaintext` + voter with KMS: mixed formats without an explicit
 ///   migration.
+///
+/// # Intentional KMS key rotation
+///
+/// Voter admission NEVER advances the canary: a voter whose active write key
+/// differs from the canary key is rejected, even if it can still read the old
+/// key. Rotating the cluster KEK is an explicit, coordinated operation:
+///
+/// 1. Roll every voter onto a plugin that can DECRYPT both the old and the new
+///    key while still WRITING with the old key (admission keeps passing).
+/// 2. Re-seal the canary under the new key with [`reseal_encryption_marker`]
+///    (a compare-and-swap on [`KEY_SECRETS_ENCRYPTION_MARKER`] that requires
+///    the old canary to still decrypt with the caller's configuration and the
+///    new canary to be non-stale under its active write key).
+/// 3. Switch every voter's plugin to write with the new key; voters still
+///    writing the old key are now the stale ones and fail admission closed.
 ///
 /// # Errors
 /// [`crate::ErrorKind::Config`] describing the drift.
@@ -463,6 +483,19 @@ pub fn verify_encryption_marker(
             "Secrets encryption drift: this cluster durably encrypts Secrets with KMS, but this voter was started WITHOUT --kms-key-file / --kms-socket / --kms-config; refusing to admit the voter (it would commit plaintext Secrets)",
         ));
     };
+    verify_canary_envelope(envelope, enc)
+}
+
+/// Decrypts the cluster canary `envelope` with `enc` and requires (a) the exact
+/// canary bytes and (b) `!stale`: the canary's KMS key id equals the provider's
+/// CURRENT write key id, freshly re-polled via KMS `Status` (so a plugin whose
+/// write key moved since startup is judged by its live key, never a cached one).
+fn verify_canary_envelope(envelope: &[u8], enc: &EncryptionConfig) -> Result<(), ServerError> {
+    enc.refresh_status().map_err(|e| {
+        err_config(format!(
+            "Secrets encryption drift: this voter's KMS provider failed its Status poll while verifying the durable cluster KMS canary: {e}"
+        ))
+    })?;
     let decrypted = enc
         .decrypt_value(CANARY_STORAGE_KEY, &bytes::Bytes::copy_from_slice(envelope))
         .map_err(|e| {
@@ -475,7 +508,164 @@ pub fn verify_encryption_marker(
             "Secrets encryption drift: the durable cluster KMS canary decrypted to unexpected bytes",
         ));
     }
+    if decrypted.stale {
+        return Err(err_config(
+            "Secrets encryption drift: this voter's KMS ACTIVE WRITE key differs from the durable cluster KMS canary's key (stale canary: the plugin can read the cluster key but writes with another); refusing to admit the voter (as leader it would commit Secrets that peers on the cluster key cannot read; re-seal the canary with an explicit, coordinated key rotation first)",
+        ));
+    }
     Ok(())
+}
+
+/// Explicit, coordinated KMS key rotation step (see
+/// [`verify_encryption_marker`]): compare-and-swaps the durable
+/// [`KEY_SECRETS_ENCRYPTION_MARKER`] from the current canary (which `enc` must
+/// still DECRYPT, stale or not) to a canary sealed under `enc`'s CURRENT write
+/// key, which must itself verify non-stale. Never run implicitly by admission.
+///
+/// # Errors
+/// [`ServerError`] if the marker is absent / plaintext / undecryptable by `enc`,
+/// the new canary is stale, or the marker changed concurrently.
+pub async fn reseal_encryption_marker(
+    store: &ServerStore,
+    enc: &EncryptionConfig,
+) -> Result<(), ServerError> {
+    store
+        .read_index()
+        .await
+        .map_err(|e| err_storage(format!("read index before KMS canary re-seal: {e}")))?;
+    let (entry, _) = store
+        .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+        .await
+        .map_err(|e| err_storage(format!("read cluster KMS marker: {e}")))?;
+    let Some(entry) = entry else {
+        return Err(err_config(
+            "KMS canary re-seal: the cluster has no Secrets encryption marker",
+        ));
+    };
+    let Some(old) = entry.value.strip_prefix(ENCRYPTION_MARKER_KMS_PREFIX) else {
+        return Err(err_config(
+            "KMS canary re-seal: the cluster marker is not a KMS marker",
+        ));
+    };
+    let back = enc
+        .decrypt_value(CANARY_STORAGE_KEY, &bytes::Bytes::copy_from_slice(old))
+        .map_err(|e| {
+            err_config(format!(
+                "KMS canary re-seal: cannot decrypt the current canary: {e}"
+            ))
+        })?;
+    if back.value.as_ref() != CANARY_PLAINTEXT {
+        return Err(err_config(
+            "KMS canary re-seal: the current canary decrypted to unexpected bytes",
+        ));
+    }
+    let value = encryption_marker_value(Some(enc))?;
+    let new_envelope = value
+        .strip_prefix(ENCRYPTION_MARKER_KMS_PREFIX)
+        .ok_or_else(|| err_storage("KMS canary re-seal: malformed new marker"))?;
+    verify_canary_envelope(new_envelope, enc)?;
+    let req = TxnRequest::update(KEY_SECRETS_ENCRYPTION_MARKER, entry.mod_rev, value);
+    match store.raw_txn(req).await {
+        Ok(TxnOutcome::Committed { .. }) => Ok(()),
+        Ok(TxnOutcome::Conflict { .. }) => Err(err_config(
+            "KMS canary re-seal: the cluster marker changed concurrently; re-run the rotation step",
+        )),
+        Err(e) => Err(err_storage(format!("KMS canary re-seal: {e}"))),
+    }
+}
+
+/// Secrets already persisted in a store that has no durable encryption marker
+/// yet (an R1 store upgraded to R2), classified by their at-rest format.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ExistingSecrets {
+    /// Values carrying a `k8s:enc:` envelope prefix.
+    pub(crate) encrypted: usize,
+    /// Values without any `k8s:enc:` prefix (plaintext Kubernetes objects).
+    pub(crate) plaintext: usize,
+}
+
+/// Page size of the pre-marker `/registry/secrets/` scan.
+const SECRETS_SCAN_PAGE: usize = 256;
+
+/// Classifies one persisted Secret for the pre-marker upgrade audit, failing
+/// closed when stamping a marker from `encryption` would contradict it.
+fn audit_existing_secret(
+    key: &[u8],
+    value: &bytes::Bytes,
+    encryption: Option<&EncryptionConfig>,
+    seen: &mut ExistingSecrets,
+) -> Result<(), ServerError> {
+    let shown = String::from_utf8_lossy(key);
+    if !value.starts_with(rk_crypto_kms::frame::ENC_PREFIX_ROOT) {
+        seen.plaintext += 1;
+        if encryption.is_some() {
+            return Err(err_config(format!(
+                "Secrets encryption upgrade: this store has no durable encryption marker yet but already holds the PLAINTEXT Secret {shown}, and this voter was started with --kms-*; refusing to stamp a KMS marker over an unmigrated plaintext store (restart without --kms-*, or explicitly re-encrypt every Secret first)"
+            )));
+        }
+        return Ok(());
+    }
+    seen.encrypted += 1;
+    let Some(enc) = encryption else {
+        return Err(err_config(format!(
+            "Secrets encryption upgrade: this store has no durable encryption marker yet but already holds the KMS-ENCRYPTED Secret {shown}, and this voter was started WITHOUT --kms-key-file / --kms-socket / --kms-config; refusing to record a plaintext marker (it would commit plaintext Secrets into an encrypted cluster)"
+        )));
+    };
+    let decrypted = enc.decrypt_value(key, value).map_err(|e| {
+        err_config(format!(
+            "Secrets encryption upgrade: this voter's KMS configuration cannot decrypt the existing Secret {shown} (different key, key id, or provider than the cluster): {e}"
+        ))
+    })?;
+    if decrypted.stale {
+        return Err(err_config(format!(
+            "Secrets encryption upgrade: the existing Secret {shown} is not sealed under this voter's ACTIVE WRITE KMS key (stale); refusing to stamp a KMS marker for a different write key than the cluster's"
+        )));
+    }
+    Ok(())
+}
+
+/// Pre-marker upgrade audit: scans EVERY persisted `/registry/secrets/` value
+/// on the RAW store at one snapshot revision and verifies that the marker this
+/// voter would stamp from its startup flags agrees with the data already at
+/// rest. Returns the classification and the snapshot revision it was read at
+/// (the marker create is head-fenced on it); `Ok(None)` = transient storage
+/// error (retry).
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] (fail closed) on an encrypted Secret without
+/// KMS, a plaintext Secret with KMS, or an encrypted Secret this voter's KMS
+/// cannot decrypt or would not write (stale key).
+pub(crate) async fn audit_existing_secrets(
+    store: &ServerStore,
+    encryption: Option<&EncryptionConfig>,
+) -> Result<Option<(ExistingSecrets, Revision)>, ServerError> {
+    if let Some(enc) = encryption {
+        enc.refresh_status().map_err(|e| {
+            err_config(format!(
+                "Secrets encryption upgrade: this voter's KMS provider failed its Status poll: {e}"
+            ))
+        })?;
+    }
+    let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
+    let mut seen = ExistingSecrets::default();
+    let mut start_after: Option<bytes::Bytes> = None;
+    let mut at: Option<Revision> = None;
+    loop {
+        let Ok(page) =
+            Box::pin(store.raw_list_page(prefix, start_after.as_deref(), SECRETS_SCAN_PAGE, at))
+                .await
+        else {
+            return Ok(None);
+        };
+        at = Some(page.rev);
+        for entry in &page.entries {
+            audit_existing_secret(&entry.key, &entry.value, encryption, &mut seen)?;
+        }
+        match page.continue_after {
+            Some(next) => start_after = Some(next),
+            None => return Ok(Some((seen, page.rev))),
+        }
+    }
 }
 
 /// Outcome of one [`check_or_init_encryption_marker`] attempt.
@@ -513,22 +703,39 @@ pub(crate) async fn check_or_init_encryption_marker(
     if !may_create {
         return Ok(EncryptionMarkerCheck::Pending);
     }
+    // An absent marker on a POPULATED store is an R1 store being upgraded: the
+    // marker must describe the Secrets already at rest, never just this voter's
+    // startup flags (an encrypted cluster restarted without KMS would otherwise
+    // stamp `plaintext` and start committing plaintext Secrets).
+    let Some((existing, scan_rev)) =
+        Box::pin(audit_existing_secrets(store, enc.as_deref())).await?
+    else {
+        return Ok(EncryptionMarkerCheck::Pending);
+    };
+    // Defense in depth: the marker never contradicts the data at rest.
+    let contradicts = match enc {
+        Some(_) => existing.plaintext != 0,
+        None => existing.encrypted != 0,
+    };
+    if contradicts {
+        return Err(err_config(
+            "Secrets encryption upgrade: the Secrets at rest contradict this voter's encryption configuration; refusing to stamp the cluster encryption marker",
+        ));
+    }
     let value = encryption_marker_value(enc.as_deref())?;
-    match store
-        .raw_txn(TxnRequest::create(KEY_SECRETS_ENCRYPTION_MARKER, value))
-        .await
-    {
-        Ok(TxnOutcome::Committed { .. }) => Ok(EncryptionMarkerCheck::Verified),
-        Ok(TxnOutcome::Conflict {
-            current: Some(current),
-            ..
-        }) => {
-            verify_encryption_marker(&current.value, enc.as_deref())?;
-            Ok(EncryptionMarkerCheck::Verified)
-        }
-        Ok(TxnOutcome::Conflict { current: None, .. }) | Err(_) => {
-            Ok(EncryptionMarkerCheck::Pending)
-        }
+    // Compare-and-create, head-fenced on the audit snapshot: if ANY write (a
+    // Secret from a not-yet-upgraded peer included) landed after the scan, the
+    // create aborts with zero mutations and the next attempt re-audits.
+    let req = BatchTxnRequest::new(vec![
+        rk_store_api::BatchOp::put(KEY_SECRETS_ENCRYPTION_MARKER, value)
+            .with_expect(rk_store_api::ExpectRev::Absent),
+    ])
+    .with_expect_head(scan_rev);
+    match Box::pin(store.raw_batch_txn(req)).await {
+        Ok(_) => Ok(EncryptionMarkerCheck::Verified),
+        // Lost the race (marker created by a peer, or the head moved): the next
+        // attempt reads and verifies the winner / re-audits.
+        Err(_) => Ok(EncryptionMarkerCheck::Pending),
     }
 }
 
@@ -850,6 +1057,43 @@ impl ServerStore {
             Self::SingleEncrypted(e) => e.inner().txn(req).await,
             Self::Ha(h) => h.txn(req).await,
             Self::HaEncrypted(e) => e.inner().txn(req).await,
+        }
+    }
+
+    /// Applies an atomic batch to the RAW underlying Raft store, bypassing the
+    /// KMS layer (server-private keys only, never Kubernetes objects).
+    ///
+    /// # Errors
+    /// [`StoreError`] from the underlying store.
+    pub async fn raw_batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> Result<BatchTxnResponse, StoreError> {
+        match self {
+            Self::Single(s) => s.batch_txn(req).await,
+            Self::SingleEncrypted(e) => e.inner().batch_txn(req).await,
+            Self::Ha(h) => h.batch_txn(req).await,
+            Self::HaEncrypted(e) => e.inner().batch_txn(req).await,
+        }
+    }
+
+    /// Lists one page of raw (un-decrypted) values from the underlying Raft
+    /// store, bypassing the KMS layer (at-rest format audits).
+    ///
+    /// # Errors
+    /// [`StoreError`] from the underlying store.
+    pub async fn raw_list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
+        match self {
+            Self::Single(s) => s.list_page(prefix, start_after, limit, at).await,
+            Self::SingleEncrypted(e) => e.inner().list_page(prefix, start_after, limit, at).await,
+            Self::Ha(h) => h.list_page(prefix, start_after, limit, at).await,
+            Self::HaEncrypted(e) => e.inner().list_page(prefix, start_after, limit, at).await,
         }
     }
 
@@ -1307,6 +1551,229 @@ mod tests {
             check_or_init_encryption_marker(&kms_voter, true)
                 .await
                 .is_err()
+        );
+    }
+
+    /// A KMS v2 provider built on a shared, mutable [`LocalKms`] keyring (the
+    /// test can make it read key A while writing with key B).
+    fn enc_from(kms: &Arc<LocalKms>) -> EncryptionConfig {
+        let cloned = Arc::clone(kms);
+        let provider: Arc<dyn KmsProvider> = cloned;
+        let t = Transformer::kms(
+            DEFAULT_LOCAL_KMS_PROVIDER,
+            provider,
+            KmsEnvelopeOptions::default(),
+        )
+        .unwrap();
+        let enc = EncryptionConfig::secrets(TransformerChain::new(vec![t]).unwrap());
+        enc.self_test().unwrap();
+        enc
+    }
+
+    fn kek(byte: u8) -> SecretKey {
+        SecretKey::from_slice(&[byte; KEY_LEN]).unwrap()
+    }
+
+    /// Keyring holding keys A and B, writing with `primary`.
+    fn kms_ab(primary: &str) -> Arc<LocalKms> {
+        let kms = LocalKms::new("key-a", kek(0xA1), AeadAlgorithm::Aes256Gcm).unwrap();
+        kms.add_key("key-b", kek(0xB2)).unwrap();
+        kms.set_primary(primary).unwrap();
+        Arc::new(kms)
+    }
+
+    const SECRET_KEY: &[u8] = b"/registry/secrets/default/db-password";
+    const SECRET_JSON: &[u8] =
+        br#"{"kind":"Secret","apiVersion":"v1","metadata":{"name":"db-password"}}"#;
+
+    async fn marker_absent(store: &ServerStore) -> bool {
+        store
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    }
+
+    /// Astra R2 P1 (Rule 1): a KMS v2 voter whose plugin can DECRYPT the
+    /// cluster canary (key A) but WRITES with key B (`stale == true`) must fail
+    /// admission closed; an explicit re-seal advances the canary on rotation.
+    #[tokio::test]
+    async fn kms_voter_reading_key_a_but_writing_key_b_fails_admission_closed() {
+        let cluster_kms = kms_ab("key-a");
+        let cluster_enc = enc_from(&cluster_kms);
+        let marker = encryption_marker_value(Some(&cluster_enc)).unwrap();
+        verify_encryption_marker(&marker, Some(&cluster_enc)).unwrap();
+
+        // Mock plugin: decrypts key A, writes key B.
+        let drifted = enc_from(&kms_ab("key-b"));
+        let envelope = marker.strip_prefix(ENCRYPTION_MARKER_KMS_PREFIX).unwrap();
+        let back = drifted
+            .decrypt_value(CANARY_STORAGE_KEY, &bytes::Bytes::copy_from_slice(envelope))
+            .unwrap();
+        assert_eq!(back.value.as_ref(), CANARY_PLAINTEXT, "it CAN read key A");
+        assert!(
+            back.stale,
+            "its active write key B differs from the canary key A"
+        );
+        let err = verify_encryption_marker(&marker, Some(&drifted)).unwrap_err();
+        assert!(err.to_string().contains("ACTIVE WRITE"), "{err}");
+
+        // Same through the durable store admission path: fail closed, marker untouched.
+        let raft = mem_raft();
+        let leader = ServerStore::single(raft.clone(), Some(cluster_enc));
+        assert_eq!(
+            check_or_init_encryption_marker(&leader, true)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        let (before, _) = leader
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap();
+        let voter = ServerStore::single(raft.clone(), Some(enc_from(&kms_ab("key-b"))));
+        let err = check_or_init_encryption_marker(&voter, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ACTIVE WRITE"), "{err}");
+        let (after, _) = leader
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "a stale voter never rewrites the marker");
+
+        // Intentional rotation: the cluster plugin switches its write key to B.
+        // Admission now rejects it too, until the canary is explicitly re-sealed.
+        cluster_kms.set_primary("key-b").unwrap();
+        assert!(
+            check_or_init_encryption_marker(&leader, true)
+                .await
+                .is_err()
+        );
+        let rotating = leader.encryption_config().unwrap();
+        reseal_encryption_marker(&leader, &rotating).await.unwrap();
+        assert_eq!(
+            check_or_init_encryption_marker(&leader, true)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        // ...and a voter still WRITING key A is the stale one now.
+        let laggard = ServerStore::single(raft, Some(enc_from(&kms_ab("key-a"))));
+        let err = check_or_init_encryption_marker(&laggard, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ACTIVE WRITE"), "{err}");
+    }
+
+    /// Astra R2 P1 (Rule 1): an R1 store (no marker) that already holds a
+    /// KMS-encrypted Secret, restarted WITHOUT KMS, fails closed and never
+    /// stamps a `plaintext` marker; the same store with the cluster key is
+    /// admitted and stamped `kms`.
+    #[tokio::test]
+    async fn r1_store_with_encrypted_secret_restarted_without_kms_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = mem_raft();
+        let r1 = ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "a.key", 0x5A)));
+        r1.txn(TxnRequest::create(SECRET_KEY, SECRET_JSON))
+            .await
+            .unwrap();
+        let (raw, _) = r1.raw_get(SECRET_KEY, None).await.unwrap();
+        assert!(raw.unwrap().value.starts_with(b"k8s:enc:kms:v2:"));
+        assert!(marker_absent(&r1).await, "an R1 store has no marker");
+
+        let plain = ServerStore::single(raft.clone(), None);
+        let err = check_or_init_encryption_marker(&plain, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("KMS-ENCRYPTED"), "{err}");
+        assert!(
+            marker_absent(&plain).await,
+            "no plaintext marker may be written"
+        );
+
+        // A different (valid) KMS key cannot decrypt it: fail closed, no marker.
+        let other =
+            ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "b.key", 0x6B)));
+        let err = check_or_init_encryption_marker(&other, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot decrypt"), "{err}");
+        assert!(marker_absent(&other).await);
+
+        // A plugin that reads the cluster key but writes another: fail closed.
+        let a_kms = LocalKms::new(
+            DEFAULT_LOCAL_KMS_KEY_ID,
+            kek(0x5A),
+            AeadAlgorithm::Aes256Gcm,
+        )
+        .unwrap();
+        a_kms.add_key("key-b", kek(0x7C)).unwrap();
+        a_kms.set_primary("key-b").unwrap();
+        let stale = ServerStore::single(raft.clone(), Some(enc_from(&Arc::new(a_kms))));
+        let err = check_or_init_encryption_marker(&stale, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stale"), "{err}");
+        assert!(marker_absent(&stale).await);
+
+        // The cluster key: admitted, marker stamped `kms`.
+        let same = ServerStore::single(raft, Some(kms_with_key(dir.path(), "a2.key", 0x5A)));
+        assert_eq!(
+            check_or_init_encryption_marker(&same, true).await.unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        let (m, _) = same
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap();
+        assert!(m.unwrap().value.starts_with(ENCRYPTION_MARKER_KMS_PREFIX));
+    }
+
+    /// Astra R2 P1 (Rule 1): an R1 store (no marker) that already holds a
+    /// PLAINTEXT Secret, restarted WITH KMS, fails closed (no KMS marker is
+    /// stamped over an unmigrated plaintext store); restarting without KMS is
+    /// admitted and stamped `plaintext`. A fresh (zero-Secret) store is stamped
+    /// from the startup flags.
+    #[tokio::test]
+    async fn r1_store_with_plaintext_secret_restarted_with_kms_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = mem_raft();
+        let r1 = ServerStore::single(raft.clone(), None);
+        r1.txn(TxnRequest::create(SECRET_KEY, SECRET_JSON))
+            .await
+            .unwrap();
+
+        let kms = ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "a.key", 0x42)));
+        let err = check_or_init_encryption_marker(&kms, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("PLAINTEXT Secret"), "{err}");
+        assert!(marker_absent(&kms).await, "no KMS marker may be written");
+
+        assert_eq!(
+            check_or_init_encryption_marker(&r1, true).await.unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        let (m, _) = r1
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap();
+        assert_eq!(m.unwrap().value.as_ref(), ENCRYPTION_MARKER_PLAINTEXT);
+
+        // Fresh cluster (zero Secrets): stamped from the startup flags.
+        let fresh = ServerStore::single(mem_raft(), Some(kms_with_key(dir.path(), "c.key", 0x43)));
+        assert_eq!(
+            audit_existing_secrets(&fresh, fresh.encryption_config().as_deref())
+                .await
+                .unwrap()
+                .map(|(seen, _)| seen),
+            Some(ExistingSecrets::default())
+        );
+        assert_eq!(
+            check_or_init_encryption_marker(&fresh, true).await.unwrap(),
+            EncryptionMarkerCheck::Verified
         );
     }
 }

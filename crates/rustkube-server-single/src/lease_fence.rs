@@ -1,21 +1,38 @@
 //! Lease-term-fenced [`RkClient`] for the HA controller-manager and scheduler.
 //!
 //! [`LeaseFencedClient`] wraps the HA voter's in-process loopback with the
-//! active `coordination.k8s.io/v1` [`LeaseTerm`] and checks
-//! [`LeaseTerm::check_write_gate`] IMMEDIATELY before every mutating verb
+//! active `coordination.k8s.io/v1` [`LeaseTerm`] and fences every mutating verb
 //! (`create`, `update`, `patch`, `delete`, `delete_collection`,
 //! `update_subresource`, `patch_subresource`, `create_subresource` — which
-//! covers Pod `binding`, `eviction`, and `token`). The instant the term is
-//! revoked or its monotonic deadline passes, every further mutation — including
-//! one issued by a reconciliation that was already mid-step when leadership was
-//! lost — fails closed with `409 Conflict` BEFORE reaching the apiserver
-//! pipeline or the replicated store. Reads, lists, and watches pass through.
+//! covers Pod `binding`, `eviction`, and `token`) TWICE:
+//!
+//! 1. **Dispatch gate.** [`LeaseTerm::check_write_gate`] runs immediately
+//!    before dispatch: once the term is revoked or its monotonic deadline
+//!    passed, the mutation fails closed with `409 Conflict` before reaching
+//!    the apiserver pipeline.
+//! 2. **Commit fence.** The gate's [`rk_controller_runtime::FencingToken`]
+//!    carries the Lease `resourceVersion` (its store `mod_rev`) this term
+//!    observed. The inner call runs inside
+//!    [`rk_apiserver::with_storage_fence`], so the pipeline commits the
+//!    mutation as ONE atomic `batch_txn` together with a compare-only check
+//!    `ModRevision(lease_key) == lease_mod_rev`, evaluated in the SAME Raft
+//!    log entry. A mutation delayed after dispatch (admission, a slow
+//!    proposal) while another holder renewed / took over the Lease aborts
+//!    with zero mutations and `409 Conflict`, even though the dispatch gate
+//!    passed.
+//!
+//! A renewal by THIS term between dispatch and commit also moves the Lease
+//! `mod_rev`; the affected mutation then fails with `409` and the controller
+//! retries it under the refreshed token (never a false commit). Reads, lists,
+//! and watches pass through unfenced.
 
 use core::fmt;
 use core::future::Future;
 
+use bytes::Bytes;
 use rk_api_meta::Status;
 use rk_api_meta::status::reason;
+use rk_apiserver::{StorageFence, with_storage_fence};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
     DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
@@ -23,12 +40,16 @@ use rk_client_api::{
     ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
 };
 use rk_controller_runtime::LeaseTerm;
+use rk_store_api::Revision;
 
-/// [`RkClient`] whose every mutation is gated on one active [`LeaseTerm`].
+/// [`RkClient`] whose every mutation is gated on one active [`LeaseTerm`] and
+/// fenced, at the store commit, on the term's `Lease` `mod_rev`.
 #[derive(Clone)]
 pub(crate) struct LeaseFencedClient<C> {
     inner: C,
     term: LeaseTerm,
+    /// Storage key of the fencing `Lease` object.
+    lease_key: Bytes,
 }
 
 impl<C> fmt::Debug for LeaseFencedClient<C> {
@@ -36,24 +57,41 @@ impl<C> fmt::Debug for LeaseFencedClient<C> {
         f.debug_struct("LeaseFencedClient")
             .field("holder_identity", &self.term.holder_identity())
             .field("lease_transitions", &self.term.lease_transitions())
+            .field("lease_key", &String::from_utf8_lossy(&self.lease_key))
             .field("valid", &self.term.is_valid())
             .finish_non_exhaustive()
     }
 }
 
 impl<C> LeaseFencedClient<C> {
-    /// Fences `inner` with `term`.
-    pub(crate) const fn new(inner: C, term: LeaseTerm) -> Self {
-        Self { inner, term }
+    /// Fences `inner` with `term`, the leadership term of
+    /// `Lease/<lease_namespace>/<lease_name>`.
+    pub(crate) fn new(inner: C, term: LeaseTerm, lease_namespace: &str, lease_name: &str) -> Self {
+        let lease_key =
+            Bytes::from(rk_apiserver::registry::LEASES.key(lease_namespace, lease_name));
+        Self {
+            inner,
+            term,
+            lease_key,
+        }
     }
 
-    /// Fails closed (`409 Conflict`) unless `term` is still the active,
-    /// unexpired leadership term.
-    fn gate(&self, verb: &str) -> Result<(), ClientError> {
-        self.term
+    /// Dispatch gate: fails closed (`409 Conflict`) unless `term` is still the
+    /// active, unexpired leadership term; returns the commit-time
+    /// [`StorageFence`] on the term's observed Lease `mod_rev`.
+    fn gate(&self, verb: &str) -> Result<StorageFence, ClientError> {
+        let token = self
+            .term
             .check_write_gate()
-            .map(|_token| ())
-            .map_err(|e| lease_lost_error(verb, self.term.holder_identity(), &e))
+            .map_err(|e| lease_lost_error(verb, self.term.holder_identity(), &e))?;
+        let mod_rev = token.resource_version.parse::<u64>().map_err(|e| {
+            lease_lost_error(
+                verb,
+                self.term.holder_identity(),
+                &format!("the term's Lease resourceVersion is not a store revision: {e}"),
+            )
+        })?;
+        Ok(StorageFence::new(self.lease_key.clone(), Revision(mod_rev)))
     }
 }
 
@@ -104,8 +142,12 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         body: EncodedBody,
         opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("create")?;
-        self.inner.create(ctx, collection, body, opts).await
+        let fence = self.gate("create")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner.create(ctx, collection, body, opts),
+        ))
+        .await
     }
 
     async fn update(
@@ -115,8 +157,12 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("update")?;
-        self.inner.update(ctx, target, body, opts).await
+        let fence = self.gate("update")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner.update(ctx, target, body, opts),
+        ))
+        .await
     }
 
     async fn patch(
@@ -126,8 +172,12 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("patch")?;
-        self.inner.patch(ctx, target, patch, opts).await
+        let fence = self.gate("patch")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner.patch(ctx, target, patch, opts),
+        ))
+        .await
     }
 
     async fn delete(
@@ -136,8 +186,12 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ClientError> {
-        self.gate("delete")?;
-        self.inner.delete(ctx, target, opts).await
+        let fence = self.gate("delete")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner.delete(ctx, target, opts),
+        ))
+        .await
     }
 
     async fn delete_collection(
@@ -146,8 +200,12 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         collection: &CollectionRef,
         opts: &DeleteCollectionOptions,
     ) -> Result<DeleteCollectionResult, ClientError> {
-        self.gate("deletecollection")?;
-        self.inner.delete_collection(ctx, collection, opts).await
+        let fence = self.gate("deletecollection")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner.delete_collection(ctx, collection, opts),
+        ))
+        .await
     }
 
     fn watch(
@@ -177,10 +235,13 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("update")?;
-        self.inner
-            .update_subresource(ctx, target, subresource, body, opts)
-            .await
+        let fence = self.gate("update")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner
+                .update_subresource(ctx, target, subresource, body, opts),
+        ))
+        .await
     }
 
     async fn patch_subresource(
@@ -191,10 +252,13 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("patch")?;
-        self.inner
-            .patch_subresource(ctx, target, subresource, patch, opts)
-            .await
+        let fence = self.gate("patch")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner
+                .patch_subresource(ctx, target, subresource, patch, opts),
+        ))
+        .await
     }
 
     async fn create_subresource(
@@ -205,10 +269,13 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         body: EncodedBody,
         opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
-        self.gate("create")?;
-        self.inner
-            .create_subresource(ctx, target, subresource, body, opts)
-            .await
+        let fence = self.gate("create")?;
+        Box::pin(with_storage_fence(
+            fence,
+            self.inner
+                .create_subresource(ctx, target, subresource, body, opts),
+        ))
+        .await
     }
 
     fn watch_typed<T: ResourceObject>(
@@ -223,7 +290,7 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex as StdMutex};
 
     use rk_api_core::Namespace;
     use rk_api_meta::ObjectMeta;
@@ -231,7 +298,12 @@ mod tests {
     use rk_client_api::{GroupVersionResource, Identity};
     use rk_controller_runtime::{ElectionStep, LeaderElectionConfig, LeaseElector};
     use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+    use rk_store_api::{
+        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, StoreError, TxnOutcome,
+        TxnRequest,
+    };
     use rk_wal::{Geometry, MemStore};
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::bootstrap::NamespaceObj;
@@ -271,7 +343,12 @@ mod tests {
         let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
             panic!("expected to acquire the controller-manager Lease");
         };
-        let fenced = LeaseFencedClient::new(client.clone(), term.clone());
+        let fenced = LeaseFencedClient::new(
+            client.clone(),
+            term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
 
         // 1. While the term is active, mutations go through.
         fenced
@@ -391,6 +468,240 @@ mod tests {
         assert_eq!(
             still.0.metadata.resource_version,
             observed.0.metadata.resource_version
+        );
+    }
+
+    type PauseSlot = Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>;
+
+    /// [`RaftStore`] whose NEXT fenced `batch_txn` (one carrying a
+    /// compare-only op) pauses right before the store executes it: the
+    /// mutation has passed `LeaseFencedClient`'s dispatch gate and the whole
+    /// apiserver pipeline, but nothing is committed yet.
+    #[derive(Clone)]
+    struct PausingStore {
+        inner: RaftStore,
+        pause: Arc<StdMutex<PauseSlot>>,
+    }
+
+    impl KvStore for PausingStore {
+        type Watch = <RaftStore as KvStore>::Watch;
+
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+
+        fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+            self.inner.read_index()
+        }
+
+        fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+            self.inner.get(key, at)
+        }
+
+        fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+            self.inner.list_page(prefix, start_after, limit, at)
+        }
+
+        fn txn(
+            &self,
+            req: TxnRequest,
+        ) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+            self.inner.txn(req)
+        }
+
+        fn batch_txn(
+            &self,
+            req: BatchTxnRequest,
+        ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+            let this = self.clone();
+            async move {
+                let fenced = req.ops.iter().any(|op| op.op.is_check());
+                let slot = if fenced {
+                    this.pause
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                } else {
+                    None
+                };
+                if let Some((reached, release)) = slot {
+                    let _sent = reached.send(());
+                    let _released = release.await;
+                }
+                this.inner.batch_txn(req).await
+            }
+        }
+
+        fn compact(
+            &self,
+            rev: Revision,
+        ) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+            self.inner.compact(rev)
+        }
+
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+    }
+
+    const FENCED_POD: &[u8] = br#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"fenced-pod","namespace":"default"},"spec":{"containers":[{"name":"c","image":"registry.k8s.io/pause:3.10"}]}}"#;
+
+    /// Astra R2 P1 (Rule 1): a controller mutation that passed the dispatch
+    /// gate but is delayed BEFORE its storage write while another holder takes
+    /// over the Lease must NOT commit: the Lease `mod_rev` fence is evaluated
+    /// atomically with the mutation in the store, so the resumed write fails
+    /// `409 Conflict` and ZERO mutation is persisted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn delayed_mutation_after_lease_takeover_is_aborted_atomically_in_the_store() {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft,
+            pause: Arc::clone(&pause),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        client
+            .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
+            .await
+            .unwrap();
+
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire the controller-manager Lease");
+        };
+        let fenced = LeaseFencedClient::new(
+            client.clone(),
+            term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
+        let pods = CollectionRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+        );
+
+        // 1. Pause the NEXT fenced store write, then dispatch a Pod create
+        //    while the term is live (the dispatch gate passes).
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let fenced = fenced.clone();
+            let ctx = ctx.clone();
+            let pods = pods.clone();
+            async move {
+                fenced
+                    .create(
+                        &ctx,
+                        &pods,
+                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
+                        &CreateOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the fenced write must reach the store")
+            .unwrap();
+        assert!(term.is_valid(), "dispatched while the term was live");
+
+        // 2. Another holder takes over the Lease (its mod_rev advances).
+        let lease = ObjectRef::new(
+            GroupVersionResource::new("coordination.k8s.io", "v1", "leases"),
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "kube-controller-manager",
+        );
+        client
+            .patch(
+                &ctx,
+                &lease,
+                PatchBody::merge_patch(Bytes::from_static(
+                    br#"{"spec":{"holderIdentity":"node-2-usurper"}}"#,
+                )),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // 3. Resume the delayed write: the store aborts it atomically.
+        release_tx.send(()).unwrap();
+        let err = delayed.await.unwrap().unwrap_err();
+        assert!(err.is_conflict(), "{err}");
+        assert!(err.to_string().contains("fence"), "{err}");
+
+        // 4. ZERO mutation persisted.
+        let pod = ObjectRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+            "fenced-pod",
+        );
+        let missing = client
+            .get(&ctx, &pod, &GetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(missing.is_not_found(), "{missing}");
+
+        // 5. Even without a pause, the stale term's token can no longer commit
+        //    anything (the local deadline has not passed yet: only the store
+        //    fence stops it).
+        let err = fenced
+            .create(
+                &ctx,
+                &pods,
+                EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_conflict(), "{err}");
+        assert!(
+            client
+                .get(&ctx, &pod, &GetOptions::default())
+                .await
+                .unwrap_err()
+                .is_not_found()
         );
     }
 }
