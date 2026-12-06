@@ -44,6 +44,7 @@ pub mod controllers;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
+pub mod csi_provisioner;
 pub mod error;
 pub mod ha_voter;
 mod https;

@@ -56,6 +56,7 @@ use crate::controllers::{
     node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
     run_node_controller_with_join, run_rbac_syncer_with_source,
 };
+use crate::csi::LocalCsi;
 use crate::error::{
     ServerError, err_bootstrap, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
 };
@@ -237,6 +238,39 @@ pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
     volumes.with_csi(host)
 }
 
+/// [`build_rt_volume_manager`] over the server's shared built-in driver
+/// (the one the in-process provisioner creates volumes with), so pods
+/// stage / publish exactly the volumes it provisioned.
+#[must_use]
+pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> HostVolumeManager {
+    let kcfg = build_kubelet_config(config, None);
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    if matches!(local, LocalCsi::Disabled) {
+        return volumes;
+    }
+    let (host, _) = crate::csi::node_csi_host_with(local, &kcfg.root_dir, &config.node_name);
+    volumes.with_csi(host)
+}
+
+/// Spawns the in-process `local.csi.rustkube.io` / `rancher.io/local-path`
+/// provisioner ([`crate::csi_provisioner`]) when the built-in driver is open.
+fn spawn_local_csi_provisioner(
+    config: &ServerConfig,
+    loopback: &SingleNodeLoopback,
+    local: &LocalCsi,
+    bg_signal: &ShutdownSignal,
+) -> Option<JoinHandle<()>> {
+    let driver = local.driver()?.clone();
+    Some(tokio::spawn(
+        crate::csi_provisioner::run_local_csi_provisioner(
+            loopback.clone(),
+            driver,
+            config.node_name.clone(),
+            bg_signal.clone(),
+        ),
+    ))
+}
+
 /// Single-node RustKube server entry point.
 #[derive(Debug)]
 pub struct SingleNodeServer;
@@ -270,6 +304,9 @@ pub struct ServerHandle {
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
     addons: Addons,
+    /// The built-in `local.csi.rustkube.io` driver shared by the kubelet's
+    /// CSI host and the in-process provisioner.
+    local_csi: LocalCsi,
     /// Degraded-boot background bringup (cancel + task returning its spawned
     /// tasks and the add-ons it started).
     bringup: Option<(ShutdownController, JoinHandle<BringupOutput>)>,
@@ -748,6 +785,9 @@ impl SingleNodeServer {
         // against PV node affinity, and `WaitForFirstConsumer` claims are
         // bound to the selected node in PreBind (completed by the in-process
         // PV binder) before the pod is bound.
+        // The built-in CSI driver, opened once (crash recovery included) and
+        // shared by the kubelet's CSI host and the in-process provisioner.
+        let local_csi = LocalCsi::open(&config);
         let sched_opts = SchedulerOptions {
             allowed_node: (!agent_join).then(|| config.node_name.clone()),
             volume_binding: Some(VolumeBindingOptions::default()),
@@ -847,7 +887,7 @@ impl SingleNodeServer {
         // syncer loads a clean snapshot after the admin repair.
         if degraded_rbac {
             let (kubelet, kubelet_endpoint) =
-                match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+                match build_kubelet(&config, loopback.clone(), kubelet_setup, &local_csi) {
                     Ok((k, endpoint)) => (Arc::new(k), endpoint),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -876,6 +916,7 @@ impl SingleNodeServer {
                     reconciled: Arc::clone(&bootstrap_reconciled),
                 },
                 scheduler,
+                local_csi.clone(),
                 pki.ca_cert_pem().to_owned(),
                 Arc::clone(&kubelet),
                 Arc::clone(&pipeline),
@@ -907,6 +948,7 @@ impl SingleNodeServer {
                 bg_shutdown,
                 bg_tasks,
                 addons: Addons::none(),
+                local_csi,
                 bringup: Some((bringup_ctl, bringup)),
                 component_health,
             });
@@ -958,6 +1000,14 @@ impl SingleNodeServer {
             let _guard = ComponentTaskGuard(sched_alive);
             let _stats = scheduler.run(sched_sig).await;
         }));
+        // The built-in CSI driver's provisioner (PVC -> CreateVolume -> PV,
+        // Released `Delete` PV -> DeleteVolume) under its own identity.
+        bg_tasks.extend(spawn_local_csi_provisioner(
+            &config,
+            &loopback,
+            &local_csi,
+            &bg_shutdown.signal(),
+        ));
 
         // 8b. Start the shared add-ons (Phase-1 `rk-controller-manager` core
         //     controllers and, in production `RuntimeMode::Rt`, the `rk-proxy`
@@ -986,7 +1036,7 @@ impl SingleNodeServer {
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
         let (kubelet, kubelet_endpoint) =
-            match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+            match build_kubelet(&config, loopback.clone(), kubelet_setup, &local_csi) {
                 Ok(v) => v,
                 Err(e) => {
                     let _teardown = Box::pin(addons.stop()).await;
@@ -1081,6 +1131,7 @@ impl SingleNodeServer {
             bg_shutdown,
             bg_tasks,
             addons,
+            local_csi,
             bringup: None,
             component_health,
         })
@@ -1088,6 +1139,13 @@ impl SingleNodeServer {
 }
 
 impl ServerHandle {
+    /// The built-in `local.csi.rustkube.io` driver (`None` with
+    /// `--no-local-csi` or when it could not be opened).
+    #[must_use]
+    pub const fn local_csi_driver(&self) -> Option<&rk_csi_local::LocalDriver> {
+        self.local_csi.driver()
+    }
+
     /// Bound HTTPS API server address.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
@@ -1663,6 +1721,7 @@ async fn degraded_bringup(
     loopback: SingleNodeLoopback,
     deferred: DeferredBootstrap,
     scheduler: Scheduler<SingleNodeLoopback>,
+    local_csi: LocalCsi,
     root_ca_pem: String,
     kubelet: Arc<KubeletInstance>,
     pipeline: Arc<ApiPipeline<RaftStore>>,
@@ -1717,6 +1776,9 @@ async fn degraded_bringup(
         let _guard = ComponentTaskGuard(sched_alive);
         let _stats = scheduler.run(sched_sig).await;
     }));
+    tasks.extend(spawn_local_csi_provisioner(
+        &config, &loopback, &local_csi, &bg_signal,
+    ));
 
     // Stage 3: shared add-ons (controller manager + rk-proxy initial sync),
     // retried with backoff; a failed attempt stops whatever it started.
@@ -2215,6 +2277,7 @@ fn build_kubelet(
     config: &ServerConfig,
     loopback: SingleNodeLoopback,
     endpoint: KubeletEndpointSetup,
+    local_csi: &LocalCsi,
 ) -> Result<(KubeletInstance, KubeletEndpoint), ServerError> {
     let kcfg = build_kubelet_config(config, endpoint.port());
     let log_root = kcfg.log_root.clone();
@@ -2280,7 +2343,7 @@ fn build_kubelet(
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
             // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
-            let volumes = Arc::new(build_rt_volume_manager(config));
+            let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
             let cni_cfg = CniRuntimeConfig {
                 conf_dir: config.cni.conf_dir.clone(),
                 bin_dirs: config.cni.bin_dirs.clone(),
@@ -2319,7 +2382,7 @@ fn build_kubelet(
                 OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let volumes = Arc::new(build_rt_volume_manager(config));
+            let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<CriKubeletEnv> {
                 client: Arc::new(loopback),
