@@ -685,6 +685,18 @@ impl<W: WatchCursor> DualWatch<W> {
         Bytes::from(out)
     }
 
+    /// Whether any lower-RV state is still buffered or in flight (pending
+    /// companion-key point read, open multi-key revision, closing transitions,
+    /// carried event, ready steps, or initial snapshot merge).
+    fn has_pending_work(&self) -> bool {
+        self.inflight.is_some()
+            || self.open.is_some()
+            || self.closing.is_some()
+            || self.carry.is_some()
+            || !self.ready.is_empty()
+            || self.initial.is_some()
+    }
+
     fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Result<DualStep, StoreError>> {
         loop {
             if let Some(step) = self.ready.pop_front() {
@@ -961,13 +973,14 @@ impl<W: WatchCursor> DualWatch<W> {
     }
 }
 
+/// In-stream `ERROR` status of a failed watch cursor. A compacted start or
+/// cursor is the cacher's `410 Expired` `too old resource version: X (Y)`
+/// (upstream `watch_cache_history.go:236-237`, returned in-stream by
+/// `cacher.go:635-640`), via [`ApiError::store`].
 #[cold]
 #[inline(never)]
 pub(crate) fn error_status(e: &StoreError) -> Box<Status> {
-    let err = match e {
-        StoreError::Compacted { .. } => ApiError::expired(WATCH_TOO_OLD),
-        other => ApiError::store(rk_api_meta::GroupResource::new("", ""), "", other),
-    };
+    let err = ApiError::store(rk_api_meta::GroupResource::new("", ""), "", e);
     Box::new(err.into_status())
 }
 
@@ -1131,6 +1144,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             && self.last_rev >= self.min_rev
             && self.pending_error.is_none()
             && self.wait_fresh.is_none()
+            && self.dual.as_ref().is_none_or(|d| !d.has_pending_work())
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -1174,6 +1188,12 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             if let Some(dual) = self.dual.as_mut() {
                 match dual.poll_step(cx) {
                     Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(StoreError::Transient(why)))
+                        if why == rk_store_api::WATCH_OVERFLOWED =>
+                    {
+                        self.dual = None;
+                        return Poll::Ready(None);
+                    }
                     Poll::Ready(Err(e)) => {
                         self.pending_error = Some(error_status(&e));
                         self.dual = None;
@@ -1191,9 +1211,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             };
             match cursor.poll_event(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(StoreError::Transient(why)))
+                    if why == rk_store_api::WATCH_OVERFLOWED =>
+                {
+                    // Slow-consumer overflow while history is still retained:
+                    // close the watch cleanly without an in-stream 410 ERROR
+                    // (upstream `cache_watcher.go:186`).
+                    self.cursor = None;
+                    return Poll::Ready(None);
+                }
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
-                    if let Some(item) = self.map_event(ev) {
+                    let more = cursor.rev_has_more();
+                    if let Some(item) = self.map_event(ev, more) {
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -1267,7 +1297,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
+    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<WatchItem<K>> {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
@@ -1279,6 +1309,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             }
             let show = if initial_events_end {
                 self.initial_done = true;
+                self.rev_open = false;
                 !self.hide_initial_end
             } else {
                 self.allow_bookmarks && self.initial_done
@@ -1292,7 +1323,10 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             });
         }
         if self.initial_done && rev <= self.min_rev {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
             return None;
         }
         let item = match ev {
@@ -1301,11 +1335,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
-        // Every consumed (delivered or filtered) event advances progress,
-        // but only after the snapshot: snapshot events are not ordered by
+        // Every consumed (delivered or filtered) event advances progress only
+        // once its whole atomic revision has been consumed (`!more`, honouring
+        // `WatchCursor::rev_has_more`, upstream `watch_cache_history.go:240`),
+        // and only after the snapshot: snapshot events are not ordered by
         // revision.
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }

@@ -1641,18 +1641,20 @@ mod tests {
         )
         .await;
 
-        let mut responses = Vec::new();
+        let mut items = Vec::new();
         while let Some((item, _permit)) = rx.recv().await {
-            responses.push(item.unwrap());
+            items.push(item);
         }
         assert_eq!(
-            responses.len(),
+            items.len(),
             1,
-            "must emit ONLY cancellation, 0 partial events: {responses:?}"
+            "must emit ONLY stream reset, 0 partial events: {items:?}"
         );
-        assert!(responses[0].events.is_empty());
-        assert!(responses[0].canceled);
-        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+        let status = items[0]
+            .as_ref()
+            .expect_err("slow-consumer overflow resets stream instead of false compaction");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        let _ = ov_rev;
     }
 
     #[tokio::test]
@@ -1710,18 +1712,19 @@ mod tests {
         assert_eq!(outcome, FlushOutcome::Terminated);
         drop(ctx);
 
-        let mut responses = Vec::new();
+        let mut items = Vec::new();
         while let Some((item, _permit)) = rx.recv().await {
-            responses.push(item.unwrap());
+            items.push(item);
         }
         assert_eq!(
-            responses.len(),
+            items.len(),
             1,
-            "flush_to_barrier must emit ONLY cancellation, 0 partial events: {responses:?}"
+            "flush_to_barrier must emit ONLY stream reset, 0 partial events: {items:?}"
         );
-        assert!(responses[0].events.is_empty());
-        assert!(responses[0].canceled);
-        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+        let status = items[0]
+            .as_ref()
+            .expect_err("slow-consumer overflow resets stream instead of false compaction");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
     }
 
     #[tokio::test]
@@ -1785,7 +1788,10 @@ mod tests {
             .unwrap();
         let mut peeked = None;
         let err = drain_complete_revisions(&mut cursor, &mut batch, &mut peeked, u64::MAX);
-        assert!(matches!(err, Some(StoreError::Compacted { .. })));
+        assert!(matches!(
+            err,
+            Some(StoreError::Transient(why)) if why == rk_store_api::WATCH_OVERFLOWED
+        ));
         assert_eq!(batch.len(), 1, "completed rev r1 kept, partial r2 dropped");
         assert_eq!(batch[0].rev().get(), r1);
     }

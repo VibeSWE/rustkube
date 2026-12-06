@@ -152,6 +152,12 @@ fn concurrent_cas_pagination_and_watch() {
                         }
                         Ok(None) if last >= final_rev => return,
                         Ok(None) => thread::sleep(Duration::from_millis(1)),
+                        Err(StoreError::Transient(why))
+                            if why == rk_store_api::WATCH_OVERFLOWED =>
+                        {
+                            assert_eq!(w.position(), last, "overflow keeps last delivered RV");
+                            return;
+                        }
                         Err(StoreError::Compacted {
                             requested,
                             compacted,
