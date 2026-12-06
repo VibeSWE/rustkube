@@ -58,8 +58,8 @@ pub(crate) type ReqBody = BoxBody<Bytes, BoxError>;
 /// Smallest `max_buf_size` hyper accepts.
 const MIN_HEAD_BYTES: usize = 8192;
 
-/// `502 Bad Gateway` (upstream unreachable, TLS verification failure, bad
-/// upgrade answer).
+/// `502 Bad Gateway` (upstream unreachable on upgrade / stream paths, TLS
+/// verification failure, bad upgrade answer).
 #[cold]
 #[inline(never)]
 pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
@@ -68,6 +68,30 @@ pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
         "BadGateway",
         format!("error dialing backend: {msg}"),
     ))
+}
+
+/// `503 ServiceUnavailable` for ordinary (non-upgrade) proxy reachability
+/// failures (TCP connect, DNS resolution, dial timeout, mid-exchange I/O),
+/// matching upstream `apimachinery/pkg/util/proxy/transport.go:104`:
+/// `errors.NewServiceUnavailable(fmt.Sprintf("error trying to reach service: %v", err))`.
+/// TLS verification / handshake errors stay `502 BadGateway: error dialing backend`.
+#[cold]
+#[inline(never)]
+pub(crate) fn service_unavailable_reach(err: ApiError) -> ApiError {
+    if err.code() != 502 {
+        return err;
+    }
+    let detail = err
+        .message()
+        .strip_prefix("error dialing backend: ")
+        .unwrap_or_else(|| err.message());
+    ApiError::unavailable(format!("error trying to reach service: {detail}"))
+}
+
+#[cold]
+#[inline(never)]
+fn service_unavailable_reach_msg(msg: impl core::fmt::Display) -> ApiError {
+    ApiError::unavailable(format!("error trying to reach service: {msg}"))
 }
 
 #[cold]
@@ -259,10 +283,41 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    /// Upstream `node/strategy.go:274` (`isProxyableHostname`) and
+    /// `pod/strategy.go:608`: validates that a proxy target resolves exclusively
+    /// to global-unicast addresses BEFORE `proxyRedirectsforRootPath` (`301`).
+    pub(crate) async fn validate_proxyable(&self, up: &Upstream) -> ApiResult<()> {
+        if !up.proxyable_only || self.allow_non_global_unicast {
+            return Ok(());
+        }
+        match &up.host {
+            Host::Ip(ip) => {
+                if !is_global_unicast(*ip) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+            Host::Name(n) => {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((n.as_str(), 0_u16))
+                    .await
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(ApiError::bad_request("no addresses for hostname"));
+                }
+                if addrs.iter().any(|a| !is_global_unicast(a.ip())) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn resolve(&self, up: &Upstream) -> ApiResult<Vec<SocketAddr>> {
+        let port = up.port.dial_port().map_err(bad_gateway)?;
         let addrs: Vec<SocketAddr> = match &up.host {
-            Host::Ip(ip) => vec![SocketAddr::new(*ip, up.port)],
-            Host::Name(n) => tokio::net::lookup_host((n.as_str(), up.port))
+            Host::Ip(ip) => vec![SocketAddr::new(*ip, port)],
+            Host::Name(n) => tokio::net::lookup_host((n.as_str(), port))
                 .await
                 .map_err(|e| bad_gateway(format_args!("resolving {n:?}: {e}")))?
                 .collect(),
@@ -280,7 +335,14 @@ impl Dialer {
     }
 
     /// TCP connect + (verified) TLS handshake, bounded by the dial timeout.
-    pub(crate) async fn dial(&self, up: &Upstream) -> ApiResult<Conn> {
+    async fn dial_with_mode(&self, up: &Upstream, ordinary_proxy: bool) -> ApiResult<Conn> {
+        let map_reach = |msg: String| {
+            if ordinary_proxy {
+                service_unavailable_reach_msg(msg)
+            } else {
+                bad_gateway(msg)
+            }
+        };
         let tls = match up.via {
             Via::Kubelet => Some(&self.kubelet),
             Via::Backend { https: false } | Via::Endpoint { https: false } => None,
@@ -292,7 +354,11 @@ impl Dialer {
             })?),
         };
         let fut = async {
-            let addrs = self.resolve(up).await?;
+            let addrs = match self.resolve(up).await {
+                Ok(a) => a,
+                Err(e) if ordinary_proxy => return Err(service_unavailable_reach(e)),
+                Err(e) => return Err(e),
+            };
             let mut last = None;
             let mut tcp = None;
             for a in addrs {
@@ -305,7 +371,7 @@ impl Dialer {
                 }
             }
             let tcp = tcp.ok_or_else(|| {
-                bad_gateway(last.map_or_else(|| "connect failed".to_owned(), |e| e.to_string()))
+                map_reach(last.map_or_else(|| "connect failed".to_owned(), |e| e.to_string()))
             })?;
             drop(tcp.set_nodelay(true));
             let Some(tls) = tls else {
@@ -321,7 +387,7 @@ impl Dialer {
         };
         tokio::time::timeout(self.dial_timeout, fut)
             .await
-            .map_err(|_elapsed| bad_gateway("dial timeout"))?
+            .map_err(|_elapsed| map_reach("dial timeout".to_owned()))?
     }
 
     /// Dials `up` and sends one request (upgrades enabled); see
@@ -331,8 +397,26 @@ impl Dialer {
         up: &Upstream,
         req: Request<ReqBody>,
     ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
-        let conn = Box::pin(self.dial(up)).await?;
-        Box::pin(self.exchange(conn, req)).await
+        Box::pin(self.send_proxy(up, req, false)).await
+    }
+
+    /// Like [`Dialer::send`], mapping ordinary-proxy reachability failures
+    /// (resolve, TCP connect, dial timeout, HTTP exchange I/O) to `503
+    /// ServiceUnavailable` while preserving `502 BadGateway: error dialing
+    /// backend` for TLS verification / handshake failures.
+    pub(crate) async fn send_proxy(
+        &self,
+        up: &Upstream,
+        req: Request<ReqBody>,
+        ordinary_proxy: bool,
+    ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
+        let conn = Box::pin(self.dial_with_mode(up, ordinary_proxy)).await?;
+        let sent = Box::pin(self.exchange(conn, req)).await;
+        if ordinary_proxy {
+            sent.map_err(service_unavailable_reach)
+        } else {
+            sent
+        }
     }
 
     /// Sends one request over the dialed `io` (upgrades enabled). While

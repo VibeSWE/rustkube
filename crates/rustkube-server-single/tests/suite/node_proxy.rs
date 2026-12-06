@@ -1151,3 +1151,123 @@ async fn grant(c: &Cluster, name: &str, rules: Vec<rk_api_rbac::PolicyRule>, use
         .await
         .unwrap();
 }
+
+/// A2-W2-5 R5 end-to-end regressions on the shipped `SingleNodeServer`:
+/// * P0-1: `nodes/https:<node>:0<kport>/proxy/healthz` uses the ordinary proxy
+///   transport (NO kubelet mTLS client cert) and is refused with `401`, while
+///   canonical `nodes/https:<node>:<kport>/proxy/healthz` returns `200 ok`.
+/// * P0-2: `X-Remote-Uid` (alongside `X-Remote-User`, `X-Remote-Group`,
+///   `X-Remote-Extra-*`) is stripped before reaching a proxied backend, while
+///   `X-Forwarded-Uri` is populated (P1-2).
+/// * P1-9: `/metrics/resource` on the embedded kubelet endpoint is backed by
+///   `LiveCgroupStatsSource` rather than static placeholder zeros.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_server_security_and_metrics_resource_regressions() {
+    let c = Cluster::start("r5-node", host_ip()).await;
+    let kaddr = c.handle.kubelet_addr().expect("kubelet endpoint");
+    let kport = kaddr.port();
+
+    // P1-9: /metrics/resource on embedded kubelet returns 200 with Prometheus metrics.
+    let mut ks = tls_connect(
+        kaddr,
+        ServerName::IpAddress(kaddr.ip().into()),
+        tls_config(&c.ca_pem, c.admin()),
+    )
+    .await;
+    let (code, head) = send_head(
+        &mut ks,
+        &format!(
+            "GET /metrics/resource HTTP/1.1\r\nHost: {}:{kport}\r\nConnection: close",
+            kaddr.ip()
+        ),
+    )
+    .await;
+    let mut metrics_body = String::new();
+    ks.read_to_string(&mut metrics_body).await.unwrap();
+    assert_eq!(code, 200, "{head}\n{metrics_body}");
+    assert!(
+        metrics_body.contains("scrape_error 0"),
+        "expected live cgroup v2 resource metrics, got:\n{metrics_body}"
+    );
+    if std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        assert!(
+            metrics_body.contains("node_memory_working_set_bytes ")
+                || metrics_body.contains("node_cpu_usage_seconds_total "),
+            "expected live cgroup v2 node stats (not StaticStatsSource::default()), got:\n{metrics_body}"
+        );
+    }
+
+    if !c.node_ip.is_loopback() {
+        // P0-1: canonical port uses kubelet mTLS (200 ok); leading-zero port does NOT (401).
+        let (code, body) = c
+            .get(
+                &format!("/api/v1/nodes/https:r5-node:{kport}/proxy/healthz"),
+                c.admin(),
+            )
+            .await;
+        assert_eq!((code, body.as_str()), (200, "ok"));
+
+        let (code, body) = c
+            .get(
+                &format!("/api/v1/nodes/https:r5-node:0{kport}/proxy/healthz"),
+                c.admin(),
+            )
+            .await;
+        assert_eq!(
+            code, 401,
+            "leading-zero port must NOT send kubelet client cert: {body}"
+        );
+
+        // P0-2 + P1-2: X-Remote-Uid & front-proxy headers stripped; X-Forwarded-Uri set.
+        let listener = TcpListener::bind((c.node_ip, 0)).await.unwrap();
+        let bport = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_text.len(),
+                req_text
+            );
+            let _w = sock.write_all(resp.as_bytes()).await;
+        });
+        let (code, body) = raw_https_request(
+            c.handle.local_addr(),
+            "GET",
+            &format!("/api/v1/nodes/r5-node:{bport}/proxy/echo"),
+            &c.ca_pem,
+            c.admin(),
+            &[
+                ("X-Remote-User", "spoof-user"),
+                ("X-Remote-Uid", "spoof-uid"),
+                ("X-Remote-Group", "system:masters"),
+                ("X-Remote-Extra-Role", "admin"),
+            ],
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+        assert_eq!(code, 200, "{body}");
+        let lower = body.to_ascii_lowercase();
+        for forbidden in [
+            "x-remote-user",
+            "x-remote-uid",
+            "x-remote-group",
+            "x-remote-extra",
+            "spoof-uid",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "leaked {forbidden} to backend:\n{body}"
+            );
+        }
+        assert!(
+            lower.contains("x-forwarded-uri: /api/v1/nodes/r5-node:"),
+            "missing X-Forwarded-Uri:\n{body}"
+        );
+    }
+
+    c.handle.shutdown().await.unwrap();
+}

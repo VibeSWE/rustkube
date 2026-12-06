@@ -48,7 +48,7 @@
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +58,9 @@ use rk_kubelet::KubeletPodLookup;
 use rk_kubelet::fake::FakeRuntime;
 use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, PodRuntime, SandboxInfo};
 use rk_kubelet::status::CONTAINER_ID_PREFIX;
-use rk_kubelet_streaming::backend::{AttemptState, BoxFuture, ContainerLogStatus};
+use rk_kubelet_streaming::backend::{
+    AttemptState, BoxFuture, ContainerLogStatus, PortForwardTarget,
+};
 use rk_kubelet_streaming::{
     BackendError, ConfinedLogTarget, ContainerRef, ErrorKind, PodRef, PreparedExec, ProcessIo,
     ProcessStdio, StreamRequest, StreamingBackend, TerminalSize,
@@ -588,20 +590,128 @@ impl NodeStreamingBackend {
         }
     }
 
-    async fn dial_inner(&self, pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
-        let sb = self.sandbox(pod).await?;
-        if !sb.ready {
-            return Err(BackendError::bad_request(format!(
-                "pod {}/{} sandbox is not ready",
-                pod.namespace, pod.name
-            )));
+    /// Resolves `(pod_uid, pinned_sandbox, optional_netns)` for `/portForward`:
+    /// * missing pod in kubelet view -> `404` (`pkg/kubelet/server/server.go:1253`:
+    ///   `pod does not exist`);
+    /// * requested UID mismatch -> `404` (`pkg/kubelet/server/server.go:1257`:
+    ///   `pod not found`);
+    /// * runtime has no ready sandbox yet -> `500 InternalError` matching upstream
+    ///   `pkg/kubelet/kubelet_pods.go:2899` +
+    ///   `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:352`;
+    /// * when `expected_sandbox` is `Some`, requires the active sandbox's
+    ///   `created_ns` (and netns `(dev, ino)` if pinned) to match the exact sandbox
+    ///   selected at session creation (`kuberuntime_sandbox.go:355`), so a
+    ///   replacement sandbox under the same Pod UID never receives new streams.
+    async fn resolve_port_forward_sandbox(
+        &self,
+        pod: &PodRef,
+        expected_sandbox: Option<&str>,
+    ) -> Result<(String, PinnedSandboxId, Option<PathBuf>), BackendError> {
+        let expected = match expected_sandbox {
+            Some(raw) => Some(PinnedSandboxId::parse(raw).ok_or_else(|| {
+                BackendError::internal(format!("invalid pinned sandbox id {raw:?}"))
+            })?),
+            None => None,
+        };
+        let (uid, sb) = if let Some(pods) = &self.pods {
+            let Some((current, _status)) = pods.pod_and_status(&pod.namespace, &pod.name) else {
+                return Err(BackendError::not_found("pod does not exist"));
+            };
+            let uid = current.metadata.uid.clone();
+            if uid.is_empty() || pod.uid.as_ref().is_some_and(|u| *u != uid) {
+                return Err(BackendError::not_found("pod not found"));
+            }
+            let matching = self
+                .runtime
+                .sandboxes()
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    s.ready
+                        && s.pod_uid == uid
+                        && s.namespace == pod.namespace
+                        && s.name == pod.name
+                })
+                .max_by_key(|s| s.created_ns);
+            let Some(sb) = matching else {
+                return Err(BackendError::internal(format!(
+                    "failed to find sandboxID for pod {}/{}_{uid}",
+                    pod.namespace, pod.name
+                )));
+            };
+            (uid, sb)
+        } else {
+            let sb = self.sandbox(pod).await?;
+            if !sb.ready {
+                return Err(BackendError::internal(format!(
+                    "failed to find sandboxID for pod {}/{}_{}",
+                    pod.namespace, pod.name, sb.pod_uid
+                )));
+            }
+            let uid = sb.pod_uid.clone();
+            (uid, sb)
+        };
+        let (netns, netns_dev_ino) = match &self.runtime {
+            NodeRuntime::Rt(rt) => {
+                let netns = rt.sandbox_netns(&uid);
+                let netns_for_stat = netns.clone();
+                let dev_ino =
+                    tokio::task::spawn_blocking(move || stat_netns_dev_ino(&netns_for_stat))
+                        .await
+                        .ok()
+                        .flatten();
+                (Some(netns), dev_ino)
+            }
+            NodeRuntime::Fake(_) => (None, None),
+            #[cfg(feature = "cri")]
+            NodeRuntime::Cri(_) => (None, None),
+        };
+        if let Some(want) = expected {
+            if sb.created_ns != want.created_ns {
+                return Err(BackendError::internal(format!(
+                    "sandbox for pod {}/{}_{uid} was replaced (pinned {}, current {})",
+                    pod.namespace, pod.name, want.created_ns, sb.created_ns
+                )));
+            }
+            if let (Some(want_di), Some(got_di)) = (want.netns_dev_ino, netns_dev_ino) {
+                if want_di != got_di {
+                    return Err(BackendError::internal(format!(
+                        "sandbox netns for pod {}/{}_{uid} was replaced",
+                        pod.namespace, pod.name
+                    )));
+                }
+            }
+            return Ok((uid, want, netns));
         }
+        let pinned = PinnedSandboxId {
+            created_ns: sb.created_ns,
+            netns_dev_ino,
+        };
+        Ok((uid, pinned, netns))
+    }
+
+    async fn dial_pinned(
+        &self,
+        pod: &PodRef,
+        expected_sandbox: Option<&str>,
+        port: u16,
+    ) -> Result<OwnedFd, BackendError> {
+        let (_uid, pinned, netns) = self
+            .resolve_port_forward_sandbox(pod, expected_sandbox)
+            .await?;
         match &self.runtime {
             NodeRuntime::Fake(_) => fake_dial(pod, port).await,
-            NodeRuntime::Rt(rt) => {
-                let netns = rt.sandbox_netns(&sb.pod_uid);
+            NodeRuntime::Rt(_) => {
+                let netns = netns.ok_or_else(|| {
+                    BackendError::internal("missing sandbox netns path for rustkube-rt")
+                })?;
                 tokio::task::spawn_blocking(move || {
-                    rk_kubelet_streaming::scm::dial_in_netns(&netns, port, DIAL_TIMEOUT)
+                    rk_kubelet_streaming::scm::dial_in_netns_pinned(
+                        &netns,
+                        pinned.netns_dev_ino,
+                        port,
+                        DIAL_TIMEOUT,
+                    )
                 })
                 .await
                 .map_err(|e| BackendError::internal(format!("netns dial task failed: {e}")))?
@@ -612,6 +722,44 @@ impl NodeStreamingBackend {
                 "portforward is not served by the opt-in CRI runtime backend",
             )),
         }
+    }
+
+    async fn dial_inner(&self, pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
+        self.dial_pinned(pod, None, port).await
+    }
+}
+
+fn stat_netns_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Parsed pinned sandbox identity (`<created_ns>` or `<created_ns>:<dev>:<ino>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedSandboxId {
+    created_ns: u64,
+    netns_dev_ino: Option<(u64, u64)>,
+}
+
+impl PinnedSandboxId {
+    fn encode(self) -> String {
+        match self.netns_dev_ino {
+            Some((dev, ino)) => format!("{}:{dev}:{ino}", self.created_ns),
+            None => self.created_ns.to_string(),
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(':');
+        let created_ns = parts.next()?.parse::<u64>().ok()?;
+        let netns_dev_ino = match (parts.next(), parts.next(), parts.next()) {
+            (None, None, None) => None,
+            (Some(d), Some(i), None) => Some((d.parse::<u64>().ok()?, i.parse::<u64>().ok()?)),
+            _ => return None,
+        };
+        Some(Self {
+            created_ns,
+            netns_dev_ino,
+        })
     }
 }
 
@@ -673,12 +821,51 @@ impl StreamingBackend for NodeStreamingBackend {
         Box::pin(self.attach_inner(target, req))
     }
 
+    fn resolve_port_forward_pod<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        Box::pin(async move {
+            let (uid, _pinned, _netns) = self.resolve_port_forward_sandbox(pod, None).await?;
+            Ok(PodRef {
+                namespace: pod.namespace.clone(),
+                name: pod.name.clone(),
+                uid: Some(uid),
+            })
+        })
+    }
+
+    fn resolve_port_forward_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        Box::pin(async move {
+            let (uid, pinned, _netns) = self.resolve_port_forward_sandbox(pod, None).await?;
+            Ok(PortForwardTarget {
+                pod: PodRef {
+                    namespace: pod.namespace.clone(),
+                    name: pod.name.clone(),
+                    uid: Some(uid),
+                },
+                sandbox_id: Some(pinned.encode()),
+            })
+        })
+    }
+
     fn dial<'a>(
         &'a self,
         pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
         Box::pin(self.dial_inner(pod, port))
+    }
+
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(self.dial_pinned(&target.pod, target.sandbox_id.as_deref(), port))
     }
 
     /// Never used by the streaming server, which resolves log targets through
@@ -3335,5 +3522,113 @@ mod tests {
             ErrorKind::BadRequest,
             "pod_dir symlink: {err:?}"
         );
+    }
+
+    /// P1-1 & P1-7: `/portForward` pins both Pod UID and sandbox generation
+    /// (`PodSandboxId`) at session start, rejects a replaced sandbox under the
+    /// same Pod UID, and reports `Internal` (`500`) when a known pod has no
+    /// ready sandbox yet.
+    #[tokio::test]
+    async fn port_forward_pins_sandbox_and_reports_500_when_missing() {
+        use rk_api_meta::ObjectMeta;
+        use rk_kubelet::clock::SystemClock;
+        use rk_kubelet::runtime::SandboxConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        let uid1 = "11111111-1111-1111-1111-111111111111";
+        let uid2 = "22222222-2222-2222-2222-222222222222";
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid1.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let mk_lookup = |uid: &str| {
+            let pod = v1::Pod {
+                metadata: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: "web".to_owned(),
+                    uid: uid.to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..v1::Pod::default()
+            };
+            KubeletPodLookup::from_pods(vec![pod])
+        };
+
+        let backend = NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            mk_lookup(uid1),
+            dir.path().to_path_buf(),
+        );
+
+        let unpinned = PodRef {
+            namespace: "default".to_owned(),
+            name: "web".to_owned(),
+            uid: None,
+        };
+        let pinned_target = backend
+            .resolve_port_forward_target(&unpinned)
+            .await
+            .unwrap();
+        assert_eq!(pinned_target.pod.uid.as_deref(), Some(uid1));
+        assert!(pinned_target.sandbox_id.is_some());
+
+        // Replacing the sandbox while keeping the same Pod UID must reject new
+        // streams on the earlier pinned session.
+        fake.remove_sandbox(uid1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid1.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+        let err = backend.dial_target(&pinned_target, 8080).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(err.message().contains("replaced"), "{}", err.message());
+
+        // Known pod in kubelet view with NO ready sandbox returns Internal (500).
+        fake.remove_sandbox(uid1).await.unwrap();
+        let err = backend
+            .resolve_port_forward_target(&unpinned)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(
+            err.message().contains("failed to find sandboxID"),
+            "{}",
+            err.message()
+        );
+
+        // Recreated pod with uid2 rejects earlier pinned PodRef with NotFound.
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid2.to_owned(),
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "web".to_owned(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+        let backend2 = NodeStreamingBackend::with_pods(
+            NodeRuntime::Fake(Arc::clone(&fake)),
+            mk_lookup(uid2),
+            dir.path().to_path_buf(),
+        );
+        let err = backend2
+            .dial_target(&pinned_target, 8080)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.message(), "pod not found");
     }
 }
