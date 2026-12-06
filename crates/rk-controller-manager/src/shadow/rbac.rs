@@ -10,7 +10,8 @@
 //!   against it byte for byte by the test suite).
 //! * [`lint_rbac_yaml`]: rejects any manifest granting a non-read verb, a
 //!   wildcard, an aggregated role, or binding the shadow subject to another
-//!   role.
+//!   role, and fails closed on any YAML it does not model (wrapped flow
+//!   lists are read line by line, never only their first line).
 //! * [`preflight_read_only`]: asks the API server, through a
 //!   [`GateMode::AccessReviewPreflight`](super::gate::GateMode) gate, that
 //!   every read is allowed and every write is denied for the identity
@@ -347,74 +348,341 @@ pub fn render_rbac_yaml() -> String {
     )
 }
 
-fn unquote(s: &str) -> &str {
-    s.trim().trim_matches(|c| c == '"' || c == '\'')
+/// Characters that start a YAML construct [`lint_rbac_yaml`] does not model
+/// (anchor, alias, tag, flow mapping, block scalar, explicit key, directive,
+/// reserved indicator, escape). Outside quotes, any of them fails the lint
+/// closed instead of guessing what the API server would decode.
+const UNSUPPORTED_YAML: [char; 12] = ['&', '*', '!', '{', '}', '|', '>', '?', '%', '@', '`', '\\'];
+
+const FAIL_CLOSED: &str = "unsupported YAML; the lint fails closed";
+
+/// Cuts the comment off one physical line and refuses what the lint cannot
+/// model: an [`UNSUPPORTED_YAML`] indicator outside quotes, any `\` (an
+/// escape could spell `pods/exec` as `pods/\x65xec`), or a quote still open
+/// at the end of the line.
+fn strip_comment(raw: &str) -> Result<&str, String> {
+    let mut quote: Option<char> = None;
+    let mut after_space = true;
+    for (i, c) in raw.char_indices() {
+        if c == '\\' {
+            return Err("escape sequence `\\`".to_owned());
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '#' && after_space {
+            return Ok(raw.split_at(i).0);
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if UNSUPPORTED_YAML.contains(&c) {
+            return Err(format!("indicator {c:?}"));
+        }
+        after_space = c.is_whitespace();
+    }
+    match quote {
+        Some(q) => Err(format!("quoted scalar left open by {q:?}")),
+        None => Ok(raw),
+    }
 }
 
-fn flow_items(v: &str) -> Vec<String> {
-    v.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split(',')
-        .map(unquote)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// Splits `key: value` at the first `:` outside quotes (and before any
+/// flow indicator) that is followed by whitespace or ends the line: YAML's
+/// mapping indicator. `None` for a line that is not a mapping entry.
+fn split_key(t: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut chars = t.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if matches!(c, '[' | ']' | ',') {
+            return None;
+        } else if c == ':' && chars.peek().is_none_or(|&(_, n)| n.is_whitespace()) {
+            let (key, rest) = t.split_at(i);
+            return Some((key, rest.strip_prefix(':').unwrap_or(rest)));
+        }
+    }
+    None
+}
+
+/// Resolves one scalar of the modelled YAML subset: plain, `'single'`
+/// (`''` is one quote) or `"double"` (escapes were already refused by
+/// [`strip_comment`]). Two scalars run together, an implicit `key: value`
+/// pair or a nested `- item` is an error, so the lint fails closed.
+fn scalar(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let resolved = if let Some(inner) = s.strip_prefix('"') {
+        inner
+            .strip_suffix('"')
+            .filter(|i| !i.contains('"'))
+            .map(str::to_owned)
+    } else if let Some(inner) = s.strip_prefix('\'') {
+        inner
+            .strip_suffix('\'')
+            .filter(|i| !i.replace("''", "").contains('\''))
+            .map(|i| i.replace("''", "'"))
+    } else {
+        let nested = s == "-"
+            || s.starts_with("- ")
+            || s.ends_with(':')
+            || s.contains(": ")
+            || s.contains(":\t");
+        (!nested && !s.contains(['"', '\''])).then(|| s.to_owned())
+    };
+    resolved.ok_or_else(|| format!("scalar {s:?}"))
+}
+
+/// Splits one line of a flow sequence after every `[`, `]` and `,` outside
+/// quotes.
+fn flow_pieces(line: &str) -> impl Iterator<Item = &str> {
+    let mut quote: Option<char> = None;
+    line.split_inclusive(move |c: char| {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            false
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            false
+        } else {
+            matches!(c, '[' | ']' | ',')
+        }
+    })
+}
+
+/// Whose items a block (`- x`) or flow (`[x, y]`) sequence holds.
+#[derive(Clone, Copy, Debug)]
+enum ListOf {
+    /// `verbs`, `resources` or `apiGroups`: every item is checked.
+    Rbac(&'static str),
+    /// Any other key: items are still parsed, so they cannot hide a grant.
+    Other,
+}
+
+impl ListOf {
+    fn of(key: &str) -> Self {
+        ["verbs", "resources", "apiGroups"]
+            .into_iter()
+            .find(|k| *k == key)
+            .map_or(Self::Other, Self::Rbac)
+    }
+}
+
+/// An open flow sequence (`[...]`), possibly wrapped over several lines.
+/// Nested sequences are flattened so every scalar in it is checked.
+#[derive(Debug)]
+struct Flow {
+    list: ListOf,
+    depth: usize,
+    /// A plain scalar continued on the next line (YAML folds the line
+    /// break into one space).
+    pending: String,
+    /// The line `pending` started on (where a problem with it is reported).
+    pending_line: usize,
+}
+
+/// [`lint_rbac_yaml`]'s line-by-line state.
+#[derive(Debug, Default)]
+struct Lint {
+    problems: Vec<String>,
+    /// The key whose `- item` lines follow (a `key:` with no value).
+    block: Option<ListOf>,
+    /// A flow sequence still open at the end of the previous line.
+    flow: Option<Flow>,
+    in_role_ref: bool,
+}
+
+impl Lint {
+    fn problem(&mut self, lineno: usize, msg: &str) {
+        self.problems.push(format!("line {lineno}: {msg}"));
+    }
+
+    fn line(&mut self, lineno: usize, raw: &str) {
+        let line = match strip_comment(raw) {
+            Ok(line) => line,
+            Err(e) => {
+                self.problem(lineno, &format!("{e} ({FAIL_CLOSED})"));
+                return;
+            }
+        };
+        let t = line.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some(flow) = self.flow.take() {
+            self.feed_flow(flow, t, lineno);
+            return;
+        }
+        if !line.starts_with(' ') && !t.starts_with('-') {
+            self.in_role_ref = t.starts_with("roleRef:");
+        }
+        if t == "---" {
+            self.block = None;
+            return;
+        }
+        let (dash, body) = t
+            .strip_prefix("- ")
+            .map_or((false, t), |b| (true, b.trim_start()));
+        if let Some((k, v)) = split_key(body) {
+            self.block = None;
+            self.key_value(k, v.trim(), lineno);
+            return;
+        }
+        match (dash, self.block) {
+            (true, Some(list)) => self.list_value(list, body, lineno),
+            (false, Some(list)) if body.starts_with('[') => {
+                self.block = None;
+                self.list_value(list, body, lineno);
+            }
+            _ => self.problem(
+                lineno,
+                &format!("{body:?} is neither `key: value` nor a list item ({FAIL_CLOSED})"),
+            ),
+        }
+    }
+
+    fn key_value(&mut self, k: &str, v: &str, lineno: usize) {
+        let key = match scalar(k) {
+            Ok(key) => key,
+            Err(e) => {
+                self.problem(lineno, &format!("key {e} ({FAIL_CLOSED})"));
+                return;
+            }
+        };
+        if key.is_empty() {
+            self.problem(lineno, &format!("empty key ({FAIL_CLOSED})"));
+            return;
+        }
+        match key.as_str() {
+            "aggregationRule" => {
+                self.problem(lineno, "aggregationRule can silently add write verbs");
+            }
+            "nonResourceURLs" => self.problem(
+                lineno,
+                "nonResourceURLs are not needed by the shadow identity",
+            ),
+            _ => {}
+        }
+        let list = ListOf::of(&key);
+        if v.is_empty() {
+            self.block = Some(list);
+        } else if v.starts_with('[') {
+            self.list_value(list, v, lineno);
+        } else if matches!(list, ListOf::Rbac(_)) {
+            self.problem(
+                lineno,
+                &format!("{key} must be a sequence, not {v:?} ({FAIL_CLOSED})"),
+            );
+        } else {
+            match scalar(v) {
+                Ok(name) if key == "name" && self.in_role_ref && name != SHADOW_CLUSTER_ROLE => {
+                    self.problem(
+                        lineno,
+                        &format!(
+                            "roleRef binds the shadow subject to {name:?}, not {SHADOW_CLUSTER_ROLE:?}"
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => self.problem(lineno, &format!("{e} ({FAIL_CLOSED})")),
+            }
+        }
+    }
+
+    /// A list value or item: a flow sequence (possibly wrapped) or one scalar.
+    fn list_value(&mut self, list: ListOf, v: &str, lineno: usize) {
+        match v.strip_prefix('[') {
+            Some(rest) => {
+                let flow = Flow {
+                    list,
+                    depth: 1,
+                    pending: String::new(),
+                    pending_line: lineno,
+                };
+                self.feed_flow(flow, rest, lineno);
+            }
+            None => self.item(list, v, lineno),
+        }
+    }
+
+    /// Feeds one comment-free line to an open flow sequence; keeps it open
+    /// for the next line until its outermost `]`.
+    fn feed_flow(&mut self, mut flow: Flow, line: &str, lineno: usize) {
+        for piece in flow_pieces(line) {
+            if flow.depth == 0 {
+                if !piece.trim().is_empty() {
+                    let msg = format!("{:?} after a flow sequence ({FAIL_CLOSED})", piece.trim());
+                    self.problem(lineno, &msg);
+                }
+                continue;
+            }
+            let (body, delim) = match piece.chars().next_back() {
+                Some(d @ ('[' | ']' | ',')) => (piece.strip_suffix(d).unwrap_or(piece), Some(d)),
+                _ => (piece, None),
+            };
+            let body = body.trim();
+            if !body.is_empty() {
+                if flow.pending.is_empty() {
+                    flow.pending_line = lineno;
+                } else {
+                    flow.pending.push(' ');
+                }
+                flow.pending.push_str(body);
+            }
+            let Some(d) = delim else { continue };
+            let item = std::mem::take(&mut flow.pending);
+            self.item(flow.list, &item, flow.pending_line);
+            if d == '[' {
+                flow.depth = flow.depth.saturating_add(1);
+            } else if d == ']' {
+                flow.depth = flow.depth.saturating_sub(1);
+            }
+        }
+        if flow.depth > 0 {
+            self.flow = Some(flow);
+        }
+    }
+
+    fn item(&mut self, list: ListOf, raw: &str, lineno: usize) {
+        if raw.trim().is_empty() {
+            return;
+        }
+        match (scalar(raw), list) {
+            (Ok(item), ListOf::Rbac(key)) => check_item(key, &item, lineno, &mut self.problems),
+            (Ok(_), ListOf::Other) => {}
+            (Err(e), _) => self.problem(lineno, &format!("{e} ({FAIL_CLOSED})")),
+        }
+    }
 }
 
 /// Lints an RBAC manifest for the read-only contract. Returns every
-/// violation (empty = read-only). Understands flow (`[a, b]`) and block
-/// (`- a`) lists, as written by [`render_rbac_yaml`] or by hand.
+/// violation (empty = read-only). Understands block (`- a`) and flow
+/// (`[a, b]`, also wrapped over several lines, nested sequences flattened)
+/// lists with plain, single- or double-quoted scalars, as written by
+/// [`render_rbac_yaml`] or by hand; any other YAML construct (anchor,
+/// alias, tag, flow mapping, block scalar, escape, unterminated `[` or
+/// quote, multi-line plain value) is itself a violation, so a grant can
+/// never hide in syntax the lint does not model.
 #[must_use]
 pub fn lint_rbac_yaml(text: &str) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut list_key: Option<&str> = None;
-    let mut in_role_ref = false;
+    let mut lint = Lint::default();
+    let mut last = 0;
     for (n, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or_default();
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let lineno = n.saturating_add(1);
-        let indented = line.starts_with(' ');
-        if !indented && !t.starts_with('-') {
-            in_role_ref = t.starts_with("roleRef:");
-        }
-        // A block-list item (`- x`, no `key:`) of the pending list key.
-        if let (Some(key), Some(item)) =
-            (list_key, t.strip_prefix("- ").filter(|i| !i.contains(':')))
-        {
-            check_item(key, unquote(item), lineno, &mut problems);
-            continue;
-        }
-        list_key = None;
-        let body = t.strip_prefix("- ").unwrap_or(t);
-        let Some((k, v)) = body.split_once(':') else {
-            continue;
-        };
-        let (k, v) = (k.trim(), v.trim());
-        match k {
-            "verbs" | "resources" | "apiGroups" if v.is_empty() => list_key = Some(k),
-            "verbs" | "resources" | "apiGroups" => {
-                for item in flow_items(v) {
-                    check_item(k, &item, lineno, &mut problems);
-                }
-            }
-            "aggregationRule" => problems.push(format!(
-                "line {lineno}: aggregationRule can silently add write verbs"
-            )),
-            "nonResourceURLs" => problems.push(format!(
-                "line {lineno}: nonResourceURLs are not needed by the shadow identity"
-            )),
-            "name" if in_role_ref && unquote(v) != SHADOW_CLUSTER_ROLE => problems.push(format!(
-                "line {lineno}: roleRef binds the shadow subject to {:?}, not {SHADOW_CLUSTER_ROLE:?}",
-                unquote(v)
-            )),
-            _ => {}
-        }
+        last = n.saturating_add(1);
+        lint.line(last, raw);
     }
-    problems
+    if lint.flow.is_some() {
+        lint.problem(
+            last,
+            &format!("flow sequence `[` never closed ({FAIL_CLOSED})"),
+        );
+    }
+    lint.problems
 }
 
 fn check_item(key: &str, item: &str, lineno: usize, problems: &mut Vec<String>) {
@@ -846,6 +1114,75 @@ mod tests {
         assert!(joined.contains("aggregationRule"), "{joined}");
         assert!(joined.contains("cluster-admin"), "{joined}");
         assert_eq!(p.len(), 5, "{joined}");
+    }
+
+    #[test]
+    fn lint_reads_wrapped_flow_lists() {
+        let ok = render_rbac_yaml();
+        let swap = |from: &str, to: &str| {
+            assert!(ok.contains(from), "{from}");
+            lint_rbac_yaml(&ok.replacen(from, to, 1))
+        };
+        let read = "verbs: [\"get\", \"list\", \"watch\"]";
+        // Wrapped read-only lists stay clean.
+        let p = swap(
+            read,
+            "verbs: [\n    get,  # read\n    'list',\n    \"watch\"\n  ]",
+        );
+        assert!(p.is_empty(), "{p:?}");
+        let p = swap(
+            "resources: [\"endpointslices\"]",
+            "resources: [\n    endpointslices,\n    pods/exec\n  ]",
+        );
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with("line 33:") && p[0].contains("\"pods/exec\""),
+            "{p:?}"
+        );
+        let p = swap(read, "verbs: [get,\n    create, list,\n    watch]");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("\"create\""), "{p:?}");
+        for (to, needle) in [
+            ("verbs:\n    [get,\n     delete]", "\"delete\""),
+            ("verbs: [[get], [\n    patch]]", "\"patch\""),
+            ("verbs: [get\n    list]", "\"get list\""),
+            ("verbs: [get, \"x #y\", '*']", "wildcard verbs"),
+            ("verbs:\n  - get\n  - [\n    update]", "\"update\""),
+            ("\"verbs\": [get, deletecollection]", "\"deletecollection\""),
+        ] {
+            let p = swap(read, to);
+            assert!(p.iter().any(|m| m.contains(needle)), "{to:?}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn lint_fails_closed_on_unsupported_yaml() {
+        let ok = render_rbac_yaml();
+        let read = "verbs: [\"get\", \"list\", \"watch\"]";
+        for to in [
+            "verbs: [get,\n    create",
+            "verbs: {create: true}",
+            "verbs: [{create: true}]",
+            "verbs: &v [get]",
+            "verbs: *v",
+            "verbs: !!seq [get]",
+            "verbs: >\n    create",
+            "verbs: |\n    create",
+            "verbs: [\"cr\\x65ate\"]",
+            "verbs: ['get\n    ']",
+            "verbs: [get: create]",
+            "verbs: [get] [create]",
+            "verbs: create",
+            "verbs:\n    create",
+            "? verbs\n  : [create]",
+            "verbs:\n  - - create",
+        ] {
+            let p = lint_rbac_yaml(&ok.replacen(read, to, 1));
+            assert!(
+                p.iter().any(|m| m.contains("fails closed")),
+                "{to:?} passed: {p:?}"
+            );
+        }
     }
 
     fn rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> ResourceRule {

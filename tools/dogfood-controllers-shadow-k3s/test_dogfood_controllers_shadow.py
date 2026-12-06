@@ -317,47 +317,222 @@ def _flow_items(v: str) -> list[str]:
     return [_unquote(i) for i in inner.split(",")] if inner else []
 
 
-def lint_rbac_yaml(text: str) -> list[str]:
-    problems: list[str] = []
-    list_key: str | None = None
-    in_role_ref = False
+# Mirror of rbac::UNSUPPORTED_YAML: outside quotes, these fail the lint closed.
+_UNSUPPORTED_YAML = frozenset("&*!{}|>?%@`\\")
+_FAIL_CLOSED = "unsupported YAML; the lint fails closed"
+_RBAC_LIST_KEYS = ("verbs", "resources", "apiGroups")
 
-    def check(key: str, item: str, n: int) -> None:
-        if item == "*":
-            problems.append(f"line {n}: wildcard {key} {item!r}")
-        elif key == "resources" and covers_exec_proxy("", item):
-            problems.append(f"line {n}: resource {item!r} executes or proxies through the workload even for get")
-        elif key == "verbs" and item not in READ_VERBS:
-            problems.append(f"line {n}: verb {item!r} is not read-only (allowed: get, list, watch)")
 
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0]
+class _YamlSubsetError(ValueError):
+    """A YAML construct the lint does not model (it fails closed on it)."""
+
+
+def _strip_comment(raw: str) -> str:
+    """Mirror of rbac::strip_comment: cut the comment, refuse unmodelled YAML."""
+    quote = None
+    after_space = True
+    for i, c in enumerate(raw):
+        if c == "\\":
+            raise _YamlSubsetError("escape sequence `\\`")
+        if quote:
+            if c == quote:
+                quote = None
+        elif c == "#" and after_space:
+            return raw[:i]
+        elif c in "\"'":
+            quote = c
+        elif c in _UNSUPPORTED_YAML:
+            raise _YamlSubsetError(f"indicator {c!r}")
+        after_space = c.isspace()
+    if quote:
+        raise _YamlSubsetError(f"quoted scalar left open by {quote!r}")
+    return raw
+
+
+def _split_key(t: str) -> tuple[str, str] | None:
+    """Mirror of rbac::split_key: split at YAML's mapping `:` outside quotes."""
+    quote = None
+    for i, c in enumerate(t):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in "[],":
+            return None
+        elif c == ":" and (i + 1 == len(t) or t[i + 1].isspace()):
+            return t[:i], t[i + 1 :]
+    return None
+
+
+def _yaml_scalar(raw: str) -> str:
+    """Mirror of rbac::scalar: plain, 'single' ('' = ') or "double"; else fail closed."""
+    s = raw.strip()
+    if s.startswith('"'):
+        if len(s) >= 2 and s.endswith('"') and '"' not in s[1:-1]:
+            return s[1:-1]
+    elif s.startswith("'"):
+        if len(s) >= 2 and s.endswith("'") and "'" not in s[1:-1].replace("''", ""):
+            return s[1:-1].replace("''", "'")
+    else:
+        nested = s == "-" or s.startswith("- ") or s.endswith(":") or ": " in s or ":\t" in s
+        if not nested and '"' not in s and "'" not in s:
+            return s
+    raise _YamlSubsetError(f"scalar {s!r}")
+
+
+def _flow_pieces(line: str) -> list[str]:
+    """Mirror of rbac::flow_pieces: split after every `[`, `]`, `,` outside quotes."""
+    pieces: list[str] = []
+    quote = None
+    start = 0
+    for i, c in enumerate(line):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in "[],":
+            pieces.append(line[start : i + 1])
+            start = i + 1
+    if start < len(line):
+        pieces.append(line[start:])
+    return pieces
+
+
+class _RbacLint:
+    """Mirror of rbac::Lint. A list is named by its RBAC key, or "" for any other key."""
+
+    def __init__(self) -> None:
+        self.problems: list[str] = []
+        self.block: str | None = None  # the key whose `- item` lines follow
+        self.flow_list = ""
+        self.flow_depth = 0  # > 0: a flow sequence is open
+        self.pending = ""  # a plain scalar continued on the next line
+        self.pending_line = 0
+        self.in_role_ref = False
+
+    def problem(self, n: int, msg: str) -> None:
+        self.problems.append(f"line {n}: {msg}")
+
+    def line(self, n: int, raw: str) -> None:
+        try:
+            line = _strip_comment(raw)
+        except _YamlSubsetError as e:
+            self.problem(n, f"{e} ({_FAIL_CLOSED})")
+            return
         t = line.strip()
         if not t:
-            continue
+            return
+        if self.flow_depth:
+            self.feed_flow(t, n)
+            return
         if not line.startswith(" ") and not t.startswith("-"):
-            in_role_ref = t.startswith("roleRef:")
-        if list_key and t.startswith("- ") and ":" not in t[2:]:
-            check(list_key, _unquote(t[2:]), n)
-            continue
-        list_key = None
-        body = t[2:] if t.startswith("- ") else t
-        if ":" not in body:
-            continue
-        k, v = (x.strip() for x in body.split(":", 1))
-        if k in ("verbs", "resources", "apiGroups"):
-            if not v:
-                list_key = k
-            else:
-                for item in _flow_items(v):
-                    check(k, item, n)
-        elif k == "aggregationRule":
-            problems.append(f"line {n}: aggregationRule can silently add write verbs")
-        elif k == "nonResourceURLs":
-            problems.append(f"line {n}: nonResourceURLs are not needed by the shadow identity")
-        elif k == "name" and in_role_ref and _unquote(v) != SHADOW_ROLE:
-            problems.append(f"line {n}: roleRef binds the shadow subject to {_unquote(v)!r}, not {SHADOW_ROLE!r}")
-    return problems
+            self.in_role_ref = t.startswith("roleRef:")
+        if t == "---":
+            self.block = None
+            return
+        dash = t.startswith("- ")
+        body = t[2:].lstrip() if dash else t
+        kv = _split_key(body)
+        if kv is not None:
+            self.block = None
+            self.key_value(kv[0], kv[1].strip(), n)
+        elif self.block is not None and (dash or body.startswith("[")):
+            lst = self.block
+            if not dash:
+                self.block = None
+            self.list_value(lst, body, n)
+        else:
+            self.problem(n, f"{body!r} is neither `key: value` nor a list item ({_FAIL_CLOSED})")
+
+    def key_value(self, k: str, v: str, n: int) -> None:
+        try:
+            key = _yaml_scalar(k)
+        except _YamlSubsetError as e:
+            self.problem(n, f"key {e} ({_FAIL_CLOSED})")
+            return
+        if not key:
+            self.problem(n, f"empty key ({_FAIL_CLOSED})")
+            return
+        if key == "aggregationRule":
+            self.problem(n, "aggregationRule can silently add write verbs")
+        elif key == "nonResourceURLs":
+            self.problem(n, "nonResourceURLs are not needed by the shadow identity")
+        lst = key if key in _RBAC_LIST_KEYS else ""
+        if not v:
+            self.block = lst
+        elif v.startswith("["):
+            self.list_value(lst, v, n)
+        elif lst:
+            self.problem(n, f"{key} must be a sequence, not {v!r} ({_FAIL_CLOSED})")
+        else:
+            try:
+                name = _yaml_scalar(v)
+            except _YamlSubsetError as e:
+                self.problem(n, f"{e} ({_FAIL_CLOSED})")
+                return
+            if key == "name" and self.in_role_ref and name != SHADOW_ROLE:
+                self.problem(n, f"roleRef binds the shadow subject to {name!r}, not {SHADOW_ROLE!r}")
+
+    def list_value(self, lst: str, v: str, n: int) -> None:
+        if v.startswith("["):
+            self.flow_list, self.flow_depth, self.pending, self.pending_line = lst, 1, "", n
+            self.feed_flow(v[1:], n)
+        else:
+            self.item(lst, v, n)
+
+    def feed_flow(self, line: str, n: int) -> None:
+        for piece in _flow_pieces(line):
+            if not self.flow_depth:
+                if piece.strip():
+                    self.problem(n, f"{piece.strip()!r} after a flow sequence ({_FAIL_CLOSED})")
+                continue
+            delim = piece[-1] if piece[-1] in "[]," else None
+            body = (piece[:-1] if delim else piece).strip()
+            if body:
+                if self.pending:
+                    self.pending += " "
+                else:
+                    self.pending_line = n
+                self.pending += body
+            if delim is None:
+                continue
+            item, self.pending = self.pending, ""
+            self.item(self.flow_list, item, self.pending_line)
+            if delim == "[":
+                self.flow_depth += 1
+            elif delim == "]":
+                self.flow_depth -= 1
+
+    def item(self, lst: str, raw: str, n: int) -> None:
+        if not raw.strip():
+            return
+        try:
+            item = _yaml_scalar(raw)
+        except _YamlSubsetError as e:
+            self.problem(n, f"{e} ({_FAIL_CLOSED})")
+            return
+        if not lst:
+            return
+        if item == "*":
+            self.problem(n, f"wildcard {lst} {item!r}")
+        elif lst == "resources" and covers_exec_proxy("", item):
+            self.problem(n, f"resource {item!r} executes or proxies through the workload even for get")
+        elif lst == "verbs" and item not in READ_VERBS:
+            self.problem(n, f"verb {item!r} is not read-only (allowed: get, list, watch)")
+
+
+def lint_rbac_yaml(text: str) -> list[str]:
+    """Mirror of rbac::lint_rbac_yaml: block and (wrapped, nested) flow lists of
+    plain/quoted scalars; any other YAML construct is itself a violation."""
+    lint = _RbacLint()
+    last = 0
+    for last, raw in enumerate(text.splitlines(), 1):
+        lint.line(last, raw)
+    if lint.flow_depth:
+        lint.problem(last, f"flow sequence `[` never closed ({_FAIL_CLOSED})")
+    return lint.problems
 
 
 def _scalar(v: str) -> object:
@@ -1001,6 +1176,53 @@ def _self_test_rbac() -> None:
     expect(len(lint_rbac_yaml(proxied)) == 2, f"exec/proxy resources not linted: {lint_rbac_yaml(proxied)}")
     widened = text.replace('resources: ["endpointslices"]', 'resources: ["endpointslices", "secrets"]')
     expect(manifest_problems(parse_manifest(widened)), "extra resource not flagged")
+    _self_test_rbac_wrapped(text)
+
+
+def _self_test_rbac_wrapped(text: str) -> None:
+    """Wrapped/multi-line flow lists are read; unmodelled YAML fails closed (mirror of rbac.rs tests)."""
+    read = 'verbs: ["get", "list", "watch"]'
+
+    def swap(old: str, new: str) -> list[str]:
+        expect(old in text, old)
+        return lint_rbac_yaml(text.replace(old, new, 1))
+
+    p = swap(read, "verbs: [\n    get,  # read\n    'list',\n    \"watch\"\n  ]")
+    expect(p == [], f"wrapped read-only list flagged: {p}")
+    p = swap('resources: ["endpointslices"]', "resources: [\n    endpointslices,\n    pods/exec\n  ]")
+    expect(len(p) == 1 and p[0].startswith("line 33:") and "'pods/exec'" in p[0], f"wrapped pods/exec missed: {p}")
+    p = swap(read, "verbs: [get,\n    create, list,\n    watch]")
+    expect(len(p) == 1 and "'create'" in p[0], f"wrapped create missed: {p}")
+    for new, needle in (
+        ("verbs:\n    [get,\n     delete]", "'delete'"),
+        ("verbs: [[get], [\n    patch]]", "'patch'"),
+        ("verbs: [get\n    list]", "'get list'"),
+        ("verbs: [get, \"x #y\", '*']", "wildcard verbs"),
+        ("verbs:\n  - get\n  - [\n    update]", "'update'"),
+        ('"verbs": [get, deletecollection]', "'deletecollection'"),
+    ):
+        p = swap(read, new)
+        expect(any(needle in m for m in p), f"{new!r}: lint missed {needle}: {p}")
+    for new in (
+        "verbs: [get,\n    create",
+        "verbs: {create: true}",
+        "verbs: [{create: true}]",
+        "verbs: &v [get]",
+        "verbs: *v",
+        "verbs: !!seq [get]",
+        "verbs: >\n    create",
+        "verbs: |\n    create",
+        'verbs: ["cr\\x65ate"]',
+        "verbs: ['get\n    ']",
+        "verbs: [get: create]",
+        "verbs: [get] [create]",
+        "verbs: create",
+        "verbs:\n    create",
+        "? verbs\n  : [create]",
+        "verbs:\n  - - create",
+    ):
+        p = swap(read, new)
+        expect(any("fails closed" in m for m in p), f"{new!r} passed the lint: {p}")
 
 
 def _self_test_reports() -> None:
