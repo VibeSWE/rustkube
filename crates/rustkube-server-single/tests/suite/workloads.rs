@@ -1360,3 +1360,104 @@ async fn a2_w2_6_crd_scale_lookup_and_pdb_event_dedup_in_shipped_server() {
 
     h.shutdown().await.unwrap();
 }
+
+/// REG-1 verification (NOT-REPRO): pre-seeding a durable Node with `Ready=True`
+/// and `node.kubernetes.io/not-ready:NoSchedule` (plus a user taint) with
+/// `system:rk-controller-manager` revoked exercises `LOCAL_NOT_READY_FALLBACK`
+/// (`server.rs:2269-2316`) and confirms:
+/// 1. `wait_node_schedulable` only clears `node.kubernetes.io/not-ready:NoSchedule`
+///    after `kubelet.is_healthy_and_published() && node_is_ready(&node.0)` and
+///    only returns `Ok` once the taint is actually removed from storage (matching
+///    pre-`7967ea5f` `49a26e75` `controllers.rs:568-576`);
+/// 2. unrelated user taints (`example.com/custom:NoSchedule`) are preserved;
+/// 3. an unready Node (`Ready=False`) carrying `not-ready:NoSchedule` never has
+///    its taint cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reg1_not_ready_fallback_preserves_readiness_gate_and_user_taints() {
+    let dir = TempDir::new().unwrap();
+    let h1 = SingleNodeServer::start(durable(dir.path(), "reg1-n", false))
+        .await
+        .unwrap();
+    let admin = Https::admin(&h1);
+
+    // Seed an unready Node with `not-ready:NoSchedule` that must keep its taint.
+    admin
+        .post(
+            "/api/v1/nodes",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "reg1-unready"},
+                "spec": {
+                    "taints": [{"key": TAINT_NOT_READY, "effect": "NoSchedule"}],
+                },
+            }),
+        )
+        .await
+        .expect(201);
+    set_ready(&admin, "reg1-unready", "False").await;
+
+    // Revoke controller-manager binding so NodeLifecycle cannot clear taints on
+    // restart, forcing `wait_node_schedulable` through `LOCAL_NOT_READY_FALLBACK`.
+    admin
+        .delete(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-controller-manager",
+        )
+        .await
+        .expect(200);
+    // Wait until RBAC syncer observes the deletion, then pre-seed `reg1-n`
+    // (already `Ready=True`) with `not-ready:NoSchedule` + a user taint.
+    until(
+        "reg1-n keeps pre-seeded not-ready taint before shutdown",
+        || async {
+            let mut n = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+            n["spec"]["taints"] = json!([
+                {"key": TAINT_NOT_READY, "effect": "NoSchedule"},
+                {"key": "example.com/custom", "value": "keep", "effect": "NoSchedule"},
+            ]);
+            if admin.put("/api/v1/nodes/reg1-n", &n).await.code != 200 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let check = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+            (has_taint(&check, TAINT_NOT_READY, "NoSchedule")
+                && has_taint(&check, "example.com/custom", "NoSchedule")
+                && node_cond(&check, "Ready").is_some_and(|c| c["status"] == "True"))
+            .then_some(())
+        },
+    )
+    .await;
+    h1.shutdown().await.unwrap();
+
+    // Restart with controllers enabled on the same durable data dir.
+    let h2 = SingleNodeServer::start(durable(dir.path(), "reg1-n", false))
+        .await
+        .expect("Ready=True local node clears stale not-ready taint via fallback");
+    let admin = Https::admin(&h2);
+    assert_eq!(admin.get("/readyz").await.code, 200);
+
+    let local = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+    assert!(
+        node_cond(&local, "Ready").is_some_and(|c| c["status"] == "True"),
+        "local node must be Ready=True: {local}"
+    );
+    assert!(
+        !has_taint(&local, TAINT_NOT_READY, "NoSchedule"),
+        "not-ready:NoSchedule must actually be removed from storage before startup returns: {local}"
+    );
+    assert!(
+        has_taint(&local, "example.com/custom", "NoSchedule"),
+        "fallback must preserve unrelated user taints: {local}"
+    );
+
+    let unready = admin
+        .get("/api/v1/nodes/reg1-unready")
+        .await
+        .expect(200)
+        .json;
+    assert!(
+        has_taint(&unready, TAINT_NOT_READY, "NoSchedule"),
+        "unready node must keep not-ready:NoSchedule: {unready}"
+    );
+    h2.shutdown().await.unwrap();
+}
