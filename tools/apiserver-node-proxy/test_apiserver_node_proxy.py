@@ -48,7 +48,10 @@ subresource with the real pinned `kubectl` v1.37.3:
     host side (`TIOCGWINSZ` on `/proc/<payload>/fd/0`).
 
 The run passes only when it recorded exactly `EXPECTED_CHECKS`. The default
-temp work dir is removed on exit (a `--work-dir` is kept). Verdicts never rely
+temp work dir is removed on exit (a `--work-dir` is kept: the real-runtime
+phase runs in a fresh `rt-run-*` directory inside it and never touches
+anything that was already there; relative paths are made absolute first).
+Verdicts never rely
 on Python `assert` (the gate is also run with `PYTHONOPTIMIZE=1/2`). A
 `--report` is replaced atomically (tmp + fsync + rename): a termination signal
 that lands at any point before the PASS report is committed and printed --
@@ -850,6 +853,32 @@ def write_cni_conf(net_d: Path, ipam_dir: Path) -> None:
     (net_d / "10-rk-np-gate.conflist").write_text(json.dumps(conf, indent=1))
 
 
+def rt_run_dir(work: Path) -> Path:
+    """A fresh, absolute, 0700 per-run directory inside `work` for the
+    real-runtime phase (never a reused fixed name)."""
+    d = Path(os.path.abspath(tempfile.mkdtemp(prefix="rt-run-", dir=work)))
+    os.chmod(d, 0o700)
+    return d
+
+
+PATH_ARGS = ("server_bin", "work_dir", "report", "runtime_bin_dir", "busybox", "cni_tgz", "cni_bin_dir")
+
+
+def absolutize_paths(args: argparse.Namespace) -> argparse.Namespace:
+    """R5 P1: resolves relative path arguments against the invocation
+    directory before any server / inner real-runtime configuration is built
+    from them (a relative `--work-dir` made the inner `--data-dir` relative).
+    A `--kubectl` without a separator is a PATH lookup and stays as is."""
+    for name in PATH_ARGS:
+        value = getattr(args, name, None)
+        if value:
+            setattr(args, name, os.path.abspath(value))
+    kubectl = getattr(args, "kubectl", None)
+    if kubectl and os.sep in kubectl:
+        args.kubectl = os.path.abspath(kubectl)
+    return args
+
+
 def rt_result_problems(rc: int | None, result: dict[str, Any] | None) -> list[str]:
     """Why the inner real-runtime run did not pass: exit 0 and a result
     with exactly `RT_CHECKS`, in order, each with a detail, and no error."""
@@ -967,7 +996,9 @@ class WorkDir:
 
     def __init__(self, path: str | None) -> None:
         self.owned = path is None
-        self.path = Path(tempfile.mkdtemp(prefix="rk-np-gate-")) if path is None else Path(path)
+        # R5 P1: always absolute -- the inner real-runtime server derives its
+        # `--volume-root` from `--data-dir`, and `rustkube-rt` rejects a relative one.
+        self.path = Path(os.path.abspath(tempfile.mkdtemp(prefix="rk-np-gate-") if path is None else path))
         # Rootless real-runtime runs: `unshare --user <map>` prefix that can
         # remove files the namespaced runtime created (as first-pod does).
         self.rm_fallback: list[str] | None = None
@@ -1768,10 +1799,13 @@ class Gate:
 
     def step_real_runtime_tty(self) -> None:
         """Runs the real-runtime TTY attach phase (`RtTtyGate`) in fresh
-        namespaces under a cgroup base of this run and records its checks."""
+        namespaces under a cgroup base of this run and records its checks.
+        R5 P1: the phase gets a fresh `rt-run-*` directory created by this
+        run (0700) -- its data, sockets and scratch live there only, and the
+        inner cleanup never reaches anything that already existed in an
+        explicit `--work-dir` (e.g. a previous run's `rt/data`)."""
         plan = rt_plan(self.args)
-        rt_dir = self.work / "rt"
-        rt_dir.mkdir(exist_ok=True)
+        rt_dir = rt_run_dir(self.work)
         if plan["isolation"] != "root":
             self.rm_fallback = ["unshare", "--user", *userns_map(plan["isolation"])]
         cni_bin = prepare_cni(self.args, rt_dir)
@@ -2967,9 +3001,11 @@ class SelfTest(unittest.TestCase):
             self.assertIn("real-runtime checks", str(e.exception))
             self.assertEqual(gate.checks, [])
 
-    def run_sh(self, env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
+    def run_sh(self, env: dict[str, str], pre: Callable[[Path], None] | None = None,
+               ) -> tuple[subprocess.CompletedProcess[str], Path]:
         """Runs run.sh with stub binaries and `python3` / `systemd-run` shims
-        that record their argv instead of running the gate."""
+        that record their argv instead of running the gate (`pre(d)` runs
+        first, e.g. to seed the report)."""
         d = Path(tempfile.mkdtemp(prefix="rk-np-runsh-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "shims").mkdir()
@@ -2983,8 +3019,10 @@ class SelfTest(unittest.TestCase):
         base = {"PATH": f"{d / 'shims'}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(d),
                 "RK_SERVER_BIN": str(d / "bin" / "rustkube-server-single"), "CNI_BIN_DIR": str(d / "cni"),
                 "BUSYBOX": "/opt/busybox", "RK_NP_REPORT": str(d / "report.json"), "RK_NP_RT_ISOLATION": "root"}
+        if pre is not None:
+            pre(d)
         r = subprocess.run(["bash", str(SCRIPT_DIR / "run.sh"), "--work-dir", str(d / "w")], capture_output=True,
-                           text=True, timeout=60, env={**base, **env})
+                           text=True, timeout=60, env={**base, **env}, cwd=d)
         return r, d
 
     def test_run_sh_wires_the_real_runtime_phase(self) -> None:
@@ -3024,6 +3062,168 @@ class SelfTest(unittest.TestCase):
         r, _ = self.run_sh({"RK_NP_RT_ISOLATION": "skip"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("want root, rootless-auto or rootless-root", r.stderr)
+
+    @staticmethod
+    def seed_pass(d: Path) -> None:
+        (d / "report.json").write_text(json.dumps({"gate": "apiserver-node-proxy", "verdict": "PASS",
+                                                   "exit_code": 0, "summary": "stale PASS"}))
+
+    def assert_fail_report(self, d: Path, exit_code: int | None, error: str) -> dict[str, Any]:
+        doc = json.loads((d / "report.json").read_text())
+        self.assertEqual((doc["verdict"], doc["exit_code"], doc["gate"]), ("FAIL", exit_code, "apiserver-node-proxy"))
+        self.assertIn(error, doc["error"])
+        self.assertIn(error, doc["summary"])
+        self.assertEqual([p.name for p in d.iterdir() if p.name.startswith(".report.json")], [])  # no temp left
+        return doc
+
+    def test_run_sh_prerequisite_failure_replaces_a_stale_pass_report(self) -> None:
+        """R5 P1: the report is set up before any prerequisite is checked and
+        every prerequisite failure publishes a FAIL there (a PASS of an
+        earlier run never survives)."""
+        r, d = self.run_sh({"RK_RT_BIN_DIR": "/nonexistent"}, self.seed_pass)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse((d / "python3.argv").exists())
+        self.assert_fail_report(d, 1, "missing real-runtime binary /nonexistent/rustkube-anchor")
+        r, d = self.run_sh({"RK_NP_RT_ISOLATION": "skip"}, self.seed_pass)
+        self.assertEqual(r.returncode, 1)
+        self.assert_fail_report(d, 1, "want root, rootless-auto or rootless-root")
+        r, d = self.run_sh({"RK_SERVER_BIN": "/nonexistent/rss"}, self.seed_pass)
+        self.assertEqual(r.returncode, 1)
+        self.assert_fail_report(d, 1, "server binary not found or not executable: /nonexistent/rss")
+        # A failing command under `set -e` (not a `die`) also publishes a FAIL.
+        r, d = self.run_sh({"CNI_BIN_DIR": "", "RK_NP_CACHE": "/dev/null/cache"}, self.seed_pass)
+        self.assertNotEqual(r.returncode, 0)
+        doc = json.loads((d / "report.json").read_text())
+        self.assertEqual((doc["verdict"], doc["exit_code"]), ("FAIL", r.returncode))
+        # Hostile characters in the reason still give valid JSON.
+        odd = '/no"pe\\x\tdir'
+        r, d = self.run_sh({"RK_RT_BIN_DIR": odd}, self.seed_pass)
+        self.assertEqual(r.returncode, 1)
+        self.assert_fail_report(d, 1, f"missing real-runtime binary {odd}/rustkube-anchor")
+        # A relative RK_NP_REPORT is anchored at the invocation directory.
+        r, d = self.run_sh({"RK_NP_REPORT": "rel-report.json", "RK_RT_BIN_DIR": "/nonexistent"})
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads((d / "rel-report.json").read_text())["verdict"], "FAIL")
+        # The wrapper hands over to the harness with no PASS left behind, and
+        # the rootless re-exec keeps the same report.
+        r, d = self.run_sh({}, self.seed_pass)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_fail_report(d, None, "run in progress")
+        r, d = self.run_sh({"RK_NP_RT_ISOLATION": "rootless-auto"}, self.seed_pass)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"RK_NP_REPORT={d / 'report.json'}", (d / "systemd-run.argv").read_text().splitlines())
+        self.assert_fail_report(d, None, "run in progress")
+
+    def test_relative_work_dir_gives_absolute_inner_paths(self) -> None:
+        """R5 P1: a relative `--work-dir` (and the other path arguments) is
+        made absolute before the inner configuration is built: the inner
+        server gets an absolute `--data-dir` inside a fresh `rt-run-*` dir."""
+        d = Path(tempfile.mkdtemp(prefix="rk-np-relwd-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(d)
+        _, args = parse_args(["--server-bin", "bin/rss", "--work-dir", "gate-evidence", "--report", "r.json",
+                              "--cni-bin-dir", "cni", "--cni-tgz", "c.tgz", "--runtime-bin-dir", "bin", "--busybox", "bb",
+                              "--kubectl", "kubectl"])
+        self.assertEqual(args.work_dir, str(d / "gate-evidence"))
+        for name in PATH_ARGS:
+            self.assertTrue(os.path.isabs(getattr(args, name)), name)
+        self.assertEqual(args.kubectl, "kubectl")  # PATH lookup kept
+        self.assertEqual(parse_args(["--kubectl", "k/kubectl"])[1].kubectl, str(d / "k" / "kubectl"))
+        work = WorkDir("gate-evidence").enter()  # also absolute on its own
+        self.assertEqual(work, d / "gate-evidence")
+        cfg = self.outer_rt_phase(work, args, inner="pass")
+        rt = Path(cfg["work"])
+        for key in ("work", "server_bin", "bin_dir", "cni_bin", "result"):
+            self.assertTrue(os.path.isabs(cfg[key]), f"{key}={cfg[key]}")
+        self.assertEqual(rt.parent, d / "gate-evidence")
+        self.assertTrue(rt.name.startswith("rt-run-"))
+        inner = RtTtyGate(cfg)
+        inner.api_port, inner.registry_port = 1, 2
+        cmd = inner.server_cmd()
+        data = cmd[cmd.index("--data-dir") + 1]
+        self.assertTrue(os.path.isabs(data), data)
+        self.assertEqual(data, str(rt / "data"))
+        for flag in ("--kubeconfig", "--runtime-bin-dir", "--cni-conf-dir", "--cni-bin-dir"):
+            self.assertTrue(os.path.isabs(cmd[cmd.index(flag) + 1]), flag)
+
+    def outer_rt_phase(self, work: Path, args: argparse.Namespace, inner: str) -> dict[str, Any]:
+        """Drives `Gate.step_real_runtime_tty` with the prerequisites stubbed
+        and an `unshare` shim that pre-creates the inner data dir, then either
+        fakes a passing inner run (`pass`) or runs the real `--rt-tty-inner`
+        with an `ip` that fails, i.e. a failing inner gate (`fail`). Returns
+        the inner config."""
+        helper = Path(tempfile.mkdtemp(prefix="rk-np-rtshim-"))
+        self.addCleanup(shutil.rmtree, helper, True)
+        (helper / "ip").write_text("#!/bin/sh\nexit 1\n")
+        os.chmod(helper / "ip", 0o755)
+        shim = helper / "unshare"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "argv = sys.argv[1:]\n"
+            "i = argv.index('--rt-tty-inner')\n"
+            "cfg = json.load(open(argv[i + 1]))\n"
+            "wal = pathlib.Path(cfg['work']) / 'data' / 'store' / 'wal'\n"
+            "wal.parent.mkdir(parents=True)\n"
+            "wal.write_text('this run')\n"
+            f"if {inner!r} == 'fail':\n"
+            "    os.execv(argv[i - 2], argv[i - 2:])\n"
+            f"checks = {list(RT_CHECKS)!r}\n"
+            "json.dump({'checks': checks, 'details': {c: 'ok' for c in checks}, 'error': None},\n"
+            "          open(cfg['result'], 'w'))\n")
+        os.chmod(shim, 0o755)
+        (work / "cni").mkdir(exist_ok=True)
+        gate = Gate.__new__(Gate)
+        gate.args, gate.work, gate.kubectl_bin = args, work, "kubectl"
+        gate.children, gate.checks, gate.details, gate.rm_fallback, gate.rt_cgroup = [], [], {}, None, None
+        plan = {"unshare": str(shim), "isolation": "root", "bin_dir": Path(args.runtime_bin_dir or work),
+                "busybox": "/bb"}
+        cg = argparse.Namespace(parent=Path("/sys/fs/cgroup/rk-np-gate-test/rustkube"), setup=lambda: None)
+        mod = sys.modules[__name__]
+        with mock.patch.object(mod, "rt_plan", return_value=plan), \
+                mock.patch.object(mod, "prepare_cni", return_value=work / "cni"), \
+                mock.patch.object(mod, "RtCgroup", return_value=cg), \
+                mock.patch.dict(os.environ, {"PATH": f"{helper}:{os.environ.get('PATH', '/usr/bin:/bin')}"}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            if inner == "fail":
+                with self.assertRaises(GateFailure) as e:
+                    gate.step_real_runtime_tty()
+                self.assertIn("real-runtime phase exited 1", str(e.exception))
+            else:
+                gate.step_real_runtime_tty()
+                self.assertEqual(gate.checks, list(RT_CHECKS))
+        runs = [p for p in work.iterdir() if p.name.startswith("rt-run-")]
+        self.assertEqual(len(runs), 1, runs)
+        return json.loads((runs[0] / "config.json").read_text())
+
+    def test_failing_inner_run_never_touches_preexisting_work_dir_data(self) -> None:
+        """R5 P1: with an explicit `--work-dir` holding a previous `rt/data`
+        (and other files), a failing real-runtime phase cleans up only its
+        own fresh 0700 `rt-run-*` dir; everything that existed survives."""
+        d = Path(tempfile.mkdtemp(prefix="rk-np-keepwd-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        work = WorkDir(str(d / "evidence")).enter()
+        sentinel = work / "rt" / "data" / "store" / "wal"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("pre-existing")
+        (work / "rt" / "result.json").write_text("old result")
+        (work / "notes").write_text("keep me")
+        before = sorted(str(p.relative_to(work)) for p in work.rglob("*"))
+        args = argparse.Namespace(server_bin=str(d / "rss"), runtime_bin_dir=str(d), work_dir=str(work))
+        cfg = self.outer_rt_phase(work, args, inner="fail")
+        rt = Path(cfg["work"])
+        self.assertEqual(sentinel.read_text(), "pre-existing")
+        self.assertEqual((work / "rt" / "result.json").read_text(), "old result")
+        self.assertEqual((work / "notes").read_text(), "keep me")
+        self.assertEqual(sorted(str(p.relative_to(work)) for p in work.rglob("*")
+                                if not str(p.relative_to(work)).startswith(("rt-run-", "cni"))), before)
+        self.assertEqual((rt.parent, stat.S_IMODE(rt.stat().st_mode)), (work, 0o700))
+        self.assertFalse((rt / "data").exists(), "the failing inner run did not clean up its own data dir")
+        result = json.loads((rt / "result.json").read_text())
+        self.assertIn("CalledProcessError", result["error"])
+        self.assertEqual(result["checks"], [])
 
 
 class GateRun:
@@ -3174,7 +3374,7 @@ def drive(run: GateRun, guard: SignalGuard, started: float) -> int:
             guard.note(e.signum)
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server-bin", help="release rustkube-server-single binary")
     ap.add_argument("--kubectl", help=f"kubectl {KUBECTL_VERSION} (default: the pinned skew-harness download)")
@@ -3191,7 +3391,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="namespaces of the real-runtime phase (auto: root if uid 0; run.sh detects rootless)")
     ap.add_argument("--rt-tty-inner", help=argparse.SUPPRESS)
     ap.add_argument("--self-test", action="store_true", help="run the offline unit tests and exit")
-    args = ap.parse_args(argv)
+    return ap, absolutize_paths(ap.parse_args(argv))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap, args = parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelfTest)
         ok = unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()

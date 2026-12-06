@@ -22,7 +22,10 @@
 #   CNI_BIN_DIR=<dir>         Explicit (unverified) CNI plugins instead of the
 #                             pinned, sha256-verified containernetworking/plugins
 #   RK_NP_CACHE=<dir>         Download cache (default: ~/.cache/rustkube/apiserver-node-proxy)
-#   RK_NP_REPORT=<path>       JSON verdict report (default: <repo>/target/apiserver-node-proxy/report.json)
+#   RK_NP_REPORT=<path>       JSON verdict report (default: <repo>/target/apiserver-node-proxy/report.json).
+#                             Replaced first with an in-progress FAIL, so a stale
+#                             PASS never survives; any prerequisite failure here
+#                             publishes a FAIL (verdict, exit_code, error) to it.
 #   RK_NP_RT_ISOLATION=root|rootless-auto|rootless-root
 #                             Real-runtime namespaces (default: detected; rootless
 #                             re-executes inside a delegated systemd --user scope)
@@ -33,7 +36,7 @@
 #
 # Usage:
 #   tools/apiserver-node-proxy/run.sh [--node-ip <ip>] [--work-dir <dir>]
-set -euo pipefail
+set -eEuo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 self="$script_dir/$(basename "$0")"
@@ -44,7 +47,49 @@ CNI_PLUGINS_VERSION="v1.9.0"
 CNI_PLUGINS_SHA256_AMD64="58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28"
 
 log() { printf '==> [apiserver-node-proxy] %s\n' "$*" >&2; }
-die() { printf 'ERROR: [apiserver-node-proxy] %s\n' "$*" >&2; exit 1; }
+
+# ---- report first (R5 P1): before any prerequisite is checked ----
+report="${RK_NP_REPORT:-$repo_root/target/apiserver-node-proxy/report.json}"
+[[ "$report" == /* ]] || report="$PWD/$report"
+
+json_str() { # JSON string literal of $1 (pure shell: python3 may be the missing prerequisite)
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
+    s=$(printf '%s' "$s" | LC_ALL=C tr -d '\000-\037')
+    printf '"%s"' "$s"
+}
+write_fail_report() { # exit_code(JSON) summary error -- atomic: temp + sync + rename
+    local dir tmp=""
+    dir=$(dirname -- "$report")
+    mkdir -p -- "$dir" && tmp=$(mktemp -- "$dir/.$(basename -- "$report").XXXXXX") || return 1
+    if printf '{\n "checks": {},\n "error": %s,\n "exit_code": %s,\n "gate": "apiserver-node-proxy",\n "summary": %s,\n "verdict": "FAIL"\n}\n' \
+            "$(json_str "$3")" "$1" "$(json_str "$2")" > "$tmp" \
+            && chmod 0644 -- "$tmp" && { sync -- "$tmp" 2>/dev/null || true; } && mv -f -- "$tmp" "$report"; then
+        sync -- "$dir" 2>/dev/null || true
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+fail_reason=""
+failed_cmd=""
+die() { fail_reason="$*"; printf 'ERROR: [apiserver-node-proxy] %s\n' "$*" >&2; exit 1; }
+on_exit() { # every exit before the harness is exec'd is a prerequisite FAIL
+    local rc=$? why
+    trap - EXIT ERR
+    if (( rc != 0 )); then
+        why=${fail_reason:-"prerequisite step failed (exit $rc): ${failed_cmd:-unknown command}"}
+        write_fail_report "$rc" "apiserver-node-proxy gate: FAIL, prerequisite: $why" "$why" \
+            || printf 'ERROR: [apiserver-node-proxy] could not write the FAIL report %s\n' "$report" >&2
+    fi
+    exit "$rc"
+}
+trap 'failed_cmd=$BASH_COMMAND' ERR
+trap on_exit EXIT
+# A previous PASS must never outlive this run, however it ends (even SIGKILL).
+write_fail_report null "apiserver-node-proxy gate: FAIL, run in progress (no verdict yet)" \
+    "run in progress: no verdict published yet" || die "cannot write the report $report"
 
 # ---- isolation of the real-runtime TTY phase (required, never skipped) ----
 isolation="${RK_NP_RT_ISOLATION:-}"
@@ -68,8 +113,9 @@ esac
 if [[ "$isolation" != root && -z "${RK_NP_IN_SCOPE:-}" ]]; then
     command -v systemd-run >/dev/null || die "rootless real-runtime phase needs systemd-run --user (cgroup delegation)"
     log "rootless: re-executing inside a delegated systemd --user scope"
+    trap - EXIT ERR
     exec systemd-run --user --scope --quiet --collect -p Delegate=yes \
-        env RK_NP_IN_SCOPE=1 RK_NP_RT_ISOLATION="$isolation" "$self" "$@"
+        env RK_NP_IN_SCOPE=1 RK_NP_RT_ISOLATION="$isolation" RK_NP_REPORT="$report" "$self" "$@"
 fi
 
 # ---- release binaries ----
@@ -109,9 +155,9 @@ fi
 
 busybox="${BUSYBOX:-$(command -v busybox || true)}"
 [[ -n "$busybox" ]] || die "static busybox required for the tty pod image (set BUSYBOX=)"
+command -v python3 >/dev/null || die "python3 is required to run the gate harness"
 
-report="${RK_NP_REPORT:-$repo_root/target/apiserver-node-proxy/report.json}"
-
+trap - EXIT ERR
 exec python3 "$script_dir/test_apiserver_node_proxy.py" --server-bin "$server_bin" \
     --runtime-bin-dir "$rt_bin_dir" "${cni_args[@]}" --busybox "$busybox" \
     --rt-isolation "$isolation" --report "$report" "$@"
