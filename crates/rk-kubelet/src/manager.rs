@@ -88,6 +88,9 @@ pub struct Kubelet<E: KubeletEnv> {
     /// `true` once this kubelet process has successfully published a `nodes/status`
     /// update with `runtime_ready && network_ready`.
     published_ready: Arc<AtomicBool>,
+    /// Orphan UIDs whose teardown succeeded but whose allocation / user-ID
+    /// range release failed to persist and must be retried by the next sweep.
+    pending_releases: Arc<Mutex<HashSet<String>>>,
 }
 
 impl<E: KubeletEnv> core::fmt::Debug for Kubelet<E> {
@@ -268,7 +271,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             alloc: crate::allocation::AllocationManager::new(
                 &config.resources,
                 Arc::clone(&checkpoints),
-            ),
+            )?,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
             userns: crate::userns::UserNsManager::new(config.resources.pods, checkpoints)?,
             shutdown: shutdown_rx,
@@ -291,6 +294,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             stats: Arc::new(Mutex::new(KubeletStats::default())),
             orphans_pending: Arc::new(AtomicBool::new(false)),
             published_ready: Arc::new(AtomicBool::new(false)),
+            pending_releases: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -459,6 +463,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             self.informer.clone(),
             Arc::clone(&self.stats),
             Arc::clone(&self.orphans_pending),
+            Arc::clone(&self.pending_releases),
         ));
         Ok(())
     }
@@ -508,6 +513,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             &self.informer,
             &self.stats,
             &self.orphans_pending,
+            &self.pending_releases,
         )
         .await
     }
@@ -796,11 +802,39 @@ impl Drop for SweepPending<'_> {
 /// UID claimed by a sibling, and then overwrite the `pending = true` that
 /// sibling set when that UID's teardown failed. A UID still claimed by
 /// someone else (never expected while serialised) is left `pending` too.
+/// Retains active allocations/userns ranges and retries previously failed
+/// per-UID releases that are no longer owned by any known pod, live worker,
+/// or active teardown candidate. Returns `true` when every release persisted.
+fn retry_pending_releases<E: KubeletEnv>(
+    sh: &Shared<E>,
+    keep: &HashSet<String>,
+    pending_releases: &Mutex<HashSet<String>>,
+) -> bool {
+    let mut ok = sh.alloc.retain(keep).is_ok();
+    sh.userns.retain(keep);
+    let retry_uids: Vec<String> = lock(pending_releases)
+        .iter()
+        .filter(|u| !keep.contains(*u))
+        .cloned()
+        .collect();
+    for uid in retry_uids {
+        let alloc_ok = sh.alloc.remove_pod(&uid).is_ok();
+        let userns_ok = sh.userns.release(&uid).is_ok();
+        if alloc_ok && userns_ok {
+            lock(pending_releases).remove(&uid);
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
 async fn sweep_orphans<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     informer: &SharedIndexInformer<PodObj>,
     stats: &Mutex<KubeletStats>,
     pending: &AtomicBool,
+    pending_releases: &Mutex<HashSet<String>>,
 ) -> Result<usize> {
     let _serial = sh.sweep_lock.lock().await;
     let mut armed = SweepPending {
@@ -870,8 +904,9 @@ async fn sweep_orphans<E: KubeletEnv>(
         let mut keep = known.clone();
         keep.extend(sh.registry.stages().into_keys());
         keep.extend(candidates.keys().cloned());
-        sh.alloc.retain(&keep);
-        sh.userns.retain(&keep);
+        if !retry_pending_releases(sh, &keep, pending_releases) {
+            incomplete = true;
+        }
     }
     let mut cleaned = 0usize;
     let mut released_any = false;
@@ -885,11 +920,24 @@ async fn sweep_orphans<E: KubeletEnv>(
             }
         };
         let res = cleanup_orphan(sh, uid, Arc::clone(&claim)).await;
-        drop(claim);
-        released_any = true;
         if res.is_ok() {
-            cleaned += 1;
+            // Confirmed teardown: release the orphan's allocation and user-ID
+            // range WHILE still holding the reap claim, so no new worker for
+            // this UID can race the release. Failed releases stay pending.
+            let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
+            let userns_ok = sh.userns.release(uid).is_ok();
+            drop(claim);
+            released_any = true;
+            if alloc_ok && userns_ok {
+                lock(pending_releases).remove(uid);
+                cleaned += 1;
+            } else {
+                lock(pending_releases).insert(uid.clone());
+                incomplete = true;
+            }
         } else {
+            drop(claim);
+            released_any = true;
             incomplete = true;
         }
     }
@@ -998,6 +1046,7 @@ async fn orphan_retry_loop<E: KubeletEnv>(
     informer: SharedIndexInformer<PodObj>,
     stats: Arc<Mutex<KubeletStats>>,
     pending: Arc<AtomicBool>,
+    pending_releases: Arc<Mutex<HashSet<String>>>,
 ) {
     let mut stop = sh.shutdown.clone();
     let mut delay = defaults::CLEANUP_RETRY_INITIAL;
@@ -1015,7 +1064,14 @@ async fn orphan_retry_loop<E: KubeletEnv>(
             delay = defaults::CLEANUP_RETRY_INITIAL;
             continue;
         }
-        let swept = Box::pin(sweep_orphans(&sh, &informer, &stats, &pending)).await;
+        let swept = Box::pin(sweep_orphans(
+            &sh,
+            &informer,
+            &stats,
+            &pending,
+            &pending_releases,
+        ))
+        .await;
         if swept.is_ok() && !pending.load(Ordering::Acquire) {
             delay = defaults::CLEANUP_RETRY_INITIAL;
         } else {

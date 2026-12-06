@@ -1453,6 +1453,12 @@ fn build_kubelet_config(config: &ServerConfig) -> KubeletConfig {
     kcfg.internal_ips = vec![config.node_ip.to_string()];
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
+    let mut resources = rk_kubelet::allocation::detect_host_resources(
+        &config.data_dir,
+        config.rt_pod_cgroup_parent.as_deref(),
+    );
+    config.node_resources.apply_to(&mut resources);
+    kcfg.resources = resources;
     kcfg.cluster_dns = vec![config.cluster_dns_ip().to_string()];
     kcfg.cluster_domain.clone_from(&config.cluster_domain);
     kcfg.resolv_conf_path.clone_from(&config.resolv_conf);
@@ -1584,11 +1590,14 @@ fn build_kubelet(
                 event_buffer: 1024,
                 pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
                 pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
-                // The managed rt always runs `--isolation full` in the
-                // instance-owned cgroup subtree: leaves can be resized.
-                resource_update: true,
+                // Managed rt runs `--isolation full` in the instance-owned
+                // cgroup subtree; external rt negotiates capability via Version.
+                resource_update: config.managed_runtime.is_some(),
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
+            if config.managed_runtime.is_none() {
+                let _ = runtime.probe_capabilities();
+            }
             let registry = RegistryConfig {
                 insecure_registries: config.insecure_registries.clone(),
                 ..RegistryConfig::default()
@@ -1668,5 +1677,55 @@ async fn wait_node_schedulable(
             }
             () = tokio::time::sleep(sleep_for) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod node_resource_tests {
+    use super::*;
+
+    #[test]
+    fn build_kubelet_config_uses_host_resources_and_applies_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = ServerConfig::new(dir.path());
+        let detected = rk_kubelet::allocation::detect_host_resources(dir.path(), None);
+        let kcfg_default = build_kubelet_config(&cfg);
+        assert_eq!(kcfg_default.resources.cpu_millis, detected.cpu_millis);
+        assert_eq!(kcfg_default.resources.memory_bytes, detected.memory_bytes);
+        assert_eq!(
+            kcfg_default.resources.reserved_cpu_millis,
+            detected.reserved_cpu_millis
+        );
+
+        cfg.node_resources.cpu_millis = Some(4_000);
+        cfg.node_resources.memory_bytes = Some(8 * (1 << 30));
+        cfg.node_resources.reserved_cpu_millis = Some(500);
+        cfg.node_resources.reserved_memory_bytes = Some(1 << 30);
+        let kcfg_over = build_kubelet_config(&cfg);
+        assert_eq!(kcfg_over.resources.cpu_millis, 4_000);
+        assert_eq!(kcfg_over.resources.reserved_cpu_millis, 500);
+        assert_eq!(kcfg_over.resources.reserved_memory_bytes, 1 << 30);
+        let alloc = rk_kubelet::allocation::AllocationManager::new(
+            &kcfg_over.resources,
+            Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()),
+        )
+        .unwrap();
+        let make_pod = |uid: &str, cpu: &str| -> Arc<rk_kubelet::api::PodObj> {
+            let mut p = rk_api_core::core_v1::Pod::default();
+            p.metadata.uid = uid.to_owned();
+            p.metadata.name = uid.to_owned();
+            let mut c = rk_api_core::core_v1::Container {
+                name: "app".to_owned(),
+                ..rk_api_core::core_v1::Container::default()
+            };
+            c.resources.requests = Some(std::collections::BTreeMap::from([(
+                "cpu".to_owned(),
+                rk_api_meta::Quantity::parse(cpu).unwrap(),
+            )]));
+            p.spec.containers = Some(vec![c]);
+            Arc::new(rk_kubelet::api::Typed(p))
+        };
+        assert!(alloc.add_pod(&make_pod("fits", "3500m")).is_ok());
+        assert!(alloc.add_pod(&make_pod("too-big", "100m")).is_err());
     }
 }

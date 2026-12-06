@@ -604,7 +604,13 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if api::is_legacy_mount_table(&c.spec.mounts) {
+    if c.spec.cpu_shares > 0 {
+        // Tagged mounts + trailing cpu_shares extension.
+        w.bool(c.log_incomplete);
+        api::enc_mounts(w, &c.spec.mounts);
+        w.u8(api::CPU_SHARES_WIRE_TAG);
+        w.u64(c.spec.cpu_shares);
+    } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
         w.bool(c.log_incomplete);
@@ -753,27 +759,47 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
 pub fn dec_container_snapshot_tail(
     tail: &[u8],
 ) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+    dec_container_snapshot_tail_ext(tail).map(|(f, m, _)| (f, m))
+}
+
+/// Like [`dec_container_snapshot_tail`], also returning the optional `cpu_shares`
+/// trailing extension (`0` if absent).
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail_ext(
+    tail: &[u8],
+) -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
+    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
         let Some((&flag, table)) = tail.split_first() else {
-            return Ok((false, Vec::new()));
+            return Ok((false, Vec::new(), 0));
         };
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
-        let mounts = if table.is_empty() {
-            Vec::new()
+        let (mounts, shares) = if table.is_empty() {
+            (Vec::new(), 0)
         } else {
-            api::dec_mounts(&mut r)?
+            let m = api::dec_mounts(&mut r)?;
+            let s = if r.remaining() > 0 {
+                if r.u8()? != api::CPU_SHARES_WIRE_TAG {
+                    return Err(DecodeError("snapshot ext tag"));
+                }
+                r.u64()?
+            } else {
+                0
+            };
+            (m, s)
         };
         r.finish()?;
-        Ok((flag, mounts))
+        Ok((flag, mounts, shares))
     };
-    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
         let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
         let mounts = api::dec_mounts_legacy(&mut r)?;
         r.finish()?;
-        Ok((flag, mounts))
+        Ok((flag, mounts, 0))
     };
     match current(tail) {
         Ok(v) => Ok(v),
@@ -820,8 +846,10 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            let (log_incomplete, mounts) = dec_container_snapshot_tail(r.take_rest())?;
+            let (log_incomplete, mounts, cpu_shares) =
+                dec_container_snapshot_tail_ext(r.take_rest())?;
             spec.mounts = mounts;
+            spec.cpu_shares = cpu_shares;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,

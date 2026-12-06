@@ -187,6 +187,25 @@ impl fmt::Display for Path {
     }
 }
 
+/// One step in a [`FieldSet::filter_include`] prefix matcher
+/// (`fieldpath.MakePrefixMatcherOrDie`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMatcherStep {
+    /// Matches a [`PathElement::Field`] with this exact name.
+    Field(&'static str),
+    /// Matches any [`PathElement`] (`fieldpath.MatchAnyPathElement`).
+    Any,
+}
+
+impl PathMatcherStep {
+    fn matches(self, pe: &PathElement) -> bool {
+        match self {
+            Self::Field(n) => matches!(pe, PathElement::Field(s) if s == n),
+            Self::Any => true,
+        }
+    }
+}
+
 /// A set of field paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FieldSet {
@@ -333,6 +352,43 @@ impl FieldSet {
         for (pe, c) in &self.children {
             if keep(pe) {
                 out.set_child(pe.clone(), c.clone());
+            }
+        }
+        out
+    }
+
+    /// Keeps only paths matching one of `prefixes` and their descendants
+    /// (`fieldpath.NewIncludeMatcherFilter` with prefix matchers).
+    #[must_use]
+    pub fn filter_include(&self, prefixes: &[&[PathMatcherStep]]) -> Self {
+        let mut out = Self::new();
+        for p in prefixes {
+            out = out.union(&self.filter_prefix(p));
+        }
+        out
+    }
+
+    fn filter_prefix(&self, prefix: &[PathMatcherStep]) -> Self {
+        let Some((&first, rest)) = prefix.split_first() else {
+            return self.clone();
+        };
+        let mut out = Self::new();
+        if rest.is_empty() {
+            for m in &self.members {
+                if first.matches(m) {
+                    out.members.insert(m.clone());
+                }
+            }
+            for (pe, c) in &self.children {
+                if first.matches(pe) {
+                    out.set_child(pe.clone(), c.clone());
+                }
+            }
+        } else {
+            for (pe, c) in &self.children {
+                if first.matches(pe) {
+                    out.set_child(pe.clone(), c.filter_prefix(rest));
+                }
             }
         }
         out

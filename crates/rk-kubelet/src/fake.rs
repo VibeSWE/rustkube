@@ -1220,6 +1220,15 @@ struct RtState {
     /// so the next inventory attributes it to the pod again (and reports
     /// zero unreadable markers).
     transient_unreadable_on_remove: HashSet<String>,
+    /// Current pod-level cgroup limits recorded by `update_pod_resources`.
+    pod_resources: HashMap<String, crate::runtime::ResourceLimits>,
+    /// Remaining partial `update_container_resources` failures per container
+    /// name: writes `memory_max` then returns a CPU write error (simulating
+    /// a mid-update kernel failure for Finding 30 tests).
+    fail_updates_partial: HashMap<String, u32>,
+    /// One-shot barrier `(entered, release)` per container name held inside
+    /// `update_container_resources` (for Finding 6 visibility tests).
+    update_barriers: HashMap<String, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 struct RtInner {
@@ -1331,6 +1340,9 @@ impl FakeRuntime {
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
+                    pod_resources: HashMap::new(),
+                    fail_updates_partial: HashMap::new(),
+                    update_barriers: HashMap::new(),
                 }),
                 clock,
             }),
@@ -1358,6 +1370,46 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .fail_updates
             .insert(name.to_owned(), n);
+    }
+
+    /// The next `n` `update_container_resources` calls for `name` mutate
+    /// `memory_max` in the runtime and then fail on CPU write (partial failure).
+    pub fn fail_updates_partial(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_updates_partial
+            .insert(name.to_owned(), n);
+    }
+
+    /// Installs a one-shot barrier inside `update_container_resources` for
+    /// container `name`: returns `(entered, release)` so tests can observe
+    /// in-flight API status before releasing the runtime RPC.
+    #[must_use]
+    pub fn block_updates(
+        &self,
+        name: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        lock(&self.inner.state).update_barriers.insert(
+            name.to_owned(),
+            (Arc::clone(&entered), Arc::clone(&release)),
+        );
+        (entered, release)
+    }
+
+    /// Current effective [`crate::runtime::ResourceLimits`] of container `id`.
+    #[must_use]
+    pub fn container_resources(&self, id: &str) -> Option<crate::runtime::ResourceLimits> {
+        lock(&self.inner.state)
+            .containers
+            .get(id)
+            .map(|c| c.cfg.resources)
+    }
+
+    /// Current effective pod-level [`crate::runtime::ResourceLimits`] of `pod_uid`.
+    #[must_use]
+    pub fn pod_resources(&self, pod_uid: &str) -> Option<crate::runtime::ResourceLimits> {
+        lock(&self.inner.state).pod_resources.get(pod_uid).copied()
     }
 
     /// The sandbox config pod `pod_uid` was created with.
@@ -1865,35 +1917,87 @@ impl PodRuntime for FakeRuntime {
         id: &str,
         limits: &crate::runtime::ResourceLimits,
     ) -> impl Future<Output = Result<()>> + Send {
-        let mut st = lock(&self.inner.state);
-        let out = match st
-            .containers
-            .get(id)
-            .map(|c| (c.info.clone(), c.info.is_running()))
-        {
-            None => Err(rt_err(format!("container {id} not found"))),
-            Some((_, false)) => Err(rt_err(format!("container {id} is not running"))),
-            Some((info, true)) => {
-                let (name, attempt) = (info.name, info.attempt);
-                RtInner::op(
-                    &mut st,
-                    format!(
-                        "update {name}#{attempt} memory={} cpu={}/{}",
-                        limits.memory_max, limits.cpu_quota_us, limits.cpu_period_us
-                    ),
-                );
-                if let Some(n) = st.fail_updates.get_mut(&name).filter(|n| **n > 0) {
-                    *n -= 1;
-                    Err(rt_err(format!(
-                        "attempting to set container {name} memory limit below current usage"
-                    )))
-                } else {
-                    if let Some(c) = st.containers.get_mut(id) {
-                        c.cfg.resources = *limits;
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        let limits = *limits;
+        async move {
+            let barrier = {
+                let mut st = lock(&inner.state);
+                let name = st.containers.get(&id).map(|c| c.info.name.clone());
+                name.and_then(|n| st.update_barriers.remove(&n))
+            };
+            if let Some((entered, release)) = barrier {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let mut st = lock(&inner.state);
+            match st
+                .containers
+                .get(&id)
+                .map(|c| (c.info.clone(), c.info.is_running()))
+            {
+                None => Err(rt_err(format!("container {id} not found"))),
+                Some((_, false)) => Err(rt_err(format!("container {id} is not running"))),
+                Some((info, true)) => {
+                    let (name, attempt) = (info.name, info.attempt);
+                    RtInner::op(
+                        &mut st,
+                        format!(
+                            "update {name}#{attempt} memory={} cpu={}/{} shares={}",
+                            limits.memory_max,
+                            limits.cpu_quota_us,
+                            limits.cpu_period_us,
+                            limits.cpu_shares
+                        ),
+                    );
+                    if let Some(n) = st.fail_updates.get_mut(&name).filter(|n| **n > 0) {
+                        *n -= 1;
+                        Err(err(
+                            ErrorKind::Invalid,
+                            format!(
+                                "attempting to set container {name} memory limit below current usage"
+                            ),
+                        ))
+                    } else if let Some(n) =
+                        st.fail_updates_partial.get_mut(&name).filter(|n| **n > 0)
+                    {
+                        *n -= 1;
+                        if let Some(c) = st.containers.get_mut(&id) {
+                            // Simulates memory.max written before cpu.max fails.
+                            c.cfg.resources.memory_max = limits.memory_max;
+                        }
+                        Err(rt_err(format!(
+                            "partial cgroup update for {name}: cpu.max write failed after memory.max"
+                        )))
+                    } else {
+                        if let Some(c) = st.containers.get_mut(&id) {
+                            c.cfg.resources = limits;
+                        }
+                        Ok(())
                     }
-                    Ok(())
                 }
             }
+        }
+    }
+
+    fn update_pod_resources(
+        &self,
+        pod_uid: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        let out = if !st.sandboxes.contains_key(pod_uid) {
+            Err(rt_err(format!("sandbox {pod_uid} not found")))
+        } else {
+            RtInner::op(
+                &mut st,
+                format!(
+                    "update-pod {pod_uid} memory={} cpu={}/{} shares={}",
+                    limits.memory_max, limits.cpu_quota_us, limits.cpu_period_us, limits.cpu_shares
+                ),
+            );
+            st.pod_resources.insert(pod_uid.to_owned(), *limits);
+            Ok(())
         };
         drop(st);
         core::future::ready(out)

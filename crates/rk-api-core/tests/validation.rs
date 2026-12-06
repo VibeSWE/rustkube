@@ -2546,18 +2546,61 @@ mod pod_subresources {
         let errs = validate_pod_resize(&new, &mirror);
         assert_eq!(errs.len(), 1, "{errs}");
         assert_has(&errs, T::Forbidden, ROOT, "static pods cannot be resized");
-        // Deviation from upstream ("pod-level resources ..." cases succeed
-        // there): pod-level resources are not enforced by this kubelet, so
-        // such pods are not resizable.
+        // Upstream `InPlacePodLevelResourcesVerticalScaling` (v1.37 default on):
+        // container-only and pod-level cpu/memory resizes are allowed; removing
+        // pod-level resources or mutating non-cpu/memory pod-level resources is
+        // forbidden.
         let mut pod_level = old.clone();
-        pod_level.spec.resources = Some(Box::new(res(&[("cpu", "1"), ("memory", "1Gi")], &[])));
-        let mut request = pod_level.clone();
-        first_container(&mut request).resources = res(&[("cpu", "200m")], &[]);
+        pod_level.spec.resources = Some(Box::new(res(
+            &[("cpu", "1"), ("memory", "1Gi")],
+            &[("cpu", "500m"), ("memory", "512Mi")],
+        )));
+        let mut ctr_only = pod_level.clone();
+        first_container(&mut ctr_only).resources = res(&[("cpu", "200m")], &[]);
+        assert_valid(&validate_pod_resize(&ctr_only, &pod_level));
+
+        let mut grow_pod = pod_level.clone();
+        grow_pod.spec.resources = Some(Box::new(res(
+            &[("cpu", "2"), ("memory", "2Gi")],
+            &[("cpu", "1"), ("memory", "1Gi")],
+        )));
+        assert_valid(&validate_pod_resize(&grow_pod, &pod_level));
+
+        let mut removed_all = pod_level.clone();
+        removed_all.spec.resources = None;
         assert_has(
-            &validate_pod_resize(&request, &pod_level),
+            &validate_pod_resize(&removed_all, &pod_level),
             T::Forbidden,
-            ROOT,
-            "resize of pods with pod-level resources is forbidden",
+            "spec.resources",
+            "pod-level resources cannot be removed",
+        );
+
+        let mut removed_req = pod_level.clone();
+        removed_req.spec.resources = Some(Box::new(res(
+            &[("cpu", "1"), ("memory", "1Gi")],
+            &[("cpu", "500m")],
+        )));
+        assert_has(
+            &validate_pod_resize(&removed_req, &pod_level),
+            T::Forbidden,
+            "spec.resources.requests",
+            "pod-level resource requests cannot be removed",
+        );
+
+        let mut bad_non_cpu_mem = pod_level.clone();
+        bad_non_cpu_mem.spec.resources = Some(Box::new(res(
+            &[
+                ("cpu", "1"),
+                ("memory", "1Gi"),
+                ("ephemeral-storage", "1Gi"),
+            ],
+            &[("cpu", "500m"), ("memory", "512Mi")],
+        )));
+        assert_has(
+            &validate_pod_resize(&bad_non_cpu_mem, &pod_level),
+            T::Forbidden,
+            "spec",
+            "only cpu and memory resources are mutable at pod-level",
         );
     }
 

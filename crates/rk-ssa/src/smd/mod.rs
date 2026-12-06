@@ -17,7 +17,7 @@ pub mod value;
 pub(crate) mod walk;
 
 pub use dynschema::DynSchema;
-pub use fieldset::{FieldSet, Path, PathElement};
+pub use fieldset::{FieldSet, Path, PathElement, PathMatcherStep};
 pub use managed::{
     ANCIENT_CHANGES, Applied, BEFORE_FIRST_APPLY, CAUSE_FIELD_MANAGER_CONFLICT, Conflict,
     FIELD_MANAGER_MAX_LENGTH, FieldScope, KUBECTL_FIELD_MANAGER, LAST_APPLIED_CONFIG_ANNOTATION,

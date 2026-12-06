@@ -1437,6 +1437,24 @@ impl<S: KvStore> ApiPipeline<S> {
         if mode != UpdateMode::Scale {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
+        if mode == UpdateMode::Resize && self.static_admits() {
+            if let (Some(pod), Some(old_pod)) = (
+                (&new as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
+                (old as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
+            ) {
+                let node = if pod.spec.node_name.is_empty() {
+                    None
+                } else {
+                    self.lookup::<rk_api_core::Node>("", &pod.spec.node_name)
+                        .await?
+                };
+                crate::pod_resize_admission::validate_pod_resize_against_node(
+                    pod,
+                    old_pod,
+                    node.as_ref(),
+                )?;
+            }
+        }
         Ok((new, plan))
     }
 

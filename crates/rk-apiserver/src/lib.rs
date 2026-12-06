@@ -63,6 +63,7 @@ pub mod node_proxy;
 pub mod openapi;
 pub mod patch;
 pub mod pipeline;
+pub mod pod_resize_admission;
 pub mod rbac;
 pub mod registry;
 pub mod rest;

@@ -3,12 +3,13 @@
 //! send, the upstream strategies (`dropNonResizeUpdates`,
 //! `dropNonEphemeralContainerUpdates`), defaulting, and the 422 causes.
 
-use rk_apiserver::ApiPipeline;
+use rk_admission::AdmissionChain;
+use rk_apiserver::{ApiPipeline, PipelineConfig};
 use rk_mvcc_cacher::MvccCacher;
 use rk_wire::Method;
 use serde_json::{Value, json};
 
-use crate::common::{call, json_of};
+use crate::common::{call, call_raw, json_of};
 
 const PODS: &str = "/api/v1/namespaces/default/pods";
 
@@ -308,4 +309,346 @@ fn host_users_false_is_validated_on_create() {
         assert_eq!(c, 422, "{o}");
         assert!(has_cause(&o, "FieldValueForbidden", path), "{o}");
     }
+}
+
+/// Finding 27: `/resize` and `/ephemeralcontainers` must never claim or disturb
+/// managedFields ownership outside their writable paths (in both update and SSA
+/// apply tracking), and a later main-resource apply must see the original owner
+/// and conflict behaviour.
+#[test]
+fn subresources_do_not_claim_managed_fields_outside_writable_paths() {
+    let a = api();
+    let apply_json = |target: &str, body: &Value| {
+        let raw = serde_json::to_vec(body).unwrap();
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            target,
+            &raw,
+            "application/apply-patch+yaml",
+            "application/json",
+        ))
+    };
+
+    // Main manager creates the pod via SSA.
+    let initial = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {
+            "containers": [container("busybox:1", "200m", "100m")]
+        }
+    });
+    let (c, _) = apply_json(&format!("{PODS}/mf-pod?fieldManager=main-mgr"), &initial);
+    assert_eq!(c, 201);
+
+    // 1. Update (merge-patch) on `/resize` carrying a prohibited `image` change
+    //    alongside a valid resource change: the stored image stays `busybox:1`,
+    //    and `resizer-upd` must NOT own `image` or strip it from `main-mgr`.
+    let resize_upd = json!({
+        "spec": {
+            "containers": [container("evil:2", "300m", "150m")]
+        }
+    });
+    let (c, out) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{PODS}/mf-pod/resize?fieldManager=resizer-upd"),
+        &serde_json::to_vec(&resize_upd).unwrap(),
+        "application/merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["spec"]["containers"][0]["image"], "busybox:1", "{out}");
+
+    // Inspect managedFields of `resizer-upd`: must contain resources, NEVER image.
+    let mfs = out["metadata"]["managedFields"].as_array().unwrap();
+    let resizer_entry = mfs
+        .iter()
+        .find(|e| e["manager"] == "resizer-upd" && e["subresource"] == "resize")
+        .expect("resizer-upd entry");
+    let resizer_fields = resizer_entry["fieldsV1"].to_string();
+    assert!(
+        !resizer_fields.contains("\"f:image\""),
+        "resize update must not claim image ownership: {resizer_fields}"
+    );
+    assert!(
+        resizer_fields.contains("\"f:resources\""),
+        "resize update must own resources: {resizer_fields}"
+    );
+
+    // 2. SSA apply on `/resize` carrying a prohibited `image` change:
+    //    must NOT conflict with `main-mgr` on `image` and must NOT claim `image`.
+    let resize_apply = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {
+            "containers": [container("evil:3", "400m", "150m")]
+        }
+    });
+    let (c, out) = apply_json(
+        &format!("{PODS}/mf-pod/resize?fieldManager=resizer-ssa&force=true"),
+        &resize_apply,
+    );
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["spec"]["containers"][0]["image"], "busybox:1", "{out}");
+    let mfs = out["metadata"]["managedFields"].as_array().unwrap();
+    let ssa_entry = mfs
+        .iter()
+        .find(|e| e["manager"] == "resizer-ssa" && e["subresource"] == "resize")
+        .expect("resizer-ssa entry");
+    let ssa_fields = ssa_entry["fieldsV1"].to_string();
+    assert!(
+        !ssa_fields.contains("\"f:image\""),
+        "resize apply must not claim image ownership: {ssa_fields}"
+    );
+
+    // 3. Update on `/ephemeralcontainers` carrying a prohibited `image` change:
+    //    must only claim `spec.ephemeralContainers`, NEVER `spec.containers`.
+    let eph_patch = json!({
+        "spec": {
+            "containers": [container("evil:4", "400m", "150m")],
+            "ephemeralContainers": [{"name": "dbg", "image": "busybox:1"}]
+        }
+    });
+    let (c, out) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{PODS}/mf-pod/ephemeralcontainers?fieldManager=dbg-mgr"),
+        &serde_json::to_vec(&eph_patch).unwrap(),
+        "application/merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "{out}");
+    let mfs = out["metadata"]["managedFields"].as_array().unwrap();
+    let dbg_entry = mfs
+        .iter()
+        .find(|e| e["manager"] == "dbg-mgr" && e["subresource"] == "ephemeralcontainers")
+        .expect("dbg-mgr entry");
+    let dbg_fields = dbg_entry["fieldsV1"].to_string();
+    assert!(
+        !dbg_fields.contains("\"f:containers\""),
+        "ephemeralcontainers must not claim spec.containers: {dbg_fields}"
+    );
+    assert!(
+        dbg_fields.contains("\"f:ephemeralContainers\""),
+        "ephemeralcontainers must own spec.ephemeralContainers: {dbg_fields}"
+    );
+
+    // 3b. SSA apply on `/ephemeralcontainers` carrying a prohibited `image` change
+    //     WITHOUT force: must succeed (no conflict with `main-mgr` on `image`) and
+    //     claim only `spec.ephemeralContainers`.
+    let eph_apply = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {
+            "containers": [container("evil:5", "400m", "150m")],
+            "ephemeralContainers": [{"name": "dbg-ssa", "image": "busybox:1"}]
+        }
+    });
+    let (c, out) = apply_json(
+        &format!("{PODS}/mf-pod/ephemeralcontainers?fieldManager=dbg-ssa"),
+        &eph_apply,
+    );
+    assert_eq!(
+        c, 200,
+        "ephemeralcontainers SSA must not conflict on image: {out}"
+    );
+    let mfs = out["metadata"]["managedFields"].as_array().unwrap();
+    let dbg_ssa_entry = mfs
+        .iter()
+        .find(|e| e["manager"] == "dbg-ssa" && e["subresource"] == "ephemeralcontainers")
+        .expect("dbg-ssa entry");
+    let dbg_ssa_fields = dbg_ssa_entry["fieldsV1"].to_string();
+    assert!(
+        !dbg_ssa_fields.contains("\"f:containers\""),
+        "ephemeralcontainers SSA must not claim spec.containers: {dbg_ssa_fields}"
+    );
+    assert!(
+        dbg_ssa_fields.contains("\"f:ephemeralContainers\""),
+        "ephemeralcontainers SSA must own spec.ephemeralContainers: {dbg_ssa_fields}"
+    );
+
+    // 4. Subsequent main-resource SSA apply:
+    //    - `main-mgr` updating `image` succeeds WITHOUT conflict (it still owns `image`!).
+    let main_img = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {"containers": [{"name": "c", "image": "busybox:2"}]}
+    });
+    let (c, out) = apply_json(&format!("{PODS}/mf-pod?fieldManager=main-mgr"), &main_img);
+    assert_eq!(c, 200, "main-mgr must still own image cleanly: {out}");
+
+    //    - A third manager updating `image` without force conflicts with `main-mgr`
+    //      (NOT with `resizer-upd`, `resizer-ssa`, or `dbg-mgr`).
+    let other_img = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {"containers": [{"name": "c", "image": "busybox:3"}]}
+    });
+    let (c, conflict) = apply_json(&format!("{PODS}/mf-pod?fieldManager=other-mgr"), &other_img);
+    assert_eq!(c, 409, "other-mgr must conflict on image: {conflict}");
+    let msg = conflict["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("main-mgr"),
+        "expected conflict with main-mgr: {msg}"
+    );
+    assert!(!msg.contains("resizer"), "must not blame resizer: {msg}");
+    assert!(
+        !msg.contains("dbg-"),
+        "must not blame ephemeralcontainers manager: {msg}"
+    );
+
+    //    - `main-mgr` changing `resources.limits.cpu` without force conflicts with `resizer-ssa`.
+    let main_res = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "mf-pod"},
+        "spec": {"containers": [{"name": "c", "resources": {"limits": {"cpu": "500m"}}}]}
+    });
+    let (c, conflict) = apply_json(&format!("{PODS}/mf-pod?fieldManager=main-mgr"), &main_res);
+    assert_eq!(
+        c, 409,
+        "main-mgr must conflict with resizer-ssa on cpu limit: {conflict}"
+    );
+    let msg = conflict["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("resizer-ssa"),
+        "expected conflict with resizer-ssa: {msg}"
+    );
+}
+
+/// Finding 28: `PodResizeValidator` admission rejects a bound-pod resize that
+/// exceeds the bound node's total allocatable capacity (or targets a non-Linux
+/// or missing node), while allowing resizes that fit the node's total capacity.
+#[test]
+fn bound_pod_resize_exceeding_node_allocatable_is_rejected_by_admission() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_config(PipelineConfig {
+        elide_noop_updates: true,
+        admission: Some(AdmissionChain::default()),
+    });
+    // Bootstrap default namespace and serviceaccount for AdmissionChain.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces",
+        &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "default"}}),
+    );
+    assert_eq!(c, 201, "{o}");
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/serviceaccounts",
+        &json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "default"}}),
+    );
+    assert_eq!(c, 201, "{o}");
+
+    // Create a Linux node with 2 CPU / 4 GiB allocatable.
+    let node = json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {"name": "n1", "labels": {"kubernetes.io/os": "linux"}},
+        "status": {
+            "capacity": {"cpu": "2", "memory": "4Gi", "pods": "110"},
+            "allocatable": {"cpu": "2", "memory": "4Gi", "pods": "110"}
+        }
+    });
+    let (c, o) = req(&a, Method::Post, "/api/v1/nodes", &node);
+    assert_eq!(c, 201, "{o}");
+    let (c, o) = req(&a, Method::Put, "/api/v1/nodes/n1/status", &node);
+    assert_eq!(c, 200, "{o}");
+
+    // Create a bound pod on n1.
+    let mut p = pod("bound");
+    p["spec"]["nodeName"] = json!("n1");
+    let (c, o) = req(&a, Method::Post, PODS, &p);
+    assert_eq!(c, 201, "{o}");
+
+    // Request exceeding node's total allocatable CPU (3 > 2): 403 Forbidden (NodeCapacity).
+    let too_big_cpu = json!({"spec": {"containers": [container("busybox:1", "4", "3")]}});
+    let (c, o) = req(
+        &a,
+        Method::Patch,
+        &format!("{PODS}/bound/resize"),
+        &too_big_cpu,
+    );
+    assert_eq!(
+        c, 403,
+        "expected 403 Forbidden for > node allocatable CPU: {o}"
+    );
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("node didn't have enough allocatable resources"),
+        "{o}"
+    );
+    assert!(has_cause(&o, "NodeCapacity", ""), "{o}");
+
+    // Request exceeding node's total allocatable memory (5Gi > 4Gi): 403 Forbidden (NodeCapacity).
+    let too_big_mem = json!({"spec": {"containers": [{
+        "name": "c",
+        "image": "busybox:1",
+        "resources": {
+            "limits": {"cpu": "1", "memory": "6Gi"},
+            "requests": {"cpu": "500m", "memory": "5Gi"}
+        }
+    }]}});
+    let (c, o) = req(
+        &a,
+        Method::Patch,
+        &format!("{PODS}/bound/resize"),
+        &too_big_mem,
+    );
+    assert_eq!(
+        c, 403,
+        "expected 403 Forbidden for > node allocatable memory: {o}"
+    );
+    assert!(has_cause(&o, "NodeCapacity", ""), "{o}");
+
+    // Request fitting node's total allocatable (1500m <= 2, 1Gi <= 4Gi): accepted (kubelet may Defer).
+    let fits = json!({"spec": {"containers": [{
+        "name": "c",
+        "image": "busybox:1",
+        "resources": {
+            "limits": {"cpu": "2", "memory": "2Gi"},
+            "requests": {"cpu": "1500m", "memory": "1Gi"}
+        }
+    }]}});
+    let (c, o) = req(&a, Method::Patch, &format!("{PODS}/bound/resize"), &fits);
+    assert_eq!(
+        c, 200,
+        "resize within node allocatable must pass admission: {o}"
+    );
+
+    // Non-Linux node is rejected with UnsupportedPlatform.
+    let win_node = json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {"name": "win1", "labels": {"kubernetes.io/os": "windows"}},
+        "status": {
+            "capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"},
+            "allocatable": {"cpu": "4", "memory": "8Gi", "pods": "110"}
+        }
+    });
+    let (c, o) = req(&a, Method::Post, "/api/v1/nodes", &win_node);
+    assert_eq!(c, 201, "{o}");
+    let (c, o) = req(&a, Method::Put, "/api/v1/nodes/win1/status", &win_node);
+    assert_eq!(c, 200, "{o}");
+    let mut wp = pod("win-bound");
+    wp["spec"]["nodeName"] = json!("win1");
+    let (c, o) = req(&a, Method::Post, PODS, &wp);
+    assert_eq!(c, 201, "{o}");
+    let (c, o) = req(
+        &a,
+        Method::Patch,
+        &format!("{PODS}/win-bound/resize"),
+        &fits,
+    );
+    assert_eq!(c, 403, "expected 403 Forbidden on windows node: {o}");
+    assert!(has_cause(&o, "UnsupportedPlatform", ""), "{o}");
 }

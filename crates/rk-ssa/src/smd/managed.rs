@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rk_api_meta::meta_v1::StatusDetails;
 use rk_api_meta::{FieldsV1, ManagedFieldsEntry, Status, StatusCause, Time};
 
-use super::fieldset::{FieldSet, Path, PathElement};
+use super::fieldset::{FieldSet, Path, PathElement, PathMatcherStep};
 use super::schema::{Ty, root};
 use super::value::{Value, equals};
 use super::walk::{Comparison, ToSet, compare, ensure_named, merge, remove_items, to_field_set};
@@ -105,16 +105,19 @@ pub enum FieldScope {
     /// Everything except these field paths and their descendants
     /// (`GetResetFields`, e.g. `[["spec"], ["metadata", "labels"]]`).
     Reset(&'static [&'static [&'static str]]),
+    /// Only paths matching one of these prefix matchers and their descendants
+    /// (`GetResetFieldsFilter` with `fieldpath.NewIncludeMatcherFilter`).
+    Include(&'static [&'static [PathMatcherStep]]),
 }
 
 impl FieldScope {
     fn keeps(self, pe: &PathElement) -> bool {
         let name = match pe {
             PathElement::Field(n) => n.as_str(),
-            _ => return !matches!(self, Self::Only(_)),
+            _ => return !matches!(self, Self::Only(_) | Self::Include(_)),
         };
         match self {
-            Self::All | Self::Reset(_) => true,
+            Self::All | Self::Reset(_) | Self::Include(_) => true,
             Self::Exclude(x) => !x.contains(&name),
             Self::Only(x) => x.contains(&name),
         }
@@ -131,6 +134,7 @@ impl FieldScope {
                 }
                 s.recursive_difference(&reset)
             }
+            Self::Include(prefixes) => s.filter_include(prefixes),
             _ => s.filter_top(|pe| self.keeps(pe)),
         }
     }

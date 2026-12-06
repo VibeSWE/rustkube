@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rk_mount::rustix::fs::{self, Mode, OFlags};
@@ -27,6 +28,9 @@ use crate::error::{ErrorKind, Result, err};
 pub struct CheckpointDir {
     dir: Option<OwnedFd>,
     memory: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Fault-injection switch (tests): fail every [`Self::store`] call without
+    /// modifying the underlying store.
+    fail_writes: AtomicBool,
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -46,7 +50,14 @@ impl CheckpointDir {
         Self {
             dir: None,
             memory: Mutex::new(BTreeMap::new()),
+            fail_writes: AtomicBool::new(false),
         }
+    }
+
+    /// Configures fault injection for [`Self::store`] calls (deterministic
+    /// durability testing regardless of host permissions / root UID).
+    pub fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::Release);
     }
 
     /// Opens (creating it if needed, mode `0700`) the checkpoint directory.
@@ -65,6 +76,7 @@ impl CheckpointDir {
         Ok(Self {
             dir: Some(fd),
             memory: Mutex::new(BTreeMap::new()),
+            fail_writes: AtomicBool::new(false),
         })
     }
 
@@ -113,6 +125,12 @@ impl CheckpointDir {
     /// # Errors
     /// I/O failures (the previous content is then still in place).
     pub fn store(&self, name: &str, body: &[u8]) -> Result<()> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("checkpoint {name}: injected write failure"),
+            ));
+        }
         let Some(dir) = &self.dir else {
             self.memory
                 .lock()
