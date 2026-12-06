@@ -203,6 +203,87 @@ pub(crate) fn try_acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Se
     }
 }
 
+/// Read-only variant of [`try_acquire_init_lock`] for `--dry-run`: never
+/// creates `<data-dir>/.init.lock` and opens an existing lock file read-only
+/// (`O_RDONLY | O_NOFOLLOW`), taking a non-blocking exclusive `flock` when it
+/// exists so a starting server still excludes inspection without touching disk.
+pub(crate) fn try_acquire_init_lock_readonly(
+    data_dir: &Path,
+) -> Result<Option<InitLockGuard>, ServerError> {
+    let meta = fs::symlink_metadata(data_dir)
+        .map_err(|e| err_io(format!("stat data-dir {}: {e}", data_dir.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(err_io(format!(
+            "data-dir {} must be an existing directory (not a symlink or file)",
+            data_dir.display()
+        )));
+    }
+    let lock_path = data_dir.join(".init.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(err_pki(format!(
+                "init lock path {} must be a regular file (not a symlink or directory)",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(err_io(format!(
+                "stat init lock {}: {e}",
+                lock_path.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = File::open(&lock_path)
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Some(InitLockGuard { _file: file })),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(err_storage(format!(
+                        "data-dir lock {} is held by another process; stop the server before running offline store repair",
+                        lock_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire non-blocking exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(Some(InitLockGuard { _file: file }))
+    }
+}
+
 /// Acquires `<data-dir>/.init.lock` using non-blocking `flock(LOCK_EX | LOCK_NB)`
 /// inside a cancellable async retry loop (`25ms` backoff) so `SIGINT`/`SIGTERM`
 /// cancels startup immediately even while another process holds `.init.lock`.

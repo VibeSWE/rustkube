@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::config::{
     AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode,
-    ServerConfig, StorageMode, WalSync,
+    ServerConfig, StorageMode, WalSync, WalTuning,
 };
 use crate::error::{ServerError, err_config};
 use crate::store_repair::StoreDeleteKeyConfig;
@@ -31,9 +31,10 @@ Usage:
   rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
 
 Offline Store Maintenance:
-  store delete-key --data-dir <PATH> [--dry-run] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
-                               Inspect (--dry-run) or durably delete one raw KV key while
-                               the server is stopped (refuses while the data-dir lock is held)
+  store delete-key --data-dir <PATH> [--dry-run] [--wal-segment-mib <N>] [--wal-slots <N>] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
+                               Inspect (--dry-run, read-only) or durably delete one raw KV key
+                               while the server is stopped (refuses while locked or if any
+                               expected WAL segment is missing/mismatched)
 
 Server Options:
   --single-node                Run single-node control plane + kubelet (required)
@@ -358,8 +359,7 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
     let mut data_dir: Option<PathBuf> = None;
     let mut key: Option<String> = None;
     let mut dry_run = false;
-    let mut wal_sync = WalSync::Probe;
-    let mut allow_volatile_wal = false;
+    let mut wal = WalTuning::default();
     let mut end_of_flags = false;
     let mut i = 1usize;
 
@@ -379,14 +379,14 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
                 "-V" | "--version" => return Ok(Command::Version),
                 "--dry-run" => dry_run = bool_switch(flag, inline_val)?,
                 "--wal-fdatasync" => {
-                    wal_sync = if bool_switch(flag, inline_val)? {
+                    wal.sync = if bool_switch(flag, inline_val)? {
                         WalSync::Fdatasync
                     } else {
                         WalSync::Probe
                     };
                 }
-                "--allow-volatile-wal" => allow_volatile_wal = bool_switch(flag, inline_val)?,
-                "--data-dir" => {
+                "--allow-volatile-wal" => wal.allow_volatile = bool_switch(flag, inline_val)?,
+                "--data-dir" | "--wal-segment-mib" | "--wal-slots" => {
                     let value = match inline_val {
                         Some(v) => v.to_owned(),
                         None => {
@@ -394,10 +394,23 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
                             items
                                 .get(i)
                                 .cloned()
-                                .ok_or_else(|| err_config("missing value for --data-dir"))?
+                                .ok_or_else(|| err_config(format!("missing value for {flag}")))?
                         }
                     };
-                    data_dir = Some(PathBuf::from(value));
+                    if flag == "--data-dir" {
+                        data_dir = Some(PathBuf::from(value));
+                    } else if flag == "--wal-segment-mib" {
+                        let mib: u64 = value.parse().map_err(|e| {
+                            err_config(format!("invalid --wal-segment-mib {value:?}: {e}"))
+                        })?;
+                        wal.segment_bytes = mib
+                            .checked_shl(20)
+                            .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
+                    } else {
+                        wal.slots = value.parse::<u32>().map_err(|e| {
+                            err_config(format!("invalid --wal-slots {value:?}: {e}"))
+                        })?;
+                    }
                 }
                 other => return Err(err_config(format!("unrecognized flag {other:?}"))),
             }
@@ -423,8 +436,7 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
         data_dir,
         key,
         dry_run,
-        wal_sync,
-        allow_volatile_wal,
+        wal,
     };
     cfg.validate()?;
     Ok(Command::StoreDeleteKey(Box::new(cfg)))
@@ -811,6 +823,9 @@ mod tests {
             "--data-dir",
             "/var/lib/rk",
             "--dry-run",
+            "--wal-segment-mib",
+            "4",
+            "--wal-slots=6",
             "--wal-fdatasync",
             "--allow-volatile-wal",
             "/registry/clusterroles/bad",
@@ -821,11 +836,13 @@ mod tests {
         assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/rk"));
         assert_eq!(cfg.key, "/registry/clusterroles/bad");
         assert!(cfg.dry_run);
-        assert_eq!(cfg.wal_sync, WalSync::Fdatasync);
-        assert!(cfg.allow_volatile_wal);
+        assert_eq!(cfg.wal.segment_bytes, 4 << 20);
+        assert_eq!(cfg.wal.slots, 6);
+        assert_eq!(cfg.wal.sync, WalSync::Fdatasync);
+        assert!(cfg.wal.allow_volatile);
 
-        // `--` allows keys starting with `-`, and `--dry-run=false` disables dry-run.
-        let Command::StoreDeleteKey(cfg) = parse_args([
+        // Defaults match ServerConfig / WalTuning::default() (4 slots x 64 MiB).
+        let Command::StoreDeleteKey(def) = parse_args([
             "store",
             "delete-key",
             "--data-dir=/tmp/rk",
@@ -837,8 +854,9 @@ mod tests {
         .unwrap() else {
             panic!("expected StoreDeleteKey");
         };
-        assert_eq!(cfg.key, "-weird-key");
-        assert!(!cfg.dry_run);
+        assert_eq!(def.key, "-weird-key");
+        assert!(!def.dry_run);
+        assert_eq!(def.wal, WalTuning::default());
 
         // Help variants.
         assert!(matches!(parse_args(["store"]).unwrap(), Command::Help));
@@ -847,12 +865,30 @@ mod tests {
             Command::Help
         ));
 
-        // Reject missing --data-dir, missing key, extra keys, empty key, unknown subcommand.
+        // Reject missing --data-dir, missing key, extra keys, empty key, invalid WAL geometry, unknown subcommand.
         for bad in [
             &["store", "nope"][..],
             &["store", "delete-key", "/registry/clusterroles/a"],
             &["store", "delete-key", "--data-dir", "/tmp/rk"],
             &["store", "delete-key", "--data-dir", "/tmp/rk", ""],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-slots",
+                "1",
+                "/registry/a",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-segment-mib",
+                "0",
+                "/registry/a",
+            ],
             &[
                 "store",
                 "delete-key",

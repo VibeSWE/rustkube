@@ -5223,6 +5223,16 @@ struct SpawnedSingleNode {
 
 impl SpawnedSingleNode {
     async fn start(bin: &std::path::Path, data_dir: &std::path::Path, node: &str) -> Self {
+        Self::start_with_wal(bin, data_dir, node, 4, 4).await
+    }
+
+    async fn start_with_wal(
+        bin: &std::path::Path,
+        data_dir: &std::path::Path,
+        node: &str,
+        wal_seg_mib: u64,
+        wal_slots: u32,
+    ) -> Self {
         use std::io::{BufRead as _, BufReader};
         use std::process::{Command, Stdio};
 
@@ -5235,10 +5245,11 @@ impl SpawnedSingleNode {
                 "--no-proxy",
                 "--bind-addr=127.0.0.1:0",
                 "--advertise-host=127.0.0.1",
-                "--wal-segment-mib=4",
                 "--wal-fdatasync",
                 "--allow-volatile-wal",
             ])
+            .arg(format!("--wal-segment-mib={wal_seg_mib}"))
+            .arg(format!("--wal-slots={wal_slots}"))
             .arg(format!("--node-name={node}"))
             .arg(format!("--data-dir={}", data_dir.display()))
             .stdin(Stdio::null())
@@ -5552,6 +5563,7 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
             .args([
                 "store",
                 "delete-key",
+                "--wal-segment-mib=4",
                 "--wal-fdatasync",
                 "--allow-volatile-wal",
             ])
@@ -5576,10 +5588,29 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
     boot2.stop_gracefully().await;
 
     // 5. Operator repair via offline `rustkube-server-single store delete-key`.
+    // Mismatched expected geometry (default 64 MiB on this 4 MiB store) is refused.
+    let bad_geo = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key with mismatched geometry");
+    assert!(
+        !bad_geo.status.success(),
+        "default 64 MiB geometry must be refused on a 4 MiB store"
+    );
+
     let dry = std::process::Command::new(&bin)
         .args([
             "store",
             "delete-key",
+            "--wal-segment-mib=4",
             "--wal-fdatasync",
             "--allow-volatile-wal",
             "--dry-run",
@@ -5605,6 +5636,7 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         .args([
             "store",
             "delete-key",
+            "--wal-segment-mib=4",
             "--wal-fdatasync",
             "--allow-volatile-wal",
         ])
@@ -5630,6 +5662,7 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         .args([
             "store",
             "delete-key",
+            "--wal-segment-mib=4",
             "--wal-fdatasync",
             "--allow-volatile-wal",
         ])
@@ -5718,6 +5751,366 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    boot3.stop_gracefully().await;
+}
+
+fn snapshot_tree_sha256(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, (u64, String)> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<PathBuf, (u64, String)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                walk(base, &path, out);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+                let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+                for b in digest.as_ref() {
+                    use core::fmt::Write as _;
+                    write!(hex, "{b:02x}").unwrap();
+                }
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                out.insert(rel, (meta.len(), hex));
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+/// [A2-B1 R7 P0] Removing the final WAL segment (`seg-0003.wal`) from a real
+/// 4-slot store whose history has reached slot 3 must cause `store delete-key`
+/// (both `--dry-run` and real delete) to refuse before opening or writing
+/// anything, leaving `seg-0003.wal` absent and every remaining byte untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p0_store_delete_key_refuses_missing_final_wal_segment_without_writing() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    // Open/write/close a real 4-slot 1 MiB store 4 times (seal-on-open activates
+    // slots 0, 1, 2, 3 in order) so seg-0003.wal holds active live history.
+    let seg_len = 1u64 << 20;
+    let slots = 4u32;
+    for round in 0..4u32 {
+        let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
+        wal_cfg.geometry = Geometry {
+            segment_len: seg_len,
+            slots,
+        };
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+        wal_cfg.allow_volatile = true;
+        let (store, _rep) =
+            RaftStore::open_linux(wal_cfg, &ckpt_dir, RaftConfig::default()).unwrap();
+        let key = format!("/registry/clusterroles/slot-{round}");
+        store
+            .txn(TxnRequest::put(
+                bytes::Bytes::from(key),
+                bytes::Bytes::from_static(b"\xff\xff\xff\xff\x00corrupt-slot-payload"),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // Confirm slot 3 (`seg-0003.wal`) has a valid active SegmentHeader before removing it.
+    let seg3_path = wal_dir.join("seg-0003.wal");
+    let seg3_bytes = std::fs::read(&seg3_path).unwrap();
+    assert_eq!(seg3_bytes.len() as u64, seg_len);
+    let hdr = rk_wal::frame::decode_segment_header(seg3_bytes.get(..rk_wal::frame::BLOCK).unwrap())
+        .expect("seg-0003.wal must hold an active WAL segment header");
+    assert_eq!(hdr.slot, 3);
+    assert!(
+        hdr.epoch >= 4,
+        "expected epoch >= 4 on slot 3, got {}",
+        hdr.epoch
+    );
+
+    // Remove the final segment and capture exact bytes of every remaining segment + store/.
+    std::fs::remove_file(&seg3_path).unwrap();
+    assert!(!seg3_path.exists());
+    let seg0_before = std::fs::read(wal_dir.join("seg-0000.wal")).unwrap();
+    let seg1_before = std::fs::read(wal_dir.join("seg-0001.wal")).unwrap();
+    let seg2_before = std::fs::read(wal_dir.join("seg-0002.wal")).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-segment-mib=1",
+                "--wal-slots=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg("/registry/clusterroles/slot-0")
+            .output()
+            .expect("run store delete-key with seg-0003.wal missing");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse when seg-0003.wal is missing; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("seg-0003.wal") && stderr.contains("missing"),
+            "expected missing seg-0003.wal error ({extra:?}): {stderr}"
+        );
+    }
+
+    // Nothing was created or written anywhere in `store/`; remaining segments are byte-identical.
+    assert!(
+        !seg3_path.exists(),
+        "CLI must never recreate missing seg-0003.wal"
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0000.wal")).unwrap(),
+        seg0_before
+    );
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0001.wal")).unwrap(),
+        seg1_before
+    );
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0002.wal")).unwrap(),
+        seg2_before
+    );
+}
+
+/// [A2-B1 R7 P1] Repeated `--dry-run` invocations (`N = 8` on a 4-slot ring,
+/// enough to wrap the ring twice under the old writable path) must leave every
+/// byte of `store/` unchanged (verified by recursive SHA-256) and keep watches
+/// from an old revision working (`200`, not `410 Gone`) after reboot. A single
+/// real delete appends only the minimum 2 entries (`Noop` + `Delete`) with zero
+/// forced checkpoints and preserves the old watch revision as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn r7_p1_store_delete_key_dry_run_is_readonly_and_preserves_old_watch_revision() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let kubeconfig_path = data_dir.join("admin.kubeconfig");
+    let target_key = "/registry/clusterroles/dryrun-target";
+
+    // Boot 1: create cm-old (capture rv_old), cm-later, and target ClusterRole, then stop.
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(&kubeconfig_path).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-old","namespace":"default"},"data":{"k":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-old: {body}");
+    let rv_old =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("cm-old resourceVersion")
+            .to_owned();
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-later","namespace":"default"},"data":{"k":"v2"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-later: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"dryrun-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create dryrun-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Snapshot exact recursive SHA-256 of `store/` before N = 8 dry-runs (2x the 4-slot ring).
+    let hashes_before = snapshot_tree_sha256(&store_dir);
+    assert_eq!(
+        hashes_before.len(),
+        4,
+        "expected exactly 4 WAL segments and 0 checkpoints initially: {hashes_before:?}"
+    );
+
+    for run in 0..8usize {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-segment-mib=1",
+                "--wal-slots=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--dry-run",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .arg(target_key)
+            .output()
+            .expect("run store delete-key --dry-run");
+        assert!(
+            out.status.success(),
+            "dry-run #{run} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("dry-run:")
+                && stdout.contains(target_key)
+                && stdout.contains("value_bytes="),
+            "dry-run #{run} unexpected output: {stdout}"
+        );
+    }
+
+    let hashes_after = snapshot_tree_sha256(&store_dir);
+    assert_eq!(
+        hashes_after, hashes_before,
+        "8 dry-runs must leave every byte of store/ bit-for-bit identical"
+    );
+
+    // Boot 2: watch from `rv_old` must still succeed (HTTP 200, not 410 Gone) and deliver cm-later.
+    let boot2 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot2.banner.contains("ready in"), "{}", boot2.banner);
+    let watch_path = format!(
+        "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv_old}&timeoutSeconds=1"
+    );
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after 8 dry-runs failed: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must deliver cm-later without 410 Gone: {body}"
+    );
+    boot2.stop_gracefully().await;
+
+    // Real delete appends only term-start Noop + 1 Delete (delta == 2) and writes 0 checkpoints.
+    let geo = Geometry {
+        segment_len: 1 << 20,
+        slots: 4,
+    };
+    let idx_before_del =
+        rustkube_server_single::store_repair::read_only_durable_index(data_dir, geo).unwrap();
+    let ckpts_before: Vec<_> = std::fs::read_dir(store_dir.join("checkpoints"))
+        .unwrap()
+        .collect();
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(target_key)
+        .output()
+        .expect("run real store delete-key");
+    assert!(
+        del.status.success(),
+        "real store delete-key failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let idx_after_del =
+        rustkube_server_single::store_repair::read_only_durable_index(data_dir, geo).unwrap();
+    assert_eq!(
+        idx_after_del,
+        idx_before_del + 2,
+        "single real delete must append only term-start Noop + 1 Delete"
+    );
+    let ckpts_after: Vec<_> = std::fs::read_dir(store_dir.join("checkpoints"))
+        .unwrap()
+        .collect();
+    assert_eq!(
+        ckpts_after.len(),
+        ckpts_before.len(),
+        "single real delete with a free WAL slot must not force a checkpoint"
+    );
+
+    // Boot 3: target ClusterRole is gone (404), and watch from `rv_old` STILL works (200).
+    let boot3 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot3.banner.contains("ready in"), "{}", boot3.banner);
+    let (code, body) = raw_https_get(
+        boot3.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/dryrun-target",
+        &kc.ca_cert_pem,
+        admin_creds,
+    )
+    .await;
+    assert_eq!(code, 404, "deleted ClusterRole must be 404: {body}");
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after real delete failed: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must survive real delete without 410 Gone: {body}"
+    );
     boot3.stop_gracefully().await;
 }
 
