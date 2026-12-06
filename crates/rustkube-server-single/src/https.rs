@@ -25,12 +25,12 @@ use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use http::{Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::{BodyExt, Limited};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apiserver::node_proxy::ProxyRoute;
-use rk_apiserver::rest::{WatchResponse, error_response};
+use rk_apiserver::rest::{WatchResponse, error_response, error_response_pretty};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
     ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
@@ -566,40 +566,91 @@ fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     resp
 }
 
+/// Bytes upstream's `net/http` server still reads from an unconsumed request
+/// body after the handler answered, so the client sees the response
+/// (`maxPostHandlerReadBytes` in Go's `net/http/server.go`).
+const POST_HANDLER_DRAIN_BYTES: usize = 256 << 10;
+
+/// The most an oversized body is ever read (and discarded) for: upstream
+/// `limitedReadBody` reads `limit + 1` bytes
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:372-389`),
+/// then the post-handler drain.
+const OVERSIZED_DRAIN_BUDGET: usize = MAX_BODY_BYTES + 1 + POST_HANDLER_DRAIN_BYTES;
+
+/// Wall-clock bound on discarding an oversized body.
+const OVERSIZED_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads at most [`MAX_BODY_BYTES`]; a larger body is a `413` like upstream.
+/// An HTTP/1.1 client that streams its body without `Expect: 100-continue`
+/// only reads the answer once it finished sending, so an oversized body is
+/// discarded (never buffered) up to [`OVERSIZED_DRAIN_BUDGET`] bytes /
+/// [`OVERSIZED_DRAIN_TIMEOUT`] before answering; beyond that the connection
+/// closes after the `413` exactly as upstream's does. A client that sent
+/// `Expect: 100-continue` with an oversized `Content-Length` is answered at
+/// once and never asked for the body.
 async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
+    let expects_continue = req
+        .headers()
+        .get(http::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let mut body = req.into_body();
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
+        if !expects_continue {
+            drain_body(&mut body, OVERSIZED_DRAIN_BUDGET).await;
+        }
         return Err(too_large());
     }
-    match Limited::new(req.into_body(), MAX_BODY_BYTES)
-        .collect()
-        .await
-    {
-        Ok(c) => Ok(c.to_bytes()),
-        Err(e)
-            if e.downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some() =>
-        {
-            Err(too_large())
+    let mut buf: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0));
+    while let Some(frame) = body.frame().await {
+        let frame =
+            frame.map_err(|e| ApiError::bad_request(format!("error reading request body: {e}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let read = buf.len().saturating_add(data.len());
+        if read > MAX_BODY_BYTES {
+            drop(buf);
+            drain_body(&mut body, OVERSIZED_DRAIN_BUDGET.saturating_sub(read)).await;
+            return Err(too_large());
         }
-        Err(e) => Err(ApiError::bad_request(format!(
-            "error reading request body: {e}"
-        ))),
+        buf.extend_from_slice(&data);
     }
+    Ok(Bytes::from(buf))
 }
 
+/// Discards up to `budget` body bytes (bounded in time too) without
+/// buffering them.
+#[cold]
+#[inline(never)]
+async fn drain_body(body: &mut Incoming, budget: usize) {
+    let drain = async {
+        let mut left = budget;
+        while left > 0 {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    let n = frame.data_ref().map_or(0, Bytes::len);
+                    left = left.saturating_sub(n);
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    drop(tokio::time::timeout(OVERSIZED_DRAIN_TIMEOUT, drain).await);
+}
+
+/// `errors.NewRequestEntityTooLargeError(fmt.Sprintf("limit is %d", limit))`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:384-387`).
 #[cold]
 #[inline(never)]
 fn too_large() -> ApiError {
-    ApiError::from_status(rk_api_meta::Status::failure(
-        413,
-        "RequestEntityTooLarge",
-        "the server has received a request that is too large",
-    ))
+    ApiError::from_status(rk_api_meta::Status::request_entity_too_large(&format!(
+        "limit is {MAX_BODY_BYTES}"
+    )))
 }
 
 fn is_health_path(path: &str) -> bool {
@@ -620,6 +671,17 @@ struct HandleOutcome {
     identity: Option<Identity>,
     status_code: u16,
     reason: String,
+}
+
+/// A non-resource `403`: `errors.NewForbidden(GroupResource{}, "", ..)`
+/// always carries `details: {}` (`responsewriters.Forbidden`,
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/responsewriters/errors.go:38-57`).
+#[cold]
+#[inline(never)]
+fn path_forbidden(msg: &str) -> rk_api_meta::Status {
+    let mut status = rk_api_meta::Status::failure(403, "Forbidden", msg);
+    status.details = Some(Box::default());
+    status
 }
 
 fn authorize_non_resource(
@@ -658,7 +720,7 @@ fn authorize_non_resource(
         };
         let resp = full(error_response(
             accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
+            &ApiError::from_status(path_forbidden(&msg)),
         ));
         return Some(Box::new((resp, 403, msg)));
     }
@@ -758,6 +820,16 @@ where
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
     let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    // EK14: errors answered before `handle` are pretty-printed on the same
+    // `isPrettyPrint` negotiation as every other response.
+    let pretty = rk_wire::url::pretty_print(
+        target
+            .split_once('#')
+            .map_or(target, |(t, _)| t)
+            .split_once('?')
+            .map_or("", |(_, q)| q),
+        &user_agent,
+    );
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
@@ -794,7 +866,7 @@ where
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response_pretty(&accept, &e, pretty)),
                     identity: Some(caller),
                     status_code: code,
                     reason,
@@ -813,7 +885,7 @@ where
                         let code = e.code();
                         let reason = e.status().message.clone();
                         return HandleOutcome {
-                            response: full(error_response(&accept, &e)),
+                            response: full(error_response_pretty(&accept, &e, pretty)),
                             identity: Some(caller),
                             status_code: code,
                             reason,
@@ -826,7 +898,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response_pretty(&accept, &e, pretty)),
                 identity: None,
                 status_code: code,
                 reason,
@@ -852,7 +924,7 @@ where
         let code = err.code();
         let reason = err.status().message.clone();
         return HandleOutcome {
-            response: full(error_response(&accept, &err)),
+            response: full(error_response_pretty(&accept, &err, pretty)),
             identity: Some(identity),
             status_code: code,
             reason,
@@ -923,7 +995,7 @@ where
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response_pretty(&accept, &e, pretty)),
                     identity: Some(identity),
                     status_code: code,
                     reason,
@@ -934,7 +1006,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response_pretty(&accept, &e, pretty)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -977,7 +1049,7 @@ where
             let code = err.code();
             let reason = err.status().message.clone();
             HandleOutcome {
-                response: full(error_response(&accept, &err)),
+                response: full(error_response_pretty(&accept, &err, pretty)),
                 identity: Some(identity),
                 status_code: code,
                 reason,

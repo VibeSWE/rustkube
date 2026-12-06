@@ -264,13 +264,20 @@ pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negot
 /// Encodes `err` as a `Status` response honoring `Accept` (JSON fallback).
 #[must_use]
 pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
+    error_response_pretty(accept, err, false)
+}
+
+/// [`error_response`], pretty-printed when `pretty` (upstream
+/// `responsewriters.ErrorNegotiated` negotiates errors like objects,
+/// including `isPrettyPrint`: [`rk_wire::url::pretty_print`]).
+pub fn error_response_pretty(accept: &str, err: &ApiError, pretty: bool) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
     let (format, ct) = if matches!(n.format, WireFormat::Protobuf | WireFormat::Json) {
         (n.format, n.content_type())
     } else {
         (WireFormat::Json, "application/json")
     };
-    let body = encode_msg(err.status(), format, false).unwrap_or_default();
+    let body = encode_msg(err.status(), format, pretty || n.pretty()).unwrap_or_default();
     RestResponse {
         code: err.code(),
         content_type: ct,
@@ -279,6 +286,34 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
         headers: vec![("Cache-Control", "no-cache, private".to_owned())],
         ..RestResponse::default()
     }
+}
+
+/// Whether an unroutable path ([`rk_wire::WireErrorKind::UnroutablePath`])
+/// misses every go-restful root, i.e. its first segment is empty, `.` or
+/// `..`: upstream's director hands it to the non-go-restful mux, whose
+/// `NotFound` handler answers plain text
+/// (`staging/src/k8s.io/apiserver/pkg/server/handler.go:146-160`,
+/// `staging/src/k8s.io/apiserver/pkg/server/mux/pathrecorder.go`).
+fn outside_api_roots(target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    let first = path
+        .strip_prefix('/')
+        .map_or("", |rest| rest.split('/').next().unwrap_or(""));
+    let decoded = first.to_ascii_lowercase().replace("%2e", ".");
+    decoded.is_empty() || decoded == "." || decoded == ".."
+}
+
+/// Go `http.NotFound`: `404 page not found` as `text/plain`.
+#[cold]
+#[inline(never)]
+fn page_not_found() -> RestReply {
+    RestReply::Response(RestResponse {
+        code: 404,
+        content_type: "text/plain; charset=utf-8",
+        body: b"404 page not found\n".to_vec(),
+        headers: vec![("X-Content-Type-Options", "nosniff".to_owned())],
+        ..RestResponse::default()
+    })
 }
 
 pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
@@ -366,7 +401,8 @@ fn decode_object<K: ApiKind>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(K, Vec<String>)> {
-    let (mut obj, w) = decode_body::<K>(req, q)?;
+    let (mut obj, w) =
+        decode_body::<K>(req, q).map_err(|e| transform_decode_error(K::DEF, req, e))?;
     obj.apply_defaults();
     mark_managed_fields_reset(&mut obj, req.body);
     Ok((obj, w))
@@ -384,20 +420,121 @@ fn mark_managed_fields_reset<K: ApiKind>(obj: &mut K, json: &[u8]) {
 }
 
 fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
-    if !tm.api_version.is_empty() && tm.api_version != def.api_version() {
-        return Err(ApiError::bad_request(format!(
-            "the API version in the data ({}) does not match the expected API version ({})",
-            tm.api_version,
-            def.api_version()
-        )));
+    let api_version = if tm.api_version.is_empty() {
+        def.api_version()
+    } else {
+        tm.api_version.as_str()
+    };
+    let kind = if tm.kind.is_empty() {
+        def.kind
+    } else {
+        tm.kind.as_str()
+    };
+    if api_version == def.api_version() && kind == def.kind {
+        return Ok(());
     }
-    if !tm.kind.is_empty() && tm.kind != def.kind {
-        return Err(ApiError::bad_request(format!(
-            "the kind in the data ({}) does not match the expected kind ({})",
-            tm.kind, def.kind
-        )));
+    Err(type_meta_mismatch(api_version, kind, def))
+}
+
+/// The `400` upstream answers when a create / update body names another
+/// `apiVersion` / `kind` (`transformDecodeError`,
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:243-256`): a
+/// kind the scheme knows in that version fails conversion to the endpoint's
+/// internal type, anything else is not registered in the legacy scheme
+/// (`staging/src/k8s.io/apimachinery/pkg/runtime/{converter,scheme,error}.go`).
+#[cold]
+#[inline(never)]
+fn type_meta_mismatch(api_version: &str, kind: &str, def: &ResourceDef) -> ApiError {
+    let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+    let inner = if registry::in_group_version(group, version).any(|d| d.kind == kind) {
+        // The internal package of the endpoint's type (`core.Pod`,
+        // `apps.Deployment`, `rbac.Role`; `events.k8s.io` stores `core.Event`).
+        let internal = match def.group {
+            "" | "events.k8s.io" => "core",
+            g => g.split('.').next().unwrap_or(g),
+        };
+        format!(
+            "converting ({version}.{kind}) to ({internal}.{}): unknown conversion",
+            def.kind
+        )
+    } else {
+        format!(
+            "no kind {kind:?} is registered for version {api_version:?} in scheme \"pkg/api/legacyscheme/scheme.go:30\""
+        )
+    };
+    ApiError::bad_request(format!(
+        "{kind} in version {version:?} cannot be handled as a {}: {inner}",
+        def.kind
+    ))
+}
+
+/// Upstream `transformDecodeError`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:243-256`) for
+/// a create / update body that failed to decode (`400` only): with a
+/// readable `apiVersion` / `kind` (defaulted from the endpoint) the message is
+/// `<Kind> in version "<v>" cannot be handled as a <Kind>: <err>`; a JSON body
+/// whose type cannot be read is `the object provided is unrecognized (must be
+/// of type <Kind>): couldn't get version/kind; json parse error: <err>
+/// (<first 30 bytes>)` (`summarizeData`).
+#[cold]
+#[inline(never)]
+fn transform_decode_error(def: &ResourceDef, req: &RestRequest<'_>, e: ApiError) -> ApiError {
+    if e.code() != 400 {
+        return e;
     }
-    Ok(())
+    let json = req.body.is_empty()
+        || rk_wire::negotiate_input(req.content_type, SERVED).is_ok_and(|f| f == WireFormat::Json);
+    if !json {
+        return e;
+    }
+    let peek_opts = DecodeOptions::with_validation(rk_wire::FieldValidation::Ignore);
+    let mut ignored = Vec::new();
+    let peek = if req.body.is_empty() {
+        None
+    } else {
+        rk_wire::decode_json::<TypeMeta>(req.body, &peek_opts, &mut ignored).ok()
+    };
+    let Some(tm) = peek else {
+        let inner = if req.body.is_empty() {
+            "unexpected end of JSON input"
+        } else {
+            e.message()
+        };
+        return ApiError::bad_request(format!(
+            "the object provided is unrecognized (must be of type {}): couldn't get version/kind; json parse error: {inner} ({})",
+            def.kind,
+            summarize_data(req.body, 30)
+        ));
+    };
+    let kind = if tm.kind.is_empty() {
+        def.kind
+    } else {
+        tm.kind.as_str()
+    };
+    let api_version = if tm.api_version.is_empty() {
+        def.api_version()
+    } else {
+        tm.api_version.as_str()
+    };
+    let version = api_version.split_once('/').map_or(api_version, |(_, v)| v);
+    ApiError::bad_request(format!(
+        "{kind} in version {version:?} cannot be handled as a {}: {}",
+        def.kind,
+        e.message()
+    ))
+}
+
+/// Upstream `summarizeData` (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:258-269`).
+fn summarize_data(data: &[u8], max_len: usize) -> String {
+    match data {
+        [] => "<empty>".to_owned(),
+        [0, ..] => format!("<binary> len {}", data.len()),
+        _ if data.len() > max_len => format!(
+            "{} ...",
+            String::from_utf8_lossy(data.get(..max_len).unwrap_or(data))
+        ),
+        _ => String::from_utf8_lossy(data).into_owned(),
+    }
 }
 
 /// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", submitted, detail)})`
@@ -675,14 +812,14 @@ pub(crate) fn delete_options(
             ));
         }
     }
-    for d in &o.dry_run {
-        if d != "All" {
-            errs.push(FieldError::not_supported(
-                &FieldPath::new("dryRun"),
-                d,
-                &["All"],
-            ));
-        }
+    // `ValidateDryRun`: one `NotSupported` on the whole `[]string`
+    // (`staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/validation/validation.go:236-242`).
+    if o.dry_run.iter().any(|d| d != "All") {
+        errs.push(FieldError::not_supported(
+            &FieldPath::new("dryRun"),
+            rk_api_meta::validation::BadValue::string_list(Some(o.dry_run.as_slice())),
+            &["All"],
+        ));
     }
     if !errs.is_empty() {
         return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
@@ -1199,6 +1336,14 @@ where
                 scratch.reset();
                 match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
                     Ok(info) => info,
+                    // EK15: an unroutable path is authorized as the raw
+                    // non-resource path it is, then `handle` answers the
+                    // upstream 404 without reading the body.
+                    Err(pe) if pe.kind() == rk_wire::WireErrorKind::UnroutablePath => {
+                        let verb = rk_wire::Verb::for_non_resource(method);
+                        check(&*self.authz, &non_resource_attrs(identity, verb, raw_path))?;
+                        return Ok(PreBodyDecision::SkipBody);
+                    }
                     Err(_) => return Err(ApiError::wire(&e)),
                 }
             }
@@ -1246,32 +1391,43 @@ where
         pre_authorized: bool,
     ) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res =
-            match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
-                Ok(info) => {
-                    if let Some(st) = &self.crds {
-                        // Two atomic loads on the hot path; the (boxed) reload
-                        // only runs until the first load succeeded or after a
-                        // failed reconcile — and a `dryRun` request only loads
-                        // (it never runs the writing controllers).
-                        if st.needs_reconcile() {
-                            let dry_run = request_dry_run(&info, req);
-                            Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-                        }
-                    }
-                    if self.hooks.active() {
-                        let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                            self.dispatch(&info, raw_method, req, pre_authorized),
-                        ))
-                        .await;
-                        with_warnings(r, warnings)
-                    } else {
-                        self.dispatch(&info, raw_method, req, pre_authorized).await
+        let target = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let raw_query = target.split_once('?').map_or("", |(_, q)| q);
+        let pretty = rk_wire::url::pretty_print(raw_query, req.user_agent);
+        let res = match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
+            Ok(info) => {
+                let mut info = info;
+                info.query.set_pretty(pretty);
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed) reload
+                    // only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` request only loads
+                    // (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = request_dry_run(&info, req);
+                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
-                Err(e) => Err(ApiError::wire(&e)),
-            };
-        let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
+                if self.hooks.active() {
+                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
+                        self.dispatch(&info, raw_method, req, pre_authorized),
+                    ))
+                    .await;
+                    with_warnings(r, warnings)
+                } else {
+                    self.dispatch(&info, raw_method, req, pre_authorized).await
+                }
+            }
+            Err(e)
+                if e.kind() == rk_wire::WireErrorKind::UnroutablePath
+                    && outside_api_roots(req.target) =>
+            {
+                Ok(page_not_found())
+            }
+            Err(e) => Err(ApiError::wire(&e)),
+        };
+        let mut reply = res
+            .unwrap_or_else(|e| RestReply::Response(error_response_pretty(req.accept, &e, pretty)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
                 maybe_gzip_response(resp, req.accept_encoding, req.accept);
@@ -1406,15 +1562,11 @@ where
         self.authorize_path(info, raw_method, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
-                if let Some(r) = read_only(info, req) {
-                    return Ok(r);
-                }
+                read_only(info, req)?;
                 return Ok(text(200, discovery::version_json(), "application/json"));
             }
             NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
-                if let Some(r) = read_only(info, req) {
-                    return Ok(r);
-                }
+                read_only(info, req)?;
                 let oidc_served = self
                     .token_issuer
                     .as_deref()
@@ -1509,9 +1661,7 @@ where
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         self.authorize_path(info, raw_method, req)?;
-        if let Some(r) = read_only(info, req) {
-            return Ok(r);
-        }
+        read_only(info, req)?;
         let snap = self.catalog.snapshot();
         let root = match (info.api_prefix, info.api_group, info.api_version) {
             ("api", _, "") => Some(Root::Api),
@@ -1639,6 +1789,7 @@ where
                 label_selector: &label_selector,
             },
         )?;
+        head_not_routed(req, info)?;
         // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
         // `gzip` acceptable) before running any resource handler so mutating
         // requests (POST/PUT/PATCH/DELETE/DELETE-collection) never commit
@@ -2428,19 +2579,64 @@ fn maybe_gzip_response(resp: &mut RestResponse, accept_encoding: &str, accept: &
     }
 }
 
-/// `405 Method Not Allowed` (`Allow: GET, HEAD`) for the read-only
-/// discovery, `/version` and OpenAPI documents, decided **after**
-/// authorization so an unauthorized caller still gets `403`.
-fn read_only(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> Option<RestReply> {
-    if matches!(req.method, Method::Get | Method::Head) {
-        return None;
+/// `405 MethodNotAllowed` for writes on the read-only discovery, `/version`
+/// and OpenAPI documents, decided **after** authorization so an
+/// unauthorized caller still gets `403`. The status is go-restful's generic
+/// route `405` (`details: {}`, no `Allow` header,
+/// `staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`), and `HEAD`
+/// is one more unrouted method on the GET-only go-restful routes `/api`,
+/// `/api/<v>`, `/apis/<g>/<v>` and `/version`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/discovery/{legacy,version}.go`,
+/// `staging/src/k8s.io/apiserver/pkg/server/routes/version.go`); `/apis`,
+/// `/apis/<g>` and OpenAPI live on the non-go-restful mux, which serves
+/// `HEAD`.
+/// Authorization attributes of a non-resource request.
+fn non_resource_attrs<'a>(
+    identity: &'a Identity,
+    verb: rk_wire::Verb,
+    path: &'a str,
+) -> AuthzAttributes<'a> {
+    AuthzAttributes {
+        identity,
+        verb: verb.as_str(),
+        resource_request: false,
+        api_group: "",
+        api_version: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path,
+        field_selector: "",
+        label_selector: "",
     }
-    let mut r = error_response(
-        req.accept,
-        &ApiError::method_not_supported(crate::error::gr("", ""), info.verb.as_str()),
-    );
-    r.headers.push(("Allow", "GET, HEAD".to_owned()));
-    Some(RestReply::Response(r))
+}
+
+fn read_only(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<()> {
+    match req.method {
+        Method::Get => Ok(()),
+        Method::Head if !go_restful_get_only(info) => Ok(()),
+        _ => Err(ApiError::method_not_allowed()),
+    }
+}
+
+fn go_restful_get_only(info: &RequestInfo<'_>) -> bool {
+    match info.kind {
+        RequestKind::Discovery => info.api_prefix == "api" || !info.api_version.is_empty(),
+        _ => info.non_resource == NonResourcePath::Version,
+    }
+}
+
+/// `HEAD` on a resource path is authorized as `get` (`RequestInfoFactory`)
+/// but no go-restful route serves it: only the connect `proxy`
+/// subresources register `HEAD` (`proxyMethods` in
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go`), so everything
+/// else is the generic route `405`.
+pub(crate) fn head_not_routed(req: &RestRequest<'_>, info: &RequestInfo<'_>) -> ApiResult<()> {
+    if req.method == Method::Head && info.subresource != "proxy" {
+        return Err(ApiError::method_not_allowed());
+    }
+    Ok(())
 }
 
 /// Parses a non-empty decimal `u64` resourceVersion (upstream

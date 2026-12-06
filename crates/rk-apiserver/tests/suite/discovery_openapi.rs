@@ -1447,7 +1447,7 @@ fn http_head_and_304_framing_over_h1_and_h2() {
         for h2 in [false, true] {
             for (path, accept) in [
                 ("/apis", AGGREGATED_JSON),
-                ("/api/v1", "application/json"),
+                ("/apis/apps", "application/json"),
                 ("/openapi/v2", "application/json"),
                 ("/openapi/v3/apis/apps/v1", "application/json"),
             ] {
@@ -1905,8 +1905,12 @@ fn installs_after_bundle_load_refresh_openapi() {
 
 const MIME_V2_PB: &str = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
 
-/// P2-4: authorized non-GET/HEAD calls on discovery and OpenAPI documents
-/// are `405` with `Allow: GET, HEAD`; unauthorized ones stay `403`.
+/// P2-4 / EK8 / EK10: authorized writes on discovery and OpenAPI documents
+/// are go-restful's generic `405` (`details: {}`, no `Allow` header);
+/// unauthorized ones stay `403`. `HEAD` is served only where upstream's
+/// non-go-restful mux serves it (`/apis`, `/apis/<g>`, OpenAPI); the
+/// GET-only go-restful routes (`/api`, `/api/<v>`, `/apis/<g>/<v>`) answer
+/// `405`.
 #[test]
 fn discovery_and_openapi_reject_writes_after_authorization() {
     let api = api().with_authorizer(BootstrapRbac::new());
@@ -1926,16 +1930,19 @@ fn discovery_and_openapi_reject_writes_after_authorization() {
             assert_eq!(r.code, 403, "{method:?} {target}");
             let r = call(&api, &admin(), method, target, "application/json");
             assert_eq!(r.code, 405, "{method:?} {target}");
+            assert_eq!(header(&r, "Allow"), None, "{method:?} {target}");
+            let b = body_json(&r);
+            assert_eq!(b["reason"], "MethodNotAllowed");
             assert_eq!(
-                header(&r, "Allow"),
-                Some("GET, HEAD"),
-                "{method:?} {target}"
+                b["message"],
+                "the server does not allow this method on the requested resource"
             );
-            assert_eq!(body_json(&r)["reason"], "MethodNotAllowed");
+            assert_eq!(b["details"], serde_json::json!({}));
         }
+        let get_only = matches!(target, "/api" | "/api/v1" | "/apis/apps/v1");
         assert_eq!(
             call(&api, &admin(), Method::Head, target, "").code,
-            200,
+            if get_only { 405 } else { 200 },
             "HEAD {target}"
         );
     }
@@ -2306,13 +2313,14 @@ fn version_rejects_writes_after_authorization() {
         );
         let r = call(&api, &admin(), method, "/version", "application/json");
         assert_eq!(r.code, 405, "{method:?}");
-        assert_eq!(header(&r, "Allow"), Some("GET, HEAD"));
+        assert_eq!(header(&r, "Allow"), None);
         assert_eq!(body_json(&r)["reason"], "MethodNotAllowed");
     }
     // Reads stay public (`system:public-info-viewer` grants `get`).
     assert_eq!(call(&api, &anon, Method::Get, "/version", "").code, 200);
     assert_eq!(call(&api, &admin(), Method::Get, "/version", "").code, 200);
-    assert_eq!(call(&api, &admin(), Method::Head, "/version", "").code, 200);
+    // EK8: `/version` is a GET-only go-restful route upstream.
+    assert_eq!(call(&api, &admin(), Method::Head, "/version", "").code, 405);
 }
 
 /// R2 P2-8: nested `x-kubernetes-embedded-resource` objects get
@@ -2616,7 +2624,8 @@ fn http_head_watch_streams_nothing() {
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{path} h2={h2}: HEAD watch kept streaming"));
-                assert_eq!(c, 200, "{path} h2={h2}");
+                // EK8: no go-restful route serves `HEAD` on a resource.
+                assert_eq!(c, 405, "{path} h2={h2}");
                 assert!(b.is_empty(), "{path} h2={h2}: {} bytes", b.len());
                 assert_eq!(h["content-type"], "application/json", "{path} h2={h2}");
             }

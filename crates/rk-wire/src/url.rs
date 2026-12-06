@@ -6,12 +6,14 @@
 //! Everything borrows from the request target or from a reusable
 //! [`UrlScratch`]: parsing a warmed request performs zero heap allocations.
 //!
-//! Safety rules applied before any routing (all answer `400 BadRequest`):
+//! Safety rules applied before any routing (nothing below is ever routed):
 //! * the path must be origin-form (`/...`); a single trailing `/` is ignored;
 //! * empty segments (`//`), `.` and `..` segments (also when percent-encoded)
-//!   are rejected;
-//! * encoded `/` (`%2F`), `\` (`%5C`) and NUL (`%00`), malformed `%` escapes,
-//!   raw `\`, NUL / control bytes and non-UTF-8 results are rejected.
+//!   and encoded `/` (`%2F`), `\` (`%5C`) and NUL (`%00`) are rejected as
+//!   [`WireErrorKind::UnroutablePath`] (`404 NotFound`, as upstream answers a
+//!   path no route matches);
+//! * malformed `%` escapes, raw `\`, NUL / control bytes and non-UTF-8
+//!   results are rejected with `400 BadRequest`.
 //!
 //! Query parameters are converted **per routed verb**, like the upstream
 //! handlers that each decode only their own options struct: `get` decodes
@@ -25,7 +27,10 @@
 
 use std::borrow::Cow;
 
-use crate::error::{WireError, WireErrorKind, err, err_value};
+use rk_api_meta::GroupResource;
+use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldPath};
+
+use crate::error::{WireError, WireErrorKind, err, err_status, err_value};
 
 /// Maximum number of leading path segments routing looks at.
 const MAX_SEGS: usize = 12;
@@ -391,10 +396,21 @@ impl QueryOptions<'_> {
         self.flag(F_BOOKMARKS)
     }
 
-    /// `pretty`.
+    /// `pretty`: the first `pretty` value parsed with Go `strconv.ParseBool`
+    /// (anything unparsable is `false`). The request handler replaces it with
+    /// [`pretty_print`], which also applies the `User-Agent` default.
     #[must_use]
     pub const fn pretty(&self) -> bool {
         self.flag(F_PRETTY)
+    }
+
+    /// Overrides [`QueryOptions::pretty`] (see [`pretty_print`]).
+    pub fn set_pretty(&mut self, on: bool) {
+        if on {
+            self.flags |= F_PRETTY;
+        } else {
+            self.flags &= !F_PRETTY;
+        }
     }
 
     /// `dryRun=All`.
@@ -653,7 +669,7 @@ fn decode_path_inner<'a>(
     let path = if raw.contains('%') {
         if has_forbidden_escape(raw.as_bytes()) {
             return Err(err_value(
-                WireErrorKind::BadPath,
+                WireErrorKind::UnroutablePath,
                 "path contains an encoded '/', '\\' or NUL",
                 raw,
             ));
@@ -703,7 +719,7 @@ fn validate_path(path: &str, allow_dots: bool) -> Result<(), WireError> {
     };
     if invalid_seg {
         return Err(err_value(
-            WireErrorKind::BadPath,
+            WireErrorKind::UnroutablePath,
             "path contains an empty, '.' or '..' segment",
             path,
         ));
@@ -948,6 +964,9 @@ const PARAMS: [&str; 20] = [
 ];
 const P_WATCH: usize = 0;
 const P_RESOURCE_VERSION: usize = 1;
+const P_RESOURCE_VERSION_MATCH: usize = 2;
+const P_SEND_INITIAL_EVENTS: usize = 4;
+const P_CONTINUE: usize = 7;
 const P_FIELD_SELECTOR: usize = 9;
 const P_PRETTY: usize = 10;
 const P_DRY_RUN: usize = 11;
@@ -982,18 +1001,34 @@ const SCOPE_PATCH: u32 = SCOPE_WRITE | bit(P_FORCE);
 const SCOPE_DELETE: u32 =
     SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_GRACE_PERIOD) | bit(P_PROPAGATION) | bit(P_ORPHAN);
 
-/// The parameters the handler routed for `(kind, verb)` decodes.
+/// High bits of a scope mask naming the options struct the routed handler
+/// validates (its `<Kind>Options.meta.k8s.io` 422 envelope); `0` = derive it
+/// from the offending parameter ([`parse_query`]).
+const OPT_SHIFT: u32 = 27;
+const OPT_LIST: u32 = 1 << OPT_SHIFT;
+const OPT_WATCH: u32 = 2 << OPT_SHIFT;
+const OPT_CREATE: u32 = 3 << OPT_SHIFT;
+const OPT_UPDATE: u32 = 4 << OPT_SHIFT;
+const OPT_PATCH: u32 = 5 << OPT_SHIFT;
+const OPT_DELETE: u32 = 6 << OPT_SHIFT;
+const OPT_DELETE_COLLECTION: u32 = 7 << OPT_SHIFT;
+const _: () = assert!(PARAMS.len() < OPT_SHIFT as usize);
+
+/// The parameters the handler routed for `(kind, verb)` decodes (plus the
+/// `OPT_*` tag of the options struct it validates).
 const fn scope_for(kind: RequestKind, verb: Verb) -> u32 {
     if !matches!(kind, RequestKind::Resource) {
         return SCOPE_COMMON;
     }
     match verb {
         Verb::Get => SCOPE_GET,
-        Verb::List | Verb::Watch => SCOPE_LIST,
-        Verb::Create | Verb::Update => SCOPE_WRITE,
-        Verb::Patch => SCOPE_PATCH,
-        Verb::Delete => SCOPE_DELETE,
-        Verb::DeleteCollection => SCOPE_DELETE | SCOPE_LIST,
+        Verb::List => SCOPE_LIST | OPT_LIST,
+        Verb::Watch => SCOPE_LIST | OPT_WATCH,
+        Verb::Create => SCOPE_WRITE | OPT_CREATE,
+        Verb::Update => SCOPE_WRITE | OPT_UPDATE,
+        Verb::Patch => SCOPE_PATCH | OPT_PATCH,
+        Verb::Delete => SCOPE_DELETE | OPT_DELETE,
+        Verb::DeleteCollection => SCOPE_DELETE | SCOPE_LIST | OPT_DELETE_COLLECTION,
         Verb::Proxy | Verb::Head | Verb::Post | Verb::Put | Verb::Options | Verb::Unknown => {
             SCOPE_COMMON
         }
@@ -1021,6 +1056,8 @@ struct RawQuery<'a> {
     slots: [Loc<'a>; PARAMS.len()],
     decoded: &'a [u8],
     dry_run: DryRun<'a>,
+    /// The raw query (re-scanned only to report every `dryRun` value).
+    raw: &'a str,
 }
 
 /// Decodes a short query key into `tmp`; `None` if it is malformed or
@@ -1096,6 +1133,7 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
         slots,
         decoded,
         dry_run,
+        raw,
     }
 }
 
@@ -1128,19 +1166,18 @@ impl<'a> RawQuery<'a> {
         q
     }
 
-    /// Converts the parameters selected by `scope` (a `bit(P_*)` mask).
+    /// Converts the parameters selected by `scope` (a `bit(P_*)` mask plus
+    /// an `OPT_*` tag), then validates them like upstream: conversion
+    /// failures (`400`) win, and every unsupported value is reported in one
+    /// `422` options envelope ([`RawQuery::invalid_options`]).
     fn convert(&self, scope: u32) -> Result<QueryOptions<'a>, WireError> {
         let mut opts = QueryOptions::default();
+        let mut invalid = 0_u32;
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
                 DryRun::Unset => {}
                 DryRun::All => opts.flags |= F_DRY_RUN_ALL,
-                DryRun::Bad(v) => {
-                    return Err(err(
-                        WireErrorKind::InvalidOptions,
-                        unsupported_msg("dryRun", v, &["All"]),
-                    ));
-                }
+                DryRun::Bad(_) => invalid |= bit(P_DRY_RUN),
             }
         }
         for idx in 0..PARAMS.len() {
@@ -1148,10 +1185,181 @@ impl<'a> RawQuery<'a> {
                 continue;
             }
             if let Some(v) = self.value(idx) {
-                opts.apply(idx, v?)?;
+                if let Err(e) = opts.apply(idx, v?) {
+                    if e.kind() != WireErrorKind::InvalidOptions {
+                        return Err(e);
+                    }
+                    invalid |= bit(idx);
+                }
             }
         }
+        if invalid != 0 {
+            return Err(self.invalid_options(scope, invalid));
+        }
         Ok(opts)
+    }
+
+    /// The first value of `idx` as a string (`""` when absent / undecodable).
+    fn str_value(&self, idx: usize) -> &'a str {
+        self.value(idx).and_then(Result::ok).unwrap_or("")
+    }
+
+    /// Every `dryRun` value in query order (`url.Values["dryRun"]`).
+    #[cold]
+    #[inline(never)]
+    fn dry_run_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        for pair in self.raw.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let mut tmp = [0_u8; 32];
+            if decode_key(k, &mut tmp) != Some(b"dryRun".as_slice()) {
+                continue;
+            }
+            buf.clear();
+            if append_decoded(v.as_bytes(), true, &mut buf).is_some() {
+                out.push(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+        if out.is_empty() {
+            if let DryRun::Bad(v) = self.dry_run {
+                out.push(v.to_owned());
+            }
+        }
+        out
+    }
+
+    /// The `422` `errors.NewInvalid(GroupKind{"meta.k8s.io", "<Kind>Options"},
+    /// "", errs)` the routed handler answers for unsupported option values,
+    /// with the causes in upstream order:
+    /// `ValidateCreateOptions` / `ValidateUpdateOptions` / `ValidatePatchOptions`
+    /// (`dryRun`, `fieldValidation`) and `ValidateDeleteOptions`
+    /// (`propagationPolicy`, `dryRun`) in
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/validation/validation.go:159-254`;
+    /// `ValidateListOptions` / `validateWatchOptions` in
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/validation/validation.go:28-75`
+    /// (`deletecollection` validates its `ListOptions` first,
+    /// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:243`).
+    #[cold]
+    #[inline(never)]
+    fn invalid_options(&self, scope: u32, invalid: u32) -> WireError {
+        let has = |p: usize| invalid & bit(p) != 0;
+        let opt = scope & (0xF << OPT_SHIFT);
+        let kind = match opt {
+            OPT_LIST | OPT_WATCH => "ListOptions",
+            OPT_CREATE => "CreateOptions",
+            OPT_UPDATE => "UpdateOptions",
+            OPT_PATCH => "PatchOptions",
+            OPT_DELETE => "DeleteOptions",
+            _ if has(P_RESOURCE_VERSION_MATCH) => "ListOptions",
+            _ if opt == OPT_DELETE_COLLECTION || has(P_PROPAGATION) => "DeleteOptions",
+            _ => "CreateOptions",
+        };
+        let mut errs = ErrorList::new();
+        match kind {
+            "ListOptions" => self.list_option_errors(opt == OPT_WATCH, &mut errs),
+            "DeleteOptions" => {
+                let policy = self.str_value(P_PROPAGATION);
+                let path = FieldPath::new("propagationPolicy");
+                if !policy.is_empty() && self.value(P_ORPHAN).is_some() {
+                    errs.push(FieldError::invalid(
+                        &path,
+                        policy,
+                        "orphanDependents and deletionPropagation cannot be both set",
+                    ));
+                }
+                if has(P_PROPAGATION) {
+                    errs.push(FieldError::not_supported(
+                        &path,
+                        policy,
+                        &["Foreground", "Background", "Orphan", "nil"],
+                    ));
+                }
+                self.dry_run_error(has(P_DRY_RUN), &mut errs);
+            }
+            _ => {
+                self.dry_run_error(has(P_DRY_RUN), &mut errs);
+                if has(P_FIELD_VALIDATION) {
+                    errs.push(FieldError::not_supported(
+                        &FieldPath::new("fieldValidation"),
+                        self.str_value(P_FIELD_VALIDATION),
+                        &["", "Ignore", "Strict", "Warn"],
+                    ));
+                }
+            }
+        }
+        err_status(
+            WireErrorKind::InvalidOptions,
+            errs.to_status(GroupResource::new("meta.k8s.io", kind), ""),
+        )
+    }
+
+    /// `ValidateDryRun`: one `NotSupported` on the whole `[]string`.
+    fn dry_run_error(&self, bad: bool, errs: &mut ErrorList) {
+        if bad {
+            let values = self.dry_run_values();
+            errs.push(FieldError::not_supported(
+                &FieldPath::new("dryRun"),
+                BadValue::string_list(Some(values.as_slice())),
+                &["All"],
+            ));
+        }
+    }
+
+    /// The `ListOptions` errors for an unsupported `resourceVersionMatch`.
+    fn list_option_errors(&self, watch: bool, errs: &mut ErrorList) {
+        let path = FieldPath::new("resourceVersionMatch");
+        let rv_match = self.str_value(P_RESOURCE_VERSION_MATCH);
+        let continue_set = !self.str_value(P_CONTINUE).is_empty();
+        let sie = self.value(P_SEND_INITIAL_EVENTS).is_some();
+        if watch {
+            if sie {
+                errs.push(FieldError::forbidden(
+                    &path,
+                    "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
+                ));
+            } else {
+                errs.push(FieldError::forbidden(
+                    &path,
+                    "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
+                ));
+            }
+            errs.push(FieldError::not_supported(
+                &path,
+                rv_match,
+                &["NotOlderThan"],
+            ));
+            if continue_set {
+                errs.push(FieldError::forbidden(
+                    &path,
+                    "resourceVersionMatch is forbidden when continue is provided",
+                ));
+            }
+            return;
+        }
+        if self.str_value(P_RESOURCE_VERSION).is_empty() {
+            errs.push(FieldError::forbidden(
+                &path,
+                "resourceVersionMatch is forbidden unless resourceVersion is provided",
+            ));
+        }
+        if continue_set {
+            errs.push(FieldError::forbidden(
+                &path,
+                "resourceVersionMatch is forbidden when continue is provided",
+            ));
+        }
+        errs.push(FieldError::not_supported(
+            &path,
+            rv_match,
+            &["Exact", "NotOlderThan", ""],
+        ));
+        if sie {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("sendInitialEvents"),
+                "sendInitialEvents is forbidden for list",
+            ));
+        }
     }
 }
 
@@ -1242,6 +1450,38 @@ fn parse_bool(s: &str) -> bool {
     !(s == "0" || s.eq_ignore_ascii_case("false"))
 }
 
+/// Go `strconv.ParseBool`: `None` for anything it rejects.
+fn go_parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a response (object **or** error `Status`) is pretty-printed:
+/// upstream `negotiation.isPrettyPrint`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/negotiation/negotiate.go:102-120`,
+/// also used by `responsewriters.ErrorNegotiated`). A non-empty first
+/// `pretty` query value decides alone (`strconv.ParseBool`, unparsable =
+/// `false`); otherwise a `User-Agent` starting with `curl`, `Wget` or
+/// `Mozilla/5.0` turns it on. `raw_query` excludes the `?`.
+#[must_use]
+pub fn pretty_print(raw_query: &str, user_agent: &str) -> bool {
+    if raw_query.contains("pretty") {
+        let mut buf = Vec::new();
+        let raw = collect_query(raw_query, &mut buf);
+        if let Some(Ok(v)) = raw.value(P_PRETTY) {
+            if !v.is_empty() {
+                return go_parse_bool(v) == Some(true);
+            }
+        }
+    }
+    user_agent.starts_with("curl")
+        || user_agent.starts_with("Wget")
+        || user_agent.starts_with("Mozilla/5.0")
+}
+
 impl<'a> QueryOptions<'a> {
     /// `metadata.name` when `fieldSelector` requires an exact name match
     /// (`fields.ParseSelector` + `RequiresExactMatch("metadata.name")`
@@ -1295,7 +1535,7 @@ impl<'a> QueryOptions<'a> {
                 parse_field_selector(v)?;
                 self.field_selector = v;
             }
-            10 => self.set(0, F_PRETTY, parse_bool(v)),
+            10 => self.set(0, F_PRETTY, go_parse_bool(v) == Some(true)),
             12 => self.field_validation = parse_field_validation(v)?,
             13 => self.field_manager = v,
             14 => self.set(F_FORCE_SET, F_FORCE, parse_bool(v)),
@@ -1639,20 +1879,47 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_paths() {
+        // EK15: never routed, but answered `404` like an unmatched route.
         for p in [
             "/api/v1/../secrets",
             "/api/v1/%2e%2e/x",
             "/api/v1/a%2fb",
+            "/api/v1/a%5Cb",
             "/api//v1",
+            "//api/v1",
+            "/api/v1/./pods",
             "/api/v1/a%00",
-            "/api/v1/a\\b",
-            "api/v1",
-            "/api/v1/%zz",
-            "/api/v1/%ff",
         ] {
+            let e = parse(Method::Get, p).unwrap_err();
+            assert_eq!(e.kind(), WireErrorKind::UnroutablePath, "{p}");
+            assert_eq!(e.http_status(), 404, "{p}");
+        }
+        for p in ["/api/v1/a\\b", "api/v1", "/api/v1/%zz", "/api/v1/%ff"] {
             let e = parse(Method::Get, p).unwrap_err();
             assert_eq!(e.kind(), WireErrorKind::BadPath, "{p}");
         }
+    }
+
+    /// EK14: `strconv.ParseBool` on the first non-empty `pretty`, else the
+    /// `curl` / `Wget` / `Mozilla/5.0` `User-Agent` default.
+    #[test]
+    fn pretty_print_matches_is_pretty_print() {
+        assert!(pretty_print("pretty=true", ""));
+        assert!(pretty_print("pretty=1&pretty=0", ""));
+        assert!(pretty_print("pretty=T", "kubectl/v1.37"));
+        assert!(!pretty_print("pretty=bogus", ""));
+        assert!(!pretty_print("pretty=0", "curl/8.0"));
+        assert!(!pretty_print("pretty=false", "Mozilla/5.0 (X11)"));
+        assert!(pretty_print("pretty=", "curl/8.0"));
+        assert!(pretty_print("", "curl/8.0"));
+        assert!(pretty_print("", "Wget/1.21"));
+        assert!(pretty_print("limit=1", "Mozilla/5.0 (X11)"));
+        assert!(!pretty_print("", "Mozilla/4.0"));
+        assert!(!pretty_print("", "kubectl/v1.37.3"));
+        let mut b = Vec::new();
+        assert!(!parse_query("pretty=bogus", &mut b).unwrap().pretty());
+        let mut b = Vec::new();
+        assert!(parse_query("pretty=True", &mut b).unwrap().pretty());
     }
 
     #[test]

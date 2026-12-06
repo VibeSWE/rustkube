@@ -1190,20 +1190,141 @@ proptest! {
     }
 }
 
+/// EK15: traversal / empty segments / encoded separators are never routed,
+/// but answered like upstream's unmatched route (`404 NotFound`,
+/// `details: {}`), not `400`.
 #[test]
 fn unsafe_paths_are_rejected() {
     for p in [
         "/api/v1/../secrets",
-        "/api/v1/pods/%2e%2e",
         "/api//v1",
+        "//api/v1/namespaces/e1/configmaps/c",
+        "/api/v1/namespaces/e1/pods/../configmaps/c",
         "/api/v1/pods/a%2fb",
-        "/api/v1/pods/a%00",
         "/api/v1/./pods",
     ] {
         let mut scratch = UrlScratch::new();
         let e = parse_request(Method::Get, p, &mut scratch).unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::UnroutablePath, "{p}");
+        let s = e.to_status();
+        assert_eq!(
+            (s.code, s.reason.as_str(), s.message.as_str()),
+            (
+                404,
+                "NotFound",
+                "the server could not find the requested resource"
+            ),
+            "{p}"
+        );
+        assert_eq!(s.details.as_deref(), Some(&StatusDetails::default()), "{p}");
+    }
+    // Deliberate hardening, not upstream parity: an encoded `.` / `..` or
+    // NUL segment is never routed. (Upstream routes `configmaps/%2e%2e` and
+    // rejects the name: `400 Name parameter invalid: "..": may not be '..'`.)
+    for p in ["/api/v1/pods/%2e%2e", "/api/v1/pods/a%00"] {
+        let mut scratch = UrlScratch::new();
+        let e = parse_request(Method::Get, p, &mut scratch).unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::UnroutablePath, "{p}");
+    }
+    for p in ["/api/v1/pods/a%zz", "/api/v1/pods/a\\b"] {
+        let mut scratch = UrlScratch::new();
+        let e = parse_request(Method::Get, p, &mut scratch).unwrap_err();
         assert_eq!(e.http_status(), 400, "{p}");
     }
+}
+
+fn options_status(method: Method, target: &str) -> Status {
+    let mut scratch = UrlScratch::new();
+    let e = parse_request(method, target, &mut scratch).unwrap_err();
+    assert_eq!(e.kind(), WireErrorKind::InvalidOptions, "{target}");
+    e.to_status()
+}
+
+/// EK12 / PA-6 / DL15: unsupported option values answer upstream's
+/// `errors.NewInvalid(meta.k8s.io/<Kind>Options, "", errs)` envelope
+/// (`staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/validation/validation.go:159-254`).
+#[test]
+fn invalid_options_use_the_options_envelope() {
+    let cm = "/api/v1/namespaces/e1/configmaps";
+    let s = options_status(Method::Post, &format!("{cm}?fieldValidation=Bogus"));
+    assert_eq!((s.code, s.reason.as_str()), (422, "Invalid"));
+    assert_eq!(
+        s.message,
+        r#"CreateOptions.meta.k8s.io "" is invalid: fieldValidation: Unsupported value: "Bogus": supported values: "", "Ignore", "Strict", "Warn""#
+    );
+    let d = s.details.unwrap();
+    assert_eq!(
+        (d.group.as_str(), d.kind.as_str(), d.name.as_str()),
+        ("meta.k8s.io", "CreateOptions", "")
+    );
+    assert_eq!(
+        d.causes,
+        vec![StatusCause {
+            reason: "FieldValueNotSupported".to_owned(),
+            message:
+                r#"Unsupported value: "Bogus": supported values: "", "Ignore", "Strict", "Warn""#
+                    .to_owned(),
+            field: "fieldValidation".to_owned(),
+        }]
+    );
+
+    let s = options_status(Method::Post, &format!("{cm}?dryRun=Bogus"));
+    assert_eq!(
+        s.message,
+        r#"CreateOptions.meta.k8s.io "" is invalid: dryRun: Unsupported value: ["Bogus"]: supported values: "All""#
+    );
+    // Every value is reported (`url.Values["dryRun"]`, decoded).
+    let s = options_status(Method::Put, &format!("{cm}/c?dryRun=All&dryRun=B%20x"));
+    assert_eq!(
+        s.message,
+        r#"UpdateOptions.meta.k8s.io "" is invalid: dryRun: Unsupported value: ["All","B x"]: supported values: "All""#
+    );
+    // Both write-option errors in one envelope (dryRun first).
+    let s = options_status(Method::Patch, &format!("{cm}/c?fieldValidation=x&dryRun=y"));
+    assert_eq!(
+        s.message,
+        r#"PatchOptions.meta.k8s.io "" is invalid: [dryRun: Unsupported value: ["y"]: supported values: "All", fieldValidation: Unsupported value: "x": supported values: "", "Ignore", "Strict", "Warn"]"#
+    );
+    assert_eq!(s.details.unwrap().causes.len(), 2);
+
+    let s = options_status(Method::Delete, &format!("{cm}/c?propagationPolicy=Bogus"));
+    assert_eq!(
+        s.message,
+        r#"DeleteOptions.meta.k8s.io "" is invalid: propagationPolicy: Unsupported value: "Bogus": supported values: "Foreground", "Background", "Orphan", "nil""#
+    );
+
+    let s = options_status(
+        Method::Get,
+        &format!("{cm}?resourceVersion=1&resourceVersionMatch=Bogus"),
+    );
+    assert_eq!(
+        s.message,
+        r#"ListOptions.meta.k8s.io "" is invalid: resourceVersionMatch: Unsupported value: "Bogus": supported values: "Exact", "NotOlderThan", """#
+    );
+    // Without `resourceVersion` the Forbidden cause comes first.
+    let s = options_status(Method::Get, &format!("{cm}?resourceVersionMatch=Bogus"));
+    assert_eq!(
+        s.message,
+        r#"ListOptions.meta.k8s.io "" is invalid: [resourceVersionMatch: Forbidden: resourceVersionMatch is forbidden unless resourceVersion is provided, resourceVersionMatch: Unsupported value: "Bogus": supported values: "Exact", "NotOlderThan", ""]"#
+    );
+    // deletecollection validates its ListOptions first.
+    let s = options_status(
+        Method::Delete,
+        &format!("{cm}?resourceVersion=1&resourceVersionMatch=x&propagationPolicy=y"),
+    );
+    assert_eq!(s.details.unwrap().kind, "ListOptions");
+    let s = options_status(Method::Delete, &format!("{cm}?propagationPolicy=y"));
+    assert_eq!(s.details.unwrap().kind, "DeleteOptions");
+
+    // A conversion failure (400) still wins over validation (422).
+    let mut scratch = UrlScratch::new();
+    let e = parse_request(
+        Method::Get,
+        &format!("{cm}?limit=x&resourceVersionMatch=Bogus"),
+        &mut scratch,
+    )
+    .unwrap_err();
+    assert_eq!(e.http_status(), 400);
 }
 
 #[test]

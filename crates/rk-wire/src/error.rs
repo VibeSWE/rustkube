@@ -14,9 +14,16 @@ use rk_api_meta::Status;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WireErrorKind {
-    /// Malformed or unsafe request path: traversal, NUL / control bytes,
-    /// encoded `/` `\` NUL, empty segments (400 `BadRequest`).
+    /// Malformed request path: control bytes, raw `\`, malformed escapes,
+    /// non-UTF-8 (400 `BadRequest`).
     BadPath,
+    /// A path no route can match because it holds an empty (`//`), `.` or
+    /// `..` segment or an encoded `/`, `\` or NUL: rejected before routing
+    /// (traversal stays impossible) but answered like upstream's unmatched
+    /// route, `404 NotFound` "the server could not find the requested
+    /// resource" with `details: {}` (go-restful `serviceErrorHandler`,
+    /// `staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`).
+    UnroutablePath,
     /// A query parameter value failed conversion (400 `BadRequest`).
     BadQuery,
     /// A query parameter converted but holds an unsupported value
@@ -51,6 +58,7 @@ impl WireErrorKind {
             Self::NotAcceptable => 406,
             Self::UnsupportedMediaType => 415,
             Self::TooLarge => 413,
+            Self::UnroutablePath => 404,
             Self::Encode => 500,
             Self::BadPath
             | Self::BadQuery
@@ -69,6 +77,9 @@ pub struct WireError(Box<ErrorInner>);
 struct ErrorInner {
     kind: WireErrorKind,
     detail: String,
+    /// The complete `Status` when the error carries more than a message
+    /// (the `<Kind>Options.meta.k8s.io "" is invalid` envelope).
+    status: Option<Status>,
 }
 
 const _: () = assert!(core::mem::size_of::<WireError>() <= 24);
@@ -82,6 +93,19 @@ pub(crate) fn err(kind: WireErrorKind, detail: impl Into<String>) -> WireError {
     WireError(Box::new(ErrorInner {
         kind,
         detail: detail.into(),
+        status: None,
+    }))
+}
+
+/// Builds a [`WireError`] whose [`WireError::to_status`] is exactly `status`
+/// (cold).
+#[cold]
+#[inline(never)]
+pub(crate) fn err_status(kind: WireErrorKind, status: Status) -> WireError {
+    WireError(Box::new(ErrorInner {
+        kind,
+        detail: status.message.clone(),
+        status: Some(status),
     }))
 }
 
@@ -130,12 +154,24 @@ impl WireError {
     #[inline(never)]
     #[must_use]
     pub fn to_status(&self) -> Status {
+        if let Some(s) = &self.0.status {
+            return s.clone();
+        }
         let d = self.detail();
         match self.0.kind {
             WireErrorKind::InvalidOptions => Status::failure(422, "Invalid", d),
             WireErrorKind::NotAcceptable => Status::failure(406, "NotAcceptable", d),
             WireErrorKind::UnsupportedMediaType => Status::failure(415, "UnsupportedMediaType", d),
             WireErrorKind::TooLarge => Status::request_entity_too_large(d),
+            WireErrorKind::UnroutablePath => {
+                let mut s = Status::failure(
+                    404,
+                    "NotFound",
+                    "the server could not find the requested resource",
+                );
+                s.details = Some(Box::default());
+                s
+            }
             WireErrorKind::Encode => Status::internal_error(d),
             _ => Status::bad_request(d),
         }
