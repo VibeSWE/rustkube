@@ -7423,3 +7423,264 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     assert!(err.is_not_found(), "{err}");
     h.shutdown().await.unwrap();
 }
+
+/// Audit batch A2-B1 (DL2, DL1, DL10, PA-5 = EK9) end-to-end over the shipped
+/// `SingleNodeServer` HTTPS path: unselected `DELETE /api/v1/namespaces` must
+/// return 405 and leave every namespace untouched, discovery must omit
+/// `deletecollection` on namespaces, query preconditions must be enforced,
+/// DELETE body must override query params, and collection PATCH must return 405.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_b1_delete_patch_verb_safety_over_https() {
+    async fn https_send(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        ca_pem: &str,
+        client_cert: (&str, &str),
+        content_type: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ca_ders {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certs: Vec<CertificateDer<'static>> =
+            rk_authn::decode_pem_all(client_cert.0, "CERTIFICATE")
+                .unwrap()
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect();
+        let key = rk_authn::decode_pem_single_secret(client_cert.1, "PRIVATE KEY").unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                certs,
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        let mut req_b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", addr.port()));
+        if let Some(ct) = content_type {
+            req_b = req_b.header("content-type", ct);
+        }
+        let req = req_b
+            .body(http_body_util::Full::new(Bytes::from(
+                body.unwrap_or("").as_bytes().to_vec(),
+            )))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "non-JSON {status} for {method} {path}: {e}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, val)
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let cert = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // 1. Discovery omits deletecollection on namespaces (legacy + aggregated).
+    let (st, disc) = https_send(addr, "GET", "/api/v1", &ca_pem, cert, None, None).await;
+    assert_eq!(st, 200);
+    let ns_verbs = disc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "namespaces")
+        .unwrap()["verbs"]
+        .as_array()
+        .unwrap();
+    assert!(!ns_verbs.iter().any(|v| v == "deletecollection"));
+
+    let (st, agg_txt) = raw_https_request(
+        addr,
+        "GET",
+        "/api",
+        &ca_pem,
+        Some(cert),
+        &[(
+            "accept",
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200);
+    let agg: serde_json::Value = serde_json::from_str(&agg_txt).unwrap();
+    let agg_ns_verbs = agg["items"][0]["versions"][0]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "namespaces")
+        .unwrap()["verbs"]
+        .as_array()
+        .unwrap();
+    assert!(!agg_ns_verbs.iter().any(|v| v == "deletecollection"));
+
+    // 2. DL2 data-loss case: unselected DELETE /api/v1/namespaces must return 405
+    // and must NOT terminate aaa-dl2-victim or zzz-dl2-survivor.
+    for name in ["aaa-dl2-victim", "zzz-dl2-survivor"] {
+        let body =
+            format!(r#"{{"apiVersion":"v1","kind":"Namespace","metadata":{{"name":"{name}"}}}}"#);
+        let (st, o) = https_send(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            &ca_pem,
+            cert,
+            Some("application/json"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {o}");
+    }
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed");
+    assert_eq!(
+        o["message"],
+        "the server does not allow this method on the requested resource"
+    );
+    assert_eq!(o["details"], serde_json::json!({}));
+    for name in ["aaa-dl2-victim", "default", "zzz-dl2-survivor"] {
+        let (st, ns) = https_send(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/{name}"),
+            &ca_pem,
+            cert,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {ns}");
+        assert_eq!(ns["status"]["phase"], "Active", "{name}: {ns}");
+        assert!(
+            ns["metadata"].get("deletionTimestamp").is_none(),
+            "{name}: {ns}"
+        );
+    }
+
+    // 3. DL1: query preconditions on single DELETE and deletecollection return 409.
+    let cm_body =
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"q1","labels":{"dl1":"y"}}}"#;
+    let (st, _) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(cm_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+    for path in [
+        "/api/v1/namespaces/default/configmaps/q1?resourceVersion=1",
+        "/api/v1/namespaces/default/configmaps/q1?uid=00000000-0000-0000-0000-000000000000",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&resourceVersion=0",
+    ] {
+        let (st, o) = https_send(addr, "DELETE", path, &ca_pem, cert, None, None).await;
+        assert_eq!(st, 409, "{path}: {o}");
+        assert_eq!(o["reason"], "Conflict");
+    }
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/q1",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 4. DL10: DELETE body ignores ?dryRun=All -> object is really deleted.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/q1?dryRun=All",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"DeleteOptions"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "{o}");
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/q1",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 5. PA-5 / EK9: PATCH on collection URL returns 405 MethodNotAllowed.
+    for (ct, path, body) in [
+        (
+            "application/merge-patch+json",
+            "/api/v1/namespaces/default/configmaps",
+            r#"{"data":{"a":"1"}}"#,
+        ),
+        (
+            "application/apply-patch+yaml",
+            "/api/v1/namespaces/default/configmaps?fieldManager=m",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: z\n",
+        ),
+    ] {
+        let (st, o) = https_send(addr, "PATCH", path, &ca_pem, cert, Some(ct), Some(body)).await;
+        assert_eq!(st, 405, "{ct}: {o}");
+        assert_eq!(o["reason"], "MethodNotAllowed");
+        assert_eq!(
+            o["message"],
+            "the server does not allow this method on the requested resource"
+        );
+        assert_eq!(o["details"], serde_json::json!({}));
+    }
+
+    handle.shutdown().await.unwrap();
+}

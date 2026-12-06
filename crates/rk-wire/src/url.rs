@@ -294,6 +294,9 @@ pub struct QueryOptions<'a> {
     pub field_manager: &'a str,
     /// `timeout` (Go duration string for non-watch requests).
     pub timeout: &'a str,
+    /// `uid` (`metav1.DeleteOptions` precondition query parameter, upstream
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:325-328`).
+    pub uid: &'a str,
     /// `limit` (`0` = unlimited).
     pub limit: i64,
     timeout_seconds: i64,
@@ -313,7 +316,7 @@ pub struct QueryOptions<'a> {
     include_object_raw: &'a str,
 }
 
-const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 144);
+const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 160);
 
 impl Default for QueryOptions<'_> {
     fn default() -> Self {
@@ -324,6 +327,7 @@ impl Default for QueryOptions<'_> {
             field_selector: "",
             field_manager: "",
             timeout: "",
+            uid: "",
             limit: 0,
             timeout_seconds: UNSET_I64,
             grace_period_seconds: UNSET_I64,
@@ -505,6 +509,22 @@ pub fn parse_request<'a>(
     target: &'a str,
     scratch: &'a mut UrlScratch,
 ) -> Result<RequestInfo<'a>, WireError> {
+    parse_request_with_body(method, target, false, scratch)
+}
+
+/// Parses one request target (`/path?query`) into a [`RequestInfo`].
+///
+/// When `has_body` is `true`, matches upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-125,272-301`:
+/// a `DELETE` / `DELETECOLLECTION` request carrying a non-empty body decodes
+/// `DeleteOptions` solely from that body and ignores `DeleteOptions` query
+/// parameters (`DELETECOLLECTION` still decodes `ListOptions` from the query).
+pub fn parse_request_with_body<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<RequestInfo<'a>, WireError> {
     let target = target.split_once('#').map_or(target, |(t, _)| t);
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let UrlScratch {
@@ -514,7 +534,16 @@ pub fn parse_request<'a>(
     let path = decode_path(raw_path, pbuf)?;
     let raw = collect_query(raw_query, qbuf);
     let mut info = route(method, path, raw.routing())?;
-    info.query = raw.convert(scope_for(info.kind, info.verb))?;
+    let scope = if has_body {
+        match (info.kind, info.verb) {
+            (RequestKind::Resource, Verb::Delete) => SCOPE_COMMON,
+            (RequestKind::Resource, Verb::DeleteCollection) => SCOPE_LIST,
+            _ => scope_for(info.kind, info.verb),
+        }
+    } else {
+        scope_for(info.kind, info.verb)
+    };
+    info.query = raw.convert(scope)?;
     Ok(info)
 }
 
@@ -834,7 +863,7 @@ fn resource_parts<'a>(
 // Query parameters.
 // ---------------------------------------------------------------------------
 
-const PARAMS: [&str; 20] = [
+const PARAMS: [&str; 21] = [
     "watch",
     "resourceVersion",
     "resourceVersionMatch",
@@ -855,6 +884,7 @@ const PARAMS: [&str; 20] = [
     "orphanDependents",
     "includeObject",
     "timeout",
+    "uid",
 ];
 const P_WATCH: usize = 0;
 const P_RESOURCE_VERSION: usize = 1;
@@ -869,6 +899,7 @@ const P_PROPAGATION: usize = 16;
 const P_ORPHAN: usize = 17;
 const P_INCLUDE_OBJECT: usize = 18;
 const P_TIMEOUT: usize = 19;
+const P_UID: usize = 20;
 
 const fn bit(p: usize) -> u32 {
     1 << p
@@ -888,9 +919,15 @@ const SCOPE_WRITE: u32 =
     SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_FIELD_VALIDATION) | bit(P_FIELD_MANAGER);
 /// `metav1.PatchOptions`.
 const SCOPE_PATCH: u32 = SCOPE_WRITE | bit(P_FORCE);
-/// `metav1.DeleteOptions`.
-const SCOPE_DELETE: u32 =
-    SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_GRACE_PERIOD) | bit(P_PROPAGATION) | bit(P_ORPHAN);
+/// `metav1.DeleteOptions` (`Convert_url_Values_To_v1_DeleteOptions` in
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346`).
+const SCOPE_DELETE: u32 = SCOPE_COMMON
+    | bit(P_RESOURCE_VERSION)
+    | bit(P_DRY_RUN)
+    | bit(P_GRACE_PERIOD)
+    | bit(P_PROPAGATION)
+    | bit(P_ORPHAN)
+    | bit(P_UID);
 
 /// The parameters the handler routed for `(kind, verb)` decodes.
 const fn scope_for(kind: RequestKind, verb: Verb) -> u32 {
@@ -1220,6 +1257,7 @@ impl<'a> QueryOptions<'a> {
                 None => self.include_object_raw = v,
             },
             19 => self.timeout = v,
+            20 => self.uid = v,
             _ => {}
         }
         Ok(())
@@ -1775,5 +1813,70 @@ mod tests {
         assert_eq!((r.verb, &*r.name, r.rest), (Verb::Proxy, "p", "/"));
         let r = parse(Method::Get, "/api/v1/namespaces/ns/pods/p/status/").unwrap();
         assert_eq!((r.subresource, r.rest), ("status", ""));
+    }
+
+    /// DL1 / DL10: empty-body DELETE / DELETECOLLECTION decodes `uid` and
+    /// `resourceVersion` query preconditions; non-empty body ignores all
+    /// `DeleteOptions` query params (`DELETECOLLECTION` keeps `ListOptions`).
+    #[test]
+    fn delete_query_preconditions_and_body_precedence() {
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/q1?resourceVersion=42&uid=u-1&dryRun=All",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::Delete);
+        assert_eq!(r.query.resource_version, "42");
+        assert_eq!(r.query.uid, "u-1");
+        assert!(r.query.dry_run());
+
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?labelSelector=a%3Db&resourceVersion=0&uid=u-2",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::DeleteCollection);
+        assert_eq!(r.query.label_selector, "a=b");
+        assert_eq!(r.query.resource_version, "0");
+        assert_eq!(r.query.uid, "u-2");
+
+        // With a body present, single DELETE ignores even invalid DeleteOptions query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/q1?dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-1&resourceVersion=1",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::Delete);
+        assert!(!r.query.dry_run());
+        assert_eq!(r.query.grace_period_seconds(), None);
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
+        assert_eq!(r.query.uid, "");
+        assert_eq!(r.query.resource_version, "");
+
+        // With a body present, DELETECOLLECTION still decodes ListOptions
+        // while ignoring DeleteOptions-only query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?labelSelector=k%3Dv&resourceVersion=0&dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-3",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::DeleteCollection);
+        assert_eq!(r.query.label_selector, "k=v");
+        assert_eq!(r.query.resource_version, "0");
+        assert!(!r.query.dry_run());
+        assert_eq!(r.query.grace_period_seconds(), None);
+        assert_eq!(r.query.uid, "");
     }
 }
