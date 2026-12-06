@@ -138,6 +138,12 @@ where
         {
             return Ok(None);
         }
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            info.verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -145,11 +151,14 @@ where
                 verb: info.verb.as_str(),
                 resource_request: true,
                 api_group: "apiextensions.k8s.io",
+                api_version: info.api_version,
                 resource: "customresourcedefinitions",
                 subresource: "",
                 namespace: "",
                 name: "",
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let rv = crate::pipeline::rv_string(self.store.current_revision());
@@ -221,11 +230,14 @@ where
                 verb: info.verb.as_str(),
                 resource_request: true,
                 api_group: group,
+                api_version: info.api_version,
                 resource: info.resource,
                 subresource: "",
                 namespace: ns,
                 name: "",
                 path: info.path,
+                field_selector: "",
+                label_selector: "",
             },
         )?;
         let n = negotiate_for_review(req.accept, EndpointKind::Other)?;
@@ -686,6 +698,7 @@ pub(crate) mod tests {
             });
             full.uid = &attrs.identity.uid;
             full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+            full.api_version = attrs.api_version;
             full
         }
     }
@@ -696,7 +709,11 @@ pub(crate) mod tests {
             match self.0.decide(&full) {
                 RbacDecision::Allow => Decision::Allow,
                 RbacDecision::Deny | RbacDecision::NoOpinion => {
-                    Decision::Deny(self.0.explain(&full).reason)
+                    let res = self.0.explain(&full);
+                    Decision::Deny(crate::auth::format_authz_denial_reason(
+                        &res.reason,
+                        &res.error,
+                    ))
                 }
             }
         }
@@ -1583,10 +1600,15 @@ pub(crate) mod tests {
         );
     }
 
-    // P1-6 regression: HTTP ingress rejects empty or repeated Impersonate-User /
-    // Impersonate-Uid headers with 400 Bad Request and NEVER proceeds as caller.
+    // Upstream `constrained_impersonation.go:123-168` (`req.Header.Get`):
+    // - Repeated `Impersonate-User` / `Impersonate-Uid` uses the FIRST value
+    //   (no 400 error on duplicates).
+    // - Empty `Impersonate-User` with no other impersonation headers is a no-op
+    //   (runs as authenticated caller), while empty `Impersonate-User` combined
+    //   with `Impersonate-Group` / `Impersonate-Uid` / `Impersonate-Extra-*`
+    //   returns 400 Bad Request and never falls back to the caller.
     #[tokio::test]
-    async fn http_ingress_rejects_empty_and_repeated_impersonate_headers() {
+    async fn http_ingress_impersonate_header_first_value_and_empty_user_rules() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         struct FixedAdminAuthn;
@@ -1613,12 +1635,7 @@ pub(crate) mod tests {
             .expect("serve");
         let addr = handle.local_addr();
 
-        for raw_headers in [
-            "Impersonate-User: \r\n",
-            "Impersonate-User: alice\r\nImpersonate-User: \r\n",
-            "Impersonate-User: alice\r\nImpersonate-User: bob\r\n",
-            "Impersonate-User: alice\r\nImpersonate-Uid: u1\r\nImpersonate-Uid: u2\r\n",
-        ] {
+        let send = |raw_headers: &'static str| async move {
             let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
             let req = format!(
                 "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n\
@@ -1632,14 +1649,45 @@ pub(crate) mod tests {
             stream.write_all(req.as_bytes()).await.expect("write");
             let mut resp = Vec::new();
             stream.read_to_end(&mut resp).await.expect("read");
-            let resp_str = String::from_utf8_lossy(&resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // Empty Impersonate-User alone: `req.Header.Get` is "", no impersonation.
+        let r_empty = send("Impersonate-User: \r\n").await;
+        assert!(r_empty.starts_with("HTTP/1.1 201 "), "{r_empty}");
+        assert!(
+            r_empty.contains("\"username\":\"rustkube-admin\""),
+            "{r_empty}"
+        );
+
+        // Repeated Impersonate-User: first value ("alice") wins.
+        for raw_headers in [
+            "Impersonate-User: alice\r\nImpersonate-User: \r\n",
+            "Impersonate-User: alice\r\nImpersonate-User: bob\r\n",
+        ] {
+            let r = send(raw_headers).await;
+            assert!(r.starts_with("HTTP/1.1 201 "), "{raw_headers:?}: {r}");
+            assert!(r.contains("\"username\":\"alice\""), "{raw_headers:?}: {r}");
+            assert!(!r.contains("\"bob\""), "{raw_headers:?}: {r}");
+        }
+
+        // Repeated Impersonate-Uid: first value ("u1") wins.
+        let r_uid =
+            send("Impersonate-User: alice\r\nImpersonate-Uid: u1\r\nImpersonate-Uid: u2\r\n").await;
+        assert!(r_uid.starts_with("HTTP/1.1 201 "), "{r_uid}");
+        assert!(r_uid.contains("\"username\":\"alice\""), "{r_uid}");
+        assert!(r_uid.contains("\"uid\":\"u1\""), "{r_uid}");
+
+        // Empty first Impersonate-User + Impersonate-Group -> 400, never caller.
+        for raw_headers in [
+            "Impersonate-User: \r\nImpersonate-Group: devs\r\n",
+            "Impersonate-User: \r\nImpersonate-User: alice\r\nImpersonate-Group: devs\r\n",
+        ] {
+            let r = send(raw_headers).await;
+            assert!(r.starts_with("HTTP/1.1 400 "), "{raw_headers:?}: {r}");
             assert!(
-                resp_str.starts_with("HTTP/1.1 400 "),
-                "expected 400 Bad Request for headers {raw_headers:?}, got: {resp_str}"
-            );
-            assert!(
-                !resp_str.contains("rustkube-admin"),
-                "must never fall back to original caller for headers {raw_headers:?}, got: {resp_str}"
+                !r.contains("rustkube-admin"),
+                "must never fall back to caller for {raw_headers:?}: {r}"
             );
         }
         handle.shutdown().await;

@@ -731,7 +731,7 @@ pub(crate) fn observed_dry_run(
     body: &[u8],
 ) -> bool {
     let mut scratch = UrlScratch::new();
-    let Ok(info) = rk_wire::parse_request(method, target, &mut scratch) else {
+    let Ok(info) = rk_wire::parse_request_allow_dots(method, target, &mut scratch) else {
         return false;
     };
     if method == Method::Delete && !body.is_empty() {
@@ -1078,26 +1078,6 @@ fn decode_component<'k>(raw: &'k str, tmp: &'k mut [u8; 32]) -> Option<&'k [u8]>
     tmp.get(..n)
 }
 
-/// Whether a raw query asks for a watch (`watch` present and not `0` /
-/// `false`; the first occurrence wins like the query decoder). Keys and
-/// values are percent-decoded first, so `%77atch=true` is a watch.
-fn query_wants_watch(raw: &str) -> bool {
-    raw.split('&')
-        .filter(|p| !p.is_empty())
-        .find_map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let mut kt = [0_u8; 32];
-            (decode_component(k, &mut kt)? == b"watch").then_some(v)
-        })
-        .is_some_and(|v| {
-            let mut vt = [0_u8; 32];
-            // An undecodable / overlong value is still a watch intent (the
-            // full decoder then reports it as `400`).
-            decode_component(v, &mut vt)
-                .is_none_or(|v| !(v == b"0" || v.eq_ignore_ascii_case(b"false")))
-        })
-}
-
 /// Whether every `%` in `raw` starts a valid two-hex-digit escape.
 fn has_valid_escapes(raw: &str) -> bool {
     let b = raw.as_bytes();
@@ -1143,133 +1123,29 @@ pub(crate) fn query_routes_watch(raw: &str) -> bool {
         })
 }
 
-/// `info` re-routed as a `watch` when it is a named main-resource `GET`
-/// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
-/// watch intent is present, an invalid watch option is the request's error
-/// (`400`) — it never falls back to a plain GET.
-pub(crate) fn named_watch_info<'a>(
-    info: &RequestInfo<'a>,
-    target: &'a str,
-    buf: &'a mut Vec<u8>,
-) -> ApiResult<Option<RequestInfo<'a>>> {
-    if info.verb != Verb::Get || !info.subresource.is_empty() || info.name.is_empty() {
-        return Ok(None);
-    }
-    let Some((_, raw)) = target.split_once('?') else {
-        return Ok(None);
-    };
-    if !query_wants_watch(raw) {
-        return Ok(None);
-    }
-    let query =
-        rk_wire::url::parse_query_for(raw, buf, Verb::Watch).map_err(|e| ApiError::wire(&e))?;
-    if !query.watch() {
-        return Ok(None);
-    }
-    let mut w = info.clone();
-    w.verb = Verb::Watch;
-    w.query = query;
-    Ok(Some(w))
-}
-
 /// Classifies an HTTP request into a canonical [`rk_apf::RequestInfo`] using
-/// the exact [`rk_wire::parse_request`] router, percent-decoding, legacy
-/// `/watch/` handling, named-watch re-routing, and registry scope lookup used
-/// by [`ApiPipeline::handle`].
+/// the exact [`rk_wire::parse_request`] router, percent-decoding, and legacy
+/// `/watch/` handling used by [`ApiPipeline::handle`] and upstream
+/// `requestinfo.go:191-271`.
 pub(crate) fn apf_request_info(
     raw_method: &str,
-    method: Method,
+    _method: Method,
     target: &str,
-    uri: &http::Uri,
+    _uri: &http::Uri,
     identity: &Identity,
 ) -> rk_apf::RequestInfo {
-    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-    let mut scratch = UrlScratch::new();
-    // R5 P1-1: when the full request parses, its verb is exactly the verb the
-    // REST handler executes (e.g. a malformed `watch=%ZZ` pair is ignored and
-    // the collection request runs as `LIST`), so it is trusted as-is. Only a
-    // request whose query failed validation falls back to the path alone plus
-    // the lenient raw `watch` routing check (upstream `NewRequestInfo`).
-    let mut path_only_fallback = false;
-    let parsed = match rk_wire::parse_request(method, target, &mut scratch) {
-        Ok(info) => Some(info),
-        Err(_) => {
-            // If only query validation failed (e.g. `?limit=bad`), retry on
-            // the path alone so percent-encoded and legacy `/watch/` routes
-            // still classify identically to valid requests.
-            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-            scratch.reset();
-            path_only_fallback = true;
-            rk_wire::parse_request(method, raw_path, &mut scratch).ok()
-        }
-    };
-
-    let Some(info) = parsed else {
-        return rk_apf::RequestInfo::from_http_parts(raw_method, uri, identity);
-    };
-
-    let mut qbuf = Vec::new();
-    let watch_info;
-    let info = if info.is_resource_request() {
-        match named_watch_info(&info, target, &mut qbuf) {
-            Ok(Some(w)) => {
-                watch_info = w;
-                &watch_info
-            }
-            Ok(None) | Err(_) => &info,
-        }
-    } else {
-        &info
-    };
-
-    let mut verb = match info.verb {
-        Verb::Unknown => raw_method.to_ascii_lowercase(),
-        v => v.as_str().to_owned(),
-    };
-    if path_only_fallback
-        && info.is_resource_request()
-        && info.subresource.is_empty()
-        && matches!(info.verb, Verb::Get | Verb::List)
-        && no_frag
-            .split_once('?')
-            .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
-    {
-        verb = Verb::Watch.as_str().to_owned();
-    }
-
-    if info.is_resource_request() {
-        let is_cluster_scoped = registry::lookup(info.api_group, info.api_version, info.resource)
-            .is_some_and(|def| !def.namespaced);
-        let namespace = if is_cluster_scoped {
-            String::new()
-        } else {
-            info.namespace.to_owned()
-        };
-        return rk_apf::RequestInfo {
-            user: identity.username.clone(),
-            groups: identity.groups.clone(),
-            verb,
-            api_group: info.api_group.to_owned(),
-            resource: info.resource.to_owned(),
-            subresource: info.subresource.to_owned(),
-            namespace,
-            name: info.name.as_ref().to_owned(),
-            is_resource_request: true,
-            path: info.path.to_owned(),
-        };
-    }
-
+    let t = crate::auth::request_target_from_http_method(raw_method, target);
     rk_apf::RequestInfo {
         user: identity.username.clone(),
         groups: identity.groups.clone(),
-        verb,
-        api_group: String::new(),
-        resource: String::new(),
-        subresource: String::new(),
-        namespace: String::new(),
-        name: String::new(),
-        is_resource_request: false,
-        path: info.path.to_owned(),
+        verb: t.verb,
+        api_group: t.api_group,
+        resource: t.resource,
+        subresource: t.subresource,
+        namespace: t.namespace,
+        name: t.name,
+        is_resource_request: t.resource_request,
+        path: t.path,
     }
 }
 
@@ -1349,154 +1225,114 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
+        self.authorize_request_with_method(method.as_str(), target, identity)
+            .await
+    }
+
+    /// Like [`Self::authorize_request`], preserving the original raw HTTP
+    /// method token (e.g. `"PROPFIND"` -> `"propfind"` for non-resource paths,
+    /// `""` for unsupported resource methods; upstream `requestinfo.go:132,175`)
+    /// and classifying dot-segment paths as resource requests (`requestinfo.go:191-219`).
+    pub async fn authorize_request_with_method(
+        &self,
+        raw_method: &str,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreBodyDecision> {
         self.ensure_rbac_fresh().await?;
+        let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-        let mut path_only_fallback = false;
-        let info = match rk_wire::parse_request(method, target, &mut scratch) {
+        let info = match rk_wire::parse_request_allow_dots(method, target, &mut scratch) {
             Ok(info) => info,
             Err(e) => {
                 let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
                 scratch.reset();
-                path_only_fallback = true;
-                match rk_wire::parse_request(method, raw_path, &mut scratch) {
+                match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
                     Ok(info) => info,
                     Err(_) => return Err(ApiError::wire(&e)),
                 }
             }
         };
-        if !info.is_resource_request() {
-            check(
-                &*self.authz,
-                &AuthzAttributes {
-                    identity,
-                    verb: info.verb.as_str(),
-                    resource_request: false,
-                    api_group: "",
-                    resource: "",
-                    subresource: "",
-                    namespace: "",
-                    name: "",
-                    path: info.path,
-                },
-            )?;
-            return Ok(if is_public_probe_route(&info) {
-                PreBodyDecision::SkipBody
-            } else {
-                PreBodyDecision::Allow
-            });
-        }
-
-        let mut qbuf = Vec::new();
-        let watch_info;
-        let info = match named_watch_info(&info, target, &mut qbuf)? {
-            Some(w) => {
-                watch_info = w;
-                &watch_info
-            }
-            None => &info,
-        };
-        let mut verb = info.verb;
-        if path_only_fallback
-            && info.subresource.is_empty()
-            && matches!(verb, Verb::Get | Verb::List)
-            && no_frag
-                .split_once('?')
-                .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
-        {
-            verb = Verb::Watch;
-        }
-        let namespaced = if let Some(ns) = matches!(
-            info.api_group,
-            "authentication.k8s.io" | "authorization.k8s.io"
-        )
-        .then(|| {
-            self.catalog
-                .snapshot()
-                .resource(info.api_group, info.api_version, info.resource)
-                .map(|r| r.namespaced)
-        })
-        .flatten()
-        {
-            ns
-        } else if let Some(def) = registry::lookup_served(
-            info.api_group,
-            info.api_version,
-            info.resource,
-            self.crds.is_some(),
-            self.aggregation.is_some(),
-            self.dynamic_resources,
-        ) {
-            def.namespaced
-        } else if self.serves_builtin_metrics_resource(
-            info.api_group,
-            info.api_version,
-            info.resource,
-        ) {
-            info.resource == "pods"
-        } else if let Some((crd, _)) = self.crds.as_ref().and_then(|st| {
-            st.registry
-                .load()
-                .resolve(info.api_group, info.api_version, info.resource)
-        }) {
-            crd.namespaced
-        } else {
-            !info.namespace.is_empty()
-        };
-
+        // Single source of truth with KEP-5284 constrained impersonation
+        // (`auth::request_target_from_http_method`, upstream `requestinfo.go:127-274`
+        // + `filters/authorization.go:113-149`).
+        let req_target = crate::auth::request_target_from_http_method(raw_method, target);
         check(
             &*self.authz,
-            &AuthzAttributes {
-                identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: info.api_group,
-                resource: info.resource,
-                subresource: info.subresource,
-                namespace: if namespaced { info.namespace } else { "" },
-                name: &info.name,
-                path: info.path,
-            },
+            &req_target.as_authz_attrs(identity, &req_target.verb),
         )?;
+        if !info.is_resource_request() && is_public_probe_route(&info) {
+            return Ok(PreBodyDecision::SkipBody);
+        }
         Ok(PreBodyDecision::Allow)
     }
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
+        self.handle_with_method_inner(req.method.as_str(), req, false)
+            .await
+    }
+
+    /// Serves one request while preserving the original raw HTTP method token
+    /// for non-resource authorization (`requestinfo.go:132`).
+    pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, false).await
+    }
+
+    /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
+    /// already authorized the request once via [`Self::authorize_request_with_method`].
+    pub async fn handle_preauthorized_with_method(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, true).await
+    }
+
+    async fn handle_with_method_inner(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_authorized: bool,
+    ) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
-            Ok(info) => {
-                if let Some(st) = &self.crds {
-                    // Two atomic loads on the hot path; the (boxed) reload
-                    // only runs until the first load succeeded or after a
-                    // failed reconcile — and a `dryRun` request only loads
-                    // (it never runs the writing controllers).
-                    if st.needs_reconcile() {
-                        let dry_run = request_dry_run(&info, req);
-                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-                    }
-                }
-                // A write admitted by the built-in chain may warn too
-                // (`PodSecurity` `warn`), even when `enforce` denies, so it
-                // also gets a warning sink.
-                let writes = !matches!(req.method, Method::Get | Method::Head);
-                if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-                    let (r, warnings) =
-                        Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
-                    match r {
-                        Ok(reply) => with_warnings(Ok(reply), warnings),
-                        Err(e) => {
-                            let mut resp = error_response(req.accept, &e);
-                            resp.warnings.extend(warnings);
-                            Ok(RestReply::Response(resp))
+        let res =
+            match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
+                Ok(info) => {
+                    if let Some(st) = &self.crds {
+                        // Two atomic loads on the hot path; the (boxed) reload
+                        // only runs until the first load succeeded or after a
+                        // failed reconcile — and a `dryRun` request only loads
+                        // (it never runs the writing controllers).
+                        if st.needs_reconcile() {
+                            let dry_run = request_dry_run(&info, req);
+                            Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                         }
                     }
-                } else {
-                    self.dispatch(&info, req).await
+                    // A write admitted by the built-in chain may warn too
+                    // (`PodSecurity` `warn`), even when `enforce` denies, so it
+                    // also gets a warning sink.
+                    let writes = !matches!(req.method, Method::Get | Method::Head);
+                    if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
+                        let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
+                            self.dispatch(&info, raw_method, req, pre_authorized),
+                        ))
+                        .await;
+                        match r {
+                            Ok(reply) => with_warnings(Ok(reply), warnings),
+                            Err(e) => {
+                                let mut resp = error_response(req.accept, &e);
+                                resp.warnings.extend(warnings);
+                                Ok(RestReply::Response(resp))
+                            }
+                        }
+                    } else {
+                        self.dispatch(&info, raw_method, req, pre_authorized).await
+                    }
                 }
-            }
-            Err(e) => Err(ApiError::wire(&e)),
-        };
+                Err(e) => Err(ApiError::wire(&e)),
+            };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
@@ -1541,7 +1377,9 @@ where
     async fn dispatch(
         &self,
         info: &RequestInfo<'_>,
+        raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
         match info.kind {
@@ -1560,7 +1398,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                Box::pin(self.non_resource(info, req)).await
+                Box::pin(self.non_resource(info, raw_method, req)).await
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -1572,7 +1410,7 @@ where
                 if self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.discovery(info, req)
+                self.discovery(info, raw_method, req)
             }
             RequestKind::Resource => {
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
@@ -1590,24 +1428,33 @@ where
                         }
                     }
                 }
-                self.resource(info, req).await
+                self.resource(info, req, pre_authorized).await
             }
         }
     }
 
-    fn authorize_path(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<()> {
+    fn authorize_path(
+        &self,
+        info: &RequestInfo<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<()> {
+        let verb = info.authz_verb(raw_method);
         check(
             &*self.authz,
             &AuthzAttributes {
                 identity: req.identity,
-                verb: info.verb.as_str(),
+                verb: &verb,
                 resource_request: false,
                 api_group: "",
+                api_version: "",
                 resource: "",
                 subresource: "",
                 namespace: "",
                 name: "",
                 path: info.path,
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -1615,9 +1462,10 @@ where
     async fn non_resource(
         &self,
         info: &RequestInfo<'_>,
+        raw_method: &str,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
-        self.authorize_path(info, req)?;
+        self.authorize_path(info, raw_method, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
                 if let Some(r) = read_only(info, req) {
@@ -1716,8 +1564,13 @@ where
 
     /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over
     /// the current catalog snapshot; every response varies on `Accept`.
-    fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
-        self.authorize_path(info, req)?;
+    fn discovery(
+        &self,
+        info: &RequestInfo<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
+        self.authorize_path(info, raw_method, req)?;
         if let Some(r) = read_only(info, req) {
             return Ok(r);
         }
@@ -1762,10 +1615,12 @@ where
         Ok(reply)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn resource(
         &self,
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         if matches!(
             info.api_group,
@@ -1780,7 +1635,7 @@ where
             && matches!(info.resource, "bindings" | "componentstatuses")
         {
             // Cold: the two storage-less legacy core resources.
-            if let Some(reply) = Box::pin(self.try_legacy_core(info, req)).await? {
+            if let Some(reply) = Box::pin(self.try_legacy_core(info, req, pre_authorized)).await? {
                 return Ok(reply);
             }
         }
@@ -1810,13 +1665,9 @@ where
         if !route_ok(def, info, self.token_issuer.is_some()) {
             return Err(ApiError::route_not_found());
         }
-        // A named `GET ?watch=true` is a watch on that name. The router
-        // decoded its query as `GetOptions` (no `watch`), so re-decode it as
-        // `ListOptions` (boxed: rare, and it keeps this inline-awaited
-        // future small without boxing every request).
-        let mut qbuf = Vec::new();
-        let watch_info = named_watch_info(info, req.target, &mut qbuf)?.map(Box::new);
-        let info = watch_info.as_deref().unwrap_or(info);
+        // Upstream `requestinfo.go:191-271` + `filters/authorization.go:113-149`:
+        // named `GET ?watch=` keeps verb `get`, named `Namespace` requests carry
+        // `namespace = <name>`, and selector-bearing verbs forward raw selectors.
         let verb = info.verb;
         let method_not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
@@ -1829,6 +1680,12 @@ where
                 verb.as_str(),
             ));
         }
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -1836,11 +1693,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: def.group,
+                api_version: def.version,
                 resource: def.resource,
                 subresource: info.subresource,
-                namespace: if def.namespaced { info.namespace } else { "" },
+                namespace: info.namespace,
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
@@ -2498,7 +2358,10 @@ where
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
             let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
-            return match self.create_with_warnings::<K>(ns, new, w).await {
+            return match self
+                .create_named_with_warnings::<K>(ns, c.name(), new, w)
+                .await
+            {
                 Ok((o, strategy_warnings)) => {
                     warnings.extend(strategy_warnings);
                     Ok(ApplyRound::Done(o, warnings, 201))
