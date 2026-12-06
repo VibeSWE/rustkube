@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _};
 use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
 use rk_api_meta::ObjectMeta;
 use rk_api_networking::{
@@ -241,6 +241,60 @@ fn signed_csr_with_org_tag(cn: &str, org_tag: u8, org_bytes: &[u8]) -> Vec<u8> {
     rk_authn::encode_pem("CERTIFICATE REQUEST", &csr_der).into_bytes()
 }
 
+/// Builds a deterministic, cryptographically valid Ed25519 self-signed PKCS#10
+/// CSR whose DER length varies by exact CN length (`+0, +1, +2` bytes),
+/// eliminating random ECDSA signature length variance in padding tests.
+fn signed_deterministic_ed25519_csr(cn: &str, org: &str) -> String {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[0x42; 32]).unwrap();
+    let org_rdn = tlv(
+        0x31,
+        &tlv(
+            0x30,
+            &[tlv(0x06, &[0x55, 0x04, 0x0A]), tlv(0x0C, org.as_bytes())].concat(),
+        ),
+    );
+    let cn_rdn = tlv(
+        0x31,
+        &tlv(
+            0x30,
+            &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())].concat(),
+        ),
+    );
+    let subject = tlv(0x30, &[org_rdn, cn_rdn].concat());
+    let ed_alg = tlv(0x30, &tlv(0x06, &[0x2B, 0x65, 0x70]));
+    let mut pub_bits = Vec::with_capacity(1 + kp.public_key().as_ref().len());
+    pub_bits.push(0x00);
+    pub_bits.extend_from_slice(kp.public_key().as_ref());
+    let spki = tlv(0x30, &[ed_alg.clone(), tlv(0x03, &pub_bits)].concat());
+
+    let cri = tlv(
+        0x30,
+        &[tlv(0x02, &[0x00]), subject, spki, tlv(0xA0, &[])].concat(),
+    );
+    let sig = kp.sign(&cri);
+    let mut sig_bits = Vec::with_capacity(1 + sig.as_ref().len());
+    sig_bits.push(0x00);
+    sig_bits.extend_from_slice(sig.as_ref());
+    let csr_der = tlv(0x30, &[cri, ed_alg, tlv(0x03, &sig_bits)].concat());
+    rk_authn::encode_pem("CERTIFICATE REQUEST", &csr_der)
+}
+
 /// Shipped-server proof for N4 (`CertificateSubjectRestriction`) over real mTLS HTTPS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shipped_server_n4_certificate_subject_restriction() {
@@ -406,9 +460,11 @@ async fn shipped_server_n4_certificate_subject_restriction() {
     }
 
     // 7. Two-block PEM where block 1 is O=system:masters with a nonzero unused
-    //    trailing base64 padding bit and block 2 is benign O=developers -> must
-    //    select block 1 (matching Go encoding/pem.Decode) and return 403 Forbidden.
-    let flip_unused_pad_bit = |pem: &str| -> Option<String> {
+    //    trailing base64 padding bit (`=` AND `==`) and block 2 is benign
+    //    O=developers -> must select block 1 (matching Go encoding/pem.Decode)
+    //    and return 403 Forbidden. Deterministic Ed25519 CN lengths (`+0/+1/+2`)
+    //    guarantee both `=` and `==` cases with 0% flake.
+    let flip_unused_pad_bit = |pem: &str| -> Option<(String, usize)> {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let end_pos = pem.find("-----END ")?;
@@ -427,82 +483,94 @@ async fn shipped_server_n4_certificate_subject_restriction() {
         }
         let pos = ALPHABET.iter().position(|&c| c == bytes[idx - 1])?;
         bytes[idx - 1] = ALPHABET[pos ^ 1];
-        Some(String::from_utf8(bytes).unwrap())
+        Some((String::from_utf8(bytes).unwrap(), pads))
     };
-    let benign_block = rk_authn::generate_csr("bob", &["developers".to_owned()])
-        .unwrap()
-        .csr_pem;
-    let mut padded_masters_block = None;
-    for suffix in 0..4 {
-        let cn = format!("eve-{}", "x".repeat(suffix));
-        let candidate = rk_authn::generate_csr(&cn, &["system:masters".to_owned()])
-            .unwrap()
-            .csr_pem;
-        if let Some(mutated) = flip_unused_pad_bit(&candidate) {
-            padded_masters_block = Some(mutated);
-            break;
+    let benign_block = signed_deterministic_ed25519_csr("bob", "developers");
+    let mut tested_masters_single = false;
+    let mut tested_masters_double = false;
+    for cn in ["eve", "eve1", "eve12"] {
+        let candidate = signed_deterministic_ed25519_csr(cn, "system:masters");
+        let Some((mutated, pads)) = flip_unused_pad_bit(&candidate) else {
+            continue;
+        };
+        let two_block_pem = format!("{mutated}{benign_block}");
+        let padded_two_block_csr = CsrObj(CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: format!("n4-padded-masters-two-block-{pads}"),
+                ..ObjectMeta::default()
+            },
+            spec: CertificateSigningRequestSpec {
+                request: Some(two_block_pem.into_bytes()),
+                signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
+                usages: vec!["client auth".to_owned()],
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        });
+        let err_padded = remote
+            .create_typed(&ctx, &padded_two_block_csr, &CreateOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_padded.status_code(),
+            Some(403),
+            "expected 403 for padded system:masters first block ({pads} pad), got {err_padded}"
+        );
+        assert!(
+            err_padded.to_string().contains(
+                "use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"
+            ),
+            "unexpected error for padded system:masters first block: {err_padded}"
+        );
+        if pads == 1 {
+            tested_masters_single = true;
+        } else if pads == 2 {
+            tested_masters_double = true;
         }
     }
-    let two_block_pem = format!("{}{benign_block}", padded_masters_block.unwrap());
-    let padded_two_block_csr = CsrObj(CertificateSigningRequest {
-        metadata: ObjectMeta {
-            name: "n4-padded-masters-two-block".to_owned(),
-            ..ObjectMeta::default()
-        },
-        spec: CertificateSigningRequestSpec {
-            request: Some(two_block_pem.into_bytes()),
-            signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
-            usages: vec!["client auth".to_owned()],
-            ..CertificateSigningRequestSpec::default()
-        },
-        ..CertificateSigningRequest::default()
-    });
-    let err_padded = remote
-        .create_typed(&ctx, &padded_two_block_csr, &CreateOptions::default())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err_padded.status_code(),
-        Some(403),
-        "expected 403 for padded system:masters first block, got {err_padded}"
-    );
     assert!(
-        err_padded.to_string().contains(
-            "use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"
-        ),
-        "unexpected error for padded system:masters first block: {err_padded}"
+        tested_masters_single && tested_masters_double,
+        "expected deterministic `=` and `==` padded system:masters cases"
     );
 
-    // 8. Benign CSR with a nonzero unused trailing base64 padding bit -> 201 Created.
-    let mut padded_benign_block = None;
-    for suffix in 0..4 {
-        let cn = format!("carol-{}", "x".repeat(suffix));
-        let candidate = rk_authn::generate_csr(&cn, &["engineering".to_owned()])
-            .unwrap()
-            .csr_pem;
-        if let Some(mutated) = flip_unused_pad_bit(&candidate) {
-            padded_benign_block = Some(mutated);
-            break;
+    // 8. Benign CSR with a nonzero unused trailing base64 padding bit (`=` AND `==`)
+    //    -> 201 Created.
+    let mut tested_benign_single = false;
+    let mut tested_benign_double = false;
+    for cn in ["carol", "carol1", "carol12"] {
+        let candidate = signed_deterministic_ed25519_csr(cn, "engineering");
+        let Some((mutated, pads)) = flip_unused_pad_bit(&candidate) else {
+            continue;
+        };
+        let name = format!("n4-padded-benign-{pads}");
+        let padded_ok_csr = CsrObj(CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: name.clone(),
+                ..ObjectMeta::default()
+            },
+            spec: CertificateSigningRequestSpec {
+                request: Some(mutated.into_bytes()),
+                signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
+                usages: vec!["client auth".to_owned()],
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        });
+        let created_padded = remote
+            .create_typed(&ctx, &padded_ok_csr, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(created_padded.0.metadata.name, name);
+        if pads == 1 {
+            tested_benign_single = true;
+        } else if pads == 2 {
+            tested_benign_double = true;
         }
     }
-    let padded_ok_csr = CsrObj(CertificateSigningRequest {
-        metadata: ObjectMeta {
-            name: "n4-padded-benign".to_owned(),
-            ..ObjectMeta::default()
-        },
-        spec: CertificateSigningRequestSpec {
-            request: Some(padded_benign_block.unwrap().into_bytes()),
-            signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
-            usages: vec!["client auth".to_owned()],
-            ..CertificateSigningRequestSpec::default()
-        },
-        ..CertificateSigningRequest::default()
-    });
-    let created_padded = remote
-        .create_typed(&ctx, &padded_ok_csr, &CreateOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(created_padded.0.metadata.name, "n4-padded-benign");
+    assert!(
+        tested_benign_single && tested_benign_double,
+        "expected deterministic `=` and `==` padded benign cases"
+    );
 
     handle.shutdown().await.unwrap();
 }

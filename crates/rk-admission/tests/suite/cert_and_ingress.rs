@@ -339,9 +339,12 @@ fn certificate_subject_restriction_matches_upstream_cases() {
     }
 
     // 12. Two-block PEM where block 1 carries O=system:masters with a nonzero
-    //     unused trailing base64 padding bit and block 2 is benign: must select
-    //     block 1 (matching Go encoding/pem.Decode) and return 403 Forbidden.
-    let flip_unused_pad_bit = |pem: &str| -> Option<String> {
+    //     unused trailing base64 padding bit (`=` AND `==`) and block 2 is
+    //     benign: must select block 1 (matching Go encoding/pem.Decode) and
+    //     return 403 Forbidden. Uses deterministic fixed-length Ed25519 DER so
+    //     CN lengths differing by 0, 1, 2 bytes deterministically hit both
+    //     `len % 3 == 1` (`==`) and `len % 3 == 2` (`=`) with 0% flake.
+    let flip_unused_pad_bit = |pem: &str| -> Option<(String, usize)> {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let end_pos = pem.find("-----END ")?;
@@ -360,41 +363,89 @@ fn certificate_subject_restriction_matches_upstream_cases() {
         }
         let pos = ALPHABET.iter().position(|&c| c == bytes[idx - 1])?;
         bytes[idx - 1] = ALPHABET[pos ^ 1];
-        Some(String::from_utf8(bytes).unwrap())
+        Some((String::from_utf8(bytes).unwrap(), pads))
     };
-    let benign_pem = rk_authn::generate_csr("bob", &["developers".to_owned()])
-        .unwrap()
-        .csr_pem;
-    let mut padded_masters_pem = None;
-    for suffix in 0..4 {
-        let cn = format!("eve-{}", "x".repeat(suffix));
-        let candidate = rk_authn::generate_csr(&cn, &[SYSTEM_MASTERS_GROUP.to_owned()])
-            .unwrap()
-            .csr_pem;
-        if let Some(mutated) = flip_unused_pad_bit(&candidate) {
-            padded_masters_pem = Some(mutated);
-            break;
+    let deterministic_csr = |cn: &str, org: &str| -> String {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 3);
+            out.push(tag);
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        let org_rdn = tlv(
+            0x31,
+            &tlv(
+                0x30,
+                &[tlv(0x06, &[0x55, 0x04, 0x0A]), tlv(0x0C, org.as_bytes())].concat(),
+            ),
+        );
+        let cn_rdn = tlv(
+            0x31,
+            &tlv(
+                0x30,
+                &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())].concat(),
+            ),
+        );
+        let subject = tlv(0x30, &[org_rdn, cn_rdn].concat());
+        let ed_alg = tlv(0x30, &tlv(0x06, &[0x2B, 0x65, 0x70]));
+        let mut pub_bits = vec![0x00];
+        pub_bits.extend_from_slice(&[0x42; 32]);
+        let spki = tlv(0x30, &[ed_alg.clone(), tlv(0x03, &pub_bits)].concat());
+        let cri = tlv(
+            0x30,
+            &[tlv(0x02, &[0x00]), subject, spki, tlv(0xA0, &[])].concat(),
+        );
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(&[0x11; 64]);
+        let der = tlv(0x30, &[cri, ed_alg, tlv(0x03, &sig_bits)].concat());
+        rk_authn::encode_pem("CERTIFICATE REQUEST", &der)
+    };
+    let benign_pem = deterministic_csr("bob", "developers");
+    let mut tested_single_pad = false;
+    let mut tested_double_pad = false;
+    for cn in ["eve", "eve1", "eve12"] {
+        let candidate = deterministic_csr(cn, SYSTEM_MASTERS_GROUP);
+        let Some((mutated, pads)) = flip_unused_pad_bit(&candidate) else {
+            continue;
+        };
+        let two_block_pem = format!("{mutated}{benign_pem}");
+        let name = format!("padded-masters-first-{pads}");
+        let mut two_block_csr = csr_object(
+            &name,
+            KUBE_APISERVER_CLIENT_SIGNER_NAME,
+            two_block_pem.into_bytes(),
+        );
+        let err = chain
+            .admit(
+                &csr_attrs(&name, AdmissionOperation::Create),
+                &mut two_block_csr,
+                None,
+                &state,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+        assert_eq!(err.status_code(), 403);
+        assert_eq!(
+            err.message(),
+            format!(
+                r#"certificatesigningrequests.certificates.k8s.io "{name}" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"#
+            )
+        );
+        if pads == 1 {
+            tested_single_pad = true;
+        } else if pads == 2 {
+            tested_double_pad = true;
         }
     }
-    let two_block_pem = format!("{}{benign_pem}", padded_masters_pem.unwrap());
-    let mut two_block_csr = csr_object(
-        "padded-masters-first",
-        KUBE_APISERVER_CLIENT_SIGNER_NAME,
-        two_block_pem.into_bytes(),
-    );
-    let err = chain
-        .admit(
-            &csr_attrs("padded-masters-first", AdmissionOperation::Create),
-            &mut two_block_csr,
-            None,
-            &state,
-        )
-        .unwrap_err();
-    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
-    assert_eq!(err.status_code(), 403);
-    assert_eq!(
-        err.message(),
-        r#"certificatesigningrequests.certificates.k8s.io "padded-masters-first" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"#
+    assert!(
+        tested_single_pad && tested_double_pad,
+        "expected deterministic `=` and `==` trailing-bit admission checks"
     );
 }
 

@@ -1168,19 +1168,11 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn rfind_begin_line(before_end: &[u8], begin_prefix: &[u8]) -> Option<usize> {
-    let mut pos = before_end.len();
-    while pos >= begin_prefix.len() {
-        let slice = before_end.get(..pos).unwrap_or_default();
-        let rel = slice
-            .windows(begin_prefix.len())
-            .rposition(|w| w == begin_prefix)?;
-        if rel == 0 || before_end.get(rel.saturating_sub(1)) == Some(&b'\n') {
-            return Some(rel);
-        }
-        pos = rel + begin_prefix.len() - 1;
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(haystack.len());
     }
-    None
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 fn split_pem_line(data: &[u8]) -> (&[u8], &[u8], usize) {
@@ -1207,111 +1199,182 @@ fn split_pem_line(data: &[u8]) -> (&[u8], &[u8], usize) {
     (line, rest, consumed)
 }
 
-/// Validates ASN.1 DER OBJECT IDENTIFIER content octets (X.690 §8.19):
-/// non-empty body, final octet has high bit `0` (no unterminated base-128
-/// component), and no non-minimal leading `0x80` subidentifier octet.
+/// Validates ASN.1 DER OBJECT IDENTIFIER content octets (X.690 §8.19 and Go
+/// `encoding/asn1.parseObjectIdentifier` / `parseBase128Int`): non-empty body,
+/// final octet has high bit `0` (no unterminated base-128 component), no
+/// non-minimal leading `0x80` subidentifier octet, and every decoded base-128
+/// component fits in `i32::MAX` (`<= 0x7FFF_FFFF`).
 pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
-    let Some(&last) = oid.last() else {
+    const MAX_OID_COMPONENT: u64 = 0x7FFF_FFFF;
+    if oid.is_empty() {
         return Err(AuthError::invalid_certificate(format!("empty {what}")));
-    };
-    if last & 0x80 != 0 {
-        return Err(AuthError::invalid_certificate(format!(
-            "unterminated base-128 OID component in {what}"
-        )));
     }
-    let mut at_start = true;
+    let mut shifted: u8 = 0;
+    let mut value: u64 = 0;
     for &b in oid {
-        if at_start && b == 0x80 {
+        // 5 * 7 bits == 35 bits -> any 6th byte is either non-minimal or > i32::MAX.
+        if shifted == 5 {
+            return Err(AuthError::invalid_certificate(format!(
+                "base-128 OID component exceeds i32::MAX in {what}"
+            )));
+        }
+        if shifted == 0 && b == 0x80 {
             return Err(AuthError::invalid_certificate(format!(
                 "non-minimal base-128 OID component in {what}"
             )));
         }
-        at_start = (b & 0x80) == 0;
+        value = (value << 7) | u64::from(b & 0x7F);
+        shifted += 1;
+        if b & 0x80 == 0 {
+            if value > MAX_OID_COMPONENT {
+                return Err(AuthError::invalid_certificate(format!(
+                    "base-128 OID component exceeds i32::MAX in {what}"
+                )));
+            }
+            shifted = 0;
+            value = 0;
+        }
+    }
+    if shifted != 0 {
+        return Err(AuthError::invalid_certificate(format!(
+            "unterminated base-128 OID component in {what}"
+        )));
     }
     Ok(())
 }
 
 /// Decodes the first valid PEM block in `data` (ignoring preamble and trailing
-/// data, including non-UTF-8 bytes outside the block), mirroring Go's
-/// `encoding/pem.Decode` (including non-strict `base64.StdEncoding` decoding
-/// of nonzero unused trailing padding bits).
+/// data, including non-UTF-8 bytes outside the block), mirroring Go 1.26.11
+/// `encoding/pem.Decode` (`pem.go:89-198`), including single-candidate
+/// line-boundary `-----BEGIN ` selection and non-strict `base64.StdEncoding`
+/// decoding of nonzero unused trailing padding bits.
 pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
     if data.len() > MAX_PEM_BYTES {
         return Err(AuthError::invalid_certificate("PEM input exceeds limit"));
     }
-    const BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
-    const END_PREFIX: &[u8] = b"\n-----END ";
-    const DASHES: &[u8] = b"-----";
+    const PEM_START_NO_NL: &[u8] = b"-----BEGIN ";
+    const PEM_END: &[u8] = b"\n-----END ";
+    const PEM_END_OF_LINE: &[u8] = b"-----";
+
+    let Ok(pem_end_len) = isize::try_from(PEM_END.len()) else {
+        return Ok(None);
+    };
 
     let mut rest = data;
+    let mut end_trailer_index: isize = 0;
     loop {
-        let Some(end_rel) = find_subslice(rest, END_PREFIX) else {
+        // Go encoding/pem/pem.go:98-101
+        let Ok(advance) = usize::try_from(end_trailer_index) else {
             return Ok(None);
         };
-        let after_end_prefix = end_rel + END_PREFIX.len();
-        let before_end = rest.get(..end_rel).unwrap_or_default();
-        let Some(begin_pos) = rfind_begin_line(before_end, BEGIN_PREFIX) else {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
+        let Some(next_rest) = rest.get(advance..) else {
+            return Ok(None);
+        };
+        rest = next_rest;
+
+        // Go encoding/pem/pem.go:106-117: find first `\n-----END `, then check
+        // ONLY the single last `-----BEGIN ` before it; if it is not at a line
+        // boundary, skip this candidate block (no backward re-search).
+        let Some(end_idx_u) = find_subslice(rest, PEM_END) else {
+            return Ok(None);
+        };
+        let Ok(mut end_index) = isize::try_from(end_idx_u) else {
+            return Ok(None);
+        };
+        end_trailer_index = end_index + pem_end_len;
+
+        let before_end = rest.get(..end_idx_u).unwrap_or_default();
+        let Some(begin_idx_u) = rfind_subslice(before_end, PEM_START_NO_NL) else {
             continue;
         };
-        let after_begin_prefix = begin_pos + BEGIN_PREFIX.len();
-        let from_type = rest.get(after_begin_prefix..).unwrap_or_default();
-        let (type_line, _after_type, consumed) = split_pem_line(from_type);
-        let Some(block_type) = type_line.strip_suffix(DASHES) else {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
-            continue;
-        };
-        let body_start = after_begin_prefix + consumed;
-        if body_start > end_rel + 1 {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
+        if begin_idx_u > 0 && rest.get(begin_idx_u - 1) != Some(&b'\n') {
             continue;
         }
-        // Skip optional RFC 1421 `Key: Value` header lines.
-        let mut cursor = body_start;
+        let skip = begin_idx_u + PEM_START_NO_NL.len();
+        let Ok(skip_i) = isize::try_from(skip) else {
+            return Ok(None);
+        };
+        let Some(after_begin) = rest.get(skip..) else {
+            return Ok(None);
+        };
+        rest = after_begin;
+        end_index -= skip_i;
+        end_trailer_index -= skip_i;
+
+        // Go encoding/pem/pem.go:119-127
+        let (type_line, after_type, consumed) = split_pem_line(rest);
+        let Ok(consumed_i) = isize::try_from(consumed) else {
+            return Ok(None);
+        };
+        rest = after_type;
+        end_index -= consumed_i;
+        end_trailer_index -= consumed_i;
+        let Some(block_type) = type_line.strip_suffix(PEM_END_OF_LINE) else {
+            continue;
+        };
+
+        // Go encoding/pem/pem.go:134-160: skip optional RFC 1421 `Key: Value` headers.
         let mut has_headers = false;
-        while cursor < end_rel {
-            let rem = rest.get(cursor..end_rel).unwrap_or_default();
-            let (line, _, line_len) = split_pem_line(rem);
-            if line.contains(&b':') {
-                has_headers = true;
-                cursor += line_len;
-            } else {
+        loop {
+            if rest.is_empty() {
+                return Ok(None);
+            }
+            let (line, next, line_consumed) = split_pem_line(rest);
+            if !line.contains(&b':') {
                 break;
             }
+            let Ok(line_consumed_i) = isize::try_from(line_consumed) else {
+                return Ok(None);
+            };
+            has_headers = true;
+            rest = next;
+            end_index -= line_consumed_i;
+            end_trailer_index -= line_consumed_i;
         }
-        if has_headers
-            && (cursor > end_rel
-                || (cursor == end_rel && rest.get(cursor.saturating_sub(1)) != Some(&b'\n')))
-        {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
-            continue;
-        }
-        let end_tail = rest.get(after_end_prefix..).unwrap_or_default();
-        let (end_line, _, _) = split_pem_line(end_tail);
-        let Some(end_type) = end_line.strip_suffix(DASHES) else {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
-            continue;
-        };
-        if end_type != block_type {
-            rest = rest.get(after_end_prefix..).unwrap_or_default();
+        if has_headers && end_index < 0 {
             continue;
         }
 
-        let b64_raw = if cursor < end_rel {
-            rest.get(cursor..end_rel).unwrap_or_default()
-        } else {
-            &[]
+        // Go encoding/pem/pem.go:164-180
+        let Ok(et_idx) = usize::try_from(end_trailer_index) else {
+            continue;
         };
-        let mut b64_clean = Vec::with_capacity(b64_raw.len());
-        for &b in b64_raw {
-            if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                b64_clean.push(b);
+        let Some(end_trailer_full) = rest.get(et_idx..) else {
+            continue;
+        };
+        let end_trailer_len = block_type.len() + PEM_END_OF_LINE.len();
+        let (Some(end_trailer), Some(rest_of_end_line)) = (
+            end_trailer_full.get(..end_trailer_len),
+            end_trailer_full.get(end_trailer_len..),
+        ) else {
+            continue;
+        };
+        if !end_trailer.starts_with(block_type) || !end_trailer.ends_with(PEM_END_OF_LINE) {
+            continue;
+        }
+        let (trailing_on_end_line, _, _) = split_pem_line(rest_of_end_line);
+        if !trailing_on_end_line.is_empty() {
+            continue;
+        }
+
+        // Go encoding/pem/pem.go:182-191
+        if end_index > 0 {
+            let Ok(b64_end) = usize::try_from(end_index) else {
+                continue;
+            };
+            let b64_raw = rest.get(..b64_end).unwrap_or_default();
+            let mut b64_clean = Vec::with_capacity(b64_raw.len());
+            for &b in b64_raw {
+                if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    b64_clean.push(b);
+                }
             }
+            if let Ok(decoded) = B64_STANDARD_LENIENT_TRAILING.decode(&b64_clean) {
+                return Ok(Some((block_type.to_vec(), decoded)));
+            }
+        } else {
+            return Ok(Some((block_type.to_vec(), Vec::new())));
         }
-        if let Ok(decoded) = B64_STANDARD_LENIENT_TRAILING.decode(&b64_clean) {
-            return Ok(Some((block_type.to_vec(), decoded)));
-        }
-        rest = rest.get(after_end_prefix..).unwrap_or_default();
     }
 }
 
@@ -1533,5 +1596,63 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(selected, der_double_pad);
+    }
+
+    #[test]
+    fn first_pem_block_skips_non_line_boundary_begin_matching_go() {
+        let der1 = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+        let der2 = vec![0x30, 0x03, 0x02, 0x01, 0x02];
+        let b64_1 = B64_STANDARD.encode(&der1);
+
+        // Embedded non-line-boundary `-----BEGIN ` inside block 1's header:
+        // Go 1.26.11 encoding/pem.Decode (pem.go:100-120) checks ONLY the
+        // single last `-----BEGIN ` before `\n-----END ` and skips block 1
+        // without searching backward, selecting block 2 instead.
+        let embedded_then_valid = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\nX-Note: -----BEGIN embedded\n\n{b64_1}\n-----END CERTIFICATE REQUEST-----\n{}",
+            encode_pem("CERTIFICATE REQUEST", &der2)
+        );
+        let (label, selected) = decode_first_pem_block(embedded_then_valid.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, b"CERTIFICATE REQUEST");
+        assert_eq!(selected, der2);
+
+        // Standalone block with embedded non-line-boundary `-----BEGIN ` -> None.
+        let embedded_only = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\nX-Note: -----BEGIN embedded\n\n{b64_1}\n-----END CERTIFICATE REQUEST-----\n"
+        );
+        assert!(
+            decode_first_pem_block(embedded_only.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-line-boundary `-----BEGIN CERTIFICATE REQUEST-----` (with valid
+        // trailing `-----`) must ALSO be skipped, selecting block 2 instead.
+        let prefixed_then_valid = format!(
+            "prefix-----BEGIN CERTIFICATE REQUEST-----\n{b64_1}\n-----END CERTIFICATE REQUEST-----\n{}",
+            encode_pem("CERTIFICATE REQUEST", &der2)
+        );
+        let (label, selected) = decode_first_pem_block(prefixed_then_valid.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, b"CERTIFICATE REQUEST");
+        assert_eq!(selected, der2);
+    }
+
+    #[test]
+    fn validate_der_oid_enforces_go_i32_max_component_cap() {
+        // Exact i32::MAX (0x7FFF_FFFF = 2147483647) is accepted (1.2.2147483647).
+        assert!(validate_der_oid(&[0x2A, 0x87, 0xFF, 0xFF, 0xFF, 0x7F], "test OID").is_ok());
+
+        // i32::MAX + 1 (0x8000_0000 = 2147483648) is rejected.
+        assert!(validate_der_oid(&[0x2A, 0x88, 0x80, 0x80, 0x80, 0x00], "test OID").is_err());
+
+        // 6-byte base-128 component is rejected even if low bits are zero.
+        assert!(validate_der_oid(&[0x2A, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00], "test OID").is_err());
+
+        // First subidentifier (40*v1 + v2) exceeding i32::MAX is also rejected.
+        assert!(validate_der_oid(&[0x88, 0x80, 0x80, 0x80, 0x00], "test OID").is_err());
     }
 }

@@ -591,25 +591,47 @@ fn validate_single_der(bytes: &[u8], what: &str) -> AuthResult<()> {
     check().map_err(|e| AuthError::invalid_certificate(format!("malformed DER in CSR {what}: {e}")))
 }
 
+/// Attempts to parse a single raw attribute TLV as a PKCS#10 `Attribute`
+/// (`SEQUENCE { OID, SET OF RawValue }` with a valid DER OID and at least one
+/// DER element), mirroring Go `crypto/x509.parseCSRExtensions` which skips
+/// attributes that do not unmarshal into `pkcs10Attribute`.
+fn parse_pkcs10_attribute(tag: u8, attr: &[u8]) -> Option<(&[u8], &[u8])> {
+    if tag != TAG_SEQUENCE {
+        return None;
+    }
+    let mut ar = DerReader::new(attr);
+    let oid = ar.expect_tag(TAG_OID).ok()?;
+    let values = ar.expect_tag(TAG_SET).ok()?;
+    ar.ensure_empty().ok()?;
+    der::validate_der_oid(oid, "CSR attribute OID").ok()?;
+    let mut vr = DerReader::new(values);
+    if vr.is_empty() {
+        return None;
+    }
+    while !vr.is_empty() {
+        vr.read_tlv().ok()?;
+    }
+    Some((oid, values))
+}
+
 /// Structural validation of the PKCS#10 `attributes` (`[0] SET OF
-/// Attribute`): every `Attribute` is `SEQUENCE { OID, SET OF value }` with
-/// well-formed nested DER values, and every `extensionRequest` extension is
-/// `SEQUENCE { OID, BOOLEAN?, OCTET STRING }` whose `extnValue` is exactly
-/// one well-formed DER element (upstream `x509.ParseCertificateRequest`
-/// parses all of it before accepting a request).
+/// Attribute`): top-level entries must be valid DER TLVs (matching Go's
+/// `[]asn1.RawValue` unmarshal of `RawAttributes`), unrecognized or malformed
+/// individual attributes are skipped (matching Go `crypto/x509.parseCSRExtensions`),
+/// and every `extensionRequest` attribute's extensions are strictly validated
+/// (`SEQUENCE { OID, BOOLEAN?, OCTET STRING }` with valid DER OID and
+/// well-formed `extnValue` DER).
 fn validate_attributes(body: &[u8]) -> AuthResult<()> {
     let mut r = DerReader::new(body);
     while !r.is_empty() {
-        let attr = r.expect_tag(TAG_SEQUENCE)?;
-        let mut ar = DerReader::new(attr);
-        let oid = ar.expect_tag(TAG_OID)?;
-        let values = ar.expect_tag(TAG_SET)?;
-        ar.ensure_empty()?;
-        der::validate_der_oid(oid, "CSR attribute OID")?;
-        validate_der_elements(values, MAX_NESTED_DER_DEPTH)?;
+        let (tag, attr) = r.read_tlv()?;
+        let Some((oid, values)) = parse_pkcs10_attribute(tag, attr) else {
+            continue;
+        };
         if oid != OID_EXTENSION_REQUEST {
             continue;
         }
+        validate_der_elements(values, MAX_NESTED_DER_DEPTH)?;
         let mut vr = DerReader::new(values);
         while !vr.is_empty() {
             let exts = vr.expect_tag(TAG_SEQUENCE)?;
@@ -703,11 +725,10 @@ fn parse_subject_fields(
 fn parse_attributes(body: &[u8], out: &mut ParsedCsr) -> AuthResult<()> {
     let mut r = DerReader::new(body);
     while !r.is_empty() {
-        let attr = r.expect_tag(TAG_SEQUENCE)?;
-        let mut ar = DerReader::new(attr);
-        let oid = ar.expect_tag(TAG_OID)?;
-        let values = ar.expect_tag(TAG_SET)?;
-        ar.ensure_empty()?;
+        let (tag, attr) = r.read_tlv()?;
+        let Some((oid, values)) = parse_pkcs10_attribute(tag, attr) else {
+            continue;
+        };
         if oid != OID_EXTENSION_REQUEST {
             continue;
         }
@@ -1315,14 +1336,17 @@ mod tests {
             )
         };
 
-        // Unterminated base-128 component (`last_byte & 0x80 != 0`) and
-        // non-minimal leading `0x80` subidentifier bytes are rejected in BOTH
-        // signatureAlgorithm and public-key AlgorithmIdentifier OIDs.
+        // Unterminated base-128 component (`last_byte & 0x80 != 0`),
+        // non-minimal leading `0x80` subidentifier bytes, and components
+        // exceeding `i32::MAX` are rejected in BOTH signatureAlgorithm and
+        // public-key AlgorithmIdentifier OIDs.
         for bad_oid in [
             &[0x80][..],
             &[0x2B, 0x85][..],
             &[0x80, 0x2B][..],
             &[0x2B, 0x80, 0x01][..],
+            &[0x2A, 0x88, 0x80, 0x80, 0x80, 0x00][..],
+            &[0x2A, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00][..],
         ] {
             let bad_sig_alg = der::encode_sequence(&der::encode_oid(bad_oid));
             assert!(
@@ -1377,18 +1401,21 @@ mod tests {
     fn csr_pem_with_nonzero_unused_padding_bits_matches_go_first_block() {
         let mut tested_single_pad = false;
         let mut tested_double_pad = false;
-        let benign = generate_csr("bob", &["developers".to_owned()]).unwrap();
+        let (benign_pem, _) = sign_deterministic_ed25519_csr("bob", &["developers".to_owned()]);
 
-        for suffix in 0..8 {
-            let cn = format!("alice-{}", "x".repeat(suffix));
-            let masters = generate_csr(&cn, &["system:masters".to_owned()]).unwrap();
-            let canonical_der = decode_csr_pem_first(masters.csr_pem.as_bytes()).unwrap();
+        // Deterministic fixed-length Ed25519 CSRs with CN lengths differing by
+        // 0, 1, 2 bytes span all three DER length residues mod 3 (0, 1, 2),
+        // guaranteeing both `=` (rem == 2) and `==` (rem == 1) padding cases
+        // on every run with zero randomness.
+        for cn in ["alice", "alice1", "alice12"] {
+            let (masters_pem, canonical_der) =
+                sign_deterministic_ed25519_csr(cn, &["system:masters".to_owned()]);
             let rem = canonical_der.len() % 3;
             if rem == 0 {
                 continue;
             }
-            let mutated_pem = set_nonzero_unused_padding_bit(&masters.csr_pem).unwrap();
-            assert_ne!(mutated_pem, masters.csr_pem);
+            let mutated_pem = set_nonzero_unused_padding_bit(&masters_pem).unwrap();
+            assert_ne!(mutated_pem, masters_pem);
 
             // Selected DER bytes must equal canonical block 1 DER bytes.
             let selected_der = decode_csr_pem_first(mutated_pem.as_bytes()).unwrap();
@@ -1396,7 +1423,7 @@ mod tests {
 
             // Two-block PEM: block 1 is O=system:masters with nonzero unused
             // padding bit, block 2 is benign O=developers. Must select block 1!
-            let two_block = format!("{mutated_pem}{}", benign.csr_pem);
+            let two_block = format!("{mutated_pem}{benign_pem}");
             assert_eq!(
                 decode_csr_pem_first(two_block.as_bytes()).unwrap(),
                 canonical_der
@@ -1409,9 +1436,6 @@ mod tests {
                 tested_single_pad = true;
             } else if rem == 1 {
                 tested_double_pad = true;
-            }
-            if tested_single_pad && tested_double_pad {
-                break;
             }
         }
         assert!(
@@ -1431,5 +1455,202 @@ mod tests {
         let parsed = parse_csr_pem_first(&combined).unwrap();
         assert_eq!(parsed.subject_cn.as_deref(), Some("system:node:node-a"));
         assert_eq!(parsed.public_key, node_a.public_key);
+    }
+
+    fn sign_deterministic_ed25519_csr_with_raw_attrs(
+        cn: &str,
+        orgs: &[String],
+        raw_attributes: &[u8],
+    ) -> (String, Vec<u8>) {
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x42; 32]).unwrap();
+        let ed_alg = der::encode_sequence(&der::encode_oid(OID_ED25519));
+        let spki = der::encode_sequence(
+            &[
+                ed_alg.clone(),
+                der::encode_bit_string(kp.public_key().as_ref(), 0),
+            ]
+            .concat(),
+        );
+        let cri = der::encode_sequence(
+            &[
+                der::encode_integer_unsigned(&[0]),
+                der::encode_name(cn, orgs),
+                spki,
+                der::encode_tlv(TAG_CTX_CONSTRUCTED_0, raw_attributes),
+            ]
+            .concat(),
+        );
+        let sig = kp.sign(&cri);
+        let csr_der =
+            der::encode_sequence(&[cri, ed_alg, der::encode_bit_string(sig.as_ref(), 0)].concat());
+        let pem = der::encode_pem(CSR_PEM_LABEL, &csr_der);
+        (pem, csr_der)
+    }
+
+    fn sign_deterministic_ed25519_csr(cn: &str, orgs: &[String]) -> (String, Vec<u8>) {
+        sign_deterministic_ed25519_csr_with_raw_attrs(cn, orgs, &[])
+    }
+
+    fn inject_embedded_begin_header(pem: &str) -> String {
+        let marker = "-----BEGIN CERTIFICATE REQUEST-----\n";
+        let rest = pem.strip_prefix(marker).unwrap();
+        format!("{marker}X-Note: -----BEGIN embedded\n\n{rest}")
+    }
+
+    #[test]
+    fn csr_pem_embedded_non_line_boundary_begin_matches_go_selection() {
+        // Pair 1: two benign, distinguishable subjects; block 1 has an embedded
+        // non-line-boundary `-----BEGIN ` in a header line -> Go encoding/pem.Decode
+        // skips block 1 and selects block 2's exact DER bytes.
+        let (alpha_pem, _alpha_der) =
+            sign_deterministic_ed25519_csr("alice", &["team-alpha".to_owned()]);
+        let (beta_pem, beta_der) = sign_deterministic_ed25519_csr("bob", &["team-beta".to_owned()]);
+        let benign_pair = format!("{}{beta_pem}", inject_embedded_begin_header(&alpha_pem));
+        assert_eq!(
+            decode_csr_pem_first(benign_pair.as_bytes()).unwrap(),
+            beta_der
+        );
+        verify_pkcs10_pem(benign_pair.as_bytes()).unwrap();
+        let subj = parse_csr_subject_pem(benign_pair.as_bytes()).unwrap();
+        assert_eq!(subj.common_name.as_deref(), Some("bob"));
+        assert_eq!(subj.organizations, vec!["team-beta"]);
+
+        // Pair 2: O=system:masters in block 1 (embedded BEGIN) + benign block 2
+        // -> selects block 2's exact DER bytes (matching Go).
+        let (masters_pem, masters_der) =
+            sign_deterministic_ed25519_csr("eve", &["system:masters".to_owned()]);
+        let (carol_pem, carol_der) =
+            sign_deterministic_ed25519_csr("carol", &["developers".to_owned()]);
+        let masters_first = format!("{}{carol_pem}", inject_embedded_begin_header(&masters_pem));
+        assert_eq!(
+            decode_csr_pem_first(masters_first.as_bytes()).unwrap(),
+            carol_der
+        );
+        verify_pkcs10_pem(masters_first.as_bytes()).unwrap();
+        assert_eq!(
+            parse_csr_subject_pem(masters_first.as_bytes())
+                .unwrap()
+                .organizations,
+            vec!["developers"]
+        );
+
+        // Pair 3: benign block 1 (embedded BEGIN) + O=system:masters block 2
+        // -> selects block 2's exact DER bytes so O=system:masters is enforced.
+        let benign_first = format!("{}{masters_pem}", inject_embedded_begin_header(&carol_pem));
+        assert_eq!(
+            decode_csr_pem_first(benign_first.as_bytes()).unwrap(),
+            masters_der
+        );
+        verify_pkcs10_pem(benign_first.as_bytes()).unwrap();
+        assert_eq!(
+            parse_csr_subject_pem(benign_first.as_bytes())
+                .unwrap()
+                .organizations,
+            vec!["system:masters"]
+        );
+    }
+
+    #[test]
+    fn csr_oid_i32_max_overflow_rejected_and_unrelated_malformed_attribute_skipped() {
+        // (a) Requested extension OID with a component > i32::MAX (0x8000_0000)
+        //     must be rejected (matching Go encoding/asn1.parseObjectIdentifier).
+        let overflow_oid = &[0x2A, 0x88, 0x80, 0x80, 0x80, 0x00][..];
+        let six_byte_oid = &[0x2A, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00][..];
+        let max_i32_oid = &[0x2A, 0x87, 0xFF, 0xFF, 0xFF, 0x7F][..];
+        let mk_ext_req = |ext_oid: &[u8]| {
+            let ext = der::encode_extension(ext_oid, false, &der::encode_sequence(&[]));
+            let exts = der::encode_sequence(&ext);
+            let mut attr = der::encode_oid(OID_EXTENSION_REQUEST);
+            attr.extend_from_slice(&der::encode_set(&exts));
+            der::encode_sequence(&attr)
+        };
+
+        for bad_ext_oid in [overflow_oid, six_byte_oid] {
+            let attrs = mk_ext_req(bad_ext_oid);
+            let (pem, der_bytes) = sign_deterministic_ed25519_csr_with_raw_attrs(
+                "alice",
+                &["developers".to_owned()],
+                &attrs,
+            );
+            assert!(
+                parse_csr_subject_der(&der_bytes).is_err(),
+                "expected extension OID {bad_ext_oid:02x?} > i32::MAX to be rejected"
+            );
+            assert!(
+                verify_pkcs10_pem(pem.as_bytes()).is_err(),
+                "expected verify_pkcs10_pem to reject extension OID {bad_ext_oid:02x?}"
+            );
+        }
+
+        // Exact i32::MAX extension OID is accepted.
+        let (ok_max_pem, _) = sign_deterministic_ed25519_csr_with_raw_attrs(
+            "alice",
+            &["developers".to_owned()],
+            &mk_ext_req(max_i32_oid),
+        );
+        verify_pkcs10_pem(ok_max_pem.as_bytes()).unwrap();
+        assert_eq!(
+            parse_csr_subject_pem(ok_max_pem.as_bytes())
+                .unwrap()
+                .organizations,
+            vec!["developers"]
+        );
+
+        // (b) Unrelated attribute with a malformed OID (unterminated or > i32::MAX)
+        //     or empty SET is skipped (matching Go crypto/x509.parseCSRExtensions),
+        //     not rejecting the valid CSR.
+        let bad_attr_unterminated_oid = der::encode_sequence(
+            &[
+                der::encode_oid(&[0x2B, 0x85]),
+                der::encode_set(&der::encode_tlv(der::TAG_UTF8_STRING, b"ignored")),
+            ]
+            .concat(),
+        );
+        let bad_attr_overflow_oid = der::encode_sequence(
+            &[
+                der::encode_oid(overflow_oid),
+                der::encode_set(&der::encode_tlv(der::TAG_UTF8_STRING, b"ignored")),
+            ]
+            .concat(),
+        );
+        let bad_attr_empty_set = der::encode_sequence(
+            &[der::encode_oid(&[0x2A, 0x03, 0x04]), der::encode_set(&[])].concat(),
+        );
+        let bad_attr_non_seq = der::encode_tlv(der::TAG_OCTET_STRING, b"opaque");
+
+        for bad_attr in [
+            bad_attr_unterminated_oid,
+            bad_attr_overflow_oid,
+            bad_attr_empty_set,
+            bad_attr_non_seq,
+        ] {
+            let (pem, _) = sign_deterministic_ed25519_csr_with_raw_attrs(
+                "alice",
+                &["developers".to_owned()],
+                &bad_attr,
+            );
+            verify_pkcs10_pem(pem.as_bytes()).unwrap();
+            let subj = parse_csr_subject_pem(pem.as_bytes()).unwrap();
+            assert_eq!(subj.common_name.as_deref(), Some("alice"));
+            assert_eq!(subj.organizations, vec!["developers"]);
+        }
+
+        // Still reject a malformed extension OID inside an extensionRequest that
+        // follows a skipped unrelated malformed attribute!
+        let mut combined_attrs = der::encode_sequence(
+            &[
+                der::encode_oid(&[0x2B, 0x85]),
+                der::encode_set(&der::encode_tlv(der::TAG_UTF8_STRING, b"ignored")),
+            ]
+            .concat(),
+        );
+        combined_attrs.extend_from_slice(&mk_ext_req(overflow_oid));
+        let (combined_pem, _) = sign_deterministic_ed25519_csr_with_raw_attrs(
+            "alice",
+            &["developers".to_owned()],
+            &combined_attrs,
+        );
+        assert!(verify_pkcs10_pem(combined_pem.as_bytes()).is_err());
+        assert!(parse_csr_subject_pem(combined_pem.as_bytes()).is_err());
     }
 }
