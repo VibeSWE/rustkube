@@ -27,9 +27,11 @@ use rk_client_api::{
 };
 use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
 use rk_raft_store::RaftStore;
+use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, KvStore as _, Revision, StoreError};
 use rk_wire::{Method, WireFormat};
 
-use crate::error::{ServerError, err_io};
+use crate::authz::{PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES};
+use crate::error::{ServerError, err_bootstrap, err_io};
 use crate::pki::create_dir_all_durable;
 
 /// Authorization decision captured in an [`AuditRecord`], kept distinct from
@@ -677,6 +679,166 @@ impl AuditingLoopback {
         &self.inner
     }
 
+    /// Audit sink wired to `--audit-log` and the in-memory audit ring.
+    #[must_use]
+    pub fn sink(&self) -> &Arc<AuditSink> {
+        &self.sink
+    }
+
+    async fn authorize_cluster_rbac_delete(
+        &self,
+        ctx: &RequestContext,
+        identity: &Identity,
+        target: &ObjectRef,
+        path: &str,
+        started: Instant,
+    ) -> Result<Option<CapturedAuthz>, ServerError> {
+        let (authz, captured) = Box::pin(scope_audit_capture(
+            self.inner
+                .pipeline()
+                .authorize_request(Method::Delete, path, identity),
+        ))
+        .await;
+        if let Err(e) = authz {
+            let code = u16::try_from(e.status().code).unwrap_or(403);
+            self.record_rest_completion(
+                ctx,
+                "delete",
+                &target.gvr.group,
+                &target.gvr.resource,
+                "",
+                "",
+                &target.name,
+                code,
+                e.to_string(),
+                started.elapsed(),
+                captured,
+            );
+            return Err(err_bootstrap(format!(
+                "authorize delete {}/{}: {e}",
+                target.gvr.resource, target.name
+            )));
+        }
+        Ok(captured)
+    }
+
+    /// Atomically deletes a cluster-scoped RBAC `(ClusterRole, ClusterRoleBinding)`
+    /// pair in ONE `RaftStore` [`BatchTxnRequest`] guarded by `ExpectRev::Exact`
+    /// on both observed revisions, while running the same authorization capture
+    /// and [`Self::record_rest_completion`] audit path as [`RkClient::delete`]
+    /// for BOTH resources.
+    ///
+    /// * Authorizes both `delete` requests through the pipeline's authorizer
+    ///   inside [`scope_audit_capture`] before touching the store; on denial,
+    ///   records the denied `403` audit event and returns `Err`.
+    /// * On `StoreError::Conflict`, zero mutations apply and NO false `"delete"`
+    ///   audit entry is emitted (`Ok(None)`).
+    /// * On commit, emits attributed `200` `delete` audit records for both
+    ///   `clusterroles/<name>` and `clusterrolebindings/<name>` via
+    ///   [`Self::record_rest_completion`] and returns `Ok(Some(commit_rev))`.
+    ///
+    /// # Errors
+    /// [`ServerError`] on authorization denial, path error, or storage failure.
+    pub(crate) async fn atomic_delete_cluster_rbac_pair(
+        &self,
+        ctx: &RequestContext,
+        store: &RaftStore,
+        name: &str,
+        role_rev: Revision,
+        binding_rev: Revision,
+    ) -> Result<Option<Revision>, ServerError> {
+        let started = Instant::now();
+        let role_target = ObjectRef::new(
+            rk_client_api::GroupVersionResource::new(
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterroles",
+            ),
+            NamespaceScope::Cluster,
+            name,
+        );
+        let binding_target = ObjectRef::new(
+            rk_client_api::GroupVersionResource::new(
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterrolebindings",
+            ),
+            NamespaceScope::Cluster,
+            name,
+        );
+        let role_path = role_target
+            .api_path()
+            .map_err(|e| err_bootstrap(format!("build ClusterRole/{name} path: {e}")))?;
+        let binding_path = binding_target
+            .api_path()
+            .map_err(|e| err_bootstrap(format!("build ClusterRoleBinding/{name} path: {e}")))?;
+
+        let impersonated: Identity;
+        let identity = match ctx.impersonate.as_ref() {
+            None => &ctx.identity,
+            Some(target_id) => {
+                let req = ImpersonationRequest::from_identity(target_id);
+                impersonated = self
+                    .inner
+                    .pipeline()
+                    .impersonate_fresh(&ctx.identity, &req)
+                    .await
+                    .map_err(|e| err_bootstrap(format!("impersonate for delete {name}: {e}")))?;
+                &impersonated
+            }
+        };
+
+        let role_captured = self
+            .authorize_cluster_rbac_delete(ctx, identity, &role_target, &role_path, started)
+            .await?;
+        let binding_captured = self
+            .authorize_cluster_rbac_delete(ctx, identity, &binding_target, &binding_path, started)
+            .await?;
+
+        let Some(commit_rev) =
+            atomic_delete_cluster_rbac_pair_in_store(store, name, role_rev, binding_rev).await?
+        else {
+            return Ok(None);
+        };
+        let duration = started.elapsed();
+
+        let fallback_capture = |resource: &str, path: &str| CapturedAuthz {
+            username: identity.username.clone(),
+            groups: identity.groups.clone(),
+            verb: "delete".to_owned(),
+            resource_request: true,
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            resource: resource.to_owned(),
+            subresource: String::new(),
+            namespace: String::new(),
+            name: name.to_owned(),
+            path: path.to_owned(),
+            decision: AuditDecision::Allow,
+            reason: String::new(),
+        };
+        for (target, path, captured) in [
+            (&role_target, &role_path, role_captured),
+            (&binding_target, &binding_path, binding_captured),
+        ] {
+            let cap =
+                captured.or_else(|| Some(fallback_capture(&target.gvr.resource, path.as_str())));
+            self.record_rest_completion(
+                ctx,
+                "delete",
+                &target.gvr.group,
+                &target.gvr.resource,
+                "",
+                "",
+                name,
+                200,
+                String::new(),
+                duration,
+                cap,
+            );
+        }
+        Ok(Some(commit_rev))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_audited<T, F>(
         &self,
@@ -900,6 +1062,40 @@ impl AuditingLoopback {
             }
         };
         self.sink.record_completion(completion);
+    }
+}
+
+/// Atomically deletes BOTH `/registry/clusterroles/<name>` and
+/// `/registry/clusterrolebindings/<name>` in ONE single Raft MVCC
+/// [`BatchTxnRequest`] guarded by `ExpectRev::Exact` on both observed
+/// revisions. Returns `Ok(Some(commit_rev))` on commit, or `Ok(None)` on
+/// `StoreError::Conflict` (with zero mutations applied to either key).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub(crate) async fn atomic_delete_cluster_rbac_pair_in_store(
+    store: &RaftStore,
+    name: &str,
+    role_rev: Revision,
+    binding_rev: Revision,
+) -> Result<Option<Revision>, ServerError> {
+    let mut role_key = Vec::with_capacity(PREFIX_CLUSTERROLES.len() + name.len());
+    role_key.extend_from_slice(PREFIX_CLUSTERROLES);
+    role_key.extend_from_slice(name.as_bytes());
+    let mut binding_key = Vec::with_capacity(PREFIX_CLUSTERROLEBINDINGS.len() + name.len());
+    binding_key.extend_from_slice(PREFIX_CLUSTERROLEBINDINGS);
+    binding_key.extend_from_slice(name.as_bytes());
+
+    let ops = vec![
+        BatchOp::delete(role_key).with_expect(ExpectRev::Exact(role_rev)),
+        BatchOp::delete(binding_key).with_expect(ExpectRev::Exact(binding_rev)),
+    ];
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(resp) => Ok(Some(resp.rev)),
+        Err(StoreError::Conflict { .. }) => Ok(None),
+        Err(e) => Err(err_bootstrap(format!(
+            "atomic delete legacy pair {name}: {e}"
+        ))),
     }
 }
 

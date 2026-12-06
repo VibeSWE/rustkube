@@ -10,6 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
 mod admission_n4_w5;
+mod rbac_controllers;
 mod service_cidr_bootstrap;
 
 use std::collections::BTreeMap;
@@ -3102,7 +3103,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:rk-serviceaccount-controller",
             &GetOptions::default(),
         )
         .await
@@ -3177,7 +3178,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:rk-serviceaccount-controller",
             &GetOptions::default(),
         )
         .await
@@ -3341,7 +3342,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     for role in [
         "system:node",
         "system:rk-rbac-syncer",
-        "system:controller:node-controller",
+        "system:rk-node-controller",
         "system:discovery",
     ] {
         remote1
