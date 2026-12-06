@@ -422,6 +422,8 @@ pub enum CelType {
     Timestamp,
     /// Kubernetes `resource.Quantity` (`rk_api_meta::Quantity`).
     Quantity,
+    /// Kubernetes CEL `Semver` (`semver(s)`; DRA `DeviceAttribute.version`).
+    Semver,
     /// Kubernetes CEL `URL` object (`url(s)`).
     Url,
     /// Kubernetes CEL `IP` address (`ip(s)`).
@@ -613,6 +615,7 @@ impl CelType {
             Self::Duration => h.byte(8),
             Self::Timestamp => h.byte(9),
             Self::Quantity => h.byte(10),
+            Self::Semver => h.byte(30),
             Self::Url => h.byte(11),
             Self::Ip => h.byte(12),
             Self::Cidr => h.byte(13),
@@ -700,6 +703,7 @@ impl fmt::Display for CelType {
             Self::Duration => f.write_str("google.protobuf.Duration"),
             Self::Timestamp => f.write_str("google.protobuf.Timestamp"),
             Self::Quantity => f.write_str("kubernetes.Quantity"),
+            Self::Semver => f.write_str("kubernetes.Semver"),
             Self::Url => f.write_str("kubernetes.URL"),
             Self::Ip => f.write_str("kubernetes.IP"),
             Self::Cidr => f.write_str("kubernetes.CIDR"),

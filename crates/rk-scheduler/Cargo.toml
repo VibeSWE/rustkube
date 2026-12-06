@@ -28,6 +28,10 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 [dev-dependencies]
 proptest.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
+# Real in-process apiserver for `tests/suite/real_api.rs` (dev-only edge;
+# the scheduler itself talks to the apiserver only through `RkClient`).
+rk-apiserver.workspace = true
+rk-mvcc-cacher.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [lints]

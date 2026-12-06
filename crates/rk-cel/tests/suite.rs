@@ -879,6 +879,7 @@ fn extra_vars_and_optional_old_self_work() {
     let extra = [ExtraVar {
         name: "maxAllowed",
         value: cap_doc.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
 
@@ -4003,6 +4004,7 @@ fn r8_fix5_shadowed_optional_variable_uses_receiver_method_costing() {
     let extra = [ExtraVar {
         name: "optional",
         value: opt_doc.root_ref(),
+        schema: None,
     }];
     let out_env = prog_env
         .eval_with_context(
@@ -6426,6 +6428,7 @@ fn message_construction_desugars_to_string_keyed_maps() {
     let extra = [ExtraVar {
         name: "object",
         value: obj.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
     let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
@@ -6511,6 +6514,7 @@ fn eval_with_context_charged_reports_cost_on_failure() {
     let extra = [ExtraVar {
         name: "object",
         value: obj.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
     let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
@@ -6777,4 +6781,91 @@ fn authorizer_library_consults_host_hook() {
             .contains("authorizer is not available in this context"),
         "{err}"
     );
+}
+
+/// R2 P1 #13: Kubernetes CEL `semver` library (`semver`, `isSemver`,
+/// `major/minor/patch`, `isGreaterThan/isLessThan/compareTo`, precedence
+/// equality ignoring build metadata), plus a per-evaluation `ExtraVar`
+/// runtime schema that surfaces a `Dyn`-declared string as a typed
+/// `kubernetes.Semver` (DRA `DeviceAttribute.version`).
+#[test]
+fn semver_library_and_runtime_typed_extra_var() {
+    for (expr, want) in [
+        (
+            "semver('1.2.3').major() == 1 && semver('1.2.3').patch() == 3",
+            true,
+        ),
+        ("semver('1.2.3').isGreaterThan(semver('1.2.3-rc.1'))", true),
+        (
+            "semver('1.0.0-alpha').isLessThan(semver('1.0.0-alpha.1'))",
+            true,
+        ),
+        ("semver('1.10.0').compareTo(semver('1.9.0')) == 1", true),
+        ("semver('1.0.0+a') == semver('1.0.0+b')", true),
+        ("isSemver('1.2') == false && isSemver('v1.2', true)", true),
+        ("semver('v01.2', true) == semver('1.2.0')", true),
+    ] {
+        assert_eq!(eval_bool_dyn(expr, "{}"), want, "{expr}");
+    }
+    // Strict parse failure is a runtime error (never silently false).
+    let env = CompileEnv::new(CelType::Dyn).without_old_self();
+    let bad = CompiledProgram::compile("semver('01.2.3').major() == 1", &env).unwrap();
+    let doc = DynDoc::parse_str("{}").unwrap();
+    let mut scratch = EvalScratch::new();
+    assert!(
+        bad.eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+            .is_err()
+    );
+    // Type errors are compile-time errors.
+    assert!(
+        CompiledProgram::compile("semver('1.0.0').isGreaterThan(quantity('1'))", &env).is_err()
+    );
+
+    // Runtime-typed extra var: `device.attributes.d.ver` declared `Dyn`.
+    let attr_map = CelType::map(
+        CelType::string(),
+        CelType::map(CelType::string(), CelType::Dyn),
+    );
+    let env = CompileEnv::new(CelType::Dyn).without_old_self().with_var(
+        "device",
+        CelType::object(rk_cel::ObjectSchema::new().with_field("attributes", attr_map)),
+    );
+    let prog = CompiledProgram::compile(
+        "device.attributes['d'].ver.isGreaterThan(semver('1.2.0')) && device.attributes['d'].ver == semver('1.3.0')",
+        &env,
+    )
+    .unwrap();
+    let dev = DynDoc::parse_str(r#"{"attributes":{"d":{"ver":"1.3.0"}}}"#).unwrap();
+    let runtime = CelType::object(rk_cel::ObjectSchema::new().with_field(
+        "attributes",
+        CelType::object(rk_cel::ObjectSchema::new().with_field(
+            "d",
+            CelType::object(rk_cel::ObjectSchema::new().with_field("ver", CelType::Semver)),
+        )),
+    ));
+    let null = DynDoc::parse_str("null").unwrap();
+    let typed = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: Some(&runtime),
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&typed);
+    assert_eq!(
+        prog.eval_with_context(&ctx, &mut scratch).unwrap().value,
+        EvalValue::Bool(true)
+    );
+    // Without the runtime schema the attribute is a plain string: comparing
+    // it as a semver is an error, never a silent `false`.
+    let untyped = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: None,
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&untyped);
+    let cmp_only = CompiledProgram::compile(
+        "device.attributes['d'].ver.isGreaterThan(semver('1.2.0'))",
+        &env,
+    )
+    .unwrap();
+    assert!(cmp_only.eval_with_context(&ctx, &mut scratch).is_err());
 }

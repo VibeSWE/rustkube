@@ -845,8 +845,14 @@ impl VolumeBinder {
     /// Deduplicated union of every CSI volume occupying a slot on `node`:
     /// live `VolumeAttachment`s, assigned pods' volumes and active scheduler
     /// reservations (assumed pods with their planned volumes), except the
-    /// pod `skip_uid`.
-    fn node_volumes(&self, node: &str, skip_uid: &str) -> BTreeSet<LimitSlot> {
+    /// pod `skip_uid` and the pods in `removed_uids` (preemption victims;
+    /// their live `VolumeAttachment`s keep charging the node until detached).
+    fn node_volumes(
+        &self,
+        node: &str,
+        skip_uid: &str,
+        removed_uids: &[&str],
+    ) -> BTreeSet<LimitSlot> {
         let mut out = BTreeSet::new();
         for (name, va) in &self.attachments {
             if va.node == node {
@@ -854,7 +860,7 @@ impl VolumeBinder {
             }
         }
         for (uid, refs) in self.node_pods.get(node).into_iter().flatten() {
-            if uid != skip_uid {
+            if uid != skip_uid && !removed_uids.contains(&uid.as_str()) {
                 self.pod_csi_volumes(refs, &mut out);
             }
         }
@@ -866,6 +872,21 @@ impl VolumeBinder {
     /// would exceed a driver's `CSINode` `allocatable.count`.
     #[must_use]
     pub fn volume_limits_ok(&self, pod: &Pod, node: NodeView<'_>, vols: &PodVolumes) -> bool {
+        self.volume_limits_ok_without(pod, node, vols, &[])
+    }
+
+    /// [`Self::volume_limits_ok`] with the pods in `removed_uids`
+    /// hypothetically removed from the node (preemption simulation): their
+    /// pod-referenced volumes stop counting, live `VolumeAttachment`s keep
+    /// counting.
+    #[must_use]
+    pub fn volume_limits_ok_without(
+        &self,
+        pod: &Pod,
+        node: NodeView<'_>,
+        vols: &PodVolumes,
+        removed_uids: &[&str],
+    ) -> bool {
         let Some(drivers) = self
             .csi_nodes
             .get(node.name)
@@ -880,7 +901,7 @@ impl VolumeBinder {
         if new_vols.is_empty() {
             return true;
         }
-        let attached = self.node_volumes(node.name, &pod.metadata.uid);
+        let attached = self.node_volumes(node.name, &pod.metadata.uid, removed_uids);
         drivers.iter().all(|d| {
             let Some(limit) = d.allocatable.as_deref().and_then(|a| a.count) else {
                 return true;

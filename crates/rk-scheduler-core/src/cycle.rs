@@ -437,6 +437,7 @@ impl GenericScheduler {
             scratch.totals.push(total);
         }
         if ext.active() {
+            ext.prepare_score(&scratch.feasible);
             for (&slot, total) in scratch.feasible.iter().zip(scratch.totals.iter_mut()) {
                 let id = NodeId(slot);
                 let extra = ext.score(id, cy.snap.node_name(id).unwrap_or(""));

@@ -548,6 +548,8 @@ pub struct PdbInfo {
     pub selector: LabelSelector,
     /// `status.disruptionsAllowed`.
     pub disruptions_allowed: i32,
+    /// `status.disruptedPods` pod names.
+    pub disrupted_pods: Box<[Box<str>]>,
 }
 
 impl PdbInfo {
@@ -560,6 +562,11 @@ impl PdbInfo {
             namespace: interner.intern(&pdb.namespace),
             selector: LabelSelector::compile(interner, pdb.selector.as_ref()),
             disruptions_allowed: pdb.disruptions_allowed,
+            disrupted_pods: pdb
+                .disrupted_pods
+                .iter()
+                .map(|n| Box::<str>::from(n.as_str()))
+                .collect(),
         }
     }
 
@@ -569,6 +576,17 @@ impl PdbInfo {
     #[must_use]
     pub fn matches_pod(&self, pod: &PodInfo, interner: &Interner) -> bool {
         self.namespace == pod.namespace && self.selector.matches(&pod.labels, interner)
+    }
+
+    /// Upstream `filterPodsWithPDBViolation` match: an empty selector or an
+    /// unlabeled pod never counts, and a pod already listed in
+    /// `status.disruptedPods` is not decremented again.
+    #[must_use]
+    pub fn counts_for_preemption(&self, pod: &PodInfo, interner: &Interner) -> bool {
+        !pod.labels.is_empty()
+            && !self.selector.is_empty()
+            && self.matches_pod(pod, interner)
+            && !self.disrupted_pods.iter().any(|n| **n == *pod.name())
     }
 }
 
@@ -585,6 +603,10 @@ pub struct PodInfo {
     pub labels: Labels,
     /// `deletionTimestamp != nil`.
     pub terminating: bool,
+    /// `DisruptionTarget=True` with reason `PreemptionByScheduler`.
+    pub preempted_by_scheduler: bool,
+    /// Mirror (static) pod: never a preemption victim.
+    pub mirror: bool,
     /// `spec.nodeName`.
     pub node_name: Sym,
     /// `spec.priority`.
@@ -638,6 +660,12 @@ pub struct PodInfo {
 }
 
 impl PodInfo {
+    /// `metadata.name` (the part of [`Self::key`] after `namespace/`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.key.split_once('/').map_or(&*self.key, |(_, n)| n)
+    }
+
     /// Compiles a [`PodInput`]; negative resource amounts are rejected
     /// ([`ErrorKind::InvalidInput`]).
     pub fn compile(interner: &mut Interner, pod: &PodInput) -> Result<Self, Error> {
@@ -732,6 +760,8 @@ impl PodInfo {
             uid: pod.uid.as_str().into(),
             namespace,
             terminating: pod.terminating,
+            preempted_by_scheduler: pod.preempted_by_scheduler,
+            mirror: pod.mirror,
             node_name: interner.intern(&pod.node_name),
             priority: pod.priority,
             preemption_policy: pod.preemption_policy,

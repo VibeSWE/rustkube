@@ -159,6 +159,7 @@ pub(crate) fn min_serialized_bytes(ty: &CelType, depth: usize) -> u64 {
         CelType::Bool | CelType::Null | CelType::Duration => 4,
         CelType::Timestamp => 12,
         CelType::Quantity => 3,
+        CelType::Semver => 7,
         CelType::String { .. } | CelType::Bytes { .. } | CelType::List(_) | CelType::Map(_) => 2,
         CelType::Optional(inner) => min_serialized_bytes(inner, depth + 1),
         CelType::Object(obj) => {
@@ -261,7 +262,7 @@ fn worst_case_size(ty: &CelType) -> u64 {
         CelType::Object(obj) => object_worst_case_visible_entries(obj),
         CelType::Optional(inner) => worst_case_size(inner),
         CelType::Quantity => MAX_K8S_OBJECT_BYTES.saturating_add(QUANTITY_PARSE_STRING_HEADROOM),
-        CelType::IntOrString | CelType::Dyn => MAX_K8S_OBJECT_BYTES,
+        CelType::IntOrString | CelType::Dyn | CelType::Semver => MAX_K8S_OBJECT_BYTES,
         _ => 1,
     }
 }
@@ -279,7 +280,7 @@ fn type_relies_on_object_size_cap(ty: &CelType, depth: usize) -> bool {
         CelType::Bytes { max_length } => {
             *max_length == UNBOUNDED || *max_length > MAX_K8S_OBJECT_BYTES
         }
-        CelType::IntOrString | CelType::Dyn | CelType::Quantity => true,
+        CelType::IntOrString | CelType::Dyn | CelType::Quantity | CelType::Semver => true,
         CelType::Optional(inner) => type_relies_on_object_size_cap(inner, depth + 1),
         CelType::List(ls) => {
             ls.max_items == UNBOUNDED || type_relies_on_object_size_cap(&ls.elem, depth + 1)
@@ -792,6 +793,7 @@ fn is_hashable_scalar_type(ty: &CelType) -> bool {
     !matches!(
         ty,
         CelType::Quantity
+            | CelType::Semver
             | CelType::List(_)
             | CelType::Map(_)
             | CelType::Object(_)
@@ -1337,6 +1339,7 @@ fn is_scalar_eq_type(ty: &CelType) -> bool {
             | CelType::Duration
             | CelType::Timestamp
             | CelType::Quantity
+            | CelType::Semver
             | CelType::Url
             | CelType::Ip
             | CelType::Cidr
@@ -3844,7 +3847,7 @@ impl<'a> StaticCostEstimator<'a> {
                     .map_or(&CelType::Dyn, |&id| self.type_of(id));
                 let out_len = match arg0_ty {
                     CelType::String { .. } | CelType::Bytes { .. } | CelType::Url => arg0_ns.size,
-                    CelType::Quantity => arg0_ns.size.max(64),
+                    CelType::Quantity | CelType::Semver => arg0_ns.size.max(64),
                     CelType::Bool => 5,
                     CelType::Int | CelType::Uint => 20,
                     CelType::Timestamp => 35,

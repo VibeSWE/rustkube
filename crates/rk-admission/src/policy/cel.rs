@@ -210,7 +210,7 @@ impl Activation {
 }
 
 /// Converts a CEL result to JSON (`Bytes` as base64, quantities /
-/// durations / timestamps / URLs / CIDRs / IPs as their canonical strings,
+/// durations / timestamps / URLs / CIDRs / IPs / semvers as their canonical strings,
 /// `optional.none()` as `null`).
 ///
 /// # Errors
@@ -255,6 +255,7 @@ pub fn eval_to_json(v: EvalValue) -> Result<Value, String> {
         EvalValue::Url(u) => Value::String(u.raw),
         EvalValue::Ip(ip) => Value::String(ip.to_string()),
         EvalValue::Cidr(c) => Value::String(c.to_string()),
+        EvalValue::Semver(v) => Value::String(v.to_string()),
         EvalValue::Optional(Some(inner)) => eval_to_json(*inner)?,
         EvalValue::Type(_) | EvalValue::Format(_) => {
             return Err("CEL type values have no JSON form".to_owned());
@@ -381,26 +382,32 @@ impl<'a> Evaluator<'a> {
             ExtraVar {
                 name: "object",
                 value: self.act.object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "oldObject",
                 value: self.act.old_object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "request",
                 value: self.act.request.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "params",
                 value: self.act.params.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "namespaceObject",
                 value: self.act.namespace_object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "variables",
                 value: self.vars_doc.root_ref(),
+                schema: None,
             },
         ];
         // Never zero here (checked above): a zero budget would mean "use

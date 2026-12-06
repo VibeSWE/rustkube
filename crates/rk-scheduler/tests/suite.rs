@@ -3847,6 +3847,67 @@ mod volume_binding {
         assert!(msg.contains("volume node affinity conflict"), "{msg}");
     }
 
+    /// C19: preemption simulates CSI attach limits WITHOUT the victims
+    /// (`VolumeFilter::filter_without_pods`): evicting the pod that holds
+    /// the node's only attachment slot makes room for the preemptor.
+    #[test]
+    fn preemption_frees_csi_attach_limit_held_by_victim() {
+        let opts = SchedulerOptions {
+            default_spread: false,
+            volume_binding: Some(VolumeBindingOptions::default()),
+            preemption: Some(rk_scheduler::PreemptionOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        let mut c: Core = SchedulerCore::new(&opts, FakeClock::new());
+        zoned(&mut c);
+        let mut v1 = pv("v1", "1Gi", "wffc", "a");
+        let mut v2 = pv("v2", "1Gi", "wffc", "a");
+        let c1 = bound(pvc("b1", "1Gi", "wffc"), &mut v1);
+        let c2 = bound(pvc("b2", "1Gi", "wffc"), &mut v2);
+        add_pv(&mut c, v1);
+        add_pv(&mut c, v2);
+        add_pvc(&mut c, c1);
+        add_pvc(&mut c, c2);
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "a1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "a1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        add_pod(
+            &mut c,
+            with_priority(
+                on_node(
+                    with_claims(pod("ns", "holder", "100m", "64Mi"), &["b1"]),
+                    "a1",
+                ),
+                1,
+            ),
+        );
+        add_pod(
+            &mut c,
+            with_priority(with_claims(pod("ns", "hi", "100m", "64Mi"), &["b2"]), 100),
+        );
+        match c.schedule_one() {
+            Some(CycleOutcome::Preempt(req)) => {
+                assert_eq!(req.nominated_node, "a1");
+                let victims: Vec<&str> = req.victims.iter().map(|v| v.name.as_str()).collect();
+                assert_eq!(victims, vec!["holder"]);
+            }
+            other => panic!("expected preemption of the attachment holder, got {other:?}"),
+        }
+    }
+
     fn expect_bind(c: &mut Core) -> rk_scheduler::BindRequest {
         match c.schedule_one() {
             Some(CycleOutcome::Bind(r)) => r,
@@ -4674,9 +4735,9 @@ mod preemption_dra_integration {
     };
     use rk_api_scheduling::PriorityClass;
     use rk_scheduler::{
-        DeviceClassObject, DraEvent, DraOptions, PdbObject, PreemptionOptions, PriorityClassObject,
-        REASON_PREEMPTED, ResourceClaimObject, ResourceSliceObject, bind_pod_dra,
-        prebind_and_bind_with_dra, rollback_dra_claims,
+        DeviceClassObject, DraEvent, DraOptions, PdbObject, PreemptionOptions, PreemptionResult,
+        PriorityClassObject, REASON_PREEMPTED, ResourceClaimObject, ResourceSliceObject,
+        bind_pod_dra, prebind_and_bind_with_dra, rollback_dra_claims,
     };
 
     fn added<T>(o: T) -> InformerEvent<T> {
@@ -5007,7 +5068,9 @@ mod preemption_dra_integration {
             1,
             "ExactCount",
         );
-        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(claim))));
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            claim.clone(),
+        ))));
 
         // Pod references it via ResourceClaimTemplate + status.resourceClaimStatuses.
         let p1 = with_dra_template(
@@ -5017,6 +5080,25 @@ mod preemption_dra_integration {
             "p1-gpu-abc",
         );
         core.on_pod_event(&added(PodObject(p1)));
+
+        // A6: a template claim NOT controller-owned by the pod is never used.
+        let CycleOutcome::Unschedulable(rep) = core.schedule_one().unwrap() else {
+            panic!("an un-owned template claim must not be used");
+        };
+        assert!(rep.plugins.contains(Plugin::DynamicResources));
+        let mut owned = claim;
+        owned.metadata.resource_version = next_rv();
+        owned.metadata.owner_references = vec![rk_api_meta::OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            name: "p1".to_owned(),
+            uid: "uid-ns-p1".to_owned(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        }];
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(owned))));
+        clock.advance(Duration::from_secs(2));
+        core.queue_mut().flush_backoff_completed();
 
         let CycleOutcome::Bind(req1) = core.schedule_one().unwrap() else {
             panic!("p1 must bind to n2 via DRA CEL match");
@@ -5230,13 +5312,35 @@ mod preemption_dra_integration {
             .seed_object(&claim_ref, raw(&ResourceClaimObject(claim.clone())))
             .unwrap();
 
-        // 1. PreBind succeeds: verify `update_status` writes allocation + reservedFor.
+        // 1. PreBind succeeds: delete-protection finalizer first (metadata
+        //    update), then allocation + reservedFor (status update).
         let plan = req.dra.as_ref().unwrap();
-        let written = bind_pod_dra(&client, &ctx, plan, DraOptions::default())
+        Box::pin(bind_pod_dra(&client, &ctx, plan, DraOptions::default()))
             .await
             .expect("PreBind status update should succeed");
-        assert_eq!(written.entries.len(), 1);
-        assert!(written.entries[0].2, "we_set_allocation == true");
+        {
+            let log = plan.log_snapshot();
+            assert_eq!(log.entries.len(), 1);
+            assert!(log.entries[0].our_allocation.is_some());
+            assert!(log.entries[0].added_finalizer);
+            assert!(log.entries[0].consumer_added);
+            assert!(log.in_flight.is_none());
+        }
+        let verbs: Vec<MockVerb> = client
+            .recorded_calls()
+            .into_iter()
+            .map(|c| c.verb)
+            .collect();
+        assert_eq!(verbs, vec![MockVerb::Update, MockVerb::UpdateSubresource]);
+        let main_raw = client
+            .get(&ctx, &claim_ref, &GetOptions::default())
+            .await
+            .unwrap();
+        let with_finalizer = ResourceClaimObject::decode(&main_raw.body).unwrap();
+        assert_eq!(
+            with_finalizer.0.metadata.finalizers,
+            vec!["resource.kubernetes.io/delete-protection".to_owned()]
+        );
 
         let status_raw = client
             .get_subresource(
@@ -5258,10 +5362,11 @@ mod preemption_dra_integration {
         assert_eq!(updated_rc.0.status.reserved_for.len(), 1);
         assert_eq!(updated_rc.0.status.reserved_for[0].uid, req.uid.as_ref());
 
-        // 2. Rollback after bind failure: clears reservedFor & allocation on API server!
+        // 2. Rollback after bind failure: clears reservedFor & allocation, then
+        //    removes the finalizer this attempt added.
         // Mirror the persisted status onto the main object so rollback's GET sees it.
         client.seed_object(&claim_ref, raw(&updated_rc)).unwrap();
-        rollback_dra_claims(&client, &ctx, &written).await;
+        rollback_dra_claims(&client, &ctx, plan, DraOptions::default()).await;
         let rolled_raw = client
             .get_subresource(
                 &ctx,
@@ -5280,18 +5385,58 @@ mod preemption_dra_integration {
             rolled_back.0.status.allocation.is_none(),
             "rollback must clear allocation when no consumers remain"
         );
+        let main_raw = client
+            .get(&ctx, &claim_ref, &GetOptions::default())
+            .await
+            .unwrap();
+        let main = ResourceClaimObject::decode(&main_raw.body).unwrap();
+        assert!(
+            main.0.metadata.finalizers.is_empty(),
+            "rollback must remove the finalizer it added"
+        );
 
-        // 3. `prebind_and_bind_with_dra` orders ResourceClaim status update BEFORE pods/binding.
+        // 3. `prebind_and_bind_with_dra` orders finalizer + status update
+        //    BEFORE pods/binding.
         let client2 = MockClient::new();
         client2
             .seed_object(&claim_ref, raw(&ResourceClaimObject(claim)))
             .unwrap();
-        let (bind_res, dra_written) =
-            prebind_and_bind_with_dra(&client2, &ctx, &req, None, Some(DraOptions::default()))
+        // Re-plan with a fresh write log (the first one is consumed); `core2`
+        // stays alive so the bind ticket is not retired.
+        let mut core2 = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        let CycleOutcome::Bind(req2) = ({
+            core2.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+            core2.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+                mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]),
+            ))));
+            core2.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+                mk_slice(
+                    "s1",
+                    "gpu.example.com",
+                    "n1",
+                    1,
+                    Some("n1"),
+                    None,
+                    vec![mk_gpu_device("g0", "A100", "40Gi", true)],
+                ),
+            ))));
+            core2.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+                mk_claim("ns", "c1", "gpu", &[], 1, "ExactCount"),
+            ))));
+            core2.on_pod_event(&added(PodObject(with_dra_claim(
+                pod("ns", "p1", "500m", "512Mi"),
+                "gpu",
+                "c1",
+            ))));
+            core2.schedule_one().unwrap()
+        }) else {
+            panic!("expected bind");
+        };
+        let bind_res =
+            prebind_and_bind_with_dra(&client2, &ctx, &req2, None, Some(DraOptions::default()))
                 .await
                 .expect("prebind_and_bind_with_dra must succeed");
         assert!(bind_res.is_ok());
-        assert!(dra_written.is_some());
         let verbs: Vec<MockVerb> = client2
             .recorded_calls()
             .into_iter()
@@ -5299,9 +5444,21 @@ mod preemption_dra_integration {
             .collect();
         assert_eq!(
             verbs,
-            vec![MockVerb::UpdateSubresource, MockVerb::CreateSubresource],
-            "ResourceClaim status update MUST happen BEFORE pods/binding"
+            vec![
+                MockVerb::Update,
+                MockVerb::UpdateSubresource,
+                MockVerb::CreateSubresource
+            ],
+            "ResourceClaim finalizer + status update MUST happen BEFORE pods/binding"
         );
+
+        // 4. A DRA plan without DRA options is rejected before any write (A5).
+        let client3 = MockClient::new();
+        let err = rk_scheduler::prebind_and_bind(&client3, &ctx, &req2, None)
+            .await
+            .expect_err("a DRA plan without DraOptions must be rejected");
+        assert_eq!(err, rk_scheduler::DRA_PREBIND_DISABLED);
+        assert!(client3.recorded_calls().is_empty());
     }
 
     #[tokio::test]
@@ -5404,4 +5561,290 @@ mod preemption_dra_integration {
         assert_eq!(stats.victims_evicted, 1);
         assert_eq!(stats.bound, 1);
     }
+
+    /// B13: DRA CEL selectors are typed: `version` attributes are
+    /// `semver` values (1.10.0 > 1.2.0, unlike string order), and a selector
+    /// runtime error fails the cycle with a scheduling error instead of
+    /// silently not matching.
+    #[test]
+    fn dra_semver_typed_selectors_and_cel_errors_fail_the_cycle() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class(
+                "newer",
+                &["device.attributes[\"gpu.example.com\"].driverVersion.isGreaterThan(semver(\"1.2.0\"))"],
+            ),
+        ))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class(
+                "broken",
+                &["device.attributes[\"gpu.example.com\"].missing == 1"],
+            ),
+        ))));
+        let versioned = |name: &str, v: &str| {
+            let mut d = mk_gpu_device(name, "A100", "40Gi", true);
+            d.attributes.get_or_insert_with(BTreeMap::new).insert(
+                "driverVersion".to_owned(),
+                DeviceAttribute {
+                    version: Some(v.to_owned()),
+                    ..DeviceAttribute::default()
+                },
+            );
+            d
+        };
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "s1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![versioned("old", "1.9.0-rc.1"), versioned("new", "1.10.0")],
+            ),
+        ))));
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            mk_claim("ns", "c-new", "newer", &[], 1, "ExactCount"),
+        ))));
+        core.on_pod_event(&added(PodObject(with_dra_claim(
+            pod("ns", "p1", "500m", "512Mi"),
+            "gpu",
+            "c-new",
+        ))));
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("the semver selector must match");
+        };
+        let plan = req.dra.as_ref().unwrap();
+        let alloc = plan.updates[0].set_allocation.as_ref().unwrap();
+        let devs: Vec<&str> = alloc.results.iter().map(|r| r.device.as_str()).collect();
+        assert_eq!(devs, vec!["new"]);
+
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            mk_claim("ns", "c-bad", "broken", &[], 1, "ExactCount"),
+        ))));
+        core.on_pod_event(&added(PodObject(with_dra_claim(
+            pod("ns", "p2", "500m", "512Mi"),
+            "gpu",
+            "c-bad",
+        ))));
+        match core.schedule_one() {
+            Some(CycleOutcome::Error(rep)) => {
+                assert_eq!(rep.key.as_ref(), "ns/p2");
+                assert!(rep.message.contains("CEL"), "{}", rep.message);
+            }
+            other => panic!("a CEL runtime error must be a scheduling error, got {other:?}"),
+        }
+    }
+
+    /// A6: a template claim is resolved only for its exact pod-claim slot
+    /// (`gpu` never takes `gpu-fast`'s claim, even though its name looks
+    /// like `<pod>-gpu-<suffix>`), and a pod `resourceClaimStatuses` update
+    /// requeues the parked pod.
+    #[test]
+    fn dra_template_claim_slot_identity_and_claim_status_requeue() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class("gpu", &[]),
+        ))));
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "s1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![mk_gpu_device("g0", "A100", "40Gi", true)],
+            ),
+        ))));
+        let owned = |name: &str, slot: Option<&str>| {
+            let mut c = mk_claim("ns", name, "gpu", &[], 1, "ExactCount");
+            c.metadata.owner_references = vec![OwnerReference {
+                api_version: "v1".to_owned(),
+                kind: "Pod".to_owned(),
+                name: "p1".to_owned(),
+                uid: "uid-ns-p1".to_owned(),
+                controller: Some(true),
+                block_owner_deletion: Some(true),
+            }];
+            c.metadata.annotations =
+                slot.map(|s| smap(&[("resource.kubernetes.io/pod-claim-name", s)]));
+            c
+        };
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(owned(
+            "p1-gpu-fast",
+            Some("gpu-fast"),
+        )))));
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(owned(
+            "generated-1",
+            None,
+        )))));
+        let mut p1 = pod("ns", "p1", "500m", "512Mi");
+        p1.spec.resource_claims.push(PodResourceClaim {
+            name: "gpu".to_owned(),
+            resource_claim_name: None,
+            resource_claim_template_name: Some("tpl".to_owned()),
+        });
+        core.on_pod_event(&added(PodObject(p1.clone())));
+        let CycleOutcome::Unschedulable(rep) = core.schedule_one().unwrap() else {
+            panic!("slot `gpu` must not resolve to the `gpu-fast` claim");
+        };
+        assert!(rep.plugins.contains(Plugin::DynamicResources));
+
+        // The ResourceClaim controller publishes the generated name.
+        let mut with_status = bump(p1.clone());
+        with_status
+            .status
+            .resource_claim_statuses
+            .push(PodResourceClaimStatus {
+                name: "gpu".to_owned(),
+                resource_claim_name: Some("generated-1".to_owned()),
+            });
+        core.on_pod_event(&InformerEvent::Modified {
+            old: Arc::new(PodObject(p1)),
+            new: Arc::new(PodObject(with_status)),
+        });
+        assert_ne!(
+            core.queue().location("ns/p1"),
+            Some(QueueLocation::Unschedulable),
+            "a resourceClaimStatuses change requeues the pod"
+        );
+        clock.advance(Duration::from_secs(2));
+        core.queue_mut().flush_backoff_completed();
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("p1 must bind through its generated claim");
+        };
+        let plan = req.dra.as_ref().unwrap();
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].claim.metadata.name, "generated-1");
+    }
+
+    fn nomination_core() -> (Core, Arc<FakeClock>) {
+        let clock = FakeClock::new();
+        let opts = SchedulerOptions {
+            default_spread: false,
+            preemption: Some(PreemptionOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        let mut core = SchedulerCore::new(&opts, Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "2", "4Gi"))));
+        core.on_pod_event(&added(PodObject(with_priority(
+            on_node(pod("ns", "victim", "1500m", "1Gi"), "n1"),
+            10,
+        ))));
+        let mut lo = with_priority(pod("ns", "lo", "1500m", "1Gi"), 50);
+        lo.status.nominated_node_name = "n1".to_owned();
+        core.on_pod_event(&added(PodObject(lo)));
+        core.on_pod_event(&added(PodObject(with_priority(
+            pod("ns", "hi", "1500m", "1Gi"),
+            100,
+        ))));
+        (core, clock)
+    }
+
+    fn expect_preempt(core: &mut Core) -> rk_scheduler::PreemptRequest {
+        match core.schedule_one() {
+            Some(CycleOutcome::Preempt(r)) => r,
+            other => panic!("expected preemption, got {other:?}"),
+        }
+    }
+
+    /// P2 + C17: a preemption clears (and reactivates) lower-priority
+    /// nominees of its node, and an older Pod watch update cannot erase the
+    /// preemptor's active nomination before the informer observes the
+    /// acknowledged nomination patch.
+    #[test]
+    fn preemption_clears_lower_nominees_and_keeps_active_nomination_against_stale_updates() {
+        let (mut core, _clock) = nomination_core();
+        let req = expect_preempt(&mut core);
+        assert_eq!(req.key.as_ref(), "ns/hi");
+        assert_eq!(req.nominated_node, "n1");
+        let victims: Vec<&str> = req.victims.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(victims, vec!["victim"]);
+        let nominees: Vec<&str> = req.clear_nominees.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(nominees, vec!["lo"]);
+        assert_eq!(req.clear_nominees[0].uid, "uid-ns-lo");
+        assert_eq!(core.snapshot().nominated_node("uid-ns-lo"), None);
+        assert_eq!(core.queue().location("ns/lo"), Some(QueueLocation::Active));
+        assert_eq!(core.active_nomination("ns/hi"), Some("n1"));
+        assert!(core.preemption_running("ns/hi"));
+
+        let ack: u64 = 1_000_000_000_000;
+        core.on_preemption_done(
+            "ns/hi",
+            "uid-ns-hi",
+            "n1",
+            &PreemptionResult::Nominated { ack_rv: Some(ack) },
+        );
+        assert!(!core.preemption_running("ns/hi"));
+        assert_eq!(core.active_nomination("ns/hi"), Some("n1"));
+
+        // A stale watch update (before the nomination patch) is ignored.
+        let hi = core.cached_pod_info("ns/hi").map(|_| ()).is_some();
+        assert!(hi);
+        let mut stale = with_priority(pod("ns", "hi", "1500m", "1Gi"), 100);
+        stale.metadata.resource_version = (ack - 1).to_string();
+        core.on_pod_event(&InformerEvent::Modified {
+            old: Arc::new(PodObject(stale.clone())),
+            new: Arc::new(PodObject(stale.clone())),
+        });
+        assert_eq!(core.active_nomination("ns/hi"), Some("n1"));
+        assert_eq!(core.snapshot().nominated_node("uid-ns-hi"), Some("n1"));
+
+        // The informer observes the acknowledged patch: the observed
+        // nomination takes over.
+        let mut seen = stale.clone();
+        seen.metadata.resource_version = ack.to_string();
+        seen.status.nominated_node_name = "n1".to_owned();
+        core.on_pod_event(&InformerEvent::Modified {
+            old: Arc::new(PodObject(stale)),
+            new: Arc::new(PodObject(seen)),
+        });
+        assert_eq!(core.active_nomination("ns/hi"), None);
+        assert_eq!(core.snapshot().nominated_node("uid-ns-hi"), Some("n1"));
+    }
+
+    /// C16: a failed or cancelled preemption drops the (never published)
+    /// nomination; a failed one keeps the preemptor queued for a retry with
+    /// backoff.
+    #[test]
+    fn preemption_failed_and_cancelled_outcomes_drop_the_nomination() {
+        for (result, retry) in [
+            (
+                PreemptionResult::Failed("deleting: forbidden".to_owned()),
+                true,
+            ),
+            (PreemptionResult::Cancelled, false),
+        ] {
+            let (mut core, _clock) = nomination_core();
+            let req = expect_preempt(&mut core);
+            assert_eq!(core.active_nomination("ns/hi"), Some("n1"));
+            core.on_preemption_done(&req.key, &req.uid, &req.nominated_node, &result);
+            assert_eq!(core.active_nomination("ns/hi"), None, "{result:?}");
+            assert_eq!(
+                core.snapshot().nominated_node("uid-ns-hi"),
+                None,
+                "{result:?}"
+            );
+            assert!(!core.preemption_running("ns/hi"));
+            if retry {
+                assert_eq!(
+                    core.queue().location("ns/hi"),
+                    Some(QueueLocation::Backoff),
+                    "{result:?}"
+                );
+            }
+        }
+    }
 }
+
+// ============================================================================
+// Against a real in-process rk-apiserver (`tests/suite/real_api.rs`)
+// ============================================================================
+
+#[path = "suite/real_api.rs"]
+mod real_api;

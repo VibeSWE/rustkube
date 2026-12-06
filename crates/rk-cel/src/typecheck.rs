@@ -860,6 +860,28 @@ impl<'a> TypeChecker<'a> {
                 require_string(args.first(), "quantity")?;
                 Ok(CelType::Quantity)
             }
+            "semver" | "isSemver" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "wrong number of arguments for",
+                        func,
+                    ));
+                }
+                require_string(args.first(), func)?;
+                if args.len() == 2 && !matches!(args.get(1), Some(CelType::Bool | CelType::Dyn)) {
+                    return Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "expected bool normalize argument for",
+                        func,
+                    ));
+                }
+                Ok(if func == "semver" {
+                    CelType::Semver
+                } else {
+                    CelType::Bool
+                })
+            }
             "isQuantity" | "isURL" | "isIP" | "isCIDR" => {
                 require_arity(func, args.len(), 1)?;
                 require_string(args.first(), func)?;
@@ -1031,14 +1053,23 @@ fn try_check_quantity_url_method(
     let ty = match func {
         "isGreaterThan" | "isLessThan" => {
             require_arity(func, args.len(), 1)?;
-            require_quantity(Some(recv), func)?;
-            require_quantity(args.first(), func)?;
+            require_comparable_k8s(recv, args.first(), func)?;
             CelType::Bool
         }
         "compareTo" => {
             require_arity(func, args.len(), 1)?;
-            require_quantity(Some(recv), func)?;
-            require_quantity(args.first(), func)?;
+            require_comparable_k8s(recv, args.first(), func)?;
+            CelType::Int
+        }
+        "major" | "minor" | "patch" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Semver | CelType::Dyn) {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "method requires semver receiver",
+                    func,
+                ));
+            }
             CelType::Int
         }
         "add" | "sub" => {
@@ -1639,6 +1670,33 @@ fn require_list_or_dyn(ty: Option<&CelType>, func: &str) -> Result<(), CelError>
             "expected list argument for",
             func,
         )),
+    }
+}
+
+/// `isGreaterThan` / `isLessThan` / `compareTo`: both operands `Quantity` or
+/// both `Semver` (`Dyn` matches either).
+fn require_comparable_k8s(
+    recv: &CelType,
+    arg: Option<&CelType>,
+    func: &str,
+) -> Result<(), CelError> {
+    let ok = matches!(
+        (recv, arg),
+        (CelType::Quantity, Some(CelType::Quantity | CelType::Dyn))
+            | (CelType::Semver, Some(CelType::Semver | CelType::Dyn))
+            | (
+                CelType::Dyn,
+                Some(CelType::Quantity | CelType::Semver | CelType::Dyn)
+            )
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected quantity or semver operands for",
+            func,
+        ))
     }
 }
 

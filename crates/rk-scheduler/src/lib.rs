@@ -41,8 +41,10 @@ pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 pub use dra::{
-    DraCelEvaluator, DraClaimUpdate, DraControllerState, DraEvent, DraFilter, DraKind, DraOptions,
-    DraPreBindPlan, DraWrittenClaims, bind_pod_dra, device_class_to_input, resource_claim_to_input,
+    DraCelEvaluator, DraClaimUpdate, DraControllerState, DraCycleResources, DraEvent, DraFilter,
+    DraInFlightWrite, DraKind, DraLogEntry, DraOptions, DraPreBindPlan, DraWriteLog,
+    POD_CLAIM_NAME_ANNOTATION, allocation_from_api, allocation_to_api, bind_pod_dra,
+    device_class_to_input, nanos_quantity, quantity_nanos, resource_claim_to_input,
     resource_slice_to_input, rollback_dra_claims,
 };
 pub use objects::{
@@ -57,14 +59,16 @@ pub use queue::{
     SchedulingQueue, TokioClock, interest_of, plugin_interest,
 };
 pub use report::{
-    BindVerdict, REASON_PREEMPTED, bind_error_is_ambiguous, bind_verdict,
-    clear_nominated_node_patch, pod_status_patch_with_nomination, report_is_current,
+    BindVerdict, REASON_PREEMPTED, REASON_PREEMPTION_BY_SCHEDULER, bind_error_is_ambiguous,
+    bind_verdict, clear_nominated_node_patch, disruption_target_patch,
+    pod_status_patch_with_nomination, report_is_current,
 };
 pub use scheduler::{
-    BindCompletion, BindOutcome, BindRequest, CycleOutcome, ErrorReport, InvalidConfig,
-    MAX_ASSUME_TTL, PREBIND_CANCELLED, PreemptRequest, PreemptionOptions, RunStats, Scheduler,
-    SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport, WatchConfirmedBind,
-    prebind_and_bind, prebind_and_bind_with_dra,
+    BindCompletion, BindOutcome, BindRequest, CycleOutcome, DRA_PREBIND_DISABLED, ErrorReport,
+    InvalidConfig, MAX_ASSUME_TTL, NomineeRef, PREBIND_CANCELLED, PreemptRequest,
+    PreemptionOptions, PreemptionResult, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
+    SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
+    prebind_and_bind_with_dra,
 };
 pub use translate::{
     DEFAULT_SCHEDULER_NAME, node_to_input, pdb_to_input, pod_key, pod_to_input, quantity_milli,

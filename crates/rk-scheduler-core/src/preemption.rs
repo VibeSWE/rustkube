@@ -4,24 +4,31 @@
 //! Pure, deterministic, zero-async simulation over [`ClusterSnapshot`]:
 //!
 //! * Respects `pod.spec.preemptionPolicy == Never`.
-//! * Preserves an existing `status.nominatedNodeName` when the nominated node
-//!   still carries terminating lower-priority pods (avoiding cascading
-//!   preemptions) and signals stale-nomination cleanup when no candidate exists.
+//! * Upstream `PodEligibleToPreemptOthers`: preserves an existing
+//!   `status.nominatedNodeName` only when the nominated node is not
+//!   unresolvable for the pod (static filters pass **and** the full simulated
+//!   Filter pipeline — including `VolumeBinding` / `DRA` — passes once every
+//!   lower-priority pod is gone) and it still hosts a lower-priority pod that
+//!   is terminating **because the scheduler preempted it**
+//!   (`DisruptionTarget=True`, reason `PreemptionByScheduler`).
+//! * Mirror (static) pods are never victims.
 //! * Simulates removing lower-priority pods per candidate node and runs the
 //!   **full** Filter pipeline (`NodePorts`, `NodeResourcesFit`,
 //!   `NodeExtension::filter_without_pods` for `VolumeBinding` / `DRA`,
 //!   `PodTopologySpread`, `InterPodAffinity`, plus two-pass higher-or-equal
 //!   priority nominated pods).
-//! * Minimizes `PodDisruptionBudget` violations with simultaneous multi-PDB
-//!   accounting (when a victim matches multiple PDBs, `disruptionsAllowed` is
-//!   decremented across every matching PDB at once).
+//! * Upstream `SelectVictimsOnNode` reprieve: potential victims sorted by
+//!   `MoreImportantPod`, pre-classified once by `filterPodsWithPDBViolation`
+//!   (decrementing `disruptionsAllowed` of every matching PDB in importance
+//!   order, skipping pods already in `status.disruptedPods`), then reprieved
+//!   violating-first; `numPDBViolations` counts violating victims.
 //! * Selects the winning candidate using the exact upstream
 //!   `PickOneNodeForPreemption` order:
-//!   1. Fewest PDB violations (`0` beats `>= 1`)
+//!   1. Fewest PDB violations
 //!   2. Lowest highest-priority victim (`max_victim_priority`)
-//!   3. Lowest sum of victim priorities (`sum_victim_priorities`)
+//!   3. Lowest `sum(priority + 2^31)` over victims (`sum_victim_priorities`)
 //!   4. Fewest victims
-//!   5. Latest victim start time (prefer evicting younger pods)
+//!   5. Latest "earliest start time among the highest-priority victims"
 //!   6. Deterministic node-name tie-breaker.
 
 use std::cmp::Ordering;
@@ -69,12 +76,14 @@ pub struct PreemptionCandidate {
     /// Highest `spec.priority` among `victims` (`i32::MIN` when `victims` is
     /// empty).
     pub max_victim_priority: i32,
-    /// Sum of `spec.priority` across `victims` (`0` when `victims` is empty).
+    /// Upstream sum: `priority + 2^31` per victim (so every victim adds a
+    /// positive amount even for negative priorities; `0` when empty).
     pub sum_victim_priorities: i64,
-    /// Latest `status.startTime` (Unix epoch seconds) among `victims`
-    /// (`i64::MAX` when any victim has not yet started; `i64::MIN` when
-    /// `victims` is empty).
-    pub latest_start_time: i64,
+    /// Upstream `GetEarliestPodStartTime`: the earliest `status.startTime`
+    /// (Unix epoch seconds; not-yet-started = `i64::MAX`) among the victims
+    /// with the highest priority (`i64::MIN` when `victims` is empty). The
+    /// candidate with the LATEST such time wins.
+    pub earliest_top_priority_start: i64,
 }
 
 /// Result of running `DefaultPreemption` for an unschedulable pod.
@@ -108,8 +117,11 @@ pub fn cmp_candidate(a: &PreemptionCandidate, b: &PreemptionCandidate) -> Orderi
         .then_with(|| a.max_victim_priority.cmp(&b.max_victim_priority))
         .then_with(|| a.sum_victim_priorities.cmp(&b.sum_victim_priorities))
         .then_with(|| a.victims.len().cmp(&b.victims.len()))
-        // Prefer killing younger pods (larger / more recent start time).
-        .then_with(|| b.latest_start_time.cmp(&a.latest_start_time))
+        // Prefer the node whose most important victims started latest.
+        .then_with(|| {
+            b.earliest_top_priority_start
+                .cmp(&a.earliest_top_priority_start)
+        })
         .then_with(|| a.node_name.cmp(&b.node_name))
 }
 
@@ -152,18 +164,18 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
         strategy: ResourceScoringStrategy::LeastAllocated,
     };
 
+    let mut pre = PreFilterState::default();
+    pre.compute(&cy);
+
     // Upstream `PodEligibleToPreemptOthers`: if the pod is already nominated
-    // onto a live node that passes static node filters and still has a
-    // terminating lower-priority pod, wait for that termination instead of
-    // preempting additional pods elsewhere.
-    if has_nomination && existing_nomination_still_waiting(&cy) {
+    // onto a node that is not unresolvable for it and that still has a
+    // lower-priority pod terminating by scheduler preemption, wait for that
+    // termination instead of preempting additional pods elsewhere.
+    if has_nomination && existing_nomination_still_waiting(&cy, &pre, ext) {
         return PreemptionOutcome::KeepNomination {
             node_name: snap.interner.resolve(preemptor.nominated_node).to_owned(),
         };
     }
-
-    let mut pre = PreFilterState::default();
-    pre.compute(&cy);
 
     let pdbs: Vec<&PdbInfo> = snap.pdbs().collect();
     let mut best: Option<PreemptionCandidate> = None;
@@ -193,9 +205,15 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
     }
 }
 
-/// `true` when `preemptor.nominated_node` is a live, statically feasible node
-/// that still hosts at least one terminating lower-priority pod.
-fn existing_nomination_still_waiting(cy: &Cycle<'_>) -> bool {
+/// `true` when `preemptor.nominated_node` is a live node that is not
+/// unresolvable for the pod (static filters pass and the full simulated Filter
+/// pipeline passes with every lower-priority pod removed) and still hosts a
+/// lower-priority pod terminating by scheduler preemption.
+fn existing_nomination_still_waiting<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    ext: &mut E,
+) -> bool {
     let node_name = cy.interner.resolve(cy.pod.nominated_node);
     let Some(node_id) = cy.snap.node_id(node_name) else {
         return false;
@@ -209,13 +227,25 @@ fn existing_nomination_still_waiting(cy: &Cycle<'_>) -> bool {
     if filter_static_node(cy, node).is_some() {
         return false;
     }
-    slot.pods.iter().any(|&ps| {
-        cy.snap
-            .pods
-            .get(ps as usize)
-            .and_then(|p| p.info.as_deref())
-            .is_some_and(|p| p.terminating && p.priority < cy.pod.priority && p.uid != cy.pod.uid)
-    })
+    let lower: Vec<&PodInfo> = slot
+        .pods
+        .iter()
+        .filter_map(|&ps| {
+            cy.snap
+                .pods
+                .get(ps as usize)
+                .and_then(|p| p.info.as_deref())
+        })
+        .filter(|p| p.priority < cy.pod.priority && p.uid != cy.pod.uid)
+        .collect();
+    let waiting = lower
+        .iter()
+        .any(|p| p.terminating && p.preempted_by_scheduler);
+    if !waiting {
+        return false;
+    }
+    let uids: Vec<&str> = lower.iter().map(|p| &*p.uid).collect();
+    filter_simulated_node(cy, pre, (node_id.0, slot), node, &lower, &uids, ext)
 }
 
 /// Evaluates a single candidate node (`SelectVictimsOnNode`).
@@ -243,6 +273,10 @@ fn evaluate_candidate_node<E: NodeExtension>(
             continue;
         };
         if p.priority < cy.pod.priority && p.uid != cy.pod.uid {
+            if p.mirror && !p.terminating {
+                // Mirror pods cannot be preempted: they stay on the node.
+                continue;
+            }
             if p.terminating {
                 terminating_lower.push(p);
             } else {
@@ -295,210 +329,96 @@ fn evaluate_candidate_node<E: NodeExtension>(
                 num_pdb_violations: 0,
                 max_victim_priority: i32::MIN,
                 sum_victim_priorities: 0,
-                latest_start_time: i64::MIN,
+                earliest_top_priority_start: i64::MIN,
             });
         }
     }
 
-    // Collect PDBs relevant to at least one active lower-priority pod on this node.
-    let node_pdbs: Vec<&PdbInfo> = pdbs
-        .iter()
-        .copied()
-        .filter(|pdb| active_lower.iter().any(|p| pdb.matches_pod(p, cy.interner)))
-        .collect();
-
-    // Pass A: upstream reprieve order with dynamic multi-PDB accounting.
-    let cand_a = run_reprieve_pass(
+    Some(select_victims_on_node(
         cy,
         pre,
         (slot_idx, slot),
         node,
-        &node_name,
+        node_name,
         &terminating_lower,
         &active_lower,
-        &node_pdbs,
-        false,
+        pdbs,
         ext,
-    );
-
-    // Pass B: if Pass A still incurred PDB violations and had PDB-covered
-    // victims, try protecting all PDB-matching pods first (handles shared-PDB
-    // cases where reprieving a lower-priority PDB-covered pod avoids violating
-    // the PDB by evicting an uncovered pod instead).
-    if cand_a.num_pdb_violations > 0 && !node_pdbs.is_empty() {
-        let cand_b = run_reprieve_pass(
-            cy,
-            pre,
-            (slot_idx, slot),
-            node,
-            &node_name,
-            &terminating_lower,
-            &active_lower,
-            &node_pdbs,
-            true,
-            ext,
-        );
-        if cmp_candidate(&cand_b, &cand_a) == Ordering::Less {
-            return Some(cand_b);
-        }
-    }
-
-    Some(cand_a)
+    ))
 }
 
+/// Upstream `util.MoreImportantPod`: higher priority first, then earlier
+/// start time (not-started sorts last), then key for determinism.
+fn more_important(a: &PodInfo, b: &PodInfo) -> Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| start_time_key(a.start_time_secs).cmp(&start_time_key(b.start_time_secs)))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
+/// Upstream `SelectVictimsOnNode` reprieve with `filterPodsWithPDBViolation`.
 #[allow(clippy::too_many_arguments)]
-fn run_reprieve_pass<E: NodeExtension>(
+fn select_victims_on_node<E: NodeExtension>(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
     (slot_idx, slot): (u32, &NodeSlot),
     node: &NodeInfo,
-    node_name: &str,
+    node_name: String,
     terminating_lower: &[&PodInfo],
     active_lower: &[&PodInfo],
-    node_pdbs: &[&PdbInfo],
-    protect_all_pdb_pods_first: bool,
+    pdbs: &[&PdbInfo],
     ext: &mut E,
 ) -> PreemptionCandidate {
-    let n = active_lower.len();
-    // Precompute matching PDB indices per active pod.
-    let pod_pdbs: Vec<Vec<usize>> = active_lower
-        .iter()
-        .map(|p| {
-            node_pdbs
-                .iter()
-                .enumerate()
-                .filter_map(|(j, pdb)| pdb.matches_pod(p, cy.interner).then_some(j))
-                .collect()
-        })
-        .collect();
+    let mut ordered: Vec<&PodInfo> = active_lower.to_vec();
+    ordered.sort_by(|a, b| more_important(a, b));
 
-    let mut remaining_allowed: Vec<i32> = node_pdbs.iter().map(|p| p.disruptions_allowed).collect();
-    // `is_removed[i] == true` means `active_lower[i]` is currently removed in simulation.
-    let mut is_removed = vec![true; n];
-    let mut processed = vec![false; n];
-    let mut chosen_victims: Vec<usize> = Vec::new();
-    let mut sim_removed: Vec<&PodInfo> = Vec::with_capacity(terminating_lower.len() + n);
-    let mut sim_uids: Vec<&str> = Vec::with_capacity(terminating_lower.len() + n);
-
-    for _ in 0..n {
-        // Pick the highest-priority unprocessed pod to attempt to reprieve,
-        // prioritizing pods that would violate a PDB (or match any PDB in Pass B).
-        let mut best_idx: Option<usize> = None;
-        for i in 0..n {
-            if processed.get(i).copied().unwrap_or(true) {
+    // `filterPodsWithPDBViolation`: one pass in importance order, decrementing
+    // every matching PDB (not already in `disruptedPods`).
+    let mut allowed: Vec<i32> = pdbs.iter().map(|p| p.disruptions_allowed).collect();
+    let mut violating: Vec<&PodInfo> = Vec::new();
+    let mut non_violating: Vec<&PodInfo> = Vec::new();
+    for &p in &ordered {
+        let mut violated = false;
+        for (j, pdb) in pdbs.iter().enumerate() {
+            if !pdb.counts_for_preemption(p, cy.interner) {
                 continue;
             }
-            let Some(&cand_pod) = active_lower.get(i) else {
-                continue;
-            };
-            let take = match best_idx {
-                None => true,
-                Some(cur_i) => {
-                    let Some(&cur_pod) = active_lower.get(cur_i) else {
-                        continue;
-                    };
-                    let cand_rank = reprieve_rank(
-                        pod_pdbs.get(i).map_or(&[], Vec::as_slice),
-                        &remaining_allowed,
-                        protect_all_pdb_pods_first,
-                    );
-                    let cur_rank = reprieve_rank(
-                        pod_pdbs.get(cur_i).map_or(&[], Vec::as_slice),
-                        &remaining_allowed,
-                        protect_all_pdb_pods_first,
-                    );
-                    cmp_reprieve(cand_rank, cand_pod, cur_rank, cur_pod) == Ordering::Less
-                }
-            };
-            if take {
-                best_idx = Some(i);
-            }
-        }
-        let Some(idx) = best_idx else {
-            break;
-        };
-        if let Some(p) = processed.get_mut(idx) {
-            *p = true;
-        }
-        // Try reprieving `active_lower[idx]` (putting it back on the node).
-        if let Some(r) = is_removed.get_mut(idx) {
-            *r = false;
-        }
-        sim_removed.clear();
-        sim_removed.extend_from_slice(terminating_lower);
-        for (i, &pod) in active_lower.iter().enumerate() {
-            if is_removed.get(i).copied().unwrap_or(false) {
-                sim_removed.push(pod);
-            }
-        }
-        sim_uids.clear();
-        sim_uids.extend(sim_removed.iter().map(|p| &*p.uid));
-
-        if !filter_simulated_node(
-            cy,
-            pre,
-            (slot_idx, slot),
-            node,
-            &sim_removed,
-            &sim_uids,
-            ext,
-        ) {
-            // Reprieve failed: this pod MUST be evicted as a victim.
-            if let Some(r) = is_removed.get_mut(idx) {
-                *r = true;
-            }
-            chosen_victims.push(idx);
-            // Simultaneously decrement disruptionsAllowed across ALL matching PDBs.
-            if let Some(matching) = pod_pdbs.get(idx) {
-                for &pdb_idx in matching {
-                    if let Some(rem) = remaining_allowed.get_mut(pdb_idx) {
-                        *rem = rem.saturating_sub(1);
-                    }
+            if let Some(a) = allowed.get_mut(j) {
+                *a = a.saturating_sub(1);
+                if *a < 0 {
+                    violated = true;
                 }
             }
         }
+        if violated {
+            violating.push(p);
+        } else {
+            non_violating.push(p);
+        }
     }
 
-    build_candidate(
-        NodeId(slot_idx),
-        node_name.to_owned(),
-        active_lower,
-        &chosen_victims,
-        node_pdbs,
-        &pod_pdbs,
-        cy.interner,
-    )
-}
-
-/// Higher-priority reprieve bucket:
-/// * `0` = currently violates at least one PDB (`remaining <= 0`)
-/// * `1` = matches at least one PDB (only distinguished when `protect_all_pdb_pods_first`)
-/// * `2` = matches no PDB (or non-violating in Pass A)
-fn reprieve_rank(
-    matching_pdbs: &[usize],
-    remaining: &[i32],
-    protect_all_pdb_pods_first: bool,
-) -> u8 {
-    let violates = matching_pdbs
+    // Start with every lower-priority pod removed; reprieve one at a time.
+    let mut removed: Vec<&PodInfo> = Vec::with_capacity(terminating_lower.len() + ordered.len());
+    removed.extend_from_slice(terminating_lower);
+    removed.extend_from_slice(&ordered);
+    let mut uids: Vec<&str> = Vec::with_capacity(removed.len());
+    let mut victims: Vec<(&PodInfo, bool)> = Vec::new();
+    for (p, is_violating) in violating
         .iter()
-        .any(|&j| remaining.get(j).copied().unwrap_or(0) <= 0);
-    if violates {
-        return 0;
+        .map(|p| (*p, true))
+        .chain(non_violating.iter().map(|p| (*p, false)))
+    {
+        removed.retain(|r| r.uid != p.uid);
+        uids.clear();
+        uids.extend(removed.iter().map(|r| &*r.uid));
+        let fits = filter_simulated_node(cy, pre, (slot_idx, slot), node, &removed, &uids, ext);
+        if !fits {
+            removed.push(p);
+            victims.push((p, is_violating));
+        }
     }
-    if protect_all_pdb_pods_first && !matching_pdbs.is_empty() {
-        return 1;
-    }
-    2
-}
-
-/// [`Ordering::Less`] means `a` should be reprieved BEFORE `b` (try hardest to
-/// keep PDB-violating pods, then higher-priority pods, then older pods).
-fn cmp_reprieve(rank_a: u8, a: &PodInfo, rank_b: u8, b: &PodInfo) -> Ordering {
-    rank_a
-        .cmp(&rank_b)
-        .then_with(|| b.priority.cmp(&a.priority))
-        .then_with(|| start_time_key(a.start_time_secs).cmp(&start_time_key(b.start_time_secs)))
-        .then_with(|| a.key.cmp(&b.key))
+    victims.sort_by(|a, b| more_important(a.0, b.0));
+    build_candidate(NodeId(slot_idx), node_name, &victims, cy.interner)
 }
 
 /// Maps `Option<i64>` start time so unset (`None` = not yet started) is treated
@@ -514,65 +434,39 @@ const fn start_time_key(start_time_secs: Option<i64>) -> i64 {
 fn build_candidate(
     node: NodeId,
     node_name: String,
-    active_lower: &[&PodInfo],
-    chosen_victims: &[usize],
-    node_pdbs: &[&PdbInfo],
-    pod_pdbs: &[Vec<usize>],
+    chosen: &[(&PodInfo, bool)],
     interner: &crate::intern::Interner,
 ) -> PreemptionCandidate {
-    // Re-score PDB violations cleanly from initial `disruptions_allowed` across
-    // ALL matching PDBs simultaneously for every chosen victim.
-    let mut remaining: Vec<i32> = node_pdbs.iter().map(|p| p.disruptions_allowed).collect();
-    let mut victims: Vec<VictimPod> = Vec::with_capacity(chosen_victims.len());
+    let mut victims: Vec<VictimPod> = Vec::with_capacity(chosen.len());
     let mut num_pdb_violations = 0u32;
     let mut max_victim_priority = i32::MIN;
     let mut sum_victim_priorities = 0i64;
-    let mut latest_start_time = i64::MIN;
 
     // PERF-ALLOW(hot-loop-alloc): cold preemption victim output materialization (runs only on unschedulable pods).
-    for &idx in chosen_victims {
-        let Some(&p) = active_lower.get(idx) else {
-            continue;
-        };
-        let mut violates = false;
-        if let Some(matching) = pod_pdbs.get(idx) {
-            for &pdb_idx in matching {
-                if let Some(rem) = remaining.get_mut(pdb_idx) {
-                    if *rem <= 0 {
-                        violates = true;
-                    }
-                    *rem = rem.saturating_sub(1);
-                }
-            }
-        }
+    for &(p, violates) in chosen {
         if violates {
             num_pdb_violations = num_pdb_violations.saturating_add(1);
         }
-        if p.priority > max_victim_priority {
-            max_victim_priority = p.priority;
-        }
-        sum_victim_priorities = sum_victim_priorities.saturating_add(i64::from(p.priority));
-        let st = start_time_key(p.start_time_secs);
-        if st > latest_start_time {
-            latest_start_time = st;
-        }
-        let ns = interner.resolve(p.namespace).to_owned();
-        let name = p
-            .key
-            .split_once('/')
-            .map_or_else(|| p.key.to_string(), |(_, n)| n.to_owned());
+        max_victim_priority = max_victim_priority.max(p.priority);
+        sum_victim_priorities = sum_victim_priorities
+            .saturating_add(i64::from(p.priority))
+            .saturating_add(1i64 << 31);
         victims.push(VictimPod {
             key: Arc::clone(&p.key),
             uid: p.uid.clone(),
-            namespace: ns,
-            name,
+            namespace: interner.resolve(p.namespace).to_owned(),
+            name: p.name().to_owned(),
             priority: p.priority,
             start_time_secs: p.start_time_secs,
             violates_pdb: violates,
         });
     }
-
-    victims.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.key.cmp(&b.key)));
+    let earliest_top_priority_start = chosen
+        .iter()
+        .filter(|(p, _)| p.priority == max_victim_priority)
+        .map(|(p, _)| start_time_key(p.start_time_secs))
+        .min()
+        .unwrap_or(i64::MIN);
 
     PreemptionCandidate {
         node,
@@ -581,6 +475,6 @@ fn build_candidate(
         num_pdb_violations,
         max_victim_priority,
         sum_victim_priorities,
-        latest_start_time,
+        earliest_top_priority_start,
     }
 }

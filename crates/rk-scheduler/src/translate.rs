@@ -224,6 +224,13 @@ pub fn pod_to_input(pod: &Pod) -> PodInput {
     input.uid.clone_from(&meta.uid);
     input.labels = pairs(meta.labels.as_ref());
     input.terminating = meta.deletion_timestamp.is_some();
+    input.preempted_by_scheduler = pod.status.conditions.iter().any(|c| {
+        c.type_ == "DisruptionTarget" && c.status == "True" && c.reason == "PreemptionByScheduler"
+    });
+    input.mirror = meta
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
     input.node_name.clone_from(&spec.node_name);
     input.priority = spec.priority.unwrap_or(0);
     input.preemption_policy = PreemptionPolicy::parse(spec.preemption_policy.as_deref());
@@ -363,5 +370,11 @@ pub fn pdb_to_input(pdb: &PodDisruptionBudget) -> PdbInput {
         uid: pdb.metadata.uid.clone(),
         selector: label_selector(pdb.spec.selector.as_deref()),
         disruptions_allowed: pdb.status.disruptions_allowed,
+        disrupted_pods: pdb
+            .status
+            .disrupted_pods
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default(),
     }
 }

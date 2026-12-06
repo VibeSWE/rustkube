@@ -332,6 +332,9 @@ pub struct PdbInput {
     pub selector: Option<LabelSelectorInput>,
     /// `status.disruptionsAllowed`.
     pub disruptions_allowed: i32,
+    /// `status.disruptedPods` keys (pod names already processed by the
+    /// eviction API; never counted again as violations).
+    pub disrupted_pods: Vec<String>,
 }
 
 impl PdbInput {
@@ -350,6 +353,7 @@ impl PdbInput {
             uid: format!("pdb-{namespace}-{name}"),
             selector: Some(selector),
             disruptions_allowed,
+            disrupted_pods: Vec::new(),
         }
     }
 
@@ -373,6 +377,13 @@ pub struct PodInput {
     pub labels: Vec<(String, String)>,
     /// `metadata.deletionTimestamp != nil`.
     pub terminating: bool,
+    /// `status.conditions` has `DisruptionTarget=True` with reason
+    /// `PreemptionByScheduler` (upstream `podTerminatingByPreemption` when
+    /// also `terminating`).
+    pub preempted_by_scheduler: bool,
+    /// Mirror (static) pod (`kubernetes.io/config.mirror` annotation): never
+    /// a preemption victim (deleting it is futile; the kubelet recreates it).
+    pub mirror: bool,
     /// `spec.nodeName` (binding target for bound pods; `NodeName` filter input
     /// for pods being scheduled).
     pub node_name: String,
@@ -467,6 +478,22 @@ impl PodInput {
     #[must_use]
     pub fn start_time(mut self, secs: i64) -> Self {
         self.start_time_secs = Some(secs);
+        self
+    }
+
+    /// Marks the pod terminating because the scheduler preempted it
+    /// (`deletionTimestamp` + `DisruptionTarget=True/PreemptionByScheduler`).
+    #[must_use]
+    pub fn terminating_by_preemption(mut self) -> Self {
+        self.terminating = true;
+        self.preempted_by_scheduler = true;
+        self
+    }
+
+    /// Marks the pod as a mirror (static) pod.
+    #[must_use]
+    pub fn mirror(mut self) -> Self {
+        self.mirror = true;
         self
     }
 

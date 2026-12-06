@@ -27,6 +27,7 @@ use crate::error::{CelError, CelErrorKind, err_cold, err_msg1, err_oob};
 use crate::eval::EvalScratch;
 use crate::regex_nfa::{NfaRegex, NfaScratch};
 use crate::schema::{CelType, FnvHasher};
+use crate::semver::SemVer;
 use crate::value::{
     CelValue, F64_2_POW_63, F64_2_POW_64, F64_NEG_2_POW_63, FormatValidatorKind, ParsedCidr,
     ParsedUrl, cel_cmp, cel_eq_metered, is_visible_object_entry, parse_strict_ip,
@@ -70,6 +71,23 @@ pub(crate) fn eval_global<'a>(
         "isQuantity" => {
             let s = req_str(args, 0, "isQuantity")?;
             Ok(CelValue::Bool(Quantity::is_valid(s)))
+        }
+        "semver" => {
+            let s = req_str(args, 0, "semver")?;
+            let normalize = semver_normalize_flag(args)?;
+            let parsed = if normalize {
+                SemVer::parse_normalized(s)
+            } else {
+                SemVer::parse(s)
+            };
+            parsed
+                .map(|v| CelValue::Semver(Box::new(v)))
+                .ok_or_else(|| err_msg1(CelErrorKind::InvalidArgument, "invalid semver", s))
+        }
+        "isSemver" => {
+            let s = req_str(args, 0, "isSemver")?;
+            let normalize = semver_normalize_flag(args)?;
+            Ok(CelValue::Bool(SemVer::is_valid(s, normalize)))
         }
         "isURL" => {
             let s = req_str(args, 0, "isURL")?;
@@ -235,6 +253,7 @@ pub(crate) fn eval_method<'a>(
         }
         CelValue::Optional(opt) => eval_optional_method(opt.as_deref(), func, args),
         CelValue::Quantity(q) => eval_quantity_method(q, func, args),
+        CelValue::Semver(v) => eval_semver_method(v, func, args),
         CelValue::Url(u) => eval_url_method(u, func),
         CelValue::Ip(ip) => eval_ip_method(*ip, func),
         CelValue::Cidr(c) => eval_cidr_method(*c, func, args),
@@ -435,6 +454,7 @@ fn conv_string<'a>(v: &CelValue<'a>, scratch_bytes: &[u8]) -> Result<CelValue<'a
             Ok(CelValue::OwnedStr(s))
         }
         CelValue::Quantity(q) => Ok(CelValue::OwnedStr(q.as_str().to_owned())),
+        CelValue::Semver(v) => Ok(CelValue::OwnedStr(v.to_string())),
         CelValue::Url(u) => Ok(CelValue::OwnedStr(u.raw.clone())),
         CelValue::Ip(ip) => Ok(CelValue::OwnedStr(ip.to_string())),
         CelValue::Cidr(c) => Ok(CelValue::OwnedStr(c.to_string())),
@@ -1285,6 +1305,61 @@ fn eval_optional_method<'a>(
         _ => Err(err_msg1(
             CelErrorKind::UnknownIdentifier,
             "unknown optional method",
+            func,
+        )),
+    }
+}
+
+// ---------- Kubernetes Semver Library ----------
+
+/// Optional second `semver(s, normalize)` / `isSemver(s, normalize)` argument.
+fn semver_normalize_flag(args: &[CelValue<'_>]) -> Result<bool, CelError> {
+    match args.get(1) {
+        None => Ok(false),
+        Some(CelValue::Bool(b)) => Ok(*b),
+        Some(_) => Err(err_cold(
+            CelErrorKind::TypeError,
+            "semver normalize argument must be bool",
+        )),
+    }
+}
+
+fn eval_semver_method<'a>(
+    v: &SemVer,
+    func: &str,
+    args: &[CelValue<'a>],
+) -> Result<CelValue<'a>, CelError> {
+    let as_int = |n: u64| {
+        i64::try_from(n)
+            .map(CelValue::Int)
+            .map_err(|_err| err_cold(CelErrorKind::IntegerOverflow, "semver field overflows int"))
+    };
+    match func {
+        "major" => as_int(v.major()),
+        "minor" => as_int(v.minor()),
+        "patch" => as_int(v.patch()),
+        "isGreaterThan" | "isLessThan" | "compareTo" => {
+            let CelValue::Semver(other) = arg_req(args, 0, func)? else {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "expected semver argument for",
+                    func,
+                ));
+            };
+            let ord = v.precedence(other);
+            Ok(match func {
+                "isGreaterThan" => CelValue::Bool(ord == Ordering::Greater),
+                "isLessThan" => CelValue::Bool(ord == Ordering::Less),
+                _ => CelValue::Int(match ord {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }),
+            })
+        }
+        _ => Err(err_msg1(
+            CelErrorKind::UnknownIdentifier,
+            "unknown semver method",
             func,
         )),
     }
@@ -2258,6 +2333,13 @@ fn canonical_scalar_hash(v: &CelValue<'_>, scratch_bytes: &[u8]) -> Option<u64> 
             for b in t.nanos().to_le_bytes() {
                 h.byte(b);
             }
+        }
+        CelValue::Semver(sv) => {
+            h.byte(20);
+            h.u64(sv.major());
+            h.u64(sv.minor());
+            h.u64(sv.patch());
+            h.str(sv.pre());
         }
         CelValue::Quantity(q) => {
             h.byte(8);

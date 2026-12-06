@@ -71,6 +71,10 @@ pub struct ExtraVar<'a> {
     pub name: &'a str,
     /// Borrowed `DynDoc` subtree bound to `name`.
     pub value: ValueRef<'a>,
+    /// Runtime schema overriding the variable's compile-time declared type for
+    /// value projection (e.g. per-device DRA attribute types so `version`
+    /// attributes surface as `kubernetes.Semver`); `None` uses the declared type.
+    pub schema: Option<&'a CelType>,
 }
 
 const _: () = assert!(core::mem::size_of::<ExtraVar<'_>>() <= 40);
@@ -481,7 +485,7 @@ impl<'a> Evaluator<'a, '_, '_> {
             if var.name == name {
                 return CelValue::from_doc_typed_scratch(
                     var.value,
-                    schema_ty,
+                    var.schema.or(schema_ty),
                     &mut self.scratch.bytes_buf,
                 );
             }

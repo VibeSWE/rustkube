@@ -9,6 +9,11 @@
 //! rolled back with [`ClusterSnapshot::forget_pod`], all reusing one
 //! [`ScheduleScratch`].
 //!
+//! The DRA structured-parameters search ([`DraState::solve_node`]) is held
+//! to the same bar: once its [`DraScratch`] is warmed, evaluating fresh pods'
+//! claims (exact counts, constraints, shared capacity) across every node does
+//! not allocate.
+//!
 //! Counting is thread-isolated via `const`-initialised native TLS so libtest's
 //! other threads never pollute the measurement. Also reports per-cycle latency.
 
@@ -20,6 +25,12 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rk_scheduler_core::{
+    AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraAttributeValue, DraCapacity,
+    DraConstraintInput, DraDeviceInput, DraNodeSelection, DraRequestInput, DraRequestMode,
+    DraScratch, DraState, DraSubRequestInput, NANO, PodDraClaimRef, ResourceClaimInput,
+    ResourceSliceInput,
+};
 use rk_scheduler_core::{
     ClusterSnapshot, GenericScheduler, LabelSelectorInput, NodeId, NodeInput,
     NodeSelectorTermInput, PodAffinityTermInput, PodInfo, PodInput, ScheduleOutcome,
@@ -370,4 +381,167 @@ fn unschedulable_diagnosis_path_is_allocation_free() {
     assert!(msg.starts_with("0/200 nodes are available: "), "{msg}");
     assert!(msg.contains("Insufficient cpu"), "{msg}");
     assert!(msg.contains("Insufficient example.com/fpga"), "{msg}");
+}
+
+fn dra_inventory(snap: &ClusterSnapshot) -> DraState {
+    let mut dra = DraState::new();
+    dra.upsert_device_class(DeviceClassInput {
+        name: "gpu".to_owned(),
+        cel_selectors: Vec::new(),
+    });
+    for n in 0..NODES {
+        let node = format!("node-{n:03}");
+        assert!(snap.node_id(&node).is_some());
+        let devices = (0..8)
+            .map(|d| DraDeviceInput {
+                name: format!("gpu-{d}"),
+                attributes: vec![("numa".to_owned(), DraAttributeValue::Int(i64::from(d % 2)))],
+                capacity: vec![DraCapacity::new(
+                    "memory",
+                    i128::from(16 * GI) * NANO,
+                    "16Gi",
+                )],
+                allow_multiple_allocations: d >= 6,
+                ..DraDeviceInput::default()
+            })
+            .collect();
+        dra.upsert_resource_slice(ResourceSliceInput {
+            name: format!("{node}-gpus"),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: node.clone(),
+            pool_generation: 1,
+            resource_slice_count: 1,
+            node_selection: DraNodeSelection::NodeName(node),
+            devices,
+        });
+    }
+    dra
+}
+
+fn dra_claims(dra: &mut DraState, i: usize) -> Vec<PodDraClaimRef> {
+    let sub = |count: u64, mem_gi: i64| DraSubRequestInput {
+        device_class_name: "gpu".to_owned(),
+        allocation_mode: DraAllocationMode::ExactCount(count),
+        capacity_requests: vec![("memory".to_owned(), i128::from(mem_gi * GI) * NANO)],
+        ..DraSubRequestInput::default()
+    };
+    let pair = ResourceClaimInput {
+        namespace: "prod".to_owned(),
+        name: format!("pair-{i}"),
+        uid: format!("uid-pair-{i}"),
+        requests: vec![DraRequestInput {
+            name: "r".to_owned(),
+            mode: DraRequestMode::Exactly(sub(2, 8)),
+        }],
+        constraints: vec![DraConstraintInput {
+            requests: Vec::new(),
+            match_attribute: Some("gpu.example.com/numa".to_owned()),
+            distinct_attribute: None,
+        }],
+        ..ResourceClaimInput::default()
+    };
+    let shared = ResourceClaimInput {
+        namespace: "prod".to_owned(),
+        name: format!("slice-{i}"),
+        uid: format!("uid-slice-{i}"),
+        requests: vec![DraRequestInput {
+            name: "r".to_owned(),
+            mode: DraRequestMode::FirstAvailable(vec![
+                DraSubRequestInput {
+                    name: "big".to_owned(),
+                    ..sub(1, 32)
+                },
+                DraSubRequestInput {
+                    name: "small".to_owned(),
+                    ..sub(1, 4)
+                },
+            ]),
+        }],
+        ..ResourceClaimInput::default()
+    };
+    let refs = vec![
+        PodDraClaimRef {
+            pod_claim_name: "pair".to_owned(),
+            claim_key: pair.key(),
+            from_template: false,
+        },
+        PodDraClaimRef {
+            pod_claim_name: "slice".to_owned(),
+            claim_key: shared.key(),
+            from_template: false,
+        },
+    ];
+    dra.upsert_resource_claim(pair);
+    dra.upsert_resource_claim(shared);
+    refs
+}
+
+#[test]
+fn dra_solve_node_steady_state_is_allocation_free() {
+    let snap = cluster();
+    let mut dra = dra_inventory(&snap);
+    let node_ids: Vec<NodeId> = (0..NODES)
+        .map(|n| snap.node_id(&format!("node-{n:03}")).unwrap())
+        .collect();
+    // Warm-up and measured pods are disjoint (fresh claims, fresh UIDs).
+    let prefilters: Vec<_> = (0..40)
+        .map(|i| {
+            let refs = dra_claims(&mut dra, i);
+            dra.prefilter_pod(&format!("pod-{i}"), &refs).unwrap()
+        })
+        .collect();
+    let usage = dra.usage(&[]);
+    let mut scratch = DraScratch::new();
+    let mut eval = AcceptAllSelectors;
+    let (warm, measured) = prefilters.split_at(8);
+    for pf in warm {
+        scratch.begin_pod();
+        for &n in &node_ids {
+            dra.solve_node(&snap, n, pf, &[], &usage, &mut eval, &mut scratch)
+                .unwrap();
+        }
+    }
+    let (feasible, calls, bytes) = measure_allocs(|| {
+        let mut feasible = 0usize;
+        for pf in measured {
+            scratch.begin_pod();
+            for &n in &node_ids {
+                let rank = dra
+                    .solve_node(&snap, n, pf, &[], &usage, &mut eval, &mut scratch)
+                    .unwrap();
+                feasible += usize::from(black_box(rank) >= 0);
+            }
+        }
+        feasible
+    });
+    assert_eq!(feasible, measured.len() * NODES);
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "steady-state DRA solve_node must not allocate"
+    );
+    // The `firstAvailable` fallback (32Gi > 16Gi) was taken.
+    let plan = dra
+        .materialize(&snap, node_ids[0], &measured[0], &{
+            scratch.begin_pod();
+            let rank = dra
+                .solve_node(
+                    &snap,
+                    node_ids[0],
+                    &measured[0],
+                    &[],
+                    &usage,
+                    &mut eval,
+                    &mut scratch,
+                )
+                .unwrap();
+            scratch.solution(rank)
+        })
+        .unwrap();
+    assert!(
+        plan.new_allocations
+            .iter()
+            .flat_map(|(_, a)| &a.results)
+            .any(|r| r.request == "r/small")
+    );
 }
