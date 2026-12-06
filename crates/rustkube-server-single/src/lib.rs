@@ -36,6 +36,7 @@ pub mod config;
 pub mod controllers;
 pub mod csi;
 pub mod error;
+pub mod ha_voter;
 mod https;
 #[cfg(unix)]
 pub mod managed_rt;
@@ -56,6 +57,7 @@ pub use config::{
     ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
+pub use ha_voter::{HaVoter, HaVoterConfig};
 pub use pki::ClusterPki;
 pub use server::{
     FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv, ServerHandle, SingleNodeLoopback,

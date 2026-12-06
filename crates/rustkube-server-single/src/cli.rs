@@ -1,5 +1,6 @@
 //! Zero-dependency CLI parser for `rustkube-server-single server --single-node`
-//! (and multicall `rustkube server --single-node`).
+//! (and multicall `rustkube server --single-node`), the HA voter mode
+//! `server --ha-voter` and the `ha-pki` peer-certificate generator.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -9,12 +10,24 @@ use crate::config::{
     ServerConfig, StorageMode, WalSync,
 };
 use crate::error::{ServerError, err_config};
+use crate::ha_voter::{DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, parse_initial_cluster};
 
 /// Parsed CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Run `server --single-node`.
     RunSingleNode(Box<ServerConfig>),
+    /// Run `server --ha-voter`: one voter of a multi-voter `rk-raft-store-ha` cluster.
+    RunHaVoter(Box<HaVoterConfig>),
+    /// `ha-pki --out <DIR> --voters <IDS>`: mint the cluster's peer mTLS material.
+    HaPki {
+        /// Output directory (created `0700`).
+        out: PathBuf,
+        /// Voter IDs to mint leaves for.
+        voters: Vec<u64>,
+        /// SAN suffix (`node-<id>.<suffix>`).
+        dns_suffix: String,
+    },
     /// Print usage text and exit 0.
     Help,
     /// Print version string and exit 0.
@@ -24,6 +37,8 @@ pub enum Command {
 /// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
 Usage: rustkube-server-single server --single-node [OPTIONS]
+       rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA OPTIONS]
+       rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>]
 
 Options:
   --single-node                Run single-node control plane + kubelet (required)
@@ -73,6 +88,22 @@ Options:
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
   -h, --help                   Show this help message
+
+HA voter options (`server --ha-voter`; durable rk-raft-store-ha replica + loopback client API):
+  --node-id <ID>               This voter's id (a member of --initial-cluster)
+  --initial-cluster <SPEC>     Every voter's peer address as seen by this voter:
+                               `1=HOST:PORT,2=HOST:PORT,3=HOST:PORT`
+  --cluster-id <TOKEN>         Cluster identity token (default: rustkube-ha)
+  --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
+  --raft-tls-dir <PATH>        `ha-pki` output (default: <data-dir>/raft-tls)
+  --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
+  --client-bind-addr <ADDR>    Loopback-only HTTP client API (default: 127.0.0.1:2379)
+  --raft-tick-ms <N>           Raft tick (default: 100; election timeout 10-20 ticks)
+  --write-timeout-ms <N>       Client write deadline, then 504 (default: 5000)
+  --fault-wal-stall-file <PATH>
+                               Chaos hook: durable WAL writes block while PATH exists
+  --data-dir, --wal-fdatasync, --wal-segment-mib, --wal-slots (default: 8),
+  --allow-volatile-wal         As above; the replica lives in <data-dir>/ha
   -V, --version                Show version
 ";
 
@@ -209,6 +240,9 @@ where
     if matches!(first, "-V" | "--version" | "version") {
         return Ok(Command::Version);
     }
+    if let Some(cmd) = parse_ha_modes(first, items.get(1..).unwrap_or_default())? {
+        return Ok(cmd);
+    }
     if first != "server" {
         return Err(err_config(format!(
             "unknown subcommand {first:?} (expected `server --single-node`)"
@@ -321,6 +355,168 @@ where
     };
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
+}
+
+fn parse_num<T: core::str::FromStr>(flag: &str, value: &str) -> Result<T, ServerError>
+where
+    T::Err: core::fmt::Display,
+{
+    value
+        .parse::<T>()
+        .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))
+}
+
+/// Splits `--flag=value` / `--flag value` pairs: `(flag, inline value)`.
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+        _ => (arg, None),
+    }
+}
+
+fn take_value(
+    items: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, ServerError> {
+    if let Some(v) = inline {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    items
+        .get(*i)
+        .cloned()
+        .ok_or_else(|| err_config(format!("missing value for {flag}")))
+}
+
+fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(), ServerError> {
+    match flag {
+        "--data-dir" => cfg.data_dir = PathBuf::from(value),
+        "--node-id" => cfg.node_id = parse_num(flag, value)?,
+        "--initial-cluster" => cfg.initial_cluster = parse_initial_cluster(value)?,
+        "--cluster-id" => cfg.cluster_token = value.to_owned(),
+        "--raft-bind-addr" => cfg.raft_bind_addr = Some(parse_num(flag, value)?),
+        "--raft-tls-dir" => cfg.tls_dir = Some(PathBuf::from(value)),
+        "--raft-dns-suffix" => cfg.dns_suffix = value.to_owned(),
+        "--client-bind-addr" => cfg.client_bind_addr = parse_num(flag, value)?,
+        "--raft-tick-ms" => {
+            cfg.tick = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--write-timeout-ms" => {
+            cfg.write_timeout = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--fault-wal-stall-file" => cfg.fault_wal_stall_file = Some(PathBuf::from(value)),
+        "--wal-segment-mib" => {
+            let mib: u64 = parse_num(flag, value)?;
+            cfg.wal.segment_bytes = mib
+                .checked_shl(20)
+                .filter(|b| b >> 20 == mib)
+                .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
+        }
+        "--wal-slots" => cfg.wal.slots = parse_num(flag, value)?,
+        other => {
+            return Err(err_config(format!(
+                "unrecognized flag {other:?} for `server --ha-voter`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `ha-pki ...` and `server --ha-voter ...`; `None` for every other invocation (the
+/// `--single-node` parser runs unchanged).
+fn parse_ha_modes(first: &str, rest: &[String]) -> Result<Option<Command>, ServerError> {
+    if first == "ha-pki" {
+        return parse_ha_pki(rest).map(Some);
+    }
+    let voter = rest
+        .iter()
+        .any(|a| a == "--ha-voter" || a.starts_with("--ha-voter="));
+    if first == "server" && voter {
+        return parse_ha_voter(rest).map(|c| Some(Command::RunHaVoter(Box::new(c))));
+    }
+    Ok(None)
+}
+
+/// Parses `server --ha-voter ...` (`items` excludes `server`).
+fn parse_ha_voter(items: &[String]) -> Result<HaVoterConfig, ServerError> {
+    let mut cfg = HaVoterConfig::default();
+    let mut voter = false;
+    let mut i = 0usize;
+    while let Some(arg) = items.get(i) {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--ha-voter" => voter = bool_switch(flag, inline)?,
+            "--single-node" => {
+                return Err(err_config(
+                    "--ha-voter and --single-node are mutually exclusive",
+                ));
+            }
+            "--wal-fdatasync" => {
+                cfg.wal.sync = if bool_switch(flag, inline)? {
+                    WalSync::Fdatasync
+                } else {
+                    HaVoterConfig::default().wal.sync
+                };
+            }
+            "--allow-volatile-wal" => cfg.wal.allow_volatile = bool_switch(flag, inline)?,
+            _ => {
+                let value = take_value(items, &mut i, flag, inline)?;
+                apply_ha_flag(&mut cfg, flag, &value)?;
+            }
+        }
+        i += 1;
+    }
+    if !voter {
+        return Err(err_config("`--ha-voter=false` selects no server mode"));
+    }
+    if cfg.initial_cluster.is_empty() {
+        return Err(err_config("`server --ha-voter` requires --initial-cluster"));
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Parses `ha-pki ...` (`items` excludes `ha-pki`).
+fn parse_ha_pki(items: &[String]) -> Result<Command, ServerError> {
+    let mut out = None;
+    let mut voters = vec![1, 2, 3];
+    let mut dns_suffix = DEFAULT_RAFT_DNS_SUFFIX.to_owned();
+    let mut i = 0usize;
+    while let Some(arg) = items.get(i) {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--out" => out = Some(PathBuf::from(take_value(items, &mut i, flag, inline)?)),
+            "--dns-suffix" => dns_suffix = take_value(items, &mut i, flag, inline)?,
+            "--voters" => {
+                let raw = take_value(items, &mut i, flag, inline)?;
+                voters = raw
+                    .split(',')
+                    .map(|v| parse_num::<u64>(flag, v.trim()))
+                    .collect::<Result<_, _>>()?;
+            }
+            other => {
+                return Err(err_config(format!(
+                    "unrecognized flag {other:?} for `ha-pki`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let out = out.ok_or_else(|| err_config("`ha-pki` requires --out <DIR>"))?;
+    let mut sorted = voters.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() != voters.len() || sorted.contains(&0) {
+        return Err(err_config("--voters must be unique non-zero ids"));
+    }
+    Ok(Command::HaPki {
+        out,
+        voters,
+        dns_suffix,
+    })
 }
 
 /// Upper bound of a `--bootstrap-token-file`.
@@ -694,5 +890,93 @@ mod tests {
         assert!(bare_cfg.anonymous_auth);
 
         assert!(parse(&["--anonymous-auth=maybe"]).is_err());
+    }
+
+    #[test]
+    fn ha_voter_mode_parses_and_leaves_single_node_untouched() {
+        let base = [
+            "server",
+            "--ha-voter",
+            "--node-id",
+            "2",
+            "--initial-cluster=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+            "--data-dir",
+            "/tmp/rk-ha-2",
+            "--wal-fdatasync",
+            "--wal-segment-mib",
+            "8",
+            "--client-bind-addr",
+            "127.0.0.1:0",
+            "--raft-tick-ms=20",
+            "--fault-wal-stall-file",
+            "/tmp/stall-2",
+        ];
+        let Command::RunHaVoter(cfg) = parse_args(base).unwrap() else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!(cfg.node_id, 2);
+        assert_eq!(cfg.voters(), vec![1, 2, 3]);
+        assert_eq!(cfg.wal.sync, WalSync::Fdatasync);
+        assert_eq!(cfg.wal.segment_bytes, 8 << 20);
+        assert_eq!(cfg.wal.slots, crate::ha_voter::DEFAULT_HA_WAL_SLOTS);
+        assert_eq!(cfg.tick, std::time::Duration::from_millis(20));
+        assert_eq!(
+            cfg.raft_listen_addr(),
+            Some("127.0.0.1:7002".parse().unwrap())
+        );
+        assert!(cfg.fault_wal_stall_file.is_some());
+
+        // Mutually exclusive with --single-node; single-node-only flags are refused.
+        assert!(parse_args(base.into_iter().chain(["--single-node"])).is_err());
+        assert!(parse_args(base.into_iter().chain(["--fake-runtime"])).is_err());
+        // Required flags and loopback-only client API.
+        assert!(parse_args(["server", "--ha-voter", "--node-id", "1"]).is_err());
+        assert!(
+            parse_args(
+                base.into_iter()
+                    .chain(["--client-bind-addr", "0.0.0.0:2379"])
+            )
+            .is_err()
+        );
+        assert!(parse_args(base.into_iter().chain(["--node-id", "9"])).is_err());
+        assert!(
+            parse_args(
+                base.into_iter()
+                    .chain(["--wal-segment-mib", "99999999999999"])
+            )
+            .is_err()
+        );
+
+        // `--single-node` parsing is unchanged by the HA mode.
+        let Command::RunSingleNode(_) =
+            parse_args(["server", "--single-node", "--fake-runtime", "--ephemeral"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+    }
+
+    #[test]
+    fn ha_pki_subcommand() {
+        let Command::HaPki {
+            out,
+            voters,
+            dns_suffix,
+        } = parse_args(["ha-pki", "--out", "/tmp/pki"]).unwrap()
+        else {
+            panic!("expected HaPki");
+        };
+        assert_eq!(out, PathBuf::from("/tmp/pki"));
+        assert_eq!(voters, vec![1, 2, 3]);
+        assert_eq!(dns_suffix, crate::ha_voter::DEFAULT_RAFT_DNS_SUFFIX);
+        let Command::HaPki { voters, .. } =
+            parse_args(["ha-pki", "--out=/x", "--voters=1,2,3,4,5"]).unwrap()
+        else {
+            panic!("expected HaPki");
+        };
+        assert_eq!(voters, vec![1, 2, 3, 4, 5]);
+        assert!(parse_args(["ha-pki"]).is_err(), "--out is required");
+        assert!(parse_args(["ha-pki", "--out", "/x", "--voters", "1,1"]).is_err());
+        assert!(parse_args(["ha-pki", "--out", "/x", "--voters", "0,1"]).is_err());
+        assert!(parse_args(["ha-pki", "--out", "/x", "--bogus"]).is_err());
     }
 }

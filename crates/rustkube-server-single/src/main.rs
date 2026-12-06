@@ -273,6 +273,48 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     ExitCode::SUCCESS
 }
 
+/// `server --ha-voter`: serve one durable `rk-raft-store-ha` voter until
+/// `SIGTERM` / `SIGINT`, then stop the client API and the replica cleanly.
+async fn run_ha_voter(cfg: Box<rustkube_server_single::HaVoterConfig>) -> ExitCode {
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let voters = cfg.voters();
+    let voter = match rustkube_server_single::HaVoter::start(*cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            write_stderr(&format!("error: start HA voter: {e}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    write_stdout(&format!(
+        "rustkube-server-single ha-voter ready: node={} raft={} client={} cluster_id={:#x} voters={voters:?}\n",
+        voter.store().id(),
+        voter.raft_addr(),
+        voter.client_addr(),
+        voter.cluster_id(),
+    ));
+    #[cfg(unix)]
+    wait_for_signal(sigterm).await;
+    #[cfg(not(unix))]
+    wait_for_signal().await;
+    voter.shutdown().await;
+    write_stdout("rustkube-server-single ha-voter stopped\n");
+    ExitCode::SUCCESS
+}
+
+fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE)
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            write_stderr(&format!("error: build tokio runtime: {e}\n"));
+            ExitCode::FAILURE
+        })
+}
+
 /// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
 /// unoptimised debug async chains (kubelet status writes over loopback and
 /// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
@@ -303,20 +345,32 @@ fn main() -> ExitCode {
         }
         Command::RunSingleNode(cfg) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(workers)
-                .max_blocking_threads(16)
-                .thread_stack_size(WORKER_THREAD_STACK_SIZE)
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    write_stderr(&format!("error: build tokio runtime: {e}\n"));
-                    return ExitCode::FAILURE;
-                }
-            };
-            rt.block_on(run_single_node(cfg))
+            match build_runtime(workers) {
+                Ok(rt) => rt.block_on(run_single_node(cfg)),
+                Err(code) => code,
+            }
         }
+        Command::RunHaVoter(cfg) => match build_runtime(2) {
+            Ok(rt) => rt.block_on(run_ha_voter(cfg)),
+            Err(code) => code,
+        },
+        Command::HaPki {
+            out,
+            voters,
+            dns_suffix,
+        } => match rustkube_server_single::ha_voter::write_ha_pki(&out, &voters, &dns_suffix) {
+            Ok(()) => {
+                write_stdout(&format!(
+                    "rustkube-server-single ha-pki: wrote ca.der and {} peer identities to {}\n",
+                    voters.len(),
+                    out.display()
+                ));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                write_stderr(&format!("error: ha-pki: {e}\n"));
+                ExitCode::FAILURE
+            }
+        },
     }
 }
