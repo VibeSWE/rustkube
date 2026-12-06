@@ -1529,11 +1529,13 @@ class TestNodeAcquisitionFinding7(unittest.TestCase):
             st_s = os.lstat(stage_dir)
             st_p = os.lstat(good_parent)
             self.assertEqual(stat.S_IMODE(st_s.st_mode), 0o700)
-            self.assertEqual(staged["stage_id"], f"{st_s.st_dev}:{st_s.st_ino}")
-            self.assertEqual(staged["parent_id"], f"{st_p.st_dev}:{st_p.st_ino}")
-            marker = stage_dir / mod.STAGE_MARKER_NAME
-            self.assertEqual(stat.S_IMODE(os.lstat(marker).st_mode), 0o600)
-            self.assertEqual(marker.read_text(encoding="utf-8"), f"{tok} {staged['parent_id']} {staged['stage_id']}\n")
+            self.assertTrue(mod.STAGE_IDENTITY_RE.fullmatch(staged["stage_id"]), staged["stage_id"])
+            self.assertTrue(mod.STAGE_IDENTITY_RE.fullmatch(staged["parent_id"]), staged["parent_id"])
+            self.assertTrue(staged["stage_id"].startswith(f"{st_s.st_dev}:{st_s.st_ino}:"))
+            self.assertTrue(staged["parent_id"].startswith(f"{st_p.st_dev}:{st_p.st_ino}:"))
+            got_xattr = os.getxattr(stage_dir, mod.STAGE_XATTR_NAME.encode("ascii"))
+            self.assertEqual(got_xattr, f"{tok} {staged['parent_id']} {staged['stage_id']}".encode("ascii"))
+            self.assertEqual([p.name for p in stage_dir.iterdir()], ["bin"])
 
             # 2. Non-explicit staging refuses missing parent (never creates a wrapper parent).
             missing_parent = root / "no-wrapper-parent"
@@ -2148,7 +2150,7 @@ class TestCliAndStaging(unittest.TestCase):
         self.assertIn("python3 -B -c", script)
         self.assertIn(mod.RUN_DIR_PREFIX + "stage-", script)
         self.assertIn("O_NOFOLLOW", script)
-        self.assertIn(mod.STAGE_MARKER_NAME, script)
+        self.assertIn(mod.STAGE_XATTR_NAME, script)
 
 
 class TestR3ReviewFindings(EvidenceCase):
@@ -2448,7 +2450,7 @@ class TestR3ReviewFindings(EvidenceCase):
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
                 if "rollback_verified_stage" in remote_cmd:
-                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20 10:15\n".encode(), b"")
+                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20:58:1:01020304 10:15:58:1:05060708\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
@@ -2999,11 +3001,16 @@ class TestR4PolishFixes(EvidenceCase):
             self.assertTrue(pathlib.Path(info["stage_dir"]).is_dir())
             (spaced_parent / "sibling file.txt").write_text("keep", encoding="utf-8")
 
-            # Also verify literal `/tmp/helm test` parses cleanly.
-            lit = mod.parse_stage_output(f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20 10:15\n", "/tmp/helm test")
+            # Also verify literal `/tmp/helm test` parses cleanly with 5-field kernel identities and rejects bare dev:ino.
+            lit = mod.parse_stage_output(
+                f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20:58:1:aabbccdd 10:15:58:1:11223344\n",
+                "/tmp/helm test",
+            )
             self.assertEqual(lit["stage_dir"], f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890")
-            self.assertEqual(lit["stage_id"], "10:20")
-            self.assertEqual(lit["parent_id"], "10:15")
+            self.assertEqual(lit["stage_id"], "10:20:58:1:aabbccdd")
+            self.assertEqual(lit["parent_id"], "10:15:58:1:11223344")
+            with self.assertRaises(mod.VerificationError):
+                mod.parse_stage_output(f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20 10:15\n", "/tmp/helm test")
 
             cl = mod.remote_cleanup_script(
                 str(spaced_parent),
@@ -3314,7 +3321,7 @@ class TestR4PolishFixes(EvidenceCase):
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
                 if "rollback_verified_stage" in remote_cmd:
-                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20 10:15\n".encode(), b"")
+                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20:58:1:01020304 10:15:58:1:05060708\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
@@ -3560,16 +3567,16 @@ class TestR5ReviewFindings(unittest.TestCase):
             self.assertEqual(len(undo_lines), 1, note_text)
             undo_script = _shlex.split(undo_lines[0])[-1]
 
-            # Safety: tampered marker token must cause recovery cleanup to refuse deletion!
-            marker = orphans[0] / mod.STAGE_MARKER_NAME
-            orig_marker = marker.read_text(encoding="utf-8")
-            marker.write_text("0000000000000000 1:2 3:4\n", encoding="utf-8")
+            # Safety: tampered xattr marker token must cause recovery cleanup to refuse deletion!
+            xattr_key = mod.STAGE_XATTR_NAME.encode("ascii")
+            orig_xattr = os.getxattr(orphans[0], xattr_key)
+            os.setxattr(orphans[0], xattr_key, b"0000000000000000 1:2:3:1:aa 4:5:6:1:bb")
             bad_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
-            self.assertNotEqual(bad_res.returncode, 0, "recovery cleanup must refuse mismatched marker token")
+            self.assertNotEqual(bad_res.returncode, 0, "recovery cleanup must refuse mismatched xattr marker token")
             self.assertTrue(orphans[0].is_dir(), "mismatched stage dir must NOT be deleted")
 
-            # With original marker restored, undo script removes the orphaned stage dir cleanly.
-            marker.write_text(orig_marker, encoding="utf-8")
+            # With original xattr restored, undo script removes the orphaned stage dir cleanly.
+            os.setxattr(orphans[0], xattr_key, orig_xattr)
             ok_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
             self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
             self.assertEqual(list(fail_work.iterdir()), [])
@@ -3840,7 +3847,7 @@ class TestR6ReviewFindings(unittest.TestCase):
             self.assertTrue(sd_norm.is_dir(), "stage dir still exists after interrupted cleanup")
             self.assertFalse((sd_norm / "a_first.txt").exists(), "first file was deleted before interruption")
             self.assertTrue((sd_norm / "z_second.txt").exists(), "remaining file survived interruption")
-            self.assertTrue((sd_norm / mod.STAGE_MARKER_NAME).is_file(), "stage marker MUST remain intact during purge")
+            self.assertTrue(os.getxattr(sd_norm, mod.STAGE_XATTR_NAME.encode("ascii")), "stage xattr marker MUST remain intact during purge")
 
             rec_norm = report["teardown"]["remote_staging_cleanup"]
             note_norm = pathlib.Path(rec_norm["recovery_note"])
@@ -3918,8 +3925,8 @@ class TestR6ReviewFindings(unittest.TestCase):
                     mod.run_remote(args)
 
             self.assertEqual(len(calls), 2)
-            self.assertNotEqual(calls[1][1], 0, "fallback MUST refuse when live parent dev:ino != marker parent dev:ino")
-            self.assertIn("marker token/identity mismatch", calls[1][2])
+            self.assertNotEqual(calls[1][1], 0, "fallback MUST refuse when live parent identity != xattr parent identity")
+            self.assertIn("xattr marker token/identity mismatch", calls[1][2])
             self.assertTrue(work_dir.is_dir(), "replacement parent directory MUST NOT be removed!")
             self.assertTrue((work_dir / stage_name_holder[0]).is_dir(), "stage inside replacement parent MUST NOT be touched")
             note = self._extract_note_path(str(ctx.exception))
@@ -3929,7 +3936,7 @@ class TestR6ReviewFindings(unittest.TestCase):
             finally:
                 note.unlink(missing_ok=True)
 
-            # Also verify malformed marker contents, symlinked marker, and world-readable marker are strictly rejected.
+            # Also verify malformed xattr values and missing xattr are strictly rejected.
             bad_work = root / "bad-marker-work"
             bad_work.mkdir(mode=0o700)
             tok = mod.make_stage_token()
@@ -3943,37 +3950,33 @@ class TestR6ReviewFindings(unittest.TestCase):
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
             info = mod.parse_stage_output(st_proc.stdout, str(bad_work))
             stage_p = bad_work / sname
-            marker = stage_p / mod.STAGE_MARKER_NAME
-            orig_marker = marker.read_text(encoding="utf-8")
+            xattr_key = mod.STAGE_XATTR_NAME.encode("ascii")
+            orig_xattr = os.getxattr(stage_p, xattr_key)
             rec_script = mod.remote_cleanup_script(str(bad_work), sname, tok, use_sudo=False)
             for bad_content in (
-                f"{tok} {info['parent_id']}\n",
-                f"{tok} bad:id {info['stage_id']}\n",
-                f"{tok} {info['parent_id']} 999999:999999\n",
-                f"{tok} {info['parent_id']} {info['stage_id']} extra\n",
-                f"{'0' * len(tok)} {info['parent_id']} {info['stage_id']}\n",
+                f"{tok} {info['parent_id']}",
+                f"{tok} bad:id {info['stage_id']}",
+                f"{tok} {info['parent_id']} 999999:999999:1:1:deadbeef",
+                f"{tok} {info['parent_id']} {info['stage_id']} extra",
+                f"{tok} {info['parent_id']} {info['stage_id']}\n",
+                f"{'0' * len(tok)} {info['parent_id']} {info['stage_id']}",
             ):
-                marker.write_text(bad_content, encoding="utf-8")
+                os.setxattr(stage_p, xattr_key, bad_content.encode("ascii"))
                 res = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
-                self.assertNotEqual(res.returncode, 0, f"malformed marker {bad_content!r} must be rejected")
+                self.assertNotEqual(res.returncode, 0, f"malformed xattr {bad_content!r} must be rejected")
                 self.assertTrue(stage_p.is_dir(), f"stage dir must not be deleted for {bad_content!r}")
 
-            # World-readable marker rejected.
-            marker.write_text(orig_marker, encoding="utf-8")
-            os.chmod(marker, 0o644)
-            res_perm = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_perm.returncode, 0, "world/group-readable marker must be rejected")
+            # Missing xattr rejected.
+            os.removexattr(stage_p, xattr_key)
+            res_missing = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_missing.returncode, 0, "missing xattr must be rejected")
             self.assertTrue(stage_p.is_dir())
 
-            # Symlinked marker rejected via O_NOFOLLOW.
-            ext_marker = root / "external-marker"
-            ext_marker.write_text(orig_marker, encoding="utf-8")
-            os.chmod(ext_marker, 0o600)
-            marker.unlink()
-            marker.symlink_to(ext_marker)
-            res_sym = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_sym.returncode, 0, "symlinked marker must be rejected")
-            self.assertTrue(stage_p.is_dir())
+            # Restoring valid xattr allows cleanup to succeed.
+            os.setxattr(stage_p, xattr_key, orig_xattr)
+            res_ok = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertFalse(stage_p.exists())
 
 
 class TestR7ReviewFindings(unittest.TestCase):
@@ -4068,7 +4071,7 @@ class TestR7ReviewFindings(unittest.TestCase):
                 # Run REAL cleanup script while spoofing replacement stage's (st_dev, st_ino) to match original stage_id!
                 sd = pathlib.Path(staged["info"]["stage_dir"])
                 repl_st = os.lstat(sd)
-                orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":"))
+                orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":")[:2])
                 reuse_env = self._make_inode_reuse_env(root, repl_st.st_dev, repl_st.st_ino, orig_dev, orig_ino, name="hook-r7-p1-1-norm")
                 unpriv = remote_cmd.replace("sudo env ", "env ")
                 real = real_run(["sh", "-c", unpriv], capture_output=True, env=reuse_env, check=False)
@@ -4081,7 +4084,10 @@ class TestR7ReviewFindings(unittest.TestCase):
             self.assertEqual(report["status"], "FAIL", report)
             self.assertTrue((sd / "victim.txt").is_file(), "replacement stage dir with exact reused dev:ino MUST NOT be deleted")
             rec = report["teardown"]["remote_staging_cleanup"]
-            self.assertIn("missing verified marker", rec["error"])
+            self.assertTrue(
+                "identity changed" in rec["error"] or "missing verified xattr marker" in rec["error"],
+                rec["error"],
+            )
 
             # Also execute the recorded undo command under the exact-inode-reuse environment -> MUST STILL REFUSE!
             note_path = pathlib.Path(rec["recovery_note"])
@@ -4094,12 +4100,22 @@ class TestR7ReviewFindings(unittest.TestCase):
             undo_script = _shlex.split(undo_lines[0])[-1].replace("sudo env ", "env ")
 
             repl_st = os.lstat(sd)
-            orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":"))
+            orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":")[:2])
             reuse_env2 = self._make_inode_reuse_env(root, repl_st.st_dev, repl_st.st_ino, orig_dev, orig_ino, name="hook-r7-p1-1-undo")
             res_undo = real_run(["sh", "-c", undo_script], capture_output=True, text=True, env=reuse_env2, check=False)
             self.assertNotEqual(res_undo.returncode, 0, "undo MUST refuse replacement stage even with identical reused dev:ino")
-            self.assertIn("missing verified marker", res_undo.stderr)
+            self.assertTrue(
+                "identity changed" in res_undo.stderr or "missing verified xattr marker" in res_undo.stderr,
+                res_undo.stderr,
+            )
             self.assertTrue((sd / "victim.txt").is_file(), "victim file MUST survive undo with exact reused dev:ino")
+
+            # Fallback cleanup (no expected_stage_id) under exact reused dev:ino MUST also refuse due to missing xattr!
+            fb_script = mod.remote_cleanup_script(str(work_dir), sd.name, rec["stage_token"], use_sudo=False)
+            res_fb = real_run(["sh", "-c", fb_script], capture_output=True, text=True, env=reuse_env2, check=False)
+            self.assertNotEqual(res_fb.returncode, 0)
+            self.assertIn("missing verified xattr marker", res_fb.stderr)
+            self.assertTrue((sd / "victim.txt").is_file())
 
     # --- Astra R7 P1-2: Interrupted cleanup preserves .rk-helm-stage-marker so undo resumes cleanly ---
 
@@ -4173,7 +4189,7 @@ class TestR7ReviewFindings(unittest.TestCase):
             self.assertFalse((sd / "01.txt").exists())
             self.assertFalse((sd / "02.txt").exists())
             self.assertTrue((sd / "03.txt").exists())
-            self.assertTrue((sd / mod.STAGE_MARKER_NAME).is_file(), "marker MUST stay intact until final rmdir")
+            self.assertTrue(os.getxattr(sd, mod.STAGE_XATTR_NAME.encode("ascii")), "xattr marker MUST stay intact until final rmdir")
 
             note_path = pathlib.Path(report["teardown"]["remote_staging_cleanup"]["recovery_note"])
             try:
@@ -4234,7 +4250,8 @@ class TestR7ReviewFindings(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(r_busy.returncode, 0)
-            self.assertTrue((busy_parent / sname_b / mod.STAGE_MARKER_NAME).is_file(), "marker restored after transient rmdir failure")
+            self.assertEqual(list((busy_parent / sname_b).iterdir()), [], "stage dir is empty after purge")
+            self.assertTrue(os.getxattr(busy_parent / sname_b, mod.STAGE_XATTR_NAME.encode("ascii")), "xattr marker stays intact on stage inode after transient rmdir failure")
             r_retry = real_run(["sh", "-c", cl_b], capture_output=True, text=True, check=False)
             self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
             self.assertFalse((busy_parent / sname_b).exists())
@@ -4273,10 +4290,12 @@ class TestR7ReviewFindings(unittest.TestCase):
             self.assertTrue(exp_parent.is_dir(), "explicit --work-dir MUST NEVER be removed")
             self.assertEqual(list(exp_parent.iterdir()), [])
 
-            # 2. Moving a genuine marked stage into a replacement parent fails BOTH normal AND fallback cleanup!
+            # 2. Moving a genuine xattr-marked stage into a replacement parent fails BOTH normal AND fallback cleanup,
+            # even when original parent is deleted first AND even when replacement parent spoofs the exact original (dev, ino)!
             p_orig = root / "orig-parent"
             p_orig.mkdir(mode=0o700)
-            p_aside = root / "orig-parent-moved"
+            stage_stash = root / "stage-stash"
+            stage_stash.mkdir(mode=0o700)
             tok2 = mod.make_stage_token()
             sname2 = mod.make_stage_name()
             st2 = real_run(
@@ -4287,9 +4306,15 @@ class TestR7ReviewFindings(unittest.TestCase):
             )
             self.assertEqual(st2.returncode, 0, st2.stderr)
             info2 = mod.parse_stage_output(st2.stdout, str(p_orig))
-            p_orig.rename(p_aside)
+            orig_p_dev, orig_p_ino = (int(x) for x in info2["parent_id"].split(":")[:2])
+            (p_orig / sname2).rename(stage_stash / sname2)
+            p_orig.rmdir()
             p_orig.mkdir(mode=0o700)
-            (p_aside / sname2).rename(p_orig / sname2)
+            (stage_stash / sname2).rename(p_orig / sname2)
+            repl_p_st = os.lstat(p_orig)
+            same_dev_ino_env = self._make_inode_reuse_env(
+                root, repl_p_st.st_dev, repl_p_st.st_ino, orig_p_dev, orig_p_ino, name="hook-r7-p1-3-parent-reuse"
+            )
 
             cl_norm = mod.remote_cleanup_script(
                 str(p_orig),
@@ -4300,11 +4325,12 @@ class TestR7ReviewFindings(unittest.TestCase):
                 use_sudo=False,
             )
             cl_fb = mod.remote_cleanup_script(str(p_orig), sname2, tok2, use_sudo=False)
-            for label, script in (("normal", cl_norm), ("fallback", cl_fb)):
-                r = real_run(["sh", "-c", script], capture_output=True, text=True, check=False)
-                self.assertNotEqual(r.returncode, 0, f"{label} cleanup MUST refuse genuine stage in replacement parent")
-                self.assertTrue((p_orig / sname2).is_dir(), f"{label} cleanup MUST NOT touch moved stage")
-                self.assertTrue(p_orig.is_dir(), f"{label} cleanup MUST NOT touch replacement parent")
+            for env_label, env_map in (("real", os.environ), ("same-dev-ino-spoofed", same_dev_ino_env)):
+                for label, script in (("normal", cl_norm), ("fallback", cl_fb)):
+                    r = real_run(["sh", "-c", script], capture_output=True, text=True, env=env_map, check=False)
+                    self.assertNotEqual(r.returncode, 0, f"{label}/{env_label} cleanup MUST refuse genuine stage in replacement parent")
+                    self.assertTrue((p_orig / sname2).is_dir(), f"{label}/{env_label} cleanup MUST NOT touch moved stage")
+                    self.assertTrue(p_orig.is_dir(), f"{label}/{env_label} cleanup MUST NOT touch replacement parent")
 
     # --- Astra R7 P1-4: Cross-filesystem / mount boundary inside stage_dir MUST be refused ---
 
@@ -4365,13 +4391,595 @@ class TestR7ReviewFindings(unittest.TestCase):
             self.assertNotEqual(r_mount.returncode, 0, "cleanup MUST refuse to cross filesystem mount boundary")
             self.assertIn("refusing to cross filesystem mount", r_mount.stderr)
             self.assertTrue((mounted_sub / "mount-victim.txt").is_file(), "files inside mounted subdir MUST NOT be deleted")
-            self.assertTrue((sd / mod.STAGE_MARKER_NAME).is_file(), "stage marker MUST remain intact when mount blocks purge")
+            self.assertTrue(os.getxattr(sd, mod.STAGE_XATTR_NAME.encode("ascii")), "stage xattr marker MUST remain intact when mount blocks purge")
 
             # Once mount is gone (no dev mismatch), re-running exact same cleanup script finishes cleanly!
             r_ok = real_run(["sh", "-c", cl], capture_output=True, text=True, check=False)
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertFalse(sd.exists())
             self.assertTrue(parent.is_dir())
+
+
+class TestR8KernelFdHardening(unittest.TestCase):
+    """Regression tests for all 5 Astra R8 P1 blockers + 1 P2 setgid fix using
+    kernel `name_to_handle_at`, `user.rk_helm_stage` xattr, `st_nlink == 0`,
+    `mnt_id` descent guards, and `os.fchmod(stage_fd, 0o700)`."""
+
+    def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for b in mod.cds.REQUIRED_BINS:
+            (bin_dir / b).write_text("", encoding="utf-8")
+        return bin_dir
+
+    # --- Astra R8 P1-1: Staging re-walks parent_dir from `/` right before printing stdout ---
+
+    def test_r8_p1_1_staging_rewalk_detects_parent_rename_and_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            real_run = subprocess.run
+
+            # Subcase A: explicit parent_dir is renamed away during staging (right after mkdir("bin")).
+            work_a = root / "rename-away-work"
+            work_a.mkdir(mode=0o700)
+            renamed_a = root / "rename-away-moved"
+            hook_a = root / "hook-r8-p1-1a"
+            hook_a.mkdir(mode=0o755)
+            (hook_a / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig_mkdir = os.mkdir\n"
+                f"_src = {str(work_a)!r}\n"
+                f"_dst = {str(renamed_a)!r}\n"
+                "_done = False\n"
+                "def _hook_mkdir(path, *a, **kw):\n"
+                "    global _done\n"
+                "    res = _orig_mkdir(path, *a, **kw)\n"
+                "    if path == 'bin' and not _done:\n"
+                "        _done = True\n"
+                "        os.rename(_src, _dst)\n"
+                "    return res\n"
+                "os.mkdir = _hook_mkdir\n",
+                encoding="utf-8",
+            )
+            res_a = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(work_a), work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(hook_a)},
+                check=False,
+            )
+            self.assertNotEqual(res_a.returncode, 0, "staging MUST fail closed when parent_dir is renamed during staging")
+            self.assertEqual(res_a.stdout.strip(), "", "failed staging must emit zero stdout handoff")
+            self.assertFalse(work_a.exists())
+            self.assertTrue(renamed_a.is_dir())
+            self.assertEqual(list(renamed_a.iterdir()), [], "rollback MUST remove stage dir inside renamed parent leaving zero stranded stages")
+
+            # Subcase B: parent_dir is renamed aside AND replaced with a new dir at the same path during staging.
+            work_b = root / "rename-swap-work"
+            work_b.mkdir(mode=0o700)
+            renamed_b = root / "rename-swap-moved"
+            sname_b = mod.make_stage_name()
+            hook_b = root / "hook-r8-p1-1b"
+            hook_b.mkdir(mode=0o755)
+            (hook_b / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig_mkdir = os.mkdir\n"
+                f"_src = {str(work_b)!r}\n"
+                f"_dst = {str(renamed_b)!r}\n"
+                f"_sname = {sname_b!r}\n"
+                "_done = False\n"
+                "def _hook_mkdir(path, *a, **kw):\n"
+                "    global _done\n"
+                "    res = _orig_mkdir(path, *a, **kw)\n"
+                "    if path == 'bin' and not _done:\n"
+                "        _done = True\n"
+                "        os.rename(_src, _dst)\n"
+                "        _orig_mkdir(_src, 0o700)\n"
+                "        _orig_mkdir(os.path.join(_src, _sname), 0o700)\n"
+                "    return res\n"
+                "os.mkdir = _hook_mkdir\n",
+                encoding="utf-8",
+            )
+            res_b = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(work_b), stage_name=sname_b, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(hook_b)},
+                check=False,
+            )
+            self.assertNotEqual(res_b.returncode, 0, "staging MUST fail closed when parent_dir is swapped during staging")
+            self.assertEqual(res_b.stdout.strip(), "", "failed staging must emit zero stdout handoff")
+            self.assertIn("parent dir identity changed during staging", res_b.stderr)
+            self.assertEqual(list(renamed_b.iterdir()), [], "rollback MUST remove genuine stage from original renamed parent")
+            self.assertTrue((work_b / sname_b).is_dir(), "replacement directory at work_b MUST NOT be touched by rollback")
+
+    # --- Astra R8 P1-2: Concurrent rename right before rmdir detected via fstat(stage_fd).st_nlink == 0 ---
+
+    def test_r8_p1_2_concurrent_rename_before_rmdir_detected_via_st_nlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+            ssh_cfg = str(root / "ssh_cfg")
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            real_run = subprocess.run
+
+            work_dir = root / "p1-2-race-work"
+            work_dir.mkdir(mode=0o700)
+            moved_genuine = root / "p1-2-genuine-moved"
+            args = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(work_dir)]
+            )
+            staged: dict[str, Any] = {}
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "rollback_verified_stage" in remote_cmd:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    staged["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_dir))
+                    return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                # Inject a race right before os.rmdir(stage_name, dir_fd=parent_fd):
+                # move genuine stage aside (keeping stage_fd open with st_nlink > 0!)
+                # and drop an unrelated empty dir at stage_name for rmdir to consume.
+                sd = pathlib.Path(staged["info"]["stage_dir"])
+                race_hook = root / "hook-r8-p1-2-race"
+                race_hook.mkdir(mode=0o755, exist_ok=True)
+                (race_hook / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "_orig_rmdir = os.rmdir\n"
+                    f"_sname = {sd.name!r}\n"
+                    f"_sd = {str(sd)!r}\n"
+                    f"_moved = {str(moved_genuine)!r}\n"
+                    "_raced = False\n"
+                    "def _hook_rmdir(path, *a, **kw):\n"
+                    "    global _raced\n"
+                    "    if path == _sname and not _raced:\n"
+                    "        _raced = True\n"
+                    "        os.rename(_sd, _moved)\n"
+                    "        os.mkdir(_sd, 0o700)\n"
+                    "    return _orig_rmdir(path, *a, **kw)\n"
+                    "os.rmdir = _hook_rmdir\n",
+                    encoding="utf-8",
+                )
+                unpriv = remote_cmd.replace("sudo env ", "env ")
+                real = real_run(
+                    ["sh", "-c", unpriv],
+                    capture_output=True,
+                    env={**os.environ, "PYTHONPATH": str(race_hook)},
+                    check=False,
+                )
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+
+            self.assertEqual(report["status"], "FAIL", report)
+            rec = report["teardown"]["remote_staging_cleanup"]
+            self.assertIs(rec["ok"], False)
+            self.assertIn("survived rmdir (concurrent rename detected", rec["error"])
+            note_path = pathlib.Path(rec["recovery_note"])
+            try:
+                self.assertTrue(note_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_path).st_mode), 0o600)
+            finally:
+                note_path.unlink(missing_ok=True)
+            self.assertTrue(moved_genuine.is_dir(), "genuine stage dir survived rename")
+            got_xattr = os.getxattr(moved_genuine, mod.STAGE_XATTR_NAME.encode("ascii"))
+            self.assertIn(staged["info"]["stage_id"].encode("ascii"), got_xattr)
+            self.assertIn(staged["info"]["parent_id"].encode("ascii"), got_xattr)
+
+    # --- Astra R8 P1-3: SIGKILL right before final rmdir (empty stage_dir) still resumes cleanly via xattr ---
+
+    def test_r8_p1_3_empty_stage_dir_kill_before_rmdir_resumes_cleanly_via_xattr(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+            ssh_cfg = str(root / "ssh_cfg")
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            real_run = subprocess.run
+
+            work_dir = root / "p1-3-empty-kill-work"
+            work_dir.mkdir(mode=0o700)
+            args = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(work_dir)]
+            )
+            staged: dict[str, Any] = {}
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "rollback_verified_stage" in remote_cmd:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    staged["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_dir))
+                    return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    sd = pathlib.Path(staged["info"]["stage_dir"])
+                    (sd / "payload.txt").write_text("data", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                # Simulate abrupt SIGKILL right before final os.rmdir(stage_name) AFTER all files/dirs were purged!
+                sd = pathlib.Path(staged["info"]["stage_dir"])
+                kill_hook = root / "hook-r8-p1-3-kill"
+                kill_hook.mkdir(mode=0o755, exist_ok=True)
+                (kill_hook / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "_orig_rmdir = os.rmdir\n"
+                    f"_sname = {sd.name!r}\n"
+                    "def _hook_rmdir(path, *a, **kw):\n"
+                    "    if path == _sname:\n"
+                    "        os._exit(137)\n"
+                    "    return _orig_rmdir(path, *a, **kw)\n"
+                    "os.rmdir = _hook_rmdir\n",
+                    encoding="utf-8",
+                )
+                unpriv = remote_cmd.replace("sudo env ", "env ")
+                real = real_run(
+                    ["sh", "-c", unpriv],
+                    capture_output=True,
+                    env={**os.environ, "PYTHONPATH": str(kill_hook)},
+                    check=False,
+                )
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+
+            self.assertEqual(report["status"], "FAIL", report)
+            sd = pathlib.Path(staged["info"]["stage_dir"])
+            self.assertTrue(sd.is_dir(), "empty stage dir still exists after kill right before rmdir")
+            self.assertEqual(list(sd.iterdir()), [], "all files and subdirs were already purged before kill")
+            self.assertTrue(
+                os.getxattr(sd, mod.STAGE_XATTR_NAME.encode("ascii")),
+                "user.rk_helm_stage xattr MUST remain intact on empty stage dir",
+            )
+
+            rec = report["teardown"]["remote_staging_cleanup"]
+            note_path = pathlib.Path(rec["recovery_note"])
+            try:
+                note_text = note_path.read_text(encoding="utf-8")
+            finally:
+                note_path.unlink(missing_ok=True)
+            undo_lines = [ln[len("undo: ") :] for ln in note_text.splitlines() if ln.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_script = _shlex.split(undo_lines[0])[-1].replace("sudo env ", "env ")
+
+            # Retrying the exact recorded undo on the empty stage dir MUST verify the xattr and rmdir cleanly!
+            res_undo = real_run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
+            self.assertEqual(res_undo.returncode, 0, f"retry undo failed on empty stage dir: {res_undo.stderr}")
+            self.assertFalse(sd.exists(), "retry undo MUST remove empty stage dir")
+            self.assertTrue(work_dir.is_dir())
+
+    # --- Astra R8 P1-4: Same-filesystem bind mount (same st_dev, different mnt_id) refused before descent ---
+
+    def test_r8_p1_4_same_dev_bind_mount_blocked_by_mnt_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            real_run = subprocess.run
+
+            # Subcase A: deterministic hook giving bind_sub the EXACT same st_dev as stage_dir but a different mnt_id!
+            parent = root / "bind-mnt-parent"
+            parent.mkdir(mode=0o700)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(parent), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            info = mod.parse_stage_output(st.stdout, str(parent))
+            sd = pathlib.Path(info["stage_dir"])
+            bind_sub = sd / "bind-sub"
+            bind_sub.mkdir(mode=0o700)
+            (bind_sub / "bind-victim.txt").write_text("must-not-delete-across-bind-mount", encoding="utf-8")
+            bst = os.lstat(bind_sub)
+            self.assertEqual(bst.st_dev, os.lstat(sd).st_dev, "same filesystem st_dev")
+
+            hook_dir = root / "hook-r8-p1-4-mnt-id"
+            hook_dir.mkdir(mode=0o755)
+            (hook_dir / "sitecustomize.py").write_text(
+                "import builtins, io, os\n"
+                f"_TARGET = ({bst.st_dev}, {bst.st_ino})\n"
+                "_orig_open = builtins.open\n"
+                "def _hook_open(file, *a, **kw):\n"
+                "    if isinstance(file, str) and file.startswith('/proc/self/fdinfo/'):\n"
+                "        fd = int(file.rsplit('/', 1)[1])\n"
+                "        try:\n"
+                "            st = os.fstat(fd)\n"
+                "        except OSError:\n"
+                "            st = None\n"
+                "        if st is not None and (st.st_dev, st.st_ino) == _TARGET:\n"
+                "            with _orig_open(file, *a, **kw) as fh:\n"
+                "                text = fh.read()\n"
+                "            out = []\n"
+                "            for ln in text.splitlines(True):\n"
+                "                if ln.startswith('mnt_id:'):\n"
+                "                    mid = int(ln.split(':', 1)[1].strip())\n"
+                "                    out.append(f'mnt_id:\\t{mid + 999}\\n')\n"
+                "                else:\n"
+                "                    out.append(ln)\n"
+                "            return io.StringIO(''.join(out))\n"
+                "    return _orig_open(file, *a, **kw)\n"
+                "builtins.open = _hook_open\n",
+                encoding="utf-8",
+            )
+            cl = mod.remote_cleanup_script(
+                str(parent),
+                sname,
+                tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
+                use_sudo=False,
+            )
+            r_bind = real_run(
+                ["sh", "-c", cl],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(hook_dir)},
+                check=False,
+            )
+            self.assertNotEqual(r_bind.returncode, 0, "cleanup MUST refuse same-dev bind mount with different mnt_id")
+            self.assertIn("refusing to cross filesystem mount", r_bind.stderr)
+            self.assertTrue((bind_sub / "bind-victim.txt").is_file(), "files inside same-dev bind mount MUST NOT be deleted")
+            self.assertTrue(os.getxattr(sd, mod.STAGE_XATTR_NAME.encode("ascii")), "xattr marker MUST stay intact")
+
+            # Once bind mount is gone, exact same cleanup succeeds cleanly.
+            r_clean = real_run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertEqual(r_clean.returncode, 0, r_clean.stderr)
+            self.assertFalse(sd.exists())
+
+            # Subcase B: real Linux kernel same-filesystem bind mount via unprivileged userns+mntns (`unshare -Urm`).
+            probe = real_run(["unshare", "-Urm", "true"], capture_output=True, check=False)
+            if probe.returncode == 0:
+                real_parent = root / "real-bind-parent"
+                real_parent.mkdir(mode=0o700)
+                ext_target = root / "real-bind-external"
+                ext_target.mkdir(mode=0o700)
+                (ext_target / "outside.txt").write_text("outside-bind-target", encoding="utf-8")
+                # In an unprivileged userns, outer root (uid 0) on `/` and `/tmp` appears as overflowuid 65534.
+                # Map only overflowuid 65534 -> 0 so check_dir_trust accepts `/` and `/tmp` while st_dev,
+                # name_to_handle_at, /proc/self/fdinfo mnt_id, mount --bind, and xattrs are 100% real kernel calls.
+                ns_hook = root / "hook-r8-p1-4-userns"
+                ns_hook.mkdir(mode=0o755)
+                (ns_hook / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "_orig_fstat = os.fstat\n"
+                    "def _map_overflow_root(fd):\n"
+                    "    st = _orig_fstat(fd)\n"
+                    "    if st.st_uid == 65534:\n"
+                    "        return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))\n"
+                    "    return st\n"
+                    "os.fstat = _map_overflow_root\n",
+                    encoding="utf-8",
+                )
+                tok_u = mod.make_stage_token()
+                sname_u = mod.make_stage_name()
+                ns_driver = root / "ns_bind_driver.py"
+                ns_driver.write_text(
+                    "import os, subprocess, sys\n"
+                    f"sys.path.insert(0, {str(mod.HERE)!r})\n"
+                    "import test_helm_chart_installs as m\n"
+                    f"parent = {str(real_parent)!r}\n"
+                    f"ext_target = {str(ext_target)!r}\n"
+                    f"tok = {tok_u!r}\n"
+                    f"sname = {sname_u!r}\n"
+                    "st_cmd = m.remote_stage_script(parent, stage_name=sname, stage_token=tok, work_dir_explicit=True)\n"
+                    "st = subprocess.run(['sh', '-c', st_cmd], capture_output=True, text=True, check=False)\n"
+                    "if st.returncode != 0:\n"
+                    "    sys.exit(f'stage failed: {st.stderr}')\n"
+                    "info = m.parse_stage_output(st.stdout, parent)\n"
+                    "sd = info['stage_dir']\n"
+                    "mp = os.path.join(sd, 'bind-mp')\n"
+                    "os.mkdir(mp, 0o700)\n"
+                    "mr = subprocess.run(['mount', '--bind', ext_target, mp], capture_output=True, text=True, check=False)\n"
+                    "if mr.returncode != 0:\n"
+                    "    sys.exit(f'mount --bind failed: {mr.stderr}')\n"
+                    "try:\n"
+                    "    st_sd, st_mp = os.lstat(sd), os.lstat(mp)\n"
+                    "    if st_sd.st_dev != st_mp.st_dev:\n"
+                    "        sys.exit(f'st_dev differed: {st_sd.st_dev} vs {st_mp.st_dev}')\n"
+                    "    cl = m.remote_cleanup_script(parent, sname, tok, expected_parent_id=info['parent_id'], expected_stage_id=info['stage_id'], use_sudo=False)\n"
+                    "    r = subprocess.run(['sh', '-c', cl], capture_output=True, text=True, check=False)\n"
+                    "    if r.returncode == 0 or 'mnt_id' not in r.stderr:\n"
+                    "        sys.exit(f'expected mnt_id block, got rc={r.returncode} stderr={r.stderr!r}')\n"
+                    "    print('BIND_BLOCKED_OK')\n"
+                    "finally:\n"
+                    "    subprocess.run(['umount', mp], check=False)\n"
+                    "r2 = subprocess.run(['sh', '-c', cl], capture_output=True, text=True, check=False)\n"
+                    "if r2.returncode != 0 or os.path.exists(sd):\n"
+                    "    sys.exit(f'post-umount cleanup failed: rc={r2.returncode} stderr={r2.stderr!r}')\n"
+                    "print('POST_UMOUNT_CLEAN_OK')\n",
+                    encoding="utf-8",
+                )
+                r_ns = real_run(
+                    ["unshare", "-Urm", sys.executable, str(ns_driver)],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "PYTHONPATH": str(ns_hook)},
+                    check=False,
+                )
+                self.assertEqual(r_ns.returncode, 0, f"real userns bind-mount test failed:\nstdout={r_ns.stdout}\nstderr={r_ns.stderr}")
+                self.assertIn("BIND_BLOCKED_OK", r_ns.stdout)
+                self.assertIn("POST_UMOUNT_CLEAN_OK", r_ns.stdout)
+                self.assertTrue((ext_target / "outside.txt").is_file(), "external bind-mount target file MUST survive untouched")
+
+    # --- Astra R8 P1-5: Replacement parent reusing exact (dev, ino) is distinguished by f_handle (i_generation) ---
+
+    def test_r8_p1_5_inode_reusing_replacement_parent_rejected_by_f_handle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            real_run = subprocess.run
+
+            p = root / "parent-fhandle"
+            p.mkdir(mode=0o700)
+            stash = root / "stash-fhandle"
+            stash.mkdir(mode=0o700)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(p), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            info = mod.parse_stage_output(st.stdout, str(p))
+            orig_dev, orig_ino, orig_mnt, orig_htype, orig_hex = info["parent_id"].split(":")
+
+            # Move genuine stage out, delete original parent, recreate replacement parent at same path, move stage back in.
+            (p / sname).rename(stash / sname)
+            p.rmdir()
+            p.mkdir(mode=0o700)
+            (stash / sname).rename(p / sname)
+            repl_st = os.lstat(p)
+
+            # Spoof (st_dev, st_ino) on replacement parent to match original parent's exact (dev, ino)
+            # while leaving kernel name_to_handle_at untouched so ONLY f_handle (i_generation) differs!
+            hook_dir = root / "hook-r8-p1-5-parent-ino"
+            hook_dir.mkdir(mode=0o755)
+            (hook_dir / "sitecustomize.py").write_text(
+                "import os\n"
+                f"_REAL = ({repl_st.st_dev}, {repl_st.st_ino})\n"
+                f"_SPOOF = ({int(orig_dev)}, {int(orig_ino)})\n"
+                "_orig_stat = os.stat\n"
+                "_orig_fstat = os.fstat\n"
+                "def _s(st):\n"
+                "    if (st.st_dev, st.st_ino) == _REAL:\n"
+                "        return os.stat_result((st.st_mode, _SPOOF[1], _SPOOF[0], st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))\n"
+                "    return st\n"
+                "os.stat = lambda *a, **kw: _s(_orig_stat(*a, **kw))\n"
+                "os.fstat = lambda fd: _s(_orig_fstat(fd))\n",
+                encoding="utf-8",
+            )
+            spoof_env = {**os.environ, "PYTHONPATH": str(hook_dir)}
+
+            cl_norm = mod.remote_cleanup_script(
+                str(p),
+                sname,
+                tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
+                use_sudo=False,
+            )
+            r_norm = real_run(["sh", "-c", cl_norm], capture_output=True, text=True, env=spoof_env, check=False)
+            self.assertNotEqual(r_norm.returncode, 0, "normal cleanup MUST reject replacement parent via f_handle even with identical dev:ino")
+            self.assertIn("identity changed", r_norm.stderr)
+            self.assertTrue((p / sname).is_dir())
+
+            cl_fb = mod.remote_cleanup_script(str(p), sname, tok, use_sudo=False)
+            r_fb = real_run(["sh", "-c", cl_fb], capture_output=True, text=True, env=spoof_env, check=False)
+            self.assertNotEqual(r_fb.returncode, 0, "fallback cleanup MUST reject replacement parent via f_handle even with identical dev:ino")
+            self.assertIn("xattr marker token/identity mismatch", r_fb.stderr)
+            self.assertTrue((p / sname).is_dir())
+
+            # Verify non-tmpfs filesystem (/var/tmp) also supports name_to_handle_at + user.rk_helm_stage cleanly.
+            if os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK):
+                with tempfile.TemporaryDirectory(dir="/var/tmp") as vtd:
+                    vparent = pathlib.Path(vtd) / "var-parent"
+                    vparent.mkdir(mode=0o700)
+                    vtok = mod.make_stage_token()
+                    vsname = mod.make_stage_name()
+                    vst = real_run(
+                        ["sh", "-c", mod.remote_stage_script(str(vparent), stage_name=vsname, stage_token=vtok, work_dir_explicit=True)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(vst.returncode, 0, vst.stderr)
+                    vinfo = mod.parse_stage_output(vst.stdout, str(vparent))
+                    vcl = mod.remote_cleanup_script(
+                        str(vparent),
+                        vsname,
+                        vtok,
+                        expected_parent_id=vinfo["parent_id"],
+                        expected_stage_id=vinfo["stage_id"],
+                        use_sudo=False,
+                    )
+                    vr = real_run(["sh", "-c", vcl], capture_output=True, text=True, check=False)
+                    self.assertEqual(vr.returncode, 0, vr.stderr)
+                    self.assertFalse((vparent / vsname).exists())
+
+    # --- Astra R8 P2: Setgid (02750) parent directory clears setgid to 0700 and rolls back cleanly ---
+
+    def test_r8_p2_setgid_parent_dir_clears_setgid_and_rolls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            real_run = subprocess.run
+
+            sgid_parent = root / "setgid-work"
+            sgid_parent.mkdir(mode=0o750)
+            os.chmod(sgid_parent, 0o2750)
+            self.assertEqual(stat.S_IMODE(os.lstat(sgid_parent).st_mode), 0o2750)
+
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(sgid_parent), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, f"staging under 02750 setgid parent failed: {st.stderr}")
+            info = mod.parse_stage_output(st.stdout, str(sgid_parent))
+            sd = pathlib.Path(info["stage_dir"])
+            self.assertEqual(stat.S_IMODE(os.lstat(sd).st_mode), 0o700, "setgid bit MUST be cleared to 0o700 on stage dir")
+            self.assertEqual(stat.S_IMODE(os.lstat(sd / "bin").st_mode), 0o700, "bin dir MUST be 0o700")
+            self.assertEqual(
+                os.getxattr(sd, mod.STAGE_XATTR_NAME.encode("ascii")),
+                f"{tok} {info['parent_id']} {info['stage_id']}".encode("ascii"),
+            )
+
+            cl = mod.remote_cleanup_script(
+                str(sgid_parent),
+                sname,
+                tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
+                use_sudo=False,
+            )
+            rc = real_run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            self.assertFalse(sd.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(sgid_parent).st_mode), 0o2750)
+
+            # Failure after mkdir BEFORE xattr write under 02750 parent MUST cleanly roll back the empty stage dir!
+            fail_hook = root / "hook-r8-p2-setxattr-fail"
+            fail_hook.mkdir(mode=0o755)
+            (fail_hook / "sitecustomize.py").write_text(
+                "import errno, os\n"
+                "def _fail_setxattr(*a, **kw):\n"
+                "    raise OSError(errno.EOPNOTSUPP, 'simulated xattr failure')\n"
+                "os.setxattr = _fail_setxattr\n",
+                encoding="utf-8",
+            )
+            st_fail = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(sgid_parent), work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(fail_hook)},
+                check=False,
+            )
+            self.assertNotEqual(st_fail.returncode, 0)
+            self.assertEqual(st_fail.stdout.strip(), "")
+            self.assertEqual(list(sgid_parent.iterdir()), [], "pre-xattr failure under setgid parent MUST leave zero stranded empty dirs")
 
 
 if __name__ == "__main__":
