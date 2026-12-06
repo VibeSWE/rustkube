@@ -33,7 +33,9 @@ jobs:
   tier1-pr-gate:
     name: Tier-1 PR Gate (< 90s)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
+    # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
