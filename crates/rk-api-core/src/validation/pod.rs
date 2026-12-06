@@ -20,12 +20,12 @@ use super::misc::validate_tolerations;
 use super::{FILE_MODE_ERROR_MSG, validate_port_num_or_name, validate_protocol};
 use crate::core_v1::{
     Affinity, AppArmorProfile, ClusterTrustBundleProjection, Container, ContainerPort,
-    ContainerRestartRule, DownwardAPIVolumeFile, EnvFromSource, EnvVar, KeyToPath, NodeAffinity,
-    NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, PodCertificateProjection,
-    PodDNSConfig, PodSecurityContext, PodSpec, PodTemplateSpec, PreferredSchedulingTerm, Probe,
-    ProbeHandler, ProjectedVolumeSource, ResourceFieldSelector, ResourceRequirements,
-    SeccompProfile, SecurityContext, ServiceAccountTokenProjection, Toleration, Volume,
-    VolumeDevice, VolumeMount, VolumeSource,
+    ContainerRestartRule, DownwardAPIVolumeFile, EnvFromSource, EnvVar, EphemeralContainer,
+    EphemeralContainerCommon, KeyToPath, NodeAffinity, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, Pod, PodCertificateProjection, PodDNSConfig, PodSecurityContext, PodSpec,
+    PodTemplateSpec, PreferredSchedulingTerm, Probe, ProbeHandler, ProjectedVolumeSource,
+    ResourceFieldSelector, ResourceRequirements, SeccompProfile, SecurityContext,
+    ServiceAccountTokenProjection, Toleration, Volume, VolumeDevice, VolumeMount, VolumeSource,
 };
 
 /// `math.MaxInt32`.
@@ -1604,6 +1604,127 @@ fn validate_init_containers(
     errs
 }
 
+const EPHEMERAL_FORBIDDEN: &str = "cannot be set for an Ephemeral Container";
+
+/// The `core.Container` view of an ephemeral container
+/// (`(*core.Container)(&ec.EphemeralContainerCommon)`).
+fn ephemeral_as_container(c: &EphemeralContainerCommon) -> Container {
+    Container {
+        name: c.name.clone(),
+        image: c.image.clone(),
+        command: c.command.clone(),
+        args: c.args.clone(),
+        working_dir: c.working_dir.clone(),
+        ports: c.ports.clone(),
+        env_from: c.env_from.clone(),
+        env: c.env.clone(),
+        resources: c.resources.clone(),
+        resize_policy: c.resize_policy.clone(),
+        restart_policy: c.restart_policy.clone(),
+        restart_policy_rules: c.restart_policy_rules.clone(),
+        volume_mounts: c.volume_mounts.clone(),
+        volume_devices: c.volume_devices.clone(),
+        liveness_probe: c.liveness_probe.clone(),
+        readiness_probe: c.readiness_probe.clone(),
+        startup_probe: c.startup_probe.clone(),
+        lifecycle: c.lifecycle.clone(),
+        termination_message_path: c.termination_message_path.clone(),
+        termination_message_policy: c.termination_message_policy.clone(),
+        image_pull_policy: c.image_pull_policy.clone(),
+        security_context: c.security_context.clone(),
+        stdin: c.stdin,
+        stdin_once: c.stdin_once,
+        tty: c.tty,
+    }
+}
+
+/// `validateEphemeralContainers`: each container is valid, its name is
+/// unique across every container type, `targetContainerName` names an
+/// existing init or regular container, and only the
+/// `allowedEphemeralContainerFields` (no ports, probes, lifecycle,
+/// resources, resize or restart policy) and no `subPath` /
+/// `subPathExpr` mounts are set.
+fn validate_ephemeral_containers(
+    ephemeral: &[EphemeralContainer],
+    regular: &[Container],
+    inits: &[Container],
+    vols: &ValidVolumes,
+    host_users: bool,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if ephemeral.is_empty() {
+        return errs;
+    }
+    let others: BTreeSet<&str> = regular
+        .iter()
+        .chain(inits)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut all = others.clone();
+    for (i, ec) in ephemeral.iter().enumerate() {
+        let ip = path.index(i);
+        let common = &ec.ephemeral_container_common;
+        let c = ephemeral_as_container(common);
+        errs.append(validate_container_common(&c, vols, host_users, opts, &ip));
+        // `validateContainerOnlyForPod`.
+        if c.image.trim() != c.image {
+            errs.push(FieldError::invalid(
+                &ip.child("image"),
+                &c.image,
+                "must not have leading or trailing whitespace",
+            ));
+        }
+        if !all.insert(common.name.as_str()) {
+            errs.push(FieldError::duplicate(&ip.child("name"), &common.name));
+        }
+        let target = ec.target_container_name.as_str();
+        if !target.is_empty() && !others.contains(target) {
+            errs.push(FieldError::not_found(
+                &ip.child("targetContainerName"),
+                target,
+            ));
+        }
+        let disallowed = [
+            ("ports", !common.ports.is_empty()),
+            (
+                "resources",
+                common.resources != ResourceRequirements::default(),
+            ),
+            ("resizePolicy", !common.resize_policy.is_empty()),
+            ("restartPolicy", common.restart_policy.is_some()),
+            (
+                "restartPolicyRules",
+                !common.restart_policy_rules.is_empty(),
+            ),
+            ("livenessProbe", common.liveness_probe.is_some()),
+            ("readinessProbe", common.readiness_probe.is_some()),
+            ("startupProbe", common.startup_probe.is_some()),
+            ("lifecycle", common.lifecycle.is_some()),
+        ];
+        for (name, _) in disallowed.iter().filter(|(_, set)| *set) {
+            errs.push(FieldError::forbidden(&ip.child(name), EPHEMERAL_FORBIDDEN));
+        }
+        let mp = ip.child("volumeMounts");
+        for (mi, m) in common.volume_mounts.iter().enumerate() {
+            if !m.sub_path.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &mp.index(mi).child("subPath"),
+                    EPHEMERAL_FORBIDDEN,
+                ));
+            }
+            if !m.sub_path_expr.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &mp.index(mi).child("subPathExpr"),
+                    EPHEMERAL_FORBIDDEN,
+                ));
+            }
+        }
+    }
+    errs
+}
+
 // ---------------------------------------------------------------------------
 // Volumes.
 // ---------------------------------------------------------------------------
@@ -2918,6 +3039,15 @@ pub fn validate_pod_spec_with_options(
         opts,
         &path.child("initContainers"),
     ));
+    errs.append(validate_ephemeral_containers(
+        &spec.ephemeral_containers,
+        containers,
+        &spec.init_containers,
+        &vols,
+        host_users,
+        opts,
+        &path.child("ephemeralContainers"),
+    ));
     errs.append(validate_pod_resources(spec, opts, path));
     errs.append(validate_host_network(spec, opts, path));
     errs.append(validate_restart_policy(
@@ -3472,6 +3602,61 @@ fn munge_gated_scheduling_constraints(
     } else if let Some(a) = munged.affinity.as_deref_mut() {
         a.node_affinity = old_na;
     }
+}
+
+/// `ValidatePodEphemeralContainersUpdate` (the `pods/ephemeralcontainers`
+/// strategy): metadata update rules, full validation of the new pod
+/// (including `validateEphemeralContainers`), no ephemeral containers on
+/// static (mirror) pods, and existing ephemeral containers may be neither
+/// removed nor changed (matched by name: patches do not keep order).
+#[must_use]
+pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorList {
+    let mp = FieldPath::new("metadata");
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &mp);
+    errs.append(validate_pod_metadata_and_spec(
+        new,
+        PodValidationOptions::for_pod_update(old),
+    ));
+    errs.append(validate_pod_specific_annotation_updates(
+        new,
+        old,
+        &mp.child("annotations"),
+    ));
+    if old
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(MIRROR_POD_ANNOTATION_KEY))
+    {
+        let mut only = ErrorList::new();
+        only.push(FieldError::forbidden(
+            &FieldPath::new(""),
+            "static pods do not support ephemeral containers",
+        ));
+        return only;
+    }
+    let sp = FieldPath::new("spec").child("ephemeralContainers");
+    let by_name: BTreeMap<&str, &EphemeralContainer> = new
+        .spec
+        .ephemeral_containers
+        .iter()
+        .map(|c| (c.ephemeral_container_common.name.as_str(), c))
+        .collect();
+    for o in &old.spec.ephemeral_containers {
+        let name = o.ephemeral_container_common.name.as_str();
+        match by_name.get(name) {
+            None => errs.push(FieldError::forbidden(
+                &sp,
+                format!("existing ephemeral containers {name:?} may not be removed\n"),
+            )),
+            Some(n) if *n != o => errs.push(FieldError::forbidden(
+                &sp,
+                format!("existing ephemeral containers {name:?} may not be changed\n"),
+            )),
+            Some(_) => {}
+        }
+    }
+    errs
 }
 
 /// `ValidatePodUpdate`: metadata update rules, mirror-pod / legacy AppArmor

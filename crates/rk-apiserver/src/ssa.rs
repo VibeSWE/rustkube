@@ -149,7 +149,10 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "approval" => FieldScope::Only(STATUS),
-        "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
+        // `podEphemeralContainersStrategy` embeds `podStrategy` (status reset).
+        "" | "finalize" | "ephemeralcontainers" if K::DEF.sub & SUB_STATUS != 0 => {
+            FieldScope::Exclude(STATUS)
+        }
         _ => FieldScope::All,
     }
 }

@@ -170,9 +170,12 @@ fn aggregated_discovery_negotiation_etag_and_304() {
         .iter()
         .map(|s| s["subresource"].as_str().unwrap())
         .collect();
-    assert_eq!(subs, ["binding", "eviction", "status"]);
     assert_eq!(
-        pods["subresources"][1]["responseKind"],
+        subs,
+        ["binding", "ephemeralcontainers", "eviction", "status"]
+    );
+    assert_eq!(
+        pods["subresources"][2]["responseKind"],
         json!({"group": "policy", "version": "v1", "kind": "Eviction"})
     );
 }

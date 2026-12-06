@@ -207,6 +207,15 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// `pods/ephemeralcontainers` `PrepareForUpdate`: `self` is a copy of
+    /// the stored object; adopt the `spec.ephemeralContainers` of `new`.
+    fn adopt_ephemeral_containers(&mut self, _new: &Self) {}
+
+    /// `pods/ephemeralcontainers` `ValidateUpdate`.
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
     /// Upstream `certificates/approval` + `certificates/signing` admission:
     /// `Some((verb, signerName))` when this `mode` write of `self` over
     /// `old` additionally requires `verb` (`approve` / `sign`) on
@@ -542,6 +551,17 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
 
     fn prepare_for_update(&mut self, old: &Self) {
         self.status.clone_from(&old.status);
+    }
+
+    fn adopt_ephemeral_containers(&mut self, new: &Self) {
+        self.spec
+            .ephemeral_containers
+            .clone_from(&new.spec.ephemeral_containers);
+    }
+
+    /// `ValidatePodEphemeralContainersUpdate`.
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        rk_api_core::validation::validate_pod_ephemeral_containers_update(self, old)
     }
 
     fn adopt_status(&mut self, new: &Self) {

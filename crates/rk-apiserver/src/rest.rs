@@ -719,6 +719,7 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "eviction" => def.has(registry::SUB_EVICTION),
         "finalize" => def.has(registry::SUB_FINALIZE),
         "approval" => def.has(registry::SUB_APPROVAL),
+        "ephemeralcontainers" => def.has(registry::SUB_EPHEMERAL_CONTAINERS),
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
@@ -1476,7 +1477,9 @@ where
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
         match (c.verb, c.info.subresource) {
-            (Verb::Get, "" | "status" | "approval") => self.get_reply::<K>(c, ns).await,
+            (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers") => {
+                self.get_reply::<K>(c, ns).await
+            }
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
             (Verb::Watch, "") => self.watch_reply::<K>(c, ns),
@@ -1485,11 +1488,13 @@ where
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(c, ns)).await
             }
-            (Verb::Update, "" | "status" | "finalize" | "approval") => {
+            (Verb::Update, "" | "status" | "finalize" | "approval" | "ephemeralcontainers") => {
                 Box::pin(self.update_reply::<K>(c, ns)).await
             }
             (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
-            (Verb::Patch, "" | "status" | "approval") => self.patch_reply::<K>(c, ns).await,
+            (Verb::Patch, "" | "status" | "approval" | "ephemeralcontainers") => {
+                self.patch_reply::<K>(c, ns).await
+            }
             (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
             (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
             (Verb::DeleteCollection, "") => {
@@ -1814,6 +1819,7 @@ where
             "status" => UpdateMode::Status,
             "finalize" => UpdateMode::Finalize,
             "approval" => UpdateMode::Approval,
+            "ephemeralcontainers" => UpdateMode::EphemeralContainers,
             _ => UpdateMode::Main,
         };
         let (out, created) = self
@@ -1830,6 +1836,7 @@ where
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
             "approval" => UpdateMode::Approval,
+            "ephemeralcontainers" => UpdateMode::EphemeralContainers,
             _ => UpdateMode::Main,
         };
         match kind {

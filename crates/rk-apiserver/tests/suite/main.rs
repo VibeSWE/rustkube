@@ -106,6 +106,7 @@ mod crd_r5;
 mod crd_r6;
 mod csr_signer;
 mod discovery_openapi;
+mod ephemeral_containers;
 mod http;
 mod loopback;
 mod node_proxy;

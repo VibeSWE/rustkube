@@ -21,10 +21,11 @@ use rk_api_core::validation::{
     ErrorList, FieldError, FieldErrorType as T, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
     PodValidationOptions, ServiceValidationOptions, validate_binding, validate_config_map,
     validate_config_map_update, validate_endpoints, validate_namespace, validate_node,
-    validate_node_update, validate_pod, validate_pod_specific_annotation_updates,
-    validate_pod_template_spec, validate_pod_template_spec_with_options, validate_pod_update,
-    validate_secret, validate_secret_update, validate_service, validate_service_account,
-    validate_service_update, validate_service_update_with_options, validate_service_with_options,
+    validate_node_update, validate_pod, validate_pod_ephemeral_containers_update,
+    validate_pod_specific_annotation_updates, validate_pod_template_spec,
+    validate_pod_template_spec_with_options, validate_pod_update, validate_secret,
+    validate_secret_update, validate_service, validate_service_account, validate_service_update,
+    validate_service_update_with_options, validate_service_with_options,
 };
 use rk_api_meta::validation::FieldPath;
 use rk_api_meta::{GroupResource, ObjectMeta, Quantity};
@@ -230,6 +231,167 @@ fn pod_update_rules() {
         cs.push(c);
     }
     assert!(validate_pod_update(&grown, &old).contains(T::Forbidden, "spec.containers"));
+}
+
+fn debugger(name: &str, target: &str) -> rk_api_core::core_v1::EphemeralContainer {
+    rk_api_core::core_v1::EphemeralContainer {
+        ephemeral_container_common: rk_api_core::core_v1::EphemeralContainerCommon {
+            name: name.into(),
+            image: "busybox:1.36".into(),
+            termination_message_path: "/dev/termination-log".into(),
+            termination_message_policy: "File".into(),
+            image_pull_policy: "IfNotPresent".into(),
+            stdin: true,
+            tty: true,
+            ..Default::default()
+        },
+        target_container_name: target.into(),
+    }
+}
+
+/// `validateEphemeralContainers` through `ValidatePodEphemeralContainersUpdate`
+/// (the `pods/ephemeralcontainers` strategy behind `kubectl debug`).
+#[test]
+fn ephemeral_containers_validation_rules() {
+    let old = fixtures::pod();
+    let with = |f: &dyn Fn(&mut rk_api_core::core_v1::Pod)| {
+        let mut new = old.clone();
+        new.spec
+            .ephemeral_containers
+            .push(debugger("debugger", "web"));
+        f(&mut new);
+        validate_pod_ephemeral_containers_update(&new, &old)
+    };
+    // Adding a targeted debugger is valid.
+    assert_valid(&with(&|_| {}));
+    // Never on create.
+    assert_only(
+        &pod_with(|p| p.spec.ephemeral_containers.push(debugger("d", ""))),
+        T::Forbidden,
+        "spec.ephemeralContainers",
+    );
+    // The target must be an existing init or regular container.
+    assert_only(
+        &with(&|p| p.spec.ephemeral_containers[0].target_container_name = "nope".into()),
+        T::NotFound,
+        "spec.ephemeralContainers[0].targetContainerName",
+    );
+    // Names are unique across every container type.
+    assert_only(
+        &with(&|p| {
+            p.spec.ephemeral_containers[0]
+                .ephemeral_container_common
+                .name = "web".into();
+        }),
+        T::Duplicate,
+        "spec.ephemeralContainers[0].name",
+    );
+    assert_only(
+        &with(&|p| p.spec.ephemeral_containers.push(debugger("debugger", ""))),
+        T::Duplicate,
+        "spec.ephemeralContainers[1].name",
+    );
+    // Image is required (validateContainerCommon).
+    assert_only(
+        &with(&|p| {
+            p.spec.ephemeral_containers[0]
+                .ephemeral_container_common
+                .image
+                .clear();
+        }),
+        T::Required,
+        "spec.ephemeralContainers[0].image",
+    );
+    // Fields outside `allowedEphemeralContainerFields` are forbidden.
+    assert_only(
+        &with(&|p| {
+            let c = &mut p.spec.ephemeral_containers[0].ephemeral_container_common;
+            c.ports.push(ContainerPort {
+                container_port: 80,
+                protocol: "TCP".into(),
+                ..ContainerPort::default()
+            });
+        }),
+        T::Forbidden,
+        "spec.ephemeralContainers[0].ports",
+    );
+    assert_only(
+        &with(&|p| {
+            p.spec.ephemeral_containers[0]
+                .ephemeral_container_common
+                .restart_policy = Some("Always".into());
+        }),
+        T::Forbidden,
+        "spec.ephemeralContainers[0].restartPolicy",
+    );
+    assert_only(
+        &with(&|p| {
+            p.spec.ephemeral_containers[0]
+                .ephemeral_container_common
+                .volume_mounts
+                .push(VolumeMount {
+                    name: "config".into(),
+                    mount_path: "/cfg".into(),
+                    sub_path: "x".into(),
+                    ..VolumeMount::default()
+                });
+        }),
+        T::Forbidden,
+        "spec.ephemeralContainers[0].volumeMounts[0].subPath",
+    );
+}
+
+/// `ValidatePodEphemeralContainersUpdate`: existing entries are immutable,
+/// the main resource cannot add any, static pods support none.
+#[test]
+fn ephemeral_containers_update_rules() {
+    let old = fixtures::pod();
+    // Existing ephemeral containers may be neither changed nor removed.
+    let mut with_one = old.clone();
+    with_one
+        .spec
+        .ephemeral_containers
+        .push(debugger("debugger", "web"));
+    let mut changed = with_one.clone();
+    changed.spec.ephemeral_containers[0]
+        .ephemeral_container_common
+        .image = "busybox:1.37".into();
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&changed, &with_one),
+        T::Forbidden,
+        "spec.ephemeralContainers",
+    );
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&old, &with_one),
+        T::Forbidden,
+        "spec.ephemeralContainers",
+    );
+    let mut grown = with_one.clone();
+    grown
+        .spec
+        .ephemeral_containers
+        .push(debugger("debugger-2", ""));
+    assert_valid(&validate_pod_ephemeral_containers_update(&grown, &with_one));
+    // A main-resource update may not touch them.
+    assert!(validate_pod_update(&grown, &with_one).contains(T::Forbidden, "spec"));
+    // Static (mirror) pods do not support ephemeral containers.
+    let mut mirror = old.clone();
+    mirror.spec.node_name = "node-1".into();
+    mirror
+        .metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(MIRROR_POD_ANNOTATION_KEY.into(), "x".into());
+    let mut mirror_new = mirror.clone();
+    mirror_new
+        .spec
+        .ephemeral_containers
+        .push(debugger("debugger", "web"));
+    assert_only(
+        &validate_pod_ephemeral_containers_update(&mirror_new, &mirror),
+        T::Forbidden,
+        "[]",
+    );
 }
 
 #[test]

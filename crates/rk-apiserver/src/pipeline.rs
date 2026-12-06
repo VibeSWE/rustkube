@@ -142,6 +142,10 @@ pub enum UpdateMode {
     /// `certificatesigningrequests/{name}/approval` (only the approval
     /// conditions of `status.conditions` are writable).
     Approval,
+    /// `pods/{name}/ephemeralcontainers` (upstream
+    /// `podEphemeralContainersStrategy`: only `spec.ephemeralContainers`
+    /// is writable; existing entries may not change or be removed).
+    EphemeralContainers,
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
@@ -156,6 +160,7 @@ impl UpdateMode {
             Self::Status => "status",
             Self::Finalize => "finalize",
             Self::Approval => "approval",
+            Self::EphemeralContainers => "ephemeralcontainers",
             Self::Scale => "scale",
         }
     }
@@ -2496,6 +2501,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         }
         UpdateMode::Status => status_base(old, new),
         UpdateMode::Approval => approval_base(old, new),
+        UpdateMode::EphemeralContainers => ephemeral_containers_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -2509,6 +2515,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         UpdateMode::Status => new.validate_status_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),
+        UpdateMode::EphemeralContainers => new.validate_ephemeral_containers_update(old),
     };
     if !errs.is_empty() {
         return Err(invalid::<K>(&new.meta().name, &errs));
@@ -2533,6 +2540,21 @@ fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
     base.adopt_approval(&new);
+    base.meta_mut().resource_version = rv;
+    base
+}
+
+/// The object a `pods/ephemeralcontainers` write stores: `old` with the
+/// request's `spec.ephemeralContainers` (upstream
+/// `dropNonEphemeralContainerUpdates`), and `metadata.generation` bumped
+/// when that changed the spec (`updatePodGeneration`).
+fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
+    let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let mut base = old.clone();
+    base.adopt_ephemeral_containers(&new);
+    if K::DEF.tracks_generation && !base.spec_eq(old) {
+        base.meta_mut().generation = old.meta().generation + 1;
+    }
     base.meta_mut().resource_version = rv;
     base
 }
