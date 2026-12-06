@@ -1137,7 +1137,7 @@ pub(crate) mod tests {
 
         // Revoke by deleting RoleBinding -> newer revision published.
         let opts = WriteOpts::new(&admin, false);
-        pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts)
+        Box::pin(pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts))
             .await
             .expect("delete rb");
         let r_after = pipe
@@ -1298,9 +1298,13 @@ pub(crate) mod tests {
 
         // Inject transient store failure right before revoking the RoleBinding.
         fail_lists.store(true, core::sync::atomic::Ordering::Release);
-        let del_res = pipe
-            .delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts)
-            .await;
+        let del_res = Box::pin(pipe.delete::<RoleBinding>(
+            "demo",
+            "reader-cm",
+            &DeleteOptions::default(),
+            &opts,
+        ))
+        .await;
         assert!(del_res.is_err(), "post-commit refresh error must propagate");
         assert!(pipe.rbac_is_dirty(), "RBAC snapshot must be marked dirty");
 

@@ -38,13 +38,13 @@ use rk_authz::{
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
-use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
 use crate::node_graph::{
     NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
 };
+use crate::store::ControlPlaneStore;
 
 /// Server-private `RaftStore` key storing the durable 2-state bootstrap
 /// marker outside all Kubernetes API resource prefixes so no API caller
@@ -188,7 +188,10 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
 ///
 /// # Errors
 /// [`ServerError`] on storage write failure.
-pub async fn write_bootstrap_marker(store: &RaftStore, payload: &[u8]) -> Result<(), ServerError> {
+pub async fn write_bootstrap_marker<S: KvStore>(
+    store: &S,
+    payload: &[u8],
+) -> Result<(), ServerError> {
     let outcome = store
         .txn(TxnRequest::put(KEY_BOOTSTRAP_MARKER, payload.to_vec()))
         .await
@@ -260,8 +263,8 @@ pub const MIGRATION_V1_KUBELET_CLIENT: &[u8] = b"v1-kubelet-client";
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_kubelet_client_migration_marker(
-    store: &RaftStore,
+pub async fn read_kubelet_client_migration_marker<S: KvStore>(
+    store: &S,
 ) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_KUBELET_CLIENT_RBAC_MIGRATION, None)
@@ -274,8 +277,8 @@ pub async fn read_kubelet_client_migration_marker(
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn write_kubelet_client_migration_marker(
-    store: &RaftStore,
+pub async fn write_kubelet_client_migration_marker<S: KvStore>(
+    store: &S,
     payload: &[u8],
 ) -> Result<(), ServerError> {
     match store
@@ -297,7 +300,9 @@ pub async fn write_kubelet_client_migration_marker(
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
+pub async fn read_rbac_migration_marker<S: KvStore>(
+    store: &S,
+) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_RBAC_MIGRATION_MARKER, None)
         .await
@@ -309,8 +314,8 @@ pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn write_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn write_rbac_migration_marker<S: KvStore>(
+    store: &S,
     payload: &[u8],
 ) -> Result<(), ServerError> {
     match store
@@ -339,8 +344,8 @@ pub const MIGRATION_V1_BOOTSTRAP_ROLE_NARROW: &[u8] = b"v1-narrow-endpoints-prio
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_bootstrap_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn read_bootstrap_rbac_migration_marker<S: KvStore>(
+    store: &S,
 ) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER, None)
@@ -353,8 +358,8 @@ pub async fn read_bootstrap_rbac_migration_marker(
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn write_bootstrap_rbac_migration_marker(
-    store: &RaftStore,
+pub async fn write_bootstrap_rbac_migration_marker<S: KvStore>(
+    store: &S,
     payload: &[u8],
 ) -> Result<(), ServerError> {
     match store
@@ -1330,16 +1335,31 @@ pub fn apiserver_kubelet_client_cluster_role_binding() -> ClusterRoleBinding {
 /// plus the dedicated least-privilege internal controller bindings.
 #[must_use]
 pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBinding> {
+    bootstrap_cluster_role_bindings_for_mode(node_name, false)
+}
+
+/// Same as [`bootstrap_cluster_role_bindings`], omitting the local-node
+/// `system:node:<node_name>` subject when `disable_agent` is `true` (control-plane-only
+/// mode with no local kubelet).
+#[must_use]
+pub fn bootstrap_cluster_role_bindings_for_mode(
+    node_name: &str,
+    disable_agent: bool,
+) -> Vec<ClusterRoleBinding> {
     let node_user = format!("{NODE_USER_PREFIX}{node_name}");
     let mut bindings = rbac_bootstrap::cluster_role_bindings();
     for b in &mut bindings {
         if b.metadata.name == "system:node" {
-            b.subjects = vec![Subject {
-                kind: "User".to_owned(),
-                api_group: "rbac.authorization.k8s.io".to_owned(),
-                name: node_user.clone(),
-                namespace: String::new(),
-            }];
+            b.subjects = if disable_agent {
+                Vec::new()
+            } else {
+                vec![Subject {
+                    kind: "User".to_owned(),
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    name: node_user.clone(),
+                    namespace: String::new(),
+                }]
+            };
         }
     }
     bindings.push(node_controller_cluster_role_binding());
@@ -1496,14 +1516,17 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 /// node-side CSI Secrets and ServiceAccounts (`get` and `token`). A
 /// `volumeattachments` request reads only the VolumeAttachments
 /// (`attachments`): their edge to a node does not depend on Pods.
-fn snapshot_graph(
-    store: &RaftStore,
+fn snapshot_graph<S: ControlPlaneStore>(
+    store: &S,
     node: &str,
     namespace: &str,
     all_ns: bool,
     attachments: bool,
-) -> NodeGraph {
-    let snap = store.mvcc().snapshot();
+) -> NodeGraph
+where
+    S::Watch: 'static,
+{
+    let snap = store.mvcc_snapshot();
     let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
     if attachments {
@@ -1558,13 +1581,19 @@ fn snapshot_graph(
 /// the request is decided by [`snapshot_graph`] over one store snapshot, so
 /// deleting or re-binding a Pod revokes its node's access at the very next
 /// request and a freshly bound Pod's kubelet never sees a spurious `403`.
-struct GraphNodeAuthorizer {
+struct GraphNodeAuthorizer<S: ControlPlaneStore>
+where
+    S::Watch: 'static,
+{
     node: NodeAuthorizer,
     feed: Arc<NodeGraphFeed>,
-    store: RaftStore,
+    store: S,
 }
 
-impl GraphNodeAuthorizer {
+impl<S: ControlPlaneStore> GraphNodeAuthorizer<S>
+where
+    S::Watch: 'static,
+{
     fn evaluate(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
         let res = if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
             let Target::Resource(r) = attrs.request.target else {
@@ -1609,7 +1638,10 @@ impl GraphNodeAuthorizer {
     }
 }
 
-impl RbacTraitAuthorizer for GraphNodeAuthorizer {
+impl<S: ControlPlaneStore> RbacTraitAuthorizer for GraphNodeAuthorizer<S>
+where
+    S::Watch: 'static,
+{
     fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
         if self.node.is_graph_gated(attrs) && !self.feed.is_current() {
             return self.evaluate(attrs).decision;
@@ -1780,12 +1812,13 @@ impl From<StoreError> for SnapshotLoadError {
     }
 }
 
-async fn list_prefix_at<T>(
-    store: &RaftStore,
+async fn list_prefix_at<S, T>(
+    store: &S,
     prefix: &[u8],
     at: Revision,
 ) -> Result<Vec<T>, SnapshotLoadError>
 where
+    S: KvStore,
     T: rk_api_meta::schema::Message + Default,
 {
     let mut out = Vec::new();
@@ -1820,8 +1853,8 @@ where
 /// # Errors
 /// [`ServerError`] on storage or protobuf decode failure (an incomplete snapshot
 /// is never returned).
-pub async fn load_rbac_snapshot_from_store(
-    store: &RaftStore,
+pub async fn load_rbac_snapshot_from_store<S: KvStore>(
+    store: &S,
 ) -> Result<(RbacObjectCache, Revision), ServerError> {
     let mut last_err: Option<StoreError> = None;
     for _ in 0..SNAPSHOT_MAX_RETRIES {
@@ -1830,11 +1863,12 @@ pub async fn load_rbac_snapshot_from_store(
             .await
             .map_err(|e| err_storage(format!("RBAC read_index: {e}")))?;
         let pass = async {
-            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
-            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
-                .await?;
-            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
-            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            let crs = list_prefix_at::<S, ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs =
+                list_prefix_at::<S, ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                    .await?;
+            let roles = list_prefix_at::<S, Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<S, RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
             Ok::<_, SnapshotLoadError>((crs, crbs, roles, rbs))
         }
         .await;
@@ -1885,8 +1919,8 @@ pub async fn load_rbac_snapshot_from_store(
 ///
 /// # Errors
 /// [`ServerError`] on storage or protobuf decode failure.
-pub async fn load_rbac_from_store_consistent(
-    store: &RaftStore,
+pub async fn load_rbac_from_store_consistent<S: KvStore>(
+    store: &S,
 ) -> Result<(RbacObjectCache, BootstrapPlan), ServerError> {
     match load_rbac_consistent_inner(store, false).await? {
         StartupRbac::Loaded(cache, plan) => Ok((cache, plan)),
@@ -1916,12 +1950,12 @@ pub enum StartupRbac {
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn load_rbac_for_startup(store: &RaftStore) -> Result<StartupRbac, ServerError> {
+pub async fn load_rbac_for_startup<S: KvStore>(store: &S) -> Result<StartupRbac, ServerError> {
     load_rbac_consistent_inner(store, true).await
 }
 
-async fn count_prefix_at(
-    store: &RaftStore,
+async fn count_prefix_at<S: KvStore>(
+    store: &S,
     prefix: &[u8],
     at: Revision,
 ) -> Result<usize, StoreError> {
@@ -1938,7 +1972,7 @@ async fn count_prefix_at(
     }
 }
 
-async fn raw_plan_at(store: &RaftStore, at: Revision) -> Result<BootstrapPlan, StoreError> {
+async fn raw_plan_at<S: KvStore>(store: &S, at: Revision) -> Result<BootstrapPlan, StoreError> {
     let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(at)).await?;
     let mut persisted = 0;
     for prefix in [
@@ -1953,8 +1987,8 @@ async fn raw_plan_at(store: &RaftStore, at: Revision) -> Result<BootstrapPlan, S
     Ok(BootstrapPlan::decide(marker, persisted))
 }
 
-async fn load_rbac_consistent_inner(
-    store: &RaftStore,
+async fn load_rbac_consistent_inner<S: KvStore>(
+    store: &S,
     tolerate_decode: bool,
 ) -> Result<StartupRbac, ServerError> {
     let mut last_err: Option<StoreError> = None;
@@ -1965,11 +1999,12 @@ async fn load_rbac_consistent_inner(
             .map_err(|e| err_storage(format!("RBAC initial read_index: {e}")))?;
         let pass = async {
             let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(rev)).await?;
-            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
-            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
-                .await?;
-            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
-            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            let crs = list_prefix_at::<S, ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs =
+                list_prefix_at::<S, ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                    .await?;
+            let roles = list_prefix_at::<S, Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<S, RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
             Ok::<_, SnapshotLoadError>((marker_entry, crs, crbs, roles, rbs))
         }
         .await;
@@ -2146,12 +2181,16 @@ pub struct AuthorizerSet {
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
-pub fn build_authorizer(
-    store: RaftStore,
+pub fn build_authorizer<S>(
+    store: S,
     local_node_name: String,
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
-) -> Result<AuthorizerSet, ServerError> {
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     build_authorizer_with(
         store,
         local_node_name,
@@ -2173,13 +2212,17 @@ pub fn build_authorizer(
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
-pub fn build_authorizer_with(
-    store: RaftStore,
+pub fn build_authorizer_with<S>(
+    store: S,
     local_node_name: String,
     rbac_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
     agent_join: bool,
-) -> Result<AuthorizerSet, ServerError> {
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -2349,6 +2392,78 @@ impl ApiserverAuthorizer for DefaultServiceCidrReconcilerAuthorizer {
                 reason: "denied by default ServiceCIDR reconciler authorizer".to_owned(),
                 error: String::new(),
             }
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// Narrowly scoped internal authorizer for the HA Lease-takeover reconciler of
+/// the apiserver's own `default/kubernetes` Service endpoints
+/// ([`crate::bootstrap::reconcile_kubernetes_service_endpoints`]).
+///
+/// Wired ONLY into the private in-process loopback the active
+/// `kube-controller-manager` Lease holder uses (wrapped in a Lease-term fence)
+/// — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
+/// `get`/`create`/`update` on core `services` and `endpoints` named
+/// `default/kubernetes`, and `get`/`create`/`update`/`delete` on
+/// `discovery.k8s.io/endpointslices` `default/kubernetes` (no subresources,
+/// other names or namespaces, RBAC, or `system:masters`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KubernetesServiceEndpointsAuthorizer;
+
+impl KubernetesServiceEndpointsAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || !attrs.subresource.is_empty()
+            || attrs.namespace != "default"
+        {
+            return false;
+        }
+        let named = |create_collection: bool| {
+            attrs.name == "kubernetes" || (create_collection && attrs.name.is_empty())
+        };
+        match (attrs.api_group, attrs.resource, attrs.verb) {
+            ("", "services" | "endpoints", "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => named(false),
+            ("", "services" | "endpoints", "create")
+            | ("discovery.k8s.io", "endpointslices", "create") => named(true),
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for KubernetesServiceEndpointsAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny(
+                "denied by kubernetes Service endpoints takeover authorizer".to_owned(),
+            )
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        let (decision, reason) = if Self::allowed(attrs) {
+            (
+                RbacDecision::Allow,
+                "allowed by kubernetes Service endpoints takeover authorizer",
+            )
+        } else {
+            (
+                RbacDecision::Deny,
+                "denied by kubernetes Service endpoints takeover authorizer",
+            )
+        };
+        AuthorizerResult {
+            decision,
+            reason: reason.to_owned(),
+            error: String::new(),
         }
     }
 
@@ -2875,6 +2990,127 @@ mod tests {
         assert!(mixed.contains(&custom_cm));
         assert!(mixed.contains(&custom_named_ep));
         assert!(mixed.contains(&custom_pc_list));
+    }
+
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_is_strictly_scoped() {
+        let authz = KubernetesServiceEndpointsAuthorizer;
+        let boot = bootstrap_identity();
+        let admin = Identity::default();
+        let allowed = |identity: &Identity,
+                       verb: &str,
+                       api_group: &str,
+                       resource: &str,
+                       subresource: &str,
+                       namespace: &str,
+                       name: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group,
+                resource,
+                subresource,
+                namespace,
+                name,
+                path: "",
+            }) == ApiDecision::Allow
+        };
+        for (group, resource) in [
+            ("", "services"),
+            ("", "endpoints"),
+            ("discovery.k8s.io", "endpointslices"),
+        ] {
+            for verb in ["get", "create", "update"] {
+                assert!(
+                    allowed(&boot, verb, group, resource, "", "default", "kubernetes"),
+                    "{verb} {resource}"
+                );
+                // Never for other identities, names, namespaces, or subresources.
+                assert!(!allowed(
+                    &admin,
+                    verb,
+                    group,
+                    resource,
+                    "",
+                    "default",
+                    "kubernetes"
+                ));
+                assert!(!allowed(
+                    &boot, verb, group, resource, "", "default", "other"
+                ));
+                assert!(!allowed(
+                    &boot,
+                    verb,
+                    group,
+                    resource,
+                    "",
+                    "kube-system",
+                    "kubernetes"
+                ));
+                assert!(!allowed(
+                    &boot,
+                    verb,
+                    group,
+                    resource,
+                    "status",
+                    "default",
+                    "kubernetes"
+                ));
+            }
+            assert!(allowed(&boot, "create", group, resource, "", "default", ""));
+            for verb in ["list", "watch", "patch", "deletecollection"] {
+                assert!(
+                    !allowed(&boot, verb, group, resource, "", "default", "kubernetes"),
+                    "{verb}"
+                );
+            }
+        }
+        assert!(allowed(
+            &boot,
+            "delete",
+            "discovery.k8s.io",
+            "endpointslices",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "delete",
+            "",
+            "services",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "delete",
+            "",
+            "endpoints",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "get",
+            "",
+            "secrets",
+            "",
+            "default",
+            "kubernetes"
+        ));
+        assert!(!allowed(
+            &boot,
+            "update",
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            "",
+            "",
+            "kubernetes"
+        ));
     }
 
     #[test]

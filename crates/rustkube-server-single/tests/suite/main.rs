@@ -12,6 +12,7 @@
 
 mod admission_n4_w5;
 mod compaction;
+mod ha_server;
 mod ha_voter;
 mod service_cidr_bootstrap;
 

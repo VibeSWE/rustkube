@@ -3,12 +3,18 @@
 
 use core::fmt;
 use core::str::FromStr;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rk_controller_runtime::LeaderElectionConfig;
+use rk_raft_store::ha::NodeId;
+
 use crate::error::{ServerError, err_config};
+use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
+use crate::store::KmsConfig;
 
 /// Default `--bind-addr` (upstream `--secure-port=6443`, loopback only).
 pub const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6443);
@@ -254,7 +260,184 @@ impl Default for ManagedRuntime {
     }
 }
 
-/// Complete single-node server configuration.
+/// Default HA Lease leader-election duration (`kube-controller-manager` / `kube-scheduler`).
+pub const DEFAULT_HA_LEASE_DURATION: Duration = Duration::from_secs(15);
+/// Default HA Lease renewal deadline (`< lease_duration`).
+pub const DEFAULT_HA_RENEW_DEADLINE: Duration = Duration::from_secs(10);
+/// Default HA Lease retry period (`retry_period * 1.2 < renew_deadline`).
+pub const DEFAULT_HA_RETRY_PERIOD: Duration = Duration::from_secs(2);
+
+/// 3-voter (1..=7) HA control-plane consensus & Lease leader-election settings
+/// for `rustkube server --ha-cluster` / `server --node-id N --initial-cluster ...`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HaClusterConfig {
+    /// This voter's 1-based Raft node ID (must be present in [`Self::initial_cluster`]).
+    pub node_id: NodeId,
+    /// Cluster identity token (`--cluster-id`); hashed into the 64-bit Raft cluster ID.
+    pub cluster_token: String,
+    /// Map of every voter ID to its Raft peer address as seen by this voter.
+    pub initial_cluster: BTreeMap<NodeId, SocketAddr>,
+    /// Peer mTLS listen address (`--raft-bind-addr`; defaults to own `--initial-cluster` entry).
+    pub raft_bind_addr: Option<SocketAddr>,
+    /// Raft peer mTLS directory (`--raft-tls-dir`; defaults to `--pki-dir` when it
+    /// contains `ca.der`, else `<data-dir>/raft-tls`).
+    pub raft_tls_dir: Option<PathBuf>,
+    /// Raft peer certificate SAN suffix (`--raft-dns-suffix`).
+    pub dns_suffix: String,
+    /// Raft tick period (`--raft-tick-ms`; election timeout 10..20 ticks).
+    pub tick: Duration,
+    /// Chaos hook: durable WAL writes block while this file exists.
+    pub fault_wal_stall_file: Option<PathBuf>,
+    /// `coordination.k8s.io/v1` Lease duration for `kube-controller-manager` & `kube-scheduler`.
+    pub lease_duration: Duration,
+    /// Monotonic Lease renewal deadline (`< lease_duration`).
+    pub renew_deadline: Duration,
+    /// Interval between Lease acquire/renew attempts (`retry_period * 1.2 < renew_deadline`).
+    pub retry_period: Duration,
+}
+
+impl Default for HaClusterConfig {
+    fn default() -> Self {
+        Self {
+            node_id: 0,
+            cluster_token: DEFAULT_CLUSTER_TOKEN.to_owned(),
+            initial_cluster: BTreeMap::new(),
+            raft_bind_addr: None,
+            raft_tls_dir: None,
+            dns_suffix: DEFAULT_RAFT_DNS_SUFFIX.to_owned(),
+            tick: Duration::from_millis(100),
+            fault_wal_stall_file: None,
+            lease_duration: DEFAULT_HA_LEASE_DURATION,
+            renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
+            retry_period: DEFAULT_HA_RETRY_PERIOD,
+        }
+    }
+}
+
+impl HaClusterConfig {
+    /// Voter IDs in ascending order.
+    #[must_use]
+    pub fn voters(&self) -> Vec<NodeId> {
+        self.initial_cluster.keys().copied().collect()
+    }
+
+    /// Converts into an [`HaVoterConfig`] for opening the durable `HaRaftStore`.
+    #[must_use]
+    pub fn to_voter_config(
+        &self,
+        data_dir: &Path,
+        pki_dir: &Path,
+        wal: WalTuning,
+    ) -> HaVoterConfig {
+        let tls_dir = self.raft_tls_dir.clone().or_else(|| {
+            pki_dir
+                .join("ca.der")
+                .is_file()
+                .then(|| pki_dir.to_path_buf())
+        });
+        HaVoterConfig {
+            data_dir: data_dir.to_path_buf(),
+            node_id: self.node_id,
+            cluster_token: self.cluster_token.clone(),
+            initial_cluster: self.initial_cluster.clone(),
+            raft_bind_addr: self.raft_bind_addr,
+            tls_dir,
+            dns_suffix: self.dns_suffix.clone(),
+            wal,
+            tick: self.tick,
+            fault_wal_stall_file: self.fault_wal_stall_file.clone(),
+            ..HaVoterConfig::default()
+        }
+    }
+
+    /// `coordination.k8s.io/v1` Lease leader-election config (`kube-system/<lease_name>`)
+    /// with this cluster's `--leader-elect-*` timings.
+    #[must_use]
+    pub fn leader_election_config(
+        &self,
+        lease_name: &str,
+        holder_identity: String,
+    ) -> LeaderElectionConfig {
+        LeaderElectionConfig::kube_system(lease_name, holder_identity).with_timings(
+            self.lease_duration,
+            self.renew_deadline,
+            self.retry_period,
+        )
+    }
+
+    /// Validates HA Raft consensus and Lease election parameters.
+    ///
+    /// # Errors
+    /// [`crate::ErrorKind::Config`] naming the offending setting.
+    pub fn validate(&self) -> Result<(), ServerError> {
+        if self.initial_cluster.is_empty() || self.initial_cluster.len() > MAX_VOTERS {
+            return Err(err_config(format!(
+                "--initial-cluster needs 1..={MAX_VOTERS} voters"
+            )));
+        }
+        if self.node_id == 0 || !self.initial_cluster.contains_key(&self.node_id) {
+            return Err(err_config(format!(
+                "--node-id {} is not a voter of --initial-cluster",
+                self.node_id
+            )));
+        }
+        if self.cluster_token.trim().is_empty() {
+            return Err(err_config("--cluster-id must not be empty"));
+        }
+        if self.tick < Duration::from_millis(5) || self.tick > Duration::from_secs(1) {
+            return Err(err_config("--raft-tick-ms must be within 5..=1000"));
+        }
+        if self.lease_duration < Duration::from_secs(1) {
+            return Err(err_config(
+                "--leader-elect-lease-duration-ms must be >= 1000",
+            ));
+        }
+        if self.lease_duration.subsec_nanos() != 0 {
+            return Err(err_config(format!(
+                "--leader-elect-lease-duration-ms {} must be a whole number of seconds (a multiple of 1000: coordination.k8s.io/v1 leaseDurationSeconds is an integer)",
+                self.lease_duration.as_millis()
+            )));
+        }
+        if self.renew_deadline.is_zero() || self.renew_deadline >= self.lease_duration {
+            return Err(err_config(
+                "--leader-elect-renew-deadline-ms must be > 0 and < lease-duration",
+            ));
+        }
+        if self.retry_period.is_zero() || self.retry_period * 6 >= self.renew_deadline * 5 {
+            return Err(err_config(
+                "--leader-elect-retry-period-ms must satisfy retry_period * 1.2 < renew_deadline",
+            ));
+        }
+        // Apply the EXACT `rk_controller_runtime::LeaseElector` rules both HA
+        // electors enforce at construction, so no accepted configuration can
+        // later fail elector construction and silently disable controllers and
+        // scheduling after `/readyz` flipped to ready.
+        for lease in [
+            crate::ha_server::CONTROLLER_MANAGER_LEASE_NAME,
+            crate::ha_server::SCHEDULER_LEASE_NAME,
+        ] {
+            self.leader_election_config(lease, format!("node-{}-validate", self.node_id))
+                .validate()
+                .map_err(|e| {
+                    err_config(format!(
+                        "invalid --leader-elect-* settings for Lease kube-system/{lease}: {e}"
+                    ))
+                })?;
+        }
+        let dummy_voter = HaVoterConfig {
+            node_id: self.node_id,
+            cluster_token: self.cluster_token.clone(),
+            initial_cluster: self.initial_cluster.clone(),
+            raft_bind_addr: self.raft_bind_addr,
+            dns_suffix: self.dns_suffix.clone(),
+            tick: self.tick,
+            ..HaVoterConfig::default()
+        };
+        dummy_voter.validate()
+    }
+}
+
+/// Complete single-node or HA control-plane server configuration.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     /// Root of PKI (`pki/`), store (`store/`), kubelet state and the default
@@ -417,6 +600,19 @@ pub struct ServerConfig {
     /// `--psa-exempt-namespaces`, `--psa-exempt-runtime-classes`), applied
     /// by every API pipeline of the server (none by default).
     pub psa_exemptions: rk_admission::PodSecurityExemptions,
+    /// Control-plane only mode (`--disable-agent`): runs API server, controllers,
+    /// scheduler, bootstrap, and metrics/healthz while skipping the in-process
+    /// kubelet, container runtime, CNI, `rk-proxy`, and local-node registration.
+    pub disable_agent: bool,
+    /// Explicit shared cluster PKI directory (`--pki-dir`; default `<data-dir>/pki`).
+    /// Shared across all 3 HA voters so every voter serves HTTPS under the same
+    /// cluster CA and verifies the same ServiceAccount signing key (`sa.key`).
+    pub pki_dir: Option<PathBuf>,
+    /// Optional `rk-crypto-kms` Secrets encryption-at-rest configuration.
+    pub kms: Option<KmsConfig>,
+    /// `Some` when running as a voter in a multi-voter HA control-plane cluster
+    /// backed by `HaRaftStore` with Lease-fenced controllers and scheduler.
+    pub ha: Option<HaClusterConfig>,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -489,7 +685,11 @@ impl ServerConfig {
             // Enrollment closed (`--enable-agent-join` without tokens): only
             // `selfnodeclient` renewals are approved.
             approve_bootstrap: !join.bootstrap_tokens.is_empty(),
-            reserved_node_names: vec![self.node_name.clone()],
+            reserved_node_names: if self.disable_agent {
+                Vec::new()
+            } else {
+                vec![self.node_name.clone()]
+            },
             ..rk_controller_manager::csr::CsrControllerConfig::default()
         })
     }
@@ -548,6 +748,10 @@ impl ServerConfig {
             enable_aggregation: true,
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
+            disable_agent: false,
+            pki_dir: None,
+            kms: None,
+            ha: None,
         }
     }
 
@@ -580,10 +784,12 @@ impl ServerConfig {
             .unwrap_or_else(|| self.data_dir.join("admin.kubeconfig"))
     }
 
-    /// `<data-dir>/pki`.
+    /// Cluster PKI directory (`--pki-dir`, or default `<data-dir>/pki`).
     #[must_use]
     pub fn pki_dir(&self) -> PathBuf {
-        self.data_dir.join("pki")
+        self.pki_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("pki"))
     }
 
     /// `<data-dir>/store`.
@@ -793,6 +999,25 @@ impl ServerConfig {
             return Err(err_config("--audit-capacity must be >= 1"));
         }
         self.validate_runtime()?;
+        if self.disable_agent && self.managed_runtime.is_some() {
+            return Err(err_config(
+                "--disable-agent cannot be combined with --spawn-runtime",
+            ));
+        }
+        if let Some(kms) = &self.kms {
+            kms.validate()?;
+        }
+        if let Some(ha) = &self.ha {
+            if self.storage == StorageMode::Ephemeral {
+                return Err(err_config("HA control-plane mode cannot use --ephemeral"));
+            }
+            if !self.disable_agent {
+                return Err(err_config(
+                    "HA control-plane mode (--ha-cluster / --node-id + --initial-cluster) requires --disable-agent: HA voters never run an in-process kubelet; worker nodes join via `rustkube agent` (--bootstrap-token / --enable-agent-join)",
+                ));
+            }
+            ha.validate()?;
+        }
         if self.cni.bin_dirs.is_empty() {
             return Err(err_config("at least one --cni-bin-dir is required"));
         }
@@ -1318,6 +1543,71 @@ mod tests {
         // IPv4 wildcard bind accepts IPv4 on every host interface -> host IPv4 discovery allowed.
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         assert_eq!(c.kubernetes_endpoint_ip(), host_ipv4);
+    }
+
+    fn ha_test_config() -> ServerConfig {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        c.disable_agent = true;
+        let mut ha = HaClusterConfig {
+            node_id: 1,
+            ..HaClusterConfig::default()
+        };
+        for id in 1..=3u64 {
+            let port = 7100 + u16::try_from(id).unwrap();
+            ha.initial_cluster
+                .insert(id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        c.ha = Some(ha);
+        c
+    }
+
+    #[test]
+    fn ha_mode_requires_disable_agent_before_startup() {
+        let mut c = ha_test_config();
+        assert!(c.validate().is_ok());
+        c.disable_agent = false;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("--disable-agent"), "{err}");
+        assert!(err.contains("rustkube agent"), "{err}");
+    }
+
+    #[test]
+    fn ha_lease_timings_follow_lease_elector_rules_before_startup() {
+        let mut c = ha_test_config();
+        let set = |c: &mut ServerConfig, lease: u64, renew: u64, retry: u64| {
+            let ha = c.ha.as_mut().unwrap();
+            ha.lease_duration = Duration::from_millis(lease);
+            ha.renew_deadline = Duration::from_millis(renew);
+            ha.retry_period = Duration::from_millis(retry);
+        };
+        // Defaults and the release-gate timings are accepted.
+        set(&mut c, 15_000, 10_000, 2_000);
+        assert!(c.validate().is_ok());
+        set(&mut c, 2_000, 1_500, 400);
+        assert!(c.validate().is_ok());
+        // `--leader-elect-lease-duration-ms 15500` with default renewal settings:
+        // both electors reject fractional seconds, so validation must fail first.
+        set(&mut c, 15_500, 10_000, 2_000);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("whole number of seconds"), "{err}");
+        // Every accepted config constructs both electors with the exact same rules.
+        for (lease, renew, retry) in [(1_000, 999, 1), (3_000, 2_000, 500), (60_000, 1, 1)] {
+            set(&mut c, lease, renew, retry);
+            let ours = c.validate().is_ok();
+            let ha = c.ha.as_ref().unwrap();
+            let elector = ha
+                .leader_election_config(crate::ha_server::SCHEDULER_LEASE_NAME, "h".to_owned())
+                .validate()
+                .is_ok();
+            assert!(
+                !ours || elector,
+                "accepted {lease}/{renew}/{retry} rejected by elector"
+            );
+        }
+        set(&mut c, 2_000, 2_000, 400);
+        assert!(c.validate().is_err());
+        set(&mut c, 2_000, 1_000, 900);
+        assert!(c.validate().is_err());
     }
 
     #[test]

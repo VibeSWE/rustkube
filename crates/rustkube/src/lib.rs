@@ -71,7 +71,8 @@ usage: rustkube <command> …
 commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
   migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
-  server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
+  server [OPTIONS]                          run single-node or 3-voter HA control plane (rustkube-server-single)
+  ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
 

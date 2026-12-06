@@ -7,20 +7,30 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::{
-    AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, Ipv4Cidr, ManagedRuntime, RuntimeMode,
-    ServerConfig, StorageMode, WalSync,
+    AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
+    RuntimeMode, ServerConfig, StorageMode, WalSync,
 };
 use crate::error::{ServerError, err_config};
-use crate::ha_voter::{DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, parse_initial_cluster};
+use crate::ha_voter::{
+    DEFAULT_HA_WAL_SLOTS, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, parse_initial_cluster,
+};
+use crate::store::{
+    DEFAULT_LOCAL_KMS_KEY_ID, DEFAULT_LOCAL_KMS_PROVIDER, DEFAULT_SOCKET_KMS_PROVIDER, KmsConfig,
+    parse_kms_config_file,
+};
 
 /// Parsed CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Run `server --single-node`.
     RunSingleNode(Box<ServerConfig>),
+    /// `server <normal flags> --reseal-encryption-marker`: re-seal the durable
+    /// cluster KMS canary under the current KMS write key, then exit without
+    /// serving (`crate::reseal`).
+    ResealEncryptionMarker(Box<ServerConfig>),
     /// Run `server --ha-voter`: one voter of a multi-voter `rk-raft-store-ha` cluster.
     RunHaVoter(Box<HaVoterConfig>),
-    /// `ha-pki --out <DIR> --voters <IDS>`: mint the cluster's peer mTLS material.
+    /// `ha-pki --out <DIR> --voters <IDS>`: mint the cluster's peer mTLS and shared cluster PKI.
     HaPki {
         /// Output directory (created `0700`).
         out: PathBuf,
@@ -28,6 +38,8 @@ pub enum Command {
         voters: Vec<u64>,
         /// SAN suffix (`node-<id>.<suffix>`).
         dns_suffix: String,
+        /// Extra DNS/IP SANs for the shared `apiserver.crt`.
+        extra_sans: Vec<String>,
     },
     /// Print usage text and exit 0.
     Help,
@@ -38,12 +50,17 @@ pub enum Command {
 /// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
 Usage: rustkube-server-single server --single-node [OPTIONS]
-       rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA OPTIONS]
-       rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>]
+       rustkube-server-single server --disable-agent [OPTIONS]
+       rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
+       rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
+       rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
 
 Options:
-  --single-node                Run single-node control plane + kubelet (required)
+  --single-node                Run single-node control plane + kubelet
+  --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
+                               (mandatory with --ha-cluster)
   --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
@@ -71,6 +88,15 @@ Options:
                                extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
+  --kms-key-file <PATH>        Encrypt Secrets at rest via rk-crypto-kms LocalKms (0600 32B/64-hex KEK)
+  --kms-provider-name <NAME>   KMS v2 envelope provider name (default: local-kms / kmsv2)
+  --kms-key-id <ID>            KMS KEK key_id for --kms-key-file (default: key-1)
+  --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
+  --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
+                               list decrypt-only `previousKeys` for a KEK rotation)
+  --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
+                               cluster KMS canary under the CURRENT KMS write key, then exit
+                               without serving (HA: stop every voter, run each once with this)
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
@@ -89,7 +115,7 @@ Options:
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
-  --wal-slots <N>              Number of WAL ring slots (default: 4)
+  --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
@@ -126,21 +152,34 @@ Options:
                                (comma-separated, repeatable)
   -h, --help                   Show this help message
 
-HA voter options (`server --ha-voter`; durable rk-raft-store-ha replica + loopback client API):
+HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
+  --ha-cluster                 Enable 3-voter HA Kubernetes control plane over HaRaftStore.
+                               REQUIRES --disable-agent: HA voters are control-plane only and
+                               never run an in-process kubelet; worker nodes join via
+                               `rustkube agent` (--bootstrap-token / --enable-agent-join).
+                               REQUIRES the provisioned shared cluster PKI (`ha-pki --out <DIR>`:
+                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key) in
+                               --pki-dir on every voter; a voter never generates its own CA/sa.key.
+                               Leader-election timings must be whole seconds (multiples of 1000 ms)
+                               with lease > renew deadline > 1.2 x retry period.
   --node-id <ID>               This voter's id (a member of --initial-cluster)
   --initial-cluster <SPEC>     Every voter's peer address as seen by this voter:
                                `1=HOST:PORT,2=HOST:PORT,3=HOST:PORT`
   --cluster-id <TOKEN>         Cluster identity token (default: rustkube-ha)
   --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
-  --raft-tls-dir <PATH>        `ha-pki` output (default: <data-dir>/raft-tls)
+  --raft-tls-dir <PATH>        `ha-pki` output (default: --pki-dir if ca.der exists, else <data-dir>/raft-tls)
   --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
-  --client-bind-addr <ADDR>    Loopback-only HTTP client API (default: 127.0.0.1:2379)
   --raft-tick-ms <N>           Raft tick (default: 100; election timeout 10-20 ticks)
-  --write-timeout-ms <N>       Client write deadline, then 504 (default: 5000)
+  --leader-elect-lease-duration-ms <N>
+                               HA controller/scheduler Lease duration ms (default: 15000)
+  --leader-elect-renew-deadline-ms <N>
+                               HA controller/scheduler Lease renew deadline ms (default: 10000)
+  --leader-elect-retry-period-ms <N>
+                               HA controller/scheduler Lease retry period ms (default: 2000)
+  --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
+  --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
-  --data-dir, --wal-fdatasync, --wal-segment-mib, --wal-slots (default: 8),
-  --allow-volatile-wal         As above; the replica lives in <data-dir>/ha
   -V, --version                Show version
 ";
 
@@ -157,6 +196,15 @@ CRI runtime (opt-in `cri` build):
 struct ParseState {
     cfg: ServerConfig,
     single_node: bool,
+    ha_cluster: bool,
+    ha_touched: bool,
+    ha_cfg: HaClusterConfig,
+    wal_slots_explicit: bool,
+    kms_key_file: Option<PathBuf>,
+    kms_socket: Option<PathBuf>,
+    kms_config_file: Option<PathBuf>,
+    kms_provider_name: Option<String>,
+    kms_key_id: Option<String>,
     fake_runtime: bool,
     runtime_socket: PathBuf,
     /// `--rt-cgroup-parent` (the managed subtree's parent with
@@ -170,6 +218,32 @@ struct ParseState {
     cri_endpoint: Option<PathBuf>,
     /// `--cri-staging-root`.
     cri_staging_root: Option<PathBuf>,
+}
+
+impl ParseState {
+    fn new() -> Self {
+        Self {
+            cfg: ServerConfig::new(DEFAULT_DATA_DIR),
+            single_node: false,
+            ha_cluster: false,
+            ha_touched: false,
+            ha_cfg: HaClusterConfig::default(),
+            wal_slots_explicit: false,
+            kms_key_file: None,
+            kms_socket: None,
+            kms_config_file: None,
+            kms_provider_name: None,
+            kms_key_id: None,
+            fake_runtime: false,
+            runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
+            rt_cgroup_parent: None,
+            cni_bin_dirs: Vec::new(),
+            kubelet_cert_ttl: None,
+            runtime_socket_set: false,
+            cri_endpoint: None,
+            cri_staging_root: None,
+        }
+    }
 }
 
 fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
@@ -250,12 +324,76 @@ fn apply_extra_flag(
     }
 }
 
+fn apply_ha_cluster_flag(
+    state: &mut ParseState,
+    flag: &str,
+    value: &str,
+) -> Result<bool, ServerError> {
+    match flag {
+        "--node-id" => {
+            state.ha_touched = true;
+            state.ha_cfg.node_id = parse_num(flag, value)?;
+        }
+        "--initial-cluster" => {
+            state.ha_touched = true;
+            state.ha_cfg.initial_cluster = parse_initial_cluster(value)?;
+        }
+        "--cluster-id" => {
+            state.ha_touched = true;
+            state.ha_cfg.cluster_token = value.to_owned();
+        }
+        "--raft-bind-addr" => {
+            state.ha_touched = true;
+            state.ha_cfg.raft_bind_addr = Some(parse_num(flag, value)?);
+        }
+        "--raft-tls-dir" => {
+            state.ha_touched = true;
+            state.ha_cfg.raft_tls_dir = Some(PathBuf::from(value));
+        }
+        "--raft-dns-suffix" => {
+            state.ha_touched = true;
+            state.ha_cfg.dns_suffix = value.to_owned();
+        }
+        "--raft-tick-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.tick = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--fault-wal-stall-file" => {
+            state.ha_touched = true;
+            state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
+        }
+        "--leader-elect-lease-duration-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.lease_duration = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--leader-elect-renew-deadline-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.renew_deadline = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--leader-elect-retry-period-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.retry_period = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
     }
+    if apply_ha_cluster_flag(state, flag, &value)? {
+        return Ok(());
+    }
     match flag {
         "--data-dir" => state.cfg.data_dir = PathBuf::from(value),
+        "--pki-dir" => state.cfg.pki_dir = Some(PathBuf::from(value)),
+        "--kms-key-file" => state.kms_key_file = Some(PathBuf::from(value)),
+        "--kms-socket" => state.kms_socket = Some(PathBuf::from(value)),
+        "--kms-config" => state.kms_config_file = Some(PathBuf::from(value)),
+        "--kms-provider-name" => state.kms_provider_name = Some(value),
+        "--kms-key-id" => state.kms_key_id = Some(value),
         "--bind-addr" => {
             state.cfg.bind_addr = value
                 .parse::<SocketAddr>()
@@ -349,6 +487,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.kubelet_cert_ttl = Some(std::time::Duration::from_secs(secs));
         }
         "--wal-slots" => {
+            state.wal_slots_explicit = true;
             state.cfg.wal.slots = value
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
@@ -477,20 +616,10 @@ where
         )));
     }
 
-    let mut state = ParseState {
-        cfg: ServerConfig::new(DEFAULT_DATA_DIR),
-        single_node: false,
-        fake_runtime: false,
-        runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
-        rt_cgroup_parent: None,
-        cni_bin_dirs: Vec::new(),
-        kubelet_cert_ttl: None,
-        runtime_socket_set: false,
-        cri_endpoint: None,
-        cri_staging_root: None,
-    };
+    let mut state = ParseState::new();
     let mut spawn_runtime = false;
     let mut no_metrics = false;
+    let mut reseal = false;
     let mut i = 1usize;
 
     while let Some(arg) = items.get(i) {
@@ -503,6 +632,15 @@ where
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
+            "--disable-agent" => state.cfg.disable_agent = switch()?,
+            "--reseal-encryption-marker" => reseal = switch()?,
+            "--ha-cluster" => {
+                let on = switch()?;
+                state.ha_cluster = on;
+                if on {
+                    state.ha_touched = true;
+                }
+            }
             // Every boolean switch is last-wins: a later `--flag=false`
             // restores the default instead of being ignored.
             "--ephemeral" => {
@@ -556,12 +694,102 @@ where
         i += 1;
     }
 
+    let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
+    match cmd {
+        Command::RunSingleNode(cfg) if reseal => {
+            if cfg.kms.is_none() {
+                return Err(err_config(
+                    "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
+                ));
+            }
+            if spawn_runtime {
+                return Err(err_config(
+                    "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
+                ));
+            }
+            Ok(Command::ResealEncryptionMarker(cfg))
+        }
+        other => Ok(other),
+    }
+}
+
+fn finalize_server_state(
+    mut state: ParseState,
+    no_metrics: bool,
+    spawn_runtime: bool,
+) -> Result<Command, ServerError> {
     if no_metrics {
         state.cfg.metrics_bind_addr = None;
     }
-    if !state.single_node {
+    let ha_mode = state.ha_cluster || state.ha_touched;
+    if state.single_node && ha_mode {
         return Err(err_config(
-            "`server` requires `--single-node` in `rustkube-server-single`",
+            "--single-node and HA cluster flags (--ha-cluster / --node-id / --initial-cluster) are mutually exclusive",
+        ));
+    }
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+        return Err(err_config(
+            "`server` requires `--single-node`, `--disable-agent`, `--ha-cluster` (with `--node-id` + `--initial-cluster`), or `--ha-voter`",
+        ));
+    }
+    if ha_mode {
+        if !state.wal_slots_explicit {
+            state.cfg.wal.slots = DEFAULT_HA_WAL_SLOTS;
+        }
+        state.cfg.ha = Some(state.ha_cfg.clone());
+    }
+    // Resolve KMS encryption-at-rest flags (`--kms-key-file` / `--kms-socket` / `--kms-config`).
+    let kms_sources = usize::from(state.kms_key_file.is_some())
+        + usize::from(state.kms_socket.is_some())
+        + usize::from(state.kms_config_file.is_some());
+    if kms_sources > 1 {
+        return Err(err_config(
+            "specify at most one of --kms-key-file, --kms-socket, or --kms-config",
+        ));
+    }
+    if let Some(key_path) = state.kms_key_file.take() {
+        state.cfg.kms = Some(KmsConfig::KeyFile {
+            path: key_path,
+            provider_name: state
+                .kms_provider_name
+                .take()
+                .unwrap_or_else(|| DEFAULT_LOCAL_KMS_PROVIDER.to_owned()),
+            key_id: state
+                .kms_key_id
+                .take()
+                .unwrap_or_else(|| DEFAULT_LOCAL_KMS_KEY_ID.to_owned()),
+            previous_keys: Vec::new(),
+        });
+    } else if let Some(sock_path) = state.kms_socket.take() {
+        if state.kms_key_id.is_some() {
+            return Err(err_config("--kms-key-id only applies to --kms-key-file"));
+        }
+        #[cfg(unix)]
+        {
+            state.cfg.kms = Some(KmsConfig::UnixSocket {
+                socket: sock_path,
+                provider_name: state
+                    .kms_provider_name
+                    .take()
+                    .unwrap_or_else(|| DEFAULT_SOCKET_KMS_PROVIDER.to_owned()),
+                timeout: rk_crypto_kms::DEFAULT_KMS_TIMEOUT,
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            return Err(err_config("--kms-socket is only supported on Unix"));
+        }
+    } else if let Some(cfg_path) = state.kms_config_file.take() {
+        if state.kms_provider_name.is_some() || state.kms_key_id.is_some() {
+            return Err(err_config(
+                "--kms-provider-name / --kms-key-id cannot be combined with --kms-config",
+            ));
+        }
+        state.cfg.kms = Some(parse_kms_config_file(&cfg_path)?);
+    } else if state.kms_provider_name.is_some() || state.kms_key_id.is_some() {
+        return Err(err_config(
+            "--kms-provider-name / --kms-key-id require --kms-key-file or --kms-socket",
         ));
     }
     if !state.cni_bin_dirs.is_empty() {
@@ -619,7 +847,6 @@ fn runtime_mode(state: &mut ParseState) -> Result<RuntimeMode, ServerError> {
         ))
     }
 }
-
 fn parse_num<T: core::str::FromStr>(flag: &str, value: &str) -> Result<T, ServerError>
 where
     T::Err: core::fmt::Display,
@@ -746,6 +973,7 @@ fn parse_ha_pki(items: &[String]) -> Result<Command, ServerError> {
     let mut out = None;
     let mut voters = vec![1, 2, 3];
     let mut dns_suffix = DEFAULT_RAFT_DNS_SUFFIX.to_owned();
+    let mut extra_sans = Vec::new();
     let mut i = 0usize;
     while let Some(arg) = items.get(i) {
         let (flag, inline) = split_flag(arg);
@@ -753,6 +981,7 @@ fn parse_ha_pki(items: &[String]) -> Result<Command, ServerError> {
             "-h" | "--help" => return Ok(Command::Help),
             "--out" => out = Some(PathBuf::from(take_value(items, &mut i, flag, inline)?)),
             "--dns-suffix" => dns_suffix = take_value(items, &mut i, flag, inline)?,
+            "--san" => extra_sans.push(take_value(items, &mut i, flag, inline)?),
             "--voters" => {
                 let raw = take_value(items, &mut i, flag, inline)?;
                 voters = raw
@@ -779,6 +1008,7 @@ fn parse_ha_pki(items: &[String]) -> Result<Command, ServerError> {
         out,
         voters,
         dns_suffix,
+        extra_sans,
     })
 }
 
@@ -1597,6 +1827,7 @@ mod tests {
             out,
             voters,
             dns_suffix,
+            extra_sans,
         } = parse_args(["ha-pki", "--out", "/tmp/pki"]).unwrap()
         else {
             panic!("expected HaPki");
@@ -1604,15 +1835,187 @@ mod tests {
         assert_eq!(out, PathBuf::from("/tmp/pki"));
         assert_eq!(voters, vec![1, 2, 3]);
         assert_eq!(dns_suffix, crate::ha_voter::DEFAULT_RAFT_DNS_SUFFIX);
-        let Command::HaPki { voters, .. } =
-            parse_args(["ha-pki", "--out=/x", "--voters=1,2,3,4,5"]).unwrap()
+        assert!(extra_sans.is_empty());
+        let Command::HaPki {
+            voters, extra_sans, ..
+        } = parse_args([
+            "ha-pki",
+            "--out=/x",
+            "--voters=1,2,3,4,5",
+            "--san",
+            "10.0.0.10",
+            "--san=cp.example.local",
+        ])
+        .unwrap()
         else {
             panic!("expected HaPki");
         };
         assert_eq!(voters, vec![1, 2, 3, 4, 5]);
+        assert_eq!(extra_sans, vec!["10.0.0.10", "cp.example.local"]);
         assert!(parse_args(["ha-pki"]).is_err(), "--out is required");
         assert!(parse_args(["ha-pki", "--out", "/x", "--voters", "1,1"]).is_err());
         assert!(parse_args(["ha-pki", "--out", "/x", "--voters", "0,1"]).is_err());
         assert!(parse_args(["ha-pki", "--out", "/x", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn reseal_encryption_marker_flag_selects_the_offline_rotation_command() {
+        let Command::ResealEncryptionMarker(cfg) = parse_args([
+            "server",
+            "--disable-agent",
+            "--kms-key-file",
+            "/etc/rk/kms.key",
+            "--reseal-encryption-marker",
+        ])
+        .unwrap() else {
+            panic!("expected ResealEncryptionMarker");
+        };
+        assert!(cfg.kms.is_some());
+        let err =
+            parse_args(["server", "--disable-agent", "--reseal-encryption-marker"]).unwrap_err();
+        assert!(err.to_string().contains("--kms"), "{err}");
+        assert!(matches!(
+            parse_args([
+                "server",
+                "--disable-agent",
+                "--kms-key-file",
+                "/k",
+                "--reseal-encryption-marker=false",
+            ])
+            .unwrap(),
+            Command::RunSingleNode(_)
+        ));
+    }
+
+    #[test]
+    fn disable_agent_kms_and_ha_cluster_flags() {
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--disable-agent"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent);
+        assert!(cfg.ha.is_none());
+
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--disable-agent",
+            "--pki-dir",
+            "/etc/rk/pki",
+            "--kms-key-file",
+            "/etc/rk/kms.key",
+            "--kms-provider-name",
+            "my-local",
+            "--kms-key-id",
+            "k9",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent);
+        assert_eq!(cfg.pki_dir, Some(PathBuf::from("/etc/rk/pki")));
+        assert_eq!(
+            cfg.kms,
+            Some(KmsConfig::KeyFile {
+                path: PathBuf::from("/etc/rk/kms.key"),
+                provider_name: "my-local".to_owned(),
+                key_id: "k9".to_owned(),
+                previous_keys: Vec::new(),
+            })
+        );
+
+        let Command::RunSingleNode(ha_cfg) = parse_args([
+            "server",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103",
+            "--disable-agent",
+            "--pki-dir",
+            "/tmp/ha-pki",
+            "--bind-addr",
+            "127.0.0.1:16443",
+            "--leader-elect-lease-duration-ms",
+            "3000",
+            "--leader-elect-renew-deadline-ms",
+            "2000",
+            "--leader-elect-retry-period-ms",
+            "500",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode (HA control plane)");
+        };
+        assert!(ha_cfg.disable_agent);
+        let ha = ha_cfg.ha.as_ref().unwrap();
+        assert_eq!(ha.node_id, 1);
+        assert_eq!(ha.voters(), vec![1, 2, 3]);
+        assert_eq!(ha.lease_duration, std::time::Duration::from_millis(3000));
+        assert_eq!(ha_cfg.wal.slots, DEFAULT_HA_WAL_SLOTS);
+
+        // HA voters never run an agent: HA without `--disable-agent` is rejected
+        // during parsing (before any startup side effect).
+        for args in [
+            &[
+                "server",
+                "--ha-cluster",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103",
+            ][..],
+            &[
+                "server",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101",
+                "--pki-dir",
+                "/tmp/ha-pki",
+            ][..],
+        ] {
+            let err = parse_args(args.iter().copied()).unwrap_err().to_string();
+            assert!(err.contains("requires --disable-agent"), "{err}");
+        }
+        // Fractional-second Lease durations are rejected before startup.
+        let err = parse_args([
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:7101",
+            "--leader-elect-lease-duration-ms",
+            "15500",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("whole number of seconds"), "{err}");
+        assert!(USAGE.contains("REQUIRES --disable-agent"));
+
+        // Conflicts rejected cleanly.
+        assert!(parse_args(["server", "--disable-agent", "--spawn-runtime"]).is_err());
+        assert!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "server",
+                "--ha-cluster",
+                "--ephemeral",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:7101",
+            ])
+            .is_err()
+        );
     }
 }

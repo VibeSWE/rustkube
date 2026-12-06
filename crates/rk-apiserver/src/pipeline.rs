@@ -981,6 +981,9 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// `txn` with uniform error mapping; `Ok(None)` on a CAS conflict.
+    ///
+    /// Under an active [`crate::fence::StorageFence`] the write is committed
+    /// as a fenced atomic batch instead (see [`Self::write_with`]).
     pub(crate) async fn write<K: ApiKind>(
         &self,
         name: &str,
@@ -988,6 +991,11 @@ impl<S: KvStore> ApiPipeline<S> {
         expect: ExpectRev,
         op: WriteOp,
     ) -> ApiResult<Option<Revision>> {
+        if let Some(fence) = crate::fence::current_storage_fence() {
+            return self
+                .write_batch::<K>(name, key, expect, op, &[], Some(fence))
+                .await;
+        }
         let req = TxnRequest {
             key: Bytes::copy_from_slice(key.as_bytes()),
             expect,
@@ -1035,6 +1043,11 @@ impl<S: KvStore> ApiPipeline<S> {
     /// reservation ops) in ONE atomic conditional `batch_txn`: either every
     /// op applies at one revision or none does. `Ok(None)` when any
     /// precondition (the object's `expect` or a side op's) failed.
+    ///
+    /// Under an active [`crate::fence::StorageFence`] (Lease-fenced
+    /// controller writes) the batch also carries the fence's compare-only
+    /// Lease `mod_rev` check, evaluated atomically in the SAME store commit;
+    /// a lost fence fails with `409 Conflict` and zero mutations.
     pub(crate) async fn write_with<K: ApiKind>(
         &self,
         name: &str,
@@ -1043,16 +1056,67 @@ impl<S: KvStore> ApiPipeline<S> {
         op: WriteOp,
         side: &[BatchOp],
     ) -> ApiResult<Option<Revision>> {
-        if side.is_empty() {
+        let fence = crate::fence::current_storage_fence();
+        if side.is_empty() && fence.is_none() {
             return self.write::<K>(name, key, expect, op).await;
         }
-        let mut ops = Vec::with_capacity(side.len() + 1);
+        self.write_batch::<K>(name, key, expect, op, side, fence)
+            .await
+    }
+
+    /// `true` when the Lease behind `fence` no longer has the fenced
+    /// `mod_rev` (renewed by another holder, taken over, or deleted).
+    pub(crate) async fn fence_lost(&self, fence: &crate::fence::StorageFence) -> ApiResult<bool> {
+        let (live, _) = self
+            .store
+            .get(&fence.key, None)
+            .await
+            .map_err(|e| ApiError::internal(format!("read leader-election fence: {e}")))?;
+        Ok(live.is_none_or(|e| e.mod_rev != fence.mod_rev))
+    }
+
+    /// The batch body of [`Self::write_with`] (optionally fenced).
+    async fn write_batch<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        op: WriteOp,
+        side: &[BatchOp],
+        fence: Option<crate::fence::StorageFence>,
+    ) -> ApiResult<Option<Revision>> {
+        let mut ops = Vec::with_capacity(side.len() + 2);
         ops.push(BatchOp {
             key: Bytes::copy_from_slice(key.as_bytes()),
             op,
             expect,
         });
         ops.extend_from_slice(side);
+        if let Some(f) = &fence {
+            ops.push(f.check_op());
+            // Expiry with an UNCHANGED Lease revision: re-check the term right
+            // before this (and every retried) batch is proposed.
+            f.ensure_live(qr::<K>(), name)?;
+        }
+        let res = self.commit_batch::<K>(name, ops).await?;
+        if res.is_none() {
+            if let Some(f) = &fence {
+                f.ensure_live(qr::<K>(), name)?;
+                if self.fence_lost(f).await? {
+                    return Err(crate::fence::fence_conflict(qr::<K>(), name));
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    /// One atomic batch with RBAC-snapshot bookkeeping; `Ok(None)` on any
+    /// failed precondition.
+    async fn commit_batch<K: ApiKind>(
+        &self,
+        name: &str,
+        ops: Vec<BatchOp>,
+    ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);

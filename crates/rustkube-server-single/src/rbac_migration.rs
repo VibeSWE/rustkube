@@ -57,7 +57,7 @@ use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule};
 use rk_client_api::{
     CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
 };
-use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
 
 use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
@@ -511,10 +511,10 @@ pub fn position(marker: Option<&[u8]>) -> Position {
 /// # Errors
 /// [`ServerError`] on API or storage failure; the failed row's marker is
 /// not recorded.
-pub(crate) async fn run<C: RkClient>(
+pub(crate) async fn run<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
 ) -> Result<(), ServerError> {
     let marker = read_rbac_migration_marker(store).await?;
     let Position::Next(start) = position(marker.as_deref()) else {

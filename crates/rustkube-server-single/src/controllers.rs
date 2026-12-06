@@ -83,6 +83,7 @@ pub use crate::authz::{
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;
 use crate::error::ServerError;
+use crate::store::{HaStoreHandle, ServerStore};
 
 /// Marks a `spec.unschedulable` cordon applied by the node controller to an
 /// abandoned former Node (lifted automatically if that Node becomes active again).
@@ -106,6 +107,22 @@ pub trait RbacSnapshotSource: Send + Sync + 'static {
 }
 
 impl RbacSnapshotSource for RaftStore {
+    fn load_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(RbacObjectCache, Revision), ServerError>> + Send {
+        load_rbac_snapshot_from_store(self)
+    }
+}
+
+impl RbacSnapshotSource for HaStoreHandle {
+    fn load_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(RbacObjectCache, Revision), ServerError>> + Send {
+        load_rbac_snapshot_from_store(self)
+    }
+}
+
+impl RbacSnapshotSource for ServerStore {
     fn load_snapshot(
         &self,
     ) -> impl Future<Output = Result<(RbacObjectCache, Revision), ServerError>> + Send {
@@ -171,17 +188,17 @@ impl RbacSnapshotPublisher {
     }
 }
 
-type RbacWatchQuad = (
-    <RaftStore as KvStore>::Watch,
-    <RaftStore as KvStore>::Watch,
-    <RaftStore as KvStore>::Watch,
-    <RaftStore as KvStore>::Watch,
+type RbacWatchQuad<K> = (
+    <K as KvStore>::Watch,
+    <K as KvStore>::Watch,
+    <K as KvStore>::Watch,
+    <K as KvStore>::Watch,
 );
 
-fn subscribe_rbac_watches(
-    store: &RaftStore,
+fn subscribe_rbac_watches<K: KvStore>(
+    store: &K,
     from_rev: Revision,
-) -> Result<RbacWatchQuad, StoreError> {
+) -> Result<RbacWatchQuad<K>, StoreError> {
     Ok((
         store.subscribe(PREFIX_CLUSTERROLES, from_rev)?,
         store.subscribe(PREFIX_CLUSTERROLEBINDINGS, from_rev)?,
@@ -197,13 +214,16 @@ fn subscribe_rbac_watches(
 /// wedge policy refresh), retries any failed refresh with bounded exponential
 /// backoff (`50ms..2s`) without requiring another RBAC write, and sets
 /// `healthy` to `false` (degrading `/readyz` to `503`) whenever refresh fails.
-pub async fn run_rbac_syncer(
-    store: RaftStore,
+pub async fn run_rbac_syncer<K>(
+    store: K,
     snapshot_store: Arc<SnapshotStore>,
     healthy: Arc<AtomicBool>,
     ready_tx: Option<oneshot::Sender<bool>>,
     shutdown: ShutdownSignal,
-) {
+) where
+    K: KvStore + RbacSnapshotSource + Clone + 'static,
+    K::Watch: 'static,
+{
     let source = store.clone();
     Box::pin(run_rbac_syncer_with_source(
         store,
@@ -220,14 +240,16 @@ pub async fn run_rbac_syncer(
 /// (allowing tests to inject transient refresh failures deterministically),
 /// publishing through a shared revision-monotonic [`RbacSnapshotPublisher`].
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-pub async fn run_rbac_syncer_with_source<S>(
-    store: RaftStore,
+pub async fn run_rbac_syncer_with_source<K, S>(
+    store: K,
     source: S,
     publisher: Arc<RbacSnapshotPublisher>,
     healthy: Arc<AtomicBool>,
     ready_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
+    K: KvStore + Clone + 'static,
+    K::Watch: 'static,
     S: RbacSnapshotSource,
 {
     let mut ready_tx = ready_tx;

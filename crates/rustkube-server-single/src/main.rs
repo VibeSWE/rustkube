@@ -20,7 +20,7 @@ use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
 #[cfg(unix)]
 use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
-use rustkube_server_single::{ErrorKind, SingleNodeServer};
+use rustkube_server_single::{ControlPlaneServer, ErrorKind};
 
 fn write_stdout(msg: &str) {
     let mut out = io::stdout().lock();
@@ -131,7 +131,7 @@ fn supervise_anchor(
 
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
 /// failure) and returns the process exit code.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> ExitCode {
     // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
     // the startup ShutdownController so early termination cancels startup
@@ -198,7 +198,12 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
         }
     };
 
-    let handle = match SingleNodeServer::start_with_shutdown(*cfg, shutdown_ctl.signal()).await {
+    let handle = match Box::pin(ControlPlaneServer::start_with_shutdown(
+        *cfg,
+        shutdown_ctl.signal(),
+    ))
+    .await
+    {
         Ok(h) => h,
         Err(e) => {
             signal_task.abort();
@@ -217,21 +222,35 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
             } else if e.kind() == ErrorKind::Cancelled {
                 write_stderr(&format!("startup cancelled: {e}\n"));
             } else {
-                write_stderr(&format!("error: start single-node server: {e}\n"));
+                write_stderr(&format!("error: start server: {e}\n"));
             }
             return ExitCode::FAILURE;
         }
     };
-    let state = if handle.is_ready() {
-        "ready"
+    let state = if let Some(raft_addr) = handle.raft_addr() {
+        format!(
+            "ha-control-plane listening (raft={raft_addr}; /readyz 200 once quorum+bootstrap converge)"
+        )
+    } else if handle.is_ready() {
+        "ready".to_owned()
     } else {
-        "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)"
+        "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)".to_owned()
     };
     write_stdout(&format!(
-        "rustkube-server-single {state} in {}ms: api={} node={} kubeconfig={}\n",
+        "rustkube-server-single {state} in {}ms: api={} node={} agent={} kms={} kubeconfig={}\n",
         handle.boot_duration().as_millis(),
         handle.server_url(),
         handle.node_name(),
+        if handle.disable_agent() {
+            "disabled"
+        } else {
+            "enabled"
+        },
+        if handle.store().is_encrypted() {
+            "enabled"
+        } else {
+            "disabled"
+        },
         handle.kubeconfig_path().display(),
     ));
     let mut run_sig = shutdown_ctl.signal();
@@ -302,6 +321,44 @@ async fn run_ha_voter(cfg: Box<rustkube_server_single::HaVoterConfig>) -> ExitCo
     ExitCode::SUCCESS
 }
 
+/// `server ... --reseal-encryption-marker`: re-seal the durable cluster KMS
+/// canary under the current KMS write key, then exit WITHOUT serving
+/// (`rustkube_server_single::reseal`).
+async fn run_reseal(cfg: &rustkube_server_single::ServerConfig) -> ExitCode {
+    use rustkube_server_single::reseal::{ResealOutcome, reseal_encryption_marker_offline};
+
+    let ctl = ShutdownController::new();
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_ctl = ctl.clone();
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_signal(sigterm).await;
+        #[cfg(not(unix))]
+        wait_for_signal().await;
+        signal_ctl.shutdown();
+    });
+    let res = Box::pin(reseal_encryption_marker_offline(cfg, ctl.signal())).await;
+    signal_task.abort();
+    match res {
+        Ok(ResealOutcome::Resealed) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: RESEALED the cluster KMS canary under the current KMS write key; restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(ResealOutcome::Verified) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: VERIFIED the cluster KMS canary is sealed under the current KMS write key (nothing left to re-seal); restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: reseal-encryption-marker: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -352,6 +409,10 @@ fn main() -> ExitCode {
                 Err(code) => code,
             }
         }
+        Command::ResealEncryptionMarker(cfg) => match build_runtime(2) {
+            Ok(rt) => rt.block_on(run_reseal(&cfg)),
+            Err(code) => code,
+        },
         Command::RunHaVoter(cfg) => match build_runtime(2) {
             Ok(rt) => rt.block_on(run_ha_voter(cfg)),
             Err(code) => code,
@@ -360,10 +421,16 @@ fn main() -> ExitCode {
             out,
             voters,
             dns_suffix,
-        } => match rustkube_server_single::ha_voter::write_ha_pki(&out, &voters, &dns_suffix) {
+            extra_sans,
+        } => match rustkube_server_single::ha_voter::write_ha_pki_with_sans(
+            &out,
+            &voters,
+            &dns_suffix,
+            &extra_sans,
+        ) {
             Ok(()) => {
                 write_stdout(&format!(
-                    "rustkube-server-single ha-pki: wrote ca.der and {} peer identities to {}\n",
+                    "rustkube-server-single ha-pki: wrote cluster PKI, ca.der and {} peer identities to {}\n",
                     voters.len(),
                     out.display()
                 ));

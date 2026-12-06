@@ -27,6 +27,7 @@ use rk_client_api::{
 };
 use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
 use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
 use rk_wire::{Method, WireFormat};
 
 use crate::error::{ServerError, err_io};
@@ -668,18 +669,26 @@ impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     }
 }
 
-/// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<RaftStore>`.
+/// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<S>`.
 ///
 /// Records ONE complete [`AuditRecord`] and `rk-metrics` observation per
 /// Loopback call with the real HTTP status code (including admission `400`/`403`/
 /// `404`/`422`), actual latency, and separate authorization decision vs outcome.
-#[derive(Clone)]
-pub struct AuditingLoopback {
-    inner: LoopbackClient<RaftStore>,
+pub struct AuditingLoopback<S: KvStore = RaftStore> {
+    inner: LoopbackClient<S>,
     sink: Arc<AuditSink>,
 }
 
-impl core::fmt::Debug for AuditingLoopback {
+impl<S: KvStore> Clone for AuditingLoopback<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            sink: Arc::clone(&self.sink),
+        }
+    }
+}
+
+impl<S: KvStore> core::fmt::Debug for AuditingLoopback<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AuditingLoopback")
             .field("inner", &self.inner)
@@ -688,16 +697,16 @@ impl core::fmt::Debug for AuditingLoopback {
     }
 }
 
-impl AuditingLoopback {
+impl<S: KvStore> AuditingLoopback<S> {
     /// Creates an audited loopback client wrapping `inner` and reporting to `sink`.
     #[must_use]
-    pub fn new(inner: LoopbackClient<RaftStore>, sink: Arc<AuditSink>) -> Self {
+    pub fn new(inner: LoopbackClient<S>, sink: Arc<AuditSink>) -> Self {
         Self { inner, sink }
     }
 
     /// Underlying unwrapped [`LoopbackClient`].
     #[must_use]
-    pub fn inner(&self) -> &LoopbackClient<RaftStore> {
+    pub fn inner(&self) -> &LoopbackClient<S> {
         &self.inner
     }
 
@@ -982,7 +991,10 @@ fn scope_ns(scope: &NamespaceScope) -> &str {
     }
 }
 
-impl RkClient for AuditingLoopback {
+impl<S: KvStore + 'static> RkClient for AuditingLoopback<S>
+where
+    S::Watch: 'static,
+{
     type Watch = LoopbackWatch;
     type TypedWatch<T: ResourceObject> = MappedWatchStream<LoopbackWatch, T>;
 
