@@ -5,6 +5,7 @@ use core::fmt;
 use core::str::FromStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{ServerError, err_config};
@@ -301,6 +302,13 @@ pub struct ServerConfig {
     /// flag). Lets the kubelet stop a pod's processes through its cgroup
     /// when the node-owned runtime already died (offline teardown).
     pub rt_pod_cgroup_parent: Option<PathBuf>,
+    /// `--rt-cgroup-parent` of an EXTERNALLY supervised `rustkube-rt`
+    /// (`--runtime-socket` without `--spawn-runtime`): the `--cgroup-parent`
+    /// that runtime was started with, i.e. the directory holding its
+    /// `pod-<uid>` cgroups. Only read by the built-in `metrics.k8s.io`
+    /// ([`crate::node_metrics::usage_mode`]) to find container counters;
+    /// `None` means `rustkube-rt`'s default [`DEFAULT_RT_CGROUP_PARENT`].
+    pub external_rt_cgroup_parent: Option<PathBuf>,
     /// The PINNED fd of [`Self::rt_pod_cgroup_parent`] (a `dup` of the
     /// owned subtree's identity-verified root fd): offline teardown opens
     /// `pod-<uid>` relative to it, never through the pathname.
@@ -321,6 +329,17 @@ pub struct ServerConfig {
     /// carrying invalid credentials (bad bearer token or invalid client
     /// certificate) still fail closed with `401 Unauthorized`.
     pub anonymous_auth: bool,
+    /// Serve `apiregistration.k8s.io/v1` `APIService`s and proxy remote
+    /// group-versions to extension API servers (the aggregation layer,
+    /// default on like upstream `kube-apiserver`). A user `APIService` such
+    /// as metrics-server's `v1beta1.metrics.k8s.io` then takes its
+    /// group-version over from the built-in, and deleting it (or setting
+    /// `spec.service: null`) hands it back.
+    pub enable_aggregation: bool,
+    /// Service resolution of remote `APIService`s (`None`: upstream
+    /// endpoint resolution, [`rk_apiserver::EndpointResolver`]). Tests point
+    /// it at loopback extension servers, which endpoint resolution refuses.
+    pub aggregation_resolver: Option<Arc<dyn rk_apiserver::ServiceResolver>>,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -429,10 +448,13 @@ impl ServerConfig {
             insecure_registries: Vec::new(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
+            external_rt_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
             agent_join: None,
             anonymous_auth: true,
+            enable_aggregation: true,
+            aggregation_resolver: None,
         }
     }
 
@@ -595,6 +617,20 @@ impl ServerConfig {
                 "--spawn-runtime cannot be combined with --fake-runtime",
             ));
         }
+        if let Some(parent) = &self.external_rt_cgroup_parent {
+            if self.managed_runtime.is_some() || self.runtime == RuntimeMode::Fake {
+                return Err(err_config(
+                    "an external runtime's --rt-cgroup-parent needs --runtime-socket \
+                     (neither --spawn-runtime nor --fake-runtime)",
+                ));
+            }
+            if !is_clean_absolute(parent) {
+                return Err(err_config(format!(
+                    "--rt-cgroup-parent {} must be an absolute path without `..`",
+                    parent.display()
+                )));
+            }
+        }
         if self.cni.bin_dirs.is_empty() {
             return Err(err_config("at least one --cni-bin-dir is required"));
         }
@@ -622,6 +658,14 @@ impl ServerConfig {
         }
         Ok(())
     }
+}
+
+/// Whether `p` is absolute with only normal components (no `.` / `..`).
+fn is_clean_absolute(p: &std::path::Path) -> bool {
+    use std::path::Component;
+    p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
 /// Returns `Some(v4)` when `ip` is a valid non-special IPv4 endpoint address

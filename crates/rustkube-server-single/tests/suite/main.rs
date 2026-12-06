@@ -10553,3 +10553,509 @@ async fn metrics_api_serves_node_and_pod_metrics_over_https() {
     assert_eq!(code, 404);
     h2.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// metrics.k8s.io R2 (Astra R1 P1 #1 / #3): yielding to a user APIService,
+// native sidecars / init / ephemeral containers in PodMetrics
+// ---------------------------------------------------------------------------
+
+/// Standard base64 (RFC 4648, padded) for an `APIService` `caBundle`.
+fn base64_std(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(A[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn base64_std_matches_rfc4648_vectors() {
+    for (raw, enc) in [
+        ("", ""),
+        ("f", "Zg=="),
+        ("fo", "Zm8="),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg=="),
+        ("fooba", "Zm9vYmE="),
+        ("foobar", "Zm9vYmFy"),
+    ] {
+        assert_eq!(base64_std(raw.as_bytes()), enc);
+    }
+}
+
+/// A metrics-server stand-in: HTTPS with a certificate for
+/// `metrics-server.kube-system.svc` from its own CA, serving the
+/// group-version document, a `NodeMetricsList` of `remote-node` and OpenAPI;
+/// it records every proxied `X-Remote-User` with the path.
+struct MockMetricsServer {
+    addr: SocketAddr,
+    ca_pem: String,
+    seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+const MOCK_GV: &str = "/apis/metrics.k8s.io/v1beta1";
+
+fn mock_metrics_reply(path: &str) -> (u16, serde_json::Value) {
+    let res = |name: &str, kind: &str, namespaced: bool| {
+        serde_json::json!({"name": name, "singularName": "", "namespaced": namespaced,
+            "kind": kind, "verbs": ["get", "list"], "categories": ["remote"]})
+    };
+    match path {
+        MOCK_GV => (
+            200,
+            serde_json::json!({"kind": "APIResourceList", "apiVersion": "v1",
+                "groupVersion": "metrics.k8s.io/v1beta1",
+                "resources": [res("nodes", "NodeMetrics", false), res("pods", "PodMetrics", true)]}),
+        ),
+        "/apis/metrics.k8s.io/v1beta1/nodes" => (
+            200,
+            serde_json::json!({"kind": "NodeMetricsList", "apiVersion": "metrics.k8s.io/v1beta1",
+                "metadata": {},
+                "items": [{"metadata": {"name": "remote-node",
+                                        "creationTimestamp": "2026-12-06T00:00:00Z"},
+                           "timestamp": "2026-12-06T00:00:00Z", "window": "20s",
+                           "usage": {"cpu": "7m", "memory": "7Mi"}}]}),
+        ),
+        "/openapi/v2" => (
+            200,
+            serde_json::json!({"swagger": "2.0",
+                "info": {"title": "metrics-server", "version": "v0.7"},
+                "paths": {}, "definitions": {}}),
+        ),
+        "/openapi/v3" => (200, serde_json::json!({"paths": {}})),
+        _ => (
+            404,
+            serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                "reason": "NotFound", "code": 404}),
+        ),
+    }
+}
+
+impl MockMetricsServer {
+    async fn start() -> Self {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig {
+                common_name: "mock-metrics-server-ca".to_owned(),
+                organization: None,
+                ..rk_authn::CaBootstrapConfig::default()
+            },
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &rk_authn::LeafCertSpec::server(
+                    "metrics-server",
+                    vec!["metrics-server.kube-system.svc".to_owned()],
+                    Vec::new(),
+                ),
+                &rk_authn::SystemClock,
+            )
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc =
+                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let log = Arc::clone(&log);
+                            async move {
+                                let user = req
+                                    .headers()
+                                    .get("x-remote-user")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let path = req.uri().path().to_owned();
+                                log.lock().unwrap().push((user, path.clone()));
+                                let (code, body) = mock_metrics_reply(&path);
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(code)
+                                        .header("content-type", "application/json")
+                                        .body(http_body_util::Full::new(Bytes::from(
+                                            body.to_string(),
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _served = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            ca_pem: ca.cert_pem().to_owned(),
+            seen,
+            task,
+        }
+    }
+
+    fn saw(&self, user: &str, path: &str) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(u, p)| u == user && p == path)
+    }
+}
+
+impl Drop for MockMetricsServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The names of a `*List` document's items.
+fn item_names(v: &serde_json::Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i["metadata"]["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Astra R1 P1 #1: the SHIPPED server's aggregation layer lets a user
+/// `v1beta1.metrics.k8s.io` APIService (metrics-server) take the built-in
+/// metrics API over through the real HTTPS listener — requests proxied with
+/// the caller's identity, discovery from the extension — and deleting the
+/// APIService restores built-in serving. `--no-aggregation` removes
+/// `apiregistration.k8s.io`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
+    const APISERVICE: &str = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+    const NODES: &str = "/apis/metrics.k8s.io/v1beta1/nodes";
+    let ext = MockMetricsServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "agg-node".to_owned();
+    // Upstream endpoint resolution never dials loopback; the mock listens
+    // there, so the Service resolves statically (the Service must exist).
+    cfg.aggregation_resolver = Some(Arc::new(rk_apiserver::StaticResolver::new().with(
+        "kube-system",
+        "metrics-server",
+        rk_apiserver::Target {
+            host: "127.0.0.1".to_owned(),
+            port: ext.addr.port(),
+        },
+    )));
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let admin = handle
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let admin_key = admin.key_pem.to_string();
+    let admin = Some((admin.cert_pem.as_str(), admin_key.as_str()));
+    let get = |path: &'static str| {
+        let ca_pem = ca_pem.clone();
+        async move {
+            let (code, body) = raw_https_get(addr, path, &ca_pem, admin).await;
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let wait = |what: &'static str, path: &'static str, want: &'static str| {
+        let get = &get;
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let (code, v) = get(path).await;
+                if code == 200 && item_names(&v) == [want] {
+                    return v;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: GET {path} never listed {want}: {code} {v}"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+
+    // The aggregation layer is served, and the built-in metrics API is its
+    // local, automanaged `onstart` APIService.
+    let (code, apis) = get("/apis").await;
+    assert_eq!(code, 200);
+    assert!(
+        apis["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "apiregistration.k8s.io"),
+        "{apis}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let local = loop {
+        let (code, a) = get(APISERVICE).await;
+        let available = a["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Local");
+        if code == 200 && available {
+            break a;
+        }
+        assert!(Instant::now() < deadline, "no local APIService: {code} {a}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        local["metadata"]["labels"]["kube-aggregator.kubernetes.io/automanaged"],
+        "onstart"
+    );
+    assert!(
+        local["spec"]
+            .get("service")
+            .is_none_or(serde_json::Value::is_null)
+    );
+    wait("built-in", NODES, "agg-node").await;
+
+    // metrics-server's Service + APIService take the group-version over.
+    let svc = serde_json::json!({"apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "metrics-server", "namespace": "kube-system"},
+        "spec": {"ports": [{"name": "https", "port": 443, "targetPort": 4443}]}});
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/kube-system/services",
+        &ca_pem,
+        admin,
+        &svc.to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let mut a = local.clone();
+    a["metadata"]["labels"]["k8s-app"] = serde_json::json!("metrics-server");
+    a["spec"]["service"] =
+        serde_json::json!({"namespace": "kube-system", "name": "metrics-server", "port": 443});
+    a["spec"]["caBundle"] = serde_json::json!(base64_std(ext.ca_pem.as_bytes()));
+    let (code, body) = raw_https_http1_write(
+        addr,
+        "PUT",
+        APISERVICE,
+        "application/json",
+        &ca_pem,
+        admin,
+        &a.to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    wait("takeover", NODES, "remote-node").await;
+    assert!(
+        ext.saw("metrics-admin", NODES),
+        "proxied as the caller: {:?}",
+        ext.seen.lock().unwrap()
+    );
+    let (code, rl) = get(MOCK_GV).await;
+    assert_eq!(code, 200, "{rl}");
+    assert_eq!(
+        rl["resources"][0]["categories"],
+        serde_json::json!(["remote"])
+    );
+    let (_, a) = get(APISERVICE).await;
+    assert!(
+        a["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Passed"),
+        "{a}"
+    );
+
+    // Deleting the APIService hands the group-version back to the built-in.
+    let (code, body) = raw_https_request(addr, "DELETE", APISERVICE, &ca_pem, admin, &[])
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    wait("restored", NODES, "agg-node").await;
+    let (code, rl) = get(MOCK_GV).await;
+    assert_eq!(code, 200, "{rl}");
+    assert!(
+        rl["resources"].as_array().unwrap().iter().all(|r| r
+            .get("categories")
+            .is_none_or(|c| c != &serde_json::json!(["remote"]))),
+        "{rl}"
+    );
+    handle.shutdown().await.unwrap();
+
+    // `--no-aggregation`: no apiregistration.k8s.io, metrics still built in.
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = ServerConfig::for_tests(dir2.path());
+    cfg2.storage = StorageMode::Ephemeral;
+    cfg2.enable_aggregation = false;
+    let h2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let ca2 = h2.pki().ca_cert_pem().to_owned();
+    let a2 = h2
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let a2_key = a2.key_pem.to_string();
+    let (code, body) = raw_https_get(
+        h2.local_addr(),
+        "/apis",
+        &ca2,
+        Some((&a2.cert_pem, &a2_key)),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(!body.contains("apiregistration.k8s.io"), "{body}");
+    assert!(body.contains("metrics.k8s.io"), "{body}");
+    h2.shutdown().await.unwrap();
+}
+
+/// Astra R1 P1 #3: `PodMetrics` (through the local node source and the
+/// metrics engine) list native sidecars, a pod running only its init
+/// container and ephemeral containers, and the pod totals include them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_metrics_include_native_sidecars_and_running_init_containers() {
+    use rk_api_core::{ContainerState, ContainerStateRunning, ContainerStatus};
+    use rustkube_server_single::node_metrics::{LocalNodeSource, PodLister, UsageMode};
+
+    fn ctr(name: &str, cpu: &str, mem: &str, sidecar: bool) -> Container {
+        let mut req = BTreeMap::new();
+        req.insert("cpu".to_owned(), Quantity::parse(cpu).unwrap());
+        req.insert("memory".to_owned(), Quantity::parse(mem).unwrap());
+        let mut c = Container {
+            name: name.to_owned(),
+            ..Container::default()
+        };
+        c.resources.requests = Some(req);
+        if sidecar {
+            c.restart_policy = Some("Always".to_owned());
+        }
+        c
+    }
+    fn running(name: &str, id: &str) -> ContainerStatus {
+        ContainerStatus {
+            name: name.to_owned(),
+            container_id: format!("rustkube://{id}"),
+            state: ContainerState {
+                running: Some(Box::new(ContainerStateRunning {
+                    started_at: rk_api_meta::Time::from_unix_seconds(1_000),
+                })),
+                ..ContainerState::default()
+            },
+            ..ContainerStatus::default()
+        }
+    }
+    let mut web = Pod::default();
+    web.metadata.namespace = "ns".to_owned();
+    web.metadata.name = "web".to_owned();
+    web.metadata.uid = "uid-web".to_owned();
+    web.spec.node_name = "n1".to_owned();
+    web.status.phase = "Running".to_owned();
+    web.spec.containers = Some(vec![ctr("app", "200m", "64Mi", false)]);
+    web.spec.init_containers = vec![ctr("log-shipper", "30m", "16Mi", true)];
+    web.status.container_statuses = vec![running("app", "k1-0")];
+    web.status.init_container_statuses = vec![running("log-shipper", "k2-0")];
+    web.status.ephemeral_container_statuses = vec![running("debugger", "k3-0")];
+    let mut seed = Pod::default();
+    seed.metadata.namespace = "ns".to_owned();
+    seed.metadata.name = "seed".to_owned();
+    seed.metadata.uid = "uid-seed".to_owned();
+    seed.spec.node_name = "n1".to_owned();
+    seed.status.phase = "Pending".to_owned();
+    seed.spec.containers = Some(vec![ctr("app", "500m", "256Mi", false)]);
+    seed.spec.init_containers = vec![ctr("wait", "40m", "8Mi", false)];
+    seed.status.init_container_statuses = vec![running("wait", "k4-0")];
+    let pods = vec![web, seed];
+    let lister: PodLister = Arc::new(
+        move || -> rk_metrics_api::BoxFuture<'static, Option<Vec<Pod>>> {
+            let pods = pods.clone();
+            Box::pin(async move { Some(pods) })
+        },
+    );
+    // A cgroup v2 root fixture for the node series.
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+    std::fs::write(root.path().join("memory.current"), "1073741824\n").unwrap();
+    std::fs::write(
+        root.path().join("memory.stat"),
+        "anon 1\nfile 0\ninactive_file 0\n",
+    )
+    .unwrap();
+    let source = LocalNodeSource::new("n1", root.path().to_path_buf(), UsageMode::Fake, lister);
+    let api = rk_metrics_api::MetricsApi::new(rk_metrics_api::MetricsConfig::default())
+        .with_source(Arc::new(source));
+    api.scrape_now().await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    api.scrape_now().await;
+
+    let web = api.pod("ns", "web").expect("web has PodMetrics");
+    let names: Vec<_> = web.containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["app", "debugger", "log-shipper"]);
+    let mem = |p: &rk_metrics_api::PodUsage, n: &str| {
+        p.containers
+            .iter()
+            .find(|c| c.name == n)
+            .map(|c| c.usage.memory_bytes)
+    };
+    assert_eq!(mem(&web, "log-shipper"), Some(16 << 20));
+    // Ephemeral containers have no requests: the fake runtime's default.
+    assert_eq!(
+        mem(&web, "debugger"),
+        Some(rustkube_server_single::node_metrics::FAKE_DEFAULT_MEMORY_BYTES)
+    );
+    let (cpu, total_mem) = web.totals();
+    assert_eq!(
+        total_mem,
+        (64 << 20) + (16 << 20) + rustkube_server_single::node_metrics::FAKE_DEFAULT_MEMORY_BYTES
+    );
+    let want_m = 200 + 30 + rustkube_server_single::node_metrics::FAKE_DEFAULT_CPU_MILLI;
+    assert!(
+        cpu.abs_diff(want_m * 1_000_000) <= 1_000_000,
+        "pod CPU {cpu}n vs {want_m}m"
+    );
+
+    let seed = api
+        .pod("ns", "seed")
+        .expect("an init-only pod has PodMetrics");
+    let names: Vec<_> = seed.containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["wait"]);
+    assert_eq!(seed.totals().1, 8 << 20);
+}

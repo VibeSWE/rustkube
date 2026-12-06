@@ -42,6 +42,8 @@ Options:
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (kubectl top)
+  --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
+                               extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
@@ -50,8 +52,11 @@ Options:
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
                                every container, on shutdown)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
-  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); the server
-                               creates and owns <PATH>/rk-managed-<pid>-<nonce> for its pods
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
+                               --spawn-runtime the server creates and owns
+                               <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
+                               --runtime-socket runtime, that runtime's --cgroup-parent (read
+                               by the built-in metrics.k8s.io for container usage)
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
@@ -82,6 +87,9 @@ struct ParseState {
     single_node: bool,
     fake_runtime: bool,
     runtime_socket: PathBuf,
+    /// `--rt-cgroup-parent` (the managed subtree's parent with
+    /// `--spawn-runtime`, else an external runtime's `--cgroup-parent`).
+    rt_cgroup_parent: Option<PathBuf>,
     cni_bin_dirs: Vec<PathBuf>,
     kubelet_cert_ttl: Option<std::time::Duration>,
 }
@@ -127,7 +135,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--runtime-socket" => state.runtime_socket = PathBuf::from(value),
         "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
-        "--rt-cgroup-parent" => managed(state).cgroup_parent = PathBuf::from(value),
+        "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
         "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value),
@@ -221,6 +229,7 @@ where
         single_node: false,
         fake_runtime: false,
         runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
+        rt_cgroup_parent: None,
         cni_bin_dirs: Vec::new(),
         kubelet_cert_ttl: None,
     };
@@ -251,6 +260,7 @@ where
             "--no-controllers" => state.cfg.enable_controllers = !switch()?,
             "--no-proxy" => state.cfg.enable_proxy = !switch()?,
             "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
+            "--no-aggregation" => state.cfg.enable_aggregation = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {
@@ -299,12 +309,25 @@ where
         state.cfg.cni.bin_dirs = core::mem::take(&mut state.cni_bin_dirs);
     }
     if state.cfg.managed_runtime.is_some() && !spawn_runtime {
-        return Err(err_config(
-            "--runtime-bin-dir / --rt-cgroup-parent require --spawn-runtime",
-        ));
+        return Err(err_config("--runtime-bin-dir requires --spawn-runtime"));
     }
     if spawn_runtime {
-        let _managed = managed(&mut state);
+        let parent = state.rt_cgroup_parent.take();
+        let rt = managed(&mut state);
+        if let Some(parent) = parent {
+            rt.cgroup_parent = parent;
+        }
+    } else if let Some(parent) = state.rt_cgroup_parent.take() {
+        // An external `rustkube-rt` (`--runtime-socket`) started with its own
+        // `--cgroup-parent`: the built-in metrics API reads its pod cgroups
+        // there (validated below: not with --fake-runtime).
+        if state.fake_runtime {
+            return Err(err_config(
+                "--rt-cgroup-parent requires --spawn-runtime or an external --runtime-socket \
+                 runtime (not --fake-runtime)",
+            ));
+        }
+        state.cfg.external_rt_cgroup_parent = Some(parent);
     }
     if let Some(ttl) = state.kubelet_cert_ttl {
         let Some(join) = state.cfg.agent_join.as_mut() else {
@@ -597,6 +620,15 @@ mod tests {
             parse_args([
                 "server",
                 "--single-node",
+                "--fake-runtime",
+                "--rt-cgroup-parent=/sys/fs/cgroup/rk"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "server",
+                "--single-node",
                 "--spawn-runtime",
                 "--fake-runtime"
             ])
@@ -605,6 +637,70 @@ mod tests {
         assert!(
             parse_args(["server", "--single-node", "--insecure-registry", "http://x"]).is_err()
         );
+    }
+
+    /// Astra R1 P1 #4: an EXTERNAL runtime (`--runtime-socket`, no
+    /// `--spawn-runtime`) started with a custom `--cgroup-parent` is
+    /// described by `--rt-cgroup-parent`; it is never a managed runtime.
+    #[test]
+    fn rt_cgroup_parent_describes_an_external_runtime() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--runtime-socket=/run/ext/rt.sock",
+            "--rt-cgroup-parent",
+            "/sys/fs/cgroup/custom/rt",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert_eq!(
+            cfg.runtime,
+            RuntimeMode::Rt {
+                socket: PathBuf::from("/run/ext/rt.sock")
+            }
+        );
+        assert_eq!(
+            cfg.external_rt_cgroup_parent,
+            Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
+        );
+        // With --spawn-runtime it is the managed subtree's parent instead.
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--spawn-runtime",
+            "--rt-cgroup-parent=/sys/fs/cgroup/custom/rt",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.external_rt_cgroup_parent, None);
+        assert_eq!(
+            cfg.managed_runtime.map(|m| m.cgroup_parent),
+            Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
+        );
+        // Relative or `..` paths are refused.
+        for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "/sys/fs/cgroup/./rt"] {
+            let err =
+                parse_args(["server", "--single-node", "--rt-cgroup-parent", bad]).unwrap_err();
+            assert!(err.message().contains("--rt-cgroup-parent"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_aggregation_switch() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.enable_aggregation,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        assert!(parse(&[]), "aggregation is on by default");
+        assert!(!parse(&["--no-aggregation"]));
+        assert!(parse(&["--no-aggregation", "--no-aggregation=false"]));
     }
 
     #[test]

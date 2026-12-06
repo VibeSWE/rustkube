@@ -76,8 +76,8 @@ pub mod webhook;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{
-    AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders, ResolveContext,
-    ServiceResolver, StaticResolver, Target, Unavailable,
+    AggregatedRoute, AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders,
+    ResolveContext, ServiceResolver, StaticResolver, Target, Unavailable,
 };
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,

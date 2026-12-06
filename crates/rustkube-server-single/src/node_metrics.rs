@@ -21,7 +21,12 @@
 //!   resolved exactly like `rustkube-rt` lays it out
 //!   ([`rustkube_rt::ids::resolve_existing_leaf`], pre-R2 leaves included),
 //!   the pod total from `pod-<uid>` itself. The runtime id is the status
-//!   `containerID` without its `rustkube://` scheme.
+//!   `containerID` without its `rustkube://` scheme. The parent is the
+//!   managed runtime's owned subtree (`--spawn-runtime`), an external
+//!   runtime's `--rt-cgroup-parent`, else `rustkube-rt`'s default
+//!   ([`usage_mode`]). Init containers that are running (native sidecars,
+//!   an init container a pod still waits on) and ephemeral containers are
+//!   metered like regular ones.
 //! * **Pods, `--fake-runtime`** ([`UsageMode::Fake`]): there are no
 //!   containers, so each running container reports a constant synthetic
 //!   usage equal to its requests (`cpu` request as the CPU rate, `memory`
@@ -46,6 +51,8 @@ use rk_metrics_api::{
 };
 use rk_raft_store::RaftStore;
 use rustkube_rt::ids::{ContainerId, PodUid, pod_cgroup, resolve_existing_leaf};
+
+use crate::config::{DEFAULT_RT_CGROUP_PARENT, RuntimeMode, ServerConfig};
 
 /// The cgroup v2 mount every Linux host exposes.
 pub const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
@@ -73,6 +80,27 @@ pub enum UsageMode {
     Fake,
 }
 
+/// Where the local node's container usage comes from:
+/// * `--fake-runtime`: [`UsageMode::Fake`];
+/// * `--spawn-runtime`: the managed runtime's owned subtree
+///   ([`ServerConfig::rt_pod_cgroup_parent`], set once it exists);
+/// * an external `--runtime-socket` runtime: its `--cgroup-parent` as given
+///   by `--rt-cgroup-parent` ([`ServerConfig::external_rt_cgroup_parent`]),
+///   else `rustkube-rt`'s default [`DEFAULT_RT_CGROUP_PARENT`].
+#[must_use]
+pub fn usage_mode(config: &ServerConfig) -> UsageMode {
+    match &config.runtime {
+        RuntimeMode::Fake => UsageMode::Fake,
+        RuntimeMode::Rt { .. } => UsageMode::Cgroup {
+            pod_parent: config
+                .rt_pod_cgroup_parent
+                .clone()
+                .or_else(|| config.external_rt_cgroup_parent.clone())
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_RT_CGROUP_PARENT)),
+        },
+    }
+}
+
 /// One running container of a local pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalContainer {
@@ -97,7 +125,11 @@ pub struct LocalPod {
     pub name: String,
     /// `metadata.uid` (the runtime's `pod-<uid>` cgroup).
     pub uid: String,
-    /// Running containers (regular containers only, like metrics-server).
+    /// Running containers: regular (`status.containerStatuses`), init
+    /// (`status.initContainerStatuses`: native sidecars and init containers
+    /// still running) and ephemeral (`status.ephemeralContainerStatuses`),
+    /// exactly the containers with a live cgroup the kubelet's
+    /// `/metrics/resource` reports; the pod total sums all of them.
     pub containers: Vec<LocalContainer>,
 }
 
@@ -131,6 +163,31 @@ fn running_container(spec: Option<&Container>, cs: &ContainerStatus) -> Option<L
     })
 }
 
+/// Every running container of `p`: regular containers, then init
+/// containers (native sidecars — `restartPolicy: Always` init containers —
+/// and an init container that is still running), then ephemeral
+/// containers. Requests come from the matching spec entry (ephemeral
+/// containers have none).
+fn running_containers(p: &Pod) -> Vec<LocalContainer> {
+    fn spec_of<'a>(specs: &'a [Container], name: &str) -> Option<&'a Container> {
+        specs.iter().find(|c| c.name == name)
+    }
+    let regular = p.spec.containers.as_deref().unwrap_or_default();
+    let init = p.spec.init_containers.as_slice();
+    let s = &p.status;
+    s.container_statuses
+        .iter()
+        .map(|cs| (spec_of(regular, &cs.name), cs))
+        .chain(
+            s.init_container_statuses
+                .iter()
+                .map(|cs| (spec_of(init, &cs.name), cs)),
+        )
+        .chain(s.ephemeral_container_statuses.iter().map(|cs| (None, cs)))
+        .filter_map(|(spec, cs)| running_container(spec, cs))
+        .collect()
+}
+
 /// The pods of `node` with running containers (terminated / deleted pods
 /// and pods of other nodes excluded), in input order.
 #[must_use]
@@ -139,13 +196,7 @@ pub fn local_pods(pods: &[Pod], node: &str) -> Vec<LocalPod> {
         .filter(|p| p.spec.node_name == node)
         .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
         .filter_map(|p| {
-            let specs = p.spec.containers.as_deref().unwrap_or_default();
-            let containers: Vec<LocalContainer> = p
-                .status
-                .container_statuses
-                .iter()
-                .filter_map(|cs| running_container(specs.iter().find(|c| c.name == cs.name), cs))
-                .collect();
+            let containers = running_containers(p);
             (!containers.is_empty()).then(|| LocalPod {
                 namespace: p.metadata.namespace.clone(),
                 name: p.metadata.name.clone(),
@@ -504,6 +555,62 @@ mod tests {
         );
     }
 
+    /// Astra R1 P1 #3: running init containers (native sidecars and an init
+    /// container a pod is still waiting on) and running ephemeral containers
+    /// are metered like regular ones; terminated init containers are not.
+    #[test]
+    fn local_pods_include_running_init_sidecar_and_ephemeral_containers() {
+        let mut web = pod("ns", "web", "uid-w", "n1", "Running");
+        web.spec.containers = Some(vec![container("app", Some("250m"), Some("64Mi"))]);
+        let mut sidecar = container("log-shipper", Some("50m"), Some("16Mi"));
+        sidecar.restart_policy = Some("Always".to_owned());
+        web.spec.init_containers = vec![container("migrate", Some("1"), Some("1Gi")), sidecar];
+        web.status.init_container_statuses = vec![
+            status("migrate", "rustkube://k0-0", 90, false),
+            status("log-shipper", "rustkube://k1-0", 95, true),
+        ];
+        web.status.container_statuses = vec![status("app", "rustkube://k2-0", 100, true)];
+        web.status.ephemeral_container_statuses =
+            vec![status("debugger", "rustkube://k3-0", 110, true)];
+
+        let mut init_only = pod("ns", "seed", "uid-s", "n1", "Pending");
+        init_only.spec.containers = Some(vec![container("app", Some("100m"), None)]);
+        init_only.spec.init_containers = vec![container("wait", Some("20m"), Some("8Mi"))];
+        init_only.status.init_container_statuses =
+            vec![status("wait", "rustkube://k4-0", 120, true)];
+        init_only.status.container_statuses = vec![status("app", "", 0, false)];
+
+        let got = local_pods(&[web, init_only], "n1");
+        let c = |name: &str, id: &str, started: i64, cpu: u64, mem: u64| LocalContainer {
+            name: name.into(),
+            runtime_id: id.into(),
+            started_unix_s: started,
+            request_cpu_milli: cpu,
+            request_memory_bytes: mem,
+        };
+        assert_eq!(
+            got,
+            vec![
+                LocalPod {
+                    namespace: "ns".into(),
+                    name: "web".into(),
+                    uid: "uid-w".into(),
+                    containers: vec![
+                        c("app", "k2-0", 100, 250, 64 << 20),
+                        c("log-shipper", "k1-0", 95, 50, 16 << 20),
+                        c("debugger", "k3-0", 110, 0, 0),
+                    ],
+                },
+                LocalPod {
+                    namespace: "ns".into(),
+                    name: "seed".into(),
+                    uid: "uid-s".into(),
+                    containers: vec![c("wait", "k4-0", 120, 20, 8 << 20)],
+                },
+            ]
+        );
+    }
+
     #[test]
     fn proc_stat_busy_ticks() {
         let s = "cpu  100 20 30 5000 40 5 6 7 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\n";
@@ -613,6 +720,81 @@ mod tests {
                 PathBuf::from("rustkube/rk-managed-1-ab/pod-u1/k2-0"),
             ]
         );
+    }
+
+    /// Astra R1 P1 #4: an external runtime's `--rt-cgroup-parent` is where
+    /// container counters are read (never the default parent); the managed
+    /// subtree wins with `--spawn-runtime`; the fake runtime stays fake.
+    #[test]
+    fn usage_mode_follows_the_runtime_cgroup_parent() {
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        let parent = |cfg: &ServerConfig| match usage_mode(cfg) {
+            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Fake => None,
+        };
+        assert_eq!(parent(&cfg), Some(PathBuf::from(DEFAULT_RT_CGROUP_PARENT)));
+        cfg.external_rt_cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/ext/rt"));
+        assert_eq!(parent(&cfg), Some(PathBuf::from("/sys/fs/cgroup/ext/rt")));
+        cfg.rt_pod_cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/rustkube/rk-managed-1-a"));
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from("/sys/fs/cgroup/rustkube/rk-managed-1-a"))
+        );
+        cfg.runtime = RuntimeMode::Fake;
+        assert_eq!(usage_mode(&cfg), UsageMode::Fake);
+    }
+
+    /// A pod under an external runtime's custom parent is read from there,
+    /// sidecar included; the same pod is invisible under the default parent.
+    #[test]
+    fn custom_external_parent_resolves_container_counters() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let custom = root.join("custom/rt");
+        for (dir, usec, mem) in [
+            (root.clone(), 5_000_000u64, 4u64 << 30),
+            (custom.join("pod-u9"), 3_000_000, 90 << 20),
+            (custom.join("pod-u9/ctr-k1-0"), 2_000_000, 70 << 20),
+            (custom.join("pod-u9/ctr-k2-0"), 1_000_000, 20 << 20),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpu.stat"), format!("usage_usec {usec}\n")).unwrap();
+            std::fs::write(dir.join("memory.current"), format!("{mem}\n")).unwrap();
+            std::fs::write(dir.join("memory.stat"), "anon 1\nfile 0\ninactive_file 0\n").unwrap();
+        }
+        let pods = [local(
+            "ns",
+            "ext",
+            "u9",
+            &[("app", "k1-0", 0, 0), ("log-shipper", "k2-0", 0, 0)],
+        )];
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        cfg.external_rt_cgroup_parent = Some(custom.clone());
+        let text = render_exposition(&root, &usage_mode(&cfg), &pods);
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        let got: BTreeMap<_, _> = s
+            .containers
+            .iter()
+            .map(|(k, c)| (k.container.clone(), (c.usage.cpu_ns, c.usage.memory_bytes)))
+            .collect();
+        assert_eq!(
+            got,
+            BTreeMap::from([
+                ("app".to_owned(), (Some(2 * NS), Some(70 << 20))),
+                ("log-shipper".to_owned(), (Some(NS), Some(20 << 20))),
+            ]),
+            "{text}"
+        );
+        // The default parent does not hold this runtime's pods.
+        let text = render_exposition(
+            &root,
+            &UsageMode::Cgroup {
+                pod_parent: root.join("rustkube"),
+            },
+            &pods,
+        );
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(s.containers.is_empty(), "{text}");
     }
 
     /// End to end over a fixture cgroup tree: node, pod and container

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests of the pure helpers of `test_release_server.py` (no server, no
-kubectl). They use `unittest` assertions only, so they pass identically under
-`python3`, `python3 -O` and `python3 -OO`:
+"""Unit tests of `test_release_server.py` and `run.sh` that need no server,
+no kubectl and no root: the pure helpers, `run.sh`'s stage validation
+(`RK_TOP_STAGES=releas` must fail, not select nothing) and subprocess tests
+of the release server's signal-safe lifecycle (SIGTERM during spawn, during
+the run and during shutdown leave zero surviving children). They use
+`unittest` assertions only, so they pass identically under `python3`,
+`python3 -O` and `python3 -OO`:
 
     python3 -m unittest -v tools/kubectl-top/test_release_unit.py
 """
@@ -10,16 +14,29 @@ from __future__ import annotations
 
 import contextlib
 import io
-import re
+import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import test_release_server as rs  # noqa: E402
 
-NODE_METRICS_RS = rs.REPO_ROOT / "crates" / "rustkube-server-single" / "src" / "node_metrics.rs"
+RUN_SH = HERE / "run.sh"
+
+
+def py_flags() -> list[str]:
+    """This interpreter's `-O` / `-OO` / `-B` for child Pythons."""
+    flags = ["-" + "O" * sys.flags.optimize] if sys.flags.optimize else []
+    if sys.flags.dont_write_bytecode:
+        flags.append("-B")
+    return flags
 
 
 class Quantities(unittest.TestCase):
@@ -40,73 +57,146 @@ class Quantities(unittest.TestCase):
             with self.assertRaises(rs.CheckFailed, msg=bad):
                 rs.parse_quantity_nano(bad)
 
-    def test_milli_rounds_up_and_defaults(self) -> None:
-        self.assertEqual(rs.milli("250m", 7), 250)
-        self.assertEqual(rs.milli("1500000n", 7), 2)
-        self.assertEqual(rs.milli(None, 7), 7)
-        self.assertEqual(rs.bytes_of("16Mi", 0), 16 * rs.MI)
-        self.assertEqual(rs.bytes_of(None, 5), 5)
-        with self.assertRaises(rs.CheckFailed):
-            rs.bytes_of("1m", 0)
-
-    def test_container_usage_defaults(self) -> None:
-        self.assertEqual(rs.container_usage(None, None), (rs.FAKE_DEFAULT_CPU_M, rs.FAKE_DEFAULT_MEMORY))
-        self.assertEqual(rs.container_usage("0", "0"), (rs.FAKE_DEFAULT_CPU_M, rs.FAKE_DEFAULT_MEMORY))
-        self.assertEqual(rs.container_usage("500m", "32Mi"), (500, 32 * rs.MI))
-
-    def test_fake_defaults_match_the_server(self) -> None:
-        src = NODE_METRICS_RS.read_text()
-        cpu = re.search(r"pub const FAKE_DEFAULT_CPU_MILLI: u64 = (\d+);", src)
-        mem = re.search(r"pub const FAKE_DEFAULT_MEMORY_BYTES: u64 = 1 << (\d+);", src)
-        self.assertIsNotNone(cpu)
-        self.assertIsNotNone(mem)
-        self.assertEqual(int(cpu.group(1)), rs.FAKE_DEFAULT_CPU_M)
-        self.assertEqual(1 << int(mem.group(1)), rs.FAKE_DEFAULT_MEMORY)
-
-
-class Expectations(unittest.TestCase):
-    def test_pod_usage_sums_containers(self) -> None:
-        self.assertEqual(rs.pod_usage((rs.NS_A, "web-0")), (260, 80 * rs.MI))
-        self.assertEqual(rs.pod_usage((rs.NS_B, "batch-0")), (1, 1 * rs.MI))
-
     def test_cells(self) -> None:
-        self.assertEqual(rs.cpu_cell(5), "5m")
-        self.assertEqual(rs.mem_cell(80 * rs.MI), "80Mi")
-        self.assertEqual(rs.mem_cell(80 * rs.MI + rs.MI - 1), "80Mi")
+        self.assertEqual(rs.cpu_cell_milli("250m"), 250)
+        self.assertEqual(rs.cpu_cell_milli("2"), 2000)
+        self.assertEqual(rs.mem_cell_bytes("40Mi"), 40 * rs.MI)
+        self.assertEqual(rs.mem_cell_bytes("1Gi"), 1024 * rs.MI)
+        for bad in ("", "1.5", "m", "-3m"):
+            with self.assertRaises(rs.CheckFailed, msg=bad):
+                rs.cpu_cell_milli(bad)
+        for bad in ("12", "12M", "Mi"):
+            with self.assertRaises(rs.CheckFailed, msg=bad):
+                rs.mem_cell_bytes(bad)
 
-    def test_sort_orders_differ(self) -> None:
-        keys = rs.pods_where(rs.NS_A)
-        by_name = rs.sort_pods(keys, None)
-        by_cpu = rs.sort_pods(keys, "cpu")
-        by_mem = rs.sort_pods(keys, "memory")
-        self.assertEqual([k[1] for k in by_name], ["db-0", "web-0", "web-1"])
-        self.assertEqual([k[1] for k in by_cpu], ["web-1", "db-0", "web-0"])
-        self.assertEqual([k[1] for k in by_mem], ["web-1", "web-0", "db-0"])
-        self.assertNotEqual(by_cpu, by_mem)
-        self.assertNotEqual(by_cpu, by_name)
-        self.assertNotEqual(by_mem, by_name)
+    def test_close_enough(self) -> None:
+        self.assertTrue(rs.close_enough(250, 240, 0.35, 30))
+        self.assertTrue(rs.close_enough(0, 20, 0.35, 30))  # absolute floor
+        self.assertTrue(rs.close_enough(130, 100, 0.35, 0))  # relative to the larger value
+        self.assertFalse(rs.close_enough(250, 100, 0.35, 30))
+        self.assertFalse(rs.close_enough(0, 100, 0.35, 30))
+
+    def test_sorted_desc(self) -> None:
+        self.assertTrue(rs.sorted_desc([3, 3, 1]))
+        self.assertTrue(rs.sorted_desc([]))
+        self.assertFalse(rs.sorted_desc([1, 2]))
+
+
+class Cgroups(unittest.TestCase):
+    def test_working_set_of_a_leaf_and_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "memory.current").write_text("1000\n")
+            (d / "memory.stat").write_text("anon 10\nfile 20\ninactive_file 300\n")
+            self.assertEqual(rs.cgroup_working_set(d), 700)
+            (d / "memory.current").unlink()  # the root: no memory.current
+            (d / "memory.stat").write_text("anon 500\nfile 300\ninactive_file 100\n")
+            self.assertEqual(rs.cgroup_working_set(d), 700)
+            (d / "memory.stat").write_text("anon 5\nfile 0\ninactive_file 100\n")
+            self.assertEqual(rs.cgroup_working_set(d), 0)
+
+    def test_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(rs.cgroup_working_set(Path(td)))
+            self.assertIsNone(rs.cgroup_cpu_usec(Path(td)))
+
+    def test_cpu_usec_and_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "cpu.stat").write_text("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n")
+            self.assertEqual(rs.cgroup_cpu_usec(d), 123456)
+            (d / "cpu.stat").write_text("user_usec 1\n")
+            self.assertIsNone(rs.cgroup_cpu_usec(d))
+        self.assertEqual(rs.rate_milli(0, 10.0, 2_000_000, 18.0), 250)
+        with self.assertRaises(rs.CheckFailed):
+            rs.rate_milli(0, 5.0, 1, 5.0)
+
+    def test_proc_stat_busy(self) -> None:
+        stat = "cpu  100 5 50 1000 30 2 3 7 0 0\ncpu0 1 1 1 1 1 1 1 1 0 0\n"
+        self.assertEqual(rs.proc_stat_busy_usec(stat), (100 + 5 + 50 + 2 + 3 + 7) * 10_000)
+        self.assertIsNone(rs.proc_stat_busy_usec("intr 1\n"))
+        self.assertIsNone(rs.proc_stat_busy_usec("cpu  1 2 3\n"))
+
+    def test_proc_cgroup_path(self) -> None:
+        self.assertEqual(rs.proc_cgroup_path("0::/rk/pod-u1/ctr-c1-0\n"), "/rk/pod-u1/ctr-c1-0")
+        self.assertEqual(rs.proc_cgroup_path("0::/\n"), "/")
+        self.assertIsNone(rs.proc_cgroup_path("1:name=systemd:/x\n"))
+
+    def test_marker_pids_and_cgroup(self) -> None:
+        marker = rs.marker_of(rs.NS_A, "burn-0", "burner")
+        self.assertEqual(marker, "rk-top.top-a.burn-0.burner")
+        with tempfile.TemporaryDirectory() as td:
+            proc, root = Path(td) / "proc", Path(td) / "cg"
+
+            def task(pid: int, argv: list[str], cg: str) -> None:
+                d = proc / str(pid)
+                d.mkdir(parents=True)
+                (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+                (d / "cgroup").write_text(f"0::{cg}\n")
+
+            script = rs.container_script(rs.Ctr("burner", 40, busy=True))
+            task(10, ["/bin/busybox", "sh", "-c", script, marker], "/rk/pod-a/ctr-b-0")
+            task(11, ["/bin/busybox", "sh", "-c", script, marker], "/rk/pod-a/ctr-b-0")  # $(...) subshell
+            task(12, ["/bin/busybox", "sh", "-c", script, marker + "x"], "/rk/pod-b/ctr-c-0")
+            task(13, ["/bin/busybox", "yes"], "/rk/pod-a/ctr-b-0")
+            task(14, ["/usr/bin/grep", "sh", "-c", script, marker], "/elsewhere")
+            (proc / "self").mkdir()
+            self.assertEqual(rs.marker_pids(marker, proc), [10, 11])
+            self.assertEqual(rs.marker_cgroup(marker, proc, root), root / "rk" / "pod-a" / "ctr-b-0")
+            with self.assertRaises(rs.CheckFailed):
+                rs.marker_cgroup("rk-top.absent", proc, root)
+            task(15, ["/bin/busybox", "sh", "-c", script, marker], "/rk/pod-z/ctr-b-1")
+            with self.assertRaises(rs.CheckFailed):  # two cgroups: ambiguous
+                rs.marker_cgroup(marker, proc, root)
+
+
+class Workloads(unittest.TestCase):
+    IMAGE = "127.0.0.1:5000/rustkube/first-pod:v1"
+
+    def test_pod_doc_has_native_sidecar_and_markers(self) -> None:
+        spec = rs.PODS[(rs.NS_A, "sidecar-0")]
+        doc = rs.pod_doc(rs.NS_A, "sidecar-0", spec, self.IMAGE)
+        self.assertEqual(doc["metadata"], {"name": "sidecar-0", "namespace": rs.NS_A, "labels": spec["labels"]})
+        self.assertFalse(doc["spec"]["automountServiceAccountToken"])
+        (init,) = doc["spec"]["initContainers"]
+        self.assertEqual((init["name"], init["restartPolicy"]), ("shipper", "Always"))
+        self.assertEqual(init["command"][-1], rs.marker_of(rs.NS_A, "sidecar-0", "shipper"))
+        self.assertEqual(init["command"][:3], [rs.BB, "sh", "-c"])
+        self.assertIn("head -c 16777216", init["command"][3])
+        (app,) = doc["spec"]["containers"]
+        self.assertNotIn("restartPolicy", app)
+        self.assertEqual(app["image"], self.IMAGE)
+        burn = rs.pod_doc(rs.NS_A, "burn-0", rs.PODS[(rs.NS_A, "burn-0")], self.IMAGE)
+        self.assertNotIn("initContainers", burn["spec"])
+        self.assertEqual(burn["spec"]["containers"][0]["resources"]["limits"], {"cpu": "250m"})
+        self.assertIn("while :; do :; done", burn["spec"]["containers"][0]["command"][3])
+        idle = rs.pod_doc(rs.NS_B, "idle-0", rs.PODS[(rs.NS_B, "idle-0")], self.IMAGE)
+        self.assertEqual(idle["spec"]["containers"][0]["command"][3], f":; while :; do {rs.BB} sleep 1; done")
+
+    def test_metered_containers(self) -> None:
+        self.assertEqual(rs.metered(rs.PODS[(rs.NS_A, "sidecar-0")]), ["app", "shipper"])
+        self.assertEqual(rs.metered(rs.PODS[(rs.NS_A, "init-only-0")]), ["wait"])
+        self.assertEqual(rs.metered(rs.PODS[(rs.NS_A, "burn-0")]), ["burner"])
+        # Every pod covers the cases blocker 3 is about.
+        self.assertTrue(any(c.sidecar for s in rs.PODS.values() for c in s["init"]))
+        self.assertTrue(any(s.get("blocked") for s in rs.PODS.values()))
+
+    def test_pod_started(self) -> None:
+        spec = rs.PODS[(rs.NS_A, "sidecar-0")]
+        run = {"running": {"startedAt": "x"}}
+        pod = {"status": {"initContainerStatuses": [{"name": "shipper", "state": run}],
+                          "containerStatuses": [{"name": "app", "state": {"waiting": {}}}]}}
+        self.assertFalse(rs.pod_started(pod, spec))
+        pod["status"]["containerStatuses"][0]["state"] = run
+        self.assertTrue(rs.pod_started(pod, spec))
+        blocked = rs.PODS[(rs.NS_A, "init-only-0")]
+        self.assertTrue(rs.pod_started({"status": {"initContainerStatuses": [{"name": "wait", "state": run}]}}, blocked))
+        self.assertFalse(rs.pod_started({}, blocked))
 
     def test_selectors(self) -> None:
-        self.assertEqual(sorted(rs.pods_where(rs.NS_A, {"app": "web"})), [(rs.NS_A, "web-0"), (rs.NS_A, "web-1")])
-        self.assertEqual(
-            sorted(rs.pods_where(values={"app": {"db", "batch"}})), [(rs.NS_A, "db-0"), (rs.NS_B, "batch-0")]
-        )
-        self.assertEqual(rs.pods_where("nope"), [])
-
-    def test_rows(self) -> None:
-        self.assertEqual(
-            rs.expected_pod_rows([(rs.NS_A, "web-1")], all_ns=True), [[rs.NS_A, "web-1", "700m", "200Mi"]]
-        )
-        self.assertEqual(
-            rs.expected_container_rows([(rs.NS_A, "web-0")]),
-            [["web-0", "app", "250m", "64Mi"], ["web-0", "sidecar", "10m", "16Mi"]],
-        )
-
-    def test_pod_doc_omits_unset_requests(self) -> None:
-        doc = rs.pod_doc(rs.NS_B, "batch-0", rs.PODS[(rs.NS_B, "batch-0")])
-        self.assertNotIn("resources", doc["spec"]["containers"][0])
-        doc = rs.pod_doc(rs.NS_A, "web-0", rs.PODS[(rs.NS_A, "web-0")])
-        self.assertEqual(doc["spec"]["containers"][0]["resources"], {"requests": {"cpu": "250m", "memory": "64Mi"}})
+        self.assertEqual(rs.pods_where(rs.NS_B), [(rs.NS_B, "idle-0")])
+        self.assertEqual(rs.pods_where(labels={"tier": "frontend"}), [(rs.NS_A, "burn-0"), (rs.NS_A, "sidecar-0")])
+        self.assertEqual(sorted(rs.pods_where(values={"app": {"db", "batch"}})), [(rs.NS_A, "init-only-0"), (rs.NS_B, "idle-0")])
 
     def test_rbac_docs_bind_the_right_subjects(self) -> None:
         docs = rs.rbac_docs()
@@ -117,6 +207,65 @@ class Expectations(unittest.TestCase):
         rb = next(d for d in docs if d["kind"] == "RoleBinding")
         self.assertEqual((rb["metadata"]["namespace"], rb["subjects"][0]["name"]), (rs.NS_A, rs.NS_READER))
         self.assertFalse(any(rs.NOBODY == s.get("name") for d in docs for s in d.get("subjects", [])))
+
+
+class RealRuntime(unittest.TestCase):
+    def test_server_cmd_is_the_real_runtime(self) -> None:
+        cmd = rs.server_cmd(Path("/b"), Path("/w"), Path("/run/rustkube"), Path("/sys/fs/cgroup/rk/rustkube"),
+                            Path("/w/net.d"), Path("/w/cni"), "127.0.0.1:5000", 6443, 10260)
+        self.assertEqual(cmd[:4], ["/b/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
+        self.assertNotIn("--fake-runtime", cmd)
+
+        def flag(name: str) -> str:
+            return cmd[cmd.index(name) + 1]
+
+        self.assertEqual(flag("--rt-cgroup-parent"), "/sys/fs/cgroup/rk/rustkube")
+        self.assertEqual(flag("--runtime-bin-dir"), "/b")
+        self.assertEqual(flag("--runtime-socket"), "/run/rustkube/rt.sock")
+        self.assertEqual(flag("--insecure-registry"), "127.0.0.1:5000")
+        self.assertEqual(flag("--bind-addr"), "127.0.0.1:6443")
+        self.assertEqual(flag("--node-name"), rs.NODE)
+
+    def test_cni_conflist(self) -> None:
+        doc = rs.cni_conflist(Path("/w/ipam"))
+        (bridge,) = doc["plugins"]
+        self.assertEqual((bridge["type"], bridge["bridge"]), ("bridge", rs.CNI_BRIDGE))
+        self.assertEqual(bridge["ipam"]["ranges"], [[{"subnet": rs.CNI_SUBNET, "gateway": rs.CNI_GATEWAY}]])
+        self.assertEqual(bridge["ipam"]["dataDir"], "/w/ipam")
+
+    def test_without_privileges_it_is_never_green(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = rs.main(["--bin-dir", td])
+        self.assertEqual(rc, rs.EXIT_SKIP)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("NOT a pass", err.getvalue())
+        if os.geteuid() != 0:
+            self.assertIn("needs root", err.getvalue())
+
+
+class Extension(unittest.TestCase):
+    def test_extension_docs(self) -> None:
+        (svc, eps), patch = rs.extension_docs(b"PEM")
+        self.assertEqual((svc["metadata"]["name"], svc["metadata"]["namespace"]), (rs.EXT_SVC, rs.EXT_NS))
+        self.assertNotIn("selector", svc["spec"])
+        self.assertEqual(svc["spec"]["ports"][0]["targetPort"], rs.EXT_PORT)
+        self.assertEqual(eps["metadata"]["labels"]["kubernetes.io/service-name"], rs.EXT_SVC)
+        self.assertNotEqual(eps["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+                            "endpointslice-controller.k8s.io")
+        self.assertEqual(eps["endpoints"][0]["addresses"], [rs.EXT_IP])
+        self.assertEqual(eps["ports"][0]["port"], rs.EXT_PORT)
+        self.assertEqual(patch["spec"]["service"], {"namespace": rs.EXT_NS, "name": rs.EXT_SVC, "port": 443})
+        self.assertEqual(patch["spec"]["caBundle"], "UEVN")
+
+    def test_extension_reply(self) -> None:
+        code, doc = rs.extension_reply(rs.GV)
+        self.assertEqual((code, doc["kind"]), (200, "APIResourceList"))
+        self.assertEqual({r["name"] for r in doc["resources"]}, {"nodes", "pods"})
+        code, doc = rs.extension_reply(f"{rs.GV}/nodes")
+        self.assertEqual([i["metadata"]["name"] for i in doc["items"]], [rs.REMOTE_NODE])
+        self.assertEqual(rs.extension_reply("/nope")[0], 404)
 
 
 class Parsing(unittest.TestCase):
@@ -151,25 +300,6 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(rs.mem_total_bytes("MemFree: 1 kB\n"))
 
 
-class HostCgroup(unittest.TestCase):
-    def test_root_with_memory_current(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "memory.current").write_text("1000\n")
-            (root / "memory.stat").write_text("anon 10\nfile 20\ninactive_file 300\n")
-            self.assertEqual(rs.host_cgroup_working_set(root), 700)
-
-    def test_root_memory_stat_only(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "memory.stat").write_text("anon 500\nfile 300\ninactive_file 100\n")
-            self.assertEqual(rs.host_cgroup_working_set(root), 700)
-
-    def test_unreadable(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            self.assertIsNone(rs.host_cgroup_working_set(Path(td)))
-
-
 class AlwaysOnChecks(unittest.TestCase):
     def test_expect_raises_under_any_optimization_level(self) -> None:
         with self.assertRaises(rs.CheckFailed):
@@ -194,6 +324,168 @@ class AlwaysOnChecks(unittest.TestCase):
             gate.check("bad", bad)
         self.assertEqual((gate.passed, gate.failed), (1, 1))
         self.assertIn("nope", gate.failures[0])
+
+
+class RunShStages(unittest.TestCase):
+    """`run.sh` validates `RK_TOP_STAGES` before running anything (an invalid
+    value never reaches a stage, so these never recurse into the gate)."""
+
+    def run_sh(self, stages: str | None, print_only: bool = False) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RK_TOP_")}
+        if stages is not None:
+            env["RK_TOP_STAGES"] = stages
+        if print_only:
+            env["RK_TOP_PRINT_STAGES"] = "1"
+        return subprocess.run(["bash", str(RUN_SH)], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_misspelled_stage_fails(self) -> None:
+        r = self.run_sh("releas")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("unknown stage 'releas'", r.stderr)
+        self.assertEqual(r.stdout, "")
+
+    def test_empty_and_blank_names_fail(self) -> None:
+        for bad in ("", " ", ",", "unit,,release", ",unit", "unit,release,", "unit,relase"):
+            r = self.run_sh(bad)
+            self.assertEqual(r.returncode, 2, f"RK_TOP_STAGES={bad!r}: {r.stderr}")
+            self.assertIn("ERROR", r.stderr)
+            self.assertEqual(r.stdout, "", bad)
+
+    def test_valid_selections(self) -> None:
+        for stages, want in ((None, "unit,fixture,release"), ("release", "release"), ("unit release", "unit,release"),
+                             (" unit , fixture\trelease ", "unit,fixture,release")):
+            r = self.run_sh(stages, print_only=True)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), f"{stages!r}: {r.stderr}")
+
+
+DRIVER = r'''
+import json, os, signal, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import test_release_server as rs
+from skewharness.util import Interrupted, SignalGuard, kill_children
+
+scenario, workdir = sys.argv[2], sys.argv[3]
+report = os.path.join(workdir, "report.json")
+pidfile = os.path.join(workdir, "server.pids")
+fake = ["bash", "-c", 'trap "sleep 2; exit 0" TERM; sleep 300 & echo "$$ $!" > "$0"; while :; do wait; done', pidfile]
+state = {}
+
+def write():
+    with open(report, "w") as f:
+        json.dump(state, f)
+
+def wait_pidfile():
+    end = time.monotonic() + 10
+    while not (os.path.exists(pidfile) and os.path.getsize(pidfile)):
+        if time.monotonic() > end:
+            raise SystemExit("fake server never started")
+        time.sleep(0.02)
+
+def sigterm_later(*delays):
+    def run():
+        for d in delays:
+            time.sleep(d)
+            os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=run, daemon=True).start()
+
+if scenario == "spawn":
+    real = rs.subprocess.Popen
+    def popen(*a, **kw):
+        p = real(*a, **kw)
+        state["pgid"] = p.pid
+        write()
+        os.kill(os.getpid(), signal.SIGTERM)  # between spawn and registration
+        os.kill(os.getpid(), signal.SIGTERM)  # a second one is ignored
+        return p
+    rs.subprocess.Popen = popen
+
+server = rs.ReleaseServer(fake, os.path.join(workdir, "server.log"), stop_timeout=20)
+with SignalGuard() as guard:
+    try:
+        with server:
+            state["pgid"] = server.proc.pid
+            write()
+            wait_pidfile()
+            if scenario == "running":
+                sigterm_later(0.1, 0.5)  # while serving, then again during shutdown
+                time.sleep(30)
+            elif scenario == "shutdown":
+                sigterm_later(0.3, 0.3)  # both during the 2 s graceful stop
+        state.update(rc=server.returncode, registered=server.proc is not None)
+        write()
+    except Interrupted as exc:
+        with guard.deferred():
+            kill_children()
+        state.update(rc=server.returncode, registered=server.proc is not None, interrupted=exc.signum)
+        write()
+        sys.exit(exc.exit_code)
+'''
+
+
+class SignalSafety(unittest.TestCase):
+    """The release server (here a stand-in that takes 2 s to stop gracefully
+    and forks a long-lived worker) is spawned, registered, stopped and reaped
+    under SIGTERM at each stage of its life, with no child surviving."""
+
+    def scenario(self, name: str) -> tuple[int, dict, list[int]]:
+        with tempfile.TemporaryDirectory() as td:
+            drv = Path(td) / "driver.py"
+            drv.write_text(DRIVER)
+            r = subprocess.run([sys.executable, *py_flags(), str(drv), str(HERE), name, td],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
+            report = json.loads((Path(td) / "report.json").read_text())
+            pids_file = Path(td) / "server.pids"
+            pids = [int(x) for x in pids_file.read_text().split()] if pids_file.is_file() else []
+        self.assertIn("pgid", report, r.stderr)
+        self.assert_gone(report["pgid"], pids, r.stderr)
+        return r.returncode, report, pids
+
+    def assert_gone(self, pgid: int, pids: list[int], why: str) -> None:
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            alive = [p for p in pids if self.exists(lambda: os.kill(p, 0))]
+            if not alive and not self.exists(lambda: os.killpg(pgid, 0)):
+                return
+            time.sleep(0.05)
+        self.fail(f"process group {pgid} / pids {pids} survived:\n{why}")
+
+    @staticmethod
+    def exists(probe) -> bool:
+        try:
+            probe()
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def test_clean_run(self) -> None:
+        rc, report, pids = self.scenario("normal")
+        self.assertEqual(rc, 0)
+        self.assertEqual((report["rc"], report["registered"]), (0, False))
+        self.assertEqual(len(pids), 2)
+
+    def test_sigterm_during_spawn(self) -> None:
+        rc, report, _ = self.scenario("spawn")
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertEqual(report["interrupted"], signal.SIGTERM)
+        self.assertFalse(report["registered"])
+        self.assertIsNotNone(report["rc"])
+
+    def test_sigterm_while_running_and_again_during_shutdown(self) -> None:
+        rc, report, pids = self.scenario("running")
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        # The second SIGTERM did not cut the graceful stop short: the
+        # server's own TERM handler ran to completion (exit 0) and was reaped.
+        self.assertEqual((report["rc"], report["registered"]), (0, False))
+        self.assertEqual(len(pids), 2)
+
+    def test_sigterms_during_shutdown(self) -> None:
+        rc, report, pids = self.scenario("shutdown")
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertEqual((report["rc"], report["registered"]), (0, False))
+        self.assertEqual(len(pids), 2)
 
 
 if __name__ == "__main__":

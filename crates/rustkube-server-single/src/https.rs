@@ -25,8 +25,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
-    BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES, TLS_HANDSHAKE_TIMEOUT,
-    extract_authorization_header,
+    BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
+    TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
@@ -49,29 +49,37 @@ use crate::error::{ServerError, err_server};
 const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
-/// Response body: complete buffer or streamed watch frames.
+/// Response body: complete buffer, streamed watch frames, or an aggregated
+/// extension API server's proxied response.
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
+    /// A remote `APIService`'s response ([`ApiPipeline::proxy_aggregated`]).
+    Proxied(Pin<Box<rk_apiserver::server::ResBody>>),
 }
 
 impl Body for ResBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = BodyError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Proxied(b) => b.as_mut().poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None))
+        match self {
+            Self::Full(b) => b.is_none(),
+            Self::Stream(_) => false,
+            Self::Proxied(b) => b.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -79,6 +87,7 @@ impl Body for ResBody {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
             Self::Stream(_) => SizeHint::default(),
+            Self::Proxied(b) => b.size_hint(),
         }
     }
 }
@@ -530,7 +539,7 @@ fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     // unbounded stream) gets no `Content-Length`.
     let len = match resp.body_mut() {
         ResBody::Full(body) => body.take().map(|b| b.len()),
-        ResBody::Stream(_) => None,
+        ResBody::Stream(_) | ResBody::Proxied(_) => None,
     };
     if let Some(len) = len {
         if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
@@ -886,6 +895,55 @@ where
                 identity: Some(identity),
                 status_code,
                 reason,
+            };
+        }
+    }
+
+    // Aggregated group-versions (a remote `APIService`, e.g. metrics-server's
+    // `v1beta1.metrics.k8s.io` taking the built-in over): proxied to the
+    // extension API server after authentication and before any body is read,
+    // exactly like `rk-apiserver`'s own server. While the routes cannot be
+    // loaded, `/apis…` requests are `503` — never served by stale routes or
+    // from local storage. The proxy authorizes the request itself (audited).
+    if !shared.metrics_only {
+        let routed = match shared.pipeline.aggregated_route(path).await {
+            Ok(r) => r,
+            Err(e) => {
+                let code = e.code();
+                let reason = e.status().message.clone();
+                return HandleOutcome {
+                    response: full(error_response(&accept, &e)),
+                    identity: Some(identity),
+                    status_code: code,
+                    reason,
+                };
+            }
+        };
+        if let Some(route) = routed {
+            let stop = shared.stop.clone();
+            let proxied = Box::pin(
+                shared
+                    .pipeline
+                    .proxy_aggregated(route, &identity, req, stop),
+            )
+            .await;
+            return match proxied {
+                Ok(resp) => HandleOutcome {
+                    status_code: resp.status().as_u16(),
+                    response: resp.map(|b| ResBody::Proxied(Box::pin(b))),
+                    identity: Some(identity),
+                    reason: String::new(),
+                },
+                Err(e) => {
+                    let code = e.code();
+                    let reason = e.status().message.clone();
+                    HandleOutcome {
+                        response: full(error_response(&accept, &e)),
+                        identity: Some(identity),
+                        status_code: code,
+                        reason,
+                    }
+                }
             };
         }
     }

@@ -1388,6 +1388,60 @@ where
     }
 }
 
+/// A remote `APIService`'s proxied route, as returned to HTTP servers that
+/// embed an [`ApiPipeline`] instead of running [`crate::ApiServer`]
+/// ([`ApiPipeline::aggregated_route`] → [`ApiPipeline::proxy_aggregated`]).
+#[derive(Clone, Debug)]
+pub struct AggregatedRoute(Arc<Route>);
+
+impl<S: KvStore + 'static> ApiPipeline<S>
+where
+    S::Watch: 'static,
+{
+    /// For an embedding HTTP server, exactly [`crate::ApiServer`]'s routing
+    /// decision for raw request path `path`, made after authentication and
+    /// before any body is read: routes are (re)loaded first when needed —
+    /// while that fails, `/apis…` requests are refused with `503` (never
+    /// served from stale routes or local storage) and other paths are
+    /// served locally; `Some` means the request belongs to a remote
+    /// `APIService` and must be handed to [`Self::proxy_aggregated`]. One
+    /// atomic load when no remote `APIService` exists; always `Ok(None)`
+    /// without the aggregation layer.
+    pub async fn aggregated_route(&self, path: &str) -> ApiResult<Option<AggregatedRoute>> {
+        if self.aggregation_needs_load() {
+            if let Err(e) = Box::pin(self.aggregation_load()).await {
+                return if path.starts_with("/apis") {
+                    Err(e)
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+        Ok(self.aggregation_route(path).map(AggregatedRoute))
+    }
+
+    /// Proxies `req` (authenticated as `identity`) to the extension API
+    /// server of `route`, exactly like [`crate::ApiServer`]: authorization
+    /// of the proxied request's attributes, identity headers, client TLS
+    /// verified against the `caBundle`, `503` while unavailable, upgrades
+    /// spliced until `stop` carries a deadline. API Priority and Fairness
+    /// is the embedding server's.
+    pub async fn proxy_aggregated(
+        &self,
+        route: AggregatedRoute,
+        identity: &Identity,
+        req: http::Request<hyper::body::Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<http::Response<crate::server::ResBody>> {
+        let target = req
+            .uri()
+            .path_and_query()
+            .map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
+        let attrs = proxy::request_attrs_of(req.method().as_str(), &target)?;
+        Box::pin(proxy::serve(self, route.0, identity, &attrs, req, stop)).await
+    }
+}
+
 /// `503`: `group/version` belongs to a remote `APIService`.
 #[cold]
 #[inline(never)]

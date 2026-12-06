@@ -367,6 +367,20 @@ impl SingleNodeServer {
         let mut external = new_pipeline(&store, audited_authz)
             .with_auth_apis()
             .with_token_issuer(Arc::clone(&sa_issuer));
+        // The aggregation layer (`apiregistration.k8s.io/v1` APIServices,
+        // proxied extension API servers), installed BEFORE the built-in
+        // metrics API so `v1beta1.metrics.k8s.io` is registered as a local
+        // `onstart` APIService that a user APIService (metrics-server) can
+        // take over — and hand back by deleting it.
+        if config.enable_aggregation {
+            match aggregation_config(&config, &pki) {
+                Ok(cfg) => external = external.with_aggregation(cfg),
+                Err(e) => {
+                    shutdown_store(store).await;
+                    return Err(e);
+                }
+            }
+        }
         if let Some(api) = &metrics_api {
             external = external.with_metrics_api(Arc::clone(api));
         }
@@ -623,6 +637,12 @@ impl SingleNodeServer {
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         ))];
+        if pipeline.aggregation_enabled() {
+            bg_tasks.push(tokio::spawn(run_aggregation_controller(
+                Arc::clone(&pipeline),
+                bg_shutdown.signal(),
+            )));
+        }
         bg_tasks.push(tokio::spawn(run_node_graph_feeder(
             store.clone(),
             node_graph,
@@ -1476,28 +1496,52 @@ fn new_pipeline(
         .with_authorizer(authz)
 }
 
+/// The aggregation layer's configuration: a fresh front-proxy client CA +
+/// `front-proxy-client` certificate per process (published with the cluster
+/// CA as `client-ca-file` in `kube-system/extension-apiserver-authentication`,
+/// which extension servers re-read), upstream endpoint resolution unless
+/// [`ServerConfig::aggregation_resolver`] overrides it.
+fn aggregation_config(
+    config: &ServerConfig,
+    pki: &ClusterPki,
+) -> Result<rk_apiserver::AggregationConfig, ServerError> {
+    let mut cfg = rk_apiserver::AggregationConfig::generate(pki.ca_cert_pem())
+        .map_err(|e| err_server(format!("aggregation layer: {}", e.message())))?;
+    if let Some(r) = &config.aggregation_resolver {
+        cfg.resolver = Arc::clone(r);
+    }
+    Ok(cfg)
+}
+
+/// The aggregation layer's registration + availability controller
+/// (`rk-apiserver`'s `run_aggregation_controller`) until `shutdown`.
+async fn run_aggregation_controller(
+    pipeline: Arc<ApiPipeline<RaftStore>>,
+    mut shutdown: ShutdownSignal,
+) {
+    // The controller stops on its own watch; it is cancelled here instead,
+    // so its sender only has to outlive it.
+    let (_keep_open, never) = tokio::sync::watch::channel(None);
+    tokio::select! {
+        () = Box::pin(pipeline.run_aggregation_controller(never)) => {}
+        () = shutdown.cancelled() => {}
+    }
+}
+
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under
-/// `rustkube-rt`'s cgroup parent (the managed runtime's owned subtree with
-/// `--spawn-runtime`, else `rustkube-rt`'s default parent), or synthetic
-/// request-sized usage with `--fake-runtime`.
+/// `rustkube-rt`'s cgroup parent ([`crate::node_metrics::usage_mode`]: the
+/// managed runtime's owned subtree with `--spawn-runtime`, an external
+/// runtime's `--rt-cgroup-parent`, else `rustkube-rt`'s default parent), or
+/// synthetic request-sized usage with `--fake-runtime`.
 fn local_node_metrics_source(
     config: &ServerConfig,
     pipeline: &Arc<ApiPipeline<RaftStore>>,
 ) -> Arc<dyn rk_metrics_api::MetricsSource> {
-    use crate::node_metrics::{CGROUP_V2_ROOT, LocalNodeSource, UsageMode, pipeline_pod_lister};
-    let mode = match &config.runtime {
-        RuntimeMode::Fake => UsageMode::Fake,
-        RuntimeMode::Rt { .. } => UsageMode::Cgroup {
-            pod_parent: config
-                .rt_pod_cgroup_parent
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(crate::config::DEFAULT_RT_CGROUP_PARENT)),
-        },
-    };
+    use crate::node_metrics::{CGROUP_V2_ROOT, LocalNodeSource, pipeline_pod_lister, usage_mode};
     Arc::new(LocalNodeSource::new(
         config.node_name.clone(),
         PathBuf::from(CGROUP_V2_ROOT),
-        mode,
+        usage_mode(config),
         pipeline_pod_lister(Arc::downgrade(pipeline), config.node_name.clone()),
     ))
 }
