@@ -22,6 +22,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import signal
 import stat
 import subprocess
@@ -2059,7 +2060,8 @@ class TestCliAndStaging(unittest.TestCase):
         self.assertEqual(argv[argv.index("--helm") + 1], "4")
         self.assertNotIn("--fake-runtime", argv)
         script = mod.remote_stage_script("/tmp/w")
-        self.assertIn(mod.RUN_DIR_PREFIX + "stage-XXXXXXXXXX", script)
+        self.assertIn(mod.RUN_DIR_PREFIX + "stage-", script)
+        self.assertIn('mkdir -m 0700 -- "$target"', script)
         self.assertIn("umask 077", script)
 
 
@@ -2359,7 +2361,7 @@ class TestR3ReviewFindings(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "mktemp -d" in remote_cmd:
+                if "trap cleanup EXIT;" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -2368,7 +2370,10 @@ class TestR3ReviewFindings(EvidenceCase):
                 # Cleanup command fails!
                 return subprocess.CompletedProcess(argv, 1, b"", b"stage dir identity changed (not touched)\n")
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            with (
+                mock.patch.object(mod, "make_stage_name", return_value=f"{mod.RUN_DIR_PREFIX}stage-abcdef1234"),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+            ):
                 report = mod.run_remote(args)
             self.assertEqual(report["status"], "FAIL")
             self.assertTrue(any("remote staging cleanup failed" in f for f in report["failures"]), report["failures"])
@@ -2945,7 +2950,7 @@ class TestR4PolishFixes(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "mktemp -d" in remote_cmd:
+                if "trap cleanup EXIT;" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, st_proc.stdout.encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -2953,7 +2958,10 @@ class TestR4PolishFixes(EvidenceCase):
                     return subprocess.CompletedProcess(argv, 0, pass_json, "")
                 return subprocess.CompletedProcess(argv, 1, b"", b"stage dir identity changed (not touched)\n")
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            with (
+                mock.patch.object(mod, "make_stage_name", return_value=pathlib.Path(info["stage_dir"]).name),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+            ):
                 report = mod.run_remote(args)
 
             rec = report["teardown"]["remote_staging_cleanup"]
@@ -3131,7 +3139,7 @@ class TestR4PolishFixes(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "mktemp -d" in remote_cmd:
+                if "trap cleanup EXIT;" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -3140,13 +3148,336 @@ class TestR4PolishFixes(EvidenceCase):
                 cleanup_cmds.append(remote_cmd)
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            with (
+                mock.patch.object(mod, "make_stage_name", return_value=f"{mod.RUN_DIR_PREFIX}stage-abcdef1234"),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+            ):
                 report = mod.run_remote(args)
             self.assertEqual(report["status"], "PASS", report)
             self.assertEqual(len(cleanup_cmds), 1)
             self.assertIn("'/tmp/helm test'", cleanup_cmds[0])
             self.assertIn(f"'{stage_dir}'", cleanup_cmds[0])
             self.assertIs(report["teardown"]["remote_staging_cleanup"]["ok"], True)
+
+
+class TestR5ReviewFindings(unittest.TestCase):
+    """Fail-before regression tests for the 2 P1 findings from Astra R4 review."""
+
+    def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for b in mod.cds.REQUIRED_BINS:
+            (bin_dir / b).write_text("", encoding="utf-8")
+        return bin_dir
+
+    def _extract_note_path(self, text: str) -> pathlib.Path:
+        m = re.search(r"recovery note: ([^\s)]+)", text)
+        if m is None:
+            self.fail(f"expected recovery note path in: {text!r}")
+        return pathlib.Path(m.group(1))
+
+    # --- P1-1: Missing stage directory during cleanup must fail and write a recovery note ---
+
+    def test_r5_p1_1_missing_stage_dir_during_cleanup_fails_and_writes_recovery_note(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+
+            # Part A: direct remote_cleanup_script check for both remove_parent=False and remove_parent=True.
+            for remove_parent in (False, True):
+                work_dir = root / f"work-rp-{int(remove_parent)}"
+                work_dir.mkdir(mode=0o700)
+                st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(work_dir))], capture_output=True, text=True, check=False)
+                self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+                info = mod.parse_stage_output(st_proc.stdout, str(work_dir))
+                sd = pathlib.Path(info["stage_dir"])
+                moved = work_dir / "renamed-stage-no-replacement"
+                sd.rename(moved)
+
+                cl = mod.remote_cleanup_script(
+                    info["stage_dir"], info["stage_id"], str(work_dir), info["parent_id"], remove_parent=remove_parent, use_sudo=False
+                )
+                r = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+                self.assertNotEqual(r.returncode, 0, f"cleanup MUST fail when stage dir is missing (remove_parent={remove_parent})")
+                self.assertTrue(r.stderr.strip(), "stderr must explain why cleanup failed")
+                self.assertIn("missing", r.stderr)
+                self.assertIn(info["stage_id"], r.stderr)
+                self.assertTrue(work_dir.is_dir(), "parent dir must not be removed when stage dir is missing")
+                self.assertTrue(moved.is_dir(), "renamed stage dir must remain untouched")
+
+            # Part B: run_remote() teardown path with explicit --work-dir where stage dir is renamed away.
+            exp_work = root / "explicit-work"
+            exp_work.mkdir(mode=0o700)
+            ssh_cfg = str(root / "ssh_cfg")
+            args = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(exp_work)]
+            )
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            staged_holder: dict[str, Any] = {}
+            moved_stage = exp_work / "stage-renamed-away"
+            real_run = subprocess.run
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "trap cleanup EXIT;" in remote_cmd:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    staged_holder["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(exp_work))
+                    return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    pathlib.Path(staged_holder["info"]["stage_dir"]).rename(moved_stage)
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                # Real cleanup script executed locally (without sudo).
+                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
+                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+
+            self.assertEqual(report["status"], "FAIL", report)
+            self.assertTrue(any("remote staging cleanup failed" in f for f in report["failures"]), report["failures"])
+            rec = report["teardown"]["remote_staging_cleanup"]
+            self.assertIs(rec["ok"], False)
+            self.assertIn("missing", rec["error"])
+            self.assertIn(staged_holder["info"]["stage_id"], rec["error"])
+            note_path = pathlib.Path(rec["recovery_note"])
+            try:
+                self.assertTrue(note_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_path).st_mode), 0o600)
+                note_text = note_path.read_text(encoding="utf-8")
+            finally:
+                note_path.unlink(missing_ok=True)
+            self.assertIn(staged_holder["info"]["stage_id"], note_text)
+            self.assertIn(staged_holder["info"]["parent_id"], note_text)
+            self.assertIn(staged_holder["info"]["stage_dir"], note_text)
+
+            # Verify the recorded undo command refuses a replacement dir and cleans up cleanly if moved back.
+            undo_lines = [line[len("undo: ") :] for line in note_text.splitlines() if line.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_argv = _shlex.split(undo_lines[0])
+            self.assertEqual(undo_argv[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
+            undo_unpriv = undo_argv[-1].replace("sudo sh -c ", "sh -c ")
+
+            repl = pathlib.Path(staged_holder["info"]["stage_dir"])
+            repl.mkdir(mode=0o700)
+            (repl / "victim.txt").write_text("keep", encoding="utf-8")
+            repl_res = subprocess.run(["sh", "-c", undo_unpriv], capture_output=True, text=True, check=False)
+            self.assertNotEqual(repl_res.returncode, 0, "undo command must refuse replacement directory")
+            self.assertTrue((repl / "victim.txt").exists(), "undo command must NOT touch replacement directory")
+            (repl / "victim.txt").unlink()
+            repl.rmdir()
+
+            # Moving the original stage dir back lets the undo command verify identities and clean up.
+            moved_stage.rename(staged_holder["info"]["stage_dir"])
+            undo_res = subprocess.run(["sh", "-c", undo_unpriv], capture_output=True, text=True, check=False)
+            self.assertEqual(undo_res.returncode, 0, undo_res.stderr)
+            self.assertFalse(pathlib.Path(staged_holder["info"]["stage_dir"]).exists())
+            self.assertTrue(exp_work.is_dir(), "explicit --work-dir must remain intact")
+
+    # --- P1-2(a): Malformed staging stdout (extra startup notice) cleans up pre-named stage dir ---
+
+    def test_r5_p1_2a_malformed_stage_stdout_cleans_up_or_writes_recovery_note(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+
+            # Subcase 1: non-explicit default work_dir created by staging + extra shell startup notice on stdout.
+            default_work = root / "default work"
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args.work_dir = str(default_work)
+            args.work_dir_explicit = False
+            ssh_calls: list[str] = []
+            real_run = subprocess.run
+
+            def fake_run_notice_ok(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                ssh_calls.append(remote_cmd)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                if len(ssh_calls) == 1:
+                    # Remote script succeeded (ok=1, EXIT trap did NOT run), but login shell emitted a banner.
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    return subprocess.CompletedProcess(argv, 0, b"Welcome to Ubuntu 24.04 LTS\n" + real.stdout, real.stderr)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_notice_ok):
+                with self.assertRaisesRegex(mod.VerificationError, "unexpected output of the remote staging script"):
+                    mod.run_remote(args)
+            self.assertEqual(len(ssh_calls), 2, "caller must run fallback recovery cleanup after malformed staging stdout")
+            self.assertFalse(default_work.exists(), "both orphaned stage dir and newly created default parent must be cleaned up")
+
+            # Subcase 2: explicit pre-existing --work-dir + extra startup notice removes stage dir and keeps parent + siblings.
+            exp_work = root / "explicit work"
+            exp_work.mkdir(mode=0o700)
+            (exp_work / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+            args2 = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(exp_work)])
+            ssh_calls2: list[str] = []
+
+            def fake_run_notice_explicit(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                ssh_calls2.append(remote_cmd)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                if len(ssh_calls2) == 1:
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    return subprocess.CompletedProcess(argv, 0, b"MOTD banner\n" + real.stdout, real.stderr)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_notice_explicit):
+                with self.assertRaisesRegex(mod.VerificationError, "unexpected output of the remote staging script"):
+                    mod.run_remote(args2)
+            self.assertEqual(len(ssh_calls2), 2)
+            self.assertEqual([p.name for p in exp_work.iterdir()], ["keep.txt"])
+
+            # Subcase 3: extra startup notice AND fallback cleanup fails -> writes 0600 recovery note with known path/token/undo.
+            fail_work = root / "notice-cleanup-fail"
+            fail_work.mkdir(mode=0o700)
+            args3 = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(fail_work)])
+            ssh_calls3: list[str] = []
+
+            def fake_run_notice_cleanup_fail(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                ssh_calls3.append(remote_cmd)
+                if len(ssh_calls3) == 1:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    return subprocess.CompletedProcess(argv, 0, b"Banner line\n" + real.stdout, real.stderr)
+                return subprocess.CompletedProcess(argv, 255, b"", b"ssh: connect to host example-node: Connection refused\n")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_notice_cleanup_fail):
+                with self.assertRaises(mod.VerificationError) as ctx:
+                    mod.run_remote(args3)
+            note_path = self._extract_note_path(str(ctx.exception))
+            try:
+                self.assertTrue(note_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_path).st_mode), 0o600)
+                note_text = note_path.read_text(encoding="utf-8")
+            finally:
+                note_path.unlink(missing_ok=True)
+            orphans = list(fail_work.iterdir())
+            self.assertEqual(len(orphans), 1)
+            self.assertIn(str(orphans[0]), note_text)
+            self.assertIn("stage_token:", note_text)
+            undo_lines = [line[len("undo: ") :] for line in note_text.splitlines() if line.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_script = _shlex.split(undo_lines[0])[-1]
+
+            # Safety: tampered marker token must cause recovery cleanup to refuse deletion!
+            marker = orphans[0] / ".rk-helm-stage-token"
+            orig_marker = marker.read_text(encoding="utf-8")
+            marker.write_text("0000000000000000 0\n", encoding="utf-8")
+            bad_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad_res.returncode, 0, "recovery cleanup must refuse mismatched marker token")
+            self.assertTrue(orphans[0].is_dir(), "mismatched stage dir must NOT be deleted")
+
+            # With original marker restored, undo script removes the orphaned stage dir cleanly.
+            marker.write_text(orig_marker, encoding="utf-8")
+            ok_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertEqual(list(fail_work.iterdir()), [])
+
+    # --- P1-2(b): SSH drop after stage creation cleans up pre-named stage dir or writes recovery note ---
+
+    def test_r5_p1_2b_ssh_drop_after_stage_creation_cleans_up_or_writes_recovery_note(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+
+            # Subcase 1: SSH drops after remote staging created stage dir + default parent (ok=1) without returning identities.
+            drop_work = root / "drop-default-work"
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args.work_dir = str(drop_work)
+            args.work_dir_explicit = False
+            ssh_calls: list[str] = []
+            real_run = subprocess.run
+
+            def fake_run_drop_recover(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                ssh_calls.append(remote_cmd)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                if len(ssh_calls) == 1:
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    # Connection dropped before client received stdout!
+                    return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_drop_recover):
+                with self.assertRaisesRegex(mod.VerificationError, r"rc=255"):
+                    mod.run_remote(args)
+            self.assertEqual(len(ssh_calls), 2, "caller must attempt recovery cleanup after SSH drop")
+            self.assertFalse(drop_work.exists(), "both orphaned stage dir and newly created default parent must be cleaned up")
+
+            # Subcase 2: SSH drops during staging AND stays down during recovery cleanup -> recovery note written.
+            drop_fail_work = root / "drop-fail-work"
+            args2 = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args2.work_dir = str(drop_fail_work)
+            args2.work_dir_explicit = False
+            ssh_calls2: list[str] = []
+
+            def fake_run_drop_stay_down(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                ssh_calls2.append(remote_cmd)
+                if len(ssh_calls2) == 1:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
+                return subprocess.CompletedProcess(argv, 255, b"", b"ssh: Connection timed out\n")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_drop_stay_down):
+                with self.assertRaises(mod.VerificationError) as ctx:
+                    mod.run_remote(args2)
+            note_path = self._extract_note_path(str(ctx.exception))
+            try:
+                self.assertTrue(note_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_path).st_mode), 0o600)
+                note_text = note_path.read_text(encoding="utf-8")
+            finally:
+                note_path.unlink(missing_ok=True)
+            orphans = list(drop_fail_work.iterdir())
+            self.assertEqual(len(orphans), 1)
+            self.assertIn(str(orphans[0]), note_text)
+            self.assertIn("stage_token:", note_text)
+            undo_lines = [line[len("undo: ") :] for line in note_text.splitlines() if line.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_script = _shlex.split(undo_lines[0])[-1]
+            ok_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertFalse(drop_fail_work.exists(), "undo command must remove orphaned stage dir and newly created default parent")
+
+            # Subcase 3: pre-existing directory at stage_name fails exclusively without deleting victim,
+            # and fallback recovery cleanup refuses to delete it because it lacks the per-run marker token.
+            collide_work = root / "collide-work"
+            collide_work.mkdir(mode=0o700)
+            fixed_name = f"{mod.RUN_DIR_PREFIX}stage-collision123456"
+            victim = collide_work / fixed_name
+            victim.mkdir(mode=0o700)
+            (victim / "important.txt").write_text("must-survive", encoding="utf-8")
+            args3 = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(collide_work)])
+
+            def fake_run_collide(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                real = real_run(["sh", "-c", argv[-1]], capture_output=True, check=False)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with (
+                mock.patch.object(mod, "make_stage_name", return_value=fixed_name),
+                mock.patch.object(subprocess, "run", side_effect=fake_run_collide),
+            ):
+                with self.assertRaises(mod.VerificationError) as ctx3:
+                    mod.run_remote(args3)
+            self.assertTrue((victim / "important.txt").exists(), "pre-existing colliding directory MUST NOT be deleted")
+            note3 = self._extract_note_path(str(ctx3.exception))
+            note3.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
