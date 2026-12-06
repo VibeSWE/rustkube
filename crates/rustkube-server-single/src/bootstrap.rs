@@ -1581,7 +1581,7 @@ where
         .map(|_| ())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) async fn bootstrap_cluster_with_outcome<C>(
     client: &C,
     store: &RaftStore,
