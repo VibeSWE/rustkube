@@ -69,9 +69,12 @@ pub fn role_ref_spec(role_ref: &RoleRef) -> RoleRefSpec {
     }
 }
 
-/// Compiles an [`RbacSnapshot`] from the full RBAC object set, resolving
-/// `ClusterRole` `aggregationRule`s first (the aggregated rules replace the
-/// stored rules exactly as the upstream aggregation controller would).
+/// Compiles an [`RbacSnapshot`] from the full RBAC object set using the
+/// **stored** `.rules` of every `ClusterRole` and `Role` (upstream
+/// `DefaultRuleResolver.GetRoleReferenceRules`,
+/// `pkg/registry/rbac/validation/rule.go:254`). Aggregated `ClusterRole`s
+/// derive their rules from the clusterrole-aggregation controller rather than
+/// recomputing aggregation inside the authorizer.
 ///
 /// Fails closed: an unrepresentable snapshot compiles to
 /// [`RbacSnapshot::empty`]; use [`try_compile_snapshot`] to observe the error.
@@ -98,9 +101,9 @@ pub fn try_compile_snapshot(
     role_bindings: &[RoleBinding],
 ) -> Result<RbacSnapshot, SnapshotError> {
     let mut b = SnapshotBuilder::new();
-    let effective = aggregate_cluster_roles(cluster_roles);
-    for (cr, rules) in cluster_roles.iter().zip(&effective) {
-        b.add_cluster_role(&cr.metadata.name, rules_from_policy(rules));
+    for cr in cluster_roles {
+        let rules = rules_from_policy(cr.rules.as_deref().unwrap_or_default());
+        b.add_cluster_role(&cr.metadata.name, rules);
     }
     for r in roles {
         let rules = rules_from_policy(r.rules.as_deref().unwrap_or_default());

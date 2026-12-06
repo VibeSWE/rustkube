@@ -11,22 +11,22 @@
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
 //! * `system:controller:node-controller` (User, via
-//!   `ClusterRole/system:rk-node-controller`) — `nodes`, `nodes/status`,
-//!   `events` only.
+//!   `ClusterRole/system:rk-node-controller`) — `get/list/update/watch` on
+//!   `nodes` and `update` on `nodes/status` only.
 //! * `system:controller:serviceaccount-controller` (User, via
-//!   `ClusterRole/system:rk-serviceaccount-controller`) — `get/list/watch` on
-//!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
-//! * `system:rk-clusterrole-aggregation-controller` — exactly upstream's
-//!   `system:controller:clusterrole-aggregation-controller` grant
-//!   (`escalate get list watch update patch` on `clusterroles`).
+//!   `ClusterRole/system:rk-serviceaccount-controller`) — `list/watch` on
+//!   `namespaces` and `create/list/watch` on `serviceaccounts` only.
+//! * `system:rk-clusterrole-aggregation-controller` — `escalate`, `list`,
+//!   `watch`, `patch` on `clusterroles` only (never `update` or `get`, which
+//!   stay on upstream's `ServiceAccount kube-system/clusterrole-aggregation-controller`).
 //!
 //! The upstream per-controller `system:controller:*` `ClusterRole`s and their
 //! `ServiceAccount kube-system/<controller>` bindings
-//! ([`rk_authz::bootstrap::controller_roles`]) are created once and
-//! union-reconciled at every start
-//! for real upstream components (e.g. `kube-controller-manager
-//! --use-service-account-credentials`); RustKube's in-process controllers
-//! keep their own `system:rk-*` roles, so the two never share an object.
+//! ([`rk_authz::bootstrap::controller_roles`]) are created and union-reconciled
+//! at every normal start (upstream `storage_rbac.go:208-260`) for real upstream
+//! components (e.g. `kube-controller-manager --use-service-account-credentials`);
+//! RustKube's in-process controllers keep their own `system:rk-*` roles, so the
+//! two never share an object.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
 //!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
@@ -629,13 +629,47 @@ fn single_user_binding(name: &str, username: &str) -> ClusterRoleBinding {
     }
 }
 
-/// Returns the `ClusterRole` granting the in-process node-lifecycle controller
-/// permission to reconcile Node taints and `spec.podCIDR` (never bypassing RBAC).
+/// Returns the least-privilege `ClusterRole` for the in-process node-lifecycle
+/// controller: `get/list/update/watch` on `nodes` and `update` on
+/// `nodes/status` ONLY (unused `events` writes and `patch` grants dropped).
 #[must_use]
 pub fn node_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_NODE_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "update".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["nodes".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["update".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["nodes/status".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen pre-RB1 shipped `ClusterRole/system:controller:node-controller`
+/// (compared byte-for-byte during [`MIGRATION_V1_CONTROLLER_ROLES`] so any
+/// rule or metadata customisation is preserved).
+#[must_use]
+pub fn legacy_node_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_NODE_CONTROLLER),
         rules: Some(vec![
             PolicyRule {
                 verbs: Some(vec![
@@ -666,6 +700,12 @@ pub fn node_controller_cluster_role() -> ClusterRole {
     }
 }
 
+/// Frozen pre-RB1 shipped `ClusterRoleBinding/system:controller:node-controller`.
+#[must_use]
+pub fn legacy_node_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(LEGACY_ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
+}
+
 /// Returns the `ClusterRoleBinding` [`ROLE_NODE_CONTROLLER`] binding
 /// `User("system:controller:node-controller")`.
 #[must_use]
@@ -673,13 +713,45 @@ pub fn node_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
 }
 
-/// Returns the narrow `ClusterRole` for the default-ServiceAccount controller:
-/// `get/list/watch` on `namespaces` and `get/list/watch/create` on `serviceaccounts` ONLY.
+/// Returns the least-privilege `ClusterRole` for the default-ServiceAccount
+/// controller: `list/watch` on `namespaces` and `create/list/watch` on
+/// `serviceaccounts` ONLY (unused direct `get` grants dropped).
 #[must_use]
 pub fn sa_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_SA_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec!["list".to_owned(), "watch".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen pre-RB1 shipped `ClusterRole/system:controller:serviceaccount-controller`
+/// (compared byte-for-byte during [`MIGRATION_V1_CONTROLLER_ROLES`]).
+#[must_use]
+pub fn legacy_sa_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_SA_CONTROLLER),
         rules: Some(vec![
             PolicyRule {
                 verbs: Some(vec![
@@ -709,6 +781,12 @@ pub fn sa_controller_cluster_role() -> ClusterRole {
     }
 }
 
+/// Frozen pre-RB1 shipped `ClusterRoleBinding/system:controller:serviceaccount-controller`.
+#[must_use]
+pub fn legacy_sa_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(LEGACY_ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+}
+
 /// Returns the `ClusterRoleBinding` [`ROLE_SA_CONTROLLER`] binding
 /// `User("system:controller:serviceaccount-controller")`.
 #[must_use]
@@ -716,21 +794,30 @@ pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
 }
 
-/// Returns the `ClusterRole` of the in-process clusterrole-aggregation
-/// controller: exactly upstream's
-/// `system:controller:clusterrole-aggregation-controller` rule
-/// (`controller_policy.go:84-89`: it must be able to write any rule, hence
-/// `escalate`).
+/// Returns the least-privilege `ClusterRole` of the in-process
+/// clusterrole-aggregation controller: ONLY `list`/`watch` (informer), `patch`
+/// (server-side apply), and `escalate` (writing arbitrary aggregated rules) on
+/// `rbac.authorization.k8s.io/clusterroles` (never `update` or `get`, which
+/// stay on upstream's `system:controller:clusterrole-aggregation-controller`
+/// role bound to `ServiceAccount kube-system/clusterrole-aggregation-controller`,
+/// `controller_policy.go:50,84-89`).
 #[must_use]
 pub fn clusterrole_aggregation_cluster_role() -> ClusterRole {
-    let rules = rbac_bootstrap::controller_roles()
-        .into_iter()
-        .find(|cr| cr.metadata.name == "system:controller:clusterrole-aggregation-controller")
-        .and_then(|cr| cr.rules);
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_CLUSTERROLE_AGGREGATION),
-        rules,
+        rules: Some(vec![PolicyRule {
+            verbs: Some(vec![
+                "escalate".to_owned(),
+                "list".to_owned(),
+                "patch".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+            resources: vec!["clusterroles".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
         aggregation_rule: None,
     }
 }
