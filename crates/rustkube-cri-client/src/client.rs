@@ -1,0 +1,475 @@
+//! Typed CRI v1 gRPC client (`runtime.v1.RuntimeService` +
+//! `runtime.v1.ImageService`) over a Unix domain socket.
+//!
+//! Built on `tonic::client::Grpc` with a lazily (re)connecting channel whose
+//! connector re-runs [`CriEndpoint::verify`] before every dial, so a socket
+//! swapped for a symlink or a non-socket after start-up is refused. Every
+//! call carries both a `grpc-timeout` header and a local deadline
+//! ([`CriTimeouts`]); a local expiry surfaces as `DeadlineExceeded`.
+
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::Uri;
+use http::uri::PathAndQuery;
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tonic::client::Grpc;
+use tonic::codec::ProstCodec;
+use tonic::transport::{Channel, Endpoint};
+
+use crate::endpoint::{CriEndpoint, EndpointError};
+use crate::error::CriError;
+use crate::proto::{
+    AttachRequest, AttachResponse, AuthConfig, Container, ContainerFilter, ContainerStatus,
+    ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
+    CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
+    ImageSpec, ImageStatusRequest, ImageStatusResponse, ListContainersRequest,
+    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandbox,
+    PodSandboxConfig, PodSandboxFilter, PodSandboxStatusRequest, PodSandboxStatusResponse,
+    PortForwardRequest, PortForwardResponse, PullImageRequest, PullImageResponse,
+    RemoveContainerRequest, RemoveContainerResponse, RemovePodSandboxRequest,
+    RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest,
+    StartContainerResponse, StopContainerRequest, StopContainerResponse, StopPodSandboxRequest,
+    StopPodSandboxResponse, VersionRequest, VersionResponse, image_service, runtime_service,
+};
+
+/// CRI API version this client speaks.
+pub const CRI_API_VERSION: &str = "v1";
+
+/// Largest CRI response accepted (upstream kubelet `maxMsgSize`, 16 MiB).
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-call deadlines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CriTimeouts {
+    /// Dialing the socket.
+    pub connect: Duration,
+    /// Every runtime / image-status call (upstream
+    /// `--runtime-request-timeout`, default 2 min). `StopContainer` and
+    /// `ExecSync` add their own grace / command timeout on top.
+    pub request: Duration,
+    /// `PullImage`.
+    pub pull: Duration,
+}
+
+impl Default for CriTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            request: Duration::from_secs(120),
+            pull: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// Dials the (re-verified) CRI socket for the lazy `tonic` channel.
+#[derive(Clone, Debug)]
+struct UdsConnector(Arc<CriEndpoint>);
+
+impl tower_service::Service<Uri> for UdsConnector {
+    type Response = TokioIo<UnixStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let ep = Arc::clone(&self.0);
+        Box::pin(async move {
+            ep.verify().map_err(io::Error::other)?;
+            UnixStream::connect(ep.socket()).await.map(TokioIo::new)
+        })
+    }
+}
+
+/// Typed CRI v1 client (cheap to clone; clones share one connection).
+#[derive(Clone, Debug)]
+pub struct CriClient {
+    grpc: Grpc<Channel>,
+    endpoint: Arc<CriEndpoint>,
+    timeouts: CriTimeouts,
+}
+
+impl CriClient {
+    /// Verifies `endpoint` ([`CriEndpoint::verify`]) and builds a lazily
+    /// connecting client. Must be called inside a Tokio runtime (the
+    /// channel's worker task is spawned on it).
+    ///
+    /// # Errors
+    /// [`EndpointError`] if the socket fails verification.
+    pub fn connect(endpoint: CriEndpoint, timeouts: CriTimeouts) -> Result<Self, EndpointError> {
+        endpoint.verify()?;
+        let endpoint = Arc::new(endpoint);
+        let channel = Endpoint::from_static("http://cri.sock")
+            .connect_timeout(timeouts.connect)
+            .connect_with_connector_lazy(UdsConnector(Arc::clone(&endpoint)));
+        let grpc = Grpc::new(channel)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        Ok(Self {
+            grpc,
+            endpoint,
+            timeouts,
+        })
+    }
+
+    /// The endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> &CriEndpoint {
+        &self.endpoint
+    }
+
+    /// The deadlines.
+    #[must_use]
+    pub fn timeouts(&self) -> CriTimeouts {
+        self.timeouts
+    }
+
+    /// One unary call bounded by `deadline` (header + local timer).
+    ///
+    /// # Errors
+    /// The received status, `Unavailable` when the socket cannot be dialed,
+    /// or `DeadlineExceeded` once `deadline` elapsed.
+    pub async fn unary<Req, Resp>(
+        &self,
+        method: &'static str,
+        req: Req,
+        deadline: Duration,
+    ) -> Result<Resp, CriError>
+    where
+        Req: prost::Message + Send + Sync + 'static,
+        Resp: prost::Message + Default + Send + Sync + 'static,
+    {
+        let mut grpc = self.grpc.clone();
+        let started = std::time::Instant::now();
+        let call = Box::pin(async move {
+            grpc.ready().await.map_err(|e| {
+                CriError::new(
+                    tonic::Code::Unavailable,
+                    method,
+                    format!("connection error: {e}"),
+                )
+            })?;
+            let mut request = tonic::Request::new(req);
+            request.set_timeout(deadline);
+            grpc.unary(
+                request,
+                PathAndQuery::from_static(method),
+                ProstCodec::<Req, Resp>::default(),
+            )
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|s| {
+                if s.code() == tonic::Code::Cancelled
+                    && s.message() == "Timeout expired"
+                    && started.elapsed() >= deadline.saturating_sub(Duration::from_millis(50))
+                {
+                    CriError::timeout(method, deadline)
+                } else {
+                    CriError::status(method, &s)
+                }
+            })
+        });
+        tokio::time::timeout(deadline, call)
+            .await
+            .unwrap_or_else(|_elapsed| Err(CriError::timeout(method, deadline)))
+    }
+
+    async fn call<Req, Resp>(&self, method: &'static str, req: Req) -> Result<Resp, CriError>
+    where
+        Req: prost::Message + Send + Sync + 'static,
+        Resp: prost::Message + Default + Send + Sync + 'static,
+    {
+        self.unary(method, req, self.timeouts.request).await
+    }
+
+    // ---------------------------------------------------------------- runtime
+
+    /// `Version`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn version(&self) -> Result<VersionResponse, CriError> {
+        let req = VersionRequest {
+            version: CRI_API_VERSION.to_owned(),
+        };
+        self.call(runtime_service::VERSION, req).await
+    }
+
+    /// `RunPodSandbox`: returns the sandbox id.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn run_pod_sandbox(
+        &self,
+        config: PodSandboxConfig,
+        runtime_handler: &str,
+    ) -> Result<String, CriError> {
+        let req = RunPodSandboxRequest {
+            config: Some(config),
+            runtime_handler: runtime_handler.to_owned(),
+        };
+        let resp: RunPodSandboxResponse = self.call(runtime_service::RUN_POD_SANDBOX, req).await?;
+        Ok(resp.pod_sandbox_id)
+    }
+
+    /// `StopPodSandbox`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn stop_pod_sandbox(&self, id: &str) -> Result<(), CriError> {
+        let req = StopPodSandboxRequest {
+            pod_sandbox_id: id.to_owned(),
+        };
+        let _: StopPodSandboxResponse = self.call(runtime_service::STOP_POD_SANDBOX, req).await?;
+        Ok(())
+    }
+
+    /// `RemovePodSandbox`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn remove_pod_sandbox(&self, id: &str) -> Result<(), CriError> {
+        let req = RemovePodSandboxRequest {
+            pod_sandbox_id: id.to_owned(),
+        };
+        let _: RemovePodSandboxResponse =
+            self.call(runtime_service::REMOVE_POD_SANDBOX, req).await?;
+        Ok(())
+    }
+
+    /// `PodSandboxStatus`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn pod_sandbox_status(&self, id: &str) -> Result<PodSandboxStatusResponse, CriError> {
+        let req = PodSandboxStatusRequest {
+            pod_sandbox_id: id.to_owned(),
+            verbose: false,
+        };
+        self.call(runtime_service::POD_SANDBOX_STATUS, req).await
+    }
+
+    /// `ListPodSandbox`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn list_pod_sandbox(
+        &self,
+        filter: Option<PodSandboxFilter>,
+    ) -> Result<Vec<PodSandbox>, CriError> {
+        let req = ListPodSandboxRequest { filter };
+        let resp: ListPodSandboxResponse =
+            self.call(runtime_service::LIST_POD_SANDBOX, req).await?;
+        Ok(resp.items)
+    }
+
+    /// `CreateContainer`: returns the runtime's container id.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn create_container(&self, req: CreateContainerRequest) -> Result<String, CriError> {
+        let resp: CreateContainerResponse =
+            self.call(runtime_service::CREATE_CONTAINER, req).await?;
+        Ok(resp.container_id)
+    }
+
+    /// `StartContainer`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn start_container(&self, id: &str) -> Result<(), CriError> {
+        let req = StartContainerRequest {
+            container_id: id.to_owned(),
+        };
+        let _: StartContainerResponse = self.call(runtime_service::START_CONTAINER, req).await?;
+        Ok(())
+    }
+
+    /// `StopContainer` with a `grace` period (rounded up to whole seconds);
+    /// the call deadline is `request + grace` (upstream semantics).
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn stop_container(&self, id: &str, grace: Duration) -> Result<(), CriError> {
+        let req = StopContainerRequest {
+            container_id: id.to_owned(),
+            timeout: ceil_secs(grace),
+        };
+        let deadline = self.timeouts.request.saturating_add(grace);
+        let _: StopContainerResponse = self
+            .unary(runtime_service::STOP_CONTAINER, req, deadline)
+            .await?;
+        Ok(())
+    }
+
+    /// `RemoveContainer`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn remove_container(&self, id: &str) -> Result<(), CriError> {
+        let req = RemoveContainerRequest {
+            container_id: id.to_owned(),
+        };
+        let _: RemoveContainerResponse = self.call(runtime_service::REMOVE_CONTAINER, req).await?;
+        Ok(())
+    }
+
+    /// `ListContainers`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn list_containers(
+        &self,
+        filter: Option<ContainerFilter>,
+    ) -> Result<Vec<Container>, CriError> {
+        let req = ListContainersRequest { filter };
+        let resp: ListContainersResponse = self.call(runtime_service::LIST_CONTAINERS, req).await?;
+        Ok(resp.containers)
+    }
+
+    /// `ContainerStatus` (`NotFound` when the runtime has no such container).
+    ///
+    /// # Errors
+    /// See [`Self::unary`]; a response without a status is `Internal`.
+    pub async fn container_status(&self, id: &str) -> Result<ContainerStatus, CriError> {
+        let req = ContainerStatusRequest {
+            container_id: id.to_owned(),
+            verbose: false,
+        };
+        let resp: ContainerStatusResponse =
+            self.call(runtime_service::CONTAINER_STATUS, req).await?;
+        resp.status.ok_or_else(|| {
+            CriError::new(
+                tonic::Code::Internal,
+                runtime_service::CONTAINER_STATUS,
+                format!("runtime returned no status for container {id}"),
+            )
+        })
+    }
+
+    /// `ExecSync` bounded by `timeout` (`0` = none; rounded up to whole
+    /// seconds); the call deadline is `request + timeout`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn exec_sync(
+        &self,
+        id: &str,
+        cmd: &[String],
+        timeout: Duration,
+    ) -> Result<ExecSyncResponse, CriError> {
+        let req = ExecSyncRequest {
+            container_id: id.to_owned(),
+            cmd: cmd.to_vec(),
+            timeout: ceil_secs(timeout),
+        };
+        let deadline = self.timeouts.request.saturating_add(timeout);
+        self.unary(runtime_service::EXEC_SYNC, req, deadline).await
+    }
+
+    /// `Exec`: the streaming-server URL serving the session.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn exec(&self, req: ExecRequest) -> Result<String, CriError> {
+        let resp: ExecResponse = self.call(runtime_service::EXEC, req).await?;
+        Ok(resp.url)
+    }
+
+    /// `Attach`: the streaming-server URL serving the session.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn attach(&self, req: AttachRequest) -> Result<String, CriError> {
+        let resp: AttachResponse = self.call(runtime_service::ATTACH, req).await?;
+        Ok(resp.url)
+    }
+
+    /// `PortForward`: the streaming-server URL serving the session.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn port_forward(&self, sandbox_id: &str, ports: &[i32]) -> Result<String, CriError> {
+        let req = PortForwardRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+            port: ports.to_vec(),
+        };
+        let resp: PortForwardResponse = self.call(runtime_service::PORT_FORWARD, req).await?;
+        Ok(resp.url)
+    }
+
+    // ------------------------------------------------------------------ image
+
+    /// `ImageStatus`: `None` when the image is not present.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn image_status(&self, image: &str) -> Result<Option<Image>, CriError> {
+        let req = ImageStatusRequest {
+            image: Some(image_spec(image)),
+            verbose: false,
+        };
+        let resp: ImageStatusResponse = self.call(image_service::IMAGE_STATUS, req).await?;
+        Ok(resp.image)
+    }
+
+    /// `PullImage` (bounded by [`CriTimeouts::pull`]): the image reference.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn pull_image(
+        &self,
+        image: &str,
+        auth: Option<AuthConfig>,
+        sandbox_config: Option<PodSandboxConfig>,
+    ) -> Result<String, CriError> {
+        let req = PullImageRequest {
+            image: Some(image_spec(image)),
+            auth,
+            sandbox_config,
+        };
+        let resp: PullImageResponse = self
+            .unary(image_service::PULL_IMAGE, req, self.timeouts.pull)
+            .await?;
+        Ok(resp.image_ref)
+    }
+}
+
+/// `ImageSpec` naming `image`.
+#[must_use]
+pub fn image_spec(image: &str) -> ImageSpec {
+    ImageSpec {
+        image: image.to_owned(),
+        user_specified_image: image.to_owned(),
+        ..ImageSpec::default()
+    }
+}
+
+/// Whole seconds, rounded up, saturating at `i64::MAX`.
+#[must_use]
+pub fn ceil_secs(d: Duration) -> i64 {
+    let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_timeouts_up() {
+        assert_eq!(ceil_secs(Duration::ZERO), 0);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::from_secs(30)), 30);
+        assert_eq!(ceil_secs(Duration::from_millis(30_001)), 31);
+        assert_eq!(ceil_secs(Duration::MAX), i64::MAX);
+    }
+}

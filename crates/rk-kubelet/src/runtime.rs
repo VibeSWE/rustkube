@@ -35,6 +35,10 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// Runtime handler of the pod's `RuntimeClass` (`spec.runtimeClassName`
+    /// resolved through `node.k8s.io/v1` `RuntimeClass.handler`); empty for
+    /// the node's default runtime. Routed by [`crate::router::RuntimeRouter`].
+    pub runtime_handler: String,
 }
 
 /// Sandbox as listed by the runtime.
@@ -519,6 +523,18 @@ pub trait PodRuntime: Send + Sync + 'static {
             format!("runtime unreachable: no offline release for pod {pod_uid}"),
         );
         core::future::ready(Err(e))
+    }
+    /// Pod IPs of `pod_uid`'s sandbox when the **runtime** owns pod
+    /// networking (a CRI runtime such as containerd runs CNI itself), or
+    /// `Ok(None)` when the kubelet attaches the sandbox through its own
+    /// [`PodNetwork`] (default). `Ok(Some(vec![]))` = the runtime owns the
+    /// network but reports no IP (the kubelet treats that as a failed
+    /// sandbox for non-`hostNetwork` pods).
+    fn sandbox_ips(
+        &self,
+        _pod_uid: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        core::future::ready(Ok(None))
     }
     /// Takes the (single) lifecycle event receiver. `None` once taken or when
     /// the runtime has no event stream (the kubelet then relies on resyncs).

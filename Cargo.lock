@@ -1978,6 +1978,7 @@ dependencies = [
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-node",
  "rk-client-api",
  "rk-cni",
  "rk-informer",
@@ -2406,6 +2407,20 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "rustkube-cri-client"
+version = "0.0.1"
+dependencies = [
+ "http",
+ "hyper-util",
+ "prost 0.13.5",
+ "rk-kubelet",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower-service",
 ]
 
 [[package]]

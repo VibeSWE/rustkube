@@ -161,12 +161,14 @@ members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rustkube-cri-client",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
 # superseded Phase-0 spikes (`rk-apigen-spike` -> xtask-apigen + rk-api-meta;
 # `rk-runtime-spike` -> rustkube-anchor + rustkube-rt + rustkube-oci;
-# `rk-wal-spike` -> rk-wal)
+# `rk-wal-spike` -> rk-wal), plus the opt-in `rustkube-cri-client` CRI backend
+# (tonic/prost; checked and tested by `--workspace` CI, never a default build),
 # out of default workspace builds while keeping `cargo test -p <crate>` working.
 default-members = [
     "crates/rk-metrics",
@@ -331,6 +333,7 @@ rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
+rustkube-cri-client = { path = "crates/rustkube-cri-client" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

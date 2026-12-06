@@ -38,7 +38,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
@@ -560,6 +560,42 @@ impl<E: KubeletEnv> Worker<E> {
         })
     }
 
+    /// `spec.runtimeClassName` → `node.k8s.io/v1` `RuntimeClass.handler`
+    /// (upstream `RuntimeClassManager.LookupRuntimeHandler`): empty without
+    /// a class; a missing or unreadable class fails sandbox creation (the
+    /// sync retries with back-off) instead of falling back to the default
+    /// runtime.
+    async fn runtime_handler(&self) -> Result<String> {
+        let Some(name) = self
+            .pod
+            .spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+        else {
+            return Ok(String::new());
+        };
+        match self
+            .sh
+            .deps
+            .client
+            .get_typed::<RuntimeClassObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(rc) => Ok(rc.0.handler),
+            Err(e) if e.is_not_found() => Err(err(
+                ErrorKind::NotFound,
+                format!("runtimeClass {name:?} not found"),
+            )),
+            Err(e) => Err(Error::api(&format!("get runtimeClass {name:?}"), e)),
+        }
+    }
+
     /// The runtime's view of this pod's sandbox.
     async fn observe_sandbox(&self) -> Result<Option<SandboxInfo>> {
         Ok(self
@@ -841,6 +877,60 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// IPs of an adoptable existing sandbox (kubelet restart), `None` if it
+    /// must be (re)created.
+    async fn adoptable_ips(&self, observed: Option<&SandboxInfo>) -> Result<Option<Vec<String>>> {
+        let pod = Arc::clone(&self.pod);
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let net = Arc::clone(&self.sh.deps.network);
+        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
+        // observed pod IPs; a Ready but IP-less sandbox is stale and is
+        // recreated rather than re-`ADD`ed.
+        //
+        // `status` distinguishes a confirmed missing / unready attachment
+        // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
+        // progress — torn down and re-`ADD`ed) from an inconclusive
+        // observation (`Err`: e.g. a transient journal read error): the
+        // latter never destroys a healthy Ready sandbox and its running
+        // containers — the sync fails transiently and observation is retried.
+        //
+        // A runtime that owns pod networking (CRI: the runtime runs CNI
+        // itself, [`PodRuntime::sandbox_ips`]) reports the IPs instead of
+        // the kubelet's own attachment.
+        let runtime_ips = match observed {
+            Some(s) if s.ready && !pod.spec.host_network => {
+                rt.sandbox_ips(&self.uid).await.map_err(|e| {
+                    err(
+                        e.kind(),
+                        format!(
+                            "runtime pod network status is inconclusive (sandbox kept, retrying): {}",
+                            e.detail()
+                        ),
+                    )
+                })?
+            }
+            _ => None,
+        };
+        Ok(match (observed, runtime_ips) {
+            (Some(s), _) if s.ready && pod.spec.host_network => Some(Vec::new()),
+            (Some(s), Some(ips)) if s.ready => (!ips.is_empty()).then_some(ips),
+            (Some(s), None) if s.ready => match net.status(&self.uid).await {
+                Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
+                Ok(_) => None,
+                Err(e) => {
+                    return Err(err(
+                        e.kind(),
+                        format!(
+                            "pod network status is inconclusive (sandbox kept, retrying): {}",
+                            e.detail()
+                        ),
+                    ));
+                }
+            },
+            _ => None,
+        })
+    }
+
     /// Volumes → sandbox → network. `Ok(false)` = not ready yet (retry later).
     ///
     /// An existing sandbox (kubelet restart) is only adopted when the
@@ -860,35 +950,8 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let pod = Arc::clone(&self.pod);
         let rt = Arc::clone(&self.sh.deps.runtime);
-        let net = Arc::clone(&self.sh.deps.network);
         let observed = self.observe_sandbox().await?;
-        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
-        // observed pod IPs; a Ready but IP-less sandbox is stale and is
-        // recreated rather than re-`ADD`ed.
-        //
-        // `status` distinguishes a confirmed missing / unready attachment
-        // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
-        // progress — torn down and re-`ADD`ed) from an inconclusive
-        // observation (`Err`: e.g. a transient journal read error): the
-        // latter never destroys a healthy Ready sandbox and its running
-        // containers — the sync fails transiently and observation is retried.
-        let adopted: Option<Vec<String>> = match &observed {
-            Some(s) if s.ready && pod.spec.host_network => Some(Vec::new()),
-            Some(s) if s.ready => match net.status(&self.uid).await {
-                Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
-                Ok(_) => None,
-                Err(e) => {
-                    return Err(err(
-                        e.kind(),
-                        format!(
-                            "pod network status is inconclusive (sandbox kept, retrying): {}",
-                            e.detail()
-                        ),
-                    ));
-                }
-            },
-            _ => None,
-        };
+        let adopted = self.adoptable_ips(observed.as_ref()).await?;
         if adopted.is_none() {
             // CNI DEL of any leftover attachment state must succeed before
             // a new sandbox gets a fresh ADD.
@@ -897,6 +960,16 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
+            let runtime_handler = match self.runtime_handler().await {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = format!("Failed to create pod sandbox: {}", e.detail());
+                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                        .await;
+                    self.retry_sandbox();
+                    return Ok(false);
+                }
+            };
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),
@@ -908,6 +981,7 @@ impl<E: KubeletEnv> Worker<E> {
                 },
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+                runtime_handler,
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
@@ -949,6 +1023,33 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(ips) = adopted.filter(|ips| !ips.is_empty()) {
             self.st.pod_ips = ips;
             return true;
+        }
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        match rt.sandbox_ips(&self.uid).await {
+            Ok(None) => {}
+            Ok(Some(ips)) if !ips.is_empty() => {
+                self.st.pod_ips = ips;
+                return true;
+            }
+            res => {
+                // The runtime owns the pod network but produced no usable
+                // IP: the sandbox is recreated (with back-off), never
+                // attached a second time by the kubelet's own CNI.
+                let detail = match res {
+                    Err(e) => e.to_string(),
+                    Ok(_) => "runtime reported no pod IP".to_owned(),
+                };
+                let msg = format!(
+                    "Failed to create pod sandbox: failed to get network status for sandbox {:?}: {detail}",
+                    self.uid
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                let _stop = rt.stop_sandbox(&self.uid, Duration::ZERO).await.is_err();
+                let _rm = rt.remove_sandbox(&self.uid).await.is_err();
+                self.retry_sandbox();
+                return false;
+            }
         }
         let att = self.attachment();
         match net.setup(&att).await {

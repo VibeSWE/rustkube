@@ -30,6 +30,7 @@ use rk_api_authentication::TokenRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
+use rk_api_node::RuntimeClass;
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
@@ -146,6 +147,7 @@ impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
 impl FakeKind for Lease {}
+impl FakeKind for RuntimeClass {}
 
 type Key = (String, String, String);
 
@@ -524,6 +526,7 @@ macro_rules! dispatch {
             "configmaps" => $f::<v1::ConfigMap>($($arg),*),
             "secrets" => $f::<v1::Secret>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
+            "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
             other => Err(unsupported(other, "access")),
         }
     };
@@ -1171,6 +1174,10 @@ struct FakeContainer {
 #[derive(Debug)]
 struct RtState {
     sandboxes: BTreeMap<String, (SandboxConfig, bool, u64)>,
+    /// Pod IPs the runtime itself assigns (a CRI runtime running CNI):
+    /// `Some` makes [`PodRuntime::sandbox_ips`] report them for every
+    /// existing sandbox ([`FakeRuntime::manage_network`]).
+    managed_ips: Option<Vec<String>>,
     containers: BTreeMap<String, FakeContainer>,
     scripts: HashMap<String, ContainerScript>,
     ops: Vec<RuntimeOp>,
@@ -1302,6 +1309,7 @@ impl FakeRuntime {
             inner: Arc::new(RtInner {
                 state: Mutex::new(RtState {
                     sandboxes: BTreeMap::new(),
+                    managed_ips: None,
                     containers: BTreeMap::new(),
                     scripts: HashMap::new(),
                     ops: Vec::new(),
@@ -1504,6 +1512,22 @@ impl FakeRuntime {
     #[must_use]
     pub fn sandbox_ready(&self, pod_uid: &str) -> Option<bool> {
         lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
+    }
+
+    /// Makes the runtime own pod networking (like a CRI runtime running
+    /// CNI itself): every existing sandbox reports `ips` through
+    /// [`PodRuntime::sandbox_ips`]. `None` restores kubelet-managed CNI.
+    pub fn manage_network(&self, ips: Option<Vec<String>>) {
+        lock(&self.inner.state).managed_ips = ips;
+    }
+
+    /// The [`SandboxConfig`] `pod_uid`'s sandbox was created with.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|s| s.0.clone())
     }
 
     /// Op log.
@@ -1961,6 +1985,23 @@ impl PodRuntime for FakeRuntime {
         }
         drop(st);
         ready(Ok(()))
+    }
+
+    fn sandbox_ips(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        let st = lock(&self.inner.state);
+        let out = match &st.managed_ips {
+            None => Ok(None),
+            Some(_) if !st.sandboxes.contains_key(pod_uid) => Err(err(
+                ErrorKind::NotFound,
+                format!("sandbox {pod_uid} not found"),
+            )),
+            Some(ips) => Ok(Some(ips.clone())),
+        };
+        drop(st);
+        ready(out)
     }
 
     /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).

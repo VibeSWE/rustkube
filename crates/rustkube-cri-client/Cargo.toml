@@ -1,0 +1,29 @@
+[package]
+name = "rustkube-cri-client"
+description = "Tier 3 (opt-in, never linked into the default binaries): CRI v1 runtime.v1 gRPC client over a Unix socket and the rk-kubelet PodRuntime backend for RuntimeClass handlers `cri:<socket>`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 3 (`cargo xtask dep-lint`): joins the Tier-2 `rk-kubelet` policy core
+# with a CRI runtime. ADR-020 allows `tonic` / `prost` only here and in
+# `rk-etcd-shim`; dep-lint forbids every other workspace crate from linking
+# this one by default (build-graph exit criterion "not linked in default build").
+[dependencies]
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+prost = "0.13"
+rk-kubelet.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tonic = { version = "0.12", default-features = false, features = ["channel", "prost"] }
+tower-service = "0.3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+tonic = { version = "0.12", default-features = false, features = ["channel", "prost", "server"] }
+
+[lints]
+workspace = true

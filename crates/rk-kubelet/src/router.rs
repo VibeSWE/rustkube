@@ -1,0 +1,799 @@
+//! `RuntimeClass` handler dispatch: [`RuntimeRouter`] is a [`PodRuntime`]
+//! that sends each pod to the backend serving its resolved runtime handler
+//! ([`SandboxConfig::runtime_handler`]).
+//!
+//! * The **default** backend serves the empty handler (no
+//!   `runtimeClassName`) plus any explicitly configured alias (e.g. `runc`,
+//!   the handler upstream conformance `RuntimeClass` fixtures name).
+//! * **Alternate** backends (for example `rustkube-cri-client`'s
+//!   `CriPodRuntime` for `cri:<unix-socket>` handlers) serve exactly the
+//!   handler names they were registered under.
+//! * Every other handler fails closed: `create_sandbox` returns
+//!   [`ErrorKind::Config`] (`no runtime for "<handler>" is configured`, the
+//!   upstream containerd wording) **before** any backend is contacted, so a
+//!   pod can never silently run on a runtime it did not ask for.
+//!
+//! Ownership is tracked by pod UID (sandbox) and kubelet container id. After
+//! a kubelet restart the maps are empty: listing calls rebuild them from
+//! every backend, lookups of an unknown owner probe each backend's listing,
+//! and idempotent teardown of an owner that no backend reports (`NotFound`
+//! is success) fans out to every backend.
+
+use core::future::Future;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use crate::error::{ErrorKind, Result, err};
+use crate::runtime::{
+    ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
+    SandboxConfig, SandboxInfo, TeardownHold,
+};
+
+/// Which backend owns a pod / container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Backend {
+    /// The node's default runtime.
+    Default,
+    /// The alternate runtime registered at this index
+    /// ([`RuntimeRouter::with_handler`] order).
+    Alternate(usize),
+}
+
+/// Capacity of the merged event channel ([`RuntimeRouter::take_events`]).
+const MERGED_EVENTS_CAP: usize = 1024;
+
+/// Static dispatcher from `RuntimeClass` handlers to runtime backends (see
+/// the module docs). `D` is the default runtime, `A` the alternate backend
+/// type (one instance per configured handler).
+pub struct RuntimeRouter<D, A> {
+    default: Arc<D>,
+    default_handlers: Vec<String>,
+    alternates: Vec<(String, Arc<A>)>,
+    pods: Mutex<HashMap<String, Backend>>,
+    /// Container id → (owner, pod UID).
+    containers: Mutex<HashMap<String, (Backend, String)>>,
+}
+
+impl<D, A> core::fmt::Debug for RuntimeRouter<D, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RuntimeRouter")
+            .field("default_handlers", &self.default_handlers)
+            .field(
+                "alternates",
+                &self.alternates.iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The fail-closed rejection of an unconfigured handler.
+#[cold]
+#[inline(never)]
+fn unconfigured(handler: &str) -> crate::error::Error {
+    err(
+        ErrorKind::Config,
+        format!("failed to get sandbox runtime: no runtime for {handler:?} is configured"),
+    )
+}
+
+impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
+    /// Router serving only the empty (default) handler from `default`.
+    #[must_use]
+    pub fn new(default: Arc<D>) -> Self {
+        Self {
+            default,
+            default_handlers: vec![String::new()],
+            alternates: Vec::new(),
+            pods: Mutex::new(HashMap::new()),
+            containers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Also serves `handler` (e.g. `runc`) from the default runtime.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Invalid`] if `handler` is already configured.
+    pub fn with_default_handler(mut self, handler: &str) -> Result<Self> {
+        self.ensure_unconfigured(handler)?;
+        self.default_handlers.push(handler.to_owned());
+        Ok(self)
+    }
+
+    /// Serves `handler` from `backend`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Invalid`] if `handler` is empty or already configured.
+    pub fn with_handler(mut self, handler: &str, backend: Arc<A>) -> Result<Self> {
+        if handler.is_empty() {
+            return Err(err(
+                ErrorKind::Invalid,
+                "the empty runtime handler always belongs to the default runtime",
+            ));
+        }
+        self.ensure_unconfigured(handler)?;
+        self.alternates.push((handler.to_owned(), backend));
+        Ok(self)
+    }
+
+    fn ensure_unconfigured(&self, handler: &str) -> Result<()> {
+        if self.resolve(handler).is_some() {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("runtime handler {handler:?} is configured twice"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The backend serving `handler`, `None` if unconfigured (fail closed).
+    #[must_use]
+    pub fn resolve(&self, handler: &str) -> Option<Backend> {
+        if self.default_handlers.iter().any(|h| h == handler) {
+            return Some(Backend::Default);
+        }
+        self.alternates
+            .iter()
+            .position(|(h, _)| h == handler)
+            .map(Backend::Alternate)
+    }
+
+    /// Configured handler names (default ones first).
+    #[must_use]
+    pub fn handlers(&self) -> Vec<&str> {
+        self.default_handlers
+            .iter()
+            .chain(self.alternates.iter().map(|(h, _)| h))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The default runtime.
+    #[must_use]
+    pub fn default_runtime(&self) -> &Arc<D> {
+        &self.default
+    }
+
+    /// The alternate runtime registered for `handler`.
+    #[must_use]
+    pub fn alternate(&self, handler: &str) -> Option<&Arc<A>> {
+        self.alternates
+            .iter()
+            .find(|(h, _)| h == handler)
+            .map(|(_, b)| b)
+    }
+
+    /// Recorded owner of `pod_uid` (no probing).
+    #[must_use]
+    pub fn pod_backend(&self, pod_uid: &str) -> Option<Backend> {
+        lock(&self.pods).get(pod_uid).copied()
+    }
+
+    /// Recorded owner of container `id` (no probing).
+    #[must_use]
+    pub fn container_backend(&self, id: &str) -> Option<Backend> {
+        lock(&self.containers).get(id).map(|(b, _)| *b)
+    }
+
+    fn all(&self) -> impl Iterator<Item = Backend> {
+        core::iter::once(Backend::Default).chain((0..self.alternates.len()).map(Backend::Alternate))
+    }
+
+    fn alt(&self, i: usize) -> Result<&Arc<A>> {
+        self.alternates
+            .get(i)
+            .map(|(_, b)| b)
+            .ok_or_else(|| err(ErrorKind::Runtime, "runtime router: stale backend index"))
+    }
+
+    async fn list_sandboxes_of(&self, b: Backend) -> Result<Vec<SandboxInfo>> {
+        match b {
+            Backend::Default => Box::pin(self.default.list_sandboxes()).await,
+            Backend::Alternate(i) => Box::pin(self.alt(i)?.list_sandboxes()).await,
+        }
+    }
+
+    async fn list_containers_of(
+        &self,
+        b: Backend,
+        pod_uid: Option<&str>,
+    ) -> Result<Vec<ContainerInfo>> {
+        match b {
+            Backend::Default => Box::pin(self.default.list_containers(pod_uid)).await,
+            Backend::Alternate(i) => Box::pin(self.alt(i)?.list_containers(pod_uid)).await,
+        }
+    }
+
+    /// Owner of `pod_uid`: the recorded one, else the first backend listing
+    /// a sandbox (or container) of it. `Ok(None)` = no backend knows it.
+    async fn owner_of_pod(&self, pod_uid: &str) -> Result<Option<Backend>> {
+        if let Some(b) = self.pod_backend(pod_uid) {
+            return Ok(Some(b));
+        }
+        for b in self.all() {
+            let has_sandbox = self
+                .list_sandboxes_of(b)
+                .await?
+                .iter()
+                .any(|s| s.pod_uid == pod_uid);
+            let owns = has_sandbox || !self.list_containers_of(b, Some(pod_uid)).await?.is_empty();
+            if owns {
+                lock(&self.pods).insert(pod_uid.to_owned(), b);
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Owner of container `id`: the recorded one, else the first backend
+    /// listing it. `Ok(None)` = no backend knows it.
+    async fn owner_of_container(&self, id: &str) -> Result<Option<Backend>> {
+        if let Some(b) = self.container_backend(id) {
+            return Ok(Some(b));
+        }
+        for b in self.all() {
+            if let Some(c) = self
+                .list_containers_of(b, None)
+                .await?
+                .into_iter()
+                .find(|c| c.id == id)
+            {
+                lock(&self.pods).entry(c.pod_uid.clone()).or_insert(b);
+                lock(&self.containers).insert(id.to_owned(), (b, c.pod_uid));
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs an idempotent teardown on the owner of `pod_uid`, or on every
+    /// backend when none reports it (each treats `NotFound` as success).
+    async fn on_pod_owner_or_all<F, Fut>(&self, pod_uid: &str, f: F) -> Result<()>
+    where
+        F: Fn(Backend) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        // An inconclusive probe never skips a backend.
+        let owner = self.owner_of_pod(pod_uid).await.unwrap_or_default();
+        let targets: Vec<Backend> = owner.map_or_else(|| self.all().collect(), |b| vec![b]);
+        let mut first_err = None;
+        for b in targets {
+            if let Err(e) = Box::pin(f(b)).await {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Drops every record of a removed pod.
+    fn forget_pod(&self, pod_uid: &str) {
+        lock(&self.pods).remove(pod_uid);
+        lock(&self.containers).retain(|_, (_, uid)| uid != pod_uid);
+    }
+}
+
+#[allow(clippy::manual_async_fn)]
+impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
+    fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let Some(b) = self.resolve(&cfg.runtime_handler) else {
+                return Err(unconfigured(&cfg.runtime_handler));
+            };
+            // A pod never moves between runtimes while any state of it is
+            // left in another one (its RuntimeClass changed only via
+            // delete + recreate, which is a new UID).
+            if let Some(prev) = self.pod_backend(&cfg.pod_uid) {
+                if prev != b {
+                    return Err(err(
+                        ErrorKind::Config,
+                        format!(
+                            "pod {} still owns state in another runtime (handler {:?} requested)",
+                            cfg.pod_uid, cfg.runtime_handler
+                        ),
+                    ));
+                }
+            }
+            // Recorded before the call: a failed creation is cleaned up
+            // through `remove_sandbox`, which must reach the same backend.
+            lock(&self.pods).insert(cfg.pod_uid.clone(), b);
+            match b {
+                Backend::Default => Box::pin(self.default.create_sandbox(cfg)).await,
+                Backend::Alternate(i) => Box::pin(self.alt(i)?.create_sandbox(cfg)).await,
+            }
+        }
+    }
+
+    fn stop_sandbox(
+        &self,
+        pod_uid: &str,
+        grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.on_pod_owner_or_all(pod_uid, |b| async move {
+                match b {
+                    Backend::Default => Box::pin(self.default.stop_sandbox(pod_uid, grace)).await,
+                    Backend::Alternate(i) => {
+                        Box::pin(self.alt(i)?.stop_sandbox(pod_uid, grace)).await
+                    }
+                }
+            })
+            .await
+        }
+    }
+
+    fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let r = self
+                .on_pod_owner_or_all(pod_uid, |b| async move {
+                    match b {
+                        Backend::Default => Box::pin(self.default.remove_sandbox(pod_uid)).await,
+                        Backend::Alternate(i) => {
+                            Box::pin(self.alt(i)?.remove_sandbox(pod_uid)).await
+                        }
+                    }
+                })
+                .await;
+            if r.is_ok() {
+                self.forget_pod(pod_uid);
+            }
+            r
+        }
+    }
+
+    fn stop_sandbox_held(
+        &self,
+        pod_uid: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.on_pod_owner_or_all(pod_uid, |b| {
+                let hold = Arc::clone(&hold);
+                async move {
+                    match b {
+                        Backend::Default => {
+                            Box::pin(self.default.stop_sandbox_held(pod_uid, grace, hold)).await
+                        }
+                        Backend::Alternate(i) => {
+                            Box::pin(self.alt(i)?.stop_sandbox_held(pod_uid, grace, hold)).await
+                        }
+                    }
+                }
+            })
+            .await
+        }
+    }
+
+    fn remove_sandbox_held(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let r = self
+                .on_pod_owner_or_all(pod_uid, |b| {
+                    let hold = Arc::clone(&hold);
+                    async move {
+                        match b {
+                            Backend::Default => {
+                                Box::pin(self.default.remove_sandbox_held(pod_uid, hold)).await
+                            }
+                            Backend::Alternate(i) => {
+                                Box::pin(self.alt(i)?.remove_sandbox_held(pod_uid, hold)).await
+                            }
+                        }
+                    }
+                })
+                .await;
+            if r.is_ok() {
+                self.forget_pod(pod_uid);
+            }
+            r
+        }
+    }
+
+    fn stop_container_held(
+        &self,
+        id: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let owner = self.owner_of_container(id).await.ok().flatten();
+            let targets: Vec<Backend> = owner.map_or_else(|| self.all().collect(), |b| vec![b]);
+            let mut first_err = None;
+            for b in targets {
+                let hold = Arc::clone(&hold);
+                let r = match b {
+                    Backend::Default => {
+                        Box::pin(self.default.stop_container_held(id, grace, hold)).await
+                    }
+                    Backend::Alternate(i) => match self.alt(i) {
+                        Ok(a) => Box::pin(a.stop_container_held(id, grace, hold)).await,
+                        Err(e) => Err(e),
+                    },
+                };
+                if let Err(e) = r {
+                    first_err.get_or_insert(e);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+    }
+
+    fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
+        async move {
+            let mut out = Vec::new();
+            for b in self.all() {
+                let got = self.list_sandboxes_of(b).await?;
+                {
+                    let mut pods = lock(&self.pods);
+                    for s in &got {
+                        pods.entry(s.pod_uid.clone()).or_insert(b);
+                    }
+                }
+                out.extend(got);
+            }
+            Ok(out)
+        }
+    }
+
+    fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let Some(b) = self.owner_of_pod(&cfg.pod_uid).await? else {
+                return Err(err(
+                    ErrorKind::NotFound,
+                    format!("no runtime owns a sandbox of pod {}", cfg.pod_uid),
+                ));
+            };
+            lock(&self.containers).insert(cfg.id.clone(), (b, cfg.pod_uid.clone()));
+            match b {
+                Backend::Default => Box::pin(self.default.create_container(cfg)).await,
+                Backend::Alternate(i) => Box::pin(self.alt(i)?.create_container(cfg)).await,
+            }
+        }
+    }
+
+    fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            match self.owner_of_container(id).await? {
+                Some(Backend::Default) => Box::pin(self.default.start_container(id)).await,
+                Some(Backend::Alternate(i)) => Box::pin(self.alt(i)?.start_container(id)).await,
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not found"),
+                )),
+            }
+        }
+    }
+
+    fn stop_container(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let owner = self.owner_of_container(id).await.ok().flatten();
+            let targets: Vec<Backend> = owner.map_or_else(|| self.all().collect(), |b| vec![b]);
+            let mut first_err = None;
+            for b in targets {
+                let r = match b {
+                    Backend::Default => Box::pin(self.default.stop_container(id, grace)).await,
+                    Backend::Alternate(i) => match self.alt(i) {
+                        Ok(a) => Box::pin(a.stop_container(id, grace)).await,
+                        Err(e) => Err(e),
+                    },
+                };
+                // Fanned-out stops of an id a backend never had are
+                // `NotFound` there; only the owner's verdict matters.
+                match r {
+                    Err(e) if owner.is_none() && e.is_not_found() => {}
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                    Ok(()) => {}
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+    }
+
+    fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let owner = self.owner_of_container(id).await.ok().flatten();
+            let targets: Vec<Backend> = owner.map_or_else(|| self.all().collect(), |b| vec![b]);
+            let mut first_err = None;
+            for b in targets {
+                let r = match b {
+                    Backend::Default => Box::pin(self.default.remove_container(id)).await,
+                    Backend::Alternate(i) => match self.alt(i) {
+                        Ok(a) => Box::pin(a.remove_container(id)).await,
+                        Err(e) => Err(e),
+                    },
+                };
+                if let Err(e) = r {
+                    first_err.get_or_insert(e);
+                }
+            }
+            if first_err.is_none() {
+                lock(&self.containers).remove(id);
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+    }
+
+    fn list_containers(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
+        async move {
+            let targets: Vec<Backend> = match pod_uid.and_then(|u| self.pod_backend(u)) {
+                Some(b) => vec![b],
+                None => self.all().collect(),
+            };
+            let mut out = Vec::new();
+            for b in targets {
+                let got = self.list_containers_of(b, pod_uid).await?;
+                {
+                    let mut ctrs = lock(&self.containers);
+                    let mut pods = lock(&self.pods);
+                    for c in &got {
+                        ctrs.entry(c.id.clone())
+                            .or_insert_with(|| (b, c.pod_uid.clone()));
+                        pods.entry(c.pod_uid.clone()).or_insert(b);
+                    }
+                }
+                out.extend(got);
+            }
+            Ok(out)
+        }
+    }
+
+    fn exec_sync(
+        &self,
+        id: &str,
+        cmd: &[String],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<ExecResult>> + Send {
+        async move {
+            match self.owner_of_container(id).await? {
+                Some(Backend::Default) => Box::pin(self.default.exec_sync(id, cmd, timeout)).await,
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.exec_sync(id, cmd, timeout)).await
+                }
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not found"),
+                )),
+            }
+        }
+    }
+
+    fn list_leaked_pod_uids(&self) -> impl Future<Output = Result<LeakedRootfsInventory>> + Send {
+        async move {
+            let mut inv = Box::pin(self.default.list_leaked_pod_uids()).await?;
+            for (_, a) in &self.alternates {
+                let more = Box::pin(a.list_leaked_pod_uids()).await?;
+                inv.pod_uids.extend(more.pod_uids);
+                inv.unreadable_markers = inv
+                    .unreadable_markers
+                    .saturating_add(more.unreadable_markers);
+            }
+            inv.pod_uids.sort_unstable();
+            inv.pod_uids.dedup();
+            Ok(inv)
+        }
+    }
+
+    fn list_offline_pod_uids(&self) -> impl Future<Output = Result<Vec<String>>> + Send {
+        async move {
+            let mut out = Box::pin(self.default.list_offline_pod_uids()).await?;
+            for (_, a) in &self.alternates {
+                out.extend(Box::pin(a.list_offline_pod_uids()).await?);
+            }
+            out.sort_unstable();
+            out.dedup();
+            Ok(out)
+        }
+    }
+
+    fn kill_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            // Offline paths never probe a (possibly dead) runtime: only the
+            // recorded owner, else the default runtime's on-host state.
+            match self.pod_backend(pod_uid) {
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.kill_pod_offline(pod_uid, hold)).await
+                }
+                _ => Box::pin(self.default.kill_pod_offline(pod_uid, hold)).await,
+            }
+        }
+    }
+
+    fn release_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            match self.pod_backend(pod_uid) {
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.release_pod_offline(pod_uid, hold)).await
+                }
+                _ => Box::pin(self.default.release_pod_offline(pod_uid, hold)).await,
+            }
+        }
+    }
+
+    fn sandbox_ips(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        async move {
+            match self.owner_of_pod(pod_uid).await? {
+                Some(Backend::Alternate(i)) => Box::pin(self.alt(i)?.sandbox_ips(pod_uid)).await,
+                _ => Box::pin(self.default.sandbox_ips(pod_uid)).await,
+            }
+        }
+    }
+
+    /// Merges every backend's event stream. With a single stream it is
+    /// returned as is; several are forwarded into one bounded channel by
+    /// tasks on the current Tokio runtime (without a runtime only the
+    /// default backend's stream is returned, the others rely on resyncs).
+    fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
+        let mut rxs: Vec<mpsc::Receiver<RuntimeEvent>> = Vec::new();
+        rxs.extend(self.default.take_events());
+        for (_, a) in &self.alternates {
+            rxs.extend(a.take_events());
+        }
+        if rxs.len() <= 1 {
+            return rxs.pop();
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return rxs.into_iter().next();
+        };
+        let (tx, rx) = mpsc::channel(MERGED_EVENTS_CAP);
+        for mut src in rxs {
+            let tx = tx.clone();
+            drop(handle.spawn(async move {
+                while let Some(ev) = src.recv().await {
+                    if tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        Some(rx)
+    }
+
+    fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
+        match self.pod_backend(pod_uid) {
+            Some(Backend::Alternate(i)) => match self.alternates.get(i) {
+                Some((_, a)) => a.sandbox_netns(pod_uid),
+                None => self.default.sandbox_netns(pod_uid),
+            },
+            _ => self.default.sandbox_netns(pod_uid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeRuntime;
+
+    fn router() -> RuntimeRouter<FakeRuntime, FakeRuntime> {
+        RuntimeRouter::new(Arc::new(FakeRuntime::default()))
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("cri:/run/x.sock", Arc::new(FakeRuntime::default()))
+            .expect("cri")
+    }
+
+    fn sandbox(uid: &str, handler: &str) -> SandboxConfig {
+        SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            runtime_handler: handler.to_owned(),
+            ..SandboxConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_by_handler_and_fails_closed() {
+        let r = router();
+        assert_eq!(r.resolve(""), Some(Backend::Default));
+        assert_eq!(r.resolve("runc"), Some(Backend::Default));
+        assert_eq!(r.resolve("cri:/run/x.sock"), Some(Backend::Alternate(0)));
+        assert_eq!(r.resolve("kata"), None);
+
+        r.create_sandbox(&sandbox("a", "")).await.expect("default");
+        r.create_sandbox(&sandbox("b", "cri:/run/x.sock"))
+            .await
+            .expect("alternate");
+        let e = r
+            .create_sandbox(&sandbox("c", "kata"))
+            .await
+            .expect_err("unconfigured handler");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.detail().contains("no runtime for \"kata\""), "{e}");
+        assert_eq!(r.pod_backend("c"), None, "rejected before any backend");
+
+        let d = r.default_runtime().list_sandboxes().await.expect("list");
+        let a = r
+            .alternate("cri:/run/x.sock")
+            .expect("alt")
+            .list_sandboxes()
+            .await
+            .expect("list");
+        assert_eq!(
+            d.iter().map(|s| s.pod_uid.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(
+            a.iter().map(|s| s.pod_uid.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert_eq!(r.list_sandboxes().await.expect("all").len(), 2);
+
+        // A pod never switches runtimes while state of it remains.
+        let e = r
+            .create_sandbox(&sandbox("b", ""))
+            .await
+            .expect_err("moved pod");
+        assert_eq!(e.kind(), ErrorKind::Config);
+
+        r.remove_sandbox("b").await.expect("remove");
+        assert_eq!(r.pod_backend("b"), None);
+        assert!(
+            r.alternate("cri:/run/x.sock")
+                .expect("alt")
+                .list_sandboxes()
+                .await
+                .expect("list")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rediscovers_owners_after_restart_and_fans_out_teardown() {
+        let alt = Arc::new(FakeRuntime::default());
+        let def = Arc::new(FakeRuntime::default());
+        alt.create_sandbox(&sandbox("p", "cri:/run/x.sock"))
+            .await
+            .expect("pre-existing");
+        // A fresh router (kubelet restart) knows nothing yet.
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("cri:/run/x.sock", Arc::clone(&alt))
+            .expect("cri");
+        assert_eq!(r.pod_backend("p"), None);
+        assert_eq!(
+            r.owner_of_pod("p").await.expect("probe"),
+            Some(Backend::Alternate(0))
+        );
+        // Unknown pods: idempotent teardown reaches every backend.
+        r.remove_sandbox("ghost")
+            .await
+            .expect("NotFound is success");
+        r.remove_sandbox("p").await.expect("remove");
+        assert!(alt.list_sandboxes().await.expect("list").is_empty());
+        // Duplicate / empty alternate registrations are rejected.
+        assert!(r.ensure_unconfigured("cri:/run/x.sock").is_err());
+        assert!(r.ensure_unconfigured("").is_err());
+        let dup = RuntimeRouter::<FakeRuntime, FakeRuntime>::new(Arc::clone(&def))
+            .with_handler("", Arc::clone(&alt));
+        assert_eq!(
+            dup.map(|_| ()).expect_err("empty").kind(),
+            ErrorKind::Invalid
+        );
+    }
+}

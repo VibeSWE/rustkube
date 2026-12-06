@@ -62,6 +62,7 @@ pub mod manager;
 pub mod node;
 pub(crate) mod pod_worker;
 pub mod probes;
+pub mod router;
 pub mod runtime;
 pub mod status;
 pub mod volumes;
