@@ -690,21 +690,14 @@ fn handle_metrics(
     method: Method,
     accept: &str,
 ) -> (Response<ResBody>, u16, String) {
-    if method != Method::Get {
-        let msg = "only GET is allowed on /metrics".to_owned();
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(
-                405,
-                "MethodNotAllowed",
-                msg.clone(),
-            )),
-        ));
-        return (resp, 405, msg);
-    }
+    // `legacyregistry.Handler()` serves every method (`DefaultMetrics`,
+    // `staging/src/k8s.io/apiserver/pkg/server/routes/metrics.go:36-39`; the
+    // DELETE-resets variant is only installed with profiling, which is not
+    // served here), authorized with the lower-cased method as the verb.
+    let verb = rk_wire::Verb::for_non_resource(method).as_str();
     let attrs = AuthzAttributes {
         identity,
-        verb: "get",
+        verb,
         resource_request: false,
         api_group: "",
         resource: "",
@@ -716,12 +709,12 @@ fn handle_metrics(
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
             format!(
-                "forbidden: User {:?} cannot get path \"/metrics\"",
+                "forbidden: User {:?} cannot {verb} path \"/metrics\"",
                 identity.username
             )
         } else {
             format!(
-                "forbidden: User {:?} cannot get path \"/metrics\": {reason}",
+                "forbidden: User {:?} cannot {verb} path \"/metrics\": {reason}",
                 identity.username
             )
         };
@@ -813,7 +806,10 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header_list(&req, &http::header::ACCEPT);
+    // Only the first `Accept` header is negotiated: upstream reads
+    // `req.Header.Get("Accept")`
+    // (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/negotiation/negotiate.go:52`).
+    let accept = header(&req, http::header::ACCEPT).to_owned();
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);

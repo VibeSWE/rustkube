@@ -2066,7 +2066,9 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     let (anon_403, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
     assert_eq!(anon_403, 403);
 
-    let (code_405, _) = raw_https_request(
+    // Upstream `DefaultMetrics` serves every method, authorized with the
+    // method as the non-resource verb (`routes/metrics.go:36-39`).
+    let (post_metrics, post_body) = raw_https_request(
         handle.local_addr(),
         "POST",
         "/metrics",
@@ -2076,7 +2078,7 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     )
     .await
     .unwrap();
-    assert_eq!(code_405, 405);
+    assert_eq!(post_metrics, 200, "POST /metrics: {post_body}");
 
     let (code_403, _) = raw_https_get(handle.local_addr(), "/metrics", &ca_pem, alice_creds).await;
     assert_eq!(code_403, 403);
@@ -2121,9 +2123,10 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     );
     assert!(
         records.iter().any(|r| r.path == "/metrics"
-            && r.decision == AuditDecision::NotEvaluated
-            && r.status_code == 405),
-        "/metrics 405 must be audited"
+            && r.verb == "post"
+            && r.decision == AuditDecision::Allow
+            && r.status_code == 200),
+        "POST /metrics must be authorized as verb post and audited"
     );
     assert!(
         records.iter().any(|r| r.username == "alice"
@@ -8292,6 +8295,110 @@ async fn ek15_ek14_shipped_pre_body_paths() {
             "{target} {ua}: {resp}"
         );
     }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// A2-P2-HTTP R2 through the shipped server: dot / `%` object names are
+/// authorized then `400` (also on the `pods/log` node-proxy route), routes
+/// outside go-restful are Go's plain `404`, `/metrics` serves every method,
+/// a collection PUT is `405`, and only the first `Accept` line is
+/// negotiated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_r2_shipped_names_routes_and_accept() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+    let req = |method: &'static str,
+               path: &'static str,
+               headers: &'static [(&'static str, &'static str)]| {
+        let ca_pem = ca_pem.clone();
+        async move {
+            raw_https_request(addr, method, path, &ca_pem, admin, headers)
+                .await
+                .unwrap()
+        }
+    };
+    let cms = "/api/v1/namespaces/default/configmaps";
+    let invalid = r#""message":"Name parameter invalid: \"..\": may not be '..'","reason":"BadRequest","code":400"#;
+    for (method, path) in [
+        ("GET", "/api/v1/namespaces/default/configmaps/%2e%2e"),
+        ("DELETE", "/api/v1/namespaces/default/configmaps/%2e%2e"),
+        ("GET", "/api/v1/namespaces/default/pods/%2e%2e/log"),
+        ("GET", "/api/v1/nodes/%2e%2e"),
+    ] {
+        let (code, body) = req(method, path, &[]).await;
+        assert_eq!(code, 400, "{method} {path}: {body}");
+        assert!(body.contains(invalid), "{method} {path}: {body}");
+    }
+    let (code, body) = req("GET", "/api/v1/namespaces/default/configmaps/a%25b", &[]).await;
+    assert_eq!(code, 400, "{body}");
+    assert!(
+        body.contains(r#"Name parameter invalid: \"a%b\": may not contain '%'"#),
+        "{body}"
+    );
+    // The pre-body authorizer routes the dot name as a resource request, so
+    // the PUT body is read (its name is checked against the URL first).
+    let put = "PUT /api/v1/namespaces/default/configmaps/%2e%2e HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 62\r\n\r\n{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"c\"}}";
+    let (code, resp) = raw_tls_exchange_bytes(
+        addr,
+        &ca_pem,
+        admin,
+        put.as_bytes(),
+        Duration::from_secs(10),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 400, "{resp}");
+    assert!(
+        resp.contains("the name of the object (c) does not match the name on the URL (..)"),
+        "{resp}"
+    );
+
+    for path in ["/bogus", "/apis/bogus.io/v1", "/openapi/v9"] {
+        let (code, body) = req("GET", path, &[]).await;
+        assert_eq!(
+            (code, body.as_str()),
+            (404, "404 page not found\n"),
+            "{path}"
+        );
+    }
+    let (code, body) = req("POST", "/apis", &[]).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"APIGroupList\""), "{body}");
+    for method in ["POST", "HEAD", "DELETE"] {
+        let (code, body) = req(method, "/metrics", &[]).await;
+        assert_eq!(code, 200, "{method} /metrics: {body}");
+    }
+    let (code, body) = req("PUT", cms, &[("content-type", "application/json")]).await;
+    assert_eq!(code, 405, "{body}");
+    assert!(
+        body.contains("the server does not allow this method on the requested resource"),
+        "{body}"
+    );
+
+    let (code, body) = req(
+        "GET",
+        cms,
+        &[("accept", "text/html"), ("accept", "application/json")],
+    )
+    .await;
+    assert_eq!(code, 406, "{body}");
+    assert!(body.contains(r#"406: Not Acceptable\n\nAvailable representations: application/json, application/yaml"#), "{body}");
+    let (code, body) = req(
+        "GET",
+        cms,
+        &[("accept", "application/json"), ("accept", "text/html")],
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
 
     handle.shutdown().await.unwrap();
 }

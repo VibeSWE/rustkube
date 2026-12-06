@@ -1,9 +1,10 @@
 //! Regression tests for the round-2 audit P2 HTTP / error-envelope findings
-//! (EK8, EK10, EK12 / PA-6 / DL15, EK13, EK14, EK15): every expectation is
-//! the body upstream `kube-apiserver` v1.37.3 answers for the same request.
+//! (EK8, EK10, EK12 / PA-6 / DL15, EK13, EK14, EK15, and the R2 residuals):
+//! every expectation is the body upstream `kube-apiserver` v1.37.3 answers
+//! for the same request.
 
-use rk_apiserver::ApiPipeline;
-use rk_apiserver::rest::{RestReply, RestRequest, RestResponse};
+use rk_apiserver::rest::{PreBodyDecision, RestReply, RestRequest, RestResponse};
+use rk_apiserver::{ApiPipeline, Authorizer, AuthzAttributes, Decision};
 use rk_client_api::Identity;
 use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
@@ -32,6 +33,7 @@ struct Req<'a> {
     body: &'a [u8],
     content_type: &'a str,
     user_agent: &'a str,
+    accept: &'a str,
 }
 
 impl<'a> Req<'a> {
@@ -42,16 +44,24 @@ impl<'a> Req<'a> {
             body: b"",
             content_type: "application/json",
             user_agent: "",
+            accept: "application/json",
         }
     }
 }
 
 fn send(api: &ApiPipeline<MvccCacher>, r: &Req<'_>) -> RestResponse {
+    match send_reply(api, r) {
+        RestReply::Response(resp) => resp,
+        _ => panic!("unexpected stream reply for {}", r.target),
+    }
+}
+
+fn send_reply(api: &ApiPipeline<MvccCacher>, r: &Req<'_>) -> RestReply {
     let id = Identity::new("system:admin").with_group("system:masters");
-    match block_on(api.handle(&RestRequest {
+    block_on(api.handle(&RestRequest {
         method: r.method,
         target: r.target,
-        accept: "application/json",
+        accept: r.accept,
         content_type: r.content_type,
         body: r.body,
         identity: &id,
@@ -59,10 +69,7 @@ fn send(api: &ApiPipeline<MvccCacher>, r: &Req<'_>) -> RestResponse {
         raw_items: false,
         if_none_match: "",
         accept_encoding: "",
-    })) {
-        RestReply::Response(resp) => resp,
-        _ => panic!("unexpected stream reply for {}", r.target),
-    }
+    }))
 }
 
 fn status_of(resp: &RestResponse) -> Value {
@@ -375,5 +382,361 @@ fn ek15_unroutable_paths_are_not_found() {
     assert_eq!(
         send(&a, &Req::new(Method::Get, &format!("{CMS}/c"))).code,
         200
+    );
+}
+
+fn name_invalid(name: &str, why: &str) -> Value {
+    json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+           "message": format!("Name parameter invalid: {name:?}: {why}"),
+           "reason": "BadRequest", "code": 400})
+}
+
+const ROUTE_NOT_FOUND: &str = "the server could not find the requested resource";
+
+/// R2 (a): a `.` / `..` object name (also percent-encoded) and a name
+/// holding `%` are routed and authorized like any name, then rejected by
+/// the storage `KeyFunc` check (`store.go:281-306`,
+/// `validate/content/path.go:37-62`) before any storage access.
+#[test]
+fn r2_dot_and_percent_names_are_name_parameter_invalid() {
+    let a = api();
+    let dotdot = "may not be '..'";
+    for (target, name, why) in [
+        (format!("{CMS}/%2e%2e"), "..", dotdot),
+        (format!("{CMS}/%2E%2e"), "..", dotdot),
+        (format!("{CMS}/.."), "..", dotdot),
+        (format!("{CMS}/.%2e/"), "..", dotdot),
+        (format!("{CMS}/%2e"), ".", "may not be '.'"),
+        (format!("{CMS}/a%25b"), "a%b", "may not contain '%'"),
+        ("/api/v1/nodes/%2e%2e".to_owned(), "..", dotdot),
+        ("/api/v1/namespaces/%2e%2e".to_owned(), "..", dotdot),
+        (
+            "/apis/apps/v1/namespaces/ns/deployments/%2e%2e".to_owned(),
+            "..",
+            dotdot,
+        ),
+    ] {
+        for method in [Method::Get, Method::Delete] {
+            let r = send(&a, &Req::new(method, &target));
+            assert_eq!(
+                status_of(&r),
+                name_invalid(name, why),
+                "{method:?} {target}"
+            );
+        }
+    }
+    // `pods/status` registers no DELETE: that stays its `405`.
+    let status = "/api/v1/namespaces/ns/pods/%2e%2e/status";
+    let r = send(&a, &Req::new(Method::Get, status));
+    assert_eq!(status_of(&r), name_invalid("..", dotdot));
+    assert_eq!(send(&a, &Req::new(Method::Delete, status)).code, 405);
+    let target = format!("{CMS}/%2e%2e");
+    let patch = Req {
+        body: b"{}",
+        content_type: "application/merge-patch+json",
+        ..Req::new(Method::Patch, &target)
+    };
+    assert_eq!(status_of(&send(&a, &patch)), name_invalid("..", dotdot));
+    let put = |body: &'static [u8]| {
+        status_of(&send(
+            &a,
+            &Req {
+                body,
+                ..Req::new(Method::Put, &target)
+            },
+        ))
+    };
+    assert_eq!(
+        put(br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":".."}}"#),
+        name_invalid("..", dotdot)
+    );
+    // `checkName` (`handlers/update.go`) precedes the storage key.
+    assert_eq!(
+        put(br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c"}}"#)["message"],
+        "the name of the object (c) does not match the name on the URL (..)"
+    );
+    // POST / HEAD are not routed on the item path (`405`); an unknown
+    // subresource or resource is an unmatched route (`404`).
+    for method in [Method::Post, Method::Head] {
+        assert_eq!(send(&a, &Req::new(method, &target)).code, 405, "{method:?}");
+    }
+    for t in [
+        format!("{CMS}/%2e%2e/status"),
+        "/api/v1/namespaces/ns/bogusres/%2e%2e".to_owned(),
+    ] {
+        let s = status_of(&send(&a, &Req::new(Method::Get, &t)));
+        assert_eq!(
+            (s["code"].clone(), s["message"].clone()),
+            (json!(404), json!(ROUTE_NOT_FOUND)),
+            "{t}"
+        );
+        assert_eq!(s["details"], json!({}), "{t}");
+    }
+    // A watch never builds a key from the name (`store.go` `Watch`).
+    let watch = format!("{target}?watch=true&timeoutSeconds=1");
+    assert!(
+        !matches!(send_reply(&a, &Req::new(Method::Get, &watch)), RestReply::Response(r) if r.code == 400),
+        "named watch"
+    );
+    // A dot namespace stays unroutable; storage was never touched.
+    let r = send(
+        &a,
+        &Req::new(Method::Get, "/api/v1/namespaces/%2e%2e/configmaps/c"),
+    );
+    assert_eq!(r.code, 404);
+    let (_, list) = json_of(call(&a, Method::Get, CMS, &Value::Null));
+    let names: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["c"]);
+}
+
+/// Allows everything but `delete` of the object named `..`.
+struct DenyDotDotDelete;
+
+impl Authorizer for DenyDotDotDelete {
+    fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+        if a.verb == "delete" && a.name == ".." {
+            Decision::Deny(String::new())
+        } else {
+            Decision::Allow
+        }
+    }
+}
+
+/// R2 (a): the dot name is authorized as the resource request it is (name
+/// `..`), before the `400` and before the body is read.
+#[test]
+fn r2_dot_names_are_authorized_as_resource_requests() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_authorizer(DenyDotDotDelete);
+    let target = format!("{CMS}/%2e%2e");
+    let r = send(&a, &Req::new(Method::Delete, &target));
+    assert_eq!(r.code, 403);
+    let msg = status_of(&r)["message"].as_str().unwrap().to_owned();
+    assert!(msg.starts_with(r#"configmaps ".." is forbidden"#), "{msg}");
+    assert_eq!(
+        status_of(&send(&a, &Req::new(Method::Get, &target)))["code"],
+        400
+    );
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let pre = |m| block_on(a.authorize_request(m, &target, &id));
+    assert_eq!(pre(Method::Put).unwrap(), PreBodyDecision::Allow);
+    assert_eq!(pre(Method::Delete).unwrap_err().code(), 403);
+}
+
+/// R2 (b): `/apis`, `/apis/<g>` and `/openapi/*` are `NonGoRestfulMux`
+/// handlers serving every method, the go-restful discovery services and
+/// `/version` are GET-only (`server/handler.go:121-154`); anything outside
+/// the go-restful roots is Go's plain-text `404 page not found`; a collection
+/// PUT is the generic `405`.
+#[test]
+fn r2_non_resource_routes_match_upstream() {
+    let a = api();
+    for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
+        for target in [
+            "/apis",
+            "/apis/apps",
+            "/openapi/v2",
+            "/openapi/v3",
+            "/openapi/v3/api/v1",
+            "/openapi/v3/apis/apps/v1",
+        ] {
+            assert_eq!(
+                send(&a, &Req::new(method, target)).code,
+                200,
+                "{method:?} {target}"
+            );
+        }
+        for target in ["/api", "/api/v1", "/version"] {
+            let r = send(&a, &Req::new(method, target));
+            assert_eq!(status_of(&r)["message"], NOT_ALLOWED, "{method:?} {target}");
+        }
+        assert_eq!(
+            send(&a, &Req::new(method, "/healthz")).code,
+            200,
+            "{method:?}"
+        );
+    }
+    for target in ["/livez", "/readyz", "/healthz/ping", "/openapi/v3"] {
+        assert_eq!(
+            send(&a, &Req::new(Method::Head, target)).code,
+            200,
+            "HEAD {target}"
+        );
+    }
+    for (method, target) in [
+        (Method::Get, "/bogus"),
+        (Method::Get, "/bogus/x"),
+        (Method::Get, "/x/y/z"),
+        (Method::Get, "/apis/bogus"),
+        (Method::Get, "/apis/bogus.io/v1"),
+        (Method::Get, "/apis/bogus.io/v1/namespaces/ns/foos"),
+        (Method::Get, "/openapi/v9"),
+        (Method::Get, "/healthz/bogus"),
+        (Method::Get, "/metrics/x"),
+        (Method::Post, "/bogus"),
+    ] {
+        let r = send(&a, &Req::new(method, target));
+        assert_eq!(r.code, 404, "{method:?} {target}");
+        assert_eq!(r.content_type, "text/plain; charset=utf-8", "{target}");
+        assert_eq!(r.body, b"404 page not found\n", "{target}");
+    }
+    for target in [
+        "/api/bogus",
+        "/api/v9",
+        "/api/v1/bogus",
+        "/apis/apps/v9",
+        "/apis/apps/v1/bogus",
+        "/api/v1/namespaces/ns/namespaces/x",
+        "/api/v1/namespaces/ns/namespaces",
+    ] {
+        let s = status_of(&send(&a, &Req::new(Method::Get, target)));
+        assert_eq!(s["message"], ROUTE_NOT_FOUND, "{target}");
+        assert_eq!(s["details"], json!({}), "{target}");
+    }
+    // An unknown OpenAPI v3 group-version: bare `404`, before `Accept`.
+    let r = send(
+        &a,
+        &Req {
+            accept: "text/html",
+            ..Req::new(Method::Get, "/openapi/v3/bogus")
+        },
+    );
+    assert_eq!((r.code, r.content_type, r.body.len()), (404, "", 0));
+    for target in [
+        CMS,
+        "/api/v1/nodes",
+        "/api/v1/configmaps",
+        "/apis/apps/v1/namespaces/ns/deployments",
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                body: b"{}",
+                ..Req::new(Method::Put, target)
+            },
+        );
+        assert_eq!(r.code, 405, "PUT {target}");
+        assert_eq!(status_of(&r)["message"], NOT_ALLOWED, "PUT {target}");
+        assert_eq!(status_of(&r)["details"], json!({}), "PUT {target}");
+    }
+}
+
+/// R2 (d): go-restful's route-level `Accept` check (`jsr311.go:132-154`,
+/// `route.go:86-111`): a range must be `*/*` or exactly a `Produces` type.
+#[test]
+fn r2_go_restful_accept_check() {
+    let a = api();
+    let media = "application/json, application/yaml, application/vnd.kubernetes.protobuf";
+    let item = format!("{CMS}/c");
+    for (target, accept, available) in [
+        (item.as_str(), "text/html", media.to_owned()),
+        (item.as_str(), "application/*", media.to_owned()),
+        (
+            CMS,
+            "text/html",
+            format!(
+                "{media}, application/json;stream=watch, application/vnd.kubernetes.protobuf;stream=watch"
+            ),
+        ),
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                accept,
+                ..Req::new(Method::Get, target)
+            },
+        );
+        assert_eq!(
+            status_of(&r),
+            json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                   "message": format!("406: Not Acceptable\n\nAvailable representations: {available}"),
+                   "reason": "NotAcceptable", "details": {}, "code": 406}),
+            "{target} {accept}"
+        );
+    }
+    for accept in [
+        "",
+        "*/*",
+        "text/html, application/json",
+        "application/json;q=0.5, text/html",
+        "text/html;q=1, */*;q=0.1",
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                accept,
+                ..Req::new(Method::Get, &item)
+            },
+        );
+        assert_eq!(r.code, 200, "{accept:?}");
+    }
+}
+
+/// R2 (c): review bodies carry the same `transformDecodeError` framing, and
+/// a body summary that does not start with `{` is hex (`rest.go:355-370`).
+#[test]
+fn r2_review_decode_errors_are_framed() {
+    let a = api().with_auth_apis();
+    let ssar = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+    let lsar = "/apis/authorization.k8s.io/v1/namespaces/ns/localsubjectaccessreviews";
+    let peek = r#"json: cannot unmarshal array into Go value of type struct { APIVersion string "json:\"apiVersion,omitempty\""; Kind string "json:\"kind,omitempty\"" }"#;
+    for (target, body, want) in [
+        (
+            ssar,
+            &b""[..],
+            "the object provided is unrecognized (must be of type SelfSubjectAccessReview): couldn't get version/kind; json parse error: unexpected end of JSON input (<empty>)".to_owned(),
+        ),
+        (
+            ssar,
+            b"[]",
+            format!("the object provided is unrecognized (must be of type SelfSubjectAccessReview): couldn't get version/kind; json parse error: {peek} (5b5d)"),
+        ),
+        (
+            CMS,
+            b"[]",
+            format!("the object provided is unrecognized (must be of type ConfigMap): couldn't get version/kind; json parse error: {peek} (5b5d)"),
+        ),
+        (
+            ssar,
+            br#"{"apiVersion":"v1","kind":"Pod"}"#,
+            "Pod in version \"v1\" cannot be handled as a SelfSubjectAccessReview: converting (v1.Pod) to (authorization.SelfSubjectAccessReview): unknown conversion".to_owned(),
+        ),
+        (
+            lsar,
+            br#"{"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview"}"#,
+            "SubjectAccessReview in version \"v1\" cannot be handled as a LocalSubjectAccessReview: converting (v1.SubjectAccessReview) to (authorization.LocalSubjectAccessReview): unknown conversion".to_owned(),
+        ),
+        (
+            ssar,
+            br#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectAccessReview"}"#,
+            "SelfSubjectAccessReview in version \"v1\" cannot be handled as a SelfSubjectAccessReview: no kind \"SelfSubjectAccessReview\" is registered for version \"authentication.k8s.io/v1\" in scheme \"pkg/api/legacyscheme/scheme.go:30\"".to_owned(),
+        ),
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                body,
+                ..Req::new(Method::Post, target)
+            },
+        );
+        assert_eq!(r.code, 400, "{target} {}", String::from_utf8_lossy(body));
+        assert_eq!(status_of(&r)["message"], want.as_str(), "{target}");
+    }
+    let s = status_of(&send(
+        &a,
+        &Req {
+            body: b"{bad",
+            ..Req::new(Method::Post, ssar)
+        },
+    ));
+    let msg = s["message"].as_str().unwrap();
+    assert!(
+        msg.starts_with("the object provided is unrecognized (must be of type SelfSubjectAccessReview): couldn't get version/kind; json parse error: ")
+            && msg.ends_with(" ({bad)"),
+        "{msg}"
     );
 }

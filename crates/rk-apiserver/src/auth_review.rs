@@ -39,24 +39,30 @@ use crate::error::{ApiError, ApiResult, gr};
 use crate::pipeline::{ApiPipeline, TokenReviewer, WriteOpts};
 use crate::rest::{
     RestReply, RestRequest, decode_body_for_review, message_reply_for_review, negotiate_for_review,
-    with_warnings_for_review,
+    type_meta_mismatch_for, with_warnings_for_review,
 };
 use crate::ssa::check_write_options;
 
+/// A decoded review / `TokenRequest` naming another `apiVersion` / `kind`
+/// (empty fields default to the endpoint's) is upstream's
+/// `transformDecodeError` conversion `400`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:244-256`).
 fn check_review_type_meta(tm: &TypeMeta, expected_av: &str, expected_kind: &str) -> ApiResult<()> {
-    if !tm.api_version.is_empty() && tm.api_version != expected_av {
-        return Err(ApiError::bad_request(format!(
-            "the API version in the data ({}) does not match the expected API version ({expected_av})",
-            tm.api_version
-        )));
+    let av = if tm.api_version.is_empty() {
+        expected_av
+    } else {
+        tm.api_version.as_str()
+    };
+    let kind = if tm.kind.is_empty() {
+        expected_kind
+    } else {
+        tm.kind.as_str()
+    };
+    if av == expected_av && kind == expected_kind {
+        return Ok(());
     }
-    if !tm.kind.is_empty() && tm.kind != expected_kind {
-        return Err(ApiError::bad_request(format!(
-            "the kind in the data ({}) does not match the expected kind ({expected_kind})",
-            tm.kind
-        )));
-    }
-    Ok(())
+    let group = expected_av.split_once('/').map_or("", |(g, _)| g);
+    Err(type_meta_mismatch_for(av, kind, expected_kind, group))
 }
 
 #[cold]
@@ -90,15 +96,12 @@ fn token_request_error(name: &str, err: &rk_authn::AuthError) -> ApiError {
     }
 }
 
+/// `400` for an empty `spec.token`, after admission
+/// (`pkg/registry/authentication/tokenreview/storage.go:79-81`).
 #[cold]
 #[inline(never)]
 fn empty_token_review_error() -> ApiError {
-    let mut errs = ErrorList::new();
-    errs.push(MetaFieldError::required(
-        &FieldPath::new("spec.token"),
-        "token must not be empty",
-    ));
-    ApiError::invalid("authentication.k8s.io", "TokenReview", "", &errs)
+    ApiError::bad_request("token is required for TokenReview in authentication")
 }
 
 impl<S: KvStore> ApiPipeline<S>
@@ -1685,7 +1688,7 @@ pub(crate) mod tests {
             .await
             .expect("secret");
 
-        // P2-1: Empty spec.token rejected with 422 Invalid.
+        // P2-1: Empty spec.token rejected like upstream (`400`, after admission).
         let r_empty = pipe
             .handle(&post_json(
                 "/apis/authentication.k8s.io/v1/tokenreviews",
@@ -1695,7 +1698,12 @@ pub(crate) mod tests {
             .await
             .into_response()
             .expect("resp");
-        assert_eq!(r_empty.code, 422);
+        assert_eq!(r_empty.code, 400);
+        let v_empty: serde_json::Value = serde_json::from_slice(&r_empty.body).expect("json");
+        assert_eq!(
+            v_empty["message"],
+            "token is required for TokenReview in authentication"
+        );
 
         // P2-1: Sanitized error on unknown kid.
         let fake_hdr = base64::Engine::encode(

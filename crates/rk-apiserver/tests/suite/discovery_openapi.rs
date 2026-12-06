@@ -1185,13 +1185,23 @@ fn http_repeated_list_header_lines_combine() {
             )
             .await;
             assert_eq!(c, 304, "h2={h2}");
-            // The second Accept line is the only usable one.
+            // `Accept` is the exception: only its first line is negotiated
+            // (`req.Header.Get("Accept")`, `negotiate.go:52`).
+            let (c, _, _) = send_raw(
+                addr,
+                h2,
+                "GET",
+                "/apis",
+                &[("accept", "text/html"), ("accept", "application/json")],
+            )
+            .await;
+            assert_eq!(c, 406, "h2={h2}");
             let (c, h, _) = send_raw(
                 addr,
                 h2,
                 "GET",
-                "/openapi/v3",
-                &[("accept", "text/html"), ("accept", "application/json")],
+                "/apis",
+                &[("accept", "application/json"), ("accept", "text/html")],
             )
             .await;
             assert_eq!(c, 200, "h2={h2}");
@@ -1566,12 +1576,12 @@ fn installs_after_bundle_load_refresh_openapi() {
 
 const MIME_V2_PB: &str = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
 
-/// P2-4 / EK8 / EK10: authorized writes on discovery and OpenAPI documents
-/// are go-restful's generic `405` (`details: {}`, no `Allow` header);
-/// unauthorized ones stay `403`. `HEAD` is served only where upstream's
-/// non-go-restful mux serves it (`/apis`, `/apis/<g>`, OpenAPI); the
-/// GET-only go-restful routes (`/api`, `/api/<v>`, `/apis/<g>/<v>`) answer
-/// `405`.
+/// P2-4 / EK8 / EK10: authorized writes on the GET-only go-restful
+/// discovery routes (`/api`, `/api/<v>`, `/apis/<g>/<v>`) are go-restful's
+/// generic `405` (`details: {}`, no `Allow` header). `/apis`, `/apis/<g>`
+/// and OpenAPI live on upstream's `NonGoRestfulMux`, which serves the
+/// document for every method (`apiserver/pkg/server/handler.go:121-154`).
+/// Unauthorized requests stay `403` everywhere.
 #[test]
 fn discovery_and_openapi_reject_writes_after_authorization() {
     let api = api().with_authorizer(BootstrapRbac::new());
@@ -1586,10 +1596,15 @@ fn discovery_and_openapi_reject_writes_after_authorization() {
         "/openapi/v3",
         "/openapi/v3/apis/apps/v1",
     ] {
+        let get_only = matches!(target, "/api" | "/api/v1" | "/apis/apps/v1");
         for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
             let r = call(&api, &anon, method, target, "application/json");
             assert_eq!(r.code, 403, "{method:?} {target}");
             let r = call(&api, &admin(), method, target, "application/json");
+            if !get_only {
+                assert_eq!(r.code, 200, "{method:?} {target}");
+                continue;
+            }
             assert_eq!(r.code, 405, "{method:?} {target}");
             assert_eq!(header(&r, "Allow"), None, "{method:?} {target}");
             let b = body_json(&r);
@@ -1600,7 +1615,6 @@ fn discovery_and_openapi_reject_writes_after_authorization() {
             );
             assert_eq!(b["details"], serde_json::json!({}));
         }
-        let get_only = matches!(target, "/api" | "/api/v1" | "/apis/apps/v1");
         assert_eq!(
             call(&api, &admin(), Method::Head, target, "").code,
             if get_only { 405 } else { 200 },

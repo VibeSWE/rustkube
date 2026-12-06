@@ -43,9 +43,9 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage, field_of,
-    get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
-    status_replays, stored_meta, validate,
+    Splice, check_gvk, convert, cr_gr, decode_body, decode_request, decode_storage, encode_storage,
+    field_of, get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
+    status_replays, stored_meta, validate, validate_request_kind,
 };
 use super::terminating_error;
 use super::watch::WatchTarget;
@@ -778,6 +778,8 @@ where
     async fn cr_dispatch(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let ns = c.ns;
         match (c.verb, c.info.subresource) {
+            // Collection PUT: the generic route `405` (see `resource_kind`).
+            (Verb::Update, _) if c.name().is_empty() => Err(ApiError::method_not_allowed()),
             (Verb::Get, "" | "status") => {
                 let n = negotiate(c.req.accept, EndpointKind::Get)?;
                 self.read_barrier(c.q().resource_version).await?;
@@ -1469,9 +1471,9 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
-        check_gvk(&obj, &r.crd, &r.ver)?;
+        let (obj, mut warnings) = decode_request(&r.crd, &r.ver, c.req.body, fv)?;
         let meta = meta_of(&obj, fv, &mut warnings)?;
+        validate_request_kind(&obj, &r.crd, &meta.name)?;
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
@@ -1592,9 +1594,14 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
-        check_gvk(&obj, &r.crd, &r.ver)?;
+        let (obj, mut warnings) = decode_request(&r.crd, &r.ver, c.req.body, fv)?;
         let meta = meta_of(&obj, fv, &mut warnings)?;
+        // Validation runs after the URL-name and resourceVersion checks
+        // `cr_update` performs first (upstream `update.go` `checkName`, then
+        // `store.Update`'s unconditional-update `422`).
+        if meta.name == c.name() && !meta.resource_version.is_empty() {
+            validate_request_kind(&obj, &r.crd, &meta.name)?;
+        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),

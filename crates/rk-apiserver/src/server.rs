@@ -748,7 +748,10 @@ where
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let head = method == Method::Head;
-    let accept = header_list(&req, &http::header::ACCEPT);
+    // Only the first `Accept` line is negotiated: upstream reads
+    // `req.Header.Get("Accept")` (go-restful `jsr311.go:135`,
+    // `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/negotiation/negotiate.go:52`).
+    let accept = header(&req, http::header::ACCEPT).to_owned();
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);

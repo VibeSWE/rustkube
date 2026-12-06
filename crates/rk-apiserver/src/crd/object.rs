@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 use rk_api_meta::validation::{
-    FieldPath, name_is_dns_subdomain, validate_object_meta, validate_object_meta_update,
+    ErrorList, FieldError, FieldPath, name_is_dns_subdomain, validate_object_meta,
+    validate_object_meta_update,
 };
 use rk_api_meta::{ObjectMeta, Status, StatusCause};
 use rk_crd::{CompiledCrd, CompiledVersion};
@@ -99,6 +100,92 @@ fn diagnostic(d: &rk_schema::FieldDiagnostic) -> String {
         rk_schema::DiagnosticKind::UnknownField => format!("unknown field {path:?}"),
         rk_schema::DiagnosticKind::DuplicateKey => format!("duplicate field {path:?}"),
     }
+}
+
+/// A create / update request body as upstream's unstructured JSON
+/// serializer (`schemaCoercingDecoder`,
+/// `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:1317-1460`)
+/// reads it, every failure framed by `transformDecodeError`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go:244-256`):
+/// an unreadable type or a missing `kind` is `the object provided is
+/// unrecognized`, a malformed `metadata` or body is `<Kind> in version "<v>"
+/// cannot be handled as a <Kind>`. Then the request's `apiVersion` must be
+/// the endpoint's (`handlers/create.go:145`, `handlers/update.go:133`).
+pub(crate) fn decode_request(
+    crd: &CompiledCrd,
+    ver: &CompiledVersion,
+    body: &[u8],
+    fv: FieldValidation,
+) -> ApiResult<(Value, Vec<String>)> {
+    let target = crd.names.kind.as_str();
+    let parsed = serde_json::from_slice::<Value>(body);
+    let peek = match &parsed {
+        Ok(v) => crate::rest::peek_type_meta_of(v),
+        Err(_) => crate::rest::peek_type_meta(body),
+    };
+    let (av, kind) = peek.map_err(|inner| {
+        crate::rest::unrecognized_object(
+            target,
+            &format!("couldn't get version/kind; json parse error: {inner}"),
+            body,
+        )
+    })?;
+    if kind.is_empty() {
+        return Err(crate::rest::unrecognized_object(
+            target,
+            &format!(
+                "Object 'Kind' is missing in '{}'",
+                String::from_utf8_lossy(body)
+            ),
+            body,
+        ));
+    }
+    let version = av.split_once('/').map_or(av.as_str(), |(_, v)| v);
+    let frame = |msg: &str| {
+        ApiError::bad_request(format!(
+            "{kind} in version {version:?} cannot be handled as a {target}: {msg}"
+        ))
+    };
+    if let Some(m) = parsed.as_ref().ok().and_then(|v| v.get("metadata")) {
+        if !m.is_object() && !m.is_null() {
+            return Err(frame(&format!(
+                "json: cannot unmarshal {} into Go value of type v1.ObjectMeta",
+                crate::rest::go_json_type(m)
+            )));
+        }
+    }
+    let out = decode_body(ver, body, fv).map_err(|e| {
+        if e.code() == 400 {
+            frame(e.message())
+        } else {
+            e
+        }
+    })?;
+    let want = crd.api_version(&ver.name);
+    if av != want {
+        return Err(ApiError::bad_request(format!(
+            "the API version in the data ({av}) does not match the expected API version ({want})"
+        )));
+    }
+    Ok(out)
+}
+
+/// Validation's type check of a decoded create / update body
+/// (`customResourceValidator.ValidateTypeMeta`,
+/// `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresource/validator.go`):
+/// `422` `kind: Invalid value: "<kind>": must be <Kind>`.
+pub(crate) fn validate_request_kind(obj: &Value, crd: &CompiledCrd, name: &str) -> ApiResult<()> {
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == crd.names.kind {
+        return Ok(());
+    }
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("kind"),
+        kind,
+        format!("must be {}", crd.names.kind),
+    ));
+    Err(ApiError::invalid(&crd.group, kind, name, &errs))
 }
 
 /// Requires `apiVersion` / `kind` of a request body to name `ver`.
