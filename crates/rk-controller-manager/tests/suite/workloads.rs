@@ -41,6 +41,7 @@ use super::{
     template,
 };
 
+mod a2_r2;
 mod cd4;
 mod r2;
 mod r3;
@@ -340,7 +341,9 @@ async fn daemonset_places_pods_by_selector_affinity_taints_and_tracks_nodes() {
             p.metadata.label(CONTROLLER_REVISION_HASH_LABEL),
             Some(hash.as_str())
         );
-        assert_eq!(p.metadata.label("pod-template-generation"), Some("1"));
+        // Upstream `daemonset_util.go:35,115`: `pod-template-generation` is
+        // omitted unless `deprecated.daemonset.template.generation` is set.
+        assert_eq!(p.metadata.label("pod-template-generation"), None);
         assert!(
             p.spec.tolerations.iter().any(|t| t.key == TAINT_NOT_READY
                 && t.effect == NO_EXECUTE
@@ -413,11 +416,19 @@ async fn daemonset_places_pods_by_selector_affinity_taints_and_tracks_nodes() {
         }];
     });
     eventually(&server, "ds", "agent tolerates n2 and rolls", || {
+        let crs = owned_crs(&server, "ds", &ds.metadata.uid);
+        let Some(newest) = crs.iter().max_by_key(|c| c.revision) else {
+            return false;
+        };
+        let Some(nh) = newest.metadata.label(CONTROLLER_REVISION_HASH_LABEL) else {
+            return false;
+        };
         let pods = pods_of(&server, "ds", "agent");
-        nodes_of(&pods) == set_of(&["n2", "n3", "n5"])
+        nh != hash
+            && nodes_of(&pods) == set_of(&["n2", "n3", "n5"])
             && pods
                 .iter()
-                .all(|p| p.metadata.label("pod-template-generation") == Some("2"))
+                .all(|p| p.metadata.label(CONTROLLER_REVISION_HASH_LABEL) == Some(nh))
             && ds_status_is(&server, "ds", "agent", (3, 3, 3, 3, 3, 0, 0))
     })
     .await;
@@ -2022,15 +2033,21 @@ async fn node_lifecycle_rate_limits_tainting_per_zone_and_detects_full_disruptio
             .all(|n| node_has(&server, n, TAINT_NOT_READY, NO_SCHEDULE))
     );
 
-    // zb recovers: za (fully disrupted, not all zones) taints at the
-    // normal rate again, one node per token.
+    // zb recovers: za (fully disrupted, not all zones) swaps from 0 QPS to
+    // 0.1 QPS with a drained burst-1 bucket (`rate_limited_queue.go:294`), so
+    // no token issues during the first 10s, then one node per 10s.
     post_status(&server, "b1", &[("Ready", "True")], wall(&clock));
     eventually(&server, "zones", "b1 observed ready", || {
         !node_has(&server, "b1", TAINT_NOT_READY, NO_SCHEDULE)
     })
     .await;
     clock.advance(Duration::from_secs(5));
-    eventually(&server, "zones", "tainting resumes", || {
+    consistently("drained bucket after 0->0.1 QPS swap", SHORT, || {
+        no_execute_count(&server, &a) == 0
+    })
+    .await;
+    clock.advance(Duration::from_secs(5));
+    eventually(&server, "zones", "tainting resumes after 10s", || {
         no_execute_count(&server, &a) >= 1
     })
     .await;

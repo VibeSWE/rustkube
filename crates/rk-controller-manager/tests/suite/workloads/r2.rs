@@ -20,7 +20,7 @@ use rk_controller_manager::workloads::common::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE,
 };
 use rk_controller_manager::workloads::daemonset::target_node;
-use rk_controller_manager::workloads::disruption::UNMANAGED_PODS_MESSAGE;
+use rk_controller_manager::workloads::disruption::REASON_UNMANAGED_PODS;
 use rk_controller_manager::workloads::job::{
     COMPLETE, FAILED, JOB_COMPLETION_INDEX, JOB_INDEX_FAILURE_COUNT, JOB_TRACKING_FINALIZER,
     SUCCESS_CRITERIA_MET, SUSPENDED,
@@ -1006,6 +1006,8 @@ async fn r2_pdb_unmanaged_pods_replication_controllers_and_generic_scale() {
         })
         .await;
     }
+    // Upstream `disruption.go:751`: unmanaged pods emit an `UnmanagedPods`
+    // Warning Event rather than stuffing text into the condition message.
     let msg = server
         .get::<PodDisruptionBudget>("pdb2", "mixed")
         .and_then(|b| {
@@ -1017,9 +1019,20 @@ async fn r2_pdb_unmanaged_pods_replication_controllers_and_generic_scale() {
         .map(|c| c.message)
         .unwrap_or_default();
     assert!(
-        msg.starts_with(UNMANAGED_PODS_MESSAGE) && msg.ends_with("mix-1"),
-        "{msg}"
+        msg.is_empty(),
+        "expected empty condition message, got {msg:?}"
     );
+    eventually(&server, "pdb2", "UnmanagedPods warning event", || {
+        server
+            .list::<rk_api_core::Event>(Some("pdb2"))
+            .iter()
+            .any(|e| {
+                e.involved_object.name == "mixed"
+                    && e.type_ == "Warning"
+                    && e.reason == REASON_UNMANAGED_PODS
+            })
+    })
+    .await;
     stop(h).await;
 }
 

@@ -24,9 +24,7 @@ use rk_controller_manager::ResourceInfo;
 use rk_controller_manager::workloads::common::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE,
 };
-use rk_controller_manager::workloads::disruption::{
-    MAX_CONDITION_MESSAGE_BYTES, UNMANAGED_PODS_MESSAGE,
-};
+use rk_controller_manager::workloads::disruption::REASON_UNMANAGED_PODS;
 use rk_controller_manager::workloads::job::{
     COMPLETE, CONTROLLER_UID_LABEL, FAILED, FAILURE_TARGET, JOB_COMPLETION_INDEX,
     JOB_INDEX_FAILURE_COUNT, JOB_TRACKING_FINALIZER, REASON_BACKOFF_LIMIT, REASON_DEADLINE,
@@ -113,7 +111,10 @@ async fn r3_node_lifecycle_lease_circuit_breaker() {
     peer.heartbeat().await;
     let gets = || server.gets_of("coordination.k8s.io", "leases", "n1");
 
-    // (1) The Lease informer stalls while the kubelet keeps renewing.
+    // (1) The Lease informer stalls while the kubelet keeps renewing: the
+    // first live GET sees a newer RV, trips the controller-wide consistency
+    // gate (`node_lifecycle_controller.go:850,972`), and suspends health
+    // decisions until the informer catches up.
     server.hold_watch_events("coordination.k8s.io", "leases");
     for i in 1..=10 {
         server.mutate_lease(NODE_LEASE_NAMESPACE, "n1", |l| {
@@ -121,9 +122,21 @@ async fn r3_node_lifecycle_lease_circuit_breaker() {
         });
         peer.advance(10).await;
     }
-    // 100s > the 40s grace twice over: every live read saw a newer renewal.
-    eventually(&server, "", "live Lease reads", || gets() >= 2).await;
+    eventually(
+        &server,
+        "",
+        "live Lease read tripped consistency gate",
+        || gets() >= 1,
+    )
+    .await;
     consistently("renewing node stays healthy", SHORT, || {
+        healthy(&server, "n1")
+    })
+    .await;
+    // Release watch events so the Lease informer catches up and clears the gate.
+    server.release_watch_events("coordination.k8s.io", "leases");
+    peer.advance(5).await;
+    consistently("caught-up renewal keeps node healthy", SHORT, || {
         healthy(&server, "n1")
     })
     .await;
@@ -140,16 +153,16 @@ async fn r3_node_lifecycle_lease_circuit_breaker() {
     })
     .await;
 
-    // (3) Reads recover (the last renewal counts once more), then the
-    // Lease changes WITHOUT a renewal while the informer still lags.
+    // (3) Reads recover, then the Lease changes WITHOUT a renewal while the
+    // informer stalls.
     server.clear_get_faults();
-    let g0 = gets();
-    peer.advance(5).await;
-    eventually(&server, "", "read recovered", || gets() > g0).await;
+    server.hold_watch_events("coordination.k8s.io", "leases");
     server.mutate_lease(NODE_LEASE_NAMESPACE, "n1", |l| {
         l.spec.holder_identity = Some("n1-restarted".to_owned());
     });
+    let g0 = gets();
     peer.advance(60).await;
+    eventually(&server, "", "live read saw lagging RV", || gets() > g0).await;
     consistently("lagging informer: decision suspended", SHORT, || {
         healthy(&server, "n1")
     })
@@ -1212,23 +1225,37 @@ async fn r3_pdb_generic_scale_rechecked_and_unmanaged_message_bounded() {
         None,
         Some(IntOrString::from(1)),
     ));
-    let message = || {
-        server
-            .get::<PodDisruptionBudget>("pdb3", "flood")
-            .and_then(|b| {
-                b.status
-                    .conditions
-                    .into_iter()
-                    .find(|c| c.type_ == "DisruptionAllowed")
-            })
-            .map(|c| c.message)
-            .unwrap_or_default()
-    };
-    eventually(&server, "pdb3", "bounded unmanaged message", || {
-        let m = message();
-        m.starts_with(UNMANAGED_PODS_MESSAGE) && m.ends_with("more)")
-    })
+    // Upstream `disruption.go:751`: unmanaged pods emit an `UnmanagedPods`
+    // Warning Event and keep the `DisruptionAllowed` condition message empty.
+    eventually(
+        &server,
+        "pdb3",
+        "UnmanagedPods warning event for flood",
+        || {
+            server
+                .list::<rk_api_core::Event>(Some("pdb3"))
+                .iter()
+                .any(|e| {
+                    e.involved_object.name == "flood"
+                        && e.type_ == "Warning"
+                        && e.reason == REASON_UNMANAGED_PODS
+                })
+        },
+    )
     .await;
-    assert!(message().len() <= MAX_CONDITION_MESSAGE_BYTES);
+    let msg = server
+        .get::<PodDisruptionBudget>("pdb3", "flood")
+        .and_then(|b| {
+            b.status
+                .conditions
+                .into_iter()
+                .find(|c| c.type_ == "DisruptionAllowed")
+        })
+        .map(|c| c.message)
+        .unwrap_or_default();
+    assert!(
+        msg.is_empty(),
+        "expected empty condition message, got {msg:?}"
+    );
     stop(h).await;
 }
