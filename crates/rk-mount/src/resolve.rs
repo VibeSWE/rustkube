@@ -312,7 +312,9 @@ pub fn resolve_internal_in_root(root: impl AsFd, rel: &str) -> Result<Resolved> 
 /// ever added below a *restricting* default ACL (one that masks requested
 /// bits yet still grants group or other access), where the component is
 /// created owner-read-only (`0400`) and re-moded only once that exact
-/// `0400` inode, owned by our euid, born (`STATX_BTIME`, else `ctime`) after
+/// `0400` inode, owned by our euid (or, on a root-squashed NFS export, by
+/// the server's mapped UID: see `OwnerProof`), born (`STATX_BTIME`, else
+/// `ctime`) after
 /// the `mkdirat` began, carrying exactly the inherited ACLs, is proven to
 /// hold the name. A directory that a writer swaps in under a just-created
 /// name — an empty private `0700`, or an ACL-masked `02750` with the same
@@ -420,10 +422,32 @@ fn create_dir_component(
     name: &str,
     path: &str,
     mode: Mode,
+    before_open: impl FnMut(BorrowedFd<'_>, &str),
+) -> Result<OwnedFd> {
+    create_dir_component_with(parent, name, path, mode, classify_owner_proof, before_open)
+}
+
+/// [`create_dir_component`] with the [`OwnerProof`] classifier `owner_proof`
+/// ([`classify_owner_proof`] outside tests, which inject a fixed proof to
+/// emulate a root-squashed NFS export on a local filesystem).
+fn create_dir_component_with(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &str,
+    mode: Mode,
+    owner_proof: fn(BorrowedFd<'_>) -> OwnerProof,
     mut before_open: impl FnMut(BorrowedFd<'_>, &str),
 ) -> Result<OwnedFd> {
     if let Some(default) = restricting_default_acl(parent, mode) {
-        return create_under_default_acl(parent, &default, name, path, mode, before_open);
+        return create_under_default_acl(
+            parent,
+            &default,
+            owner_proof,
+            name,
+            path,
+            mode,
+            before_open,
+        );
     }
     let made = mkdirat_exact(parent, name, mode)?;
     before_open(parent, name);
@@ -468,6 +492,8 @@ const ADDABLE_SPECIAL_BITS: u32 = 0o3000;
 /// private `0700` nor an ACL-masked `0750` directory that a writer of the
 /// parent could swap in matches.
 const PROBE_MODE: u32 = 0o400;
+/// `statfs(2)` `f_type` of NFS (`NFS_SUPER_MAGIC`), all versions.
+const NFS_SUPER_MAGIC: i64 = 0x6969;
 
 /// `(want, have, target)`: the requested mode, the current mode and the
 /// add-only target (requested `rwx` bits, inherited and requested special
@@ -558,6 +584,7 @@ fn restricting_default_acl(parent: BorrowedFd<'_>, mode: Mode) -> Option<acl::Ac
 fn create_under_default_acl(
     parent: BorrowedFd<'_>,
     default: &acl::Acl,
+    owner_proof: fn(BorrowedFd<'_>) -> OwnerProof,
     name: &str,
     path: &str,
     mode: Mode,
@@ -583,7 +610,7 @@ fn create_under_default_acl(
     };
     let st = fs::fstat(&dir).map_err(Error::sys("fstat(created dir)"))?;
     let proven = add_only_target(mode, &st)
-        .filter(|_| default_acl_explains(&parent_before, default, &st, dir.as_fd()));
+        .filter(|_| default_acl_explains(&parent_before, default, owner_proof, &st, dir.as_fd()));
     if let Some((_, _, target)) = proven {
         fs::fchmod(&dir, Mode::from_raw_mode(target)).map_err(Error::sys("fchmod(created dir)"))?;
     }
@@ -596,8 +623,11 @@ fn create_under_default_acl(
 ///
 /// 1. its `rwx` bits equal the ACL-masked [`PROBE_MODE`] (`0400`): no
 ///    swapped private `0700` or ACL-masked `0750` directory matches;
-/// 2. it is owned by our euid: no other (non-root) pod's directory is ever
-///    re-moded;
+/// 2. it is owned by our euid — or, only where `owner_proof(dir)` is
+///    [`OwnerProof::ServerMapped`] (a root-squashed NFS export), by the
+///    server's mapped UID: no other pod's directory is ever re-moded
+///    (locally the UID check rejects it; on such an export the server's
+///    own owner check makes the `fchmod` fail `EPERM`);
 /// 3. it was born no earlier than `parent`'s `ctime` before the `mkdirat`
 ///    ([`born_since`]);
 /// 4. it has no entry besides `.` and `..`;
@@ -606,6 +636,7 @@ fn create_under_default_acl(
 fn default_acl_explains(
     parent_before: &Stat,
     default: &acl::Acl,
+    owner_proof: fn(BorrowedFd<'_>) -> OwnerProof,
     st: &Stat,
     dir: BorrowedFd<'_>,
 ) -> bool {
@@ -613,11 +644,54 @@ fn default_acl_explains(
         return false;
     };
     st.st_mode & PERM_BITS == probe.perm_bits
-        && st.st_uid == rustix::process::geteuid().as_raw()
+        && (st.st_uid == rustix::process::geteuid().as_raw()
+            || owner_proof(dir) == OwnerProof::ServerMapped)
         && born_since(parent_before, st, dir)
         && is_empty_dir(dir)
         && acl::read(dir, acl::ACCESS) == Ok(probe.access)
         && matches!(acl::read(dir, acl::DEFAULT), Ok(Some(ref d)) if d == default)
+}
+
+/// Which owner of the `0400` probe directory proves it was created by our
+/// `mkdirat` ([`default_acl_explains`] step 2; Astra R5, Rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerProof {
+    /// Only our euid. Always so on a local filesystem (ext4, xfs, btrfs,
+    /// tmpfs), where our `mkdirat` always yields `st_uid == euid`, so any
+    /// other owner is a directory another pod swapped in (and root's
+    /// `CAP_FOWNER` would let the `fchmod` through).
+    Euid,
+    /// Our euid or any UID the server mapped us to: on an NFS export that
+    /// squashes us (root squash / all squash) the server assigns its
+    /// anonymous UID to our `mkdirat`, and — as it grants us no override —
+    /// itself fails the `fchmod` with `EPERM` on any directory that UID does
+    /// not own.
+    ServerMapped,
+}
+
+/// [`OwnerProof::ServerMapped`] only if `dir`, the `0400` probe directory,
+/// is on NFS (`NFS_SUPER_MAGIC`) **and** the server denies us search (`x`)
+/// on it, which proves it applies no root override for us (the squashed
+/// case): a `no_root_squash` root or an unsquashed caller searches fine and
+/// keeps the strict [`OwnerProof::Euid`] check, as does every failure.
+fn classify_owner_proof(dir: BorrowedFd<'_>) -> OwnerProof {
+    // `f_type`'s width differs per architecture (as in `mount.rs`).
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let nfs = fs::fstatfs(dir).is_ok_and(|sfs| sfs.f_type as i64 == NFS_SUPER_MAGIC);
+    if !nfs {
+        return OwnerProof::Euid;
+    }
+    let search = fs::openat(
+        dir,
+        ".",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    );
+    if matches!(search, Err(Errno::ACCESS)) {
+        OwnerProof::ServerMapped
+    } else {
+        OwnerProof::Euid
+    }
 }
 
 /// `true` if `dir` (`st`) was not created before `parent_before` was taken:
@@ -695,12 +769,15 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    use super::{create_dir_component, ensure_dir_beneath, ensure_dir_beneath_strict};
+    use super::{
+        OwnerProof, classify_owner_proof, create_dir_component, create_dir_component_with,
+        ensure_dir_beneath, ensure_dir_beneath_strict,
+    };
     use crate::error::{Errno, Error};
     use crate::mkdir::{
         Mkdir, mkdirat_after_unshare, parse_status_umask, thread_umask, unshare_fs,
     };
-    use rustix::fd::{AsFd, OwnedFd};
+    use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
     use rustix::fs::{self, AtFlags, Gid, Mode, OFlags, Uid, XattrFlags};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1112,6 +1189,73 @@ mod tests {
         assert!(same_file(&fresh.unwrap(), &t.join("fresh")));
         assert_eq!(mode_of(&t.join("fresh")), 0o2770, "unswapped: re-moded");
         assert_eq!(entries(&t), set(["fresh", "ours", "target"]));
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// `chown 65534:65534` of `parent/name`: emulates the anonymous owner a
+    /// root-squashed NFS server assigns to our `mkdirat` (root only).
+    fn squash_owner(parent: BorrowedFd<'_>, name: &str) {
+        let anon = (Some(Uid::from_raw(65534)), Some(Gid::from_raw(65534)));
+        fs::chownat(parent, name, anon.0, anon.1, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+    }
+
+    /// Astra R5 P1 (Rule 3, root-squashed NFS + restricting default ACL
+    /// `u::rwx,g::r-x,o::---`): the `02400` probe directory comes back owned
+    /// by the server's anonymous UID, not our euid. On a squashing export
+    /// ([`OwnerProof::ServerMapped`], injected) it is still re-moded to
+    /// `02770` — never left `02400`, untraversable for `fsGroup` — while a
+    /// foreign-owned `02750` directory swapped in under the name stays
+    /// untouched. With the production classifier (a local filesystem, or an
+    /// export that lets root `chown`, so not squashing) a directory owned by
+    /// anyone but our euid is never `fchmod`ed. Skipped unless root (only
+    /// root can `chown`).
+    #[test]
+    fn server_mapped_owner_under_default_acl_is_re_moded_only_when_squashed() {
+        if !rustix::process::geteuid().is_root() {
+            eprintln!("skipping: emulating a server-mapped owner needs root");
+            return;
+        }
+        let t = scratch("aclsquash");
+        set_mode(&t, 0o2770);
+        if !set_default_acl(&t, &minimal_acl(7, 5, 0)) {
+            return;
+        }
+        let root = open_dir(&t);
+        let want = Mode::from_raw_mode(0o2770);
+        let squashed: fn(BorrowedFd<'_>) -> OwnerProof = |_| OwnerProof::ServerMapped;
+        type OwnerProofCase = (&'static str, fn(BorrowedFd<'_>) -> OwnerProof, u32);
+        let cases: [OwnerProofCase; 2] = [
+            ("nfs", squashed, 0o2770),
+            ("local", classify_owner_proof, 0o2400),
+        ];
+        for (name, proof, expect) in cases {
+            let Some(res) = with_thread_umask(0o022, || {
+                create_dir_component_with(root.as_fd(), name, name, want, proof, squash_owner)
+            }) else {
+                return;
+            };
+            assert!(same_file(&res.unwrap(), &t.join(name)), "{name}");
+            assert_eq!(mode_of(&t.join(name)), expect, "{name}");
+            let uid = std::fs::symlink_metadata(t.join(name)).unwrap().uid();
+            assert_eq!(uid, 65534, "{name}: fixture owner");
+        }
+        // Squashed export, swapped foreign-owned `02750` victim: untouched.
+        std::fs::create_dir(t.join("victim")).unwrap();
+        squash_owner(root.as_fd(), "victim");
+        assert_eq!(mode_of(&t.join("victim")), 0o2750, "fixture: ACL-masked");
+        let Some(res) = with_thread_umask(0o022, || {
+            let swap = |parent: BorrowedFd<'_>, name: &str| {
+                squash_owner(parent, name);
+                fs::renameat(parent, name, parent, "ours").unwrap();
+                fs::renameat(parent, "victim", parent, name).unwrap();
+            };
+            create_dir_component_with(root.as_fd(), "target", "target", want, squashed, swap)
+        }) else {
+            return;
+        };
+        assert!(same_file(&res.unwrap(), &t.join("target")));
+        assert_eq!(mode_of(&t.join("target")), 0o2750, "never widened");
+        assert_eq!(mode_of(&t.join("ours")), 0o2400, "probe mode, untouched");
         std::fs::remove_dir_all(&t).ok();
     }
 
