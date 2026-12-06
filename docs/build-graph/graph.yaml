@@ -2167,7 +2167,7 @@
   title: Periodic time/retention-based MVCC compaction in server
   phase: 2
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-mvcc-cacher
   - rustkube-server-single
@@ -2402,7 +2402,7 @@
   title: Built-in metrics.k8s.io/v1beta1
   phase: 2
   track: '10'
-  status: todo
+  status: done
   reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): metrics.k8s.io/v1beta1 is not in discovery and kubectl top reports 'Metrics API not available'."
   depends_on:
   - rk-apiserver-core
@@ -2835,7 +2835,7 @@
   title: Porcupine KVModel + watch validator ported into rk-dst, driving rk-apiserver over HTTP
   phase: 3
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-dst
   - rk-apiserver-core
