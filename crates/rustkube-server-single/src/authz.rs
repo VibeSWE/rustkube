@@ -266,16 +266,60 @@ pub async fn write_kubelet_client_migration_marker(
     }
 }
 
+/// Reads [`KEY_RBAC_MIGRATION_MARKER`] together with its MVCC `mod_rev`
+/// (`None` when never written), for compare-and-swap marker updates.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_migration_marker_with_rev(
+    store: &RaftStore,
+) -> Result<Option<(Vec<u8>, Revision)>, ServerError> {
+    store
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| (e.value.to_vec(), e.mod_rev)))
+        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+}
+
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
 pub async fn read_rbac_migration_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
-    store
-        .get(KEY_RBAC_MIGRATION_MARKER, None)
+    read_rbac_migration_marker_with_rev(store)
         .await
-        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
-        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+        .map(|opt| opt.map(|(v, _)| v))
+}
+
+/// Conditionally persists `payload` under [`KEY_RBAC_MIGRATION_MARKER`] using
+/// a compare-and-swap precondition (`Absent` when `expect_rev` is `None`, else
+/// `Exact(rev)`).
+///
+/// Returns `Ok(Ok(()))` when committed, or `Ok(Err(current))` on precondition
+/// conflict with the store's current `(value, mod_rev)` so callers never
+/// overwrite or downgrade a concurrently written newer marker.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_rbac_migration_marker(
+    store: &RaftStore,
+    expect_rev: Option<Revision>,
+    payload: &[u8],
+) -> Result<Result<(), Option<(Vec<u8>, Revision)>>, ServerError> {
+    let req = match expect_rev {
+        None => TxnRequest::create(KEY_RBAC_MIGRATION_MARKER, payload.to_vec()),
+        Some(rev) => TxnRequest::update(KEY_RBAC_MIGRATION_MARKER, rev, payload.to_vec()),
+    };
+    match store
+        .txn(req)
+        .await
+        .map_err(|e| err_storage(format!("compare-and-swap RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(Ok(())),
+        TxnOutcome::Conflict { current, .. } => {
+            Ok(Err(current.map(|e| (e.value.to_vec(), e.mod_rev))))
+        }
+    }
 }
 
 /// Persists `payload` under [`KEY_RBAC_MIGRATION_MARKER`].
@@ -370,6 +414,34 @@ pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 
+/// Private username / ClusterRole / ClusterRoleBinding for the in-process
+/// DaemonSet controller (upstream `daemon-set-controller` rules,
+/// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:103-114`).
+pub const USER_DAEMONSET_CONTROLLER: &str = "system:rk-daemon-set-controller";
+/// ClusterRole / ClusterRoleBinding name for the in-process DaemonSet controller.
+pub const ROLE_DAEMONSET_CONTROLLER: &str = "system:rk-daemon-set-controller";
+
+/// Private username / ClusterRole / ClusterRoleBinding for the in-process
+/// StatefulSet controller (upstream `statefulset-controller` rules,
+/// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:432-445`).
+pub const USER_STATEFULSET_CONTROLLER: &str = "system:rk-statefulset-controller";
+/// ClusterRole / ClusterRoleBinding name for the in-process StatefulSet controller.
+pub const ROLE_STATEFULSET_CONTROLLER: &str = "system:rk-statefulset-controller";
+
+/// Private username / ClusterRole / ClusterRoleBinding for the in-process
+/// Disruption (PDB) controller (upstream `disruption-controller` rules,
+/// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:130-142`).
+pub const USER_DISRUPTION_CONTROLLER: &str = "system:rk-disruption-controller";
+/// ClusterRole / ClusterRoleBinding name for the in-process Disruption controller.
+pub const ROLE_DISRUPTION_CONTROLLER: &str = "system:rk-disruption-controller";
+
+/// Private username / ClusterRole / ClusterRoleBinding for the in-process
+/// NodeLifecycle controller (upstream `node-controller` rules,
+/// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:324-334`).
+pub const USER_NODELIFECYCLE_CONTROLLER: &str = "system:rk-node-lifecycle-controller";
+/// ClusterRole / ClusterRoleBinding name for the in-process NodeLifecycle controller.
+pub const ROLE_NODELIFECYCLE_CONTROLLER: &str = "system:rk-node-lifecycle-controller";
+
 /// `CN` of the unprivileged client certificate the API server presents to kubelets
 /// (upstream kubeadm `certlist.go:320`, never in `system:masters`).
 pub const USER_APISERVER_KUBELET_CLIENT: &str = "kube-apiserver-kubelet-client";
@@ -414,6 +486,30 @@ pub fn serviceaccount_controller_identity() -> Identity {
 #[must_use]
 pub fn controller_manager_identity() -> Identity {
     Identity::new(USER_CONTROLLER_MANAGER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process DaemonSet controller.
+#[must_use]
+pub fn daemonset_controller_identity() -> Identity {
+    Identity::new(USER_DAEMONSET_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process StatefulSet controller.
+#[must_use]
+pub fn statefulset_controller_identity() -> Identity {
+    Identity::new(USER_STATEFULSET_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process Disruption (PDB) controller.
+#[must_use]
+pub fn disruption_controller_identity() -> Identity {
+    Identity::new(USER_DISRUPTION_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process NodeLifecycle controller.
+#[must_use]
+pub fn nodelifecycle_controller_identity() -> Identity {
+    Identity::new(USER_NODELIFECYCLE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -639,50 +735,252 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
     rk_controller_manager::ControllerName::NodeLifecycle,
 ];
 
-/// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
-/// (the only `create` grants): ReplicaSet / DaemonSet / StatefulSet → pods,
-/// Deployment → replicasets, DaemonSet / StatefulSet → controllerrevisions
-/// (upstream `daemon-set-controller` / `statefulset-controller` roles),
-/// StatefulSet → `volumeClaimTemplates` claims, EndpointSlice →
-/// endpointslices, RootCaPublisher → `kube-root-ca.crt` configmaps, every
-/// controller → events.
+/// `(group, resource)` objects the shared [`USER_CONTROLLER_MANAGER`]
+/// controllers **create**: ReplicaSet → pods, Deployment → replicasets,
+/// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
+/// configmaps, controllers → events.
+///
+/// DaemonSet, StatefulSet, Disruption and NodeLifecycle run under their own
+/// per-controller identities (`system:rk-daemon-set-controller`,
+/// `system:rk-statefulset-controller`, `system:rk-disruption-controller`,
+/// `system:rk-node-lifecycle-controller`), so PVC and ControllerRevision
+/// creation stay scoped solely to the controllers whose upstream roles grant
+/// them.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
     ("", "configmaps"),
     ("", "events"),
-    ("", "persistentvolumeclaims"),
     ("", "pods"),
-    ("apps", "controllerrevisions"),
     ("apps", "replicasets"),
     ("discovery.k8s.io", "endpointslices"),
     ("events.k8s.io", "events"),
 ];
 
-/// Status / finalize subresources [`CORE_CONTROLLERS`] write: NodeLifecycle
-/// writes `nodes/status` (`Unknown` conditions) and `pods/status`
-/// (`MarkPodsNotReady`, `DisruptionTarget`), as upstream's `node-controller`
-/// role allows; DaemonSet, StatefulSet and Disruption write their own
-/// `/status`.
+/// Status / finalize subresources written by the shared
+/// [`USER_CONTROLLER_MANAGER`] controllers (Namespace, Deployment, ReplicaSet).
+/// DaemonSet, StatefulSet, Disruption and NodeLifecycle write their subresources
+/// under their own per-controller roles.
 pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
     ("", "namespaces/finalize"),
     ("", "namespaces/status"),
-    ("", "nodes/status"),
-    ("", "pods/status"),
-    ("apps", "daemonsets/status"),
     ("apps", "deployments/status"),
     ("apps", "replicasets/status"),
-    ("apps", "statefulsets/status"),
-    ("policy", "poddisruptionbudgets/status"),
 ];
-
-/// `get` on `*/scale` of every group: the Disruption controller resolves a
-/// PDB-selected pod's controller that is not a Deployment, ReplicaSet,
-/// StatefulSet or ReplicationController through its `/scale` subresource
-/// (upstream `disruption-controller` role, `controller_policy.go`:
-/// `NewRule("get").Groups("*").Resources("*/scale")`).
-pub const CONTROLLER_MANAGER_SCALE_READ: (&str, &str) = ("*", "*/scale");
 
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn policy_rule(verbs: &[&str], api_groups: &[&str], resources: &[&str]) -> PolicyRule {
+    PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: strs(api_groups),
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+/// Upstream `eventsRule()`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:55-57`).
+fn controller_events_rule() -> PolicyRule {
+    policy_rule(
+        &["create", "update", "patch"],
+        &["", "events.k8s.io"],
+        &["events"],
+    )
+}
+
+/// Private `ClusterRole` for the in-process DaemonSet controller matching
+/// upstream `system:controller:daemon-set-controller` verbatim
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:103-114`).
+#[must_use]
+pub fn daemonset_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_DAEMONSET_CONTROLLER),
+        rules: Some(vec![
+            policy_rule(
+                &["get", "list", "watch"],
+                &["extensions", "apps"],
+                &["daemonsets"],
+            ),
+            policy_rule(&["update"], &["extensions", "apps"], &["daemonsets/status"]),
+            policy_rule(
+                &["update"],
+                &["extensions", "apps"],
+                &["daemonsets/finalizers"],
+            ),
+            policy_rule(&["list", "watch"], &[""], &["nodes"]),
+            policy_rule(
+                &["list", "watch", "create", "delete", "patch"],
+                &[""],
+                &["pods"],
+            ),
+            policy_rule(&["create"], &[""], &["pods/binding"]),
+            policy_rule(
+                &[
+                    "get", "list", "watch", "create", "delete", "update", "patch",
+                ],
+                &["apps"],
+                &["controllerrevisions"],
+            ),
+            controller_events_rule(),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// `ClusterRoleBinding` binding `User("system:rk-daemon-set-controller")`.
+#[must_use]
+pub fn daemonset_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_DAEMONSET_CONTROLLER, USER_DAEMONSET_CONTROLLER)
+}
+
+/// Private `ClusterRole` for the in-process StatefulSet controller matching
+/// upstream `system:controller:statefulset-controller` verbatim
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:432-445`).
+#[must_use]
+pub fn statefulset_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_STATEFULSET_CONTROLLER),
+        rules: Some(vec![
+            policy_rule(&["list", "watch"], &[""], &["pods"]),
+            policy_rule(&["get", "list", "watch"], &["apps"], &["statefulsets"]),
+            policy_rule(&["update"], &["apps"], &["statefulsets/status"]),
+            policy_rule(&["update"], &["apps"], &["statefulsets/finalizers"]),
+            policy_rule(
+                &["get", "create", "delete", "update", "patch"],
+                &[""],
+                &["pods"],
+            ),
+            policy_rule(
+                &[
+                    "get", "create", "delete", "update", "patch", "list", "watch",
+                ],
+                &["apps"],
+                &["controllerrevisions"],
+            ),
+            policy_rule(
+                &["get", "create", "list", "watch"],
+                &[""],
+                &["persistentvolumeclaims"],
+            ),
+            policy_rule(&["update", "delete"], &[""], &["persistentvolumeclaims"]),
+            policy_rule(&["update"], &[""], &["pods/finalizers"]),
+            controller_events_rule(),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// `ClusterRoleBinding` binding `User("system:rk-statefulset-controller")`.
+#[must_use]
+pub fn statefulset_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_STATEFULSET_CONTROLLER, USER_STATEFULSET_CONTROLLER)
+}
+
+/// Private `ClusterRole` for the in-process Disruption controller matching
+/// upstream `system:controller:disruption-controller` verbatim
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:130-142`).
+#[must_use]
+pub fn disruption_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_DISRUPTION_CONTROLLER),
+        rules: Some(vec![
+            policy_rule(
+                &["get", "list", "watch"],
+                &["extensions", "apps"],
+                &["deployments"],
+            ),
+            policy_rule(
+                &["get", "list", "watch"],
+                &["apps", "extensions"],
+                &["replicasets"],
+            ),
+            policy_rule(
+                &["get", "list", "watch"],
+                &[""],
+                &["replicationcontrollers"],
+            ),
+            policy_rule(
+                &["get", "list", "watch"],
+                &["policy"],
+                &["poddisruptionbudgets"],
+            ),
+            policy_rule(&["get", "list", "watch"], &["apps"], &["statefulsets"]),
+            policy_rule(&["update"], &["policy"], &["poddisruptionbudgets/status"]),
+            policy_rule(&["patch", "update"], &[""], &["pods/status"]),
+            policy_rule(&["get"], &["*"], &["*/scale"]),
+            controller_events_rule(),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// `ClusterRoleBinding` binding `User("system:rk-disruption-controller")`.
+#[must_use]
+pub fn disruption_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_DISRUPTION_CONTROLLER, USER_DISRUPTION_CONTROLLER)
+}
+
+/// Private `ClusterRole` for the in-process NodeLifecycle controller matching
+/// upstream `system:controller:node-controller` verbatim
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go:324-334`).
+#[must_use]
+pub fn nodelifecycle_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NODELIFECYCLE_CONTROLLER),
+        rules: Some(vec![
+            policy_rule(
+                &["get", "list", "watch", "update", "delete", "patch"],
+                &[""],
+                &["nodes"],
+            ),
+            policy_rule(&["patch", "update"], &[""], &["nodes/status"]),
+            policy_rule(&["patch", "update"], &[""], &["pods/status"]),
+            policy_rule(&["list", "watch", "get", "delete"], &[""], &["pods"]),
+            policy_rule(
+                &["get", "list", "watch"],
+                &["coordination.k8s.io"],
+                &["leases"],
+            ),
+            controller_events_rule(),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// `ClusterRoleBinding` binding `User("system:rk-node-lifecycle-controller")`.
+#[must_use]
+pub fn nodelifecycle_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_NODELIFECYCLE_CONTROLLER, USER_NODELIFECYCLE_CONTROLLER)
+}
+
+/// The four dedicated workload-controller `ClusterRole`s introduced by
+/// [`MIGRATION_V5_WORKLOAD_CONTROLLERS`].
+#[must_use]
+pub fn workload_controller_cluster_roles() -> [ClusterRole; 4] {
+    [
+        daemonset_controller_cluster_role(),
+        statefulset_controller_cluster_role(),
+        disruption_controller_cluster_role(),
+        nodelifecycle_controller_cluster_role(),
+    ]
+}
+
+/// The four dedicated workload-controller `ClusterRoleBinding`s introduced by
+/// [`MIGRATION_V5_WORKLOAD_CONTROLLERS`].
+#[must_use]
+pub fn workload_controller_cluster_role_bindings() -> [ClusterRoleBinding; 4] {
+    [
+        daemonset_controller_cluster_role_binding(),
+        statefulset_controller_cluster_role_binding(),
+        disruption_controller_cluster_role_binding(),
+        nodelifecycle_controller_cluster_role_binding(),
+    ]
 }
 
 /// Returns the least-privilege `ClusterRole` for the in-process core
@@ -776,8 +1074,6 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
     for (g, rs) in subs {
         rules.push(rule(&["patch", "update"], g, rs));
     }
-    let (scale_group, scale_resource) = CONTROLLER_MANAGER_SCALE_READ;
-    rules.push(rule(&["get"], scale_group, vec![scale_resource]));
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
@@ -1213,6 +1509,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
     roles.push(controller_manager_cluster_role());
+    roles.extend(workload_controller_cluster_roles());
     roles
 }
 
@@ -1263,6 +1560,7 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
     bindings.push(controller_manager_cluster_role_binding());
+    bindings.extend(workload_controller_cluster_role_bindings());
     bindings.push(apiserver_kubelet_client_cluster_role_binding());
     bindings
 }
@@ -2327,13 +2625,12 @@ mod tests {
         );
     }
 
-    /// Audit round 2 CD2: the DaemonSet / StatefulSet / Disruption /
-    /// NodeLifecycle controllers run, with exactly the upstream
-    /// `controller_policy.go` grants the derived role lacked, and the
-    /// current role is the frozen v4 role plus only those grants (so the
-    /// v5 migration's `from` is what `381ebd1` stored).
+    /// Audit round 2 CD2 + Astra R1 P0-4: the DaemonSet / StatefulSet /
+    /// Disruption / NodeLifecycle controllers run under their own private
+    /// `system:rk-*` identities with the exact upstream `controller_policy.go`
+    /// rules, while `system:rk-controller-manager` stays strictly at v4.
     #[test]
-    fn a2_cd2_workload_controllers_run_with_exact_grants_on_top_of_frozen_v4() {
+    fn a2_cd2_workload_controllers_run_with_exact_per_controller_upstream_grants() {
         use rk_controller_manager::ControllerName as C;
         for c in [
             C::DaemonSet,
@@ -2343,69 +2640,104 @@ mod tests {
         ] {
             assert!(CORE_CONTROLLERS.contains(&c), "{c} must run");
         }
-        let role = controller_manager_cluster_role();
+        // Shared manager role stays strictly at frozen v4: no workload
+        // subresource patches, no PVC/ControllerRevision creates, no */scale.
+        let mgr = controller_manager_cluster_role();
+        let v4 = controller_manager_cluster_role_v4();
+        assert_eq!(mgr.rules, v4.rules);
         for (g, r, verb) in [
             ("apps", "controllerrevisions", "create"),
             ("", "persistentvolumeclaims", "create"),
             ("", "nodes/status", "update"),
             ("", "pods/status", "update"),
             ("apps", "daemonsets/status", "update"),
+            ("apps", "daemonsets/status", "patch"),
             ("apps", "statefulsets/status", "update"),
+            ("apps", "statefulsets/status", "patch"),
             ("policy", "poddisruptionbudgets/status", "update"),
+            ("policy", "poddisruptionbudgets/status", "patch"),
             ("*", "*/scale", "get"),
         ] {
-            assert!(role_allows(&role, g, r, verb), "{verb} {g}/{r}");
+            assert!(
+                !role_allows(&mgr, g, r, verb),
+                "shared manager must not grant {verb} {g}/{r}"
+            );
         }
-        assert!(!role_allows(&role, "*", "*/scale", "update"));
-        let v4 = controller_manager_cluster_role_v4().rules.unwrap();
-        let rules = role.rules.unwrap();
-        let rule = |verbs: &[&str], g: &str, rs: &[&str]| PolicyRule {
-            verbs: Some(strs(verbs)),
-            api_groups: vec![g.to_owned()],
-            resources: strs(rs),
-            resource_names: Vec::new(),
-            non_resource_urls: Vec::new(),
-        };
-        // GC / Namespace / RBAC rules: unchanged since v4.
-        assert_eq!(rules.get(..12), v4.get(..12));
-        let tail = vec![
-            rule(
-                &["create"],
-                "",
-                &["configmaps", "events", "persistentvolumeclaims", "pods"],
-            ),
-            rule(&["create"], "apps", &["controllerrevisions", "replicasets"]),
-            rule(&["create"], "discovery.k8s.io", &["endpointslices"]),
-            rule(&["create"], "events.k8s.io", &["events"]),
-            rule(
-                &["patch", "update"],
-                "",
-                &[
-                    "namespaces/finalize",
-                    "namespaces/status",
-                    "nodes/status",
-                    "pods/status",
-                ],
-            ),
-            rule(
-                &["patch", "update"],
-                "apps",
-                &[
-                    "daemonsets/status",
-                    "deployments/status",
-                    "replicasets/status",
-                    "statefulsets/status",
-                ],
-            ),
-            rule(
-                &["patch", "update"],
+
+        // Private roles must not reuse upstream SA-bound `system:controller:*` names.
+        for r in workload_controller_cluster_roles() {
+            assert!(
+                r.metadata.name.starts_with("system:rk-"),
+                "private role must use system:rk-* prefix: {}",
+                r.metadata.name
+            );
+            assert!(!r.metadata.name.starts_with("system:controller:"));
+            // No wildcard finalizers anywhere.
+            for rule in r.rules.as_deref().unwrap_or(&[]) {
+                assert!(
+                    !rule.resources.iter().any(|res| res == "*/finalizers"),
+                    "wildcard finalizers forbidden in {}",
+                    r.metadata.name
+                );
+            }
+        }
+
+        let ds = daemonset_controller_cluster_role();
+        let sts = statefulset_controller_cluster_role();
+        let pdb = disruption_controller_cluster_role();
+        let nl = nodelifecycle_controller_cluster_role();
+        let cases: &[(&ClusterRole, &str, &str, &str, bool)] = &[
+            // DaemonSet (`controller_policy.go:103-114`)
+            (&ds, "apps", "daemonsets/status", "update", true),
+            (&ds, "apps", "daemonsets/status", "patch", false),
+            (&ds, "apps", "daemonsets/finalizers", "update", true),
+            (&ds, "", "pods", "patch", true),
+            (&ds, "", "pods", "update", false),
+            (&ds, "apps", "controllerrevisions", "create", true),
+            (&ds, "", "persistentvolumeclaims", "create", false),
+            // StatefulSet (`controller_policy.go:432-445`)
+            (&sts, "apps", "statefulsets/status", "update", true),
+            (&sts, "apps", "statefulsets/status", "patch", false),
+            (&sts, "apps", "statefulsets/finalizers", "update", true),
+            (&sts, "", "pods/finalizers", "update", true),
+            (&sts, "", "persistentvolumeclaims", "create", true),
+            (&sts, "apps", "controllerrevisions", "create", true),
+            // Disruption (`controller_policy.go:130-142`)
+            (
+                &pdb,
                 "policy",
-                &["poddisruptionbudgets/status"],
+                "poddisruptionbudgets/status",
+                "update",
+                true,
             ),
-            rule(&["get"], "*", &["*/scale"]),
+            (
+                &pdb,
+                "policy",
+                "poddisruptionbudgets/status",
+                "patch",
+                false,
+            ),
+            (&pdb, "", "pods/status", "update", true),
+            (&pdb, "", "pods/status", "patch", true),
+            (&pdb, "*", "*/scale", "get", true),
+            (&pdb, "*", "*/scale", "update", false),
+            // NodeLifecycle (`controller_policy.go:324-334`)
+            (&nl, "", "nodes", "update", true),
+            (&nl, "", "nodes/status", "update", true),
+            (&nl, "", "nodes/status", "patch", true),
+            (&nl, "", "pods/status", "update", true),
+            (&nl, "", "pods", "delete", true),
+            (&nl, "coordination.k8s.io", "leases", "get", true),
+            (&nl, "", "persistentvolumeclaims", "create", false),
         ];
-        assert_eq!(rules.get(12..), Some(tail.as_slice()));
-        assert_eq!(v4.len(), 18);
+        for &(role, group, resource, verb, want) in cases {
+            assert_eq!(
+                role_allows(role, group, resource, verb),
+                want,
+                "{} {verb} {group}/{resource}",
+                role.metadata.name
+            );
+        }
     }
 
     #[test]
