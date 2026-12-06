@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -2238,6 +2239,81 @@ class ReportPublishedOnce(unittest.TestCase):
             self.assertEqual([p["status"] for p in pubs], ["PASS"])
             self.assertEqual(rc, 0)  # exit status matches the published verdict
             self.assertIn("arrived after --report-out was published", out)
+
+    def test_report_rename_eio_with_default_cleanup_fails_and_exits_nonzero(self) -> None:
+        """Astra R4 P1 #1: with --report-out and default cleanup (work dir already removed),
+        an EIO from the final os.replace() MUST NOT print PASS / exit 0; the verdict is
+        recomputed as FAIL, counts_for_gate=false, and no PASS report exists."""
+        real_replace = os.replace
+        attempts: list[str] = []
+
+        with tempfile.TemporaryDirectory(prefix="rk-r5-eio-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+
+            def eio_replace(src, dst, *a, **kw):
+                if os.fspath(dst) in (report_out.name, os.fspath(report_out)):
+                    attempts.append(os.fspath(src))
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_replace(src, dst, *a, **kw)
+
+            removed: list[str] = []
+            real_rmtree = g.shutil.rmtree
+
+            def recording_rmtree(path, *a, **kw):
+                removed.append(os.fspath(path))
+                return real_rmtree(path, *a, **kw)
+
+            rc, out = self._main(root, ["--report-out", str(report_out)],
+                                 mock.patch.object(g.os, "replace", side_effect=eio_replace),
+                                 mock.patch.object(g.shutil, "rmtree", side_effect=recording_rmtree))
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(len(removed), 1)  # default cleanup ran: work dir is gone
+            self.assertFalse(Path(removed[0]).exists())
+            self.assertNotEqual(rc, 0)
+            self.assertNotIn(f"PASS {g.GATE}", out)
+            self.assertNotIn("counts for gate sign-off", out)
+            self.assertIn(f"FAIL {g.GATE}: status=FAIL, counts_for_gate=false", out)
+            self.assertIn("failed writing --report-out", out)
+            self.assertIn("NOT published", out)
+            self.assertFalse(report_out.exists())
+            self.assertEqual(sorted(p.name for p in root.iterdir()), [])  # no staged temp left
+
+    def test_real_sigterm_during_destination_stat_vetoes_pass(self) -> None:
+        """Astra R4 P1 #2: a real SIGTERM delivered during the destination stat inside
+        StagedReport.commit() (i.e. before os.replace) MUST veto the PASS publication:
+        exit 128+SIGTERM, published report FAIL / cancelled=true / counts_for_gate=false."""
+        real_stat = os.stat
+        fired: list[bool] = []
+
+        with tempfile.TemporaryDirectory(prefix="rk-r5-stat-") as td:
+            root = Path(td)
+            report_out = root / "report.json"
+
+            def sigterm_stat(path, *a, **kw):
+                if not fired and kw.get("dir_fd") is not None and os.fspath(path) == report_out.name:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    # Delivered for real, but held pending by the commit's signal mask.
+                    fired.append(signal.SIGTERM in signal.sigpending())
+                return real_stat(path, *a, **kw)
+
+            with _count_report_publications(report_out) as pubs:
+                rc, out = self._main(root, ["--work-dir", str(root / "work"), "--report-out", str(report_out)],
+                                     mock.patch.object(g.os, "stat", side_effect=sigterm_stat))
+            self.assertEqual(len(fired), 1)
+            self.assertEqual([p["status"] for p in pubs], ["FAIL"])
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertEqual(fired, [True])
+            rep = json.loads(report_out.read_text())
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertTrue(rep["cancelled"])
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertEqual(rep["aborted_signal"], signal.SIGTERM)
+            self.assertNotIn(f"PASS {g.GATE}", out)
+            self.assertIn("counts_for_gate=false", out)
+            self.assertNotIn(signal.SIGTERM, signal.sigpending())  # mask restored, nothing left over
+            summary = json.loads((Path(rep["work_dir"]) / "summary.json").read_text())
+            self.assertEqual(summary["status"], "FAIL")
 
     def test_staging_uses_full_write_loop_and_fsync(self) -> None:
         real_write = os.write

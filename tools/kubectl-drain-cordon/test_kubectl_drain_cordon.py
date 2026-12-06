@@ -197,6 +197,11 @@ class SignalShield:
         sig, self.pending = self.pending, None
         return sig
 
+    def any_pending(self) -> bool:
+        """A signal is pending if the handler recorded one OR the kernel holds one of
+        `SIGNALS` blocked (inside `signals_blocked()` the handler cannot run yet)."""
+        return self.pending is not None or kernel_signal_pending(self.SIGNALS)
+
     @contextlib.contextmanager
     def shielded(self):
         self.enter()
@@ -207,6 +212,28 @@ class SignalShield:
 
 
 SHIELD = SignalShield()
+
+
+def kernel_signal_pending(sigs: tuple[int, ...]) -> bool:
+    """True iff one of `sigs` is blocked-and-pending for this thread (`sigpending()`)."""
+    if not hasattr(signal, "sigpending"):
+        return False
+    return bool(signal.sigpending() & set(sigs))
+
+
+@contextlib.contextmanager
+def signals_blocked(sigs: tuple[int, ...]):
+    """Block `sigs` (`pthread_sigmask(SIG_BLOCK)`) for a short critical section that
+    spawns no child; the previous mask is restored in `finally`, at which point a signal
+    that arrived meanwhile is delivered to the (shielded) Python handler."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 def check(cond: object, msg: str) -> None:
@@ -830,7 +857,11 @@ class StagedReport:
     `fsync`; nothing is visible at `dest` yet. `commit()` is the single publication:
     one `os.replace()` onto `dest` (via the pinned parent FD). `discard()` unlinks the
     temp file. A `may_commit` callback lets the caller veto the publication at the
-    last moment (e.g. a signal arrived, so the staged verdict is stale)."""
+    last moment (e.g. a signal arrived, so the staged verdict is stale): SIGINT /
+    SIGTERM / SIGHUP are blocked with `pthread_sigmask` across the first check, the
+    destination `stat`, a second check immediately before `os.replace()`, and the
+    `os.replace()` itself, so a signal arriving anywhere before the rename is still
+    pending (`sigpending()`) at the final check and vetoes the publication."""
 
     def __init__(self, dest: Path, text: str) -> None:
         validate_report_out_path(dest)
@@ -865,18 +896,23 @@ class StagedReport:
         if self._tmp is None or self._dir_fd is None:
             raise GateError(f"--report-out {self.dest} has no staged content")
         try:
-            if may_commit is not None and not may_commit():
-                self.discard()
-                return False
-            try:
-                st = os.stat(self.dest.name, dir_fd=self._dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                st = None
-            if st is not None and (stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-                raise GateError(f"refusing symlink/directory --report-out destination: {self.dest}")
-            os.replace(self._tmp, self.dest.name, src_dir_fd=self._dir_fd, dst_dir_fd=self._dir_fd)
-            self._tmp = None
-            self.committed = True
+            with signals_blocked(SignalShield.SIGNALS):
+                if may_commit is not None and not may_commit():
+                    self.discard()
+                    return False
+                try:
+                    st = os.stat(self.dest.name, dir_fd=self._dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    st = None
+                if st is not None and (stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    raise GateError(f"refusing symlink/directory --report-out destination: {self.dest}")
+                # Final check, still with the signals blocked, immediately before the rename.
+                if may_commit is not None and not may_commit():
+                    self.discard()
+                    return False
+                os.replace(self._tmp, self.dest.name, src_dir_fd=self._dir_fd, dst_dir_fd=self._dir_fd)
+                self._tmp = None
+                self.committed = True
             try:
                 os.fsync(self._dir_fd)
             except OSError:
@@ -2267,6 +2303,8 @@ def main(argv: list[str] | None = None) -> int:
     failure_reason: str | None = None
     teardown_errors: list[str] = []
     ok = False
+    want_report = False
+    report_committed = False
 
     def stop_slot(cluster: Cluster | None, gate: Gate | None) -> list[str]:
         """Reap the gate's kubectl children, then stop the cluster. MUST run under SHIELD;
@@ -2528,7 +2566,7 @@ def main(argv: list[str] | None = None) -> int:
                             if staged is not None:
                                 staged.discard()
                             staged = stage_report(report_out, text)  # type: ignore[arg-type]
-                        if staged.commit(may_commit=lambda: SHIELD.pending is None or verdict_failed):
+                        if staged.commit(may_commit=lambda: verdict_failed or not SHIELD.any_pending()):
                             report_committed = True
                             break
                         staged = None
@@ -2549,7 +2587,13 @@ def main(argv: list[str] | None = None) -> int:
                         f"({'PASS' if ok else 'FAIL'}); verdict and exit status left unchanged")
             elif absorb("teardown"):
                 write_summary()
-                ok = compute_ok()
+
+            # The final verdict is recomputed unconditionally (even when the work dir is
+            # already gone and write_summary() is a no-op); a requested --report-out that
+            # was not published can never yield PASS / exit 0.
+            ok = compute_ok()
+            if want_report and not report_committed:
+                ok = False
 
             if run_wd is not None and not run_dir_removed:
                 log(f"work dir kept: {run_wd.path}")
@@ -2570,6 +2614,7 @@ def main(argv: list[str] | None = None) -> int:
             SHIELD.reset()
 
     if aborted_signum is not None:
+        log(f"FAIL {GATE}: cancelled by signal {aborted_signum}; status=FAIL, counts_for_gate=false")
         return 128 + aborted_signum
     if ok:
         signoff, blockers = gate_signoff(slot_results, versions)
@@ -2579,6 +2624,9 @@ def main(argv: list[str] | None = None) -> int:
             f"rescheduling) green on release rustkube-server-single + rustkube agent with kubectl "
             + ", ".join(f"{r['kubectl']} ({r['role']})" for r in slot_results) + f"; {scope}")
         return 0
+    unpublished = (f"; --report-out {report_out} NOT published"
+                   if want_report and not report_committed else "")
+    log(f"FAIL {GATE}: status=FAIL, counts_for_gate=false{unpublished}")
     return 1
 
 
