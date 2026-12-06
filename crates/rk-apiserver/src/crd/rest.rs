@@ -19,7 +19,6 @@
 //! ([`super::object::splice_storage`]).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use rk_admission::{AdmissionObject, AdmissionOperation, CustomObject};
@@ -1427,10 +1426,10 @@ where
         };
         let target = match n.target {
             Target::Object => WatchTarget::Object,
-            Target::Table => {
-                let o = self.cr_table_opts(c, n);
-                WatchTarget::Table(o.include_object, o.now_unix, n.meta_version.api_version())
-            }
+            Target::Table => WatchTarget::Table(
+                self.cr_table_opts(c, n).include_object,
+                n.meta_version.api_version(),
+            ),
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 WatchTarget::Partial(n.meta_version.api_version())
             }
@@ -1446,10 +1445,8 @@ where
             None
         };
         let stream = self.cr_watch_with_min_rev(r.clone(), c.ns, &p, target, linear_rev)?;
-        let timeout = q
-            .timeout_seconds()
-            .and_then(|s| u64::try_from(s).ok())
-            .map(Duration::from_secs);
+        let jitter = u64::from_le_bytes(self.random_bytes());
+        let timeout = Some(crate::rest::watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
             content_type: n.content_type(),
             format: WireFormat::Json,

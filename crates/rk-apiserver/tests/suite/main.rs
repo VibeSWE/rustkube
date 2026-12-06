@@ -119,3 +119,4 @@ mod semantics;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
+mod watch_parity;

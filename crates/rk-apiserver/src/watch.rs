@@ -5,7 +5,11 @@
 //! has been fully delivered, and always carry the high-water revision of
 //! the events actually consumed from the cursor, never a revision the
 //! client has not seen the state for (dual-prefix watches: only revisions
-//! whose every transition was delivered). `sendInitialEvents=false` with
+//! whose every transition was delivered). A periodic bookmark advances to
+//! the store's watch fan-out watermark ([`KindWatch::progress_bookmark_at`])
+//! even when no event matched the watcher's scope, like upstream's cacher
+//! bookmark timer, so an idle informer resumes without `410`.
+//! `sendInitialEvents=false` with
 //! `resourceVersion` `""` / `"0"` starts at the current revision without a
 //! snapshot.
 //!
@@ -102,6 +106,9 @@ pub struct KindWatch<K, W> {
     /// Some, not all, transitions of a live dual revision were delivered:
     /// a progress bookmark now would trail an already-delivered event.
     rev_open: bool,
+    /// A periodic bookmark at this store fan-out watermark, emitted once the
+    /// cursor has drained ([`Self::progress_bookmark_at`]).
+    progress_due: Option<Revision>,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -961,13 +968,24 @@ impl<W: WatchCursor> DualWatch<W> {
     }
 }
 
+/// Samples the store's watch fan-out watermark
+/// ([`KvStore::watch_progress_revision`]) for periodic progress bookmarks.
+pub(crate) type ProgressFn = Box<dyn Fn() -> Revision + Send>;
+
+/// [`ProgressFn`] over `store`.
+pub(crate) fn progress_fn<S: KvStore>(store: &Arc<S>) -> ProgressFn {
+    let store = Arc::clone(store);
+    Box::new(move || store.watch_progress_revision())
+}
+
+/// In-stream `ERROR` status of a failed watch cursor. A compacted start or
+/// cursor is the cacher's `410 Expired` `too old resource version: X (Y)`
+/// (upstream `watch_cache_history.go:236-237`, returned in-stream by
+/// `cacher.go:635-640`), via [`ApiError::store`].
 #[cold]
 #[inline(never)]
 pub(crate) fn error_status(e: &StoreError) -> Box<Status> {
-    let err = match e {
-        StoreError::Compacted { .. } => ApiError::expired(WATCH_TOO_OLD),
-        other => ApiError::store(rk_api_meta::GroupResource::new("", ""), "", other),
-    };
+    let err = ApiError::store(rk_api_meta::GroupResource::new("", ""), "", e);
     Box::new(err.into_status())
 }
 
@@ -1006,6 +1024,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            progress_due: None,
             _kind: PhantomData,
         }
     }
@@ -1030,6 +1049,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            progress_due: None,
             _kind: PhantomData,
         }
     }
@@ -1047,6 +1067,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: Revision(0),
             min_rev: Revision(0),
             rev_open: false,
+            progress_due: None,
             _kind: PhantomData,
         }
     }
@@ -1064,6 +1085,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start,
             min_rev: Revision(0),
             rev_open: false,
+            progress_due: None,
             _kind: PhantomData,
         }
     }
@@ -1096,6 +1118,58 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.wait_fresh.is_some()
     }
 
+    /// Periodic progress bookmark given `watermark`, the store's watch
+    /// fan-out revision ([`KvStore::watch_progress_revision`]) sampled now.
+    ///
+    /// Upstream's cacher dispatches a bookmark every second carrying its
+    /// `lastProcessedResourceVersion` (the resource-wide head, not the
+    /// watcher's last matching event; `cacher.go:904-958`) and each
+    /// `cacheWatcher` forwards it about once a minute (`cache_watcher.go:233`).
+    /// Advertising `watermark` is only sound once every event `<=
+    /// watermark` already queued in this watch's cursor was consumed, so:
+    /// when `watermark <= last_rev` the bookmark is returned at once;
+    /// otherwise it is deferred and [`Self::poll_item`] emits it at
+    /// `max(last_rev, watermark)` as soon as the cursor reports `Pending`
+    /// (drained). `None` when bookmarks are not allowed or deferred. A watch
+    /// from a future `resourceVersion` gets its first bookmark once the
+    /// drained watermark reaches it ([`Self::bookmarks_allowed`] is checked
+    /// again after advancing).
+    pub fn progress_bookmark_at(&mut self, watermark: Revision) -> Option<Revision> {
+        if !(self.allow_bookmarks
+            && self.initial_done
+            && !self.rev_open
+            && self.wait_fresh.is_none())
+        {
+            return None;
+        }
+        if watermark <= self.last_rev {
+            return self.bookmarks_allowed().then_some(self.last_rev);
+        }
+        self.progress_due = Some(watermark);
+        None
+    }
+
+    /// The cursor is drained: emit a deferred periodic bookmark, if any.
+    fn drained(&mut self) -> Poll<Option<WatchItem<K>>> {
+        let Some(watermark) = self.progress_due.take() else {
+            return Poll::Pending;
+        };
+        if !self.initial_done || self.rev_open {
+            return Poll::Pending;
+        }
+        // Every event `<= watermark` was queued before it was sampled and the
+        // cursor is now empty: all of them were consumed (delivered or
+        // filtered by the selector).
+        self.last_rev = self.last_rev.max(watermark);
+        if !self.bookmarks_allowed() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Some(WatchItem::Bookmark {
+            rev: self.last_rev,
+            initial_events_end: false,
+        }))
+    }
+
     /// Polls the next event; `Ready(None)` once the watch has terminated.
     pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
         loop {
@@ -1125,7 +1199,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             }
             if let Some(dual) = self.dual.as_mut() {
                 match dual.poll_step(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => return self.drained(),
                     Poll::Ready(Err(e)) => {
                         self.pending_error = Some(error_status(&e));
                         self.dual = None;
@@ -1142,7 +1216,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 return Poll::Ready(None);
             };
             match cursor.poll_event(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return self.drained(),
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
                     if let Some(item) = self.map_event(ev) {
