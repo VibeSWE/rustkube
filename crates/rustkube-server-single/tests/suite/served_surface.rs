@@ -1518,3 +1518,122 @@ async fn finding_17_cli_production_defaults_smoke() {
         "CLI server exited non-zero on SIGTERM: {exit}"
     );
 }
+
+/// `strategy: Webhook` CRD conversion is wired into the shipped server
+/// (`test-controller-runtime-operator`): a cross-version read of a `Webhook`
+/// CRD's object reaches the real conversion transport, which applies the
+/// webhook destination policy, instead of failing with
+/// "conversion webhook transport is not configured". The webhook URL points
+/// at loopback, which the shipped policy refuses, so the outcome is a
+/// deterministic transport-level refusal without any network I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_webhook_conversion_uses_the_shipped_transport() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(ServerConfig::for_tests(dir.path()))
+        .await
+        .unwrap();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Admin {
+        addr: h.local_addr(),
+        ca: &kc.ca_cert_pem,
+        cert: &kc.client_cert_pem,
+        key: &kc.client_key_pem,
+    };
+    let schema = json!({ "openAPIV3Schema": { "type": "object", "properties": {
+        "spec": { "type": "object", "properties": { "tag": { "type": "string" } } },
+    } } });
+    let ca_bundle = base64_encode(kc.ca_cert_pem.as_bytes());
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "gadgets.conv.example.com" },
+        "spec": {
+            "group": "conv.example.com",
+            "scope": "Namespaced",
+            "names": { "plural": "gadgets", "singular": "gadget", "kind": "Gadget", "listKind": "GadgetList" },
+            "conversion": {
+                "strategy": "Webhook",
+                "webhook": {
+                    "conversionReviewVersions": ["v1"],
+                    "clientConfig": { "url": "https://127.0.0.1:1/convert", "caBundle": ca_bundle },
+                },
+            },
+            "versions": [
+                { "name": "v1", "served": true, "storage": true, "schema": schema },
+                { "name": "v2", "served": true, "storage": false, "schema": schema },
+            ],
+        },
+    });
+    let (code, resp) = admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd,
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    poll_until("CRD Established", Duration::from_secs(10), || async {
+        let (c, doc) = admin
+            .get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/gadgets.conv.example.com")
+            .await;
+        c == 200
+            && doc["status"]["conditions"].as_array().is_some_and(|cs| {
+                cs.iter()
+                    .any(|x| x["type"] == "Established" && x["status"] == "True")
+            })
+    })
+    .await;
+
+    // Storage-version create needs no conversion.
+    let (code, resp) = admin
+        .post(
+            "/apis/conv.example.com/v1/namespaces/default/gadgets",
+            &json!({
+                "apiVersion": "conv.example.com/v1",
+                "kind": "Gadget",
+                "metadata": { "name": "g1" },
+                "spec": { "tag": "a" },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+
+    // Reading through v2 must call the conversion webhook through the
+    // shipped transport (which refuses the loopback destination).
+    let (code, resp) = admin
+        .get("/apis/conv.example.com/v2/namespaces/default/gadgets/g1")
+        .await;
+    let msg = resp.to_string();
+    assert_ne!(code, 200, "{resp}");
+    assert!(
+        !msg.contains("transport is not configured"),
+        "conversion webhooks are not enabled in the shipped server: {resp}"
+    );
+    assert!(
+        msg.contains("not allowed (loopback address)"),
+        "expected the webhook destination policy to run: {resp}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+fn base64_encode(raw: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+    for chunk in raw.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
+                out.push(char::from(ALPHABET.get(idx).copied().unwrap_or(b'A')));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}

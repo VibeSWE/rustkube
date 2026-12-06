@@ -389,6 +389,17 @@ impl SingleNodeServer {
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
+        // `strategy: Webhook` CRD conversion, as in a stock kube-apiserver:
+        // without this transport every cross-version read or write of such a
+        // CRD's objects (and any `Webhook` CRD whose storage version differs
+        // from the requested one) fails closed with 500. Calls go through the
+        // pipeline's webhook destination policy (strict `caBundle` TLS).
+        if let Err(e) = pipeline.enable_conversion_webhooks() {
+            shutdown_store(store).await;
+            return Err(crate::error::err_server(format!(
+                "enable CRD conversion webhooks: {e}"
+            )));
+        }
         let loopback = AuditingLoopback::new(
             LoopbackClient::new(Arc::clone(&pipeline)),
             Arc::clone(&audit),

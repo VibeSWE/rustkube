@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,7 +55,7 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	srv := StartHarness(t)
+	srv := StartShippedServer(t)
 	cfg := srv.RESTConfig(t)
 	scheme := buildOperatorScheme(t)
 
@@ -63,19 +66,20 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 	const testNS = "operator-e2e"
 	ensureNamespace(ctx, t, cs, testNS)
 
-	// Start the primary controller-runtime manager with live HTTPS mTLS webhook
-	// server, WidgetReconciler, and metadata-only watchers (built-in + CR).
-	webhookPort := pickFreePort(t)
-	certDir, caBundle := generateWebhookTLS(t, srv.WebhookClientCAPEM)
-	var mtlsVerified atomic.Int64
-	webhookBaseURL := fmt.Sprintf("https://127.0.0.1:%d", webhookPort)
+	// The operator's HTTPS webhook server (conversion + admission) listens on
+	// a host address the shipped server's webhook destination policy accepts.
+	webhookHost := webhookHostIP(t)
+	webhookPort := pickFreePort(t, webhookHost)
+	certDir, caBundle := generateWebhookTLS(t, webhookHost)
+	var tlsHandshakes atomic.Int64
+	webhookBaseURL := "https://" + net.JoinHostPort(webhookHost, strconv.Itoa(webhookPort))
 
 	// Install multi-version Widget CRD (with live conversion webhook URL + caBundle)
 	// and WidgetChild CRD before starting the manager so discovery/informers see them.
 	installCRDs(ctx, t, cfg, webhookBaseURL+webhooks.ConvertPath, caBundle)
 
 	mgr := newTestManager(t, cfg, scheme, ctrl.Options{
-		WebhookServer: newMTLSWebhookServer(webhookPort, certDir, &mtlsVerified),
+		WebhookServer: newWebhookServer(webhookHost, webhookPort, certDir, srv.CAPEM, &tlsHandshakes),
 		Cache: ctrlcache.Options{
 			DefaultNamespaces: map[string]ctrlcache.Config{
 				testNS: {},
@@ -123,13 +127,10 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		}
 	})
 
-	waitForWebhookTCPReady(ctx, t, webhookPort)
+	waitForWebhookTCPReady(ctx, t, webhookHost, webhookPort)
 	if !mgr.GetCache().WaitForCacheSync(ctx) {
 		t.Fatalf("primary manager cache failed to sync")
 	}
-
-	// Install MutatingWebhookConfiguration and ValidatingWebhookConfiguration on rk-apiserver.
-	installAdmissionWebhooks(t, srv, webhookBaseURL, caBundle)
 
 	// Direct uncached client for crisp, cache-independent assertions.
 	directClient, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -137,7 +138,53 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		t.Fatalf("create direct controller-runtime client: %v", err)
 	}
 
+	// Admission webhooks (both mutatingwebhookconfigurations and
+	// validatingwebhookconfigurations in admissionregistration.k8s.io/v1) are
+	// REQUIRED by the default release gate. Skipping them is permitted only
+	// when RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=1 is explicitly set, which
+	// marks the run as partial: true.
+	admissionStatus := requireAdmissionWebhooks(t, cs.Discovery())
+	recordGateResult(t, admissionStatus)
+	if admissionStatus.Served {
+		installAdmissionWebhooks(ctx, t, cs, directClient, testNS, webhookBaseURL, caBundle)
+	} else {
+		t.Logf("WARNING: partial gate run (partial: true; %s=%q): %s — "+
+			"AdmissionDefaultingAndValidatingWebhooks will be skipped (not a full release-gate pass)",
+			allowPartialNoAdmissionEnv, os.Getenv(allowPartialNoAdmissionEnv), admissionStatus.Reason)
+	}
+
+	t.Run("ShippedServerDiscovery", func(t *testing.T) {
+		// The operator's API surface is reachable through the shipped binary.
+		required := map[string][]string{
+			"apiextensions.k8s.io/v1":      {"customresourcedefinitions", "customresourcedefinitions/status"},
+			"coordination.k8s.io/v1":       {"leases"},
+			"example.rustkube.io/v1":       {"widgets", "widgets/status", "widgets/scale", "widgetchildren", "widgetchildren/status"},
+			"example.rustkube.io/v1alpha1": {"widgets", "widgets/status"},
+		}
+		if !admissionStatus.Partial {
+			required[admissionRegistrationGV] = []string{mutatingWebhookResource, validatingWebhookResource}
+		}
+		for gv, want := range required {
+			list, err := cs.Discovery().ServerResourcesForGroupVersion(gv)
+			if err != nil {
+				t.Fatalf("discovery %s: %v", gv, err)
+			}
+			have := map[string]bool{}
+			for _, r := range list.APIResources {
+				have[r.Name] = true
+			}
+			for _, r := range want {
+				if !have[r] {
+					t.Fatalf("shipped server does not serve %s %s (served: %v)", gv, r, have)
+				}
+			}
+		}
+	})
+
 	t.Run("AdmissionDefaultingAndValidatingWebhooks", func(t *testing.T) {
+		if admissionStatus.Partial {
+			t.Skipf("partial: true (%s=1): %s", allowPartialNoAdmissionEnv, admissionStatus.Reason)
+		}
 		// 1. Defaulting webhook populates omitted spec.tier, spec.replicas, and annotation.
 		w := &widgetv1.Widget{
 			ObjectMeta: metav1.ObjectMeta{
@@ -166,8 +213,8 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		if wh.ValidateCalls.Load() == 0 {
 			t.Fatalf("expected validating webhook calls > 0")
 		}
-		if mtlsVerified.Load() == 0 {
-			t.Fatalf("expected verified mTLS connections from rk-apiserver > 0")
+		if tlsHandshakes.Load() == 0 {
+			t.Fatalf("expected TLS connections from the shipped apiserver to the webhook server > 0")
 		}
 
 		// 2. Validating webhook rejects forbidden title with exact denial message.
@@ -187,7 +234,7 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 			t.Fatalf("expected 403 Forbidden or 422 Invalid from validating webhook, got: %v", err)
 		}
-		if !strings.Contains(err.Error(), `title "forbidden" is prohibited by widget validator`) {
+		if !strings.Contains(err.Error(), forbiddenTitleDenialSubstring) {
 			t.Fatalf("expected exact denial message, got: %v", err)
 		}
 		var check widgetv1.Widget
@@ -234,6 +281,9 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		}
 		if widgetv1alpha1.ConvertToCount.Load() <= toBefore {
 			t.Fatalf("expected v1alpha1->v1 conversion webhook call on create")
+		}
+		if tlsHandshakes.Load() == 0 {
+			t.Fatalf("expected caBundle-verified TLS connections from the shipped apiserver to the conversion webhook")
 		}
 
 		// 2. Read as v1 (storage version) and verify translated fields.
@@ -1053,7 +1103,7 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		// Part C: Wire-level verification that PartialObjectMetadataList / PartialObjectMetadata
 		// negotiation actually occurred for both built-ins and CRs (covering both KEP-3157
 		// WatchList informers and direct PartialObjectMetadataList requests).
-		observedReqs := srv.ObservedRequests(t)
+		observedReqs := srv.ObservedRequests()
 		var sawBuiltinPartialList, sawBuiltinPartialWatch, sawCRPartialList, sawCRPartialWatch bool
 		for _, r := range observedReqs {
 			if r.Status != http.StatusOK {
@@ -1595,27 +1645,6 @@ func decodeProtobufPartialList(t *testing.T, url string, raw []byte, wantName, w
 	}
 	// Payload values of data/spec/status must not appear anywhere in the bytes.
 	assertNoMarkers(t, "protobuf PartialObjectMetadataList "+url, raw, markers...)
-}
-
-// TestHarnessWebhookAdminRoutesRequireEnableWebhooks proves the unauthenticated
-// loopback admin routes that install admission webhooks are NOT served unless
-// the harness was started with `--enable-webhooks`.
-func TestHarnessWebhookAdminRoutesRequireEnableWebhooks(t *testing.T) {
-	srv := StartHarnessWithOptions(t, HarnessOptions{})
-	if srv.WebhookClientCAPEM != "" {
-		t.Fatalf("harness without --enable-webhooks must not mint a webhook client CA")
-	}
-	for _, path := range []string{"/webhooks/mutating", "/webhooks/validating"} {
-		resp, err := http.Post(srv.AdminURL+path, "application/json", strings.NewReader("[]"))
-		if err != nil {
-			t.Fatalf("POST %s: %v", path, err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("POST %s without --enable-webhooks: want 404/403, got %d: %s", path, resp.StatusCode, string(body))
-		}
-	}
 }
 
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }

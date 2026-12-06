@@ -6,6 +6,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -37,6 +38,10 @@ type WidgetReconciler struct {
 	// OperatorID tags reconciled resources so leader-election tests can verify
 	// which manager instance reconciled a given Widget.
 	OperatorID string
+
+	// apiReader reads straight from the apiserver (no cache); set by
+	// SetupWithManager and used to recheck the owner before adopting.
+	apiReader client.Reader
 
 	mu          sync.Mutex
 	finalized   map[types.NamespacedName]int
@@ -76,6 +81,33 @@ func ChildConfigMapName(widgetName string) string {
 // ChildWidgetName returns the owned WidgetChild CR name for a Widget.
 func ChildWidgetName(widgetName string) string {
 	return widgetName + "-child"
+}
+
+// errAdoptionRefused aborts a child update whose owner is gone or being deleted.
+var errAdoptionRefused = errors.New("owner is being deleted; not adopting child")
+
+// ensureControllerRef sets widget as the controller of obj. A brand-new child
+// is simply owned. An existing child without that controller reference (for
+// example one the garbage collector just orphaned) is only (re-)adopted after
+// an uncached read confirms the owner still exists, has the same UID and is
+// not being deleted: upstream ControllerRefManager's RecheckDeletionTimestamp.
+// Without it a reconcile running on a stale cached Widget re-adds the
+// ownerReference after an Orphan delete stripped it, and GC then deletes the
+// child its owner asked to orphan.
+func (r *WidgetReconciler) ensureControllerRef(ctx context.Context, widget *v1.Widget, obj client.Object) error {
+	if obj.GetResourceVersion() != "" && !metav1.IsControlledBy(obj, widget) && r.apiReader != nil {
+		var fresh v1.Widget
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(widget), &fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return errAdoptionRefused
+			}
+			return err
+		}
+		if fresh.UID != widget.UID || !fresh.DeletionTimestamp.IsZero() {
+			return errAdoptionRefused
+		}
+	}
+	return ctrl.SetControllerReference(widget, obj, r.Scheme)
 }
 
 // Reconcile drives Widget desired state, finalizers, owned children, and status.
@@ -132,8 +164,10 @@ func (r *WidgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			"tier":    widget.Spec.Tier,
 			"message": widget.Spec.Message,
 		}
-		return ctrl.SetControllerReference(&widget, cm, r.Scheme)
-	}); err != nil {
+		return r.ensureControllerRef(ctx, &widget, cm)
+	}); errors.Is(err, errAdoptionRefused) {
+		return ctrl.Result{}, nil
+	} else if err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile child ConfigMap: %w", err)
 	}
 
@@ -153,8 +187,10 @@ func (r *WidgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			ParentName: widget.Name,
 			Payload:    fmt.Sprintf("%s:%s", widget.Spec.Title, widget.Spec.Tier),
 		}
-		return ctrl.SetControllerReference(&widget, child, r.Scheme)
-	}); err != nil {
+		return r.ensureControllerRef(ctx, &widget, child)
+	}); errors.Is(err, errAdoptionRefused) {
+		return ctrl.Result{}, nil
+	} else if err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile WidgetChild: %w", err)
 	}
 
@@ -187,6 +223,7 @@ func (r *WidgetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *WidgetReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	b := ctrl.NewControllerManagedBy(mgr)
 	if r.OperatorID != "" {
 		b = b.Named("widget-" + r.OperatorID)
