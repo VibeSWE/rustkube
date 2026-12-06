@@ -461,9 +461,12 @@ pub fn is_native_handler(handler: &str) -> bool {
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for a `RuntimeClass` handler `rustkube-rt` does not
-/// serve (upstream containerd wording, before the runtime is contacted),
-/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
-/// a UID `rustkube-rt` cannot use as a path component.
+/// serve (upstream containerd wording, before the runtime is contacted)
+/// and for `hostUsers: false` / a user-namespace mapping (`rustkube-rt`
+/// creates no pod user namespaces, so such a pod must never start in the
+/// host user namespace), [`ErrorKind::Unsupported`] for `hostNetwork`,
+/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
+/// component.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     if !is_native_handler(&cfg.runtime_handler) {
         return Err(Error::new(
@@ -471,6 +474,15 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             format!(
                 "failed to get sandbox runtime: no runtime for {:?} is configured",
                 cfg.runtime_handler
+            ),
+        ));
+    }
+    if cfg.user_namespace_required || cfg.user_namespace.is_some() {
+        return Err(Error::new(
+            ErrorKind::Config,
+            format!(
+                "pod {}: hostUsers: false requires a pod user namespace, which the native runtime (rustkube-rt) does not provide; refusing to run it in the host user namespace",
+                cfg.pod_uid
             ),
         ));
     }
@@ -626,6 +638,8 @@ pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
         created_ns: s.created_ns,
         // `rustkube-rt` serves only native handlers and records none.
         runtime_handler: String::new(),
+        // `rustkube-rt` never creates a pod user namespace.
+        user_namespace: None,
     }
 }
 
@@ -1735,6 +1749,7 @@ mod tests {
             container_path: "/data".to_owned(),
             read_only: true,
             atomic_writer: false,
+            kubelet_managed: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
@@ -1762,6 +1777,46 @@ mod tests {
         assert_eq!(
             sandbox_spec(&sb).expect_err("uid").kind(),
             ErrorKind::Invalid
+        );
+    }
+
+    /// Astra R3 P1-2: `hostUsers: false` (or any mapping) is refused by the
+    /// native runtime before its supervisor is contacted.
+    #[test]
+    fn sandbox_spec_refuses_pod_user_namespaces() {
+        let mapping = rk_kubelet::runtime::UserNamespaceMapping {
+            uids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 100_000,
+                container_id: 0,
+                length: 65_536,
+            }],
+            gids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 100_000,
+                container_id: 0,
+                length: 65_536,
+            }],
+        };
+        for (required, m) in [
+            (true, None),
+            (true, Some(mapping.clone())),
+            (false, Some(mapping)),
+        ] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                user_namespace_required: required,
+                user_namespace: m,
+                ..SandboxConfig::default()
+            };
+            let e = sandbox_spec(&sb).expect_err("no native user namespaces");
+            assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+            assert!(e.detail().contains("hostUsers: false"), "{e}");
+        }
+        assert!(
+            sandbox_spec(&SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                ..SandboxConfig::default()
+            })
+            .is_ok()
         );
     }
 
@@ -1822,6 +1877,19 @@ mod tests {
             let e = rt.create_sandbox(&native).await.expect_err("no supervisor");
             assert_ne!(e.kind(), ErrorKind::Config, "{h:?}: {}", e.detail());
         }
+        // Astra R3 P1-2: `hostUsers: false` fails closed (Config) before
+        // the (absent) supervisor is contacted.
+        let userns = SandboxConfig {
+            runtime_handler: String::new(),
+            user_namespace_required: true,
+            ..kata.clone()
+        };
+        let e = rt
+            .create_sandbox(&userns)
+            .await
+            .expect_err("hostUsers: false");
+        assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+        assert!(e.detail().contains("hostUsers: false"), "{}", e.detail());
         assert!(rt.runtime_handler_matches("", "runc"));
         assert!(rt.runtime_handler_matches("runc", ""));
         assert!(!rt.runtime_handler_matches("", "kata"));

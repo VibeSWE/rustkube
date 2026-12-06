@@ -15,6 +15,8 @@
 //!   [`cri_router`], which mounts CRI handlers on the generic
 //!   [`rk_kubelet::router::RuntimeRouter`] next to the node's default runtime
 //!   while every unconfigured handler keeps failing closed.
+//! * [`visibility`]: proves a staged mount is visible in the CRI runtime's
+//!   mount namespace before it is handed over (fail closed otherwise).
 //!
 //! **Opt-in only**: `cargo xtask dep-lint` rejects any workspace crate whose
 //! normal (default-feature) dependency closure contains this crate, so it is
@@ -38,8 +40,10 @@ pub mod endpoint;
 pub mod error;
 pub mod proto;
 pub mod runtime;
+pub mod visibility;
 
 pub use client::{CriClient, CriTimeouts};
 pub use endpoint::{CriEndpoint, EndpointError, HandlerSpec};
 pub use error::CriError;
 pub use runtime::{CriPodRuntime, CriRuntimeConfig, cri_router};
+pub use visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};

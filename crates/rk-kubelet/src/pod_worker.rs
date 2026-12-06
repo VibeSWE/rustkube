@@ -54,7 +54,7 @@ use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
     NetworkAttachment, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig, SandboxInfo,
-    TeardownHold, VolumeHandle, container_id,
+    TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
@@ -157,6 +157,14 @@ pub(crate) fn go_duration(d: Duration) -> String {
     } else {
         format!("{}m{}s", s / 60, s % 60)
     }
+}
+
+/// `true` when the runtime proves the sandbox runs in a pod user namespace
+/// with an isolating mapping ([`SandboxInfo::user_namespace`]).
+fn sandbox_has_user_namespace(s: &SandboxInfo) -> bool {
+    s.user_namespace
+        .as_ref()
+        .is_some_and(crate::runtime::UserNamespaceMapping::is_valid)
 }
 
 fn field_path(c: &v1::Container, init: bool) -> String {
@@ -979,14 +987,27 @@ impl<E: KubeletEnv> Worker<E> {
         };
         self.st.runtime_handler = Some(runtime_handler.clone());
         let observed = self.observe_sandbox().await?;
-        let foreign = observed
-            .as_ref()
-            .filter(|s| !rt.runtime_handler_matches(&s.runtime_handler, &runtime_handler));
-        let adopted = if let Some(s) = foreign {
-            let msg = format!(
-                "Pod sandbox changed, it will be killed and re-created: sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
-                s.runtime_handler
-            );
+        let userns_required = pod.spec.host_users == Some(false);
+        let changed = observed.as_ref().and_then(|s| {
+            if !rt.runtime_handler_matches(&s.runtime_handler, &runtime_handler) {
+                Some(format!(
+                    "sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
+                    s.runtime_handler
+                ))
+            } else if userns_required && !sandbox_has_user_namespace(s) {
+                // Astra R3 P1-3: a `hostUsers: false` pod is never adopted
+                // into a sandbox (e.g. one left by an older kubelet) that
+                // runs in the host user namespace.
+                Some(
+                    "the pod requires a user namespace (hostUsers: false) and the sandbox runs without one"
+                        .to_owned(),
+                )
+            } else {
+                None
+            }
+        });
+        let adopted = if let Some(why) = changed {
+            let msg = format!("Pod sandbox changed, it will be killed and re-created: {why}");
             self.record("", EventType::Normal, reason::SANDBOX_CHANGED, &msg)
                 .await;
             None
@@ -1017,12 +1038,20 @@ impl<E: KubeletEnv> Worker<E> {
                 // This kubelet allocates no user-namespace ID ranges: a
                 // `hostUsers: false` pod is refused by every backend that
                 // cannot provide one (fail closed), never run as host root.
-                user_namespace_required: pod.spec.host_users == Some(false),
+                user_namespace_required: userns_required,
                 user_namespace: None,
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
+                    Ok(Some(s))
+                        if s.ready && userns_required && !sandbox_has_user_namespace(&s) =>
+                    {
+                        Err(err(
+                            ErrorKind::Config,
+                            "hostUsers: false: the runtime created a sandbox without a pod user namespace",
+                        ))
+                    }
                     Ok(Some(s)) if s.ready => Ok(()),
                     Ok(_) => Err(err(
                         ErrorKind::Runtime,
@@ -1648,6 +1677,8 @@ impl<E: KubeletEnv> Worker<E> {
                     container_path: "/etc/resolv.conf".to_owned(),
                     read_only: true,
                     atomic_writer: false,
+                    // Rendered by the kubelet into its pod directory.
+                    kubelet_managed: true,
                 });
             }
         }
@@ -1729,7 +1760,9 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
         if let Err(e) = rt.create_container(&cfg).await {
-            let msg = e.detail().to_owned();
+            // A runtime pulling with the pod's credential may echo it in
+            // its error (Astra R3 P2-3): scrubbed before any Event / status.
+            let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());
             // A runtime with its own image store enforcing
             // `imagePullPolicy: Never` (absent or mismatched local image)
             // reports upstream's `ErrImageNeverPull`, not a create error.

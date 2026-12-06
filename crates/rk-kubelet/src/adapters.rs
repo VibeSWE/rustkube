@@ -1331,8 +1331,11 @@ pub fn oci_credential_ids(
 /// `node_auth` and the pod's `pull_secrets`, a pod Secret winning an exact
 /// tie), as a CRI-style [`RegistryAuth`]. `None` = anonymous.
 ///
-/// `server_address` stays empty like upstream's keyring credentials (the
-/// runtime applies it to the image's own registry).
+/// `server_address` is the selected registry's canonical authority
+/// (`host[:port]`, e.g. `registry-1.docker.io`, `ghcr.io`,
+/// `registry.local:5000`): a runtime such as containerd (`ParseAuth`)
+/// only presents the credential to that host, never to a mirror or any
+/// other registry its resolver contacts.
 #[must_use]
 pub fn oci_registry_auth(
     node_auth: &AuthStore,
@@ -1350,6 +1353,7 @@ pub fn oci_registry_auth(
         username: creds.username.clone(),
         password: creds.password.clone(),
         identity_token: creds.identity_token.clone().unwrap_or_default(),
+        server_address: reference.registry().to_owned(),
         ..RegistryAuth::default()
     })
 }
@@ -2408,8 +2412,40 @@ exit 0
             !shown.contains("s3cret") && shown.contains("<redacted>"),
             "{shown}"
         );
+        assert_eq!(auth.server_address, "registry.local");
         assert!(oci_registry_auth(&none, "registry.local/app:1", &[other]).is_none());
         assert!(oci_registry_auth(&none, "registry.local/app:1", &[]).is_none());
+    }
+
+    /// Astra R3 P1-10: the forwarded credential keeps the selected
+    /// registry's authority (`AuthConfig.server_address`), so the runtime
+    /// never presents it to a mirror or another host.
+    #[test]
+    fn registry_auth_keeps_the_selected_registry_authority() {
+        let none = AuthStore::new();
+        let cases = [
+            (
+                br#"{"auths":{"https://index.docker.io/v1/":{"username":"d","password":"p"}}}"#
+                    .to_vec(),
+                "library/busybox:1.36",
+                "registry-1.docker.io",
+            ),
+            (
+                br#"{"auths":{"ghcr.io":{"username":"g","password":"p"}}}"#.to_vec(),
+                "ghcr.io/org/app:1",
+                "ghcr.io",
+            ),
+            (
+                br#"{"auths":{"myreg.local:5000":{"username":"m","password":"p"}}}"#.to_vec(),
+                "myreg.local:5000/team/app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "myreg.local:5000",
+            ),
+        ];
+        for (secret, image, authority) in cases {
+            let auth = oci_registry_auth(&none, image, &[secret]).expect(image);
+            assert_eq!(auth.server_address, authority, "{image}");
+            assert!(!auth.server_address.contains('/'), "a bare authority");
+        }
     }
 
     #[test]

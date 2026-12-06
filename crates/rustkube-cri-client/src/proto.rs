@@ -264,6 +264,21 @@ pub enum PodSandboxState {
     SandboxNotready = 1,
 }
 
+/// `Namespace` (`PodSandboxStatus.linux.namespaces`): the namespace
+/// options the runtime applied to the sandbox.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct Namespace {
+    #[prost(message, optional, tag = "2")]
+    pub options: Option<NamespaceOption>,
+}
+
+/// `LinuxPodSandboxStatus`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct LinuxPodSandboxStatus {
+    #[prost(message, optional, tag = "1")]
+    pub namespaces: Option<Namespace>,
+}
+
 /// `PodSandboxStatus`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct PodSandboxStatus {
@@ -277,6 +292,10 @@ pub struct PodSandboxStatus {
     pub created_at: i64,
     #[prost(message, optional, tag = "5")]
     pub network: Option<PodSandboxNetworkStatus>,
+    /// The runtime's record of the sandbox's Linux namespaces (its user
+    /// namespace in `namespaces.options.userns_options`).
+    #[prost(message, optional, tag = "6")]
+    pub linux: Option<LinuxPodSandboxStatus>,
     #[prost(btree_map = "string, string", tag = "7")]
     pub labels: BTreeMap<String, String>,
     #[prost(btree_map = "string, string", tag = "8")]

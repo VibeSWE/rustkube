@@ -128,6 +128,33 @@ impl CriClient {
         &self.endpoint
     }
 
+    /// PID of the process serving the endpoint: `SO_PEERCRED` of a fresh
+    /// connection to the re-verified socket (`None` when the kernel reports
+    /// none, e.g. a peer in another PID namespace).
+    ///
+    /// # Errors
+    /// [`CriError`] (`Unavailable`) if the socket fails verification or
+    /// cannot be dialled within [`CriTimeouts::connect`].
+    pub async fn peer_pid(&self) -> Result<Option<u32>, CriError> {
+        const METHOD: &str = "SO_PEERCRED";
+        let unavailable = |e: &dyn core::fmt::Display| {
+            CriError::new(tonic::Code::Unavailable, METHOD, e.to_string())
+        };
+        self.endpoint.verify().map_err(|e| unavailable(&e))?;
+        let stream = tokio::time::timeout(
+            self.timeouts.connect,
+            UnixStream::connect(self.endpoint.socket()),
+        )
+        .await
+        .map_err(|_elapsed| CriError::timeout(METHOD, self.timeouts.connect))?
+        .map_err(|e| unavailable(&e))?;
+        let cred = stream.peer_cred().map_err(|e| unavailable(&e))?;
+        Ok(cred
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 0))
+    }
+
     /// The deadlines.
     #[must_use]
     pub fn timeouts(&self) -> CriTimeouts {
@@ -472,7 +499,9 @@ impl CriClient {
 
     /// `PullImage` (bounded by [`CriTimeouts::pull`]): the image reference.
     /// `auth` is sent as `PullImageRequest.auth` (never logged: its `Debug`
-    /// redacts every secret, and errors carry only the runtime's message).
+    /// redacts every secret, and a runtime error echoing any of its secrets
+    /// or an authorization token is scrubbed before it is returned —
+    /// [`rk_kubelet::runtime::redact_credentials`]).
     ///
     /// # Errors
     /// See [`Self::unary`].
@@ -482,6 +511,7 @@ impl CriClient {
         auth: Option<AuthConfig>,
         sandbox_config: Option<PodSandboxConfig>,
     ) -> Result<String, CriError> {
+        let scrub = auth.as_ref().map(registry_auth_of);
         let req = PullImageRequest {
             image: Some(self.image_spec(image)),
             auth,
@@ -489,8 +519,21 @@ impl CriClient {
         };
         let resp: PullImageResponse = self
             .unary(image_service::PULL_IMAGE, req, self.timeouts.pull)
-            .await?;
+            .await
+            .map_err(|e| e.redacted(scrub.as_ref()))?;
         Ok(resp.image_ref)
+    }
+}
+
+/// The kubelet view of a CRI `AuthConfig` (same fields).
+fn registry_auth_of(a: &AuthConfig) -> rk_kubelet::runtime::RegistryAuth {
+    rk_kubelet::runtime::RegistryAuth {
+        username: a.username.clone(),
+        password: a.password.clone(),
+        auth: a.auth.clone(),
+        server_address: a.server_address.clone(),
+        identity_token: a.identity_token.clone(),
+        registry_token: a.registry_token.clone(),
     }
 }
 

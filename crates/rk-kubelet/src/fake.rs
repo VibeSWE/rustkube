@@ -1085,6 +1085,10 @@ pub struct ContainerScript {
     /// `create_container` fails with this error kind (e.g. a CRI backend's
     /// [`ErrorKind::ImageNeverPull`] from its own image check).
     pub create_error: Option<ErrorKind>,
+    /// `create_container` fails like a runtime whose registry rejected the
+    /// pull and echoed the request's credential (password and
+    /// `Authorization: Basic` header) in its error text.
+    pub create_error_echoes_auth: bool,
     /// `exec` handler (default: exit 0 immediately).
     pub exec: Option<ExecHandler>,
 }
@@ -1098,6 +1102,7 @@ impl Default for ContainerScript {
             sigterm_exit_code: 143,
             fail_create: false,
             create_error: None,
+            create_error_echoes_auth: false,
             exec: None,
         }
     }
@@ -1179,6 +1184,8 @@ struct FakeContainer {
 #[derive(Debug)]
 struct RtState {
     sandboxes: BTreeMap<String, (SandboxConfig, bool, u64)>,
+    /// The last `create_sandbox` request per pod (also refused ones).
+    sandbox_requests: BTreeMap<String, SandboxConfig>,
     /// Pod IPs the runtime itself assigns (a CRI runtime running CNI):
     /// `Some` makes [`PodRuntime::sandbox_ips`] report them for every
     /// existing sandbox ([`FakeRuntime::manage_network`]).
@@ -1314,6 +1321,7 @@ impl FakeRuntime {
             inner: Arc::new(RtInner {
                 state: Mutex::new(RtState {
                     sandboxes: BTreeMap::new(),
+                    sandbox_requests: BTreeMap::new(),
                     managed_ips: None,
                     containers: BTreeMap::new(),
                     scripts: HashMap::new(),
@@ -1535,6 +1543,16 @@ impl FakeRuntime {
             .map(|s| s.0.clone())
     }
 
+    /// The last `create_sandbox` request of `pod_uid`, including one the
+    /// runtime refused (e.g. `hostUsers: false` without a valid mapping).
+    #[must_use]
+    pub fn sandbox_request(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandbox_requests
+            .get(pod_uid)
+            .cloned()
+    }
+
     /// Op log.
     #[must_use]
     pub fn ops(&self) -> Vec<RuntimeOp> {
@@ -1636,9 +1654,25 @@ impl PodRuntime for FakeRuntime {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
+        st.sandbox_requests.insert(cfg.pod_uid.clone(), cfg.clone());
+        let userns_ok = cfg
+            .user_namespace
+            .as_ref()
+            .is_none_or(crate::runtime::UserNamespaceMapping::is_valid)
+            && (!cfg.user_namespace_required || cfg.user_namespace.is_some());
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
+        } else if !userns_ok {
+            // The `SandboxConfig::user_namespace_required` contract: no
+            // valid mapping, no sandbox (never the host user namespace).
+            Err(err(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: hostUsers: false requires a valid user-namespace mapping",
+                    cfg.pod_uid
+                ),
+            ))
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
@@ -1738,6 +1772,7 @@ impl PodRuntime for FakeRuntime {
                     ready: *ready_,
                     created_ns: *created,
                     runtime_handler: cfg.runtime_handler.clone(),
+                    user_namespace: cfg.user_namespace.clone(),
                 })
                 .collect()))
         };
@@ -1756,7 +1791,13 @@ impl PodRuntime for FakeRuntime {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
         let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
-        let out = if let Some(kind) = script.create_error {
+        let out = if script.create_error_echoes_auth {
+            let a = cfg.pull_auth.clone().unwrap_or_default();
+            Err(rt_err(format!(
+                "pull access denied for {:?}: registry said password {:?} identity {:?} (Authorization: Basic dXNlcjp{})",
+                cfg.image.image, a.password, a.identity_token, a.password
+            )))
+        } else if let Some(kind) = script.create_error {
             Err(err(
                 kind,
                 format!("injected {kind:?} create failure for {:?}", cfg.name),
@@ -2321,6 +2362,11 @@ impl VolumeManager for FakeVolumes {
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
         Ok(PodVolumes {
             handles: BTreeMap::new(),
+            managed: plans
+                .iter()
+                .filter(|p| p.kubelet_managed())
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {

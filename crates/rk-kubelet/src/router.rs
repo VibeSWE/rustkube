@@ -72,9 +72,10 @@ pub struct RuntimeRouter<D, A> {
     default: Arc<D>,
     default_handlers: Vec<String>,
     alternates: Vec<(String, Arc<A>)>,
-    pods: Mutex<HashMap<String, Backend>>,
-    /// Container id → (owner, pod UID).
-    containers: Mutex<HashMap<String, (Backend, String)>>,
+    /// Pod and container owners under **one** mutex: every path that
+    /// records or reads both maps takes exactly this lock, so no lock-order
+    /// inversion between them can exist (Astra R3 P1-1).
+    owners: Mutex<Owners>,
     /// Backends whose every sandbox / container was listed (and recorded)
     /// by this router: for them, an unrecorded pod UID owns nothing.
     inventoried: Mutex<Vec<Backend>>,
@@ -89,6 +90,26 @@ impl<D, A> core::fmt::Debug for RuntimeRouter<D, A> {
                 &self.alternates.iter().map(|(h, _)| h).collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
+    }
+}
+
+/// Ownership records of a [`RuntimeRouter`] (one lock for both maps).
+#[derive(Debug, Default)]
+struct Owners {
+    /// Pod UID → owner.
+    pods: HashMap<String, Backend>,
+    /// Container id → (owner, pod UID).
+    containers: HashMap<String, (Backend, String)>,
+}
+
+impl Owners {
+    /// Records container `id` of `pod_uid` (and its pod) as `b`'s unless
+    /// already recorded.
+    fn record_container(&mut self, b: Backend, id: &str, pod_uid: &str) {
+        self.pods.entry(pod_uid.to_owned()).or_insert(b);
+        self.containers
+            .entry(id.to_owned())
+            .or_insert_with(|| (b, pod_uid.to_owned()));
     }
 }
 
@@ -114,8 +135,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             default,
             default_handlers: vec![String::new()],
             alternates: Vec::new(),
-            pods: Mutex::new(HashMap::new()),
-            containers: Mutex::new(HashMap::new()),
+            owners: Mutex::new(Owners::default()),
             inventoried: Mutex::new(Vec::new()),
         }
     }
@@ -196,13 +216,13 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     /// Recorded owner of `pod_uid` (no probing).
     #[must_use]
     pub fn pod_backend(&self, pod_uid: &str) -> Option<Backend> {
-        lock(&self.pods).get(pod_uid).copied()
+        lock(&self.owners).pods.get(pod_uid).copied()
     }
 
     /// Recorded owner of container `id` (no probing).
     #[must_use]
     pub fn container_backend(&self, id: &str) -> Option<Backend> {
-        lock(&self.containers).get(id).map(|(b, _)| *b)
+        lock(&self.owners).containers.get(id).map(|(b, _)| *b)
     }
 
     fn all(&self) -> impl Iterator<Item = Backend> {
@@ -248,7 +268,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
                 .any(|s| s.pod_uid == pod_uid);
             let owns = has_sandbox || !self.list_containers_of(b, Some(pod_uid)).await?.is_empty();
             if owns {
-                lock(&self.pods).insert(pod_uid.to_owned(), b);
+                lock(&self.owners).pods.insert(pod_uid.to_owned(), b);
                 return Ok(Some(b));
             }
         }
@@ -268,8 +288,9 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
                 .into_iter()
                 .find(|c| c.id == id)
             {
-                lock(&self.pods).entry(c.pod_uid.clone()).or_insert(b);
-                lock(&self.containers).insert(id.to_owned(), (b, c.pod_uid));
+                let mut owners = lock(&self.owners);
+                owners.pods.entry(c.pod_uid.clone()).or_insert(b);
+                owners.containers.insert(id.to_owned(), (b, c.pod_uid));
                 return Ok(Some(b));
             }
         }
@@ -299,15 +320,12 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             let sandboxes = self.list_sandboxes_of(b).await?;
             let containers = self.list_containers_of(b, None).await?;
             {
-                let mut pods = lock(&self.pods);
+                let mut owners = lock(&self.owners);
                 for s in &sandboxes {
-                    pods.entry(s.pod_uid.clone()).or_insert(b);
+                    owners.pods.entry(s.pod_uid.clone()).or_insert(b);
                 }
-                let mut ctrs = lock(&self.containers);
                 for c in &containers {
-                    pods.entry(c.pod_uid.clone()).or_insert(b);
-                    ctrs.entry(c.id.clone())
-                        .or_insert_with(|| (b, c.pod_uid.clone()));
+                    owners.record_container(b, &c.id, &c.pod_uid);
                 }
             }
             let mut done = lock(&self.inventoried);
@@ -363,8 +381,9 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
 
     /// Drops every record of a removed pod.
     fn forget_pod(&self, pod_uid: &str) {
-        lock(&self.pods).remove(pod_uid);
-        lock(&self.containers).retain(|_, (_, uid)| uid != pod_uid);
+        let mut owners = lock(&self.owners);
+        owners.pods.remove(pod_uid);
+        owners.containers.retain(|_, (_, uid)| uid != pod_uid);
     }
 }
 
@@ -393,7 +412,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             }
             // Recorded before the call: a failed creation is cleaned up
             // through `remove_sandbox`, which must reach the same backend.
-            lock(&self.pods).insert(cfg.pod_uid.clone(), b);
+            lock(&self.owners).pods.insert(cfg.pod_uid.clone(), b);
             match b {
                 // Every default alias names the default runtime itself.
                 Backend::Default => {
@@ -532,9 +551,9 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             for b in self.all() {
                 let got = self.list_sandboxes_of(b).await?;
                 {
-                    let mut pods = lock(&self.pods);
+                    let mut owners = lock(&self.owners);
                     for s in &got {
-                        pods.entry(s.pod_uid.clone()).or_insert(b);
+                        owners.pods.entry(s.pod_uid.clone()).or_insert(b);
                     }
                 }
                 out.extend(got);
@@ -578,7 +597,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                 }
             };
             if found.is_some() {
-                lock(&self.pods).entry(pod_uid.to_owned()).or_insert(target);
+                lock(&self.owners)
+                    .pods
+                    .entry(pod_uid.to_owned())
+                    .or_insert(target);
             }
             Ok(found)
         }
@@ -611,7 +633,9 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                     format!("no runtime owns a sandbox of pod {}", cfg.pod_uid),
                 ));
             };
-            lock(&self.containers).insert(cfg.id.clone(), (b, cfg.pod_uid.clone()));
+            lock(&self.owners)
+                .containers
+                .insert(cfg.id.clone(), (b, cfg.pod_uid.clone()));
             match b {
                 Backend::Default => Box::pin(self.default.create_container(cfg)).await,
                 Backend::Alternate(i) => Box::pin(self.alt(i)?.create_container(cfg)).await,
@@ -677,7 +701,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                 }
             }
             if first_err.is_none() {
-                lock(&self.containers).remove(id);
+                lock(&self.owners).containers.remove(id);
             }
             first_err.map_or(Ok(()), Err)
         }
@@ -696,12 +720,9 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             for b in targets {
                 let got = self.list_containers_of(b, pod_uid).await?;
                 {
-                    let mut ctrs = lock(&self.containers);
-                    let mut pods = lock(&self.pods);
+                    let mut owners = lock(&self.owners);
                     for c in &got {
-                        ctrs.entry(c.id.clone())
-                            .or_insert_with(|| (b, c.pod_uid.clone()));
-                        pods.entry(c.pod_uid.clone()).or_insert(b);
+                        owners.record_container(b, &c.id, &c.pod_uid);
                     }
                 }
                 out.extend(got);
@@ -1069,5 +1090,69 @@ mod tests {
         alt.set_healthy(false);
         r.create_sandbox(&sandbox("q", "")).await.expect("native");
         assert!(r.pod_sandbox("q", "").await.expect("ok").is_some());
+    }
+
+    /// Astra R3 P1-1: `inventory()` and `list_containers()` record pod and
+    /// container owners concurrently; with both maps under one mutex they
+    /// can never deadlock (formerly AB-BA: `pods` → `containers` vs
+    /// `containers` → `pods`). Many fresh routers race both paths on a
+    /// multi-threaded runtime under a deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_inventory_and_container_listing_never_deadlock() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = Arc::new(FakeRuntime::default());
+        for i in 0..16 {
+            let uid = format!("p{i}");
+            let (rt, handler) = if i % 2 == 0 {
+                (&def, "")
+            } else {
+                (&alt, "kata")
+            };
+            rt.create_sandbox(&sandbox(&uid, handler))
+                .await
+                .expect("sandbox");
+            for c in 0..4 {
+                let name = format!("c{c}");
+                let cfg = ContainerConfig {
+                    pod_uid: uid.clone(),
+                    name: name.clone(),
+                    id: crate::runtime::container_id(&uid, &name, 0),
+                    ..ContainerConfig::default()
+                };
+                rt.create_container(&cfg).await.expect("container");
+            }
+        }
+        let race = async {
+            for _ in 0..64 {
+                let r: Arc<RuntimeRouter<FakeRuntime, FakeRuntime>> = Arc::new(
+                    RuntimeRouter::new(Arc::clone(&def))
+                        .with_handler("kata", Arc::clone(&alt))
+                        .expect("kata"),
+                );
+                let mut tasks = Vec::new();
+                for t in 0..8 {
+                    let r = Arc::clone(&r);
+                    tasks.push(tokio::spawn(async move {
+                        if t % 2 == 0 {
+                            r.inventory().await.map(|()| 0)
+                        } else {
+                            r.list_containers(None).await.map(|v| v.len())
+                        }
+                    }));
+                }
+                for t in tasks {
+                    t.await.expect("join").expect("listed");
+                }
+                assert!(r.is_inventoried());
+                assert_eq!(
+                    r.container_backend(&crate::runtime::container_id("p1", "c0", 0)),
+                    Some(Backend::Alternate(0))
+                );
+                assert_eq!(r.pod_backend("p0"), Some(Backend::Default));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), race)
+            .await
+            .expect("no deadlock between inventory() and list_containers()");
     }
 }

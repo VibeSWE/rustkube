@@ -8,7 +8,11 @@
 //! `Status` / `ListImages` / `RemoveImage`) and the Astra R2 regressions
 //! (mount host-path invariant, pod user namespaces, cold-start / legacy /
 //! reconfigured ownership, handler validation, `ImageSpec.runtime_handler`,
-//! pull credentials, `ErrImageNeverPull`, `RuntimeReady`).
+//! pull credentials, `ErrImageNeverPull`, `RuntimeReady`) and the Astra R3
+//! regressions (proven user namespaces and handler capability, foreign live
+//! sandboxes, `hostPath` staging, descriptor-anchored and owner-scoped
+//! staging, staged-mount visibility, retried unstaging, scrubbed pull
+//! errors).
 
 #![allow(clippy::large_futures, clippy::too_many_lines, unreachable_pub)]
 
@@ -53,7 +57,8 @@ use rustkube_cri_client::runtime::{
     LABEL_CONTAINER_ID, LABEL_CONTAINER_NAME, LABEL_MANAGED, LABEL_POD_UID, LABEL_RUNTIME_HANDLER,
 };
 use rustkube_cri_client::{
-    CriClient, CriEndpoint, CriPodRuntime, CriRuntimeConfig, CriTimeouts, HandlerSpec, cri_router,
+    CriClient, CriEndpoint, CriPodRuntime, CriRuntimeConfig, CriTimeouts, HandlerSpec,
+    MountNamespaceProbe, cri_router,
 };
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
@@ -131,6 +136,16 @@ struct MockState {
     not_ready: bool,
     /// `private/…` pulls succeed with exactly this `(username, password)`.
     registry_creds: Option<(String, String)>,
+    /// Remote handlers (besides `kata`) whose `Status` features report
+    /// `user_namespaces: true`.
+    userns_handlers: Vec<String>,
+    /// `PodSandboxStatus` omits the sandbox's namespace options (a runtime
+    /// that ignored `userns_options`).
+    hide_sandbox_namespaces: bool,
+    /// Namespace options each sandbox was run with.
+    sandbox_ns: HashMap<String, rustkube_cri_client::proto::NamespaceOption>,
+    /// A denied pull echoes the request's credential in its error.
+    pull_echoes_auth: bool,
 }
 
 #[derive(Default)]
@@ -241,11 +256,12 @@ impl Mock {
             reason: String::new(),
             message: String::new(),
         };
+        let userns: Vec<String> = self.st().userns_handlers.clone();
         let handler = |n: &str| RuntimeHandler {
             name: n.to_owned(),
             features: Some(RuntimeHandlerFeatures {
                 recursive_read_only_mounts: true,
-                user_namespaces: n == "kata",
+                user_namespaces: n == "kata" || userns.iter().any(|h| h == n),
             }),
         };
         Ok(StatusResponse {
@@ -322,6 +338,14 @@ impl Mock {
             let ip = format!("10.244.0.{}", st.seq);
             st.sandbox_ips.insert(id.clone(), ip);
         }
+        if let Some(ns) = cfg
+            .linux
+            .as_ref()
+            .and_then(|l| l.security_context.as_ref())
+            .and_then(|s| s.namespace_options.clone())
+        {
+            st.sandbox_ns.insert(id.clone(), ns);
+        }
         st.sandboxes.insert(
             id.clone(),
             PodSandbox {
@@ -382,6 +406,13 @@ impl Mock {
             .get(&r.pod_sandbox_id)
             .ok_or_else(|| not_found("sandbox", &r.pod_sandbox_id))?;
         let ip = st.sandbox_ips.get(&sb.id).cloned().unwrap_or_default();
+        let linux = (!st.hide_sandbox_namespaces).then(|| {
+            rustkube_cri_client::proto::LinuxPodSandboxStatus {
+                namespaces: Some(rustkube_cri_client::proto::Namespace {
+                    options: st.sandbox_ns.get(&sb.id).cloned(),
+                }),
+            }
+        });
         Ok(PodSandboxStatusResponse {
             status: Some(PodSandboxStatus {
                 id: sb.id.clone(),
@@ -394,6 +425,7 @@ impl Mock {
                         ip: "fd00::7".to_owned(),
                     }],
                 }),
+                linux,
                 labels: sb.labels.clone(),
                 annotations: sb.annotations.clone(),
                 runtime_handler: sb.runtime_handler.clone(),
@@ -603,6 +635,18 @@ impl Mock {
                 .as_ref()
                 .map(|a| (a.username.clone(), a.password.clone()));
             if st.registry_creds.is_none() || given != st.registry_creds {
+                if st.pull_echoes_auth {
+                    let a = r.auth.clone().unwrap_or_default();
+                    return Err(Status::unauthenticated(format!(
+                        "pull access denied: registry rejected user {:?} password {:?} identity token {:?} registry token {:?} (Authorization: Basic {}; Bearer {})",
+                        a.username,
+                        a.password,
+                        a.identity_token,
+                        a.registry_token,
+                        a.auth,
+                        a.registry_token
+                    )));
+                }
                 return Err(Status::unauthenticated("pull access denied"));
             }
         }
@@ -954,6 +998,8 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             container_path: "/data".to_owned(),
             read_only: true,
             atomic_writer: false,
+            // A kubelet-materialised volume beneath the private root.
+            kubelet_managed: true,
         }],
         security: SecurityConfig {
             uid: 1000,
@@ -1696,11 +1742,20 @@ async fn handlers_sharing_one_socket_never_claim_each_other() {
         .expect("own");
     assert_eq!(p1.runtime_handler, "fast");
 
-    // A pod moved to another handler gets its own sandbox (never the other
-    // handler's Ready one) with a fresh, unique attempt.
+    // A pod moved to another handler never runs beside the other handler's
+    // live sandbox (Astra R3 P1-5), never claims it, and once that one is
+    // stopped gets its own sandbox with a fresh, unique attempt.
     fast.create_sandbox(&sandbox("p3", "fast"))
         .await
         .expect("fast p3");
+    let e = kata
+        .create_sandbox(&sandbox("p3", "kata"))
+        .await
+        .expect_err("fast's p3 is still live");
+    assert!(e.to_string().contains("second live sandbox"), "{e}");
+    fast.stop_sandbox("p3", Duration::ZERO)
+        .await
+        .expect("stop fast p3");
     kata.create_sandbox(&sandbox("p3", "kata"))
         .await
         .expect("kata p3");
@@ -2114,7 +2169,17 @@ async fn unmasked_proc_mount_requires_a_propagated_user_namespace() {
     };
     let mut userns = sandbox("userns", rt.handler());
     userns.user_namespace_required = true;
-    userns.user_namespace = Some(mapping);
+    userns.user_namespace = Some(mapping.clone());
+    // Astra R3 P1-4: the (default) remote handler does not report
+    // `user_namespaces`: refused before `RunPodSandbox`.
+    let e = rt
+        .create_sandbox(&userns)
+        .await
+        .expect_err("handler without user-namespace support");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(e.detail().contains("user-namespace support"), "{e}");
+    assert_eq!(srv.mock.count("RunPodSandbox"), 1);
+    srv.mock.st().userns_handlers.push(String::new());
     rt.create_sandbox(&userns).await.expect("userns sandbox");
     let run = srv.mock.st().run_requests.get(1).cloned().expect("run");
     let cfg = run.config.expect("config");
@@ -2148,6 +2213,99 @@ async fn unmasked_proc_mount_requires_a_propagated_user_namespace() {
         .and_then(|s| s.namespace_options)
         .and_then(|n| n.userns_options);
     assert_eq!(sandbox_ns, Some(want), "rebuilt sandbox config keeps it");
+    srv.stop().await;
+}
+
+/// Astra R3 P1-4 / P1-3: the `procMount: Unmasked` gate, sandbox reuse
+/// and the reported [`SandboxInfo::user_namespace`] trust a pod user
+/// namespace only when the handler affirmatively supports user namespaces
+/// *and* the runtime reports exactly the recorded mapping — never the
+/// client's own annotation alone.
+#[tokio::test]
+async fn user_namespaces_are_proven_by_handler_capability_and_runtime_status() {
+    let mut srv = MockServer::start("usernsproof").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    srv.mock.st().userns_handlers.push(String::new());
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    let mapping = userns_mapping(200_000);
+    let mut userns = sandbox("p", rt.handler());
+    userns.user_namespace_required = true;
+    userns.user_namespace = Some(mapping.clone());
+    rt.create_sandbox(&userns).await.expect("userns sandbox");
+    let seen = rt
+        .pod_sandbox("p", rt.handler())
+        .await
+        .expect("observe")
+        .expect("p");
+    assert_eq!(seen.user_namespace.as_ref(), Some(&mapping), "proven");
+    let unmasked = |name: &str| {
+        let mut c = container("p", name, logs.path());
+        c.security.unmasked_proc_mount = true;
+        c
+    };
+    rt.create_container(&unmasked("ok"))
+        .await
+        .expect("proven userns");
+    assert_eq!(srv.mock.count("CreateContainer"), 1);
+
+    // P1-4: the handler stops advertising `user_namespaces` — the
+    // annotation alone no longer passes the gate.
+    srv.mock.st().userns_handlers.clear();
+    for name in ["unsupported", "unsupported-default"] {
+        let mut c = unmasked(name);
+        c.security.unmasked_proc_mount = name == "unsupported";
+        let e = rt.create_container(&c).await.expect_err("unproven userns");
+        assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+        assert!(e.detail().contains("user namespace"), "{e}");
+    }
+    assert_eq!(srv.mock.count("CreateContainer"), 1, "nothing created");
+    assert!(
+        rt.pod_sandbox("p", rt.handler())
+            .await
+            .expect("observe")
+            .expect("p")
+            .user_namespace
+            .is_none()
+    );
+
+    // P1-3: the runtime does not report the user namespace — the Ready
+    // sandbox is not reused for the userns pod (no second RunPodSandbox).
+    srv.mock.st().userns_handlers.push(String::new());
+    srv.mock.st().hide_sandbox_namespaces = true;
+    let e = rt
+        .create_sandbox(&userns)
+        .await
+        .expect_err("unproven sandbox reused");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(e.detail().contains("not reused"), "{e}");
+    assert!(rt.create_container(&unmasked("hidden")).await.is_err());
+    assert_eq!(srv.mock.count("RunPodSandbox"), 1);
+    srv.mock.st().hide_sandbox_namespaces = false;
+    rt.create_sandbox(&userns).await.expect("proven: reused");
+    assert_eq!(srv.mock.count("RunPodSandbox"), 1, "reused, not re-run");
+
+    // A Ready host-userns sandbox is never reused for a userns request.
+    rt.create_sandbox(&sandbox("h", rt.handler()))
+        .await
+        .expect("host userns sandbox");
+    let mut wants = sandbox("h", rt.handler());
+    wants.user_namespace_required = true;
+    wants.user_namespace = Some(mapping);
+    let e = rt
+        .create_sandbox(&wants)
+        .await
+        .expect_err("host-userns sandbox reused");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(
+        rt.pod_sandbox("h", rt.handler())
+            .await
+            .expect("observe")
+            .expect("h")
+            .user_namespace
+            .is_none()
+    );
+    assert_eq!(srv.mock.count("RunPodSandbox"), 2);
     srv.stop().await;
 }
 
@@ -2340,11 +2498,36 @@ fn created_mount(srv: &MockServer, n: usize) -> PathBuf {
         .expect("mount")
 }
 
-/// P1-1: a volume under the kubelet-private `0700` root is handed to the
-/// runtime as is; one whose parent is mutable (world-writable) is staged —
-/// the runtime gets a kubelet-private path naming the pinned inode, removed
-/// with the container — or, where it cannot be staged (no mount
-/// privileges), refused before `CreateContainer`.
+/// `CAP_SYS_ADMIN` (bit 21) is in this process's effective capability set
+/// (`/proc/self/status` `CapEff`): staging (`open_tree` / `move_mount`)
+/// must then succeed.
+fn has_cap_sys_admin() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("CapEff:").map(|v| v.trim().to_owned()))
+        })
+        .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        .is_some_and(|caps| caps & (1 << 21) != 0)
+}
+
+/// Creates `dir` (and missing parents) kubelet-private (`0700`).
+fn private_dirs(dir: &Path) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .expect("private dirs");
+}
+
+/// P1-1 + Astra R3 P2-1: a kubelet-managed volume under the
+/// kubelet-private `0700` root is handed to the runtime as is; a `hostPath`
+/// whose parent is mutable (world-writable) is staged — the runtime gets a
+/// kubelet-private path naming the pinned inode, removed with the
+/// container. With `CAP_SYS_ADMIN` the full staged branch (bind, inode
+/// identity, start, unstage) is **required**; only without it is the clean
+/// `Volume` refusal before `CreateContainer` accepted.
 #[tokio::test]
 async fn mount_sources_are_private_paths_or_staged_pins() {
     let mut srv = MockServer::start("stage").await;
@@ -2373,34 +2556,298 @@ async fn mount_sources_are_private_paths_or_staged_pins() {
     if let Some(m) = c.mounts.first_mut() {
         m.root = Some(pinned_volume(&vol));
         m.host_path.clone_from(&vol);
+        m.kubelet_managed = false;
     }
-    match rt.create_container(&c).await {
+    let res = rt.create_container(&c).await;
+    if has_cap_sys_admin() {
+        res.expect("CAP_SYS_ADMIN: the hostPath volume must be staged");
+        let staged = created_mount(&srv, 1);
+        let dir = rt.staging_dir("u", Some(&c.id)).expect("staging dir");
+        assert_eq!(staged, dir.join("0"), "owner-scoped staging path");
+        assert_ne!(staged, vol, "never the mutable path");
+        let (a, b) = (
+            std::fs::metadata(&staged).expect("staged"),
+            std::fs::metadata(&vol).expect("volume"),
+        );
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()), "the pinned inode");
+        rt.start_container(&c.id).await.expect("start");
+        rt.remove_container(&c.id).await.expect("remove");
+        assert!(!staged.exists(), "unstaged with the container");
+        rt.remove_sandbox("u").await.expect("remove sandbox");
+        assert!(
+            !rt.staging_dir("u", None).expect("dir").exists(),
+            "pod staging dir removed"
+        );
+    } else {
+        let e = res.expect_err("no CAP_SYS_ADMIN: refused");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+        assert!(e.detail().contains("cannot be staged"), "{e}");
+        assert_eq!(
+            srv.mock.count("CreateContainer"),
+            1,
+            "refused before create"
+        );
+    }
+    srv.stop().await;
+}
+
+/// Astra R3 P1-6: a `hostPath` volume is never handed over by path, even
+/// one beneath the kubelet-private root whose parents pass every ownership
+/// and mode check (a workload may see those parents through another
+/// writable volume): it is staged from its pinned inode, or refused. The
+/// same location marked kubelet-managed is handed over as is.
+#[tokio::test]
+async fn host_path_volumes_never_take_the_direct_path() {
+    let mut srv = MockServer::start("hostpath").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", rt.handler()))
+        .await
+        .expect("sandbox");
+    let mut hp = container("u", "hp", logs.path());
+    if let Some(m) = hp.mounts.first_mut() {
+        m.kubelet_managed = false;
+    }
+    let inside = volume_dir(logs.path(), "u", "hp");
+    match rt.create_container(&hp).await {
         Ok(()) => {
-            let staged = created_mount(&srv, 1);
-            let staging = logs.path().join("cri-staging");
-            assert!(staged.starts_with(&staging), "{}", staged.display());
-            assert_ne!(staged, vol, "never the mutable path");
-            let (a, b) = (
-                std::fs::metadata(&staged).expect("staged"),
-                std::fs::metadata(&vol).expect("volume"),
-            );
-            assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()), "the pinned inode");
-            rt.start_container(&c.id).await.expect("start");
-            rt.remove_container(&c.id).await.expect("remove");
-            assert!(!staged.exists(), "unstaged with the container");
-            rt.remove_sandbox("u").await.expect("remove sandbox");
-            assert!(!staging.join("u").exists(), "pod staging dir removed");
+            assert!(has_cap_sys_admin(), "staged only with mount privileges");
+            let handed = created_mount(&srv, 0);
+            assert_ne!(handed, inside, "never the hostPath itself");
+            assert!(handed.starts_with(rt.staging_dir("u", Some(&hp.id)).expect("dir")));
         }
         Err(e) => {
+            assert!(!has_cap_sys_admin(), "{e}");
             assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
-            assert!(e.detail().contains("cannot be staged"), "{e}");
+            assert!(e.detail().contains("not a kubelet-managed volume"), "{e}");
             assert_eq!(
                 srv.mock.count("CreateContainer"),
-                1,
+                0,
                 "refused before create"
             );
         }
     }
+    let managed = container("u", "managed", logs.path());
+    rt.create_container(&managed)
+        .await
+        .expect("kubelet-managed");
+    let n = srv.mock.count("CreateContainer") - 1;
+    assert_eq!(
+        created_mount(&srv, n),
+        volume_dir(logs.path(), "u", "managed")
+    );
+    srv.stop().await;
+}
+
+/// Astra R3 P1-7: staging cleanup (run before every container create and
+/// on removal) and setup are anchored at verified directory descriptors: a
+/// symlink planted in a pre-existing staging hierarchy (pod level, or the
+/// staging root itself) fails closed and nothing outside the verified
+/// directory is ever removed or changed.
+#[tokio::test]
+async fn symlinked_staging_hierarchies_are_never_followed() {
+    use std::os::unix::fs::symlink;
+    let mut srv = MockServer::start("stagesym").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", rt.handler()))
+        .await
+        .expect("sandbox");
+    let c = container("u", "app", logs.path());
+    let victim = logs.path().join("victim");
+    std::fs::create_dir_all(victim.join(&c.id).join("0")).expect("victim");
+    std::fs::write(victim.join(&c.id).join("keep"), b"x").expect("victim file");
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let intact = |why: &str| {
+        assert!(victim.join(&c.id).join("0").is_dir(), "{why}");
+        assert!(victim.join(&c.id).join("keep").is_file(), "{why}");
+        let mode = std::fs::metadata(&victim)
+            .expect("victim")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755, "{why}: never chmodded");
+    };
+    // `<staging_root>/<owner>/u` is a symlink to the victim.
+    let pod_dir = rt.staging_dir("u", None).expect("dir");
+    private_dirs(pod_dir.parent().expect("owner dir"));
+    symlink(&victim, &pod_dir).expect("symlink");
+    let e = rt
+        .create_container(&c)
+        .await
+        .expect_err("symlinked pod dir");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+    intact("create");
+    assert!(rt.remove_sandbox("u").await.is_err(), "fails closed");
+    intact("remove_sandbox");
+
+    // The staging root itself is a symlink.
+    let victim2 = logs.path().join("victim2");
+    std::fs::create_dir_all(victim2.join("entry")).expect("victim2");
+    let link = logs.path().join("staging-link");
+    symlink(&victim2, &link).expect("symlink");
+    let cfg = CriRuntimeConfig {
+        staging_root: link,
+        ..runtime_config(logs.path())
+    };
+    let rt2 = CriPodRuntime::connect(srv.endpoint(), cfg).expect("connect");
+    rt2.create_sandbox(&sandbox("v", rt2.handler()))
+        .await
+        .expect("sandbox");
+    let mut hp = container("v", "hp", logs.path());
+    if let Some(m) = hp.mounts.first_mut() {
+        m.kubelet_managed = false;
+    }
+    assert!(rt2.create_container(&hp).await.is_err());
+    assert!(victim2.join("entry").is_dir(), "victim2 untouched");
+    assert_eq!(
+        std::fs::read_dir(&victim2).expect("victim2").count(),
+        1,
+        "nothing created through the symlink"
+    );
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+    srv.stop().await;
+}
+
+/// Astra R3 P1-8: staged mounts belong to a persistent backend owner: one
+/// backend's sandbox removal (even with zero owned CRI objects) never
+/// detaches another backend's staged mounts of the same pod UID.
+#[tokio::test]
+async fn staging_cleanup_is_scoped_to_the_backend_owner() {
+    let mut srv = MockServer::start("stageowner").await;
+    let logs = TempDir::new("logs");
+    let fast = shared_backend(&srv, "fast", "runc", logs.path());
+    let kata = shared_backend(&srv, "kata", "kata", logs.path());
+    assert_ne!(fast.owner_key(), kata.owner_key());
+    assert_eq!(
+        fast.owner_key(),
+        shared_backend(&srv, "fast", "runc", logs.path()).owner_key(),
+        "persistent across restarts"
+    );
+    // A pending staged mount of `fast` (e.g. between create and start).
+    let staged = fast.staging_dir("p", Some("ctr-1")).expect("dir").join("0");
+    private_dirs(&staged);
+    assert!(staged.starts_with(logs.path().join("cri-staging").join(fast.owner_key())));
+    kata.remove_sandbox("p").await.expect("nothing of kata's");
+    assert!(staged.is_dir(), "another backend's staging is untouched");
+    assert_eq!(srv.mock.count("RemovePodSandbox"), 0);
+    fast.remove_sandbox("p").await.expect("own staging");
+    assert!(!staged.exists(), "its owner detaches it");
+    assert!(!fast.staging_dir("p", None).expect("dir").exists());
+    srv.stop().await;
+}
+
+/// A CRI runtime in another mount namespace (pid given) with either no
+/// propagation from the staging root's mount or a slave of it.
+#[derive(Debug)]
+struct OtherMountNamespace {
+    propagated: bool,
+}
+
+impl MountNamespaceProbe for OtherMountNamespace {
+    fn mount_ns(&self, pid: Option<u32>) -> std::io::Result<(u64, u64)> {
+        Ok(if pid.is_some() { (9, 2) } else { (9, 1) })
+    }
+
+    fn mountinfo(&self, pid: Option<u32>) -> std::io::Result<String> {
+        Ok(match (self.propagated, pid.is_some()) {
+            (true, false) => "22 1 0:21 / / rw shared:7 - ext4 /dev/sda1 rw\n",
+            (true, true) => "40 39 0:21 / / rw master:7 - ext4 /dev/sda1 rw\n",
+            (false, _) => "22 1 0:21 / / rw - ext4 /dev/sda1 rw\n",
+        }
+        .to_owned())
+    }
+}
+
+/// Astra R3 P1-9: a staged mount is only handed to a runtime proven to see
+/// it — another mount namespace without propagation from the staging root
+/// fails closed (`Volume`, nothing staged, no `CreateContainer`); proven
+/// propagation (or the same namespace) passes the visibility gate.
+#[tokio::test]
+async fn staged_mounts_require_proven_runtime_visibility() {
+    let mut srv = MockServer::start("visible").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let hostpath = |uid: &str| {
+        let mut c = container(uid, "hp", logs.path());
+        if let Some(m) = c.mounts.first_mut() {
+            m.kubelet_managed = false;
+        }
+        c
+    };
+    let hidden = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace { propagated: false }));
+    hidden
+        .create_sandbox(&sandbox("u", hidden.handler()))
+        .await
+        .expect("sandbox");
+    let c = hostpath("u");
+    let e = hidden.create_container(&c).await.expect_err("invisible");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert!(e.detail().contains("would not be visible"), "{e}");
+    assert!(e.detail().contains("not shared"), "{e}");
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
+    assert!(
+        !hidden.staging_dir("u", Some(&c.id)).expect("dir").exists(),
+        "nothing staged"
+    );
+    // Kubelet-managed volumes never need staging: unaffected.
+    hidden
+        .create_container(&container("u", "managed", logs.path()))
+        .await
+        .expect("no staging needed");
+
+    let shared = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace { propagated: true }));
+    shared
+        .create_sandbox(&sandbox("w", shared.handler()))
+        .await
+        .expect("sandbox");
+    match shared.create_container(&hostpath("w")).await {
+        Ok(()) => assert!(has_cap_sys_admin()),
+        Err(e) => {
+            assert!(!has_cap_sys_admin(), "{e}");
+            assert!(!e.detail().contains("would not be visible"), "{e}");
+            assert!(e.detail().contains("cannot stage"), "{e}");
+        }
+    }
+    srv.stop().await;
+}
+
+/// Astra R3 P2-2: a removal whose unstaging failed keeps the container's
+/// cleanup state, so the retried removal still detaches the staged mount
+/// instead of returning `Ok` and leaking it.
+#[tokio::test]
+async fn retried_container_removal_detaches_a_failed_unstage() {
+    let mut srv = MockServer::start("unstage").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", rt.handler()))
+        .await
+        .expect("sandbox");
+    let c = container("u", "app", logs.path());
+    rt.create_container(&c).await.expect("create");
+    // A staged entry that cannot be removed yet (busy / not empty).
+    let dir = rt.staging_dir("u", Some(&c.id)).expect("dir");
+    private_dirs(&dir.join("0"));
+    std::fs::write(dir.join("0").join("busy"), b"x").expect("blocker");
+    let e = rt
+        .remove_container(&c.id)
+        .await
+        .expect_err("unstage failed");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert_eq!(srv.mock.count("RemoveContainer"), 1);
+    assert!(dir.join("0").exists(), "still staged");
+    std::fs::remove_file(dir.join("0").join("busy")).expect("unblock");
+    rt.remove_container(&c.id).await.expect("retried removal");
+    assert!(!dir.exists(), "the retry detached it");
+    assert_eq!(srv.mock.count("RemoveContainer"), 1, "already gone");
+    rt.remove_container(&c.id).await.expect("idempotent");
     srv.stop().await;
 }
 
@@ -2542,8 +2989,46 @@ async fn reconfigured_handler_never_touches_the_old_runtimes_containers() {
     ] {
         assert_eq!(srv.mock.count(m), 0, "{m}");
     }
-    // A new sandbox of the pod under the new remote handler still never
-    // adopts the old container.
+    // Astra R3 P1-5: while the old handler's sandbox of the pod is still
+    // live, the new handler refuses to create a second live sandbox for
+    // the same UID (a creation conflict) — and still never touches it.
+    let e = new
+        .create_sandbox(&sandbox("p1", "fast"))
+        .await
+        .expect_err("second live sandbox");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(e.detail().contains("second live sandbox"), "{e}");
+    assert_eq!(srv.mock.count("RunPodSandbox"), 1, "no second sandbox");
+    assert!(new.list_sandboxes().await.expect("list").is_empty());
+    assert_eq!(srv.mock.st().containers.len(), 1, "old container kept");
+    for m in [
+        "StopContainer",
+        "RemoveContainer",
+        "StopPodSandbox",
+        "RemovePodSandbox",
+    ] {
+        assert_eq!(srv.mock.count(m), 0, "{m}");
+    }
+    // A stopped old sandbox whose container still runs (e.g. a runtime
+    // that left it behind) is live too.
+    let old_sb = srv
+        .mock
+        .st()
+        .sandboxes
+        .keys()
+        .next()
+        .cloned()
+        .expect("old sandbox");
+    if let Some(sb) = srv.mock.st().sandboxes.get_mut(&old_sb) {
+        sb.state = PodSandboxState::SandboxNotready as i32;
+    }
+    assert!(new.create_sandbox(&sandbox("p1", "fast")).await.is_err());
+    assert_eq!(srv.mock.count("RunPodSandbox"), 1);
+    // Once its own handler tore it down, the pod is created under the new
+    // remote handler, which still never adopts the old container.
+    old.stop_sandbox("p1", Duration::ZERO)
+        .await
+        .expect("old stop");
     new.create_sandbox(&sandbox("p1", "fast"))
         .await
         .expect("sandbox");
@@ -2684,6 +3169,52 @@ async fn private_pulls_present_the_pod_credentials() {
         assert!(shown.contains("<redacted>"), "{shown}");
     }
     assert_eq!(srv.mock.count("CreateContainer"), 1);
+    srv.stop().await;
+}
+
+/// Astra R3 P2-3: a runtime's `PullImage` error echoing the pod's
+/// credential (password, tokens, `auth`, `Authorization` headers) is
+/// scrubbed before it leaves the backend (it becomes the pod Event and the
+/// container's `waiting` message).
+#[tokio::test]
+async fn pull_errors_never_carry_the_pod_credential() {
+    let mut srv = MockServer::start("authecho").await;
+    let logs = TempDir::new("logs");
+    srv.mock.st().registry_creds = Some(("robot".to_owned(), "s3cr3t-pw".to_owned()));
+    srv.mock.st().pull_echoes_auth = true;
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&sandbox("u", rt.handler()))
+        .await
+        .expect("sandbox");
+    let mut c = container("u", "app", logs.path());
+    c.image.image = "private/app:1".to_owned();
+    c.image.image_id = "private/app@sha256:abc".to_owned();
+    c.image_pull_policy = "Always".to_owned();
+    c.pull_auth = Some(RegistryAuth {
+        username: "robot".to_owned(),
+        password: "Wr0ng-s3cret-pw".to_owned(),
+        auth: "cm9ib3Q6V3IwbmctczNjcmV0LXB3".to_owned(),
+        identity_token: "idt-0123456789".to_owned(),
+        registry_token: "reg.tok.987654".to_owned(),
+        ..RegistryAuth::default()
+    });
+    let e = rt.create_container(&c).await.expect_err("denied");
+    let shown = format!("{e} / {e:?} / {}", e.detail());
+    assert!(shown.contains("pull access denied"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+    for secret in [
+        "Wr0ng-s3cret-pw",
+        "cm9ib3Q6V3IwbmctczNjcmV0LXB3",
+        "idt-0123456789",
+        "reg.tok.987654",
+    ] {
+        assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+    }
+    // The runtime really received (and echoed) the credential.
+    let pull = srv.mock.st().pull_requests.len();
+    assert_eq!(pull, 0, "denied pulls are not recorded");
+    assert_eq!(srv.mock.count("PullImage"), 1);
+    assert_eq!(srv.mock.count("CreateContainer"), 0);
     srv.stop().await;
 }
 

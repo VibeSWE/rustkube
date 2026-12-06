@@ -13,10 +13,14 @@ use rk_kubelet::fake::{
     ContainerScript, FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes,
 };
 use rk_kubelet::router::RuntimeRouter;
-use rk_kubelet::runtime::ContainerInfo;
+use rk_kubelet::runtime::{
+    ContainerInfo, IdMapping, PodRuntime, SandboxConfig, UserNamespaceMapping,
+};
 use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
-use crate::harness::{Harness, NS, base_wall, config, container, pod, wait_until, waiting_reason};
+use crate::harness::{
+    Harness, NS, base_wall, config, container, pod, status_of, wait_until, waiting_reason,
+};
 
 fn runtime_class(name: &str, handler: &str) -> RuntimeClass {
     let mut rc = RuntimeClass {
@@ -343,11 +347,17 @@ async fn host_users_false_requires_a_user_namespace_in_the_sandbox_config() {
         .metadata
         .uid;
     wait_until("sandboxes", Duration::from_secs(10), || {
-        h.rt.sandbox_config(&uid).is_some() && h.rt.sandbox_config(&plain).is_some()
+        h.rt.sandbox_request(&uid).is_some() && h.rt.sandbox_config(&plain).is_some()
     })
     .await;
-    let cfg = h.rt.sandbox_config(&uid).expect("userns sandbox");
+    // Requested with the requirement; the runtime refuses it without a
+    // mapping (fail closed), so no sandbox exists.
+    let cfg = h.rt.sandbox_request(&uid).expect("userns request");
     assert!(cfg.user_namespace_required);
+    assert!(
+        h.rt.sandbox_config(&uid).is_none(),
+        "refused, never host userns"
+    );
     assert!(
         cfg.user_namespace.is_none(),
         "the kubelet allocates no ranges"
@@ -497,5 +507,149 @@ async fn graceful_delete_stops_unknown_containers_before_network_teardown() {
         "Unknown container stopped before CNI DEL: {:?}",
         h.rt.op_names()
     );
+    h.kubelet.shutdown().await;
+}
+
+// ------------------------------------------- CRI backend, Astra R3 (kubelet)
+
+/// The `SandboxConfig` of a pre-existing sandbox of `uid` (as left by an
+/// older kubelet across a restart).
+fn leftover_sandbox(uid: &str, name: &str, mapping: Option<UserNamespaceMapping>) -> SandboxConfig {
+    SandboxConfig {
+        pod_uid: uid.to_owned(),
+        name: name.to_owned(),
+        namespace: NS.to_owned(),
+        hostname: name.to_owned(),
+        user_namespace_required: mapping.is_some(),
+        user_namespace: mapping,
+        ..SandboxConfig::default()
+    }
+}
+
+/// Astra R3 P1-3: restart adoption verifies the existing sandbox's user
+/// namespace. A Ready sandbox with matching handler and IPs that runs in
+/// the host user namespace is never adopted for a `hostUsers: false` pod
+/// (it is torn down; re-creation then fails closed), while one proving a
+/// valid pod user namespace is adopted.
+#[tokio::test(start_paused = true)]
+async fn host_users_false_never_adopts_a_host_userns_sandbox() {
+    let h = Harness::start().await;
+    h.rt.manage_network(Some(vec!["10.244.0.7".to_owned()]));
+    let mut p = pod("userns-restart", vec![container("app")]);
+    p.spec.host_users = Some(false);
+    let uid = h.create_pod(&p).metadata.uid;
+    // No await before this: the leftover exists before the worker's first
+    // sync (a kubelet restart with a live R1/R2 sandbox).
+    h.rt.create_sandbox(&leftover_sandbox(&uid, "userns-restart", None))
+        .await
+        .expect("leftover host-userns sandbox");
+    wait_until("not adopted", Duration::from_secs(30), || {
+        h.has_event(
+            "SandboxChanged",
+            "requires a user namespace (hostUsers: false)",
+        )
+    })
+    .await;
+    wait_until("leftover removed", Duration::from_secs(30), || {
+        !h.ops_matching(&format!("remove_sandbox {uid}")).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!running(&h, "userns-restart"));
+    assert!(
+        h.containers_named(&uid, "app").is_empty(),
+        "nothing ran in it"
+    );
+    assert!(
+        h.rt.sandbox_config(&uid).is_none(),
+        "never re-created in the host user namespace"
+    );
+
+    // A sandbox that proves a valid pod user namespace is adopted.
+    let mut q = pod("userns-ok", vec![container("app")]);
+    q.spec.host_users = Some(false);
+    let ok = h.create_pod(&q).metadata.uid;
+    let mapping = UserNamespaceMapping {
+        uids: vec![IdMapping {
+            host_id: 100_000,
+            container_id: 0,
+            length: 65_536,
+        }],
+        gids: vec![IdMapping {
+            host_id: 100_000,
+            container_id: 0,
+            length: 65_536,
+        }],
+    };
+    h.rt.create_sandbox(&leftover_sandbox(&ok, "userns-ok", Some(mapping)))
+        .await
+        .expect("leftover userns sandbox");
+    wait_until("adopted and running", Duration::from_secs(30), || {
+        running(&h, "userns-ok")
+    })
+    .await;
+    assert_eq!(
+        h.ops_matching(&format!("create_sandbox {ok}")).len(),
+        1,
+        "adopted, never re-created"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Astra R3 P2-3: a runtime pull error echoing the pod's registry
+/// credential never reaches a pod Event or the container's `waiting`
+/// message.
+#[tokio::test(start_paused = true)]
+async fn runtime_pull_errors_never_publish_the_pod_credential() {
+    let h = Harness::start().await;
+    let image = "registry.local/private-echo:1.0";
+    h.images.make_private(image, b"s3cret-payload");
+    let mut s = v1::Secret::default();
+    s.metadata.name = "regcred".to_owned();
+    s.metadata.namespace = NS.to_owned();
+    s.type_ = "kubernetes.io/dockerconfigjson".to_owned();
+    s.data = Some(BTreeMap::from([(
+        ".dockerconfigjson".to_owned(),
+        Some(b"s3cret-payload".to_vec()),
+    )]));
+    h.api.create(&s).expect("secret");
+    h.rt.script(
+        "app",
+        ContainerScript {
+            create_error_echoes_auth: true,
+            ..ContainerScript::default()
+        },
+    );
+    let app = v1::Container {
+        image: image.to_owned(),
+        image_pull_policy: "Always".to_owned(),
+        ..container("app")
+    };
+    let mut p = pod("echo", vec![app]);
+    p.spec.image_pull_secrets = vec![v1::LocalObjectReference {
+        name: "regcred".to_owned(),
+    }];
+    h.create_pod(&p);
+    wait_until("create error reported", Duration::from_secs(30), || {
+        h.pod("echo")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("CreateContainerError"))
+    })
+    .await;
+    let pod = h.pod("echo").expect("pod");
+    let waiting = status_of(&pod, "app")
+        .and_then(|s| s.state.waiting.as_ref())
+        .map(|w| w.message.clone())
+        .expect("waiting message");
+    assert!(waiting.contains("pull access denied"), "{waiting}");
+    assert!(waiting.contains("<redacted>"), "{waiting}");
+    let events: Vec<String> = h.events().into_iter().map(|e| e.message).collect();
+    assert!(
+        events.iter().any(|m| m.contains("pull access denied")),
+        "{events:?}"
+    );
+    for shown in events.iter().chain(core::iter::once(&waiting)) {
+        assert!(!shown.contains("s3cret"), "credential leaked: {shown}");
+        assert!(!shown.contains("dXNlcjp"), "basic header leaked: {shown}");
+    }
     h.kubelet.shutdown().await;
 }

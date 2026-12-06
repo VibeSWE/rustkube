@@ -31,17 +31,29 @@
 //!   empty default handler after [`CriPodRuntime::serving_default`]); any
 //!   other `SandboxConfig::runtime_handler` fails closed with
 //!   [`ErrorKind::Config`] before the runtime is contacted. It is
-//!   idempotent (a Ready sandbox this backend owns is reused); a retry
-//!   after a failed one uses the next `attempt` (numbered across every
-//!   handler, so CRI sandbox names never collide).
+//!   idempotent (a Ready sandbox this backend owns is reused — only when
+//!   its proven user namespace is the requested one); a retry after a
+//!   failed one uses the next `attempt` (numbered across every handler, so
+//!   CRI sandbox names never collide). A live rustkube-managed sandbox of
+//!   the same pod UID run by **another** handler on the same socket (e.g.
+//!   before a handler reconfiguration) is a creation conflict
+//!   ([`ErrorKind::Config`], no second live sandbox) and stays that
+//!   handler's to tear down.
 //! * The sandbox is `privileged` when any container of the pod is
 //!   ([`SandboxConfig::privileged`]).
 //! * User namespaces: `hostUsers: false`
 //!   ([`SandboxConfig::user_namespace_required`]) is only served with a
-//!   valid pod UID/GID mapping ([`UserNamespaceMapping::is_valid`]), sent
-//!   as `NamespaceOption.userns_options` (`mode = POD`) to `RunPodSandbox`
-//!   and every `CreateContainer`; `procMount: Unmasked` is only accepted in
-//!   such a sandbox. Without a mapping both fail closed.
+//!   valid pod UID/GID mapping ([`UserNamespaceMapping::is_valid`]) on a
+//!   handler whose `RuntimeService.Status` affirmatively reports
+//!   `RuntimeHandlerFeatures.user_namespaces`; the mapping is sent as
+//!   `NamespaceOption.userns_options` (`mode = POD`) to `RunPodSandbox` and
+//!   every `CreateContainer`. A sandbox's user namespace is only trusted
+//!   when **proven**: the handler supports user namespaces *and* the
+//!   runtime's `PodSandboxStatus.linux.namespaces.options.userns_options`
+//!   reports exactly the recorded mapping (the client's own annotation is
+//!   never enough). Reuse of a Ready sandbox, `procMount: Unmasked` and
+//!   [`SandboxInfo::user_namespace`] (what the kubelet's restart adoption
+//!   checks) all require that proof; without it they fail closed.
 //! * Images: every `ImageSpec` (status, pull, create) names the endpoint's
 //!   remote handler (`ImageSpec.runtime_handler`). Containers are created
 //!   from the image the kubelet authorized
@@ -77,17 +89,38 @@
 //!    root ([`rk_kubelet::runtime::check_private_path`]), so (1) still holds
 //!    when the runtime resolves it.
 //!
-//! Volumes under [`CriRuntimeConfig::private_root`] (the kubelet's pod
-//! volume directories) that satisfy (2) are handed over as is. Any other
-//! path — typically a `hostPath` volume whose parent is mutable — is
-//! **staged**: the pinned inode itself (never a path lookup) is bind-mounted
-//! at `<staging_root>/<pod-uid>/<container-id>/<n>`
+//! Only **kubelet-managed** volumes ([`Mount::kubelet_managed`]: emptyDir,
+//! Secret / ConfigMap / downwardAPI / projected, the pod's `resolv.conf`,
+//! all materialised by the kubelet inside its pod directories, never
+//! exposed through a `hostPath`) under [`CriRuntimeConfig::private_root`]
+//! that satisfy (2) are handed over as is. Every other volume — any
+//! `hostPath` (even one beneath `private_root`, whose parents a workload
+//! may see through another writable volume) and CSI — is **staged**: the
+//! pinned inode itself (never a path lookup) is bind-mounted at
+//! `<staging_root>/<owner>/<pod-uid>/<container-id>/<n>`
 //! ([`Mount::stage_host_path`], `open_tree` + `move_mount`) for the
 //! lifetime of the container, and that staged path is handed over instead.
-//! A mount that can be neither (e.g. no `CAP_SYS_ADMIN` to stage) is
-//! rejected with [`ErrorKind::Volume`] before `CreateContainer`; a path
-//! found replaced before `StartContainer` removes the container. Staged
-//! mounts are detached when the container or its sandbox is removed.
+//!
+//! Staging hierarchy: `<owner>` is this backend's persistent identity
+//! ([`CriPodRuntime::owner_key`], a hash of its endpoint, remote handler
+//! and `RuntimeClass` handler), so one backend's cleanup can never detach
+//! another backend's staged mounts. Every level is opened and created
+//! through verified directory descriptors ([`PrivateDir`]: `O_NOFOLLOW`,
+//! ancestors proven before any `mkdir` / `chmod`, `*at` operations only),
+//! so a symlink or rename anywhere in the hierarchy can never redirect
+//! setup or cleanup outside it.
+//!
+//! Visibility: a staged mount exists in the kubelet's mount namespace. It
+//! is only handed over when [`crate::visibility::staging_visibility`]
+//! proves the runtime (the socket's `SO_PEERCRED` peer) shares that
+//! namespace or receives propagation from the staging root's mount.
+//!
+//! A mount that can be neither handed over nor (visibly) staged (e.g. no
+//! `CAP_SYS_ADMIN` to stage) is rejected with [`ErrorKind::Volume`] before
+//! `CreateContainer`; a path found replaced before `StartContainer` removes
+//! the container. Staged mounts are detached when the container or its
+//! sandbox is removed (a failed detach is retried by the next removal of
+//! that container).
 //!
 //! # Known gaps (documented, fail closed)
 //! * `subPath` mounts are rejected ([`ErrorKind::Unsupported`]): the CRI
@@ -106,8 +139,8 @@ use rk_kubelet::ErrorKind;
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, IdMapping, Mount,
-    PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
-    SecurityConfig, UserNamespaceMapping, check_private_path, ensure_private_dir, unstage_dir,
+    PodRuntime, PrivateDir, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
+    SecurityConfig, UserNamespaceMapping, check_private_path, fnv1a64,
 };
 use tokio::sync::mpsc;
 
@@ -120,8 +153,10 @@ use crate::proto::{
     IdMapping as CriIdMapping, Image, ImageSpec, Int64Value, KeyValue, LinuxContainerConfig,
     LinuxContainerResources, LinuxContainerSecurityContext, LinuxPodSandboxConfig,
     LinuxSandboxSecurityContext, Mount as CriMount, NamespaceMode, NamespaceOption, PodSandbox,
-    PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata, PodSandboxState, UserNamespace,
+    PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata, PodSandboxState, PodSandboxStatus,
+    UserNamespace,
 };
+use crate::visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
 
 /// Marks sandboxes / containers created by this backend.
 pub const LABEL_MANAGED: &str = "io.rustkube.managed";
@@ -516,7 +551,66 @@ pub fn auth_config(a: &RegistryAuth) -> AuthConfig {
 
 /// `true` for a valid single path component (staging directory names).
 fn is_component(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\0'])
+    rk_kubelet::runtime::is_component(s)
+}
+
+/// The kubelet view of a CRI `UserNamespace`.
+fn mapping_of(u: &UserNamespace) -> UserNamespaceMapping {
+    let ids = |v: &[CriIdMapping]| {
+        v.iter()
+            .map(|m| IdMapping {
+                host_id: m.host_id,
+                container_id: m.container_id,
+                length: m.length,
+            })
+            .collect()
+    };
+    UserNamespaceMapping {
+        uids: ids(&u.uids),
+        gids: ids(&u.gids),
+    }
+}
+
+/// The pod user namespace a runtime reports for a sandbox
+/// (`PodSandboxStatus.linux.namespaces.options.userns_options`, `mode =
+/// POD`); `None` for the host user namespace or no report.
+#[must_use]
+pub fn reported_user_namespace(st: &PodSandboxStatus) -> Option<UserNamespaceMapping> {
+    st.linux
+        .as_ref()?
+        .namespaces
+        .as_ref()?
+        .options
+        .as_ref()?
+        .userns_options
+        .as_ref()
+        .filter(|u| u.mode == NamespaceMode::Pod as i32)
+        .map(mapping_of)
+}
+
+/// Persistent staging owner of a backend ([`CriPodRuntime::owner_key`]).
+fn backend_owner_key(endpoint: &CriEndpoint, handler: &str) -> String {
+    let ep = endpoint.to_string();
+    let h = fnv1a64(&[
+        ep.as_bytes(),
+        b"\0",
+        endpoint.remote_handler().as_bytes(),
+        b"\0",
+        handler.as_bytes(),
+    ]);
+    format!("b-{h:016x}")
+}
+
+#[cold]
+#[inline(never)]
+fn missing_dir(p: &Path) -> rk_kubelet::Error {
+    kerr(
+        ErrorKind::Volume,
+        format!(
+            "{}: staging directory vanished while it was created",
+            p.display()
+        ),
+    )
 }
 
 /// `<log_root>/<namespace>_<name>_<uid>` (upstream `BuildPodLogsDirectory`).
@@ -655,11 +749,18 @@ pub struct CriPodRuntime {
     handler: String,
     /// Also serves the empty (node default) handler ([`Self::serving_default`]).
     serves_default: bool,
+    /// Persistent staging owner ([`Self::owner_key`]).
+    owner_key: String,
+    /// Mount-namespace facts for staged-mount visibility.
+    probe: Arc<dyn MountNamespaceProbe>,
     /// Kubelet container id → (CRI container id, pod UID).
     ids: Mutex<HashMap<String, (String, String)>>,
     /// Kubelet container id → its handed-over mounts, re-verified right
     /// before `StartContainer`.
     pins: Mutex<HashMap<String, Vec<HandedMount>>>,
+    /// Kubelet container id → pod UID of a removed container whose staged
+    /// mounts could not be detached yet (a retried removal detaches them).
+    unstage_pending: Mutex<HashMap<String, String>>,
 }
 
 impl CriPodRuntime {
@@ -674,14 +775,36 @@ impl CriPodRuntime {
     /// Wraps an existing client serving `RuntimeClass` handler `handler`.
     #[must_use]
     pub fn named(handler: impl Into<String>, client: CriClient, cfg: CriRuntimeConfig) -> Self {
+        let handler = handler.into();
         Self {
+            owner_key: backend_owner_key(client.endpoint(), &handler),
             client,
             cfg,
-            handler: handler.into(),
+            handler,
             serves_default: false,
+            probe: Arc::new(ProcMountNamespaceProbe),
             ids: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
+            unstage_pending: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Uses `probe` for the mount-namespace facts that prove a staged
+    /// mount visible to the runtime (tests inject one; the default reads
+    /// `/proc`).
+    #[must_use]
+    pub fn with_mount_namespace_probe(mut self, probe: Arc<dyn MountNamespaceProbe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
+    /// This backend's persistent staging owner: the directory beneath
+    /// [`CriRuntimeConfig::staging_root`] holding (only) its staged mounts,
+    /// derived from its endpoint, remote handler and `RuntimeClass`
+    /// handler — stable across kubelet restarts, distinct per backend.
+    #[must_use]
+    pub fn owner_key(&self) -> &str {
+        &self.owner_key
     }
 
     /// Also serves the empty `RuntimeClass` handler (pods without a
@@ -869,20 +992,118 @@ impl CriPodRuntime {
 
     /// The next free sandbox `attempt` of `pod_uid` across every
     /// rustkube-managed handler on this runtime (CRI sandbox names embed the
-    /// attempt and must stay unique per pod).
-    async fn next_attempt(&self, pod_uid: &str) -> Result<u32> {
+    /// attempt and must stay unique per pod) — after proving no **other**
+    /// handler on this socket still runs the pod: a managed sandbox of
+    /// `pod_uid` this backend does not own that is Ready, or still has a
+    /// running / unknown container, is a creation conflict (never a second
+    /// live sandbox). It stays that handler's to tear down: this backend
+    /// never stops or removes it.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Config`] for such a conflict, or the runtime's error.
+    async fn creation_attempt(&self, pod_uid: &str) -> Result<u32> {
         let filter = PodSandboxFilter {
             label_selector: Self::selector(Some(pod_uid)),
             ..PodSandboxFilter::default()
         };
-        Ok(self
-            .client
-            .list_pod_sandbox(Some(filter))
-            .await?
+        let all = self.client.list_pod_sandbox(Some(filter)).await?;
+        let foreign: Vec<&PodSandbox> = all.iter().filter(|s| !self.owns_sandbox(s)).collect();
+        let mut live = foreign
+            .iter()
+            .find(|s| s.state() == PodSandboxState::SandboxReady)
+            .map(|s| (*s).clone());
+        if live.is_none() && !foreign.is_empty() {
+            let filter = ContainerFilter {
+                label_selector: Self::selector(Some(pod_uid)),
+                ..ContainerFilter::default()
+            };
+            let running = self.client.list_containers(Some(filter)).await?;
+            live = foreign
+                .iter()
+                .find(|s| {
+                    running.iter().any(|c| {
+                        c.pod_sandbox_id == s.id
+                            && matches!(
+                                c.state(),
+                                ContainerState::ContainerRunning | ContainerState::ContainerUnknown
+                            )
+                    })
+                })
+                .map(|s| (*s).clone());
+        }
+        if let Some(sb) = live {
+            return Err(self.foreign_conflict(pod_uid, &sb));
+        }
+        Ok(all
             .iter()
             .filter_map(|s| s.metadata.as_ref().map(|m| m.attempt))
             .max()
             .map_or(0, |a| a.saturating_add(1)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn foreign_conflict(&self, pod_uid: &str, sb: &PodSandbox) -> rk_kubelet::Error {
+        kerr(
+            ErrorKind::Config,
+            format!(
+                "pod {pod_uid}: a live sandbox {} of another runtime handler (remote handler {:?}, provenance {:?}) still runs on {}; refusing to create a second live sandbox for the pod (backend {:?} never tears it down — its own handler must)",
+                sb.id,
+                sb.runtime_handler,
+                sb.labels.get(LABEL_RUNTIME_HANDLER),
+                self.client.endpoint(),
+                self.handler
+            ),
+        )
+    }
+
+    /// `true` when `RuntimeService.Status` affirmatively reports
+    /// `RuntimeHandlerFeatures.user_namespaces` for this backend's remote
+    /// handler (an unlisted handler or missing features count as `false`).
+    ///
+    /// # Errors
+    /// The runtime's error.
+    async fn handler_supports_user_namespaces(&self) -> Result<bool> {
+        let remote = self.client.endpoint().remote_handler();
+        Ok(self
+            .client
+            .status(false)
+            .await?
+            .runtime_handlers
+            .iter()
+            .any(|h| h.name == remote && h.features.is_some_and(|f| f.user_namespaces)))
+    }
+
+    /// The pod user namespace sandbox `sb` is **proven** to run in: the
+    /// mapping recorded at creation ([`ANNOTATION_USERNS`]) counts only
+    /// when the handler supports user namespaces
+    /// ([`Self::handler_supports_user_namespaces`]) and the runtime itself
+    /// reports exactly that valid mapping ([`reported_user_namespace`]).
+    /// `None` = the host user namespace, or nothing proven.
+    ///
+    /// # Errors
+    /// The runtime's error.
+    async fn sandbox_user_namespace(
+        &self,
+        sb: &PodSandbox,
+    ) -> Result<Option<UserNamespaceMapping>> {
+        let Some(claimed) = sb
+            .annotations
+            .get(ANNOTATION_USERNS)
+            .map(String::as_str)
+            .and_then(decode_user_namespace)
+        else {
+            return Ok(None);
+        };
+        if !claimed.is_valid() || !Box::pin(self.handler_supports_user_namespaces()).await? {
+            return Ok(None);
+        }
+        let st = self.client.pod_sandbox_status(&sb.id).await?;
+        Ok(st
+            .status
+            .as_ref()
+            .and_then(reported_user_namespace)
+            .filter(|m| *m == claimed))
     }
 
     fn sandbox_info(&self, pod_uid: String, sb: &PodSandbox) -> SandboxInfo {
@@ -894,6 +1115,8 @@ impl CriPodRuntime {
             ready: sb.state() == PodSandboxState::SandboxReady,
             created_ns: ns_to_u64(sb.created_at),
             runtime_handler: self.handler.clone(),
+            // Proven only on demand ([`Self::pod_sandbox_impl`]).
+            user_namespace: None,
         }
     }
 
@@ -1145,7 +1368,8 @@ impl CriPodRuntime {
     }
 
     /// Kubelet-owned staging directory of `pod_uid` (and of its container
-    /// `id`): `<staging_root>/<pod_uid>[/<id>]`.
+    /// `id`) for this backend:
+    /// `<staging_root>/<owner_key>/<pod_uid>[/<id>]` ([`Self::owner_key`]).
     ///
     /// # Errors
     /// [`ErrorKind::Volume`] if either is not a single path component.
@@ -1156,43 +1380,107 @@ impl CriPodRuntime {
                 format!("pod {pod_uid:?} / container {id:?}: not a valid staging directory name"),
             ));
         }
-        let dir = self.cfg.staging_root.join(pod_uid);
+        let dir = self.cfg.staging_root.join(&self.owner_key).join(pod_uid);
         Ok(match id {
             Some(i) => dir.join(i),
             None => dir,
         })
     }
 
-    /// Stages mount `idx` of `cfg` (see the module docs) and proves the
-    /// staged path is itself a private path naming the pinned inode.
-    fn stage_mount(&self, cfg: &ContainerConfig, idx: usize, m: &Mount) -> Result<Mount> {
-        let dir = self.staging_dir(&cfg.pod_uid, Some(&cfg.id))?;
-        ensure_private_dir(&self.cfg.staging_root)?;
-        ensure_private_dir(&dir)?;
+    /// Opens (creating each missing level `0700`) this backend's verified
+    /// staging directory of container `id` of `pod_uid` — every level
+    /// through the descriptor of its verified parent ([`PrivateDir`]).
+    fn container_staging(&self, pod_uid: &str, id: &str) -> Result<PrivateDir> {
+        let path = self.staging_dir(pod_uid, Some(id))?;
+        let root = PrivateDir::open_root(&self.cfg.staging_root, true)?
+            .ok_or_else(|| missing_dir(&self.cfg.staging_root))?;
+        let owner = root
+            .child(&self.owner_key, true)?
+            .ok_or_else(|| missing_dir(&path))?;
+        let pod = owner
+            .child(pod_uid, true)?
+            .ok_or_else(|| missing_dir(&path))?;
+        pod.child(id, true)?.ok_or_else(|| missing_dir(&path))
+    }
+
+    /// `true` unless mount `m` may be handed to the runtime as is: only a
+    /// kubelet-managed volume ([`Mount::kubelet_managed`]) on a private
+    /// path beneath [`CriRuntimeConfig::private_root`] may.
+    fn needs_staging(&self, m: &Mount) -> bool {
+        !m.kubelet_managed || check_private_path(&self.cfg.private_root, &m.host_path).is_err()
+    }
+
+    /// Stages mount `idx` of `cfg` (see the module docs) in the container's
+    /// staging directory `dir` (opened on first use) and proves the staged
+    /// path is itself a private path naming the pinned inode — refused up
+    /// front when the staged mount is not proven visible to the runtime.
+    fn stage_mount(
+        &self,
+        cfg: &ContainerConfig,
+        idx: usize,
+        m: &Mount,
+        visibility: &StagingVisibility,
+        dir: &mut Option<PrivateDir>,
+    ) -> Result<Mount> {
+        if let StagingVisibility::Unproven(why) = visibility {
+            return Err(kerr(
+                ErrorKind::Volume,
+                format!(
+                    "a mount staged under {} would not be visible to the CRI runtime: {why}",
+                    self.cfg.staging_root.display()
+                ),
+            ));
+        }
+        if dir.is_none() {
+            *dir = Some(self.container_staging(&cfg.pod_uid, &cfg.id)?);
+        }
+        let Some(d) = dir.as_ref() else {
+            return Err(missing_dir(&self.cfg.staging_root));
+        };
         let staged = Mount {
-            host_path: m.stage_host_path(&dir, &idx.to_string())?,
+            host_path: m.stage_host_path(d, &idx.to_string())?,
             ..m.clone()
         };
         staged.verify_private_host_path(&self.cfg.staging_root)?;
         Ok(staged)
     }
 
+    /// Whether mounts staged now would be visible to the CRI runtime
+    /// ([`crate::visibility::staging_visibility`] for the socket's
+    /// `SO_PEERCRED` peer).
+    async fn staging_visibility(&self) -> StagingVisibility {
+        match self.client.peer_pid().await {
+            Ok(pid) => crate::visibility::staging_visibility(
+                self.probe.as_ref(),
+                pid,
+                &self.cfg.staging_root,
+            ),
+            Err(e) => {
+                StagingVisibility::Unproven(format!("cannot identify the CRI runtime process: {e}"))
+            }
+        }
+    }
+
     /// The CRI mounts of `cfg`, each satisfying the module's mount
-    /// host-path invariant: a private kubelet path handed over as is, or
-    /// the pinned inode staged under [`CriRuntimeConfig::staging_root`].
+    /// host-path invariant: a private kubelet-managed path handed over as
+    /// is, or the pinned inode staged under
+    /// [`CriRuntimeConfig::staging_root`] (only when `visibility` proves the
+    /// runtime sees staged mounts).
     ///
     /// # Errors
     /// [`ErrorKind::Unsupported`] for a `subPath` mount,
     /// [`ErrorKind::Config`] for a relative host path,
     /// [`ErrorKind::Volume`] for a host path that no longer names its
     /// pinned root ([`Mount::verify_host_path`]: unpinned, symlinked,
-    /// replaced) or whose parents are mutable and that cannot be staged.
+    /// replaced) or that must be staged and cannot be (visibly).
     pub fn handed_mounts(
         &self,
         cfg: &ContainerConfig,
+        visibility: &StagingVisibility,
     ) -> Result<(Vec<CriMount>, Vec<HandedMount>)> {
         let mut mounts = Vec::with_capacity(cfg.mounts.len());
         let mut pins = Vec::with_capacity(cfg.mounts.len());
+        let mut dir = None;
         for (idx, m) in cfg.mounts.iter().enumerate() {
             if !m.sub_path.is_empty() {
                 return Err(kerr(
@@ -1211,20 +1499,33 @@ impl CriPodRuntime {
             }
             // The path names the pinned root right now, symlink-free.
             m.verify_host_path()?;
-            let pin = match check_private_path(&self.cfg.private_root, &m.host_path) {
+            let direct = if m.kubelet_managed {
+                check_private_path(&self.cfg.private_root, &m.host_path)
+            } else {
+                Err(kerr(
+                    ErrorKind::Volume,
+                    format!(
+                        "{:?} is not a kubelet-managed volume (hostPath / CSI: its parents may be exposed to workloads)",
+                        m.host_path
+                    ),
+                ))
+            };
+            let pin = match direct {
                 Ok(()) => (m.clone(), self.cfg.private_root.clone()),
-                // A mutable parent: hand over the pinned inode, staged.
-                Err(private) => {
-                    let staged = self.stage_mount(cfg, idx, m).map_err(|e| {
-                        kerr(
-                            ErrorKind::Volume,
-                            format!(
-                                "{}; its pinned volume root cannot be staged at a kubelet-private path either, so the mount is refused: {}",
-                                private.detail(),
-                                e.detail()
-                            ),
-                        )
-                    })?;
+                // Never handed over by path: the pinned inode, staged.
+                Err(why) => {
+                    let staged = self
+                        .stage_mount(cfg, idx, m, visibility, &mut dir)
+                        .map_err(|e| {
+                            kerr(
+                                ErrorKind::Volume,
+                                format!(
+                                    "{}; its pinned volume root cannot be staged at a kubelet-private path either, so the mount is refused: {}",
+                                    why.detail(),
+                                    e.detail()
+                                ),
+                            )
+                        })?;
                     (staged, self.cfg.staging_root.clone())
                 }
             };
@@ -1239,36 +1540,53 @@ impl CriPodRuntime {
         Ok((mounts, pins))
     }
 
-    /// Detaches the staged mounts of `pod_uid` (of its container `id`
-    /// only, when given). An invalid name never staged anything.
+    /// Detaches this backend's staged mounts of `pod_uid` (of its
+    /// container `id` only, when given) — never another backend's
+    /// ([`Self::owner_key`]). Every level is opened through its verified
+    /// parent's descriptor without creating or tightening anything; a
+    /// symlinked or non-private level fails closed. An invalid name never
+    /// staged anything.
     fn unstage(&self, pod_uid: &str, id: Option<&str>) -> Result<()> {
-        let Ok(dir) = self.staging_dir(pod_uid, id) else {
+        if !is_component(pod_uid) || !id.is_none_or(is_component) {
+            return Ok(());
+        }
+        let Some(root) = PrivateDir::open_root(&self.cfg.staging_root, false)? else {
             return Ok(());
         };
-        if id.is_some() {
-            return unstage_dir(&dir);
-        }
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(kerr(
-                    ErrorKind::Volume,
-                    format!("read staging dir {}: {e}", dir.display()),
-                ));
-            }
+        let Some(owner) = root.child(&self.owner_key, false)? else {
+            return Ok(());
         };
-        for entry in rd {
-            let entry =
-                entry.map_err(|e| kerr(ErrorKind::Volume, format!("{}: {e}", dir.display())))?;
-            unstage_dir(&entry.path())?;
+        if let Some(id) = id {
+            return match owner.child(pod_uid, false)? {
+                Some(pod) => pod.remove_staging_child(id),
+                None => Ok(()),
+            };
         }
-        match std::fs::remove_dir(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(kerr(
-                ErrorKind::Volume,
-                format!("remove {}: {e}", dir.display()),
-            )),
-            _ => Ok(()),
+        if let Some(pod) = owner.child(pod_uid, false)? {
+            for name in pod.entries()? {
+                let Ok(name) = name.to_str() else {
+                    continue;
+                };
+                if pod.child(name, false).is_ok() {
+                    pod.remove_staging_child(name)?;
+                }
+            }
+        }
+        owner.remove_staging_child(pod_uid)
+    }
+
+    /// [`Self::unstage`] of container `id` of `pod_uid`; a failure keeps it
+    /// pending so a retried removal of the container still detaches it.
+    fn unstage_tracked(&self, pod_uid: &str, id: &str) -> Result<()> {
+        match self.unstage(pod_uid, Some(id)) {
+            Ok(()) => {
+                lock(&self.unstage_pending).remove(id);
+                Ok(())
+            }
+            Err(e) => {
+                lock(&self.unstage_pending).insert(id.to_owned(), pod_uid.to_owned());
+                Err(e)
+            }
         }
     }
 
@@ -1361,11 +1679,38 @@ impl CriPodRuntime {
         // Fail closed before the runtime is contacted.
         self.check_handler(&cfg.runtime_handler)?;
         Self::check_user_namespace(cfg)?;
-        // Only a Ready sandbox this backend owns is reused.
-        if self.ready_sandbox(&cfg.pod_uid).await?.is_some() {
+        // A mapping needs a handler that affirmatively supports it.
+        if cfg.user_namespace.is_some()
+            && !Box::pin(self.handler_supports_user_namespaces()).await?
+        {
+            return Err(kerr(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: hostUsers: false: runtime handler {:?} of {} does not report user-namespace support (RuntimeHandlerFeatures.user_namespaces)",
+                    cfg.pod_uid,
+                    self.client.endpoint().remote_handler(),
+                    self.client.endpoint()
+                ),
+            ));
+        }
+        // Only a Ready sandbox this backend owns is reused — and only in
+        // the user namespace the pod requires (proven, not annotated).
+        if let Some(sb) = self.ready_sandbox(&cfg.pod_uid).await? {
+            if let Some(want) = &cfg.user_namespace {
+                let have = Box::pin(self.sandbox_user_namespace(&sb)).await?;
+                if have.as_ref() != Some(want) {
+                    return Err(kerr(
+                        ErrorKind::Config,
+                        format!(
+                            "pod {}: the Ready sandbox {} is not proven to run in the requested pod user namespace; it is not reused",
+                            cfg.pod_uid, sb.id
+                        ),
+                    ));
+                }
+            }
             return Ok(());
         }
-        let attempt = self.next_attempt(&cfg.pod_uid).await?;
+        let attempt = Box::pin(self.creation_attempt(&cfg.pod_uid)).await?;
         let config = self.sandbox_config(cfg, attempt);
         let remote = self.client.endpoint().remote_handler().to_owned();
         self.client.run_pod_sandbox(config, &remote).await?;
@@ -1424,7 +1769,9 @@ impl CriPodRuntime {
             pins.remove(k);
         }
         drop(pins);
-        self.unstage(pod_uid, None)
+        self.unstage(pod_uid, None)?;
+        lock(&self.unstage_pending).retain(|_, uid| uid != pod_uid);
+        Ok(())
     }
 
     async fn list_sandboxes_impl(&self) -> Result<Vec<SandboxInfo>> {
@@ -1448,14 +1795,63 @@ impl CriPodRuntime {
             .collect())
     }
 
+    /// This backend's sandbox of `pod_uid` (a Ready one wins), with its
+    /// **proven** user namespace ([`Self::sandbox_user_namespace`]) — what
+    /// the kubelet's restart adoption checks for `hostUsers: false` pods.
     async fn pod_sandbox_impl(&self, pod_uid: &str) -> Result<Option<SandboxInfo>> {
         let ready = |s: &PodSandbox| s.state() == PodSandboxState::SandboxReady;
-        Ok(self
+        let Some(sb) = self
             .owned_sandboxes(Some(pod_uid))
             .await?
-            .iter()
+            .into_iter()
             .max_by_key(|s| (ready(s), s.created_at))
-            .map(|sb| self.sandbox_info(pod_uid.to_owned(), sb)))
+        else {
+            return Ok(None);
+        };
+        let mut info = self.sandbox_info(pod_uid.to_owned(), &sb);
+        info.user_namespace = Box::pin(self.sandbox_user_namespace(&sb)).await?;
+        Ok(Some(info))
+    }
+
+    /// The user-namespace gates of creating `cfg` in sandbox `sb` (whose
+    /// creation-time config is `sandbox_cfg`): a sandbox recorded with a
+    /// pod user namespace must still be proven to run in exactly it, and
+    /// `procMount: Unmasked` needs a proven, valid one.
+    async fn check_container_user_namespace(
+        &self,
+        cfg: &ContainerConfig,
+        sb: &PodSandbox,
+        sandbox_cfg: &SandboxConfig,
+    ) -> Result<()> {
+        let claimed = sandbox_cfg.user_namespace.as_ref();
+        if claimed.is_none() && !cfg.security.unmasked_proc_mount {
+            return Ok(());
+        }
+        let proven = match claimed {
+            Some(_) => Box::pin(self.sandbox_user_namespace(sb)).await?,
+            None => None,
+        };
+        if claimed.is_some() && proven.as_ref() != claimed {
+            return Err(kerr(
+                ErrorKind::Config,
+                format!(
+                    "container {:?}: sandbox {} records a pod user namespace that the runtime / handler does not prove (RuntimeHandlerFeatures.user_namespaces, PodSandboxStatus userns_options)",
+                    cfg.name, sb.id
+                ),
+            ));
+        }
+        if cfg.security.unmasked_proc_mount
+            && !proven.as_ref().is_some_and(UserNamespaceMapping::is_valid)
+        {
+            return Err(kerr(
+                ErrorKind::Config,
+                format!(
+                    "container {:?}: procMount: Unmasked requires a pod user namespace (hostUsers: false) with a valid UID/GID mapping on a handler supporting user namespaces, and its sandbox has none",
+                    cfg.name
+                ),
+            ));
+        }
+        Ok(())
     }
 
     async fn create_container_impl(&self, cfg: &ContainerConfig) -> Result<()> {
@@ -1466,26 +1862,20 @@ impl CriPodRuntime {
             ));
         };
         let sandbox_cfg = self.sandbox_config_of(&sb);
-        let userns = sandbox_cfg
-            .user_namespace
-            .as_ref()
-            .is_some_and(UserNamespaceMapping::is_valid);
-        if cfg.security.unmasked_proc_mount && !userns {
-            return Err(kerr(
-                ErrorKind::Config,
-                format!(
-                    "container {:?}: procMount: Unmasked requires a pod user namespace (hostUsers: false) with a valid UID/GID mapping, and its sandbox has none",
-                    cfg.name
-                ),
-            ));
-        }
+        Box::pin(self.check_container_user_namespace(cfg, &sb, &sandbox_cfg)).await?;
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
         let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
         let image_id = Box::pin(self.ensure_image(cfg, &sandbox_config)).await?;
         // Leftovers of an earlier failed attempt with the same id.
-        self.unstage(&cfg.pod_uid, Some(&cfg.id))?;
+        self.unstage_tracked(&cfg.pod_uid, &cfg.id)?;
+        // Only consulted for a mount that must be staged.
+        let visibility = if cfg.mounts.iter().any(|m| self.needs_staging(m)) {
+            Box::pin(self.staging_visibility()).await
+        } else {
+            StagingVisibility::Unproven("no staged mount was expected".to_owned())
+        };
         let created = async {
-            let (mounts, pins) = self.handed_mounts(cfg)?;
+            let (mounts, pins) = self.handed_mounts(cfg, &visibility)?;
             let req = self.container_request(cfg, &sb, &image_id, mounts)?;
             let cri = self.client.create_container(req).await?;
             Ok::<_, rk_kubelet::Error>((cri, pins))
@@ -1498,7 +1888,7 @@ impl CriPodRuntime {
                 Ok(())
             }
             Err(e) => {
-                let _kept = self.unstage(&cfg.pod_uid, Some(&cfg.id)).is_err();
+                let _kept = self.unstage_tracked(&cfg.pod_uid, &cfg.id).is_err();
                 Err(e)
             }
         }
@@ -1521,7 +1911,7 @@ impl CriPodRuntime {
                     let pod = lock(&self.ids).remove(id).map(|(_, uid)| uid);
                     lock(&self.pins).remove(id);
                     if let Some(uid) = pod {
-                        let _kept = self.unstage(&uid, Some(id)).is_err();
+                        let _kept = self.unstage_tracked(&uid, id).is_err();
                     }
                     return Err(e);
                 }
@@ -1551,15 +1941,18 @@ impl CriPodRuntime {
         ok_if_gone(self.client.stop_container(&cri, grace).await)
     }
 
+    /// Removes container `id` and detaches its staged mounts. A detach
+    /// that failed before is retried even once the container itself is
+    /// gone (its pod UID stays recorded until the detach succeeds).
     async fn remove_container_impl(&self, id: &str) -> Result<()> {
-        let Some(cri) = self.cri_id(id).await? else {
-            return Ok(());
-        };
-        ok_if_gone(self.client.remove_container(&cri).await)?;
+        if let Some(cri) = self.cri_id(id).await? {
+            ok_if_gone(self.client.remove_container(&cri).await)?;
+        }
         let pod = lock(&self.ids).remove(id).map(|(_, uid)| uid);
         lock(&self.pins).remove(id);
+        let pod = pod.or_else(|| lock(&self.unstage_pending).get(id).cloned());
         match pod {
-            Some(uid) => self.unstage(&uid, Some(id)),
+            Some(uid) => self.unstage_tracked(&uid, id),
             None => Ok(()),
         }
     }

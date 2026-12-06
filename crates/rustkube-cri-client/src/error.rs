@@ -55,6 +55,19 @@ impl CriError {
         )
     }
 
+    /// This error with every credential secret of `auth` and any
+    /// `Basic` / `Bearer` token scrubbed from its detail
+    /// ([`rk_kubelet::runtime::redact_credentials`]): a runtime's pull error
+    /// may echo the request's credential, and the detail reaches pod Events
+    /// and container status messages.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn redacted(mut self, auth: Option<&rk_kubelet::runtime::RegistryAuth>) -> Self {
+        self.0.detail = rk_kubelet::runtime::redact_credentials(&self.0.detail, auth);
+        self
+    }
+
     /// gRPC code.
     #[must_use]
     pub fn code(&self) -> Code {
@@ -139,5 +152,29 @@ mod tests {
         }
         let e = CriError::new(Code::NotFound, "/m", "gone");
         assert_eq!(e.to_string(), "/m: rpc error: code = NotFound desc = gone");
+    }
+
+    /// Astra R3 P2-3: an authenticated pull error echoing the credential
+    /// is scrubbed (password, base64 pair, bearer token).
+    #[test]
+    fn redacted_scrubs_credential_material() {
+        let auth = rk_kubelet::runtime::RegistryAuth {
+            username: "robot".to_owned(),
+            password: "hunter2-pw".to_owned(),
+            registry_token: "rt.tok.en".to_owned(),
+            ..rk_kubelet::runtime::RegistryAuth::default()
+        };
+        let e = CriError::new(
+            Code::Unauthenticated,
+            "/runtime.v1.ImageService/PullImage",
+            "denied: password=hunter2-pw token=rt.tok.en auth=cm9ib3Q6aHVudGVyMi1wdw== Bearer abc.def",
+        )
+        .redacted(Some(&auth));
+        let shown = e.to_string();
+        for leak in ["hunter2", "rt.tok.en", "cm9ib3Q6aHVudGVyMi1wdw", "abc.def"] {
+            assert!(!shown.contains(leak), "{leak}: {shown}");
+        }
+        assert_eq!(e.code(), Code::Unauthenticated);
+        assert!(shown.contains("denied"), "{shown}");
     }
 }
