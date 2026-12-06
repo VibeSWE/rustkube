@@ -2445,6 +2445,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-cri-client"
+version = "0.0.1"
+dependencies = [
+ "http",
+ "hyper-util",
+ "prost 0.13.5",
+ "rk-kubelet",
+ "rustix 1.1.6",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower-service",
+]
+
+[[package]]
 name = "rustkube-kubelet-rt"
 version = "0.0.1"
 dependencies = [
@@ -2501,6 +2516,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "prost 0.13.5",
  "ring",
  "rk-admission",
  "rk-api-certificates",
@@ -2533,6 +2549,7 @@ dependencies = [
  "rk-wal",
  "rk-wire",
  "rustix 1.1.6",
+ "rustkube-cri-client",
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
@@ -2543,6 +2560,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tower-service",
  "zeroize",
 ]
 

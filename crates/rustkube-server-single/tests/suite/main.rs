@@ -66,6 +66,9 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod aggregation;
+/// `--features cri`: the shipped server's CRI staging gate (Astra R6 P1).
+#[cfg(feature = "cri")]
+mod cri_gate;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;

@@ -20,7 +20,8 @@ use rustkube_oci::{
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
-    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, TeardownHold,
+    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, RegistryAuth,
+    TeardownHold,
 };
 
 /// `IP/prefix` → `IP`.
@@ -1325,6 +1326,42 @@ pub fn oci_credential_ids(
     outcome_credential_ids(&PullAuthOutcome::from_selected(selected))
 }
 
+/// The credential a pull of `image` presents (the same selection as
+/// [`oci_credential_ids`]: most specific scope across the node credentials
+/// `node_auth` and the pod's `pull_secrets`, a pod Secret winning an exact
+/// tie), as a CRI-style [`RegistryAuth`]. `None` = anonymous.
+///
+/// `server_address` is an `https://` URL whose authority is exactly the
+/// selected registry's canonical `host[:port]` (e.g.
+/// `https://registry-1.docker.io`, `https://ghcr.io`,
+/// `https://registry.local:5000`). Containerd's `ParseAuth` runs Go's
+/// `url.Parse` on it and only presents the credential when `u.Host`
+/// equals the host it is contacting — never to a mirror or any other
+/// registry its resolver contacts. A bare authority would parse to an
+/// empty `u.Host` and the credential would reach nobody. Only `u.Host` is
+/// compared, so the scheme does not select the transport.
+#[must_use]
+pub fn oci_registry_auth(
+    node_auth: &AuthStore,
+    image: &str,
+    pull_secrets: &[Vec<u8>],
+) -> Option<RegistryAuth> {
+    let reference = ImageReference::parse(image).ok()?;
+    let cfg = RegistryConfig {
+        auth: node_auth.clone(),
+        pod_auth: merged_pull_auth(pull_secrets),
+        ..RegistryConfig::default()
+    };
+    let (creds, _source) = cfg.select_credentials(reference.registry(), reference.repository())?;
+    Some(RegistryAuth {
+        username: creds.username.clone(),
+        password: creds.password.clone(),
+        identity_token: creds.identity_token.clone().unwrap_or_default(),
+        server_address: format!("https://{}", reference.registry()),
+        ..RegistryAuth::default()
+    })
+}
+
 impl ImageService for OciImageService {
     async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
         let cached = self
@@ -1407,6 +1444,10 @@ impl ImageService for OciImageService {
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
         oci_credential_ids(&self.base_config.auth, image, pull_secrets)
+    }
+
+    fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        oci_registry_auth(&self.base_config.auth, image, pull_secrets)
     }
 }
 
@@ -2356,6 +2397,100 @@ exit 0
             oci_credential_ids(&none, "registry.local/app:1", &[rotated]),
             ids
         );
+    }
+
+    #[test]
+    fn registry_auth_is_the_selected_credential_and_redacted() {
+        let none = AuthStore::new();
+        let secret =
+            br#"{"auths":{"registry.local":{"username":"u","password":"s3cret"}}}"#.to_vec();
+        let other = br#"{"auths":{"ghcr.io":{"username":"x","password":"y"}}}"#.to_vec();
+        let auth = oci_registry_auth(&none, "registry.local/app:1", &[other.clone(), secret])
+            .expect("matching Secret");
+        assert_eq!(
+            (auth.username.as_str(), auth.password.as_str()),
+            ("u", "s3cret")
+        );
+        let shown = format!("{auth:?}");
+        assert!(
+            !shown.contains("s3cret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+        assert_eq!(auth.server_address, "https://registry.local");
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[other]).is_none());
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[]).is_none());
+    }
+
+    /// `url.Parse(addr).Host` as Go computes it (a `scheme://` prefix is
+    /// required for an authority; `ghcr.io` or `host:5000` alone has none).
+    fn go_url_host(addr: &str) -> &str {
+        let Some((scheme, rest)) = addr.split_once(':') else {
+            return "";
+        };
+        let valid_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        match rest.strip_prefix("//") {
+            Some(after) if valid_scheme => after.split(['/', '?', '#']).next().unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    /// Containerd `ParseAuth(auth, host)`: whether the credential is
+    /// presented to registry `host`.
+    fn containerd_presents(auth: &RegistryAuth, host: &str) -> bool {
+        auth.server_address.is_empty() || go_url_host(&auth.server_address) == host
+    }
+
+    /// Astra R3 P1-10 / R4 P1: the forwarded credential names the selected
+    /// registry (`AuthConfig.server_address`) as a URL whose Go-parsed host
+    /// is that registry's authority, so containerd presents it to that
+    /// registry and never to a mirror or another host.
+    #[test]
+    fn registry_auth_keeps_the_selected_registry_authority() {
+        let none = AuthStore::new();
+        let cases = [
+            (
+                br#"{"auths":{"https://index.docker.io/v1/":{"username":"d","password":"p"}}}"#
+                    .to_vec(),
+                "library/busybox:1.36",
+                "registry-1.docker.io",
+            ),
+            (
+                br#"{"auths":{"ghcr.io":{"username":"g","password":"p"}}}"#.to_vec(),
+                "ghcr.io/org/app:1",
+                "ghcr.io",
+            ),
+            (
+                br#"{"auths":{"myreg.local:5000":{"username":"m","password":"p"}}}"#.to_vec(),
+                "myreg.local:5000/team/app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "myreg.local:5000",
+            ),
+        ];
+        let mirrors = ["mirror.gcr.io", "registry.mirror.local:5000", "myreg.local"];
+        for (secret, image, authority) in cases {
+            let auth = oci_registry_auth(&none, image, &[secret]).expect(image);
+            assert_eq!(
+                auth.server_address,
+                format!("https://{authority}"),
+                "{image}"
+            );
+            assert_eq!(go_url_host(&auth.server_address), authority, "{image}");
+            assert!(
+                containerd_presents(&auth, authority),
+                "{image}: selected registry"
+            );
+            for mirror in mirrors {
+                assert!(
+                    !containerd_presents(&auth, mirror),
+                    "{image}: mirror {mirror}"
+                );
+            }
+            // The R4 regression: a bare authority has no Go URL host, so
+            // even the selected registry would get no credential.
+            assert_eq!(go_url_host(authority), "", "{authority}");
+        }
     }
 
     #[test]

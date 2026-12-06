@@ -16,6 +16,9 @@
 //!    (outside opt-in interop shims), `hickory-*` (in core daemon/crates),
 //!    `serde_json`'s `preserve_order` feature, and `aws-lc-rs` unless behind an
 //!    explicit `fips` feature.
+//! 6. Opt-in backends ([`OPT_IN_BACKEND_CRATES`], e.g. `rustkube-cri-client`)
+//!    are never in another workspace crate's normal (default-feature)
+//!    dependency closure, so they are never linked into a default build.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -83,6 +86,9 @@ pub enum RuleId {
     HotCrateMissingOptLevel3,
     /// Hot `opt-level = 3` Tier-0/1 kernel crate transitively pulling a heavy/cold normal dependency.
     HotCrateColdDep,
+    /// Workspace crate linking an opt-in backend ([`OPT_IN_BACKEND_CRATES`])
+    /// through its default normal-dependency closure.
+    OptInBackendLinkedByDefault,
 }
 
 impl fmt::Display for RuleId {
@@ -99,6 +105,7 @@ impl fmt::Display for RuleId {
             Self::Adr020AwsLcWithoutFips => "adr020-aws-lc-without-fips",
             Self::HotCrateMissingOptLevel3 => "hot-crate-missing-opt-level-3",
             Self::HotCrateColdDep => "hot-crate-cold-dep",
+            Self::OptInBackendLinkedByDefault => "opt-in-backend-linked-by-default",
         };
         f.write_str(s)
     }
@@ -243,8 +250,12 @@ const TIER0_EXACT: &[&str] = &[
 ];
 
 /// Explicit Tier-1 leaf engine crates that would otherwise match a Tier-2 or
-/// Tier-3 prefix (for example `rustkube-oci`, `rustkube-cri-client`,
-/// `rk-controller-runtime`, `rk-proxy-model`, `rk-proxy-ebpf`, `rk-proxy-nft`).
+/// Tier-3 prefix (for example `rustkube-oci`, `rk-controller-runtime`,
+/// `rk-proxy-model`, `rk-proxy-ebpf`, `rk-proxy-nft`).
+///
+/// `rustkube-cri-client` is deliberately **not** listed: it implements the
+/// Tier-2 `rk-kubelet` `PodRuntime` trait (build-graph `depends_on:
+/// rk-kubelet-core`), so it is a Tier-3 adapter like `rustkube-kubelet-rt`.
 const TIER1_EXACT: &[&str] = &[
     "rk-wal",
     "rk-mvcc",
@@ -278,8 +289,19 @@ const TIER1_EXACT: &[&str] = &[
     "rk-dns-wire",
     "rk-metrics-api",
     "rustkube-oci",
-    "rustkube-cri-client",
 ];
+
+/// Opt-in backend crates (build-graph "not linked in default build"): no
+/// other non-test workspace crate may reach them through its resolved normal
+/// dependency closure. Wiring one into a binary must go through a
+/// non-default Cargo feature.
+pub const OPT_IN_BACKEND_CRATES: &[&str] = &["rustkube-cri-client"];
+
+/// Returns `true` if `name` is in [`OPT_IN_BACKEND_CRATES`].
+#[must_use]
+pub fn is_opt_in_backend_crate(name: &str) -> bool {
+    OPT_IN_BACKEND_CRATES.contains(&name)
+}
 
 /// Async runtime crates forbidden in Tier 0.
 const TIER0_BANNED_ASYNC_RUNTIMES: &[&str] = &[
@@ -807,6 +829,21 @@ pub fn check_metadata_with_hot_crates(
                 check_workspace_dep(root_name, root_tier, dep_name, path, &mut violations);
             }
 
+            // Rule 6: opt-in backends stay out of every default build.
+            if is_opt_in_backend_crate(dep_name)
+                && dep_name != root_name
+                && root_tier != CrateTier::TestTooling
+            {
+                violations.push(Violation {
+                    rule: RuleId::OptInBackendLinkedByDefault,
+                    crate_name: root_name.to_owned(),
+                    message: format!(
+                        "opt-in backend `{dep_name}` must not be linked by default; gate the dependency of `{root_name}` behind a non-default Cargo feature"
+                    ),
+                    path: path.clone(),
+                });
+            }
+
             // Rule 3: Tier-0 zero-async-runtime purity.
             if root_tier == CrateTier::Tier0 && TIER0_BANNED_ASYNC_RUNTIMES.contains(&dep_name) {
                 violations.push(Violation {
@@ -1210,7 +1247,7 @@ mod tests {
             ("rk-controller-runtime", CrateTier::Tier1),
             ("rk-proxy-ebpf", CrateTier::Tier1),
             ("rustkube-oci", CrateTier::Tier1),
-            ("rustkube-cri-client", CrateTier::Tier1),
+            ("rustkube-cri-client", CrateTier::Tier3),
             ("rk-brand-new-leaf", CrateTier::Tier1),
             ("rk-apiserver", CrateTier::Tier2),
             ("rk-apiserver-core", CrateTier::Tier2),
@@ -1398,6 +1435,58 @@ mod tests {
         assert!(rules.contains(&RuleId::Adr020BannedCrate));
         assert!(rules.contains(&RuleId::Adr020SerdeJsonPreserveOrder));
         assert!(rules.contains(&RuleId::Adr020AwsLcWithoutFips));
+    }
+
+    #[test]
+    fn opt_in_backend_is_never_in_a_default_closure() {
+        // `rustkube-cri-client` itself may use tonic/prost and depend on the
+        // Tier-2 kubelet core; dev-dependencies on it are fine.
+        let mut g = MockGraph::new();
+        g.add_pkg("tonic", false, &[], &[], &[]);
+        g.add_pkg("prost", false, &[], &[], &[]);
+        g.add_pkg("rk-kubelet", true, &[], &[], &[]);
+        g.add_pkg(
+            "rustkube-cri-client",
+            true,
+            &["rk-kubelet", "tonic", "prost"],
+            &[],
+            &[],
+        );
+        g.add_pkg(
+            "rustkube-kubelet-rt",
+            true,
+            &["rk-kubelet"],
+            &["rustkube-cri-client"],
+            &[],
+        );
+        let report = check_metadata(&g.build()).expect("valid metadata");
+        assert!(report.is_ok(), "{:?}", report.violations);
+
+        // A shipped binary linking it (directly or transitively) is rejected.
+        let mut g = MockGraph::new();
+        g.add_pkg("rk-kubelet", true, &[], &[], &[]);
+        g.add_pkg("rustkube-cri-client", true, &["rk-kubelet"], &[], &[]);
+        g.add_pkg(
+            "rustkube-kubelet-rt",
+            true,
+            &["rustkube-cri-client"],
+            &[],
+            &[],
+        );
+        g.add_pkg("rustkube", true, &["rustkube-kubelet-rt"], &[], &[]);
+        let report = check_metadata(&g.build()).expect("valid metadata");
+        let offenders: BTreeSet<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::OptInBackendLinkedByDefault)
+            .map(|v| v.crate_name.as_str())
+            .collect();
+        assert_eq!(
+            offenders,
+            BTreeSet::from(["rustkube", "rustkube-kubelet-rt"]),
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]

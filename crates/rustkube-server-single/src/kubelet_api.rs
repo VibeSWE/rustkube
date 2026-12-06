@@ -782,9 +782,7 @@ mod tests {
                 name: "web".to_owned(),
                 namespace: "default".to_owned(),
                 hostname: "web".to_owned(),
-                host_network: false,
-                share_pid: false,
-                runtime_handler: String::new(),
+                ..SandboxConfig::default()
             })
             .await
             .unwrap();
@@ -885,9 +883,7 @@ mod tests {
             name: "drain".to_owned(),
             namespace: "default".to_owned(),
             hostname: "drain".to_owned(),
-            host_network: false,
-            share_pid: false,
-            runtime_handler: String::new(),
+            ..SandboxConfig::default()
         })
         .await
         .unwrap();
@@ -1023,9 +1019,7 @@ mod tests {
             name: "prevf".to_owned(),
             namespace: "default".to_owned(),
             hostname: "prevf".to_owned(),
-            host_network: false,
-            share_pid: false,
-            runtime_handler: String::new(),
+            ..SandboxConfig::default()
         })
         .await
         .unwrap();
@@ -1191,9 +1185,7 @@ mod tests {
             namespace: "default".to_owned(),
             name: "v1peer".to_owned(),
             hostname: "v1peer".to_owned(),
-            host_network: false,
-            share_pid: false,
-            runtime_handler: String::new(),
+            ..SandboxConfig::default()
         })
         .await
         .unwrap();
