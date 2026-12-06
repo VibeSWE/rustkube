@@ -4,7 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use rk_api_core::core_v1::{AppArmorProfile, Container, PodTemplateSpec, ResourceRequirements};
+use rk_api_core::core_v1::{
+    AppArmorProfile, Container, EnvVar, EphemeralContainer, PodTemplateSpec, ResourceRequirements,
+    SecurityContext,
+};
 use rk_api_core::warnings::{deprecated_node_label_message, warnings_for_node_selector_term};
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::{FieldPath, is_dns1123_label};
@@ -306,13 +309,19 @@ fn warnings_for_containers(
         .security_context
         .as_deref()
         .and_then(|sc| sc.app_armor_profile.as_deref());
-    if let Some(pod_res) = template.spec.resources.as_deref() {
-        warnings_for_resource_requirements(pod_res, &sp.child("resources"), warnings);
-    }
+    // Upstream `warnings.go:214`: fractional `spec.overhead` memory /
+    // ephemeral-storage (pod-level `spec.resources` is NOT checked).
+    warnings_for_fractional_byte_list(
+        template.spec.overhead.as_ref(),
+        &sp.child("overhead"),
+        FRACTIONAL_BYTE_RESOURCES,
+        warnings,
+    );
+    // `pods.VisitContainersWithPath`: init, app, then ephemeral containers.
     let init_path = sp.child("initContainers");
     for (i, c) in template.spec.init_containers.iter().enumerate() {
         warnings_for_one_container(
-            c,
+            c.into(),
             &init_path.index(i),
             &ann_path,
             ann,
@@ -330,7 +339,7 @@ fn warnings_for_containers(
         .enumerate()
     {
         warnings_for_one_container(
-            c,
+            c.into(),
             &app_path.index(i),
             &ann_path,
             ann,
@@ -338,7 +347,55 @@ fn warnings_for_containers(
             warnings,
         );
     }
+    let eph_path = sp.child("ephemeralContainers");
+    for (i, c) in template.spec.ephemeral_containers.iter().enumerate() {
+        warnings_for_one_container(
+            c.into(),
+            &eph_path.index(i),
+            &ann_path,
+            ann,
+            pod_apparmor,
+            warnings,
+        );
+    }
 }
+
+/// The fields of a (init / app / ephemeral) container the warnings read;
+/// upstream visits `EphemeralContainerCommon` as a `*api.Container`.
+#[derive(Clone, Copy)]
+struct ContainerView<'a> {
+    name: &'a str,
+    security_context: Option<&'a SecurityContext>,
+    resources: &'a ResourceRequirements,
+    env: &'a [EnvVar],
+}
+
+impl<'a> From<&'a Container> for ContainerView<'a> {
+    fn from(c: &'a Container) -> Self {
+        Self {
+            name: &c.name,
+            security_context: c.security_context.as_deref(),
+            resources: &c.resources,
+            env: &c.env,
+        }
+    }
+}
+
+impl<'a> From<&'a EphemeralContainer> for ContainerView<'a> {
+    fn from(c: &'a EphemeralContainer) -> Self {
+        let c = &c.ephemeral_container_common;
+        Self {
+            name: &c.name,
+            security_context: c.security_context.as_deref(),
+            resources: &c.resources,
+            env: &c.env,
+        }
+    }
+}
+
+/// Byte-valued resources upstream checks for fractional values (NOT plain
+/// `storage`): `memory` and `ephemeral-storage`.
+const FRACTIONAL_BYTE_RESOURCES: &[&str] = &["memory", "ephemeral-storage"];
 
 fn apparmor_matches_annotation(annotation: &str, profile: &AppArmorProfile) -> bool {
     match profile.type_.as_str() {
@@ -354,12 +411,13 @@ fn apparmor_matches_annotation(annotation: &str, profile: &AppArmorProfile) -> b
 fn warnings_for_fractional_byte_list(
     list: Option<&std::collections::BTreeMap<String, Quantity>>,
     path: &FieldPath,
+    keys: &[&str],
     warnings: &mut Vec<String>,
 ) {
     let Some(list) = list else {
         return;
     };
-    for key in ["memory", "storage", "ephemeral-storage"] {
+    for &key in keys {
         if let Some(q) = list.get(key) {
             if q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
                 warnings.push(format!(
@@ -372,17 +430,27 @@ fn warnings_for_fractional_byte_list(
     }
 }
 
+/// Upstream order per container: `limits[memory]`, `requests[memory]`,
+/// `limits[ephemeral-storage]`, `requests[ephemeral-storage]`.
 fn warnings_for_resource_requirements(
     res: &ResourceRequirements,
     rp: &FieldPath,
     warnings: &mut Vec<String>,
 ) {
-    warnings_for_fractional_byte_list(res.requests.as_ref(), &rp.child("requests"), warnings);
-    warnings_for_fractional_byte_list(res.limits.as_ref(), &rp.child("limits"), warnings);
+    for &key in FRACTIONAL_BYTE_RESOURCES {
+        let one = core::slice::from_ref(&key);
+        warnings_for_fractional_byte_list(res.limits.as_ref(), &rp.child("limits"), one, warnings);
+        warnings_for_fractional_byte_list(
+            res.requests.as_ref(),
+            &rp.child("requests"),
+            one,
+            warnings,
+        );
+    }
 }
 
 fn warnings_for_one_container(
-    c: &Container,
+    c: ContainerView<'_>,
     cp: &FieldPath,
     ann_path: &FieldPath,
     ann: Option<&std::collections::BTreeMap<String, String>>,
@@ -392,7 +460,6 @@ fn warnings_for_one_container(
     if let Some(ann) = ann {
         let has_seccomp = c
             .security_context
-            .as_deref()
             .is_some_and(|sc| sc.seccomp_profile.is_some());
         if !has_seccomp {
             let key = format!("container.seccomp.security.alpha.kubernetes.io/{}", c.name);
@@ -405,7 +472,6 @@ fn warnings_for_one_container(
         }
         let has_container_apparmor = c
             .security_context
-            .as_deref()
             .is_some_and(|sc| sc.app_armor_profile.is_some());
         if !has_container_apparmor {
             let key = format!("container.apparmor.security.beta.kubernetes.io/{}", c.name);
@@ -421,7 +487,7 @@ fn warnings_for_one_container(
             }
         }
     }
-    warnings_for_resource_requirements(&c.resources, &cp.child("resources"), warnings);
+    warnings_for_resource_requirements(c.resources, &cp.child("resources"), warnings);
     if c.env.len() > 1 {
         let mut seen = BTreeSet::new();
         let ep = cp.child("env");
@@ -553,6 +619,94 @@ mod tests {
             [
                 "spec.template.spec.containers[0].resources.requests[memory]: fractional byte value \"107374182400m\" is invalid, must be an integer",
                 "spec.template.spec.containers[0].resources.limits[ephemeral-storage]: fractional byte value \"512m\" is invalid, must be an integer",
+            ]
+        );
+    }
+
+    /// R5 served P2-2: parity with upstream `pkg/api/pod/warnings.go:214` —
+    /// fractional `spec.overhead` memory / ephemeral-storage and init / app /
+    /// ephemeral container `memory` / `ephemeral-storage` warn (in upstream
+    /// visit and key order); pod-level `spec.resources` and plain `storage`
+    /// do NOT.
+    #[test]
+    fn r5_served_p2_2_fractional_byte_warnings_match_upstream_scope() {
+        use rk_api_core::core_v1::EphemeralContainerCommon;
+
+        let q = |v: &str| Quantity::parse(v).expect("quantity");
+        let list = |kv: &[(&str, &str)]| {
+            Some(
+                kv.iter()
+                    .map(|(k, v)| ((*k).to_owned(), q(v)))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+        };
+        let res = |req: &[(&str, &str)], lim: &[(&str, &str)]| ResourceRequirements {
+            requests: list(req),
+            limits: list(lim),
+            ..ResourceRequirements::default()
+        };
+        let mut job = Job::default();
+        job.metadata.name = "frac-scope".to_owned();
+        let spec = &mut job.spec.template.spec;
+        spec.overhead = list(&[
+            ("cpu", "100m"),
+            ("memory", "1500m"),
+            ("ephemeral-storage", "2500m"),
+            ("storage", "500m"),
+        ]);
+        // Pod-level resources are not checked upstream.
+        spec.resources = Some(Box::new(res(&[("memory", "500m")], &[("memory", "700m")])));
+        spec.init_containers = vec![Container {
+            name: "init".to_owned(),
+            resources: res(&[("ephemeral-storage", "100m")], &[("storage", "100m")]),
+            ..Container::default()
+        }];
+        spec.containers = Some(vec![Container {
+            name: "app".to_owned(),
+            resources: res(
+                &[("memory", "300m"), ("ephemeral-storage", "400m")],
+                &[("memory", "200m"), ("ephemeral-storage", "1Gi")],
+            ),
+            ..Container::default()
+        }]);
+        spec.ephemeral_containers = vec![EphemeralContainer {
+            ephemeral_container_common: EphemeralContainerCommon {
+                name: "debug".to_owned(),
+                resources: res(&[("memory", "900m")], &[("storage", "900m")]),
+                ..EphemeralContainerCommon::default()
+            },
+            ..EphemeralContainer::default()
+        }];
+
+        let p = "spec.template.spec";
+        let msg = |path: String, v: &str| {
+            format!("{path}: fractional byte value \"{v}\" is invalid, must be an integer")
+        };
+        assert_eq!(
+            warnings_on_create_job(&job),
+            [
+                msg(format!("{p}.overhead[memory]"), "1500m"),
+                msg(format!("{p}.overhead[ephemeral-storage]"), "2500m"),
+                msg(
+                    format!("{p}.initContainers[0].resources.requests[ephemeral-storage]"),
+                    "100m"
+                ),
+                msg(
+                    format!("{p}.containers[0].resources.limits[memory]"),
+                    "200m"
+                ),
+                msg(
+                    format!("{p}.containers[0].resources.requests[memory]"),
+                    "300m"
+                ),
+                msg(
+                    format!("{p}.containers[0].resources.requests[ephemeral-storage]"),
+                    "400m"
+                ),
+                msg(
+                    format!("{p}.ephemeralContainers[0].resources.requests[memory]"),
+                    "900m"
+                ),
             ]
         );
     }

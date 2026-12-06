@@ -156,6 +156,27 @@ pub(crate) fn go_duration(d: Duration) -> String {
     }
 }
 
+/// Whether `sandbox`'s OBSERVED runtime-handler provenance satisfies the
+/// Pod's resolved `required_handler` (`""` = default handler).
+///
+/// A Pod on the default handler accepts a default sandbox (`Some("")`) or a
+/// legacy one with unknown provenance (`None`); a Pod requesting a named
+/// `RuntimeClass` handler accepts ONLY a sandbox recorded with exactly that
+/// handler — never `None`. Enforced on the initial (restart-adoption)
+/// observation AND on the observation after the idempotent `create_sandbox`
+/// ([`crate::runtime::PodRuntime::create_sandbox`] also succeeds for a sandbox
+/// that appeared in between), before networking or any container start.
+pub(crate) fn sandbox_matches_required_handler(
+    sandbox: &SandboxInfo,
+    required_handler: &str,
+) -> bool {
+    if required_handler.is_empty() {
+        sandbox.runtime_handler.as_deref().is_none_or(str::is_empty)
+    } else {
+        sandbox.runtime_handler.as_deref() == Some(required_handler)
+    }
+}
+
 fn field_path(c: &v1::Container, init: bool) -> String {
     if init {
         format!("spec.initContainers{{{}}}", c.name)
@@ -914,13 +935,8 @@ impl<E: KubeletEnv> Worker<E> {
             self.retry_sandbox();
             return Ok(false);
         };
-        let handler_matches = |s: &SandboxInfo| -> bool {
-            if runtime_handler.is_empty() {
-                s.runtime_handler.as_deref().is_none_or(str::is_empty)
-            } else {
-                s.runtime_handler.as_deref() == Some(runtime_handler.as_str())
-            }
-        };
+        let handler_matches =
+            |s: &SandboxInfo| sandbox_matches_required_handler(s, &runtime_handler);
         // Adoption needs a Ready sandbox whose observed handler provenance
         // matches the Pod's resolved handler *and* (unless hostNetwork) its
         // observed pod IPs; a Ready but IP-less or handler-mismatched sandbox
@@ -971,9 +987,29 @@ impl<E: KubeletEnv> Worker<E> {
                 runtime_handler,
             };
             self.st.sandbox_attempted = true;
+            // `create_sandbox` is idempotent: it also succeeds when a sandbox
+            // for this UID appeared since the observation above — possibly
+            // one created with ANOTHER handler (or with unknown `None`
+            // provenance). The handler provenance is therefore re-verified
+            // on the post-create observation too, before any CNI `ADD` or
+            // container start; a mismatch is refused (torn down below and
+            // retried), never adopted.
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s)) if s.ready => Ok(()),
+                    Ok(Some(s))
+                        if s.ready
+                            && sandbox_matches_required_handler(&s, &cfg.runtime_handler) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(Some(s)) if s.ready => Err(err(
+                        ErrorKind::Runtime,
+                        format!(
+                            "sandbox observed after creation has runtime handler {:?} but the \
+                             Pod requires {:?}; refusing to adopt it",
+                            s.runtime_handler, cfg.runtime_handler
+                        ),
+                    )),
                     Ok(_) => Err(err(
                         ErrorKind::Runtime,
                         "sandbox is not ready after creation",
@@ -2260,6 +2296,33 @@ mod tests {
             started_ns: 0,
             exit: None,
         }
+    }
+
+    /// R5 served P1-2: the shared provenance predicate used on BOTH sandbox
+    /// observations (restart adoption and after the idempotent create).
+    #[test]
+    fn r5_served_p1_2_sandbox_handler_provenance_predicate() {
+        let sb = |h: Option<&str>| SandboxInfo {
+            pod_uid: "u".to_owned(),
+            name: "p".to_owned(),
+            namespace: "ns".to_owned(),
+            ready: true,
+            created_ns: 0,
+            runtime_handler: h.map(str::to_owned),
+        };
+        assert!(sandbox_matches_required_handler(&sb(Some("")), ""));
+        assert!(sandbox_matches_required_handler(&sb(None), ""));
+        assert!(!sandbox_matches_required_handler(&sb(Some("runsc")), ""));
+        assert!(sandbox_matches_required_handler(
+            &sb(Some("runsc")),
+            "runsc"
+        ));
+        assert!(!sandbox_matches_required_handler(
+            &sb(Some("kata")),
+            "runsc"
+        ));
+        assert!(!sandbox_matches_required_handler(&sb(Some("")), "runsc"));
+        assert!(!sandbox_matches_required_handler(&sb(None), "runsc"));
     }
 
     #[test]

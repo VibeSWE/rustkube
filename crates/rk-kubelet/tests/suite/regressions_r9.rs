@@ -611,3 +611,81 @@ async fn restart_sandbox_adoption_enforces_runtime_handler_provenance() {
 
     h.kubelet.shutdown().await;
 }
+
+// ------------------------------------- R5 served P1-2 (post-create handler provenance)
+
+/// R5 served P1-2: `create_sandbox` is idempotent, so it also "succeeds"
+/// when a Ready sandbox for the pod UID appeared between the worker's
+/// initial observation and the create — here one with a DIFFERENT handler
+/// (`kata-alt`) or with unknown `None` provenance, for a Pod requesting the
+/// named `gvisor` (`runsc`) RuntimeClass. The post-create observation must
+/// re-run the handler provenance check: the wrong-handler sandbox is refused
+/// (`FailedCreatePodSandBox`) and torn down BEFORE any CNI `ADD` or container
+/// start, and the retry recreates it with `runsc`.
+// Paused clock: the refusal arms the regular sandbox back-off (10 s).
+#[tokio::test(start_paused = true)]
+async fn r5_served_p1_2_idempotent_create_sandbox_enforces_handler_provenance() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+
+    let mut gvisor_rc = rk_api_node::RuntimeClass::default();
+    gvisor_rc.metadata.name = "gvisor".to_owned();
+    gvisor_rc.handler = "runsc".to_owned();
+    h.api.create(&gvisor_rc).expect("create gvisor rc");
+    h.rt.allow_runtime_handler("runsc");
+    h.rt.allow_runtime_handler("kata-alt");
+
+    for (name, raced) in [
+        ("race-mismatch", Some("kata-alt".to_owned())),
+        ("race-legacy", None),
+    ] {
+        let uid = format!("uid-{name}");
+        let app = format!("app-{name}");
+        h.rt.race_sandbox_on_next_create(&uid, raced.clone());
+        let mut p = pod(name, vec![container(&app)]);
+        p.spec.runtime_class_name = Some("gvisor".to_owned());
+        h.api.force_next_uid("pods", &uid);
+        let _created = h.create_pod(&p);
+
+        wait_until(
+            "wrong-handler sandbox refused, recreated with runsc, pod Running",
+            Duration::from_secs(120),
+            || {
+                h.pod(name).is_some_and(|p| p.status.phase == "Running")
+                    && h.rt.sandbox_config(&uid).map(|c| c.runtime_handler)
+                        == Some("runsc".to_owned())
+            },
+        )
+        .await;
+
+        let ops = h.rt.op_names();
+        let first = |prefix: String| ops.iter().position(|o| o.starts_with(&prefix));
+        let raced_at = first(format!("race_sandbox {uid}")).expect("race injected");
+        let removed_at = first(format!("remove_sandbox {uid}"))
+            .expect("wrong-handler sandbox must be torn down");
+        let add_at = first(format!("cni_add {uid}")).expect("network attached eventually");
+        let start_at = first(format!("start {app}#")).expect("container started eventually");
+        assert!(raced_at < removed_at, "{name}: ops {ops:?}");
+        assert!(
+            removed_at < add_at,
+            "{name}: networking attached to the wrong-handler sandbox: {ops:?}"
+        );
+        assert!(
+            removed_at < start_at,
+            "{name}: container started on the wrong-handler sandbox: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .filter(|o| **o == format!("create_sandbox {uid}"))
+                .count()
+                >= 2,
+            "{name}: sandbox recreated after refusal: {ops:?}"
+        );
+        assert!(
+            h.has_event("FailedCreatePodSandBox", "refusing to adopt"),
+            "{name}: refusal recorded as FailedCreatePodSandBox"
+        );
+    }
+
+    h.kubelet.shutdown().await;
+}

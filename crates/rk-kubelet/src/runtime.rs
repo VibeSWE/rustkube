@@ -393,6 +393,14 @@ pub type TeardownHold = Arc<dyn core::any::Any + Send + Sync>;
 /// Container runtime boundary (zero-pause sandbox + containers, keyed by pod UID).
 pub trait PodRuntime: Send + Sync + 'static {
     /// Creates (idempotently) the pod sandbox. Must succeed if it already exists.
+    ///
+    /// "Already exists" includes a sandbox for the same pod UID created by
+    /// someone else in between — possibly with a DIFFERENT runtime handler
+    /// than `cfg.runtime_handler` (or with unknown `None` provenance). Success
+    /// therefore proves nothing about the handler: callers re-observe the
+    /// sandbox ([`Self::list_sandboxes`], [`SandboxInfo::runtime_handler`]) and
+    /// refuse a provenance mismatch before attaching networking or starting
+    /// containers.
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send;
     /// Stops the sandbox after every container exited (`grace` bounds stragglers).
     fn stop_sandbox(

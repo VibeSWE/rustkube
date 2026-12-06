@@ -340,6 +340,26 @@ struct RegistryInner {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl RegistryInner {
+    /// Publishes `next_gen` to [`ResourceRegistry::subscribe`] watchers.
+    ///
+    /// Callers hold `state.write()` (the generation counter is bumped under
+    /// it), so publications are ordered like the counter itself; the
+    /// `send_if_modified` compare additionally makes the published value
+    /// monotonic — an older generation can NEVER replace a newer one, so a
+    /// watcher never sees the registry generation move backward.
+    fn publish_generation(&self, next_gen: u64) {
+        self.generation.send_if_modified(|cur| {
+            if next_gen > *cur {
+                *cur = next_gen;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 /// Shared, cloneable resource registry (single `Arc` pointer: 8 bytes).
 #[derive(Clone, Debug)]
 pub struct ResourceRegistry {
@@ -384,7 +404,7 @@ impl ResourceRegistry {
     /// Every [registration hook](Self::add_register_hook) runs before this
     /// returns and before any reader can observe `info`.
     pub fn register(&self, info: ResourceInfo) {
-        let next_gen = {
+        {
             let mut st = self
                 .inner
                 .state
@@ -414,12 +434,16 @@ impl ResourceRegistry {
                     st.resources.push(ResourceEntry { id, info });
                 }
             }
-            self.inner
+            let next_gen = self
+                .inner
                 .generation_counter
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                .wrapping_add(1)
-        };
-        self.inner.generation.send_modify(|g| *g = next_gen);
+                .wrapping_add(1);
+            // Published while still holding the state write lock (and
+            // monotonically): concurrent registrations can never publish
+            // their generations out of order.
+            self.inner.publish_generation(next_gen);
+        }
     }
 
     /// Installs `hook`, run synchronously by every later
@@ -602,7 +626,7 @@ impl ResourceRegistry {
                     }
                     deduped.push(info);
                 }
-                let next_gen = {
+                {
                     let mut st = self
                         .inner
                         .state
@@ -636,18 +660,15 @@ impl ResourceRegistry {
                             st.notify_register(info);
                         }
                         st.notify_change(&added, &removed);
-                        Some(
-                            self.inner
-                                .generation_counter
-                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                                .wrapping_add(1),
-                        )
-                    } else {
-                        None
+                        let next_gen = self
+                            .inner
+                            .generation_counter
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            .wrapping_add(1);
+                        // Under the state write lock, monotonically (see
+                        // `register`).
+                        self.inner.publish_generation(next_gen);
                     }
-                };
-                if let Some(gen_val) = next_gen {
-                    self.inner.generation.send_modify(|g| *g = gen_val);
                 }
                 Ok(())
             }
@@ -761,6 +782,67 @@ mod tests {
         // The simulated failure still wins.
         reg.set_discovery_error(Some("boom".to_owned()));
         assert_eq!(reg.discovery_error().as_deref(), Some("boom"));
+    }
+
+    /// R5 served P2-1: watch generations are published monotonically under
+    /// the state write lock — a stale publication never moves the watched
+    /// value backward, and concurrent `register` calls always leave the
+    /// watched generation equal to the counter (never an older value).
+    #[test]
+    fn r5_served_p2_1_watch_generation_is_monotonic() {
+        let reg = ResourceRegistry::empty();
+        reg.inner.publish_generation(5);
+        reg.inner.publish_generation(3);
+        assert_eq!(*reg.subscribe().borrow(), 5, "stale publication ignored");
+        reg.inner.publish_generation(6);
+        assert_eq!(*reg.subscribe().borrow(), 6);
+
+        let reg = ResourceRegistry::empty();
+        let rx = reg.subscribe();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer = {
+            let (mut rx, seen, stop) = (
+                rx.clone(),
+                std::sync::Arc::clone(&seen),
+                std::sync::Arc::clone(&stop),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let v = *rx.borrow_and_update();
+                    seen.lock().unwrap().push(v);
+                }
+            })
+        };
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let reg = reg.clone();
+                s.spawn(move || {
+                    for i in 0..200 {
+                        reg.register(ResourceInfo::new(
+                            "example.com",
+                            "v1",
+                            &format!("r{t}x{i}"),
+                            "R",
+                            true,
+                        ));
+                    }
+                });
+            }
+        });
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        observer.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "watched generation moved backward"
+        );
+        assert_eq!(reg.generation(), 1600);
+        assert_eq!(
+            *rx.borrow(),
+            reg.generation(),
+            "final publication is the newest"
+        );
     }
 
     #[test]

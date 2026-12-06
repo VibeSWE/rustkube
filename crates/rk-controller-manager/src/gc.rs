@@ -2960,6 +2960,20 @@ enum Patched {
     NotFound,
 }
 
+/// Outcome of a gated ownerReference edit ([`GarbageCollector::edit_owner_refs`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Edited {
+    /// The PATCH was applied.
+    Applied,
+    /// Nothing to change (or the object is gone from every served version).
+    Unchanged,
+    /// Not dispatched: a monitor gate was raised, or the discovery
+    /// generation moved, since the `(epoch, reg_gen)` decision point. The
+    /// caller MUST requeue and decide again; it must not go on to write
+    /// (e.g. DELETE) on the strength of the aborted edit.
+    Aborted,
+}
+
 /// Upstream `classifyReferences` result.
 #[derive(Default)]
 struct Classified {
@@ -3181,10 +3195,14 @@ where
 
     /// Merge-patches `node`'s metadata through served version
     /// `api_version`. Returns [`Patched::Aborted`] — WITHOUT sending
-    /// anything — when `gate` carries a decision epoch and a monitor gate
-    /// was raised since: the final [`GcState::stable_since`] check runs
-    /// AFTER the target is resolved in the registry, atomically with the
-    /// dispatch itself ([`GcState::dispatch_if_stable`]).
+    /// anything — when a monitor gate was raised since decision epoch
+    /// `gate.0`, or the discovery generation is no longer `gate.1`: the
+    /// final check runs AFTER the target is resolved in the registry,
+    /// atomically with the dispatch itself ([`GcState::dispatch_if_stable`]).
+    ///
+    /// The `(epoch, reg_gen)` gate is mandatory (not an `Option`): every GC
+    /// metadata write is invalidated by a discovery / monitor transition
+    /// across its decision, so no caller can dispatch an unguarded PATCH.
     ///
     /// A `404` (or a version no longer registered) is [`Patched::NotFound`],
     /// NEVER success: the version may have retired between the read and the
@@ -3196,7 +3214,7 @@ where
         node: &GcNode,
         api_version: &str,
         body: Vec<u8>,
-        gate: Option<(u64, u64)>,
+        (epoch, reg_gen): (u64, u64),
     ) -> Result<Patched, ControllerError> {
         let Some(info) = self.resolve(api_version, &node.kind) else {
             return Ok(Patched::NotFound);
@@ -3209,16 +3227,12 @@ where
             PatchBody::merge_patch(body),
             &opts,
         );
-        let sent = match gate {
-            None => dispatch.await,
-            Some((epoch, reg_gen)) => match self
-                .state
-                .dispatch_if_stable_with(epoch, || self.registry.generation() == reg_gen, dispatch)
-                .await
-            {
-                Some(r) => r,
-                None => return Ok(Patched::Aborted),
-            },
+        let Some(sent) = self
+            .state
+            .dispatch_if_stable_with(epoch, || self.registry.generation() == reg_gen, dispatch)
+            .await
+        else {
+            return Ok(Patched::Aborted);
         };
         match sent {
             Ok(_) => Ok(Patched::Applied),
@@ -3392,7 +3406,7 @@ where
                     node,
                     &version,
                     finalizers_patch(&rest, rv),
-                    Some((epoch, reg_gen)),
+                    (epoch, reg_gen),
                 )
                 .await
             {
@@ -3436,25 +3450,44 @@ where
     /// never reported as an edit — the object is re-read across every
     /// served version and patched through the survivor; only an object
     /// absent from ALL of them ends the edit as "nothing to change".
+    ///
+    /// Every attempt is guarded by the caller's `(epoch, reg_gen)` decision
+    /// point: the metadata read above may span a discovery transition (e.g.
+    /// a CRD plural replaced while the GET is in flight), so the gate is
+    /// re-checked after the read and again atomically with the dispatch
+    /// ([`Self::patch_meta`]). Either failing returns [`Edited::Aborted`]
+    /// WITHOUT patching; the caller requeues and re-decides against the
+    /// replacement endpoint (it never writes on the strength of the edit).
     async fn edit_owner_refs(
         &self,
         node: &GcNode,
+        (epoch, reg_gen): (u64, u64),
         edit: impl Fn(&[OwnerReference]) -> Option<Vec<OwnerReference>>,
-    ) -> Result<bool, ControllerError> {
+    ) -> Result<Edited, ControllerError> {
         for _ in 0..PATCH_RETRIES {
             let Some((meta, version)) = self.fetch_same_uid(node).await? else {
-                return Ok(false);
+                return Ok(Edited::Unchanged);
             };
             let Some(refs) = edit(&meta.owner_references) else {
-                return Ok(false);
+                return Ok(Edited::Unchanged);
             };
             let rv = self.require_rv(&meta)?;
+            if !self.state.stable_since(epoch) || self.registry.generation() != reg_gen {
+                return Ok(Edited::Aborted);
+            }
+            self.state.dispatch_pause_point().await;
             match self
-                .patch_meta(node, &version, owner_refs_patch(&refs, &node.uid, rv), None)
+                .patch_meta(
+                    node,
+                    &version,
+                    owner_refs_patch(&refs, &node.uid, rv),
+                    (epoch, reg_gen),
+                )
                 .await
             {
-                Ok(Patched::Applied) => return Ok(true),
-                Ok(Patched::NotFound | Patched::Aborted) => {}
+                Ok(Patched::Applied) => return Ok(Edited::Applied),
+                Ok(Patched::Aborted) => return Ok(Edited::Aborted),
+                Ok(Patched::NotFound) => {}
                 Err(e) if is_conflict(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -3465,9 +3498,18 @@ where
         )))
     }
 
-    /// Unblocks `dep`'s owner references pointing at `owner_uid`.
-    async fn unblock(&self, dep: &GcNode, owner_uid: &str) -> Result<(), ControllerError> {
-        self.edit_owner_refs(dep, |refs| {
+    /// Unblocks `dep`'s owner references pointing at `owner_uid`
+    /// (`blockOwnerDeletion: false`), guarded by the `(epoch, reg_gen)`
+    /// decision point like every other GC write. Returns `false` when the
+    /// PATCH was aborted by a discovery / monitor transition: the caller
+    /// must requeue WITHOUT dispatching anything that relied on the unblock.
+    async fn unblock(
+        &self,
+        dep: &GcNode,
+        owner_uid: &str,
+        gate: (u64, u64),
+    ) -> Result<bool, ControllerError> {
+        self.edit_owner_refs(dep, gate, |refs| {
             if !refs.iter().any(|r| r.uid == owner_uid && blocks(r)) {
                 return None;
             }
@@ -3484,7 +3526,7 @@ where
             )
         })
         .await
-        .map(|_| ())
+        .map(|e| e != Edited::Aborted)
     }
 
     /// Upstream `processDeletingDependentsItem`: removes `foregroundDeletion`
@@ -3521,7 +3563,9 @@ where
                     .stats
                     .cycles_detected
                     .fetch_add(1, Ordering::Relaxed);
-                self.unblock(&dep, &node.uid).await?;
+                if !self.unblock(&dep, &node.uid, (epoch, reg_gen)).await? {
+                    return Ok(self.requeue_after_transition());
+                }
             }
         }
         self.state.enqueue_all(requeue);
@@ -3941,7 +3985,7 @@ where
                     &node,
                     &active_version,
                     owner_refs_patch(&keep, &node.uid, &meta.resource_version),
-                    Some((epoch, reg_gen)),
+                    (epoch, reg_gen),
                 )
                 .await?
             {
@@ -3962,7 +4006,11 @@ where
                     .stats
                     .cycles_detected
                     .fetch_add(1, Ordering::Relaxed);
-                self.unblock(dep, &node.uid).await?;
+                if !self.unblock(dep, &node.uid, (epoch, reg_gen)).await? {
+                    // A transition since classification: never DELETE (or
+                    // keep unblocking) on a stale decision; re-decide.
+                    return Ok(self.requeue_after_transition());
+                }
             }
             return self
                 .delete_node(&node, &active_version, &meta, "Foreground", epoch, reg_gen)
@@ -3991,15 +4039,19 @@ where
         };
         let deps = self.state.with_graph(|g| g.dependents(uid));
         for dep in deps.iter().filter(|d| d.uid.as_ref() != uid) {
-            let changed = self
-                .edit_owner_refs(dep, |refs| {
+            match self
+                .edit_owner_refs(dep, (epoch, reg_gen), |refs| {
                     refs.iter()
                         .any(|r| r.uid == uid)
                         .then(|| refs.iter().filter(|r| r.uid != uid).cloned().collect())
                 })
-                .await?;
-            if changed {
-                self.state.stats.orphaned.fetch_add(1, Ordering::Relaxed);
+                .await?
+            {
+                Edited::Applied => {
+                    self.state.stats.orphaned.fetch_add(1, Ordering::Relaxed);
+                }
+                Edited::Unchanged => {}
+                Edited::Aborted => return Ok(self.requeue_after_transition()),
             }
         }
         if !self

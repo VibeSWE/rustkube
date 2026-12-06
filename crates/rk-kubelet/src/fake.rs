@@ -1219,6 +1219,9 @@ struct RtState {
     transient_unreadable_on_remove: HashSet<String>,
     /// Non-default runtime handlers explicitly configured on this fake runtime.
     supported_handlers: BTreeSet<String>,
+    /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
+    /// another actor) right before that pod's next `create_sandbox` runs.
+    create_races: BTreeMap<String, Option<String>>,
 }
 
 struct RtInner {
@@ -1327,6 +1330,7 @@ impl FakeRuntime {
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
                     supported_handlers: BTreeSet::new(),
+                    create_races: BTreeMap::new(),
                 }),
                 clock,
             }),
@@ -1367,6 +1371,16 @@ impl FakeRuntime {
         if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
             sb.3 = handler;
         }
+    }
+
+    /// Models a race: right before `pod_uid`'s NEXT `create_sandbox` runs, a
+    /// Ready sandbox for that UID appears with observed handler provenance
+    /// `handler` (`None` = legacy, unknown). The idempotent create then
+    /// succeeds WITHOUT replacing it (recorded as `race_sandbox <uid>`).
+    pub fn race_sandbox_on_next_create(&self, pod_uid: &str, handler: Option<String>) {
+        lock(&self.inner.state)
+            .create_races
+            .insert(pod_uid.to_owned(), handler);
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`.
@@ -1602,6 +1616,14 @@ impl PodRuntime for FakeRuntime {
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
+        if let Some(handler) = st.create_races.remove(&cfg.pod_uid) {
+            RtInner::op(&mut st, format!("race_sandbox {}", cfg.pod_uid));
+            let mut raced = cfg.clone();
+            raced.runtime_handler = handler.clone().unwrap_or_default();
+            st.sandboxes
+                .entry(cfg.pod_uid.clone())
+                .or_insert((raced, true, now, handler));
+        }
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;

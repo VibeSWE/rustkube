@@ -816,3 +816,176 @@ async fn r4_served_p0_2_inflight_404_across_crd_replacement_aborts_delete_and_pa
         stop(h).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// R5 served P1-1: the cycle-breaking `blockOwnerDeletion` PATCH is gated
+// ---------------------------------------------------------------------------
+
+/// R5 served P1-1: foreground-deleting `cyc-a` in the true blocking cycle
+/// `cyc-a <-> cyc-b` makes `cyc-b`'s delete worker take the cycle-breaking
+/// branch, which `unblock()`s `cyc-a`'s reference to `cyc-b` before deleting
+/// `cyc-b`. A CRD replacement (plural `widgetas` -> `widgetbs`) lands either
+/// WHILE `unblock()`'s metadata GET of `cyc-a` is in flight, or right at the
+/// unblock PATCH dispatch boundary. Either way the PATCH must be aborted by
+/// the `(epoch, reg_gen)` gate: `blockOwnerDeletion` stays `true` and
+/// `cyc-b` survives while the replacement monitor syncs. The node is then
+/// requeued and the cycle resolves against the settled discovery state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_served_p1_1_gc_unblock_aborts_and_requeues_across_crd_replacement() {
+    use rk_controller_manager::ResourceInfo;
+    use std::sync::Arc;
+
+    for at_dispatch in [false, true] {
+        let ns = if at_dispatch {
+            "unblock-disp"
+        } else {
+            "unblock-get"
+        };
+        let server = FakeServer::new();
+        server.serve_generic("example.com", "widgetas", true);
+        server.serve_generic("example.com", "widgetbs", true);
+        make_ns(&server, ns).await;
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = Arc::clone(&phase);
+        let cfg = gc_config();
+        let registry = cfg.registry.clone();
+        registry.set_discovery_source(Arc::new(move || {
+            let step = p2.load(Ordering::SeqCst);
+            Box::pin(async move {
+                let mut all = rk_controller_manager::ResourceRegistry::builtin().all();
+                let plural = if step == 0 { "widgetas" } else { "widgetbs" };
+                all.push(ResourceInfo::new(
+                    "example.com",
+                    "v1",
+                    plural,
+                    "Widget",
+                    true,
+                ));
+                Ok(all)
+            })
+        }));
+
+        let h = start(&server, cfg).await;
+        let state = gc(&h);
+        eventually(&server, ns, "initial widgetas synced", || {
+            state.monitors_synced()
+                && registry
+                    .lookup_kind("example.com/v1", "Widget")
+                    .is_some_and(|r| r.gvr.resource == "widgetas")
+        })
+        .await;
+
+        // True blocking cycle: cyc-a <-> cyc-b.
+        let a = server.create_obj(cm_with_owner(ns, "cyc-a", &[])).await;
+        let b = server
+            .create_obj(cm_with_owner(
+                ns,
+                "cyc-b",
+                &[("cyc-a", &a.metadata.uid, true)],
+            ))
+            .await;
+        let mut a2 = server.get::<ConfigMap>(ns, "cyc-a").unwrap();
+        a2.metadata.owner_references = cm_with_owner(ns, "x", &[("cyc-b", &b.metadata.uid, true)])
+            .metadata
+            .owner_references;
+        server.update_obj(a2).await.unwrap();
+        let b_uid = b.metadata.uid.clone();
+        eventually(&server, ns, "cycle visible in graph", || {
+            state.monitors_synced()
+                && state
+                    .graph
+                    .lock()
+                    .unwrap()
+                    .is_true_cycle(&b_uid, &a.metadata.uid)
+        })
+        .await;
+
+        // `cyc-a`'s reference to `cyc-b` still blocks owner deletion.
+        let a_blocks_b = || {
+            server.get::<ConfigMap>(ns, "cyc-a").is_some_and(|cm| {
+                cm.metadata
+                    .owner_references
+                    .iter()
+                    .any(|r| r.uid == b_uid && r.block_owner_deletion == Some(true))
+            })
+        };
+        let b_intact = || {
+            server
+                .get::<ConfigMap>(ns, "cyc-b")
+                .is_some_and(|cm| cm.metadata.deletion_timestamp.is_none())
+        };
+
+        let release = if at_dispatch {
+            // The first GC write dispatch of this scenario is `cyc-b`'s
+            // unblock PATCH (cyc-a's worker only enqueues cyc-b).
+            let parked = state.paused_dispatches();
+            let release = state.pause_next_finalize_dispatch();
+            server
+                .delete_obj::<ConfigMap>(ns, "cyc-a", Some("Foreground"))
+                .await
+                .unwrap();
+            eventually(&server, ns, "parked at unblock PATCH dispatch", || {
+                state.paused_dispatches() > parked
+            })
+            .await;
+            release
+        } else {
+            // Hold cyc-b's delete worker at its own read so the GETs of cyc-a
+            // that follow are, in order, its owner classification and then
+            // unblock()'s metadata fetch.
+            let parked = server.hung_gets.load(Ordering::SeqCst);
+            let hold_b = server.pause_get("", "configmaps", "cyc-b");
+            server
+                .delete_obj::<ConfigMap>(ns, "cyc-a", Some("Foreground"))
+                .await
+                .unwrap();
+            eventually(&server, ns, "cyc-b worker parked at its read", || {
+                server.hung_gets.load(Ordering::SeqCst) > parked
+            })
+            .await;
+            let parked = server.hung_gets.load(Ordering::SeqCst);
+            let classify = server.pause_get("", "configmaps", "cyc-a");
+            hold_b.notify_one();
+            eventually(&server, ns, "owner classification GET parked", || {
+                server.hung_gets.load(Ordering::SeqCst) > parked
+            })
+            .await;
+            let parked = server.hung_gets.load(Ordering::SeqCst);
+            let fetch = server.pause_get("", "configmaps", "cyc-a");
+            classify.notify_one();
+            eventually(&server, ns, "unblock metadata GET parked", || {
+                server.hung_gets.load(Ordering::SeqCst) > parked
+            })
+            .await;
+            assert!(a_blocks_b(), "nothing unblocked before the fetch answers");
+            fetch
+        };
+
+        // CRD replacement while the unblock decision is in flight; the
+        // replacement monitor's LIST is slow, so the gate stays raised.
+        server.delay_list("example.com", "widgetbs", Duration::from_millis(700));
+        phase.store(1, Ordering::SeqCst);
+        registry.refresh().await.unwrap();
+        release.notify_one();
+
+        consistently(
+            "blockOwnerDeletion kept and cyc-b not deleted across CRD replacement",
+            Duration::from_millis(500),
+            || a_blocks_b() && b_intact(),
+        )
+        .await;
+        // Requeued, not dropped: once the replacement monitor syncs, cyc-b is
+        // re-decided and the cycle is broken against the settled state.
+        eventually(&server, ns, "replacement widgetbs synced", || {
+            state.monitors_synced()
+        })
+        .await;
+        eventually(&server, ns, "cycle resolves after requeue", || {
+            server.get::<ConfigMap>(ns, "cyc-a").is_none()
+                && server.get::<ConfigMap>(ns, "cyc-b").is_none()
+        })
+        .await;
+        stop(h).await;
+    }
+}
