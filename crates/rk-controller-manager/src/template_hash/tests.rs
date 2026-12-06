@@ -9,8 +9,11 @@ use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
 use super::{Kind, Msg, Shape, render, spew_table};
-// The entry point every controller calls.
+// The entry points every controller calls.
 use crate::util::compute_hash;
+use crate::workloads::history::{
+    daemon_revision_patch, hash_controller_revision, revision_hash, revision_patch,
+};
 
 /// Output of `tools/pod-template-hash-golden/run.sh` (upstream v1.37.3
 /// `controller.ComputeHash` after a protobuf round trip, as KCM sees it).
@@ -77,6 +80,77 @@ fn cd4_golden_vectors_match_upstream_compute_hash() {
     assert!(
         failures.is_empty(),
         "hash mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// CD4-R2: every corpus template's StatefulSet `getPatch` bytes
+/// (`pkg/controller/statefulset/stateful_set_utils.go:552-571`), DaemonSet
+/// `getPatch` bytes (`pkg/controller/daemon/update.go:505-526`), and
+/// `history.HashControllerRevision` (`pkg/controller/history/controller_history.go:134-146`,
+/// both with `probe == nil` and decimal `collisionCount`) match real upstream
+/// v1.37.3 byte for byte.
+#[test]
+fn cd4_golden_vectors_match_upstream_controller_revision_patch_and_hash() {
+    let cases = golden();
+    assert!(cases.len() >= 75, "golden corpus shrank: {}", cases.len());
+    let mut failures = Vec::new();
+    let mut sts_ds_diff = 0usize;
+    let mut nil_probes = 0usize;
+    for c in &cases {
+        let name = c["name"].as_str().unwrap();
+        let cc = c["collisionCount"]
+            .as_i64()
+            .map(|v| i32::try_from(v).unwrap());
+        let t = decode(&c["template"]);
+        let sts_patch = revision_patch(&t);
+        let want_sts_patch = c["stsPatch"].as_str().unwrap();
+        if sts_patch.as_slice() != want_sts_patch.as_bytes() {
+            failures.push(format!(
+                "{name}: stsPatch differs\n  got:  {}\n  want: {want_sts_patch}",
+                String::from_utf8_lossy(&sts_patch)
+            ));
+        }
+        let ds_patch = daemon_revision_patch(&t);
+        let want_ds_patch = c
+            .get("dsPatch")
+            .and_then(Value::as_str)
+            .unwrap_or(want_sts_patch);
+        if want_ds_patch != want_sts_patch {
+            sts_ds_diff += 1;
+        }
+        if ds_patch.as_slice() != want_ds_patch.as_bytes() {
+            failures.push(format!(
+                "{name}: dsPatch differs\n  got:  {}\n  want: {want_ds_patch}",
+                String::from_utf8_lossy(&ds_patch)
+            ));
+        }
+        let got_hash = hash_controller_revision(&sts_patch, cc);
+        let want_hash = c["stsRevisionHash"].as_str().unwrap();
+        if got_hash != want_hash {
+            failures.push(format!(
+                "{name}: stsRevisionHash(cc={cc:?}): got {got_hash}, upstream {want_hash}"
+            ));
+        }
+        if cc.is_none() {
+            nil_probes += 1;
+            let got_h0 = revision_hash(&sts_patch, 0);
+            let want_h0 = c["stsRevisionHash0"].as_str().unwrap();
+            if got_h0 != want_h0 {
+                failures.push(format!(
+                    "{name}: stsRevisionHash(cc=0): got {got_h0}, upstream {want_h0}"
+                ));
+            }
+        }
+    }
+    assert!(
+        sts_ds_diff >= 1,
+        "corpus must cover StatefulSet float64 vs DaemonSet int64 patch difference"
+    );
+    assert!(nil_probes >= 10, "too few nil-probe cases: {nil_probes}");
+    assert!(
+        failures.is_empty(),
+        "ControllerRevision mismatches:\n{}",
         failures.join("\n")
     );
 }

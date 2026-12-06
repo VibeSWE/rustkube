@@ -2730,5 +2730,197 @@
     "terminationGracePeriodSeconds": 30
    }
   }
+ },
+ {
+  "collisionCount": 0,
+  "deploy": false,
+  "name": "sts-html-escape",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "annotations": {
+     "note": "a<b && c>d"
+    },
+    "labels": {
+     "app": "sts-html"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "args": [
+       "echo a && echo b > /tmp/out < /dev/null"
+      ],
+      "command": [
+       "sh",
+       "-c"
+      ],
+      "image": "busybox:1.36",
+      "name": "sh"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "collisionCount": 0,
+  "deploy": false,
+  "name": "sts-i64-max",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "sts-i64"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "busybox:1.36",
+      "name": "app"
+     }
+    ],
+    "terminationGracePeriodSeconds": 9223372036854775807
+   }
+  }
+ },
+ {
+  "collisionCount": 0,
+  "deploy": false,
+  "name": "sts-resource-field-divisor",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "sts-rfd"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "env": [
+       {
+        "name": "CPU_LIMIT",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "resource": "limits.cpu"
+         }
+        }
+       }
+      ],
+      "image": "busybox:1.36",
+      "name": "app"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "collisionCount": 0,
+  "deploy": false,
+  "name": "sts-ss1-cc0",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "ss1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ },
+ {
+  "collisionCount": 1,
+  "deploy": false,
+  "name": "sts-ss1-cc1",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "ss1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
+ },
+ {
+  "collisionCount": 7,
+  "deploy": false,
+  "name": "sts-ss1-cc7",
+  "pinDump": false,
+  "template": {
+   "metadata": {
+    "labels": {
+     "app": "ss1"
+    }
+   },
+   "spec": {
+    "containers": [
+     {
+      "image": "nginx:1.27",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "nginx",
+      "ports": [
+       {
+        "containerPort": 80,
+        "protocol": "TCP"
+       }
+      ],
+      "resources": {},
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File"
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "restartPolicy": "Always",
+    "schedulerName": "default-scheduler",
+    "securityContext": {},
+    "terminationGracePeriodSeconds": 30
+   }
+  }
  }
 ]
