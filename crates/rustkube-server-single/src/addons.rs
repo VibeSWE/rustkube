@@ -79,8 +79,9 @@ impl Addons {
         Self::default()
     }
 
-    /// Starts the enabled add-ons: the core controller manager, then (in
-    /// production `RuntimeMode::Rt` on Linux) `rk-proxy`, waiting (bounded by
+    /// Starts the enabled add-ons: the core controller manager, then (with a
+    /// real node runtime — `RuntimeMode::Rt`, or the opt-in `RuntimeMode::Cri`
+    /// — on Linux) `rk-proxy`, waiting (bounded by
     /// `deadline`, cancellable via `cancel`) for its initial nftables sync.
     ///
     /// On error everything this call started is stopped again (including
@@ -104,7 +105,8 @@ impl Addons {
             )?));
         }
         #[cfg(target_os = "linux")]
-        if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
+        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime).
+        if config.enable_proxy && config.runtime != RuntimeMode::Fake {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 // Best effort: the startup error is the one worth reporting.
                 let _teardown = Box::pin(addons.stop()).await;

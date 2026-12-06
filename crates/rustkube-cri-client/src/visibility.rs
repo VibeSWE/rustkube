@@ -24,13 +24,18 @@
 //! Anything else (no peer PID, unreadable `/proc`, a private staging mount,
 //! no receiving mount) is [`StagingVisibility::Unproven`] and the backend
 //! refuses the mount (fail closed). After staging, [`verify_staged_entry`]
-//! additionally stats each staged entry through the runtime's own
-//! filesystem view (`/proc/<pid>/root`) and requires the pinned
-//! `(st_dev, st_ino)` in **both** visible outcomes: a peer sharing the mount
-//! namespace may still have another root (`chroot`), and the `mountinfo`
-//! proof covers only the staging root, not nested mounts beneath it. A
-//! lookup that fails for any reason (`PermissionDenied`, `Unsupported`, ...)
-//! fails closed.
+//! additionally resolves each staged entry in the runtime's own filesystem
+//! view and requires the pinned `(st_dev, st_ino)` in **both** visible
+//! outcomes: a peer sharing the mount namespace may still have another root
+//! (`chroot`), and the `mountinfo` proof covers only the staging root, not
+//! nested mounts beneath it. The production lookup ([`stat_in_root_dir`])
+//! opens the peer's root (`/proc/<pid>/root`) as a directory descriptor and
+//! resolves the entry beneath it with
+//! `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so **every**
+//! intermediate symlink (an absolute one included) is resolved inside the
+//! peer's root exactly as the runtime resolves it, never restarted at the
+//! kubelet's root (Astra R6 P1). A lookup that fails for any reason
+//! (`PermissionDenied`, `Unsupported`, `ELOOP`, ...) fails closed.
 //! The `/proc` reads go through the injectable [`MountNamespaceProbe`] seam.
 
 use std::io;
@@ -96,8 +101,9 @@ pub trait MountNamespaceProbe: Send + Sync + core::fmt::Debug {
     fn mountinfo(&self, pid: Option<u32>) -> io::Result<String>;
 
     /// `(st_dev, st_ino)` of the absolute `path` as process `pid` resolves
-    /// it in its own mount namespace and root (`/proc/<pid>/root<path>`,
-    /// the last component not followed). The default cannot inspect
+    /// it in its own mount namespace and root (every component confined to
+    /// `/proc/<pid>/root`, the last one not followed:
+    /// [`stat_in_root_dir`]). The default cannot inspect
     /// another process (`Unsupported`), so [`verify_staged_entry`] refuses
     /// every staged entry through it.
     ///
@@ -131,12 +137,80 @@ impl MountNamespaceProbe for ProcMountNamespaceProbe {
     }
 
     fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
-        let rel = path
-            .strip_prefix("/")
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let m = std::fs::symlink_metadata(proc_path(Some(pid), "root").join(rel))?;
-        Ok((m.dev(), m.ino()))
+        stat_in_root_dir(&proc_path(Some(pid), "root"), path)
     }
+}
+
+/// `openat2` reports `EAGAIN` for a `RESOLVE_IN_ROOT` walk that raced with a
+/// rename or mount anywhere on the system; retrying is safe, giving up
+/// fails closed.
+#[cfg(target_os = "linux")]
+const MAX_OPENAT2_RETRIES: u32 = 64;
+
+/// `(st_dev, st_ino)` of the absolute `path` resolved with the directory
+/// `root` as the root of the walk — `lstat` semantics inside a `chroot` to
+/// `root`. `root` itself is opened as a directory descriptor (following it,
+/// so `/proc/<pid>/root` yields that process's root directory); `path` is
+/// then resolved beneath that descriptor with
+/// `openat2(O_PATH | O_NOFOLLOW, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`:
+/// `..` and every intermediate symlink, absolute ones included, stay inside
+/// `root` (an absolute target restarts at `root`, never at this process's
+/// root), magic links are refused and the last component is not followed.
+/// The identity is read with `fstat` from the resolved descriptor.
+///
+/// # Errors
+/// `InvalidInput` for a relative `path`; the `open` / `openat2` / `fstat`
+/// failure otherwise (`Unsupported` where `openat2(2)` is unavailable).
+pub fn stat_in_root_dir(root: &Path, path: &Path) -> io::Result<(u64, u64)> {
+    let rel = path
+        .strip_prefix("/")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    resolve_in_root(root, rel)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_in_root(root: &Path, rel: &Path) -> io::Result<(u64, u64)> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    let dir = rustix::fs::open(
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    // `openat2("")` is `ENOENT`: the root itself is `.`.
+    let rel = if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    };
+    let mut attempts = 0;
+    let fd = loop {
+        match rustix::fs::openat2(
+            &dir,
+            rel,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Err(rustix::io::Errno::AGAIN) if attempts < MAX_OPENAT2_RETRIES => attempts += 1,
+            Err(rustix::io::Errno::NOSYS) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "openat2(2) is unavailable (Linux >= 5.6 required)",
+                ));
+            }
+            other => break other?,
+        }
+    };
+    let st = rustix::fs::fstat(&fd)?;
+    Ok((st.st_dev, st.st_ino))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_in_root(_root: &Path, _rel: &Path) -> io::Result<(u64, u64)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "confined resolution in another process's root needs Linux openat2(2)",
+    ))
 }
 
 /// One `mountinfo` line (the fields this module needs).
@@ -571,6 +645,121 @@ mod tests {
         assert_eq!(gate(&Chrooted(Ok((7, 9)))), Ok(()));
         assert!(gate(&Chrooted(Err(io::ErrorKind::NotFound))).is_err());
         assert!(gate(&Chrooted(Ok((7, 10)))).is_err());
+    }
+
+    /// A scratch directory acting as a fake peer root (removed on drop).
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let base = std::fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+            let dir = base.join(format!("rkcri-vis-{tag}-{}", std::process::id()));
+            let _fresh = std::fs::remove_dir_all(&dir).is_err();
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _cleanup = std::fs::remove_dir_all(&self.0).is_err();
+        }
+    }
+
+    fn id_of(p: &Path) -> (u64, u64) {
+        let m = std::fs::symlink_metadata(p).expect("stat");
+        (m.dev(), m.ino())
+    }
+
+    /// Astra R6 P1: an absolute symlink in the peer's tree must resolve
+    /// inside the peer's root (as the chrooted runtime resolves it), never
+    /// restart at the kubelet's root and reach the pinned host inode.
+    #[test]
+    fn absolute_symlinks_in_the_peer_root_never_escape_to_the_host() {
+        use std::os::unix::fs::symlink;
+        let host = Scratch::new("host");
+        let peer = Scratch::new("peer");
+        // The kubelet's staged entry, by absolute host pathname.
+        let staged = host.0.join("staging").join("0");
+        std::fs::create_dir_all(&staged).expect("staged");
+        let pinned = id_of(&staged);
+
+        // Every component of the pathname, inside the peer's root, is an
+        // absolute symlink back to the same pathname: a walk restarting at
+        // the kubelet's root reaches the pinned host inode.
+        let top = staged.components().nth(1).expect("first component");
+        let escape = peer.0.join(top);
+        symlink(Path::new("/").join(top), &escape).expect("escape symlink");
+        // A second escape: the peer's `/escape` -> the host staging dir.
+        symlink(host.0.join("staging"), peer.0.join("escape")).expect("escape 2");
+
+        // The unconfined lookup (R6) follows them to the host inode.
+        let unconfined = peer.0.join(staged.strip_prefix("/").expect("absolute"));
+        assert_eq!(id_of(&unconfined), pinned);
+        assert_eq!(id_of(&peer.0.join("escape").join("0")), pinned);
+
+        // `RESOLVE_IN_ROOT`: `/<top>` -> `/<top>` loops inside the peer root
+        // (`ELOOP`), `/escape` names a pathname absent beneath it: never the
+        // pinned host inode, and the staging gate refuses both.
+        for (path, what) in [
+            (staged.clone(), "self-referencing absolute symlink"),
+            (PathBuf::from("/escape/0"), "absolute symlink to the host"),
+        ] {
+            let got = stat_in_root_dir(&peer.0, &path);
+            assert!(
+                got.as_ref().is_err() || got.as_ref().ok() != Some(&pinned),
+                "{what}: escaped to the host inode: {got:?}"
+            );
+            assert!(got.is_err(), "{what}: {got:?}");
+        }
+
+        // Confined resolution still follows symlinks *inside* the root: the
+        // peer's own copy of the pathname (another inode) is what it sees.
+        std::fs::remove_file(&escape).expect("drop escape");
+        let inside = peer.0.join(staged.strip_prefix("/").expect("abs"));
+        std::fs::create_dir_all(&inside).expect("peer copy");
+        let peer_copy = id_of(&inside);
+        assert_ne!(peer_copy, pinned);
+        assert_eq!(
+            stat_in_root_dir(&peer.0, &staged).expect("inside"),
+            peer_copy
+        );
+        symlink("/escape-target", peer.0.join("escape-abs")).expect("abs link");
+        std::fs::create_dir_all(peer.0.join("escape-target")).expect("target");
+        assert_eq!(
+            stat_in_root_dir(&peer.0, Path::new("/escape-abs")).expect("lstat"),
+            id_of(&peer.0.join("escape-abs")),
+            "the final component is not followed (lstat semantics)"
+        );
+        assert_eq!(
+            stat_in_root_dir(&peer.0, Path::new("/")).expect("root"),
+            id_of(&peer.0)
+        );
+        assert!(stat_in_root_dir(&peer.0, Path::new("relative")).is_err());
+
+        // The staging gate over a probe resolving in the fake peer root
+        // refuses the mismatched entry.
+        #[derive(Debug)]
+        struct InRoot(PathBuf);
+        impl MountNamespaceProbe for InRoot {
+            fn mount_ns(&self, _: Option<u32>) -> io::Result<MountNsId> {
+                Ok((4, 1))
+            }
+            fn mountinfo(&self, _: Option<u32>) -> io::Result<String> {
+                Ok(String::new())
+            }
+            fn stat_in_root(&self, _: u32, path: &Path) -> io::Result<(u64, u64)> {
+                stat_in_root_dir(&self.0, path)
+            }
+        }
+        let why = verify_staged_entry(&InRoot(peer.0.clone()), 42, &staged, pinned)
+            .expect_err("the peer resolves another inode");
+        assert!(why.contains("another inode"), "{why}");
+        // The kubelet's own root resolves the pinned inode.
+        assert_eq!(
+            verify_staged_entry(&InRoot(PathBuf::from("/")), 42, &staged, pinned),
+            Ok(())
+        );
     }
 
     #[test]

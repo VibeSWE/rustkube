@@ -76,6 +76,16 @@ Options:
   -V, --version                Show version
 ";
 
+/// Extra usage of a `--features cri` build ([`RuntimeMode::Cri`]).
+#[cfg(feature = "cri")]
+pub const CRI_USAGE: &str = "\
+CRI runtime (opt-in `cri` build):
+  --cri-endpoint <PATH>        Run pods on the CRI v1 runtime (containerd, CRI-O) serving the
+                               Unix socket PATH instead of rustkube-rt
+  --cri-staging-root <PATH>    Kubelet-owned dir where non-private volumes are staged for the
+                               CRI runtime (default: /run/rustkube/cri-staging)
+";
+
 struct ParseState {
     cfg: ServerConfig,
     single_node: bool,
@@ -83,6 +93,12 @@ struct ParseState {
     runtime_socket: PathBuf,
     cni_bin_dirs: Vec<PathBuf>,
     kubelet_cert_ttl: Option<std::time::Duration>,
+    /// `--runtime-socket` was given explicitly.
+    runtime_socket_set: bool,
+    /// `--cri-endpoint` ([`RuntimeMode::Cri`]).
+    cri_endpoint: Option<PathBuf>,
+    /// `--cri-staging-root`.
+    cri_staging_root: Option<PathBuf>,
 }
 
 fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
@@ -124,7 +140,12 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--cluster-domain" => state.cfg.cluster_domain = value,
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
-        "--runtime-socket" => state.runtime_socket = PathBuf::from(value),
+        "--runtime-socket" => {
+            state.runtime_socket = PathBuf::from(value);
+            state.runtime_socket_set = true;
+        }
+        "--cri-endpoint" => state.cri_endpoint = Some(PathBuf::from(value)),
+        "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
         "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
         "--rt-cgroup-parent" => managed(state).cgroup_parent = PathBuf::from(value),
         "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
@@ -222,6 +243,9 @@ where
         runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
         cni_bin_dirs: Vec::new(),
         kubelet_cert_ttl: None,
+        runtime_socket_set: false,
+        cri_endpoint: None,
+        cri_staging_root: None,
     };
     let mut spawn_runtime = false;
     let mut no_metrics = false;
@@ -312,15 +336,48 @@ where
         };
         join.kubelet_cert_ttl = ttl;
     }
-    state.cfg.runtime = if state.fake_runtime {
-        RuntimeMode::Fake
-    } else {
-        RuntimeMode::Rt {
-            socket: state.runtime_socket,
-        }
-    };
+    state.cfg.runtime = runtime_mode(&mut state)?;
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
+}
+
+/// The kubelet runtime selected by `--fake-runtime` / `--cri-endpoint` /
+/// `--runtime-socket` (mutually exclusive).
+fn runtime_mode(state: &mut ParseState) -> Result<RuntimeMode, ServerError> {
+    let cri = state.cri_endpoint.take();
+    let staging = state.cri_staging_root.take();
+    if cri.is_none() && staging.is_some() {
+        return Err(err_config("--cri-staging-root requires --cri-endpoint"));
+    }
+    let Some(socket) = cri else {
+        return Ok(if state.fake_runtime {
+            RuntimeMode::Fake
+        } else {
+            RuntimeMode::Rt {
+                socket: core::mem::take(&mut state.runtime_socket),
+            }
+        });
+    };
+    if state.fake_runtime || state.runtime_socket_set {
+        return Err(err_config(
+            "--cri-endpoint cannot be combined with --fake-runtime or --runtime-socket",
+        ));
+    }
+    #[cfg(feature = "cri")]
+    {
+        Ok(RuntimeMode::Cri {
+            socket,
+            staging_root: staging
+                .unwrap_or_else(|| PathBuf::from(crate::config::DEFAULT_CRI_STAGING_ROOT)),
+        })
+    }
+    #[cfg(not(feature = "cri"))]
+    {
+        let _unused = (socket, staging);
+        Err(err_config(
+            "--cri-endpoint needs a rustkube-server-single built with the opt-in `cri` feature (`cargo build --features cri`)",
+        ))
+    }
 }
 
 /// Upper bound of a `--bootstrap-token-file`.
@@ -694,5 +751,81 @@ mod tests {
         assert!(bare_cfg.anonymous_auth);
 
         assert!(parse(&["--anonymous-auth=maybe"]).is_err());
+    }
+
+    /// `--cri-endpoint` selects [`RuntimeMode::Cri`] only in a `cri` build;
+    /// a default build refuses it (never silently runs `rustkube-rt`).
+    #[test]
+    fn cri_endpoint_selects_the_opt_in_cri_runtime() {
+        let parse = |extra: &[&str]| {
+            parse_args(
+                ["server", "--single-node", "--ephemeral"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let conflicts: [&[&str]; 3] = [
+            &[
+                "--cri-endpoint",
+                "/run/containerd/containerd.sock",
+                "--fake-runtime",
+            ],
+            &[
+                "--cri-endpoint",
+                "/run/containerd/containerd.sock",
+                "--runtime-socket",
+                "/run/rt.sock",
+            ],
+            &["--cri-staging-root", "/run/stage"],
+        ];
+        for args in conflicts {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        let res = parse(&["--cri-endpoint", "/run/containerd/containerd.sock"]);
+        #[cfg(not(feature = "cri"))]
+        assert!(
+            res.as_ref()
+                .is_err_and(|e| e.to_string().contains("opt-in `cri` feature")),
+            "{res:?}"
+        );
+        #[cfg(feature = "cri")]
+        {
+            let cfg = match res {
+                Ok(Command::RunSingleNode(cfg)) => cfg,
+                other => panic!("expected RunSingleNode: {other:?}"),
+            };
+            assert_eq!(
+                cfg.runtime,
+                RuntimeMode::Cri {
+                    socket: PathBuf::from("/run/containerd/containerd.sock"),
+                    staging_root: PathBuf::from(crate::config::DEFAULT_CRI_STAGING_ROOT),
+                }
+            );
+            let Ok(Command::RunSingleNode(cfg)) = parse(&[
+                "--cri-endpoint=/run/containerd/containerd.sock",
+                "--cri-staging-root=/run/rk-stage",
+            ]) else {
+                panic!("expected RunSingleNode");
+            };
+            assert!(matches!(
+                &cfg.runtime,
+                RuntimeMode::Cri { staging_root, .. } if staging_root == std::path::Path::new("/run/rk-stage")
+            ));
+            // Lexically invalid sockets / relative staging roots and
+            // `--spawn-runtime` are refused up front.
+            for bad in [
+                &["--cri-endpoint", "run/containerd.sock"][..],
+                &["--cri-endpoint", "/run/../containerd.sock"],
+                &[
+                    "--cri-endpoint",
+                    "/run/c.sock",
+                    "--cri-staging-root",
+                    "stage",
+                ],
+                &["--cri-endpoint", "/run/c.sock", "--spawn-runtime"],
+            ] {
+                assert!(parse(bad).is_err(), "{bad:?}");
+            }
+        }
     }
 }

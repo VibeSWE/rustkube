@@ -2417,6 +2417,7 @@ dependencies = [
  "hyper-util",
  "prost 0.13.5",
  "rk-kubelet",
+ "rustix 1.1.6",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -2479,6 +2480,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "prost 0.13.5",
  "ring",
  "rk-admission",
  "rk-api-certificates",
@@ -2508,6 +2510,7 @@ dependencies = [
  "rk-wal",
  "rk-wire",
  "rustix 1.1.6",
+ "rustkube-cri-client",
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustls",
@@ -2517,6 +2520,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tower-service",
  "zeroize",
 ]
 

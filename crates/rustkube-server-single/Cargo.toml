@@ -19,6 +19,14 @@ path = "src/lib.rs"
 name = "rustkube-server-single"
 path = "src/main.rs"
 
+# Opt-in only (`cargo xtask dep-lint` rule 6): `cri` links the Tier-3
+# `rustkube-cri-client` backend (and with it `tonic` / `prost`) for
+# `--cri-endpoint <socket>` (`RuntimeMode::Cri`). Never a default feature:
+# the default `rustkube-server-single` build does not contain it.
+[features]
+default = []
+cri = ["dep:rustkube-cri-client"]
+
 [dependencies]
 bytes.workspace = true
 http = "1"
@@ -53,6 +61,7 @@ rk-volume-manager.workspace = true
 rk-wal.workspace = true
 rk-wire.workspace = true
 ring = "0.17"
+rustkube-cri-client = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -68,9 +77,16 @@ rustix = { workspace = true, features = ["event", "fs"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
+# The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
+# on a real Unix socket; dev-only, never in a shipped closure.
+prost = "0.13"
 rk-client-remote.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 tempfile = "3.27"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+tonic = { version = "0.12", default-features = false, features = ["channel", "prost", "server"] }
+tower-service = "0.3"
 
 [lints]
 workspace = true

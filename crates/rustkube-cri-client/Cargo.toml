@@ -16,6 +16,8 @@ http = "1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 prost = "0.13"
 rk-kubelet.workspace = true
+# `openat2(RESOLVE_IN_ROOT)` for the staged-entry check in the runtime's root.
+rustix.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tonic = { version = "0.12", default-features = false, features = ["channel", "prost"] }
 tower-service = "0.3"

@@ -87,6 +87,22 @@ impl KubeletEnv for FakeKubeletEnv {
     type Network = FakeNetwork;
 }
 
+/// Opt-in CRI kubelet environment (`--features cri`, [`RuntimeMode::Cri`]):
+/// `rustkube-cri-client`'s `CriPodRuntime` + `rustkube-oci` + `HostVolumeManager`
+/// + the runtime-owned pod network.
+#[cfg(feature = "cri")]
+#[derive(Debug)]
+pub struct CriKubeletEnv;
+
+#[cfg(feature = "cri")]
+impl KubeletEnv for CriKubeletEnv {
+    type Client = SingleNodeLoopback;
+    type Runtime = rustkube_cri_client::CriPodRuntime;
+    type Images = OciImageService;
+    type Volumes = HostVolumeManager;
+    type Network = crate::cri::CriRuntimeNetwork;
+}
+
 /// Optional handles to the in-memory fake kubelet backends (populated when
 /// `RuntimeMode::Fake` is used, allowing tests to inspect runtime/network state).
 #[derive(Clone, Debug)]
@@ -104,6 +120,8 @@ pub struct FakeKubeletHandles {
 enum KubeletInstance {
     Rt(Kubelet<RtKubeletEnv>),
     Fake(Kubelet<FakeKubeletEnv>, FakeKubeletHandles),
+    #[cfg(feature = "cri")]
+    Cri(Kubelet<CriKubeletEnv>),
 }
 
 impl KubeletInstance {
@@ -115,6 +133,10 @@ impl KubeletInstance {
             Self::Fake(k, _) => Box::pin(k.start())
                 .await
                 .map_err(|e| err_kubelet(format!("start fake kubelet: {e}"))),
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => Box::pin(k.start())
+                .await
+                .map_err(|e| err_kubelet(format!("start cri kubelet: {e}"))),
         }
     }
 
@@ -122,6 +144,8 @@ impl KubeletInstance {
         match self {
             Self::Rt(k) => k.shutdown().await,
             Self::Fake(k, _) => k.shutdown().await,
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => k.shutdown().await,
         }
     }
 
@@ -137,15 +161,18 @@ impl KubeletInstance {
         let res = match self {
             Self::Rt(k) => k.teardown_all_pods_for_shutdown().await,
             Self::Fake(k, _) => k.teardown_all_pods_for_shutdown().await,
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => k.teardown_all_pods_for_shutdown().await,
         };
         res.map(|_n| ())
             .map_err(|e| err_kubelet(format!("tear down pods of the owned runtime: {e}")))
     }
 
     fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
-        match self {
-            Self::Rt(_) => None,
-            Self::Fake(_, h) => Some(h),
+        if let Self::Fake(_, h) = self {
+            Some(h)
+        } else {
+            None
         }
     }
 
@@ -163,6 +190,14 @@ impl KubeletInstance {
                     && k.last_published_ready()
             }
             Self::Fake(k, _) => {
+                let h = k.health().snapshot();
+                h.runtime_ready
+                    && h.network_ready
+                    && k.stats().node_status_updates > 0
+                    && k.last_published_ready()
+            }
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => {
                 let h = k.health().snapshot();
                 h.runtime_ready
                     && h.network_ready
@@ -1592,6 +1627,37 @@ fn build_kubelet(
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
             Ok(KubeletInstance::Rt(kubelet))
+        }
+        #[cfg(feature = "cri")]
+        RuntimeMode::Cri {
+            socket,
+            staging_root,
+        } => {
+            // Opt-in CRI backend: every pod's non-private volumes pass the
+            // `CriPodRuntime` staging gate (runtime-view inode proof) before
+            // `CreateContainer`.
+            let runtime = Arc::new(crate::cri::connect_runtime(socket, staging_root, &kcfg)?);
+            let registry = RegistryConfig {
+                insecure_registries: config.insecure_registries.clone(),
+                ..RegistryConfig::default()
+            };
+            let images = Arc::new(
+                OciImageService::new(config.data_dir.join("images"), registry)
+                    .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
+            );
+            let volumes = Arc::new(build_rt_volume_manager(config));
+            let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
+            let deps = Deps::<CriKubeletEnv> {
+                client: Arc::new(loopback),
+                runtime,
+                images,
+                volumes,
+                network,
+                clock,
+            };
+            let kubelet = Kubelet::new(deps, kcfg)
+                .map_err(|e| err_kubelet(format!("init cri kubelet: {e}")))?;
+            Ok(KubeletInstance::Cri(kubelet))
         }
     }
 }
