@@ -20,13 +20,12 @@ use bytes::{Bytes, BytesMut};
 use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use http::{Method, Response, StatusCode, Version};
 use rk_stream::Role;
-use rk_stream::channel::CLOSE_CHANNEL;
 use rk_stream::spdy::portforward::{
     PROTOCOL_V1 as SPDY_PF_PROTOCOL, PortForwardPairer, PortForwardStreams,
 };
 use rk_stream::spdy::session::{Session, SessionConfig};
 use rk_stream::ws::channel::{PortForwardCodec, PortForwardMsg};
-use rk_stream::ws::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode};
+use rk_stream::ws::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec};
 use rk_stream::ws::handshake::{PortForwardProtocol, SEC_WEBSOCKET_PROTOCOL};
 use rk_stream::ws::tunnel::WsTunnel;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,7 +33,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::backend::{BoxFuture, PodRef, StreamingBackend};
+use crate::backend::{BoxFuture, PodRef, PortForwardTarget, StreamingBackend};
 use crate::body::ResBody;
 use crate::error::BackendError;
 use crate::exec::{
@@ -44,7 +43,10 @@ use crate::route::{self, Query};
 
 const HEADER_STREAM_PROTOCOL: &str = "x-stream-protocol-version";
 const HEADER_WS_ACCEPT: &str = "sec-websocket-accept";
-const WS_PF_V5: &str = "v5.channel.k8s.io";
+const WS_PF_V4_BASE64: &str = "v4.base64.channel.k8s.io";
+const SPDY_TUNNEL_PREFIX: &str = "SPDY/3.1+";
+const K8S_SUFFIX: &str = ".k8s.io";
+const ACCEPTED_SPDY_PF: &[&str] = &[SPDY_PF_PROTOCOL];
 
 const MAX_PENDING_PAIRS: usize = 64;
 const MAX_ACTIVE_FORWARDS: usize = 128;
@@ -69,12 +71,45 @@ pub const SESSION_IN_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The returned [`OwnedFd`] is a connected TCP socket (e.g. received from the runtime
 /// helper over `SCM_RIGHTS` via [`crate::scm::ScmBackend`]).
 pub trait NetnsDialer: Send + Sync + 'static {
+    /// Validate and pin `pod`'s identity before upgrading a `/portForward` session
+    /// (upstream `pkg/kubelet/server/server.go:1251-1265`). Defaults to accepting `pod`
+    /// unchanged for direct test dialers.
+    fn resolve_pod<'a>(&'a self, pod: &'a PodRef) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        let pod = pod.clone();
+        Box::pin(async move { Ok(pod) })
+    }
+
+    /// Validate and pin both the Pod UID and the active sandbox identity (`PodSandboxId`,
+    /// upstream `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355`) before upgrading a
+    /// `/portForward` session.
+    fn resolve_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        Box::pin(async move {
+            let pod = self.resolve_pod(pod).await?;
+            Ok(PortForwardTarget {
+                pod,
+                sandbox_id: None,
+            })
+        })
+    }
+
     /// Dial `127.0.0.1:port` inside `pod`'s network namespace.
     fn dial<'a>(
         &'a self,
         pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>>;
+
+    /// Dial `127.0.0.1:port` inside the exact sandbox pinned by `target`.
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        self.dial(&target.pod, port)
+    }
 }
 
 /// [`NetnsDialer`] backed by any [`StreamingBackend`].
@@ -98,12 +133,31 @@ impl BackendDialer {
 }
 
 impl NetnsDialer for BackendDialer {
+    fn resolve_pod<'a>(&'a self, pod: &'a PodRef) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        self.backend.resolve_port_forward_pod(pod)
+    }
+
+    fn resolve_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        self.backend.resolve_port_forward_target(pod)
+    }
+
     fn dial<'a>(
         &'a self,
         pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
         self.backend.dial(pod, port)
+    }
+
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        self.backend.dial_target(target, port)
     }
 }
 
@@ -166,35 +220,31 @@ impl NetnsDialer for NetnsPathDialer {
 /// Negotiated transport for a `/portForward` upgrade request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortForwardUpgrade {
-    /// WebSocket `v4.channel.k8s.io` or `v5.channel.k8s.io` (requires `?port=`).
+    /// WebSocket channel framing (`""`, `v4.channel.k8s.io`, or
+    /// `v4.base64.channel.k8s.io`, upstream CRI
+    /// `pkg/streaming/portforward/websocket.go:100`); requires `?port=`.
     WsChannel {
-        /// `true` for `v5.channel.k8s.io`, `false` for `v4.channel.k8s.io`.
-        v5: bool,
+        /// `true` for `v4.base64.channel.k8s.io` (base64 text frames).
+        base64: bool,
+        /// Whether to echo `Sec-WebSocket-Protocol` (`false` for empty offer).
+        echo_protocol: bool,
         /// `Sec-WebSocket-Accept` response header value.
         accept: String,
         /// Requested target ports from `?port=`.
         ports: Vec<u16>,
     },
-    /// WebSocket `SPDY/3.1+portforward.k8s.io` (SPDY session tunneled over binary WS).
+    /// WebSocket `SPDY/3.1+portforward.k8s.io` (SPDY session tunneled over binary WS;
+    /// each SPDY stream carries its own target port).
     WsSpdyTunnel {
         /// `Sec-WebSocket-Accept` response header value.
         accept: String,
-        /// Optional `?port=` allowlist ([`spdy_allowed_ports`]; empty: any port).
-        ports: Vec<u16>,
     },
-    /// Raw SPDY/3.1 (`X-Stream-Protocol-Version: portforward.k8s.io`).
-    Spdy {
-        /// Optional `?port=` allowlist ([`spdy_allowed_ports`]; empty: any port).
-        ports: Vec<u16>,
-    },
+    /// Raw SPDY/3.1 (`X-Stream-Protocol-Version: portforward.k8s.io`; each SPDY
+    /// stream carries its own target port, upstream CRI `httpstream.go:246`).
+    Spdy,
 }
 
-/// The optional `?port=` allowlist of a SPDY (or SPDY-over-WebSocket) port-forward
-/// session: SPDY clients name each forwarded port in its stream headers, so `?port=` is
-/// optional there — but when the request carries it (the API server always forwards the
-/// admitted `PodPortForwardOptions.ports`), a stream for any other port is refused with an
-/// error-stream message and never dialed (defense in depth behind the API server's own
-/// enforcement). Empty: no restriction.
+/// Optional `?port=` query parser retained for compatibility.
 ///
 /// # Errors
 /// A present but malformed / zero / oversized `?port=` list.
@@ -205,12 +255,16 @@ pub fn spdy_allowed_ports(query: &Query) -> Result<Vec<u16>, UpgradeError> {
     route::ports(query).map_err(|e| UpgradeError::bad_request(e.to_string()))
 }
 
-/// Negotiate a `/portForward` HTTP upgrade request.
+/// Negotiate a `/portForward` HTTP upgrade request matching upstream
+/// `pkg/kubelet/server/server.go:1236-1273`, CRI `portforward/websocket.go:100`,
+/// and `k8s.io/streaming/pkg/httpstream/httpstream.go:167-200`.
 ///
 /// # Errors
-/// [`UpgradeError`] (`405` if WebSocket upgrade is attempted with non-`GET`, `400` for
-/// non-HTTP/1.1, missing/empty `Host`, missing/unsupported headers, invalid
-/// `Sec-WebSocket-Key`, or invalid/too many `?port=` values).
+/// [`UpgradeError`] (`405` if WebSocket upgrade is attempted with non-`GET`,
+/// `403` with `X-Accepted-Stream-Protocol-Versions: portforward.k8s.io` for a
+/// disjoint SPDY protocol offer, `400` for non-HTTP/1.1, missing/empty `Host`,
+/// missing/unsupported headers, invalid `Sec-WebSocket-Key`, or invalid/missing
+/// `?port=` on channel WebSockets).
 pub fn negotiate_upgrade(
     version: Version,
     method: &Method,
@@ -232,62 +286,97 @@ pub fn negotiate_upgrade(
     if upgrade.eq_ignore_ascii_case("websocket") {
         let accept = validate_ws_handshake(version, method, headers)?;
 
-        // Select the first client-offered subprotocol we support (client preference order).
-        let offered = headers
+        let offered: Vec<&str> = headers
             .get_all(SEC_WEBSOCKET_PROTOCOL)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
-            .map(str::trim);
-        for proto in offered {
-            if proto == PortForwardProtocol::SpdyTunnel.name() {
-                return Ok(PortForwardUpgrade::WsSpdyTunnel {
-                    accept,
-                    ports: spdy_allowed_ports(query)?,
-                });
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        // Upstream `server.go:1236-1241`: tunneling protocol (`SPDY/3.1+*.k8s.io`)
+        // is negotiated via `TunnelingHandler` -> SPDY `Handshake` (disjoint
+        // tunneling protocols produce 403 + `X-Accepted-Stream-Protocol-Versions`).
+        let tunnel_protos: Vec<&str> = offered
+            .iter()
+            .copied()
+            .filter(|p| p.starts_with(SPDY_TUNNEL_PREFIX) && p.ends_with(K8S_SUFFIX))
+            .filter_map(|p| p.strip_prefix(SPDY_TUNNEL_PREFIX))
+            .collect();
+        if !tunnel_protos.is_empty() {
+            if tunnel_protos.contains(&SPDY_PF_PROTOCOL) {
+                return Ok(PortForwardUpgrade::WsSpdyTunnel { accept });
             }
-            if proto == WS_PF_V5 {
-                let ports =
-                    route::ports(query).map_err(|e| UpgradeError::bad_request(e.to_string()))?;
-                if ports.len() > MAX_WS_V5_PORTS {
-                    return Err(UpgradeError::bad_request(format!(
-                        "v5.channel.k8s.io supports at most {MAX_WS_V5_PORTS} ports"
-                    )));
-                }
-                return Ok(PortForwardUpgrade::WsChannel {
-                    v5: true,
-                    accept,
-                    ports,
-                });
-            }
-            if proto == PortForwardProtocol::V4Channel.name() {
-                let ports =
-                    route::ports(query).map_err(|e| UpgradeError::bad_request(e.to_string()))?;
-                return Ok(PortForwardUpgrade::WsChannel {
-                    v5: false,
-                    accept,
-                    ports,
-                });
-            }
+            return Err(UpgradeError::forbidden_protocols(
+                ACCEPTED_SPDY_PF,
+                format!(
+                    "unable to upgrade: unable to negotiate protocol: client supports {tunnel_protos:?}, server accepts {ACCEPTED_SPDY_PF:?}"
+                ),
+            ));
         }
-        Err(UpgradeError::bad_request(
-            "unsupported Sec-WebSocket-Protocol for portForward",
-        ))
+
+        // Upstream CRI `portforward/websocket.go:100` accepts `""`,
+        // `v4.channel.k8s.io`, and `v4.base64.channel.k8s.io` (NOT v5).
+        let (base64, echo_protocol) = if offered.is_empty() {
+            (false, false)
+        } else {
+            offered
+                .iter()
+                .find_map(|&proto| {
+                    if proto == PortForwardProtocol::V4Channel.name() {
+                        Some((false, true))
+                    } else if proto == WS_PF_V4_BASE64 {
+                        Some((true, true))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    UpgradeError::bad_request(
+                        "requested protocol(s) are not supported for portForward",
+                    )
+                })?
+        };
+        let ports = route::ports(query).map_err(|e| UpgradeError::bad_request(e.to_string()))?;
+        Ok(PortForwardUpgrade::WsChannel {
+            base64,
+            echo_protocol,
+            accept,
+            ports,
+        })
     } else if upgrade.eq_ignore_ascii_case("spdy/3.1") {
-        let ok = headers
+        // Upstream `k8s.io/streaming/pkg/httpstream/httpstream.go:171-197`:
+        // missing/empty `X-Stream-Protocol-Version` is 400; a disjoint non-empty
+        // offer is 403 with `X-Accepted-Stream-Protocol-Versions: portforward.k8s.io`.
+        let mut raw_values = headers.get_all(HEADER_STREAM_PROTOCOL).iter();
+        if raw_values.next().is_none() {
+            return Err(UpgradeError::bad_request(
+                "unable to upgrade: header X-Stream-Protocol-Version does not exist",
+            ));
+        }
+        let client_protocols: Vec<&str> = headers
             .get_all(HEADER_STREAM_PROTOCOL)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
-            .any(|p| p.trim() == SPDY_PF_PROTOCOL);
-        if !ok {
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if client_protocols.is_empty() {
             return Err(UpgradeError::bad_request(
-                "unsupported X-Stream-Protocol-Version (expected portforward.k8s.io)",
+                "unable to upgrade: header X-Stream-Protocol-Version has no valid protocols",
             ));
         }
-        Ok(PortForwardUpgrade::Spdy {
-            ports: spdy_allowed_ports(query)?,
-        })
+        if !client_protocols.contains(&SPDY_PF_PROTOCOL) {
+            return Err(UpgradeError::forbidden_protocols(
+                ACCEPTED_SPDY_PF,
+                format!(
+                    "unable to upgrade: unable to negotiate protocol: client supports {client_protocols:?}, server accepts {ACCEPTED_SPDY_PF:?}"
+                ),
+            ));
+        }
+        Ok(PortForwardUpgrade::Spdy)
     } else {
         Err(UpgradeError::bad_request(format!(
             "unsupported Upgrade protocol {upgrade:?}"
@@ -302,22 +391,29 @@ pub(crate) fn upgrade_response(upgrade: &PortForwardUpgrade) -> Response<ResBody
     let headers = resp.headers_mut();
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     match upgrade {
-        PortForwardUpgrade::WsChannel { v5, accept, .. } => {
+        PortForwardUpgrade::WsChannel {
+            base64,
+            echo_protocol,
+            accept,
+            ..
+        } => {
             headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
             if let Ok(v) = HeaderValue::from_str(accept) {
                 headers.insert(HeaderName::from_static(HEADER_WS_ACCEPT), v);
             }
-            let proto = if *v5 {
-                WS_PF_V5
-            } else {
-                PortForwardProtocol::V4Channel.name()
-            };
-            headers.insert(
-                HeaderName::from_static("sec-websocket-protocol"),
-                HeaderValue::from_static(proto),
-            );
+            if *echo_protocol {
+                let proto = if *base64 {
+                    WS_PF_V4_BASE64
+                } else {
+                    PortForwardProtocol::V4Channel.name()
+                };
+                headers.insert(
+                    HeaderName::from_static("sec-websocket-protocol"),
+                    HeaderValue::from_static(proto),
+                );
+            }
         }
-        PortForwardUpgrade::WsSpdyTunnel { accept, .. } => {
+        PortForwardUpgrade::WsSpdyTunnel { accept } => {
             headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
             if let Ok(v) = HeaderValue::from_str(accept) {
                 headers.insert(HeaderName::from_static(HEADER_WS_ACCEPT), v);
@@ -327,7 +423,7 @@ pub(crate) fn upgrade_response(upgrade: &PortForwardUpgrade) -> Response<ResBody
                 HeaderValue::from_static(PortForwardProtocol::SpdyTunnel.name()),
             );
         }
-        PortForwardUpgrade::Spdy { .. } => {
+        PortForwardUpgrade::Spdy => {
             headers.insert(UPGRADE, HeaderValue::from_static("SPDY/3.1"));
             headers.insert(
                 HeaderName::from_static(HEADER_STREAM_PROTOCOL),
@@ -371,17 +467,52 @@ pub async fn serve_upgraded_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let target = PortForwardTarget {
+        pod,
+        sandbox_id: None,
+    };
+    serve_upgraded_target_with_shutdown(io, upgrade, target, dialer, max_ws_message, shutdown).await
+}
+
+/// Dispatch an already-upgraded port-forward transport pinned to `target`
+/// (Pod UID + `PodSandboxId`, upstream `kuberuntime_sandbox.go:355`).
+///
+/// # Errors
+/// Transport or protocol errors.
+pub async fn serve_upgraded_target_with_shutdown<T>(
+    io: T,
+    upgrade: PortForwardUpgrade,
+    target: PortForwardTarget,
+    dialer: Arc<dyn NetnsDialer>,
+    max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match upgrade {
-        PortForwardUpgrade::Spdy { ports } => {
-            serve_spdy_allowing(io, pod, dialer, ports, shutdown).await
+        PortForwardUpgrade::Spdy => {
+            serve_spdy_target_allowing(io, target, dialer, Vec::new(), shutdown).await
         }
-        PortForwardUpgrade::WsSpdyTunnel { ports, .. } => {
+        PortForwardUpgrade::WsSpdyTunnel { .. } => {
             let tunnel = WsTunnel::new(io, Role::Server, max_ws_message);
-            serve_spdy_allowing(tunnel, pod, dialer, ports, shutdown).await
+            serve_spdy_target_allowing(tunnel, target, dialer, Vec::new(), shutdown).await
         }
-        PortForwardUpgrade::WsChannel { v5, ports, .. } => {
-            serve_ws_channel_with_shutdown(io, pod, ports, v5, dialer, max_ws_message, shutdown)
-                .await
+        PortForwardUpgrade::WsChannel { base64, ports, .. } => {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            serve_ws_channel_dyn(
+                &mut rd,
+                &mut wr,
+                target,
+                ports,
+                base64,
+                dialer,
+                max_ws_message,
+                shutdown,
+                PORT_IN_MAX_BYTES,
+                SESSION_IN_MAX_BYTES,
+            )
+            .await
         }
     }
 }
@@ -419,15 +550,30 @@ where
     serve_spdy_allowing(io, pod, dialer, Vec::new(), shutdown).await
 }
 
-/// [`serve_spdy_with_shutdown`] restricted to the `allowed` ports (empty: any port; see
-/// [`spdy_allowed_ports`]): a stream pair for any other port gets an error-stream message
-/// and is never dialed.
+/// [`serve_spdy_with_shutdown`] restricted to the `allowed` ports (empty: any port).
 ///
 /// # Errors
 /// SPDY session errors.
 pub async fn serve_spdy_allowing<T>(
     io: T,
     pod: PodRef,
+    dialer: Arc<dyn NetnsDialer>,
+    allowed: Vec<u16>,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let target = PortForwardTarget {
+        pod,
+        sandbox_id: None,
+    };
+    serve_spdy_target_allowing(io, target, dialer, allowed, shutdown).await
+}
+
+async fn serve_spdy_target_allowing<T>(
+    io: T,
+    target: PortForwardTarget,
     dialer: Arc<dyn NetnsDialer>,
     allowed: Vec<u16>,
     mut shutdown: watch::Receiver<bool>,
@@ -441,7 +587,12 @@ where
     let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
     let mut conn_fut = Box::pin(conn);
     let session_work = session.clone();
-    let mut work_fut = Box::pin(drive_spdy_portforward(session_work, pod, dialer, allowed));
+    let mut work_fut = Box::pin(drive_spdy_portforward(
+        session_work,
+        target,
+        dialer,
+        allowed,
+    ));
     tokio::select! {
         biased;
         _ = shutdown.changed() => {
@@ -449,7 +600,6 @@ where
             Ok(())
         }
         conn_res = &mut conn_fut => {
-            // Peer disconnected: dropping `work_fut` aborts all forwarding tasks immediately.
             conn_res
         }
         () = &mut work_fut => {
@@ -464,7 +614,7 @@ where
 
 async fn drive_spdy_portforward(
     session: Session,
-    pod: PodRef,
+    target: PortForwardTarget,
     dialer: Arc<dyn NetnsDialer>,
     allowed: Vec<u16>,
 ) {
@@ -473,7 +623,6 @@ async fn drive_spdy_portforward(
     let mut tasks = JoinSet::new();
 
     while let Some(stream) = session.accept().await {
-        // Reap completed forwarding tasks opportunistically.
         while tasks.try_join_next().is_some() {}
         if let Ok(Some(pair)) = pairer.push(stream) {
             if !allowed.is_empty() && !allowed.contains(&pair.port) {
@@ -497,25 +646,32 @@ async fn drive_spdy_portforward(
                 continue;
             };
             let d = Arc::clone(&dialer);
-            let p = pod.clone();
+            let t = target.clone();
             tasks.spawn(async move {
                 let _permit = permit;
-                forward_spdy_pair(d, p, pair).await;
+                forward_spdy_pair(d, t, pair).await;
             });
         }
     }
 
-    // Session ended (client closed or reset); abort any lingering idle forwarding tasks.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     session.close();
 }
 
-async fn forward_spdy_pair(dialer: Arc<dyn NetnsDialer>, pod: PodRef, pair: PortForwardStreams) {
+async fn forward_spdy_pair(
+    dialer: Arc<dyn NetnsDialer>,
+    target: PortForwardTarget,
+    pair: PortForwardStreams,
+) {
     let PortForwardStreams {
         port, data, error, ..
     } = pair;
-    let tcp = match dialer.dial(&pod, port).await.and_then(fd_to_tcp_stream) {
+    let tcp = match dialer
+        .dial_target(&target, port)
+        .await
+        .and_then(fd_to_tcp_stream)
+    {
         Ok(s) => s,
         Err(e) => {
             let msg = format!(
@@ -769,13 +925,11 @@ struct PortSlot {
 
 enum PortIn {
     Data(QueuedBytes),
-    Close,
 }
 
 enum WsOut {
     Data(usize, Bytes),
     Error(usize, Bytes),
-    PortEof(usize),
     PortDone,
     Pong(Bytes),
     Close(Option<(u16, Bytes)>),
@@ -788,7 +942,7 @@ enum ReadOutcome {
     TransportEnded(rk_stream::Result<()>),
 }
 
-/// Serve WebSocket `v4.channel.k8s.io` / `v5.channel.k8s.io` port-forward.
+/// Serve WebSocket `""` / `v4.channel.k8s.io` / `v4.base64.channel.k8s.io` port-forward.
 ///
 /// # Errors
 /// WebSocket framing or transport errors.
@@ -796,7 +950,7 @@ pub async fn serve_ws_channel<T>(
     io: T,
     pod: PodRef,
     ports: Vec<u16>,
-    v5: bool,
+    base64: bool,
     dialer: Arc<dyn NetnsDialer>,
     max_ws_message: usize,
 ) -> rk_stream::Result<()>
@@ -804,10 +958,10 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (_tx, rx) = watch::channel(false);
-    serve_ws_channel_with_shutdown(io, pod, ports, v5, dialer, max_ws_message, rx).await
+    serve_ws_channel_with_shutdown(io, pod, ports, base64, dialer, max_ws_message, rx).await
 }
 
-/// Serve WebSocket `v4`/`v5` port-forward with shutdown propagation and immediate
+/// Serve WebSocket v4 port-forward with shutdown propagation and immediate
 /// disconnect cleanup.
 ///
 /// # Errors
@@ -816,7 +970,7 @@ pub async fn serve_ws_channel_with_shutdown<T>(
     io: T,
     pod: PodRef,
     ports: Vec<u16>,
-    v5: bool,
+    base64: bool,
     dialer: Arc<dyn NetnsDialer>,
     max_ws_message: usize,
     shutdown: watch::Receiver<bool>,
@@ -824,13 +978,17 @@ pub async fn serve_ws_channel_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let target = PortForwardTarget {
+        pod,
+        sandbox_id: None,
+    };
     let (mut rd, mut wr) = tokio::io::split(io);
     serve_ws_channel_dyn(
         &mut rd,
         &mut wr,
-        pod,
+        target,
         ports,
-        v5,
+        base64,
         dialer,
         max_ws_message,
         shutdown,
@@ -844,9 +1002,9 @@ where
 async fn serve_ws_channel_dyn(
     rd: &mut (dyn AsyncRead + Unpin + Send),
     wr: &mut (dyn AsyncWrite + Unpin + Send),
-    pod: PodRef,
+    target: PortForwardTarget,
     ports: Vec<u16>,
-    v5: bool,
+    base64: bool,
     dialer: Arc<dyn NetnsDialer>,
     max_ws_message: usize,
     mut shutdown: watch::Receiver<bool>,
@@ -856,11 +1014,6 @@ async fn serve_ws_channel_dyn(
     if *shutdown.borrow() {
         return Ok(());
     }
-    if v5 && ports.len() > MAX_WS_V5_PORTS {
-        return Err(rk_stream::Error::Protocol(
-            "v5.channel.k8s.io port-forward supports at most 127 ports",
-        ));
-    }
     let port_count = ports.len();
     let codec_out = PortForwardCodec::new(Role::Server, ports.clone())?;
     let codec_in = PortForwardCodec::new(Role::Server, ports.clone())?;
@@ -869,7 +1022,7 @@ async fn serve_ws_channel_dyn(
 
     let mut in_senders: Vec<Option<PortSlot>> = Vec::with_capacity(port_count);
     let mut port_tasks = JoinSet::new();
-    for (idx, port) in ports.into_iter().enumerate() {
+    for (idx, &port) in ports.iter().enumerate() {
         let (ptx, prx) = mpsc::channel::<PortIn>(PORT_IN_CAP);
         let budget = Arc::new(PortBudget::new(
             port_in_max_bytes,
@@ -881,17 +1034,17 @@ async fn serve_ws_channel_dyn(
             budget,
         }));
         let d = Arc::clone(&dialer);
-        let p = pod.clone();
+        let t = target.clone();
         let otx = out_tx.clone();
         port_tasks.spawn(async move {
-            run_ws_port_forward(idx, port, v5, d, p, prx, otx).await;
+            run_ws_port_forward(idx, port, d, t, prx, otx).await;
         });
     }
 
     let mut reader = Box::pin(ws_pf_read_loop(
         rd,
         codec_in,
-        v5,
+        base64,
         in_senders,
         out_tx,
         max_ws_message,
@@ -899,7 +1052,8 @@ async fn serve_ws_channel_dyn(
     let mut writer = Box::pin(ws_pf_write_loop(
         wr,
         codec_out,
-        v5,
+        ports,
+        base64,
         port_count,
         out_rx,
         max_ws_message,
@@ -941,13 +1095,16 @@ async fn serve_ws_channel_dyn(
 async fn run_ws_port_forward(
     idx: usize,
     port: u16,
-    v5: bool,
     dialer: Arc<dyn NetnsDialer>,
-    pod: PodRef,
+    target: PortForwardTarget,
     mut in_rx: mpsc::Receiver<PortIn>,
     out_tx: mpsc::Sender<WsOut>,
 ) {
-    let tcp = match dialer.dial(&pod, port).await.and_then(fd_to_tcp_stream) {
+    let tcp = match dialer
+        .dial_target(&target, port)
+        .await
+        .and_then(fd_to_tcp_stream)
+    {
         Ok(s) => s,
         Err(e) => {
             let msg = format!(
@@ -955,7 +1112,6 @@ async fn run_ws_port_forward(
                 e.message()
             );
             drop(out_tx.send(WsOut::Error(idx, Bytes::from(msg))).await);
-            drop(out_tx.send(WsOut::PortEof(idx)).await);
             drop(out_tx.send(WsOut::PortDone).await);
             return;
         }
@@ -973,10 +1129,6 @@ async fn run_ws_port_forward(
                         break;
                     }
                 }
-                PortIn::Close => {
-                    drop(tcp_w.shutdown().await);
-                    break;
-                }
             }
         }
         drop(tcp_w.shutdown().await);
@@ -986,10 +1138,7 @@ async fn run_ws_port_forward(
         let mut buf = vec![0u8; IO_CHUNK_BYTES];
         loop {
             match tcp_r.read(&mut buf).await {
-                Ok(0) => {
-                    drop(out_tx_r.send(WsOut::PortEof(idx)).await);
-                    break;
-                }
+                Ok(0) => break,
                 Ok(n) => {
                     let slice = buf.get(..n).unwrap_or_default();
                     if out_tx_r
@@ -1003,38 +1152,111 @@ async fn run_ws_port_forward(
                 Err(e) => {
                     let msg = format!("error reading from pod port {port}: {e}");
                     drop(out_tx_r.send(WsOut::Error(idx, Bytes::from(msg))).await);
-                    drop(out_tx_r.send(WsOut::PortEof(idx)).await);
                     break;
                 }
             }
         }
     };
 
-    if v5 {
-        tokio::join!(c2p, p2c);
-    } else {
-        // WebSocket v4 lacks per-channel CLOSE frames: once the pod backend finishes
-        // writing and closes its side (p2c EOF), finish this port so the WebSocket
-        // closes cleanly once all forwarded ports complete.
-        tokio::pin!(c2p);
-        tokio::pin!(p2c);
-        let mut c2p_open = true;
-        loop {
-            tokio::select! {
-                () = &mut p2c => break,
-                () = &mut c2p, if c2p_open => {
-                    c2p_open = false;
-                }
+    // WebSocket v4 lacks per-channel CLOSE frames: once the pod backend finishes
+    // writing and closes its side (p2c EOF), finish this port so the WebSocket
+    // closes cleanly once all forwarded ports complete.
+    tokio::pin!(c2p);
+    tokio::pin!(p2c);
+    let mut c2p_open = true;
+    loop {
+        tokio::select! {
+            () = &mut p2c => break,
+            () = &mut c2p, if c2p_open => {
+                c2p_open = false;
             }
         }
     }
     drop(out_tx.send(WsOut::PortDone).await);
 }
 
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let c = |shift: u32| {
+            let idx = usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
+            char::from(B64_TABLE.get(idx).copied().unwrap_or(b'A'))
+        };
+        out.push(c(18));
+        out.push(c(12));
+        out.push(if chunk.len() > 1 { c(6) } else { '=' });
+        out.push(if chunk.len() > 2 { c(0) } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    if input.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    for chunk in input.chunks_exact(4) {
+        let a = val(*chunk.first()?)?;
+        let b = val(*chunk.get(1)?)?;
+        let c_raw = *chunk.get(2)?;
+        let d_raw = *chunk.get(3)?;
+        out.push((a << 2) | (b >> 4));
+        if c_raw != b'=' {
+            let c = val(c_raw)?;
+            out.push((b << 4) | (c >> 2));
+            if d_raw != b'=' {
+                let d = val(d_raw)?;
+                out.push((c << 6) | d);
+            }
+        } else if d_raw != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn decode_base64_pf_frame(raw: &[u8]) -> Option<Bytes> {
+    let (&ch_byte, rest) = raw.split_first()?;
+    let ch = ch_byte.checked_sub(b'0')?;
+    let decoded = b64_decode(rest)?;
+    let mut out = Vec::with_capacity(1 + decoded.len());
+    out.push(ch);
+    out.extend_from_slice(&decoded);
+    Some(Bytes::from(out))
+}
+
+fn encode_base64_pf_frame(ws: &mut WsCodec, ch: u8, data: &[u8], out: &mut BytesMut) {
+    let b64 = b64_encode(data);
+    let mut text = String::with_capacity(2 + b64.len());
+    if let Some(c) = char::from_u32(u32::from(b'0') + u32::from(ch)) {
+        text.push(c);
+    } else {
+        return;
+    }
+    text.push_str(&b64);
+    ws.encode(&Message::Text(Bytes::from(text)), out);
+}
+
 async fn ws_pf_read_loop(
     rd: &mut (dyn AsyncRead + Unpin + Send),
     mut codec: PortForwardCodec,
-    v5: bool,
+    base64: bool,
     mut senders: Vec<Option<PortSlot>>,
     out_tx: mpsc::Sender<WsOut>,
     max_ws_message: usize,
@@ -1058,71 +1280,39 @@ async fn ws_pf_read_loop(
                 return ReadOutcome::CloseQueued(Err(err));
             }
         };
-        match msg {
+        let frame_bytes = match msg {
             Message::Binary(payload) => {
-                if v5 && payload.first() == Some(&CLOSE_CHANNEL) {
-                    if payload.len() != 2 {
-                        drop(
-                            out_tx
-                                .send(WsOut::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
-                                .await,
-                        );
-                        return ReadOutcome::CloseQueued(Err(rk_stream::Error::Protocol(
-                            "v5 CLOSE signal must be [255, channel]",
-                        )));
-                    }
-                    let ch = payload.get(1).copied().unwrap_or(u8::MAX);
-                    if ch % 2 == 0 {
-                        let idx = usize::from(ch / 2);
-                        if let Some(slot) = senders.get_mut(idx) {
-                            if let Some(entry) = slot.take() {
-                                // Best-effort non-blocking Close; dropping `entry.tx` immediately
-                                // triggers TCP write-side shutdown without ever blocking other ports.
-                                drop(entry.tx.try_send(PortIn::Close));
-                            }
+                if base64 {
+                    match decode_base64_pf_frame(&payload) {
+                        Some(f) => Some(f),
+                        None => {
+                            drop(
+                                out_tx
+                                    .send(WsOut::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
+                                    .await,
+                            );
+                            return ReadOutcome::CloseQueued(Err(rk_stream::Error::Protocol(
+                                "invalid base64 portForward frame",
+                            )));
                         }
                     }
-                    continue;
-                }
-                match codec.decode(payload) {
-                    Ok(Some(PortForwardMsg::Data { index, payload })) => {
-                        if let Some(slot) = senders.get_mut(index) {
-                            if let Some(entry) = slot.as_ref() {
-                                let port = entry.port;
-                                let overflow = match entry.budget.try_reserve(payload) {
-                                    Some(queued) => match entry.tx.try_send(PortIn::Data(queued)) {
-                                        Ok(()) => false,
-                                        Err(mpsc::error::TrySendError::Full(_)) => true,
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            *slot = None;
-                                            false
-                                        }
-                                    },
-                                    None => true,
-                                };
-                                if overflow {
-                                    // Isolate the stalled port: close its inbound queue and emit
-                                    // an error frame without head-of-line blocking other ports.
-                                    *slot = None;
-                                    let msg = format!(
-                                        "error forwarding port {port}: send queue backpressure limit exceeded"
-                                    );
-                                    drop(out_tx.send(WsOut::Error(index, Bytes::from(msg))).await);
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(PortForwardMsg::Error { .. }) | None) => {}
-                    Err(err) => {
-                        drop(
-                            out_tx
-                                .send(WsOut::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
-                                .await,
-                        );
-                        return ReadOutcome::CloseQueued(Err(err));
-                    }
+                } else {
+                    Some(payload)
                 }
             }
+            Message::Text(payload) if base64 => match decode_base64_pf_frame(&payload) {
+                Some(f) => Some(f),
+                None => {
+                    drop(
+                        out_tx
+                            .send(WsOut::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
+                            .await,
+                    );
+                    return ReadOutcome::CloseQueued(Err(rk_stream::Error::Protocol(
+                        "invalid base64 portForward frame",
+                    )));
+                }
+            },
             Message::Text(_) => {
                 drop(
                     out_tx
@@ -1135,12 +1325,51 @@ async fn ws_pf_read_loop(
             }
             Message::Ping(d) => {
                 drop(out_tx.send(WsOut::Pong(d)).await);
+                None
             }
-            Message::Pong(_) => {}
+            Message::Pong(_) => None,
             Message::Close(reason) => {
                 let echo = reason.map(|(code, _)| (code, Bytes::new()));
                 drop(out_tx.send(WsOut::Close(echo)).await);
                 return ReadOutcome::CloseQueued(Ok(()));
+            }
+        };
+        if let Some(payload) = frame_bytes {
+            match codec.decode(payload) {
+                Ok(Some(PortForwardMsg::Data { index, payload })) => {
+                    if let Some(slot) = senders.get_mut(index) {
+                        if let Some(entry) = slot.as_ref() {
+                            let port = entry.port;
+                            let overflow = match entry.budget.try_reserve(payload) {
+                                Some(queued) => match entry.tx.try_send(PortIn::Data(queued)) {
+                                    Ok(()) => false,
+                                    Err(mpsc::error::TrySendError::Full(_)) => true,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        *slot = None;
+                                        false
+                                    }
+                                },
+                                None => true,
+                            };
+                            if overflow {
+                                *slot = None;
+                                let msg = format!(
+                                    "error forwarding port {port}: send queue backpressure limit exceeded"
+                                );
+                                drop(out_tx.send(WsOut::Error(index, Bytes::from(msg))).await);
+                            }
+                        }
+                    }
+                }
+                Ok(Some(PortForwardMsg::Error { .. }) | None) => {}
+                Err(err) => {
+                    drop(
+                        out_tx
+                            .send(WsOut::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
+                            .await,
+                    );
+                    return ReadOutcome::CloseQueued(Err(err));
+                }
             }
         }
     }
@@ -1149,7 +1378,8 @@ async fn ws_pf_read_loop(
 async fn ws_pf_write_loop(
     wr: &mut (dyn AsyncWrite + Unpin + Send),
     mut codec: PortForwardCodec,
-    v5: bool,
+    ports: Vec<u16>,
+    base64: bool,
     mut open_ports: usize,
     mut out_rx: mpsc::Receiver<WsOut>,
     max_ws_message: usize,
@@ -1158,7 +1388,17 @@ async fn ws_pf_write_loop(
     let mut wbuf = BytesMut::with_capacity(8 * 1024);
 
     // Announce all 2*N channels up front with 2-byte LE port prefixes.
-    codec.encode_initial(&mut ws, &mut wbuf);
+    if base64 {
+        for (idx, &port) in ports.iter().enumerate() {
+            let le = port.to_le_bytes();
+            if let (Ok(data_ch), Ok(err_ch)) = (u8::try_from(idx * 2), u8::try_from(idx * 2 + 1)) {
+                encode_base64_pf_frame(&mut ws, data_ch, &le, &mut wbuf);
+                encode_base64_pf_frame(&mut ws, err_ch, &le, &mut wbuf);
+            }
+        }
+    } else {
+        codec.encode_initial(&mut ws, &mut wbuf);
+    }
     if !wbuf.is_empty() {
         wr.write_all(&wbuf).await?;
         wr.flush().await?;
@@ -1168,16 +1408,21 @@ async fn ws_pf_write_loop(
     while let Some(msg) = out_rx.recv().await {
         match msg {
             WsOut::Data(idx, bytes) => {
-                drop(codec.encode_data(idx, &bytes, &mut ws, &mut wbuf));
+                if base64 {
+                    if let Ok(ch) = u8::try_from(idx.saturating_mul(2)) {
+                        encode_base64_pf_frame(&mut ws, ch, &bytes, &mut wbuf);
+                    }
+                } else {
+                    drop(codec.encode_data(idx, &bytes, &mut ws, &mut wbuf));
+                }
             }
             WsOut::Error(idx, bytes) => {
-                drop(codec.encode_error(idx, &bytes, &mut ws, &mut wbuf));
-            }
-            WsOut::PortEof(idx) => {
-                if v5 {
-                    if let Ok(ch) = u8::try_from(idx.saturating_mul(2)) {
-                        ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, ch]], &mut wbuf);
+                if base64 {
+                    if let Ok(ch) = u8::try_from(idx.saturating_mul(2).saturating_add(1)) {
+                        encode_base64_pf_frame(&mut ws, ch, &bytes, &mut wbuf);
                     }
+                } else {
+                    drop(codec.encode_error(idx, &bytes, &mut ws, &mut wbuf));
                 }
             }
             WsOut::PortDone => {
@@ -1231,6 +1476,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn portforward_upgrade_negotiation() {
         let mut h = HeaderMap::new();
         h.insert(
@@ -1252,11 +1498,53 @@ mod tests {
             HeaderValue::from_static("v5.channel.k8s.io, v4.channel.k8s.io"),
         );
         let q = Query::parse("port=80&port=8080").unwrap();
+        // `v5.channel.k8s.io` is skipped; `v4.channel.k8s.io` is negotiated.
         let up = negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &q).unwrap();
         assert_eq!(
             up,
             PortForwardUpgrade::WsChannel {
-                v5: true,
+                base64: false,
+                echo_protocol: true,
+                accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".into(),
+                ports: vec![80, 8080],
+            }
+        );
+
+        // `v5.channel.k8s.io` alone is rejected (CRI `websocket.go:100`).
+        let mut h_v5_only = h.clone();
+        h_v5_only.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("v5.channel.k8s.io"),
+        );
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h_v5_only, &q)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        // `v4.base64.channel.k8s.io` and empty subprotocol are both accepted.
+        let mut h_b64 = h.clone();
+        h_b64.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("v4.base64.channel.k8s.io"),
+        );
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h_b64, &q).unwrap(),
+            PortForwardUpgrade::WsChannel {
+                base64: true,
+                echo_protocol: true,
+                accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".into(),
+                ports: vec![80, 8080],
+            }
+        );
+        let mut h_empty = h.clone();
+        h_empty.remove("sec-websocket-protocol");
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h_empty, &q).unwrap(),
+            PortForwardUpgrade::WsChannel {
+                base64: false,
+                echo_protocol: false,
                 accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".into(),
                 ports: vec![80, 8080],
             }
@@ -1286,7 +1574,7 @@ mod tests {
             StatusCode::METHOD_NOT_ALLOWED
         );
 
-        // Missing ?port= fails for v4/v5 WebSocket portforward.
+        // Missing ?port= fails for v4 WebSocket portforward.
         assert!(negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &Query::default()).is_err());
         // Legacy `ports=` is rejected.
         assert!(
@@ -1299,15 +1587,7 @@ mod tests {
             .is_err()
         );
 
-        // P2-11: v5 caps at 127 ports (avoiding channel 255 == CLOSE_CHANNEL); v4 allows 128!
-        let q127 = Query::parse(&format!(
-            "port={}",
-            (1..=127)
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        ))
-        .unwrap();
+        // v4 allows up to 128 ports.
         let q128 = Query::parse(&format!(
             "port={}",
             (1..=128)
@@ -1316,17 +1596,6 @@ mod tests {
                 .join(",")
         ))
         .unwrap();
-        let up127 = negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &q127).unwrap();
-        assert!(matches!(
-            up127,
-            PortForwardUpgrade::WsChannel { v5: true, ref ports, .. } if ports.len() == 127
-        ));
-        assert_eq!(
-            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &q128)
-                .unwrap_err()
-                .status,
-            StatusCode::BAD_REQUEST
-        );
         let mut h_v4 = h.clone();
         h_v4.insert(
             HeaderName::from_static("sec-websocket-protocol"),
@@ -1335,32 +1604,28 @@ mod tests {
         let up128_v4 = negotiate_upgrade(Version::HTTP_11, &Method::GET, &h_v4, &q128).unwrap();
         assert!(matches!(
             up128_v4,
-            PortForwardUpgrade::WsChannel { v5: false, ref ports, .. } if ports.len() == 128
+            PortForwardUpgrade::WsChannel { base64: false, ref ports, .. } if ports.len() == 128
         ));
 
-        // SPDY tunnel does not require ?port=.
+        // SPDY tunnel does not require ?port= and ignores query ?port= (ports come from SPDY streams).
         h.insert(
             HeaderName::from_static("sec-websocket-protocol"),
             HeaderValue::from_static("SPDY/3.1+portforward.k8s.io"),
         );
         assert!(matches!(
             negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &Query::default()).unwrap(),
-            PortForwardUpgrade::WsSpdyTunnel { ref ports, .. } if ports.is_empty()
+            PortForwardUpgrade::WsSpdyTunnel { .. }
         ));
-        // … but a present one becomes the session's port allowlist.
         assert!(matches!(
-            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &Query::parse("port=80,443").unwrap()).unwrap(),
-            PortForwardUpgrade::WsSpdyTunnel { ref ports, .. } if ports == &[80, 443]
-        ));
-        assert!(
             negotiate_upgrade(
                 Version::HTTP_11,
                 &Method::GET,
                 &h,
-                &Query::parse("port=0").unwrap()
+                &Query::parse("port=80,443").unwrap()
             )
-            .is_err()
-        );
+            .unwrap(),
+            PortForwardUpgrade::WsSpdyTunnel { .. }
+        ));
     }
 
     #[test]
@@ -1379,7 +1644,7 @@ mod tests {
         );
         assert_eq!(
             negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy, &Query::default()).unwrap(),
-            PortForwardUpgrade::Spdy { ports: Vec::new() }
+            PortForwardUpgrade::Spdy
         );
         assert_eq!(
             negotiate_upgrade(
@@ -1389,8 +1654,24 @@ mod tests {
                 &Query::parse("port=8080").unwrap()
             )
             .unwrap(),
-            PortForwardUpgrade::Spdy { ports: vec![8080] }
+            PortForwardUpgrade::Spdy
         );
+        // Disjoint SPDY protocol offer returns 403 and advertises accepted versions
+        // (`httpstream.go:189-197`).
+        let mut disjoint = spdy.clone();
+        disjoint.insert(
+            HeaderName::from_static(HEADER_STREAM_PROTOCOL),
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        let err = negotiate_upgrade(
+            Version::HTTP_11,
+            &Method::POST,
+            &disjoint,
+            &Query::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.accepted_protocols, &["portforward.k8s.io"]);
         assert_eq!(
             negotiate_upgrade(Version::HTTP_10, &Method::POST, &spdy, &Query::default())
                 .unwrap_err()
