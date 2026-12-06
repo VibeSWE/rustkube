@@ -266,6 +266,36 @@ fn status_and_scale_writes_are_isolated() {
     assert_eq!(h["subresource"], "scale");
     assert_eq!(h["apiVersion"], "apps/v1");
     assert_eq!(h["fieldsV1"], json!({"f:spec": {"f:replicas": {}}}));
+    // PA-7: upstream `ScaleHandler.ToParent` leaves `/scale` Update entries
+    // without a `time` (status / main-resource entries keep theirs).
+    assert!(h.get("time").is_none(), "{h}");
+    assert!(entry(&mf, "kcm", "Update").get("time").is_some());
+    // Same for a merge patch through `/scale`, also by a repeat manager.
+    for (mgr, replicas) in [("hpa2", 4), ("hpa", 5)] {
+        let r = send(
+            &api,
+            Method::Patch,
+            &format!("{DEPS}/d/scale?fieldManager={mgr}"),
+            format!(r#"{{"spec":{{"replicas":{replicas}}}}}"#).as_bytes(),
+            "application/merge-patch+json",
+        );
+        assert_eq!(r.code, 200, "{}", r.body);
+        let r = send(&api, Method::Get, &format!("{DEPS}/d"), b"", "");
+        let mf = managed(&r.body);
+        let h = entry(&mf, mgr, "Update");
+        assert_eq!(h["subresource"], "scale");
+        assert!(h.get("time").is_none(), "{mgr}: {h}");
+    }
+    let scale = json!({"apiVersion": "autoscaling/v1", "kind": "Scale",
+        "metadata": {"name": "d", "namespace": "ns"}, "spec": {"replicas": 3}});
+    let r = send(
+        &api,
+        Method::Put,
+        &format!("{DEPS}/d/scale?fieldManager=hpa"),
+        &serde_json::to_vec(&scale).unwrap(),
+        "application/json",
+    );
+    assert_eq!(r.code, 200, "{}", r.body);
     // The applier lost replicas: re-applying replicas=1 conflicts.
     let r = apply(&api, &format!("{DEPS}/d?fieldManager=kubectl"), d);
     assert_eq!(r.code, 409, "{}", r.body);
