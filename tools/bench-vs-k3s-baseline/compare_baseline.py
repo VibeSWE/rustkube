@@ -37,6 +37,16 @@ finite, non-bool, >= 0 and agree with `by_role`; the pod count must be measured 
 must be > 0 and equal the sum of its included (non-DNS/aux) `by_role` PSS. Baseline topology
 parity likewise requires 3 corroborated distinct node identities on the K3s side.
 
+Astra R4: the archived Phase-0 K3s baseline (merged before per-node provenance existed) is accepted
+only through its per-node captures (`--baseline-node-report` x 3, each validated then re-merged in-repo;
+an archived merged `--baseline-report` passed alongside must match that re-merge); every report must
+carry a real delta observation window with positive interval rates for each API latency family (per
+node on merged reports, via `latency.api.node_coverage`), and the write-latency SLO additionally needs
+equivalent positive write throughput on both sides; core RSS must be >= core PSS and equal its included
+`by_role` RSS; live capture runs in an owned process group (SIGINT/SIGTERM/timeout always kill and reap
+it) inside an identity-pinned private directory; and every input/validation error is published as an
+atomic FAIL report that never echoes input paths.
+
 `--measure-arg` is restricted to `MEASURE_ARG_VALUE_FLAGS` / `MEASURE_ARG_BOOL_FLAGS`
 (metrics/probe tuning only); mode, target, identity, pod-count/node-scope, process-discovery
 and output flags of measure.py are harness-owned and rejected as usage errors.
@@ -68,11 +78,16 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -118,7 +133,40 @@ PER_POD_OVERHEAD_LIMIT_BYTES = float(MIB)
 
 DEFAULT_REGRESSION_THRESHOLD_PCT = 10.0
 DEFAULT_PARITY_TOLERANCE_PCT = 10.0
+DEFAULT_THROUGHPUT_TOLERANCE_PCT = 10.0
 DEFAULT_MIN_LATENCY_SAMPLES = 1
+
+# Astra R4 P1-2/P1-3: latency must come from requests observed inside the capture window. measure.py
+# labels lifetime-counter quantiles "cumulative" / "cumulative_fallback" (interval rates forced to 0);
+# those never count as observations. Merged reports are judged per node via `latency.api.node_coverage`.
+OBSERVED_API_WINDOWS = frozenset({"delta", "delta_window"})
+REQUIRED_LATENCY_FAMILIES = ("all", "writes", "reads")
+LATENCY_PERCENTILE_FIELDS = ("p50_ms", "p95_ms", "p99_ms")
+
+# Astra R4 P1-1: summary fields an archived merged baseline must share with the in-repo re-merge of
+# the per-node captures it was built from (pure sums / worst-node maxima in every harness version).
+ARCHIVED_MERGE_CORROBORATED_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("target", "node_count"),
+    ("capture", "sample_count"),
+    ("summary", "memory_process", "process_count"),
+    ("summary", "memory_process", "total_plumbing_pss_bytes"),
+    ("summary", "memory_process", "total_plumbing_rss_bytes"),
+    ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"),
+    ("summary", "memory_process", "total_plumbing_excl_dns_rss_bytes"),
+    ("summary", "shim_accounting", "pod_count"),
+    ("summary", "shim_accounting", "shim_process_count"),
+    ("summary", "shim_accounting", "shim_total_pss_bytes"),
+    ("summary", "shim_accounting", "runtime_daemon_pss_bytes"),
+    ("summary", "shim_accounting", "runtime_daemon_process_count"),
+) + tuple(
+    ("summary", "memory_process", "by_role", r, f)
+    for r in ("control_plane", "runtime_daemon", "pod_shim", "dns", "aux_system", "other")
+    for f in ("count", "pss_bytes", "rss_bytes")
+) + tuple(
+    ("summary", "latency", "api", fam, f)
+    for fam in ("all", "writes", "reads")
+    for f in ("p50_ms", "p95_ms", "p99_ms", "count")
+)
 
 RUSTKUBE_COMPILER = "rustc"
 RUSTKUBE_GIT_COMMIT = "rustkube"
@@ -296,18 +344,118 @@ def _reject_constant(name: str) -> float:
 
 
 def load_json(path: str, what: str) -> Any:
+    """Load one input report. Errors name only the sanitized input role/index (`what`), never the raw
+    path: an input path may embed a node hostname that is not in the redaction set (Astra R4 P1-10)."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh, parse_constant=_reject_constant)
     except FileNotFoundError:
-        raise InputError(f"{what}: file not found: {path}") from None
+        raise InputError(f"{what}: file not found") from None
     except (OSError, UnicodeDecodeError) as exc:
         raise InputError(f"{what}: unreadable ({type(exc).__name__})") from None
     except json.JSONDecodeError as exc:
         raise InputError(f"{what}: invalid JSON at line {exc.lineno} col {exc.colno}") from None
 
 
-def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
+def _str_or_none(val: Any) -> bool:
+    return val is None or isinstance(val, str)
+
+
+def _as_list(val: Any) -> List[Any]:
+    return list(val) if isinstance(val, list) else []
+
+
+def api_observation_problems(api: Any, min_samples: int) -> List[str]:
+    """Problems with ONE node's API latency observation window (Astra R4 P1-2).
+
+    Requires `available`, a delta window (never lifetime `cumulative`/`cumulative_fallback` counters),
+    and for every required family >= `min_samples` observations, finite percentiles and a positive
+    measured interval rate.
+    """
+    if not (isinstance(api, dict) and api.get("available") is True):
+        return ["latency.api unavailable"]
+    problems: List[str] = []
+    window = api.get("window")
+    if not isinstance(window, str) or window not in OBSERVED_API_WINDOWS:
+        problems.append(f"latency.api.window={window if isinstance(window, str) else type(window).__name__!r} "
+                        "is not an observed delta window (lifetime/cumulative-fallback counters are not "
+                        "observations of the capture)")
+    for fam in REQUIRED_LATENCY_FAMILIES:
+        cnt, cp = count_at(api, (fam, "count"))
+        if cp is not None:
+            problems.append(f"latency.api.{fam}.count {cp}")
+        elif (cnt or 0) < min_samples:
+            problems.append(f"latency.api.{fam}.count {cnt} < {min_samples} (zero-sample)")
+        rate, rp = number_at(api, (fam, "rate_per_sec"))
+        if rp is not None:
+            problems.append(f"latency.api.{fam}.rate_per_sec {rp}")
+        elif not rate:
+            problems.append(f"latency.api.{fam}.rate_per_sec == 0 (no throughput observed in the window)")
+        for pf in LATENCY_PERCENTILE_FIELDS:
+            _v, pp = number_at(api, (fam, pf))
+            if pp is not None:
+                problems.append(f"latency.api.{fam}.{pf} {pp}")
+    return problems
+
+
+def latency_observation_problems(report: Any, min_samples: int) -> List[str]:
+    """Observation-window problems of a whole report; merged reports need per-node coverage of every
+    required latency family on EVERY merged node (Astra R4 P1-3)."""
+    summary = report.get("summary") if isinstance(report, dict) else None
+    lat = summary.get("latency") if isinstance(summary, dict) else None
+    api = lat.get("api") if isinstance(lat, dict) else None
+    if not isinstance(report, dict) or report.get("mode") != "merged_cluster":
+        return api_observation_problems(api, min_samples)
+    if not (isinstance(api, dict) and api.get("available") is True):
+        return ["latency.api unavailable"]
+    cov = api.get("node_coverage")
+    names = report.get("merged_nodes")
+    if not isinstance(cov, list) or not cov or not isinstance(names, list) or len(cov) != len(names):
+        return ["latency.api.node_coverage missing or not one entry per merged node (per-node latency "
+                "coverage is required on merged reports; re-merge the per-node captures with the in-repo "
+                "harness)"]
+    problems: List[str] = []
+    for i, entry in enumerate(cov):
+        if not isinstance(entry, dict) or entry.get("node_index") != i:
+            problems.append(f"merged node #{i}: latency.api.node_coverage entry malformed")
+            continue
+        problems.extend(f"merged node #{i}: {p}" for p in api_observation_problems(entry, min_samples))
+    return problems
+
+
+def core_rss_problems(mem: Any) -> List[str]:
+    """Core RSS consistency (Astra R4 P1-4): `total_plumbing_excl_dns_rss_bytes` must be present, never 0
+    while core PSS is positive, >= core PSS, and equal the sum of its included (non-DNS/aux) by_role RSS."""
+    if not isinstance(mem, dict):
+        return []
+    problems: List[str] = []
+    rss, rp = number_at(mem, ("total_plumbing_excl_dns_rss_bytes",))
+    pss, pp = number_at(mem, ("total_plumbing_excl_dns_pss_bytes",))
+    if rp is not None:
+        return [f"memory_process.total_plumbing_excl_dns_rss_bytes {rp}"]
+    rss_v = rss or 0.0
+    if pp is None and rss_v + 0.5 < (pss or 0.0):
+        problems.append(f"memory_process.total_plumbing_excl_dns_rss_bytes ({rss_v:.0f}) < core PSS "
+                        f"({pss or 0.0:.0f}): RSS can never be below PSS"
+                        + (" (zero RSS alongside positive PSS: RSS not captured)" if not rss_v else ""))
+    by_role = mem.get("by_role")
+    if not isinstance(by_role, dict):
+        return problems + ["memory_process.by_role missing"]
+    included = 0.0
+    for r, entry in sorted(by_role.items()):
+        v, p = number_at(entry, ("rss_bytes",))
+        if p is not None:
+            problems.append(f"memory_process.by_role.{r}.rss_bytes {p}")
+        else:
+            included += 0.0 if r in EXCLUDED_CORE_ROLES else (v or 0.0)
+    if abs(rss_v - included) > 0.5:
+        problems.append(f"memory_process.total_plumbing_excl_dns_rss_bytes ({rss_v:.0f}) != sum of included "
+                        f"by_role RSS ({included:.0f}): core RSS inconsistent with its process roles")
+    return problems
+
+
+def validate_report(report: Any, role: str, expected_target: str,
+                    min_samples: int = DEFAULT_MIN_LATENCY_SAMPLES) -> List[str]:
     """Structural + provenance validation of one measure.py report. Returns errors."""
     errors: List[str] = []
     if not isinstance(report, dict):
@@ -353,13 +501,17 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
         if problem is not None or not cp_pss:
             errors.append(f"{role}: summary.memory_process.by_role.control_plane.pss_bytes is {problem or 0} "
                           "(control-plane process not matched)")
-        _approx, _missing, _smaps, unreliable = measure._assess_core_pss_reliability(
-            mem, report.get("processes")
-        )
+        try:
+            _approx, _missing, _smaps, unreliable = measure._assess_core_pss_reliability(
+                mem, report.get("processes")
+            )
+        except (TypeError, ValueError, AttributeError, KeyError):
+            unreliable = True
         if unreliable:
             errors.append(
                 f"{role}: core PSS is approximate/missing (smaps_rollup incomplete); PSS comparison would not be exact"
             )
+        errors.extend(f"{role}: {p}" for p in core_rss_problems(mem))
     invalid_nodes = report.get("invalid_merged_nodes") or []
     if invalid_nodes:
         errors.append(f"{role}: merged report contains {len(invalid_nodes)} invalid node report(s)")
@@ -367,6 +519,8 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
     for key in ("shim_accounting", "latency"):
         if not isinstance(report["summary"].get(key), dict):
             errors.append(f"{role}: summary.{key} missing")
+    if isinstance(report["summary"].get("latency"), dict):
+        errors.extend(f"{role}: {p}" for p in latency_observation_problems(report, min_samples))
     return errors
 
 
@@ -378,7 +532,7 @@ def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
     if not isinstance(shim, dict):
         return []
     errors: List[str] = []
-    src = shim.get("pod_count_source")
+    src = shim.get("pod_count_source")  # only compared by equality here; never used as a set member
     if src == CLI_OVERRIDE_POD_SOURCE:
         errors.append(f"{role}: shim_accounting.pod_count_source == cli_override "
                       "(operator-supplied --pod-count is not a measured pod count)")
@@ -392,7 +546,11 @@ def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
         merged_nodes = report.get("merged_nodes")
         if not isinstance(per_node, list) or not per_node:
             errors.append(f"{role}: shim_accounting.node_pod_count_sources missing/empty "
-                          "(re-merge with the in-repo harness)")
+                          "(re-merge with the in-repo harness; for the archived Phase-0 K3s baseline pass its "
+                          "per-node captures via --baseline-node-report)")
+            return errors
+        if not all(_str_or_none(s) for s in per_node):
+            errors.append(f"{role}: shim_accounting.node_pod_count_sources has non-string entries")
             return errors
         if len(per_node) != EXPECTED_NODE_COUNT or (
             isinstance(merged_nodes, list) and len(per_node) != len(merged_nodes)
@@ -513,8 +671,14 @@ def _same_node(node_name: str, hostname: str) -> bool:
     return a == b.split(".", 1)[0] or b == a.split(".", 1)[0]
 
 
-def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[str], Optional[str]]:
+def validate_node_pod_accounting(node: Dict[str, Any], role: str,
+                                 archived_scope: bool = False) -> Tuple[List[str], Optional[str]]:
     """Validate one node's shim/runtime/pod-count inputs to the merged per-pod metric.
+
+    `archived_scope` (archived Phase-0 K3s per-node captures only, Astra R4 P1-1): those captures predate
+    the `pod_count_node_name` field. A missing field is reconstructed as "this host" ONLY for sources whose
+    scope is node-local by construction (`metrics_kubelet_running_pods`, `shim_process_count`); a
+    `kubectl_node_scoped` count without its recorded node name stays unverifiable and is rejected.
 
     Returns (errors, node-scope key used for the cross-node distinctness check).
     """
@@ -523,6 +687,10 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[
     shim = summary.get("shim_accounting")
     if not isinstance(shim, dict):
         return [f"{role}: summary.shim_accounting missing"], None
+    for field in ("pod_count_source", "pod_count_node_name"):
+        if not _str_or_none(shim.get(field)):
+            return [f"{role}: shim_accounting.{field} has invalid type {type(shim.get(field)).__name__} "
+                    "(expected string or null)"], None
     for field in SHIM_RAW_COUNT_FIELDS:
         _v, problem = count_at(shim, (field,))
         if problem is not None:
@@ -583,9 +751,12 @@ def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[
     host = node.get("host")
     hn = host.get("hostname") if isinstance(host, dict) else None
     if "pod_count_node_name" not in shim:
-        errors.append(f"{role}: shim_accounting.pod_count_node_name missing (capture predates pod-count "
-                      "node-scope provenance; re-capture with the in-repo harness)")
-        return errors, None
+        # archived: reconstructed as "this host"; a kubectl_node_scoped count is still rejected just below
+        # (it needs its recorded node name), and an unknown source was already rejected above.
+        if not archived_scope:
+            errors.append(f"{role}: shim_accounting.pod_count_node_name missing (capture predates pod-count "
+                          "node-scope provenance; re-capture with the in-repo harness)")
+            return errors, None
     scoped = shim.get("pod_count_node_name")
     if src in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:
         errors.append(f"{role}: {src} pod count without a recorded pod_count_node_name")
@@ -631,8 +802,9 @@ def validate_node_core_pss(node: Dict[str, Any], role: str) -> List[str]:
     return errors
 
 
-def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
-    """Validate EVERY per-node RustKube report before merging (merging hides per-node gaps).
+def validate_node_reports(nodes: Sequence[Any], min_samples: int, *, target: str = "rustkube",
+                          label: str = "rustkube node report", archived_scope: bool = False) -> List[str]:
+    """Validate EVERY per-node report before merging (merging hides per-node gaps).
 
     Messages name nodes by index only (hostnames of unmerged nodes are not in the redaction set).
     """
@@ -640,8 +812,8 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
     seen: Dict[str, int] = {}
     scopes: Dict[str, int] = {}
     for i, node in enumerate(nodes):
-        role = f"rustkube node report #{i}"
-        errors.extend(validate_report(node, role, "rustkube"))
+        role = f"{label} #{i}"
+        errors.extend(validate_report(node, role, target, min_samples))
         if not isinstance(node, dict):
             continue
         if node.get("mode") == "merged_cluster":
@@ -659,7 +831,7 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
         summary = node.get("summary")
         if not isinstance(summary, dict):
             continue
-        pod_errors, scope = validate_node_pod_accounting(node, role)
+        pod_errors, scope = validate_node_pod_accounting(node, role, archived_scope=archived_scope)
         errors.extend(pod_errors)
         if scope is not None:
             if scope in scopes:
@@ -681,15 +853,65 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
     return errors
 
 
-def merge_validated_nodes(nodes: Sequence[Any], min_samples: int) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+def merge_validated_nodes(nodes: Sequence[Any], min_samples: int, *, target: str = "rustkube",
+                          label: str = "rustkube node report",
+                          archived_scope: bool = False) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Fail closed: merge only when every node report validated individually."""
-    errors = validate_node_reports(nodes, min_samples)
+    errors = validate_node_reports(nodes, min_samples, target=target, label=label, archived_scope=archived_scope)
     if errors:
         return None, errors
     try:
         return measure.merge_node_reports(list(nodes), allow_duplicate_nodes=False, allow_skips=False), []
-    except (ValueError, KeyError, TypeError) as exc:
+    except Exception as exc:  # any harness rejection of malformed input is a FAIL, never a crash
         return None, [f"measure.merge_node_reports rejected node reports: {type(exc).__name__}: {str(exc)[:200]}"]
+
+
+BASELINE_NODE_LABEL = "k3s baseline node report"
+
+
+def corroborate_archived_merge(archived: Any, remerged: Dict[str, Any]) -> List[str]:
+    """An archived merged baseline must be exactly the merge of the per-node captures supplied with it
+    (same node order, same summed/worst-node figures), so its provenance can be taken from them."""
+    role = "--baseline-report (archived merged)"
+    if not isinstance(archived, dict):
+        return [f"{role}: is not a JSON object"]
+    if archived.get("schema_version") != measure.SCHEMA_VERSION or archived.get("mode") != "merged_cluster":
+        return [f"{role}: is not a schema_version {measure.SCHEMA_VERSION} merged_cluster report"]
+    if archived.get("merged_nodes") != remerged.get("merged_nodes"):
+        return [f"{role}: merged_nodes differ from the --baseline-node-report captures (order and identity "
+                "must match the archived merge)"]
+    errors: List[str] = []
+    for path in ARCHIVED_MERGE_CORROBORATED_PATHS:
+        a, ap = number_at(archived, path)
+        b, bp = number_at(remerged, path)
+        if ap is not None or bp is not None:
+            if not (ap == "missing" and bp == "missing"):
+                errors.append(f"{role}: {'.'.join(path)} unusable (archived {ap or 'ok'}, re-merge {bp or 'ok'})")
+            continue
+        if abs((a or 0.0) - (b or 0.0)) > 1e-3:
+            errors.append(f"{role}: {'.'.join(path)} does not match the re-merge of its per-node captures")
+    return errors
+
+
+def reconstruct_baseline(archived: Any, nodes: Sequence[Any],
+                         min_samples: int) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Clean path for the archived Phase-0 K3s baseline (Astra R4 P1-1).
+
+    Every per-node capture is validated individually (strict per-node provenance; see
+    `validate_node_pod_accounting(archived_scope=True)`) and re-merged with the in-repo harness, which
+    records `node_pod_count_sources` / `node_pod_count_node_names` and per-node latency coverage. When the
+    archived merged report is supplied too it must match that re-merge field for field; the re-merge is
+    what gets compared.
+    """
+    merged_rep, errors = merge_validated_nodes(nodes, min_samples, target="k3s", label=BASELINE_NODE_LABEL,
+                                               archived_scope=True)
+    if merged_rep is None:
+        return None, errors
+    if archived is not None:
+        errors = corroborate_archived_merge(archived, merged_rep)
+        if errors:
+            return None, errors
+    return merged_rep, []
 
 
 def _local_host_identities() -> Set[str]:
@@ -855,7 +1077,38 @@ def per_pod_overhead_bytes(report: Dict[str, Any]) -> Tuple[Optional[float], Opt
     return total, None, parts
 
 
-def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int) -> List[Dict[str, Any]]:
+def write_throughput_problem(baseline: Any, candidate: Dict[str, Any], min_samples: int,
+                             tolerance_pct: float) -> Optional[str]:
+    """Why the write-latency SLO may not be judged (Astra R4 P1-2), or None.
+
+    The candidate's latency must be observed inside its capture window (never lifetime/cumulative-fallback
+    histograms; per node on merged reports), and both sides must have measured POSITIVE write throughput
+    within `tolerance_pct` of each other: a p95 over an idle (or much lighter) workload proves nothing.
+    """
+    obs = latency_observation_problems(candidate, min_samples)
+    if obs:
+        return "rustkube latency not observed in the capture window: " + obs[0]
+    c_rate, cp = number_at(candidate, ("summary", "latency", "api", "writes", "rate_per_sec"))
+    if cp is not None or not c_rate:
+        return f"rustkube measured write throughput is {cp or 0} req/s (no writes observed in the window)"
+    if not isinstance(baseline, dict):
+        return "k3s baseline write throughput unavailable (no baseline report)"
+    b_obs = latency_observation_problems(baseline, min_samples)
+    if b_obs:
+        return "k3s baseline latency not observed in its capture window: " + b_obs[0]
+    b_rate, bp = number_at(baseline, ("summary", "latency", "api", "writes", "rate_per_sec"))
+    if bp is not None or not b_rate:
+        return f"k3s baseline measured write throughput is {bp or 0} req/s (no writes observed in the window)"
+    d = _rel_diff_pct(b_rate or 0.0, c_rate or 0.0)
+    if d > tolerance_pct + _EPS:
+        return (f"write workload not equivalent: k3s {b_rate:.3f} req/s vs rustkube {c_rate:.3f} req/s "
+                f"({d:.1f}% apart > {tolerance_pct:.1f}% tolerance)")
+    return None
+
+
+def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int, baseline: Any = None,
+                           throughput_tolerance_pct: float = DEFAULT_THROUGHPUT_TOLERANCE_PCT
+                           ) -> List[Dict[str, Any]]:
     gates: List[Dict[str, Any]] = []
 
     # 1) 3-node PSS <= 96 MiB hard gate (same field measure.py gates ADR-019 on).
@@ -897,11 +1150,14 @@ def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int) -> List[
         elif problem is not None:
             gates.append(_gate(gid, _criterion(gid), "FAIL", None, API_WRITE_P95_LIMIT_MS, "<=", "ms",
                                f"latency.api.writes.p95_ms {problem}"))
+        elif (tput := write_throughput_problem(baseline, candidate, min_samples, throughput_tolerance_pct)):
+            gates.append(_gate(gid, _criterion(gid), "FAIL", p95, API_WRITE_P95_LIMIT_MS, "<=", "ms", tput))
         else:
             v = p95 or 0.0
             ok = v <= API_WRITE_P95_LIMIT_MS
             gates.append(_gate(gid, _criterion(gid), "PASS" if ok else "FAIL", v, API_WRITE_P95_LIMIT_MS,
-                               "<=", "ms", f"{v:.3f} ms <= {API_WRITE_P95_LIMIT_MS:.1f} ms over {cnt} writes"))
+                               "<=", "ms", f"{v:.3f} ms <= {API_WRITE_P95_LIMIT_MS:.1f} ms over {cnt} writes "
+                               "observed in-window at equivalent write throughput"))
 
     # 3) per-pod overhead < 1 MiB (strict).
     gid = "bench_per_pod_overhead"
@@ -1200,15 +1456,300 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _run(cmd: Sequence[str], timeout: float) -> Tuple[int, str, str]:
+CANCEL_SIGNALS: Tuple[int, ...] = (signal.SIGINT, signal.SIGTERM)
+KILL_GRACE_SEC = 5.0
+GROUP_REAP_TIMEOUT_SEC = 10.0
+_POLL_SLICE_SEC = 0.25
+
+
+class CaptureCancelled(Exception):
+    """SIGINT/SIGTERM arrived while a child ran; its whole process group was terminated and reaped."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+    @property
+    def signame(self) -> str:
+        try:
+            return signal.Signals(self.signum).name
+        except ValueError:
+            return f"signal {self.signum}"
+
+
+def _process_group_alive(pgid: int) -> bool:
     try:
-        proc = subprocess.run(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=timeout, check=False)
-    except FileNotFoundError:
-        return 127, "", "executable not found"
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_process_group(proc: "subprocess.Popen[bytes]", grace: float = KILL_GRACE_SEC) -> None:
+    """SIGTERM the child's whole process group, escalate to SIGKILL, reap the leader, and wait (bounded)
+    until no group member (e.g. an orphaned grandchild being reaped by init) is left."""
+    pgid = proc.pid  # start_new_session=True: the child leads its own session and process group
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
-        return 124, "", f"timed out after {timeout:.0f}s"
-    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)  # stragglers and a leader that ignored SIGTERM
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    deadline = time.monotonic() + GROUP_REAP_TIMEOUT_SEC
+    while _process_group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def _drain_pending(sigs: Sequence[int]) -> List[int]:
+    """Consume (never deliver) cancel signals that arrived while they were blocked."""
+    got: List[int] = []
+    if not (hasattr(signal, "sigpending") and hasattr(signal, "sigtimedwait")):
+        return got
+    for s in sigs:
+        while s in signal.sigpending():
+            if signal.sigtimedwait([s], 0) is None:
+                break
+            got.append(s)
+    return got
+
+
+def _run(cmd: Sequence[str], timeout: float, *, pass_fds: Sequence[int] = ()) -> Tuple[int, str, str]:
+    """Run a child in an OWNED process group (Astra R4 P1-7).
+
+    SIGINT/SIGTERM are blocked across spawn + handler registration (a signal arriving then is deferred,
+    not lost) and across teardown. The handler only records the signal; the wait loop notices it, and
+    teardown always SIGTERMs -> SIGKILLs and reaps the entire child process group (also on timeout and on
+    any exception) before the caller's cleanup runs. A recorded signal is then raised as
+    `CaptureCancelled`, so the caller can publish a FAIL verdict instead of dying mid-run.
+    """
+    in_main = threading.current_thread() is threading.main_thread()
+    can_mask = in_main and hasattr(signal, "pthread_sigmask")
+    received: List[int] = []
+    prev_handlers: Dict[int, Any] = {}
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS) if can_mask else None
+    proc: Optional["subprocess.Popen[bytes]"] = None
+    try:
+        try:
+            proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True, pass_fds=tuple(pass_fds))
+        except FileNotFoundError:
+            return 127, "", "executable not found"
+        except PermissionError:
+            return 126, "", "executable not runnable"
+        if in_main:
+            def _on_signal(signum: int, _frame: Any) -> None:
+                received.append(signum)
+
+            for s in CANCEL_SIGNALS:
+                prev_handlers[s] = signal.signal(s, _on_signal)
+        if can_mask:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)  # deferred signals are delivered now
+        deadline = time.monotonic() + timeout
+        while True:
+            if received:
+                return 130, "", "cancelled"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 124, "", f"timed out after {timeout:.0f}s"
+            try:
+                out, err = proc.communicate(timeout=min(_POLL_SLICE_SEC, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    finally:
+        if can_mask:
+            signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)  # defer signals during teardown
+        try:
+            if proc is not None:
+                _terminate_process_group(proc)
+        finally:
+            for s, handler in prev_handlers.items():
+                signal.signal(s, handler)
+            if can_mask:
+                received.extend(_drain_pending(CANCEL_SIGNALS))
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if received:
+            raise CaptureCancelled(received[0])
+
+
+CAPTURE_FILE_NAME = "rustkube-capture.json"
+MAX_CAPTURE_BYTES = 512 * MIB
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(
+    os, "O_CLOEXEC", 0)
+
+
+class CaptureDirError(Exception):
+    """The private capture directory could not be created or its pinned identity changed."""
+
+
+def _listdir_fd(fd: int) -> List[str]:
+    """List a pinned directory descriptor from the start (`os.listdir(fd)` does not rewind a reused fd)."""
+    dup = os.dup(fd)
+    try:
+        os.lseek(dup, 0, os.SEEK_SET)
+        return os.listdir(dup)
+    finally:
+        os.close(dup)
+
+
+def trusted_parent_problem(st: os.stat_result) -> Optional[str]:
+    """A capture parent must be a real directory owned by root or us; if group/other-writable it must be
+    sticky (so no other user can rename or replace our entry inside it)."""
+    if not stat.S_ISDIR(st.st_mode):
+        return "capture parent is not a directory"
+    if st.st_uid not in (0, os.geteuid()):
+        return "capture parent is owned by another user"
+    if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
+        return "capture parent is group/world-writable without the sticky bit"
+    return None
+
+
+class PrivateCaptureDir:
+    """Owner-only live-capture directory pinned by identity for the whole run (Astra R4 P1-8).
+
+    The trusted parent and the new 0700 directory are opened `O_DIRECTORY | O_NOFOLLOW` and the directory's
+    `(st_dev, st_ino)` is recorded. The measure.py child writes through the pinned descriptor
+    (`/proc/self/fd/N/<file>`, inherited via `pass_fds`), the parent reads the capture back through the
+    same descriptor (`O_NOFOLLOW`, regular file, owned by us, single link), `verify()` detects an entry
+    swapped under the pathname, and cleanup unlinks only through the pinned descriptors and removes the
+    directory entry only while it still has the pinned identity (a foreign swapped entry is left alone).
+    """
+
+    def __init__(self, parent: Optional[str] = None) -> None:
+        self.parent_path = os.path.abspath(parent or tempfile.gettempdir())
+        self.parent_fd = -1
+        self.fd = -1
+        self.name: Optional[str] = None
+        self.ident: Optional[Tuple[int, int]] = None
+
+    def open(self) -> "PrivateCaptureDir":
+        try:
+            self.parent_fd = os.open(self.parent_path, _DIR_OPEN_FLAGS)
+            problem = trusted_parent_problem(os.fstat(self.parent_fd))
+            if problem:
+                raise CaptureDirError(problem)
+            for _ in range(32):
+                name = f"rk-bench-{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(name, 0o700, dir_fd=self.parent_fd)
+                except FileExistsError:
+                    continue
+                self.name = name
+                break
+            if self.name is None:
+                raise CaptureDirError("could not create a unique private capture directory")
+            self.fd = os.open(self.name, _DIR_OPEN_FLAGS, dir_fd=self.parent_fd)
+            os.fchmod(self.fd, 0o700)
+            st = os.fstat(self.fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+                raise CaptureDirError("private capture directory is not an owner-only directory")
+            self.ident = (st.st_dev, st.st_ino)
+        except OSError as exc:
+            raise CaptureDirError(f"private capture directory unavailable ({type(exc).__name__})") from None
+        return self
+
+    @property
+    def pass_fds(self) -> Tuple[int, ...]:
+        return (self.fd,) if self.fd >= 0 else ()
+
+    def child_output_path(self) -> str:
+        """Output path for the child: through the pinned descriptor when /proc exposes it (Linux)."""
+        via_fd = f"/proc/self/fd/{self.fd}"
+        try:
+            st = os.stat(via_fd)
+            if self.ident is not None and (st.st_dev, st.st_ino) == self.ident:
+                return f"{via_fd}/{CAPTURE_FILE_NAME}"
+        except OSError:
+            pass
+        return os.path.join(self.parent_path, self.name or "", CAPTURE_FILE_NAME)
+
+    def verify(self) -> Optional[str]:
+        """None while the directory entry, the pinned descriptor and its permissions are unchanged."""
+        if self.fd < 0 or self.parent_fd < 0 or self.name is None or self.ident is None:
+            return "private capture directory was never opened"
+        try:
+            st = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            fst = os.fstat(self.fd)
+        except OSError:
+            return "private capture directory entry disappeared during the run (capture discarded)"
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != self.ident:
+            return "private capture directory identity changed during the run (entry swapped; capture discarded)"
+        if fst.st_uid != os.geteuid() or stat.S_IMODE(fst.st_mode) & 0o077:
+            return "private capture directory permissions changed during the run (capture discarded)"
+        return None
+
+    def read_capture(self, what: str = "measure.py capture") -> Any:
+        """Read the capture back through the pinned descriptor (never by pathname)."""
+        try:
+            ffd = os.open(CAPTURE_FILE_NAME, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=self.fd)
+        except FileNotFoundError:
+            raise InputError(f"{what}: no report produced") from None
+        except OSError as exc:
+            raise InputError(f"{what}: unreadable ({type(exc).__name__})") from None
+        with os.fdopen(ffd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+                raise InputError(f"{what}: not a private regular file (refused)")
+            if st.st_size > MAX_CAPTURE_BYTES:
+                raise InputError(f"{what}: larger than {MAX_CAPTURE_BYTES // MIB} MiB (refused)")
+            data = fh.read(MAX_CAPTURE_BYTES + 1)
+        try:
+            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        except UnicodeDecodeError:
+            raise InputError(f"{what}: unreadable (UnicodeDecodeError)") from None
+        except json.JSONDecodeError as exc:
+            raise InputError(f"{what}: invalid JSON at line {exc.lineno} col {exc.colno}") from None
+
+    def cleanup(self) -> Optional[str]:
+        """Unlink through the pinned descriptor; rmdir only the entry that still has the pinned identity."""
+        problem: Optional[str] = None
+        if self.fd >= 0:
+            try:
+                for entry in _listdir_fd(self.fd):
+                    try:
+                        est = os.stat(entry, dir_fd=self.fd, follow_symlinks=False)
+                        if stat.S_ISDIR(est.st_mode):
+                            os.rmdir(entry, dir_fd=self.fd)
+                        else:
+                            os.unlink(entry, dir_fd=self.fd)
+                    except OSError:
+                        problem = "private capture directory could not be fully cleaned"
+            except OSError:
+                problem = "private capture directory could not be listed for cleanup"
+            os.close(self.fd)
+            self.fd = -1
+        if self.parent_fd >= 0:
+            if self.name is not None and self.ident is not None:
+                try:
+                    st = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.ident:
+                        os.rmdir(self.name, dir_fd=self.parent_fd)
+                    else:
+                        problem = ("private capture directory entry was swapped during the run; the foreign "
+                                   "entry was left untouched")
+                except FileNotFoundError:
+                    problem = "private capture directory entry disappeared during the run"
+                except OSError:
+                    problem = problem or "private capture directory could not be removed"
+            os.close(self.parent_fd)
+            self.parent_fd = -1
+        return problem
 
 
 def inspect_release_binary(bin_dir: str) -> Tuple[Dict[str, Any], List[str]]:
@@ -1280,9 +1821,10 @@ def resolve_local_node_name(kubectl: Optional[str], kubeconfig: Optional[str], *
     return hn
 
 
-def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path, *,
+def run_live_capture(args: argparse.Namespace, out_path: Any, *,
                      kubectl: Optional[str] = None,
-                     local_node_name: Optional[str] = None) -> Optional[str]:
+                     local_node_name: Optional[str] = None,
+                     pass_fds: Sequence[int] = ()) -> Optional[str]:
     """Capture THIS node only (measure.py defaults: --node-role single, --cluster-nodes 1).
 
     The 3-node gate is satisfied only by merging this capture with the peers' per-node reports.
@@ -1322,10 +1864,10 @@ def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path, *,
     if kubectl:
         cmd += ["--kubectl-bin", kubectl]
     timeout = max(60.0, measure.parse_duration(args.duration) + 600.0)
-    rc, _out, _err = _run(cmd, timeout=timeout)
+    rc, _out, _err = _run(cmd, timeout=timeout, pass_fds=pass_fds)
     if rc != 0:
         return f"measure.py capture exited {rc}"
-    if not out_path.is_file():
+    if not os.path.isfile(str(out_path)):
         return "measure.py capture produced no report"
     return None
 
@@ -1344,15 +1886,15 @@ def _hostnames(*reports: Any) -> List[str]:
         hn = host.get("hostname") if isinstance(host, dict) else None
         if isinstance(hn, str):
             names.extend(x for x in hn.split(",") if x and x != "?")
-        for n in rep.get("merged_nodes") or []:
+        for n in _as_list(rep.get("merged_nodes")):
             if isinstance(n, str) and n:
                 names.append(n)
-        for n in rep.get("invalid_merged_nodes") or []:
+        for n in _as_list(rep.get("invalid_merged_nodes")):
             if isinstance(n, str) and n:
                 names.append(n)
         summary = rep.get("summary") if isinstance(rep.get("summary"), dict) else {}
         shim = summary.get("shim_accounting") if isinstance(summary.get("shim_accounting"), dict) else {}
-        scoped = [shim.get("pod_count_node_name")] + list(shim.get("node_pod_count_node_names") or [])
+        scoped = [shim.get("pod_count_node_name")] + _as_list(shim.get("node_pod_count_node_names"))
         names.extend(n for n in scoped if isinstance(n, str) and n and n != "?")
     # longest first so substrings never leave a partial name behind
     return sorted(set(names), key=len, reverse=True)
@@ -1425,11 +1967,12 @@ def compare(baseline: Any, candidate: Any, identity: Dict[str, Any], *,
             fail_on_parity_warnings: bool = False,
             mode: str = "report",
             binary: Optional[Dict[str, Any]] = None,
-            extra_errors: Sequence[str] = ()) -> Dict[str, Any]:
+            extra_errors: Sequence[str] = (),
+            throughput_tolerance_pct: float = DEFAULT_THROUGHPUT_TOLERANCE_PCT) -> Dict[str, Any]:
     errors: List[str] = list(extra_errors)
     warnings: List[str] = []
-    errors.extend(validate_report(baseline, "k3s baseline", "k3s"))
-    errors.extend(validate_report(candidate, "rustkube", "rustkube"))
+    errors.extend(validate_report(baseline, "k3s baseline", "k3s", min_samples))
+    errors.extend(validate_report(candidate, "rustkube", "rustkube", min_samples))
     if not identity.get("verified"):
         errors.append(f"rustkube identity unverified: {identity.get('detail')}")
 
@@ -1443,7 +1986,7 @@ def compare(baseline: Any, candidate: Any, identity: Dict[str, Any], *,
     throughput: Dict[str, Any] = {}
     side_by_side: Dict[str, Any] = {}
     if structural_ok:
-        gates = evaluate_exit_criteria(candidate, min_samples)
+        gates = evaluate_exit_criteria(candidate, min_samples, baseline, throughput_tolerance_pct)
         metrics = compare_metrics(baseline, candidate, threshold_pct, overrides or {}, min_samples, warnings)
         parity, pwarn, perr = parity_checks(baseline, candidate, tolerance_pct)
         warnings.extend(pwarn)
@@ -1477,6 +2020,7 @@ def compare(baseline: Any, candidate: Any, identity: Dict[str, Any], *,
             "regression_threshold_pct": threshold_pct,
             "metric_threshold_overrides": dict(sorted((overrides or {}).items())),
             "parity_tolerance_pct": tolerance_pct,
+            "write_throughput_tolerance_pct": throughput_tolerance_pct,
             "min_latency_samples": min_samples,
             "fail_on_parity_warnings": fail_on_parity_warnings,
         },
@@ -1562,11 +2106,59 @@ def _pos_int(s: str) -> int:
     return v
 
 
+class _PublishingParser(argparse.ArgumentParser):
+    """argparse parser whose usage errors still publish an atomic FAIL report (Astra R4 P1-9).
+
+    `report_out_hint` is pre-scanned from argv (abbreviations are disabled, so the scan is exact) and
+    replaced by the parsed `--report-out` once parsing succeeds: a usage error can never leave a stale
+    PASS report from an earlier run in place. The published errors never echo argv values.
+    """
+
+    report_out_hint: Optional[str] = None
+
+    def error(self, message: str) -> Any:  # type: ignore[override]
+        if self.report_out_hint:
+            try:
+                publish_failure_report(self.report_out_hint, "usage_error",
+                                       ["usage error (exit 2): invalid command line; see stderr"])
+            except Exception:  # never mask the usage error itself
+                pass
+        return super().error(message)
+
+
+def _prescan_report_out(argv: Sequence[str]) -> Optional[str]:
+    out: Optional[str] = None
+    toks = list(argv)
+    for i, tok in enumerate(toks):
+        if tok == "--":
+            break
+        if tok == "--report-out" and i + 1 < len(toks):
+            out = toks[i + 1]
+        elif tok.startswith("--report-out="):
+            out = tok.split("=", 1)[1]
+    return out or None
+
+
+def failure_report(mode: str, errors: Sequence[str]) -> Dict[str, Any]:
+    """FAIL verdict with every exit criterion FAIL and no input-derived content beyond `errors`."""
+    return compare(None, None, verify_rustkube_identity(None), mode=mode, extra_errors=list(errors))
+
+
+def publish_failure_report(path: str, mode: str, errors: Sequence[str]) -> None:
+    write_report(pathlib.Path(path), failure_report(mode, errors))
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Never derive help text from __doc__: `python3 -OO` strips docstrings.
-    p = argparse.ArgumentParser(prog="compare_baseline.py", description=DESCRIPTION)
-    p.add_argument("--baseline-report", required=True,
-                   help="Recorded K3s baseline report (tools/baseline-harness schema_version 1).")
+    p = _PublishingParser(prog="compare_baseline.py", description=DESCRIPTION, allow_abbrev=False)
+    base = p.add_argument_group("K3s baseline (choose the merged report and/or its per-node captures)")
+    base.add_argument("--baseline-report",
+                      help="Recorded K3s baseline report (tools/baseline-harness schema_version 1). A merged report "
+                           "must carry per-node provenance; the archived Phase-0 merge may be passed together with "
+                           "its --baseline-node-report captures, which must re-merge to exactly this report.")
+    base.add_argument("--baseline-node-report", action="append", default=[],
+                      help="Per-node K3s baseline capture (repeat per node; each validated, then re-merged with "
+                           "the in-repo harness). The clean path for the archived Phase-0 baseline.")
     src = p.add_argument_group("RustKube source (choose report mode OR live mode)")
     src.add_argument("--rustkube-report",
                      help="Report mode: ONE per-node RustKube measure.py capture (diagnostic only: cannot satisfy "
@@ -1594,6 +2186,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Per-metric override METRIC_ID=PCT.")
     p.add_argument("--parity-tolerance-pct", type=_nonneg_float, default=DEFAULT_PARITY_TOLERANCE_PCT,
                    help="Hardware/workload parity tolerance before warning (default 10%%).")
+    p.add_argument("--throughput-tolerance-pct", type=_nonneg_float, default=DEFAULT_THROUGHPUT_TOLERANCE_PCT,
+                   help="Max relative difference between K3s and RustKube measured write throughput for the "
+                        "write-latency SLO to be judged at an equivalent workload (default 10%%).")
     p.add_argument("--min-latency-samples", type=_pos_int, default=DEFAULT_MIN_LATENCY_SAMPLES,
                    help="Minimum histogram observations per latency family (default 1).")
     p.add_argument("--fail-on-parity-warnings", action="store_true",
@@ -1604,21 +2199,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _secret_tokens(args: argparse.Namespace) -> List[str]:
-    """Values that must never surface in output (URLs, token/cert paths, kubeconfig path)."""
+    """Values that must never surface in output (URLs, token/cert paths, kubeconfig path, input paths)."""
     out: List[str] = []
     for tok in list(args.measure_arg or []) + ([args.kubeconfig] if args.kubeconfig else []):
         val = tok.split("=", 1)[1] if (tok.startswith("--") and "=" in tok) else tok
         if not val.startswith("--") and len(val) >= 8:
             out.append(val)
+    # Input paths (they may embed node hostnames; Astra R4 P1-10): defense in depth, errors never echo them.
+    paths = [args.baseline_report, args.rustkube_report, args.server_version_json, args.bin_dir,
+             *(args.baseline_node_report or []), *(args.rustkube_node_report or [])]
+    for pth in paths:
+        if isinstance(pth, str) and pth:
+            for form in {pth, os.path.abspath(pth)}:
+                if len(form) >= 8:
+                    out.append(form)
     return sorted(set(out), key=len, reverse=True)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _usage_checks(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Tuple[bool, bool]:
     live_mode = bool(args.bin_dir or args.kubeconfig)
     report_mode = not live_mode and bool(args.rustkube_report or args.rustkube_node_report)
+    if not args.baseline_report and not args.baseline_node_report:
+        parser.error("no K3s baseline: pass --baseline-report and/or --baseline-node-report x N")
     if live_mode and args.rustkube_report:
         parser.error("choose report mode (--rustkube-report/--rustkube-node-report) OR live mode "
                      "(--bin-dir/--kubeconfig + peer --rustkube-node-report), not both")
@@ -1636,17 +2238,100 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bad_measure_args = validate_measure_args(args.measure_arg)
     if bad_measure_args:
         parser.error("; ".join(bad_measure_args))
+    return live_mode, report_mode
 
+
+def _load_baseline(args: argparse.Namespace, errors: List[str]) -> Any:
+    archived: Any = None
+    if args.baseline_report:
+        try:
+            archived = load_json(args.baseline_report, "--baseline-report")
+        except InputError as exc:
+            errors.append(str(exc))
+            return None
+    if not args.baseline_node_report:
+        return archived
+    nodes: List[Any] = []
+    for i, path in enumerate(args.baseline_node_report):
+        try:
+            nodes.append(load_json(path, f"--baseline-node-report[{i}]"))
+        except InputError as exc:
+            errors.append(str(exc))
+    if len(nodes) != len(args.baseline_node_report):
+        return None
+    baseline, berr = reconstruct_baseline(archived, nodes, args.min_latency_samples)
+    errors.extend(berr)
+    args._baseline_nodes = nodes  # redaction set for unmerged baseline node hostnames
+    return baseline
+
+
+def _live_capture(args: argparse.Namespace, nodes: List[Any], errors: List[str]
+                  ) -> Tuple[Any, Optional[Dict[str, Any]], Dict[str, Any], Optional[str]]:
+    """Live mode (a). Returns (candidate, binary, identity, local node name)."""
+    candidate: Any = None
+    identity: Dict[str, Any] = verify_rustkube_identity(None)
+    local_node_name: Optional[str] = None
+    binary, berr = inspect_release_binary(args.bin_dir)
+    errors.extend(berr)
+    shipped_kubectl = pathlib.Path(args.bin_dir) / "kubectl"
+    kubectl = args.kubectl or (
+        str(shipped_kubectl) if os.access(shipped_kubectl, os.X_OK) else (shutil.which("kubectl") or "kubectl"))
+    if not os.path.isfile(args.kubeconfig):
+        errors.append("--kubeconfig: file not found")
+    else:
+        vobj, verr = kubectl_server_version(kubectl, args.kubeconfig)
+        if verr:
+            errors.append(verr)
+        identity = verify_rustkube_identity(vobj)
+    # Never benchmark something that is not a verified RustKube release binary.
+    if errors or not identity.get("verified"):
+        return candidate, binary, identity, local_node_name
+    local_node_name = resolve_local_node_name(
+        kubectl, args.kubeconfig, no_kubectl=("--no-kubectl" in (args.measure_arg or []))
+    )
+    cap = PrivateCaptureDir()
+    try:
+        cap.open()
+        cerr = run_live_capture(args, cap.child_output_path(), kubectl=kubectl, local_node_name=local_node_name,
+                                pass_fds=cap.pass_fds)
+        ierr = cap.verify()
+        if ierr:
+            errors.append(ierr)
+        elif cerr:
+            errors.append(cerr)
+        else:
+            try:
+                local = cap.read_capture()
+            except InputError as exc:
+                errors.append(str(exc))
+            else:
+                ierr = cap.verify()
+                if ierr:
+                    errors.append(ierr)
+                else:
+                    nodes.insert(0, local)
+                    candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
+                    errors.extend(merr)
+    except CaptureDirError as exc:
+        errors.append(str(exc))
+    except CaptureCancelled as exc:
+        errors.append(f"live capture cancelled by {exc.signame}: the capture process group was terminated and "
+                      "reaped; no verdict can PASS")
+    finally:
+        cleanup_problem = cap.cleanup()
+        if cleanup_problem:
+            errors.append(cleanup_problem)
+    return candidate, binary, identity, local_node_name
+
+
+def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool) -> Dict[str, Any]:
     errors: List[str] = []
-    baseline: Any = None
     candidate: Any = None
     identity: Dict[str, Any] = verify_rustkube_identity(None)
     binary: Optional[Dict[str, Any]] = None
     local_node_name: Optional[str] = None
-    try:
-        baseline = load_json(args.baseline_report, "--baseline-report")
-    except InputError as exc:
-        errors.append(str(exc))
+    args._baseline_nodes = []
+    baseline = _load_baseline(args, errors)
 
     nodes: List[Any] = []
     for i, path in enumerate(args.rustkube_node_report):
@@ -1672,37 +2357,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
             errors.extend(merr)
     else:
-        binary, berr = inspect_release_binary(args.bin_dir)
-        errors.extend(berr)
-        shipped_kubectl = pathlib.Path(args.bin_dir) / "kubectl"
-        kubectl = args.kubectl or (
-            str(shipped_kubectl) if os.access(shipped_kubectl, os.X_OK) else (shutil.which("kubectl") or "kubectl"))
-        if not os.path.isfile(args.kubeconfig):
-            errors.append("--kubeconfig: file not found")
-        else:
-            vobj, verr = kubectl_server_version(kubectl, args.kubeconfig)
-            if verr:
-                errors.append(verr)
-            identity = verify_rustkube_identity(vobj)
-        # Never benchmark something that is not a verified RustKube release binary.
-        if not errors and identity.get("verified"):
-            local_node_name = resolve_local_node_name(
-                kubectl, args.kubeconfig, no_kubectl=("--no-kubectl" in (args.measure_arg or []))
-            )
-            with tempfile.TemporaryDirectory(prefix="rk-bench-") as tmp:
-                out = pathlib.Path(tmp) / "rustkube-capture.json"
-                cerr = run_live_capture(args, out, kubectl=kubectl, local_node_name=local_node_name)
-                if cerr:
-                    errors.append(cerr)
-                else:
-                    try:
-                        local = load_json(str(out), "measure.py capture")
-                    except InputError as exc:
-                        errors.append(str(exc))
-                    else:
-                        nodes.insert(0, local)
-                        candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
-                        errors.extend(merr)
+        candidate, binary, identity, local_node_name = _live_capture(args, nodes, errors)
 
     report = compare(
         baseline, candidate, identity,
@@ -1714,14 +2369,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode="report" if report_mode else "live",
         binary=binary,
         extra_errors=errors,
+        throughput_tolerance_pct=args.throughput_tolerance_pct,
     )
-    # Unmerged node hostnames (local capture + peers, e.g. after a per-node validation failure) are
-    # redacted too.
-    redact_names = list(_hostnames(*nodes))
+    # Unmerged node hostnames (local capture + peers + baseline nodes, e.g. after a per-node validation
+    # failure) are redacted too.
+    redact_names = list(_hostnames(*nodes, *args._baseline_nodes))
     if local_node_name and local_node_name not in redact_names:
         redact_names.append(local_node_name)
-        redact_names.sort(key=len, reverse=True)
-    report = redact(report, redact_names, secrets=_secret_tokens(args))
+    redact_names.sort(key=len, reverse=True)
+    return redact(report, redact_names, secrets=_secret_tokens(args))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    parser.report_out_hint = _prescan_report_out(argv_list)  # type: ignore[attr-defined]
+    args = parser.parse_args(argv_list)
+    parser.report_out_hint = args.report_out  # type: ignore[attr-defined]
+    live_mode, report_mode = _usage_checks(parser, args)
+
+    try:
+        report = _run_comparison(args, live_mode, report_mode)
+    except Exception as exc:
+        # Every validation/input failure ends in an atomic FAIL publication, never a crash that leaves a
+        # stale PASS report behind (Astra R4 P1-9). Only the exception type is reported (no input echo).
+        report = redact(failure_report("live" if live_mode else "report", [
+            f"input rejected: unexpected {type(exc).__name__} while validating inputs (malformed report?)"]),
+            [], secrets=_secret_tokens(args))
     if args.report_out:
         write_report(pathlib.Path(args.report_out), report)
     if not args.quiet:

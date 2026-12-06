@@ -1558,6 +1558,67 @@ def probe_bpftool(bpftool_bin: str = "bpftool", timeout: float = 5.0) -> Dict[st
     }
 
 
+def _kubectl_running_pods(
+    base_cmd: Sequence[str], node_name: Optional[str], timeout: float
+) -> Tuple[Optional[int], Optional[str], List[str]]:
+    """Running pod count (node-scoped when `node_name` is valid). Returns (count, clean node name, reasons)."""
+    reasons: List[str] = []
+    running_pods: Optional[int] = None
+    field_sel = "status.phase=Running"
+    clean_node_name: Optional[str] = None
+    if node_name:
+        if any(ch.isspace() or ch in ",=" or ord(ch) < 32 for ch in node_name):
+            reasons.append("invalid_node_name")
+        else:
+            clean_node_name = node_name
+            field_sel += f",spec.nodeName={clean_node_name}"
+    if not node_name or clean_node_name is not None:
+        try:
+            pres = subprocess.run(
+                list(base_cmd) + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if pres.returncode == 0 and pres.stdout.strip():
+                pdoc = json.loads(pres.stdout)
+                items = pdoc.get("items")
+                if isinstance(items, list):
+                    running_pods = len(items)
+            else:
+                reasons.append("kubectl_get_pods_failed")
+        except Exception as exc:
+            reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
+    return running_pods, clean_node_name, reasons
+
+
+def probe_kubectl_node_pods(
+    kubeconfig: Optional[str],
+    node_name: Optional[str],
+    enabled: bool = True,
+    timeout: float = 4.0,
+    kubectl_bin: str = "kubectl",
+) -> Dict[str, Any]:
+    """Per-interval node-scoped running pod count (Astra R4 P1-5).
+
+    Continuous captures refresh this on EVERY snapshot so the per-pod denominator is paired with the
+    memory observed in the same interval (a startup-only count goes stale when pods leave mid-run).
+    """
+    if not enabled or not node_name:
+        return {"running_pods": None, "node_scoped": False, "reason": "disabled_or_unscoped"}
+    exe = shutil.which(kubectl_bin)
+    if not exe:
+        return {"running_pods": None, "node_scoped": False, "reason": f"{kubectl_bin} not found in PATH"}
+    base_cmd = [exe] + (["--kubeconfig", kubeconfig] if kubeconfig else [])
+    running_pods, clean_node_name, reasons = _kubectl_running_pods(base_cmd, node_name, timeout)
+    return {
+        "running_pods": running_pods if clean_node_name else None,
+        "node_scoped": bool(clean_node_name),
+        "reason": "; ".join(reasons) or None,
+    }
+
+
 def probe_kubectl_metadata(
     kubeconfig: Optional[str] = None,
     node_name: Optional[str] = None,
@@ -1610,32 +1671,8 @@ def probe_kubectl_metadata(
     except Exception as exc:
         reasons.append(f"kubectl_version_error:{type(exc).__name__}")
 
-    field_sel = "status.phase=Running"
-    clean_node_name: Optional[str] = None
-    if node_name:
-        if any(ch.isspace() or ch in ",=" or ord(ch) < 32 for ch in node_name):
-            reasons.append("invalid_node_name")
-        else:
-            clean_node_name = node_name
-            field_sel += f",spec.nodeName={clean_node_name}"
-    if not node_name or clean_node_name is not None:
-        try:
-            pres = subprocess.run(
-                base_cmd + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            if pres.returncode == 0 and pres.stdout.strip():
-                pdoc = json.loads(pres.stdout)
-                items = pdoc.get("items")
-                if isinstance(items, list):
-                    running_pods = len(items)
-            else:
-                reasons.append("kubectl_get_pods_failed")
-        except Exception as exc:
-            reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
+    running_pods, clean_node_name, pod_reasons = _kubectl_running_pods(base_cmd, node_name, timeout)
+    reasons.extend(pod_reasons)
 
     avail = server_version is not None or running_pods is not None
     scope = (
@@ -1702,6 +1739,30 @@ def _build_ssl_context(
     return ctx
 
 
+class _RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow HTTP redirects on scrapes/probes (Astra R4 P1-6).
+
+    Every sample is attributed to the configured (validated, local) URL; following a 3xx to another
+    host would silently attribute remote measurements to this node and re-send the bearer token.
+    """
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect_refused:{code}", headers, None)
+
+
+def _no_redirect_opener(ssl_ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """urllib opener that refuses redirects and ignores *_proxy environment variables (no indirection)."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _RefuseRedirectHandler(),
+    )
+
+
 def scrape_metrics_endpoints(
     urls: Sequence[str],
     token: Optional[str] = None,
@@ -1737,6 +1798,7 @@ def scrape_metrics_endpoints(
     headers = {"Accept": "text/plain; version=0.0.4; charset=utf-8"}
     if token:
         headers["Authorization"] = f"Bearer {token.strip()}"
+    opener = _no_redirect_opener(ssl_ctx)
 
     seen_clean_counts: Dict[str, int] = {}
     for url in urls:
@@ -1761,7 +1823,7 @@ def scrape_metrics_endpoints(
         t0 = time.monotonic()
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 parsed = parse_prometheus_text(body, source=source_key)
@@ -1780,6 +1842,8 @@ def scrape_metrics_endpoints(
                 )
         except Exception as exc:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             statuses.append(
                 {
                     "url": clean_url,
@@ -1848,18 +1912,21 @@ def run_synthetic_probe(
 
     latencies_ms: List[float] = []
     errors = 0
+    opener = _no_redirect_opener(ssl_ctx)
     for _ in range(max(1, count)):
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 resp.read()
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 if getattr(resp, "status", 200) >= 500:
                     errors += 1
                 else:
                     latencies_ms.append(dt_ms)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             errors += 1
 
     if not latencies_ms:
@@ -3883,6 +3950,15 @@ class HarnessRunner:
             insecure=self.args.insecure_skip_verify,
             timeout=self.args.probe_timeout,
         )
+        # Node-scoped pod count refreshed per snapshot (Astra R4 P1-5): never pair this interval's memory
+        # with a pod count fetched once at startup.
+        kubectl_pods = probe_kubectl_node_pods(
+            self.args.kubeconfig,
+            self.args.node_name,
+            enabled=not self.args.no_kubectl,
+            timeout=self.args.probe_timeout,
+            kubectl_bin=getattr(self.args, "kubectl_bin", "kubectl"),
+        )
         return {
             "ts_wall": ts_wall,
             "ts_mono": ts_mono,
@@ -3895,6 +3971,7 @@ class HarnessRunner:
             "scrape_statuses": scrape_statuses,
             "ebpf": ebpf,
             "synthetic_probe": syn,
+            "kubectl_pods": kubectl_pods,
         }
 
     def _build_interval_sample(
@@ -3909,13 +3986,25 @@ class HarnessRunner:
             if prev_snap is not None
             else None
         )
+        # Pair memory and pod count from the SAME snapshot (Astra R4 P1-5). The startup kubectl_meta
+        # count is used only for legacy snapshots that carry no per-interval count at all.
+        interval_pods = curr_snap.get("kubectl_pods")
+        if isinstance(interval_pods, dict):
+            kubectl_pod_count = interval_pods.get("running_pods")
+            kubectl_scoped = bool(interval_pods.get("node_scoped"))
+            if kubectl_pod_count is None and not kubectl_scoped:
+                # unscoped (no --node-name): keep the startup cluster-wide figure as ignored diagnostics only
+                kubectl_pod_count = kubectl_meta.get("running_pods") if not kubectl_meta.get("node_scoped") else None
+        else:
+            kubectl_pod_count = kubectl_meta.get("running_pods")
+            kubectl_scoped = bool(kubectl_meta.get("node_scoped"))
         shim = compute_shim_accounting(
             curr_snap["detected_target"],
             curr_snap["mem_summary"],
             cli_pod_count=self.args.pod_count,
-            kubectl_pod_count=kubectl_meta.get("running_pods"),
+            kubectl_pod_count=kubectl_pod_count,
             metrics_pod_count=curr_snap["raw_metrics"].get("running_pods_metric"),
-            kubectl_node_scoped=bool(kubectl_meta.get("node_scoped")),
+            kubectl_node_scoped=kubectl_scoped,
             pod_count_node_name=self.args.node_name or None,
         )
         cpu = compute_cpu_and_scheduling(
@@ -4509,6 +4598,12 @@ class HarnessRunner:
             summary["shim_accounting"]["per_pod_shim_pss_bytes"] = round_opt(
                 med("per_pod_shim_pss_bytes"), 2
             )
+        # Per-pod runtime share = median of per-interval (runtime PSS / that interval's pod count) ratios, so
+        # the denominator is always the pod count observed alongside the memory (Astra R4 P1-5).
+        if med("per_pod_runtime_amortized_pss_bytes") is not None:
+            summary["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = round_opt(
+                med("per_pod_runtime_amortized_pss_bytes"), 2
+            )
 
         # Keep cgroup v2 & eBPF steady-state gauges aligned with medians
         cg = summary["memory_cgroup_v2"]
@@ -4731,6 +4826,7 @@ def _create_ts_trackers() -> Dict[str, StreamingStats]:
         "total_plumbing_excl_dns_rss_bytes",
         "rk_dns_pss_bytes",
         "per_pod_shim_pss_bytes",
+        "per_pod_runtime_amortized_pss_bytes",
         "api_p50_ms",
         "api_p95_ms",
         "api_p99_ms",
@@ -4788,6 +4884,7 @@ def _record_ts_sample(trackers: Dict[str, StreamingStats], sample: Dict[str, Any
     trackers["total_plumbing_excl_dns_rss_bytes"].add(mp.get("total_plumbing_excl_dns_rss_bytes"))
     trackers["rk_dns_pss_bytes"].add(mp.get("rk_dns_pss_bytes"))
     trackers["per_pod_shim_pss_bytes"].add(sh.get("per_pod_shim_pss_bytes"))
+    trackers["per_pod_runtime_amortized_pss_bytes"].add(sh.get("per_pod_runtime_amortized_pss_bytes"))
 
     api_all = (lat.get("api") or {}).get("all") or {}
     trackers["api_p50_ms"].add(api_all.get("p50_ms"))
@@ -5133,6 +5230,25 @@ def merge_node_reports(
             "rate_per_sec": round_opt(_sum_opt(o.get("rate_per_sec") for o in objs), 4),
         }
 
+    # Per-node API latency coverage (Astra R4 P1-3): the worst-node max / summed counts above lose which
+    # nodes actually contributed, so record every node's own window, counts, rates and percentiles
+    # (index-aligned with `merged_nodes`; no hostnames) for consumers to require full coverage.
+    def _node_api_coverage(idx: int, r: Dict[str, Any]) -> Dict[str, Any]:
+        api = (r.get("summary") or {}).get("latency", {}).get("api")
+        api = api if isinstance(api, dict) else {}
+        window = api.get("window")
+        entry: Dict[str, Any] = {
+            "node_index": idx,
+            "available": api.get("available") is True,
+            "window": window if isinstance(window, str) else None,
+        }
+        for fam in ("all", "writes", "reads"):
+            fobj = api.get(fam) if isinstance(api.get(fam), dict) else {}
+            entry[fam] = {k: fobj.get(k) for k in ("p50_ms", "p95_ms", "p99_ms", "count", "rate_per_sec")}
+        return entry
+
+    api_node_coverage = [_node_api_coverage(idx, r) for idx, r in enumerate(reports)]
+
     api_avail = any(r["summary"]["latency"]["api"]["available"] for r in reports)
     etcd_avail = any(r["summary"]["latency"]["etcd"]["available"] for r in reports)
     syn_avail = any(r["summary"]["latency"]["synthetic_probe"]["available"] for r in reports)
@@ -5148,6 +5264,8 @@ def merge_node_reports(
             "error_5xx_rate_per_sec": round_opt(
                 _sum_opt(r["summary"]["latency"]["api"].get("error_5xx_rate_per_sec") for r in reports), 4
             ),
+            "all_nodes_available": all(c["available"] for c in api_node_coverage),
+            "node_coverage": api_node_coverage,
         },
         "etcd": {
             "available": etcd_avail,

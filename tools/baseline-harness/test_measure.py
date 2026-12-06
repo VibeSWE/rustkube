@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 HARNESS_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HARNESS_DIR))
@@ -2187,6 +2188,173 @@ kubelet_running_pods{node="node-3"} 22
             )
             self.assertFalse(bad_meta["node_scoped"])
             self.assertIsNone(bad_meta["running_pods"])
+
+
+class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+    """`/to-local` -> 302 to the counting peer server; `/to-remote` -> 302 to a non-local address."""
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        loc = self.server.redirect_targets.get(self.path)  # type: ignore[attr-defined]
+        self.send_response(302)
+        self.send_header("Location", loc or "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _CountingHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.server.hits += 1  # type: ignore[attr-defined]
+        body = b"kubelet_running_pods 67\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestAstraR4Fixes(unittest.TestCase):
+    """Astra R4 P1-3 / P1-5 / P1-6 harness fixes."""
+
+    def _serve(self, handler: type) -> tuple[_ReusableTCPServer, int]:
+        srv = _ReusableTCPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, srv.server_address[1]
+
+    def test_r4_p1_6_scrape_and_probe_refuse_redirects(self) -> None:
+        peer, peer_port = self._serve(_CountingHandler)
+        peer.hits = 0  # type: ignore[attr-defined]
+        redir, port = self._serve(_RedirectHandler)
+        redir.redirect_targets = {  # type: ignore[attr-defined]
+            "/to-local": f"http://127.0.0.1:{peer_port}/metrics",
+            # non-local target (TEST-NET-1): refused before any connection is attempted
+            "/to-remote": "http://192.0.2.10:10250/metrics",
+        }
+        for path in ("/to-local", "/to-remote"):
+            t0 = time.monotonic()
+            parsed, statuses = measure.scrape_metrics_endpoints(
+                [f"http://127.0.0.1:{port}{path}"], token="secret-token", timeout=5.0
+            )
+            self.assertLess(time.monotonic() - t0, 4.0, path)
+            self.assertEqual(parsed, {}, path)
+            self.assertEqual(len(statuses), 1)
+            self.assertFalse(statuses[0]["ok"], path)
+            self.assertEqual(statuses[0]["status"], 302, path)
+            self.assertIn("redirect_refused", statuses[0]["error"], path)
+            self.assertNotIn("192.0.2.10", json.dumps(statuses))  # the redirect target is never recorded
+            # The redirect-target pod gauge is never attributed to this node.
+            raw = measure.extract_raw_metrics(parsed, ok_endpoints=set(), local_node_names=["n"])
+            self.assertIsNone(raw.get("running_pods_metric"))
+            syn = measure.run_synthetic_probe(f"http://127.0.0.1:{port}{path}", count=2, timeout=5.0)
+            self.assertFalse(syn["available"], path)
+            self.assertEqual(syn["errors"], 2, path)
+        self.assertEqual(peer.hits, 0)  # type: ignore[attr-defined]
+        # control: the peer itself is reachable, so a 0 hit count above means "not followed"
+        parsed, statuses = measure.scrape_metrics_endpoints([f"http://127.0.0.1:{peer_port}/metrics"])
+        self.assertTrue(statuses[0]["ok"])
+        self.assertEqual(peer.hits, 1)  # type: ignore[attr-defined]
+
+    def _fake_rk_node(self, root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+        proc, cg = root / "proc", root / "cg"
+        proc.mkdir()
+        cg.mkdir()
+        (proc / "meminfo").write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
+        _write_fake_proc_entry(proc, 300, "rustkube-server", ["/usr/bin/rustkube-server-single"],
+                               pss_kib=24_576, pss_anon_kib=17_408, pss_file_kib=7_168, rss_kib=25_600,
+                               priv_dirty_kib=17_000, cgroup_rel="/system.slice/rustkube.service")
+        _write_fake_proc_entry(proc, 302, "rustkube-rt", ["/usr/bin/rustkube-rt"], pss_kib=2_048,
+                               pss_anon_kib=1_024, pss_file_kib=1_024, rss_kib=2_200, priv_dirty_kib=1_000,
+                               cgroup_rel="/system.slice/rustkube.service")
+        _write_fake_cgroup(cg, "/system.slice/rustkube.service", current=30 * measure.MIB,
+                           anon=20 * measure.MIB, file_b=8 * measure.MIB, shmem=512 * measure.KIB,
+                           slab_unreclaimable=measure.MIB, sock=64 * measure.KIB, pagetables=128 * measure.KIB)
+        return proc, cg
+
+    def test_r4_p1_5_pod_count_refreshed_and_paired_per_interval(self) -> None:
+        """Pods leave mid-capture (30 -> 10): every interval's per-pod runtime share uses ITS OWN pod count,
+        never the startup kubectl count."""
+        startup_meta = {"available": True, "reason": None, "server_version": "v1.37.3-rustkube",
+                        "running_pods": 30, "running_pods_scope": "node", "node_scoped": True}
+        calls: list[int] = []
+
+        def interval_pods(*_a: object, **_kw: object) -> dict:
+            calls.append(1)
+            n = 30 if len(calls) <= 2 else 10  # snapshots 0-1 see 30 pods, later snapshots see 10
+            return {"running_pods": n, "node_scoped": True, "reason": None}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc, cg = self._fake_rk_node(root)
+            samples = root / "samples.jsonl"
+            args = measure.build_arg_parser().parse_args([
+                "--target", "rustkube", "--proc-root", str(proc), "--cgroup-root", str(cg),
+                "--node-name", "local-worker-a", "--bpftool-bin", "nonexistent-bpftool",
+                "--duration", "0.8s", "--interval", "0.2s", "--samples-out", str(samples),
+                "-o", str(root / "out.json"),
+            ])
+            with unittest.mock.patch.object(measure, "probe_kubectl_metadata", return_value=startup_meta), \
+                    unittest.mock.patch.object(measure, "probe_kubectl_node_pods", side_effect=interval_pods):
+                rep = measure.HarnessRunner(args).run()
+            lines = [json.loads(x) for x in samples.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertGreaterEqual(len(lines), 3)
+        seen = []
+        for s in lines:
+            sh = s["shim_accounting"]
+            rt = s["memory_process"]["by_role"]["runtime_daemon"]["pss_bytes"]
+            self.assertEqual(sh["pod_count_source"], "kubectl_node_scoped")
+            self.assertEqual(sh["pod_count_node_name"], "local-worker-a")
+            self.assertEqual(sh["per_pod_runtime_amortized_pss_bytes"], round(rt / sh["pod_count"], 2))
+            seen.append(sh["pod_count"])
+        self.assertEqual(seen[0], 30)
+        self.assertEqual(seen[-1], 10)
+        last = lines[-1]["shim_accounting"]
+        rt = lines[-1]["memory_process"]["by_role"]["runtime_daemon"]["pss_bytes"]
+        self.assertNotEqual(last["per_pod_runtime_amortized_pss_bytes"], round(rt / 30, 2))
+        # The report's per-pod runtime share is the median of the interval-paired ratios.
+        ratios = [x["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] for x in lines]
+        summary_ratio = rep["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"]
+        self.assertGreaterEqual(summary_ratio, min(ratios) - 0.01)
+        self.assertLessEqual(summary_ratio, max(ratios) + 0.01)
+        self.assertEqual(rep["summary"]["shim_accounting"]["pod_count"], 10)
+
+        # Direct pairing: a snapshot whose interval count is unavailable never falls back to the stale
+        # startup count (node-scoped kubectl failed this interval -> next source, never 30).
+        runner = measure.HarnessRunner(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, cg = self._fake_rk_node(pathlib.Path(tmp))
+            runner.args.proc_root, runner.args.cgroup_root = str(proc), str(cg)
+            with unittest.mock.patch.object(measure, "probe_kubectl_node_pods",
+                                            return_value={"running_pods": None, "node_scoped": True,
+                                                          "reason": "kubectl_get_pods_failed"}):
+                snap = runner._take_raw_snapshot()
+            sample = runner._build_interval_sample(None, snap, startup_meta)
+        self.assertNotEqual(sample["shim_accounting"]["pod_count"], 30)
+        self.assertNotEqual(sample["shim_accounting"]["pod_count_source"], "kubectl_node_scoped")
+
+    def test_r4_p1_3_merge_records_per_node_latency_coverage(self) -> None:
+        make = TestReviewRegressionFixes._make_valid_rk_report
+        reports = [make(self, hostname=h) for h in ("cov-node-a", "cov-node-b", "cov-node-c")]
+        for r in reports[1:]:
+            r["summary"]["latency"]["api"]["available"] = False
+            r["summary"]["latency"]["api"]["window"] = "cumulative_fallback"
+        merged = measure.merge_node_reports(reports)
+        api = merged["summary"]["latency"]["api"]
+        self.assertTrue(api["available"])  # the worst-node merge alone still looks available ...
+        self.assertFalse(api["all_nodes_available"])  # ... but per-node coverage records the gap
+        cov = api["node_coverage"]
+        self.assertEqual([c["node_index"] for c in cov], [0, 1, 2])
+        self.assertEqual([c["available"] for c in cov], [True, False, False])
+        self.assertEqual([c["window"] for c in cov][1:], ["cumulative_fallback"] * 2)
+        for c in cov:
+            self.assertEqual(sorted(c["writes"]), ["count", "p50_ms", "p95_ms", "p99_ms", "rate_per_sec"])
+        self.assertNotIn("cov-node", json.dumps(cov))  # index-aligned with merged_nodes, no hostnames
 
 
 if __name__ == "__main__":

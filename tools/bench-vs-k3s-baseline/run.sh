@@ -18,6 +18,13 @@
 #       --server-version-json <kubectl-version.json> \
 #       --report-out <comparison.json>
 #
+#   # Baseline inputs: --baseline-report <merged.json> and/or the K3s per-node captures
+#   # (--baseline-node-report <k3s-node-X.json>, repeatable). The archived Phase-0 merge
+#   # predates per-node pod-count provenance + latency coverage, so it only qualifies
+#   # when its per-node captures are supplied too (re-merged and field-for-field
+#   # corroborated). The write-latency SLO also needs an observed, positive write rate
+#   # on both sides within --throughput-tolerance-pct (default 10) of each other.
+#
 #   # (a) live: verify the shipped release binary + serving identity, capture THIS
 #   #     node (single-node capture), merge with the 2 peer nodes' captures, compare.
 #   #     --measure-arg accepts only allowlisted --flag=VALUE tuning tokens; gate inputs

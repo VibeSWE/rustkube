@@ -18,10 +18,14 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -67,6 +71,8 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
                 duration: float = 86400.0, version: str = "") -> Dict[str, Any]:
     shim_total = shim_count * shim_pss_each
     core = cp_pss + rt_pss + shim_total
+    # core RSS == sum of the included by_role RSS (control plane + runtime + shims; Astra R4 P1-4)
+    core_rss = (cp_pss + cp_pss // 20) + rt_pss + shim_total
     return {
         "schema_version": 1,
         "harness_version": measure.HARNESS_VERSION,
@@ -85,10 +91,10 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
                 "process_count": 2 + shim_count, "core_process_count": 2 + shim_count,
                 "smaps_rollup_processes": 2 + shim_count, "pss_approximate": False,
                 "pss_approximate_processes": 0, "pss_missing_processes": 0,
-                "total_plumbing_pss_bytes": core, "total_plumbing_rss_bytes": core + core // 20,
+                "total_plumbing_pss_bytes": core, "total_plumbing_rss_bytes": core_rss,
                 "total_plumbing_pss_anon_bytes": core * 3 // 4, "total_plumbing_pss_file_bytes": core // 4,
                 "total_plumbing_private_dirty_bytes": core * 2 // 3,
-                "total_plumbing_excl_dns_pss_bytes": core, "total_plumbing_excl_dns_rss_bytes": core + core // 20,
+                "total_plumbing_excl_dns_pss_bytes": core, "total_plumbing_excl_dns_rss_bytes": core_rss,
                 "rk_dns_pss_bytes": 0, "external_dns_pss_bytes": 0,
                 "total_plumbing_with_rk_dns_pss_bytes": core,
                 "rustkube_memory_bytes": cp_pss // 2 if target == "rustkube" else None,
@@ -223,9 +229,16 @@ def node_with(idx: int, path: Tuple[str, ...], value: Any) -> List[Dict[str, Any
     return nodes
 
 
+_DEFAULT_BASE = object()
+
+
 def cli_report(mod: Any, *, nodes: Optional[List[Any]] = None, rk_report: Any = None,
-               live: bool = False, extra: Tuple[str, ...] = ()) -> Dict[str, Any]:
-    """Run `mod.main` end-to-end on temp files; a usage error becomes {"verdict": "EXIT<code>"}."""
+               live: bool = False, extra: Tuple[str, ...] = (), base: Any = _DEFAULT_BASE,
+               base_nodes: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """Run `mod.main` end-to-end on temp files; a usage error becomes {"verdict": "EXIT<code>"}.
+
+    `base=None` omits `--baseline-report`; `base_nodes` adds `--baseline-node-report` per entry.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
 
@@ -234,7 +247,11 @@ def cli_report(mod: Any, *, nodes: Optional[List[Any]] = None, rk_report: Any = 
             p.write_text(json.dumps(obj), encoding="utf-8")
             return str(p)
 
-        argv = ["--baseline-report", w("k3s.json", k3s_cluster())]
+        argv: List[str] = []
+        if base is not None:
+            argv += ["--baseline-report", w("k3s.json", k3s_cluster() if base is _DEFAULT_BASE else base)]
+        for i, n in enumerate(base_nodes or []):
+            argv += ["--baseline-node-report", w(f"k3s-node{i}.json", n)]
         if rk_report is not None:
             argv += ["--rustkube-report", w("rk.json", rk_report)]
         for i, n in enumerate(nodes or []):
@@ -316,8 +333,9 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("pss_over_96", lambda m: c(m, k3s_cluster(), _cand_with(
             ("memory_process", "total_plumbing_excl_dns_pss_bytes"), pss_ok + 1)), "FAIL",
          ("bench_3node_pss_hard_gate", "FAIL")),
-        ("pss_exactly_96", lambda m: c(m, k3s_cluster(), _cand_with(
-            ("memory_process", "total_plumbing_excl_dns_pss_bytes"), pss_ok)), "PASS",
+        # 3 x (30 MiB control plane + 2 MiB runtime) == 96 MiB exactly, with consistent per-role PSS/RSS.
+        ("pss_exactly_96", lambda m: c(m, k3s_cluster(), merged(
+            [rk_node(n, cp_pss=pss_ok // 3 - 2 * MIB) for n in NODE_NAMES])), "PASS",
          ("bench_3node_pss_hard_gate", "PASS")),
         ("pss_single_node", lambda m: c(m, k3s_node("bench-node-a"), rk_node("bench-node-a")), "FAIL",
          ("bench_3node_pss_hard_gate", "FAIL")),
@@ -452,7 +470,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
-    ] + astra_r2_scenarios() + astra_r3_scenarios()
+    ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios()
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +704,8 @@ def r3_positive_shim_pss_zero_count() -> List[Dict[str, Any]]:
     mem["by_role"]["pod_shim"] = _role(0, pss, pss // 2, pss // 2, pss, pss // 2)
     mem["total_plumbing_pss_bytes"] += pss
     mem["total_plumbing_excl_dns_pss_bytes"] += pss
+    mem["total_plumbing_rss_bytes"] += pss  # keep core RSS consistent with its roles (R4 P1-4)
+    mem["total_plumbing_excl_dns_rss_bytes"] += pss
     sh = nodes[0]["summary"]["shim_accounting"]
     sh.update(shim_process_count=0, shim_total_pss_bytes=pss, shim_total_rss_bytes=pss,
               per_pod_shim_pss_bytes=round(pss / 23, 2))
@@ -845,6 +865,252 @@ def astra_r3_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
         # --- R3 P1-6: live capture passes verified local --node-name internally ---
         ("r3_p1_6_live_passes_verified_node_name", r3_live_passes_verified_node_name, "PASS", None),
         ("r3_p1_6_live_rejects_foreign_node_name", r3_live_rejects_foreign_local_node_name, "FAIL", None),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Astra R4 P1 repro fixtures & scenarios
+# ---------------------------------------------------------------------------
+
+
+def phase0_k3s_node(hostname: str, **kw: Any) -> Dict[str, Any]:
+    """Archived Phase-0 per-node K3s capture: written before `pod_count_node_name` existed (R2)."""
+    rep = k3s_node(hostname, **kw)
+    del rep["summary"]["shim_accounting"]["pod_count_node_name"]
+    return rep
+
+
+def phase0_k3s_nodes() -> List[Dict[str, Any]]:
+    return [phase0_k3s_node(n) for n in NODE_NAMES]
+
+
+def phase0_archived_merge(nodes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """The archived Phase-0 merged K3s baseline shape: the Phase-0 merge never wrote
+    `node_pod_count_sources` / `node_pod_count_node_names` nor per-node latency coverage."""
+    rep = merged(copy.deepcopy(phase0_k3s_nodes() if nodes is None else nodes))
+    sh = rep["summary"]["shim_accounting"]
+    del sh["node_pod_count_sources"], sh["node_pod_count_node_names"]
+    api = rep["summary"]["latency"]["api"]
+    del api["node_coverage"], api["all_nodes_available"]
+    return rep
+
+
+def r4_archived_tampered() -> Dict[str, Any]:
+    """An archived merge whose core PSS no longer matches the per-node captures supplied with it."""
+    rep = phase0_archived_merge()
+    rep["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"] -= 64 * MIB
+    return rep
+
+
+def r4_phase0_nodes_reordered() -> List[Dict[str, Any]]:
+    nodes = phase0_k3s_nodes()
+    return [nodes[1], nodes[0], nodes[2]]
+
+
+def r4_phase0_kubectl_scoped_without_name() -> List[Dict[str, Any]]:
+    """Archived node b claims a kubectl node-scoped pod count but never recorded which node it scoped."""
+    nodes = phase0_k3s_nodes()
+    nodes[1]["summary"]["shim_accounting"]["pod_count_source"] = "kubectl_node_scoped"
+    return nodes
+
+
+def _api_fams(api: Dict[str, Any], **fields: Any) -> None:
+    for fam in ("all", "writes", "reads"):
+        api[fam].update(fields)
+
+
+def r4_cumulative_fallback_nodes() -> List[Dict[str, Any]]:
+    """Astra R4 P1-2 repro: node b observed NO requests; measure.py fell back to lifetime histograms and
+    forced its interval rates to 0, while the worst-node merge still shows a fine p95."""
+    nodes = rk_nodes()
+    api = nodes[1]["summary"]["latency"]["api"]
+    api["window"] = "cumulative_fallback"
+    _api_fams(api, rate_per_sec=0.0)
+    return nodes
+
+
+def r4_lifetime_window_with_rates() -> List[Dict[str, Any]]:
+    """Node b's latency comes from lifetime counters (`cumulative`) although rates look positive."""
+    nodes = rk_nodes()
+    nodes[1]["summary"]["latency"]["api"]["window"] = "cumulative"
+    return nodes
+
+
+def r4_zero_read_rate() -> List[Dict[str, Any]]:
+    """Node b's read family saw no throughput in its window (rate 0) but still reports percentiles."""
+    nodes = rk_nodes()
+    nodes[1]["summary"]["latency"]["api"]["reads"]["rate_per_sec"] = 0.0
+    return nodes
+
+
+def r4_merged_coverage_fallback() -> Dict[str, Any]:
+    """Merged candidate whose node #2 coverage entry is a cumulative fallback with zero rates."""
+    rep = rk_cluster()
+    cov = rep["summary"]["latency"]["api"]["node_coverage"][2]
+    cov["window"] = "cumulative_fallback"
+    _api_fams(cov, rate_per_sec=0.0)
+    return rep
+
+
+def r4_rk_writes_rate(rate: float) -> Dict[str, Any]:
+    return merged([rk_node(n, api_writes=_lat(5.0, 14.0, 22.0, 60_000, rate)) for n in NODE_NAMES])
+
+
+def r4_k3s_two_nodes_without_api() -> Dict[str, Any]:
+    """Astra R4 P1-3 repro: 2 of 3 baseline nodes lack API latency. Node a carries the cluster-equivalent
+    throughput, so the merged figures (worst-node p95, summed counts and rates) look complete."""
+    nodes = [k3s_node(NODE_NAMES[0], api_all=_lat(5.4, 23.7, 89.0, 400_000, 13.8),
+                      api_writes=_lat(6.0, 24.6, 8200.0, 60_000, 2.1),
+                      api_reads=_lat(5.0, 20.0, 60.0, 340_000, 11.7))]
+    for n in NODE_NAMES[1:]:
+        node = k3s_node(n)
+        api = node["summary"]["latency"]["api"]
+        api["available"] = False
+        api["reason"] = "metric_not_present_in_scrape"
+        for fam in ("all", "writes", "reads"):
+            api[fam] = {"p50_ms": None, "p95_ms": None, "p99_ms": None, "count": 0, "rate_per_sec": None}
+        nodes.append(node)
+    return merged(nodes)
+
+
+def r4_zero_rss_total_nodes() -> List[Dict[str, Any]]:
+    """Astra R4 P1-4 repro: `total_plumbing_excl_dns_rss_bytes = 0` on every candidate node."""
+    nodes = rk_nodes()
+    for node in nodes:
+        node["summary"]["memory_process"]["total_plumbing_excl_dns_rss_bytes"] = 0
+    return nodes
+
+
+def r4_zero_rss_consistent_nodes() -> List[Dict[str, Any]]:
+    """Zero RSS everywhere (totals AND every role), so only `RSS >= PSS` can reject it."""
+    nodes = rk_nodes()
+    for node in nodes:
+        mem = node["summary"]["memory_process"]
+        mem["total_plumbing_excl_dns_rss_bytes"] = mem["total_plumbing_rss_bytes"] = 0
+        for role in mem["by_role"].values():
+            role["rss_bytes"] = 0
+        node["summary"]["shim_accounting"]["runtime_daemon_rss_bytes"] = 0
+    return nodes
+
+
+def r4_rss_role_mismatch() -> List[Dict[str, Any]]:
+    """Node c's core RSS (> PSS) is 64 MiB above the RSS of the roles it is supposed to sum."""
+    nodes = rk_nodes()
+    nodes[2]["summary"]["memory_process"]["total_plumbing_excl_dns_rss_bytes"] += 64 * MIB
+    return nodes
+
+
+def r4_array_pod_source() -> List[Dict[str, Any]]:
+    nodes = rk_nodes()
+    nodes[1]["summary"]["shim_accounting"]["pod_count_source"] = ["metrics_kubelet_running_pods"]
+    return nodes
+
+
+def r4_typed_rejection(mod: Any) -> Dict[str, Any]:
+    """Astra R4 P1-9: an array-valued pod_count_source is a typed validation error (not a crash)."""
+    rep = cli_report(mod, nodes=r4_array_pod_source())
+    typed = any("pod_count_source has invalid type list" in e for e in rep.get("errors") or [])
+    return {"verdict": rep.get("verdict") if typed else f"UNTYPED-{rep.get('verdict')}",
+            "errors": rep.get("errors")}
+
+
+def r4_internal_error_published(mod: Any) -> Dict[str, Any]:
+    """Astra R4 P1-9: any unexpected exception still publishes an atomic FAIL report."""
+    real = mod._mod if isinstance(mod, _Proxy) else mod
+    orig = real.parity_checks
+
+    def boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("synthetic")
+
+    real.parity_checks = boom
+    try:
+        return cli_report(mod, nodes=rk_nodes())
+    finally:
+        real.parity_checks = orig
+
+
+LEAKY_PEER_HOST = "secret-peer-host-7f3a"
+
+
+def r4_missing_peer_path_leak(mod: Any) -> Dict[str, Any]:
+    """Astra R4 P1-10: a missing peer report whose path embeds a hostname leaks nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        missing = root / f"{LEAKY_PEER_HOST}.example.internal" / "rk-node-b.json"
+        paths = []
+        for i, node in ((0, rk_node(NODE_NAMES[0])), (2, rk_node(NODE_NAMES[2]))):
+            p = root / f"node{i}.json"
+            p.write_text(json.dumps(node), encoding="utf-8")
+            paths.append(str(p))
+        base, ver, out = root / "k3s.json", root / "v.json", root / "out.json"
+        base.write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+        ver.write_text(json.dumps(RK_VERSION), encoding="utf-8")
+        mod.main(["--baseline-report", str(base), "--rustkube-node-report", paths[0],
+                  "--rustkube-node-report", str(missing), "--rustkube-node-report", paths[1],
+                  "--server-version-json", str(ver), "--report-out", str(out), "--quiet"])
+        text = out.read_text(encoding="utf-8")
+    rep = json.loads(text)
+    if LEAKY_PEER_HOST in text or str(missing) in text or str(root) in text:
+        return {"verdict": "LEAK", "errors": rep.get("errors")}
+    exact = "--rustkube-node-report[1]: file not found" in rep.get("errors", [])
+    return {"verdict": rep["verdict"] if exact else "INEXACT", "errors": rep.get("errors")}
+
+
+def astra_r4_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def c(mod: Any, base: Any, cand: Any, **kw: Any) -> Dict[str, Any]:
+        return mod.compare(base, cand, mod.verify_rustkube_identity(RK_VERSION), **kw)
+
+    def n(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return cli_report(mod, nodes=nodes)
+
+    wg = "bench_api_write_p95_normal"
+    return [
+        # --- R4 P1-1: archived Phase-0 K3s baseline via its per-node captures (strict provenance) ---
+        ("r4_p1_1_archived_merge_alone_rejected", lambda m: c(m, phase0_archived_merge(), rk_cluster()),
+         "FAIL", None),
+        ("r4_p1_1_archived_nodes_reconstructed_ok", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=None, base_nodes=phase0_k3s_nodes()), "PASS", (wg, "PASS")),
+        ("r4_p1_1_archived_merge_plus_nodes_ok", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=phase0_archived_merge(), base_nodes=phase0_k3s_nodes()), "PASS", None),
+        ("r4_p1_1_archived_merge_tampered", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=r4_archived_tampered(), base_nodes=phase0_k3s_nodes()), "FAIL", None),
+        ("r4_p1_1_archived_merge_node_order_mismatch", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=phase0_archived_merge(), base_nodes=r4_phase0_nodes_reordered()),
+         "FAIL", None),
+        ("r4_p1_1_archived_kubectl_scoped_without_name", lambda m: cli_report(
+            m, nodes=rk_nodes(), base=None, base_nodes=r4_phase0_kubectl_scoped_without_name()), "FAIL", None),
+        # --- R4 P1-2: observed window + positive, equivalent write throughput ---
+        ("r4_p1_2_node_cumulative_fallback", lambda m: n(m, r4_cumulative_fallback_nodes()), "FAIL", None),
+        ("r4_p1_2_node_lifetime_window_with_rates", lambda m: n(m, r4_lifetime_window_with_rates()),
+         "FAIL", None),
+        ("r4_p1_2_node_zero_read_rate", lambda m: n(m, r4_zero_read_rate()), "FAIL", None),
+        # the observation window is validated per node BEFORE merging (not only by the merged write gate)
+        ("r4_p1_2_premerge_node_zero_read_rate", lambda m: _vn(m, r4_zero_read_rate()), "FAIL", None),
+        ("r4_p1_2_premerge_node_cumulative_fallback", lambda m: _vn(m, r4_cumulative_fallback_nodes()),
+         "FAIL", None),
+        ("r4_p1_2_merged_coverage_fallback", lambda m: c(m, k3s_cluster(), r4_merged_coverage_fallback()),
+         "FAIL", (wg, "FAIL")),
+        ("r4_p1_2_write_rate_not_equivalent", lambda m: c(m, k3s_cluster(), r4_rk_writes_rate(1.4)), "FAIL",
+         (wg, "FAIL")),
+        ("r4_p1_2_write_rate_within_tolerance", lambda m: c(m, k3s_cluster(), r4_rk_writes_rate(0.75)), "PASS",
+         (wg, "PASS")),
+        ("r4_p1_2_write_rate_tolerance_knob", lambda m: c(m, k3s_cluster(), r4_rk_writes_rate(1.4),
+                                                          throughput_tolerance_pct=60.0), "PASS", (wg, "PASS")),
+        # --- R4 P1-3: per-node latency coverage on multi-node baselines ---
+        ("r4_p1_3_baseline_two_nodes_without_api", lambda m: c(m, r4_k3s_two_nodes_without_api(), rk_cluster()),
+         "FAIL", None),
+        ("r4_p1_3_baseline_missing_node_coverage", lambda m: c(m, del_path(k3s_cluster(), (
+            "summary", "latency", "api", "node_coverage")), rk_cluster()), "FAIL", None),
+        # --- R4 P1-4: core RSS validated against PSS and its included roles ---
+        ("r4_p1_4_zero_rss_total_every_node", lambda m: n(m, r4_zero_rss_total_nodes()), "FAIL", None),
+        ("r4_p1_4_zero_rss_consistent_every_node", lambda m: n(m, r4_zero_rss_consistent_nodes()), "FAIL", None),
+        ("r4_p1_4_rss_role_mismatch", lambda m: n(m, r4_rss_role_mismatch()), "FAIL", None),
+        ("r4_p1_4_merged_zero_rss", lambda m: c(m, k3s_cluster(), set_path(rk_cluster(), (
+            "summary", "memory_process", "total_plumbing_excl_dns_rss_bytes"), 0)), "FAIL", None),
+        # --- R4 P1-9 / P1-10: typed input errors, atomic FAIL publication, no path leakage ---
+        ("r4_p1_9_array_pod_source_typed", r4_typed_rejection, "FAIL", None),
+        ("r4_p1_9_internal_error_published", r4_internal_error_published, "FAIL", None),
+        ("r4_p1_10_missing_peer_path_not_leaked", r4_missing_peer_path_leak, "FAIL", None),
     ]
 
 
@@ -1074,7 +1340,14 @@ class HarnessSchemaContractTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 # ... the per-node captures are validated individually, then merged and compared.
                 node_args = [a for path in rk_nodes for a in ("--rustkube-node-report", path)]
+                # The mock k3s apiserver serves ~half the write rate of the mock RustKube one: at the default
+                # 10% tolerance the write-latency SLO is not judged at an equivalent workload (R4 P1-2).
                 rc = cb.main(["--baseline-report", str(k3s_merged), *node_args,
+                              "--server-version-json", str(vjson), "--report-out", str(out), "--quiet"])
+                rep = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(rc, 1)
+                self.assertIn("write workload not equivalent", gate(rep, "bench_api_write_p95_normal")["detail"])
+                rc = cb.main(["--baseline-report", str(k3s_merged), *node_args, "--throughput-tolerance-pct", "90",
                               "--server-version-json", str(vjson), "--report-out", str(out), "--quiet"])
                 text = out.read_text(encoding="utf-8")
                 rep = json.loads(text, parse_constant=lambda s: self.fail(f"non-strict JSON constant {s}"))
@@ -1292,7 +1565,9 @@ class AstraR1BlockerTests(unittest.TestCase):
 
     def test_p1_1_single_capture_labeled_3node_fails_gate_but_would_otherwise_pass(self) -> None:
         cand = rk_single_labeled_3node()
-        rep = run_compare(k3s_cluster(), cand)
+        # (a single node carries 1/3 of the cluster's write throughput; R4 P1-2's equivalence check is
+        # relaxed here so the identity gate is the only failing criterion under test)
+        rep = run_compare(k3s_cluster(), cand, throughput_tolerance_pct=100.0)
         g = gate(rep, "bench_3node_pss_hard_gate")
         self.assertEqual((rep["verdict"], g["status"], g["counts_for_gate"]), ("FAIL", "FAIL", False))
         self.assertLess(g["actual"], cb.PSS_3NODE_LIMIT_MIB)  # the PSS value itself would have passed
@@ -1330,8 +1605,14 @@ class AstraR1BlockerTests(unittest.TestCase):
     # --- P1-3 ---------------------------------------------------------------------------
     def test_p1_3_merge_would_hide_bad_node_but_per_node_validation_fails_closed(self) -> None:
         nodes = _zero_write_node_set()
-        hidden = run_compare(k3s_cluster(), merged(copy.deepcopy(nodes)))
-        self.assertEqual(hidden["verdict"], "PASS", "fixture no longer demonstrates the merge-hides-gap hazard")
+        # The worst-node max / summed counts of the merge still hide node b's missing writes ...
+        hidden = merged(copy.deepcopy(nodes))
+        self.assertIsNotNone(hidden["summary"]["latency"]["api"]["writes"]["p95_ms"])
+        self.assertGreater(hidden["summary"]["latency"]["api"]["writes"]["count"], 0)
+        # ... but since Astra R4 P1-3 the merge records per-node coverage, so even the merged report fails.
+        rep = run_compare(k3s_cluster(), hidden)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("merged node #1: latency.api.writes.count 0" in e for e in rep["errors"]), rep["errors"])
         cand, errors = cb.merge_validated_nodes(nodes, 1)
         self.assertIsNone(cand)
         self.assertTrue(any(e.startswith("rustkube node report #1: required api_write_p95_ms") for e in errors),
@@ -1551,7 +1832,8 @@ class AstraR2BlockerTests(unittest.TestCase):
     def test_p1_4_single_host_k3s_baseline_rejected(self) -> None:
         base = k3s_single_host_labeled_3node()
         self.assertEqual(cb.distinct_node_identities(base)[0], 1)
-        rep = run_compare(base, rk_cluster())
+        # (throughput equivalence relaxed: a single host has 1/3 of the write rate; topology is under test)
+        rep = run_compare(base, rk_cluster(), throughput_tolerance_pct=100.0)
         self.assertEqual(rep["verdict"], "FAIL")
         self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["PASS"] * 3)  # only topology fails it
         row = next(r for r in rep["parity"] if r["field"] == "distinct_node_identities")
@@ -1873,6 +2155,9 @@ class AstraR3BlockerTests(unittest.TestCase):
                     "--rustkube-node-report", str(peer_c_path),
                     f"--measure-arg=--metrics-url=http://127.0.0.1:{port}/metrics",
                     "--measure-arg=--rate-window=0.1s",
+                    # the mock metrics server's write rate is unrelated to the fixture baseline's; this test
+                    # is about node-scoped pod counts, so only "both sides positive" is required (R4 P1-2)
+                    "--throughput-tolerance-pct", "100",
                     "--report-out", str(out_path),
                     "--quiet",
                 ])
@@ -2178,6 +2463,379 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
 
 
+class AstraR4BlockerTests(unittest.TestCase):
+    """Astra R4 P1 regression tests (each P1 has a direct repro; scenarios also feed the mutation table)."""
+
+    setUp = CliTests.setUp
+    tearDown = CliTests.tearDown
+    _write = CliTests._write
+    _node_args = CliTests._node_args
+    _main = CliTests._main
+    _live_fixture = CliTests._live_fixture
+    _live = CliTests._live
+
+    # --- P1-1 ---------------------------------------------------------------------------
+    def test_p1_1_archived_phase0_shape_and_per_node_provenance_qualify(self) -> None:
+        archived = phase0_archived_merge()
+        self.assertNotIn("node_pod_count_sources", archived["summary"]["shim_accounting"])
+        nodes = phase0_k3s_nodes()
+        self.assertTrue(all("pod_count_node_name" not in n["summary"]["shim_accounting"] for n in nodes))
+        # (a) the archived merge alone fails the provenance contract ...
+        rep = run_compare(archived, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("node_pod_count_sources missing" in e and "--baseline-node-report" in e
+                            for e in rep["errors"]), rep["errors"])
+        # (b) ... its per-node captures re-merge cleanly with full provenance ...
+        base, errs = cb.reconstruct_baseline(None, copy.deepcopy(nodes), 1)
+        self.assertEqual(errs, [])
+        sh = base["summary"]["shim_accounting"]
+        self.assertEqual(sh["node_pod_count_sources"], ["metrics_kubelet_running_pods"] * 3)
+        self.assertEqual(sh["node_pod_count_node_names"], [None] * 3)
+        self.assertEqual(len(base["summary"]["latency"]["api"]["node_coverage"]), 3)
+        self.assertEqual(cb.validate_report(base, "k3s baseline", "k3s"), [])
+        # (c) ... and the archived merge + its per-node captures qualify, field-for-field corroborated.
+        base2, errs = cb.reconstruct_baseline(copy.deepcopy(archived), copy.deepcopy(nodes), 1)
+        self.assertEqual(errs, [])
+        self.assertEqual(base2["summary"]["shim_accounting"]["node_pod_count_sources"],
+                         sh["node_pod_count_sources"])
+        rc, rep = self._main(*[a for i, n in enumerate(nodes) for a in (
+            "--baseline-node-report", self._write(f"phase0-{i}.json", n))],
+            "--baseline-report", self._write("phase0-merged.json", archived),
+            *self._node_args(), "--server-version-json", self.ver)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["errors"])
+        self.assertEqual(rep["baseline_k3s"]["distinct_node_identities"], 3)
+        for name in NODE_NAMES:
+            self.assertNotIn(name, json.dumps(rep))
+        # Strict provenance is kept: tampered / reordered archives and unscoped kubectl counts fail.
+        _, errs = cb.reconstruct_baseline(r4_archived_tampered(), copy.deepcopy(nodes), 1)
+        self.assertTrue(any("total_plumbing_excl_dns_pss_bytes does not match" in e for e in errs), errs)
+        _, errs = cb.reconstruct_baseline(copy.deepcopy(archived), r4_phase0_nodes_reordered(), 1)
+        self.assertTrue(any("merged_nodes differ" in e for e in errs), errs)
+        _, errs = cb.reconstruct_baseline(None, r4_phase0_kubectl_scoped_without_name(), 1)
+        self.assertTrue(any("kubectl_node_scoped pod count without a recorded pod_count_node_name" in e
+                            for e in errs), errs)
+        # The relaxation never applies to RustKube candidate nodes.
+        cand = rk_nodes()
+        del cand[0]["summary"]["shim_accounting"]["pod_count_node_name"]
+        self.assertTrue(any("pod_count_node_name missing" in e for e in cb.validate_node_reports(cand, 1)))
+
+    # --- P1-2 ---------------------------------------------------------------------------
+    def test_p1_2_zero_throughput_and_cumulative_fallback_rejected(self) -> None:
+        # Repro: a capture that observed no requests (lifetime histograms, rates forced to 0).
+        errs = cb.validate_node_reports(r4_cumulative_fallback_nodes(), 1)
+        self.assertTrue(any("#1: latency.api.window='cumulative_fallback'" in e for e in errs), errs)
+        self.assertTrue(any("#1: latency.api.writes.rate_per_sec == 0" in e for e in errs), errs)
+        rep = cli_report(cb, nodes=r4_cumulative_fallback_nodes())
+        self.assertEqual(rep["verdict"], "FAIL")
+        # Merged candidate whose node #2 fell back: the write SLO is not judged (13.8 req/s baseline).
+        rep = run_compare(k3s_cluster(), r4_merged_coverage_fallback())
+        g = gate(rep, "bench_api_write_p95_normal")
+        self.assertEqual((rep["verdict"], g["status"]), ("FAIL", "FAIL"))
+        self.assertIn("not observed in the capture window", g["detail"])
+        # Zero measured write throughput on the merged summary, even with intact coverage.
+        cand = set_path(rk_cluster(), ("summary", "latency", "api", "writes", "rate_per_sec"), 0.0)
+        g = gate(run_compare(k3s_cluster(), cand), "bench_api_write_p95_normal")
+        self.assertEqual(g["status"], "FAIL")
+        self.assertIn("no writes observed", g["detail"])
+        # Inequivalent workload (2x the baseline write rate) cannot pass; within tolerance it can.
+        g = gate(run_compare(k3s_cluster(), r4_rk_writes_rate(1.4)), "bench_api_write_p95_normal")
+        self.assertEqual(g["status"], "FAIL")
+        self.assertIn("write workload not equivalent", g["detail"])
+        g = gate(run_compare(k3s_cluster(), r4_rk_writes_rate(0.75)), "bench_api_write_p95_normal")
+        self.assertEqual(g["status"], "PASS", g["detail"])
+        # No baseline -> no equivalence proof -> FAIL.
+        gates = cb.evaluate_exit_criteria(rk_cluster(), 1)
+        self.assertEqual(next(x for x in gates if x["id"] == "bench_api_write_p95_normal")["status"], "FAIL")
+        # Baseline side: a K3s baseline whose nodes observed nothing is rejected too.
+        base = merged([k3s_node(n) for n in NODE_NAMES])
+        for c in base["summary"]["latency"]["api"]["node_coverage"]:
+            c["window"] = "cumulative_fallback"
+            _api_fams(c, rate_per_sec=0.0)
+        rep = run_compare(base, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any(e.startswith("k3s baseline: merged node #0: latency.api.window") for e in rep["errors"]))
+
+    # --- P1-3 ---------------------------------------------------------------------------
+    def test_p1_3_two_of_three_baseline_nodes_without_api_latency_fail(self) -> None:
+        base = r4_k3s_two_nodes_without_api()
+        api = base["summary"]["latency"]["api"]
+        # the worst-node merge alone looks complete (available, p95 present, equivalent write rate) ...
+        self.assertIs(api["available"], True)
+        self.assertIsNotNone(api["writes"]["p95_ms"])
+        self.assertAlmostEqual(api["writes"]["rate_per_sec"], 2.1)
+        rep = run_compare(base, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        for i in (1, 2):
+            self.assertIn(f"k3s baseline: merged node #{i}: latency.api unavailable", rep["errors"])
+        self.assertFalse(any("merged node #0" in e for e in rep["errors"]), rep["errors"])
+        # ... a merged report without per-node coverage at all is rejected as well.
+        rep = run_compare(del_path(k3s_cluster(), ("summary", "latency", "api", "node_coverage")), rk_cluster())
+        self.assertTrue(any("node_coverage missing" in e for e in rep["errors"]), rep["errors"])
+
+    # --- P1-4 ---------------------------------------------------------------------------
+    def test_p1_4_zero_rss_alongside_positive_pss_rejected(self) -> None:
+        for nodes in (r4_zero_rss_total_nodes(), r4_zero_rss_consistent_nodes()):
+            errs = cb.validate_node_reports(nodes, 1)
+            for i in range(3):
+                self.assertTrue(any(e.startswith(f"rustkube node report #{i}: memory_process.total_plumbing_excl_"
+                                                 "dns_rss_bytes (0) < core PSS") and "zero RSS" in e
+                                    for e in errs), errs)
+            self.assertEqual(cli_report(cb, nodes=nodes)["verdict"], "FAIL")
+        errs = cb.validate_node_reports(r4_rss_role_mismatch(), 1)
+        self.assertTrue(any("#2: memory_process.total_plumbing_excl_dns_rss_bytes" in e and "!= sum of included"
+                            in e for e in errs), errs)
+        rep = run_compare(k3s_cluster(), set_path(rk_cluster(), (
+            "summary", "memory_process", "total_plumbing_excl_dns_rss_bytes"), 0))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(cb.core_rss_problems(rk_node("x")["summary"]["memory_process"]), [])
+
+    # --- P1-7 ---------------------------------------------------------------------------
+    _SPAWNER = (
+        "import os, signal, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)'])\n"
+        "tmp = sys.argv[1] + '.tmp'\n"
+        "open(tmp, 'w').write(f'{os.getpid()} {child.pid}')\n"
+        "os.replace(tmp, sys.argv[1])\n"
+        "time.sleep(600)\n"
+    )
+
+    def _wait_for(self, path: pathlib.Path, timeout: float = 60.0) -> List[int]:
+        deadline = time.monotonic() + timeout
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, "child never started")
+            time.sleep(0.02)
+        return [int(x) for x in path.read_text(encoding="utf-8").split()]
+
+    def _assert_gone(self, pids: List[int]) -> None:
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError, msg=f"pid {pid} survived"):
+                os.kill(pid, 0)
+
+    def test_p1_7_run_timeout_kills_and_reaps_whole_process_group(self) -> None:
+        pidfile = self.root / "pids"
+        rc, _out, err = cb._run([sys.executable, "-c", self._SPAWNER, str(pidfile)], timeout=1.5)
+        self.assertEqual((rc, err), (124, "timed out after 2s"))
+        self._assert_gone(self._wait_for(pidfile, 1.0))  # incl. the SIGTERM-ignoring grandchild
+
+    def test_p1_7_signal_deferred_across_spawn_and_teardown(self) -> None:
+        seen: List[int] = []
+
+        def outer_handler(signum: int, _frame: Any) -> None:
+            seen.append(signum)
+
+        prev = {s: signal.signal(s, outer_handler) for s in cb.CANCEL_SIGNALS}
+        try:
+            real_popen = subprocess.Popen
+
+            def popen_then_sigterm(*a: Any, **kw: Any) -> Any:
+                proc = real_popen(*a, **kw)
+                os.kill(os.getpid(), signal.SIGTERM)  # arrives between spawn and handler registration
+                return proc
+
+            pidfile = self.root / "pids-spawn"
+            with unittest.mock.patch.object(cb.subprocess, "Popen", popen_then_sigterm):
+                with self.assertRaises(cb.CaptureCancelled) as cm:
+                    cb._run([sys.executable, "-c", self._SPAWNER, str(pidfile)], timeout=60)
+            self.assertEqual(cm.exception.signum, signal.SIGTERM)
+            self.assertEqual(cm.exception.signame, "SIGTERM")
+            if pidfile.exists():
+                self._assert_gone([int(x) for x in pidfile.read_text(encoding="utf-8").split()])
+            real_term = cb._terminate_process_group
+
+            def term_with_sigint(proc: Any, *a: Any, **kw: Any) -> None:
+                os.kill(os.getpid(), signal.SIGINT)  # arrives during teardown: deferred, then drained
+                real_term(proc, *a, **kw)
+
+            with unittest.mock.patch.object(cb, "_terminate_process_group", term_with_sigint):
+                with self.assertRaises(cb.CaptureCancelled) as cm:
+                    cb._run([sys.executable, "-c", "pass"], timeout=60)
+            self.assertEqual(cm.exception.signum, signal.SIGINT)
+            self.assertEqual(seen, [])  # never leaked to the previous handlers
+            for s in cb.CANCEL_SIGNALS:  # previous handlers restored
+                self.assertIs(signal.getsignal(s), outer_handler)
+            self.assertEqual(cb._run([sys.executable, "-c", "print('ok')"], timeout=60)[:2], (0, "ok\n"))
+        finally:
+            for s, h in prev.items():
+                signal.signal(s, h)
+
+    def test_p1_7_sigterm_sigint_cancel_live_capture_and_reap_group(self) -> None:
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        stub = self.root / "hanging_measure.py"
+        pidfile = self.root / "capture-pids"
+        stub.write_text(
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)'])\n"
+            f"tmp = {str(pidfile)!r} + '.tmp'\n"
+            "open(tmp, 'w').write(f'{os.getpid()} {child.pid}')\n"
+            f"os.replace(tmp, {str(pidfile)!r})\n"
+            "time.sleep(600)\n", encoding="utf-8")
+        out = self.root / "cancel.json"
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            out.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")  # stale PASS from a previous run
+            if pidfile.exists():
+                pidfile.unlink()
+            proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--baseline-report", self.base, "--bin-dir", fx["bin"],
+                 "--kubeconfig", fx["kubeconfig"], "--kubectl", fx["kubectl"], "--measure-py", str(stub),
+                 *self._node_args(self.nodes[1:]), "--report-out", str(out), "--quiet"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                pids = self._wait_for(pidfile)
+                proc.send_signal(sig)
+                _o, err = proc.communicate(timeout=60)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(proc.returncode, 1, err.decode()[-2000:])
+            rep = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertTrue(any(f"live capture cancelled by {sig.name}" in e for e in rep["errors"]), rep["errors"])
+            self._assert_gone(pids)
+
+    # --- P1-8 ---------------------------------------------------------------------------
+    def test_p1_8_swapped_capture_directory_detected(self) -> None:
+        parent = self.root / "private-parent"
+        parent.mkdir(mode=0o700)
+        cap = cb.PrivateCaptureDir(str(parent)).open()
+        try:
+            self.assertTrue(cap.child_output_path().startswith(f"/proc/self/fd/{cap.fd}/"))
+            pathlib.Path(cap.child_output_path()).write_text('{"genuine": true}', encoding="utf-8")
+            self.assertIsNone(cap.verify())
+            real = parent / str(cap.name)
+            self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o700)
+            os.rename(real, parent / "moved-away")
+            real.mkdir(mode=0o700)
+            (real / cb.CAPTURE_FILE_NAME).write_text('{"forged": true}', encoding="utf-8")
+            self.assertIn("identity changed", cap.verify() or "")
+            self.assertEqual(cap.read_capture(), {"genuine": True})  # pinned fd, never the swapped path
+        finally:
+            problem = cap.cleanup()
+        self.assertIn("swapped", problem or "")
+        self.assertEqual((real / cb.CAPTURE_FILE_NAME).read_text(encoding="utf-8"), '{"forged": true}')
+        self.assertEqual(os.listdir(parent / "moved-away"), [])  # pinned contents cleaned through the fd
+        # unswapped run: cleanup removes everything and reports nothing
+        cap = cb.PrivateCaptureDir(str(parent)).open()
+        name = cap.name
+        pathlib.Path(cap.child_output_path()).write_text("{}", encoding="utf-8")
+        self.assertIsNone(cap.cleanup())
+        self.assertFalse((parent / str(name)).exists())
+
+    def test_p1_8_untrusted_parent_and_unsafe_capture_files_refused(self) -> None:
+        loose = self.root / "loose"
+        loose.mkdir()
+        os.chmod(loose, 0o777)
+        with self.assertRaises(cb.CaptureDirError):
+            cb.PrivateCaptureDir(str(loose)).open()
+        os.chmod(loose, 0o1777)
+        self.assertIsNone(cb.trusted_parent_problem(os.stat(loose)))
+        link = self.root / "link-parent"
+        link.symlink_to(loose)
+        with self.assertRaises(cb.CaptureDirError):
+            cb.PrivateCaptureDir(str(link)).open()  # O_NOFOLLOW on the parent
+        target = self.root / "elsewhere.json"
+        target.write_text('{"forged": true}', encoding="utf-8")
+        for make in ("symlink", "hardlink", "fifo"):
+            cap = cb.PrivateCaptureDir(str(loose)).open()
+            try:
+                dst = pathlib.Path(cap.child_output_path())
+                if make == "symlink":
+                    dst.symlink_to(target)
+                elif make == "hardlink":
+                    os.link(target, dst)
+                else:
+                    os.mkfifo(dst)
+                with self.assertRaises(cb.InputError, msg=make):
+                    cap.read_capture()
+            finally:
+                cap.cleanup()
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"forged": true}')
+
+    def test_p1_8_live_capture_with_swapped_directory_fails(self) -> None:
+        fx = self._live_fixture(RK_VERSION, rk_node(NODE_NAMES[0]))
+        forged = self._write("forged.json", rk_node(NODE_NAMES[0]))
+        good = self._write("good.json", rk_node(NODE_NAMES[0]))
+        realfile = self.root / "swapped-real-path"
+        stub = self.root / "swapping_measure.py"
+        stub.write_text(
+            "import os, shutil, sys\n"
+            "out = sys.argv[sys.argv.index('-o') + 1]\n"
+            f"shutil.copy({good!r}, out)\n"
+            "real = os.readlink(os.path.dirname(out))\n"
+            f"open({str(realfile)!r}, 'w').write(real)\n"
+            "os.rename(real, real + '.moved')\n"
+            "os.mkdir(real, 0o700)\n"
+            f"shutil.copy({forged!r}, os.path.join(real, 'rustkube-capture.json'))\n", encoding="utf-8")
+        fx["measure"] = str(stub)
+        try:
+            rc, rep = self._live(fx, *self._node_args(self.nodes[1:]))
+        finally:
+            if realfile.exists():
+                real = realfile.read_text(encoding="utf-8")
+                shutil.rmtree(real, ignore_errors=True)
+                shutil.rmtree(real + ".moved", ignore_errors=True)
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertTrue(any("identity changed" in e for e in rep["errors"]), rep["errors"])
+        self.assertTrue(any("left untouched" in e for e in rep["errors"]), rep["errors"])
+        self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["FAIL"] * 3)
+        self.assertNotIn("distinct_node_identities", rep["rustkube"])  # forged capture never merged
+
+    # --- P1-9 ---------------------------------------------------------------------------
+    def test_p1_9_array_pod_source_overwrites_stale_pass_with_fail(self) -> None:
+        out = self.root / "out.json"
+        rc, rep = self._main("--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"))
+        bad = r4_array_pod_source()
+        paths = [self._write(f"arr{i}.json", n) for i, n in enumerate(bad)]
+        rc = cb.main(["--baseline-report", self.base, *self._node_args(paths), "--server-version-json", self.ver,
+                      "--report-out", str(out), "--quiet"])  # no unlink: the PASS report is still there
+        rep = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertIn("rustkube node report #1: shim_accounting.pod_count_source has invalid type list "
+                      "(expected string or null)", rep["errors"])
+        # merged-report provenance lists are type-checked too (no TypeError on set membership)
+        base = set_path(k3s_cluster(), ("summary", "shim_accounting", "node_pod_count_sources"),
+                        [["x"], "metrics_kubelet_running_pods", "metrics_kubelet_running_pods"])
+        self.assertTrue(any("non-string entries" in e for e in run_compare(base, rk_cluster())["errors"]))
+        # any unexpected exception -> atomic FAIL publication over the stale PASS
+        self._main("--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver)
+        with unittest.mock.patch.object(cb, "parity_checks", side_effect=RuntimeError("boom")):
+            rc = cb.main(["--baseline-report", self.base, *self._node_args(), "--server-version-json", self.ver,
+                          "--report-out", str(out), "--quiet"])
+        rep = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["FAIL"] * 3)
+        self.assertTrue(any("unexpected RuntimeError" in e for e in rep["errors"]), rep["errors"])
+        # a usage error (exit 2) also replaces a stale PASS
+        out.write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                cb.main(["--baseline-report", self.base, "--report-out", str(out), "--min-latency-samples", "0"])
+        self.assertEqual(cm.exception.code, 2)
+        rep = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((rep["verdict"], rep["mode"]), ("FAIL", "usage_error"))
+
+    # --- P1-10 --------------------------------------------------------------------------
+    def test_p1_10_missing_peer_path_with_hostname_never_published(self) -> None:
+        rep = r4_missing_peer_path_leak(cb)
+        self.assertEqual(rep["verdict"], "FAIL", rep["errors"])
+        self.assertIn("--rustkube-node-report[1]: file not found", rep["errors"])
+        # baseline node inputs and stdout follow the same rule
+        missing = self.root / f"{LEAKY_PEER_HOST}.lan" / "k3s-node-c.json"
+        out = self.root / "leak.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cb.main(["--baseline-node-report", self._write("bn0.json", phase0_k3s_node(NODE_NAMES[0])),
+                     "--baseline-node-report", str(missing), *self._node_args(), "--server-version-json", self.ver,
+                     "--report-out", str(out)])
+        for text in (out.read_text(encoding="utf-8"), buf.getvalue()):
+            self.assertNotIn(LEAKY_PEER_HOST, text)
+            self.assertNotIn(str(self.root), text)
+        self.assertIn("--baseline-node-report[1]: file not found", json.loads(out.read_text())["errors"])
+
+
 # (description, exact unique substring of compare_baseline.py, replacement)
 MUTATIONS: List[Tuple[str, str, str]] = [
     ("pss gate <= becomes <", "ok = mib <= PSS_3NODE_LIMIT_MIB", "ok = mib < PSS_3NODE_LIMIT_MIB"),
@@ -2195,13 +2853,15 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     # Astra R1 P1-2: control-plane PSS must be > 0.
     ("P1-2 control-plane PSS unchecked", "        if problem is not None or not cp_pss:", "        if False:"),
     # Astra R1 P1-3: per-node validation before merging.
-    ("P1-3 per-node validation skipped", "    errors = validate_node_reports(nodes, min_samples)\n    if errors:",
+    ("P1-3 per-node validation skipped",
+     "    errors = validate_node_reports(nodes, min_samples, target=target, label=label, archived_scope=archived_scope)\n"
+     "    if errors:",
      "    errors = []\n    if errors:"),
-    ("P1-3 per-node required metrics unchecked",
-     "            _v, problem = _sampled_value(node, path, cpath, min_samples, 1.0)\n            if problem is not None:",
-     "            _v, problem = _sampled_value(node, path, cpath, min_samples, 1.0)\n            if False:"),
-    ("P1-3 per-node api availability unchecked",
-     "        if not api_ok:\n", "        if False:\n"),
+    # ("P1-3 per-node required metrics unchecked" / "per-node api availability unchecked" are equivalent
+    # mutants since Astra R4: `validate_report` now requires, per node, an available API with a delta
+    # window, >= min_samples observations, finite percentiles and positive rates for every family, and
+    # checks core PSS/RSS/control-plane PSS itself; the R1 checks remain as defense in depth and are
+    # asserted directly in AstraR1BlockerTests.test_p1_3_each_per_node_defect_detected.)
     ("P1-3 pre-merged --rustkube-report accepted",
      "            if isinstance(candidate, dict) and candidate.get(\"mode\") == \"merged_cluster\":",
      "            if False:"),
@@ -2215,8 +2875,8 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("write p95 <= becomes <", "ok = v <= API_WRITE_P95_LIMIT_MS", "ok = v < API_WRITE_P95_LIMIT_MS"),
     ("write sample floor dropped", "if cproblem is not None or (cnt or 0) < min_samples:",
      "if cproblem is not None:"),
-    ("api availability ignored", "if not isinstance(api, dict) or api.get(\"available\") is not True:",
-     "if not isinstance(api, dict):"),
+    # ("api availability ignored" in the write gate is an equivalent mutant since Astra R4: the gate's
+    # `write_throughput_problem` requires an observed, available API window on both sides.)
     ("per-pod strict < becomes <=", "ok = v < PER_POD_OVERHEAD_LIMIT_BYTES", "ok = v <= PER_POD_OVERHEAD_LIMIT_BYTES"),
     ("per-pod drops shim share", "total = (shim_pp or 0.0) + (rt_pp or 0.0)", "total = (rt_pp or 0.0)"),
     ("zero pods accepted", "    if not pods:\n        return None, \"shim_accounting.pod_count == 0",
@@ -2357,6 +3017,56 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("R3 P1-6 live capture accepts foreign local_node_name",
      "        if not _valid_identity(local_node_name) or not _valid_identity(os_host) or not _same_node(\n",
      "        if False and (\n"),
+    # Astra R4 P1-1: archived Phase-0 K3s baseline only via validated + re-merged per-node captures.
+    ("R4 P1-1 archived merge corroboration dropped",
+     "        errors = corroborate_archived_merge(archived, merged_rep)\n", "        errors = []\n"),
+    ("R4 P1-1 archived field mismatch accepted", "        if abs((a or 0.0) - (b or 0.0)) > 1e-3:", "        if False:"),
+    ("R4 P1-1 archived node order unchecked",
+     "    if archived.get(\"merged_nodes\") != remerged.get(\"merged_nodes\"):", "    if False:"),
+    ("R4 P1-1 archived scope reconstruction dropped",
+     "label=BASELINE_NODE_LABEL,\n                                               archived_scope=True)",
+     "label=BASELINE_NODE_LABEL,\n                                               archived_scope=False)"),
+    ("R4 P1-1 archived relaxation applied to candidate nodes",
+     "                          archived_scope: bool = False) -> Tuple[Optional[Dict[str, Any]], List[str]]:",
+     "                          archived_scope: bool = True) -> Tuple[Optional[Dict[str, Any]], List[str]]:"),
+    # Astra R4 P1-2: observed delta window, positive interval rates, equivalent write throughput.
+    ("R4 P1-2 observed window unchecked",
+     "    if not isinstance(window, str) or window not in OBSERVED_API_WINDOWS:", "    if False:"),
+    ("R4 P1-2 zero interval rate accepted",
+     "        elif not rate:\n            problems.append(f\"latency.api.{fam}.rate_per_sec == 0",
+     "        elif False:\n            problems.append(f\"latency.api.{fam}.rate_per_sec == 0"),
+    ("R4 P1-2 observation checks not applied to reports",
+     "        errors.extend(f\"{role}: {p}\" for p in latency_observation_problems(report, min_samples))\n",
+     "        pass\n"),
+    ("R4 P1-2 write throughput equivalence dropped", "    if d > tolerance_pct + _EPS:", "    if False:"),
+    ("R4 P1-2 write gate ignores throughput",
+     "        elif (tput := write_throughput_problem(baseline, candidate, min_samples, throughput_tolerance_pct)):",
+     "        elif (tput := None):"),
+    ("R4 P1-2 throughput tolerance knob ignored",
+     "        gates = evaluate_exit_criteria(candidate, min_samples, baseline, throughput_tolerance_pct)",
+     "        gates = evaluate_exit_criteria(candidate, min_samples, baseline)"),
+    # Astra R4 P1-3: per-node latency coverage of every merged node.
+    ("R4 P1-3 merged per-node coverage ignored",
+     "        problems.extend(f\"merged node #{i}: {p}\" for p in api_observation_problems(entry, min_samples))",
+     "        pass"),
+    ("R4 P1-3 merged coverage presence unchecked",
+     "    if not isinstance(cov, list) or not cov or not isinstance(names, list) or len(cov) != len(names):",
+     "    if False:"),
+    # Astra R4 P1-4: core RSS >= core PSS and == sum of included role RSS.
+    ("R4 P1-4 RSS below PSS accepted", "    if pp is None and rss_v + 0.5 < (pss or 0.0):", "    if False:"),
+    ("R4 P1-4 RSS role consistency dropped", "    if abs(rss_v - included) > 0.5:", "    if False:"),
+    ("R4 P1-4 RSS checks not applied",
+     "        errors.extend(f\"{role}: {p}\" for p in core_rss_problems(mem))\n", ""),
+    # Astra R4 P1-9: typed provenance + every failure published as an atomic FAIL report.
+    ("R4 P1-9 provenance type check dropped",
+     "        if not _str_or_none(shim.get(field)):\n            return [f\"{role}: shim_accounting.{field} has invalid type",
+     "        if False:\n            return [f\"{role}: shim_accounting.{field} has invalid type"),
+    ("R4 P1-9 catch-all FAIL publication removed",
+     "    except Exception as exc:\n        # Every validation/input failure",
+     "    except ZeroDivisionError as exc:\n        # Every validation/input failure"),
+    # Astra R4 P1-10: input errors name the role/index only, never the raw path.
+    ("R4 P1-10 raw path echoed", "        raise InputError(f\"{what}: file not found\") from None",
+     "        raise InputError(f\"{what}: file not found: {path}\") from None"),
 ]
 
 
@@ -2366,7 +3076,8 @@ class MutationTests(unittest.TestCase):
     def test_mutants_are_killed(self) -> None:
         src = SCRIPT.read_text(encoding="utf-8")
         survivors: List[str] = []
-        with tempfile.TemporaryDirectory() as tmp:
+        # Mutants that break capture-dir cleanup must not litter the real TMPDIR: scope it to `tmp`.
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(tempfile, "tempdir", tmp):
             for idx, (desc, old, new) in enumerate(MUTATIONS):
                 self.assertEqual(src.count(old), 1, f"mutation anchor drifted: {desc}")
                 path = pathlib.Path(tmp) / f"mutant_{idx}.py"
