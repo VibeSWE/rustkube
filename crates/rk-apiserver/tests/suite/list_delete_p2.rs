@@ -2,6 +2,9 @@
 //! upstream `kube-apiserver` v1.37.3 responses.
 
 use rk_apiserver::ApiPipeline;
+use rk_apiserver::rest::{RestReply, RestRequest};
+use rk_client_api::Identity;
+use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
 use rk_wire::Method;
 use serde_json::{Value, json};
@@ -15,6 +18,27 @@ fn api() -> ApiPipeline<MvccCacher> {
 
 fn req(api: &ApiPipeline<MvccCacher>, m: Method, p: &str, body: Value) -> (u16, Value) {
     json_of(call(api, m, p, &body))
+}
+
+fn req_accept(api: &ApiPipeline<MvccCacher>, m: Method, p: &str, accept: &str) -> (u16, Value) {
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let reply = block_on(api.handle(&RestRequest {
+        method: m,
+        target: p,
+        accept,
+        content_type: "",
+        body: &[],
+        identity: &id,
+        user_agent: "kubectl/v1.37.3",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    }));
+    let RestReply::Response(r) = reply else {
+        panic!("unexpected streaming reply for {p}");
+    };
+    let v = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    (r.code, v)
 }
 
 /// `(code, reason, message)` of a `400`-style Status reply.
@@ -128,6 +152,25 @@ fn ls8_selector_errors_match_upstream_text() {
             "/api/v1/namespaces/ns/configmaps?fieldSelector=a%3Db%3Dc",
             "invalid field selector: unescaped character in value: 61",
         ),
+        // LS8 R3: field-selector terms are sorted before validation (`fields/selector.go:432`).
+        (
+            "/api/v1/pods?fieldSelector=z,a",
+            "invalid selector: 'z,a'; can't understand 'a'",
+        ),
+        (
+            "/api/v1/pods?fieldSelector=z,a%3Db%3Dc",
+            "invalid field selector: unescaped character in value: 61",
+        ),
+        // LS8 R3: continue-token decode error matches upstream wrapped decoder error (`interfaces.go:375`).
+        (
+            "/api/v1/configmaps?continue=abc",
+            "invalid continue token: continue key is not valid: invalid character 'i' looking for beginning of value",
+        ),
+        // LS8 R3: non-printing Unicode is quoted with `\uXXXX` (`field/errors.go:131`).
+        (
+            "/api/v1/pods?labelSelector=k%3Da%E2%80%8Bb",
+            "unable to parse requirement: values[0][k]: Invalid value: \"a\\u200bb\": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')",
+        ),
     ];
     for (p, msg) in cases {
         assert_eq!(fail(&a, p), bad_request(msg), "{p}");
@@ -140,9 +183,72 @@ fn ls8_selector_errors_match_upstream_text() {
         ),
         bad_request("unable to parse requirement: found 'prod' expected: '('")
     );
+    // LS8 R3: `resourceVersionMatch=Bogus` returns 422 with ListOptions envelope,
+    // structured cause, and `""` in supported values (`validation.go:41`).
+    let (c, s) = req(
+        &a,
+        Method::Get,
+        "/api/v1/configmaps?resourceVersion=1&resourceVersionMatch=Bogus",
+        Value::Null,
+    );
+    assert_eq!(c, 422, "{s}");
+    assert_eq!(s["reason"], "Invalid", "{s}");
+    assert_eq!(
+        s["message"],
+        "ListOptions.meta.k8s.io \"\" is invalid: resourceVersionMatch: Unsupported value: \"Bogus\": supported values: \"Exact\", \"NotOlderThan\", \"\"",
+        "{s}"
+    );
+    assert_eq!(s["details"]["group"], "meta.k8s.io", "{s}");
+    assert_eq!(s["details"]["kind"], "ListOptions", "{s}");
+    assert_eq!(
+        s["details"]["causes"][0],
+        json!({
+            "reason": "FieldValueNotSupported",
+            "message": "Unsupported value: \"Bogus\": supported values: \"Exact\", \"NotOlderThan\", \"\"",
+            "field": "resourceVersionMatch"
+        }),
+        "{s}"
+    );
+    // LS8 R3: `as=PartialObjectMetadata` on a list returns 406 naming the list type
+    // (`endpoints/handlers/response.go:418`), and `as=PartialObjectMetadataList` on
+    // a single object returns 406 naming the object type (`response.go:438`).
+    let (c, s) = req_accept(
+        &a,
+        Method::Get,
+        "/api/v1/configmaps",
+        "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1",
+    );
+    assert_eq!(c, 406, "{s}");
+    assert_eq!(s["reason"], "NotAcceptable", "{s}");
+    assert_eq!(
+        s["message"],
+        "you requested PartialObjectMetadata, but the requested object is a list (*core.ConfigMapList)",
+        "{s}"
+    );
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/ns/configmaps",
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "pm1"}}),
+    );
+    assert_eq!(c, 201, "{o}");
+    let (c, s) = req_accept(
+        &a,
+        Method::Get,
+        "/api/v1/namespaces/ns/configmaps/pm1",
+        "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1",
+    );
+    assert_eq!(c, 406, "{s}");
+    assert_eq!(s["reason"], "NotAcceptable", "{s}");
+    assert_eq!(
+        s["message"],
+        "you requested PartialObjectMetadataList, but the requested object is not a list (*core.ConfigMap)",
+        "{s}"
+    );
 }
 
-/// LS10: `namespaces` is only served at the cluster path.
+/// LS10: `namespaces` is only served at the cluster path, empty path segments
+/// (`//`) are 404, and extra segments after `/status` or `/finalize` are 404.
 #[test]
 fn ls10_namespaces_under_a_namespace_is_404() {
     let a = api();
@@ -159,11 +265,55 @@ fn ls10_namespaces_under_a_namespace_is_404() {
         "/api/v1/namespaces/ls-a/namespaces/ls-a/status",
         "/api/v1/watch/namespaces/ls-a/namespaces",
         "/api/v1/namespaces/ls-a/nodes",
+        // LS10 R3 (`installer.go:503,534`):
+        "/api/v1/namespaces//nodes",
+        "/api/v1/namespaces/ls-a/status/extra",
+        "/api/v1/namespaces/ls-a/finalize/extra",
     ] {
         let (c, s) = req(&a, Method::Get, p, Value::Null);
         assert_eq!(c, 404, "{p}: {s}");
         assert_eq!(s["reason"], "NotFound", "{p}: {s}");
     }
+    // B1 integration note: nested `/namespaces/{ns}/namespaces/{x}` is 404 for DELETE too.
+    for p in [
+        "/api/v1/namespaces/review/namespaces/x",
+        "/api/v1/namespaces/ls-a/namespaces/ls-a",
+    ] {
+        let (c, s) = req(&a, Method::Delete, p, Value::Null);
+        assert_eq!(c, 404, "DELETE {p}: {s}");
+        assert_eq!(s["reason"], "NotFound", "DELETE {p}: {s}");
+    }
+    // B1 integration note: DELETECOLLECTION does not trim fieldSelector keys (`delete.go:249`).
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/review/configmaps",
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}}),
+    );
+    assert_eq!(c, 201, "{o}");
+    let (c, s) = req(
+        &a,
+        Method::Delete,
+        "/api/v1/namespaces/review/configmaps?fieldSelector=%20metadata.name%3Dx",
+        Value::Null,
+    );
+    assert_eq!(c, 400, "{s}");
+    assert_eq!(s["reason"], "BadRequest", "{s}");
+    assert_eq!(
+        s["message"],
+        format!("\" metadata.name\" {DEFAULT_ONLY}"),
+        "{s}"
+    );
+    // Object `x` must still exist after the rejected deletecollection.
+    let (c, _) = req(
+        &a,
+        Method::Get,
+        "/api/v1/namespaces/review/configmaps/x",
+        Value::Null,
+    );
+    assert_eq!(c, 200);
+
+    // Ordinary namespace GET, `/status` GET, and `/finalize` PUT retain their routes.
     for p in [
         "/api/v1/namespaces",
         "/api/v1/namespaces/ls-a",
@@ -172,10 +322,72 @@ fn ls10_namespaces_under_a_namespace_is_404() {
         let (c, s) = req(&a, Method::Get, p, Value::Null);
         assert_eq!(c, 200, "{p}: {s}");
     }
+    let (c, fin) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/ls-a/finalize",
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ls-a"}}),
+    );
+    assert_eq!(c, 200, "{fin}");
 }
 
-/// DL6: `DELETE` returns the deleted object exactly for the stores upstream
-/// builds with `ReturnDeletedObject: true`, and a `Status` otherwise
+/// Merge-overlap check with B4 (`t3/a2-list-selectors-r3`): exercises
+/// `labelSelector=num>3` and `fieldSelector=spec.host=...` over HTTP so any
+/// combined-branch regression fails immediately.
+#[test]
+fn b4_overlap_gt_label_and_pod_spec_host_over_http() {
+    let a = api();
+    for (name, num, node) in [("p-low", "2", "n1"), ("p-hi", "5", "n2")] {
+        let (c, o) = req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/ns/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": name, "labels": {"num": num}},
+                "spec": {
+                    "nodeName": node,
+                    "containers": [{"name": "c", "image": "busybox"}]
+                }
+            }),
+        );
+        assert_eq!(c, 201, "{name}: {o}");
+    }
+    let (c, body) = req(
+        &a,
+        Method::Get,
+        "/api/v1/namespaces/ns/pods?labelSelector=num%3E3",
+        Value::Null,
+    );
+    if rk_meta_soa::LabelSelector::parse("num>3").is_ok() {
+        assert_eq!(c, 200, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["metadata"]["name"], "p-hi", "{body}");
+    } else {
+        assert_eq!(c, 400, "{body}");
+    }
+    let (c, body) = req(
+        &a,
+        Method::Get,
+        "/api/v1/namespaces/ns/pods?fieldSelector=spec.host%3Dn1",
+        Value::Null,
+    );
+    if rk_apiserver::registry::PODS.supports_field("spec.host") {
+        assert_eq!(c, 200, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["metadata"]["name"], "p-low", "{body}");
+    } else {
+        assert_eq!(c, 400, "{body}");
+        assert_eq!(body["message"], "field label not supported: spec.host");
+    }
+}
+
+/// DL6: `DELETE` returns the deleted object stamped with the delete
+/// transaction's `resourceVersion` (`etcd3/store.go:462`) for every store
+/// upstream builds with `ReturnDeletedObject: true`, and a `Status` otherwise
 /// (including custom resources).
 #[test]
 fn dl6_delete_reply_matches_upstream_return_deleted_object() {
@@ -215,6 +427,18 @@ fn dl6_delete_reply_matches_upstream_return_deleted_object() {
                             "hostPath": {"path": "/tmp/u1"}}}),
         ),
         (
+            "/api/v1/namespaces/ns/pods",
+            "Pod",
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "u1"},
+                   "spec": {"containers": [{"name": "c", "image": "busybox"}]}}),
+        ),
+        (
+            "/api/v1/namespaces/ns/services",
+            "Service",
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "u1"},
+                   "spec": {"ports": [{"port": 80}]}}),
+        ),
+        (
             "/api/v1/namespaces/ns/configmaps",
             "Status",
             json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "u1"}}),
@@ -223,6 +447,28 @@ fn dl6_delete_reply_matches_upstream_return_deleted_object() {
     for (coll, want_kind, body) in objects {
         let (c, o) = req(&a, Method::Post, coll, body.clone());
         assert_eq!(c, 201, "{coll}: {o}");
+        let pre_rv: u64 = o["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("create rv")
+            .parse()
+            .unwrap();
+        // Dry-run DELETE keeps the pre-delete revision without removing the object.
+        if *want_kind != "Status" {
+            let (c, dry) = req(
+                &a,
+                Method::Delete,
+                &format!("{coll}/u1?dryRun=All"),
+                Value::Null,
+            );
+            assert_eq!(c, 200, "{coll} dryRun: {dry}");
+            assert_eq!(dry["kind"], *want_kind, "{coll} dryRun: {dry}");
+            let dry_rv: u64 = dry["metadata"]["resourceVersion"]
+                .as_str()
+                .expect("dryRun rv")
+                .parse()
+                .unwrap();
+            assert_eq!(dry_rv, pre_rv, "{coll} dryRun should keep pre-delete rv");
+        }
         let (c, d) = req(&a, Method::Delete, &format!("{coll}/u1"), Value::Null);
         assert_eq!(c, 200, "{coll}: {d}");
         assert_eq!(d["kind"], *want_kind, "{coll}: {d}");
@@ -231,6 +477,17 @@ fn dl6_delete_reply_matches_upstream_return_deleted_object() {
             assert_eq!(d["details"]["name"], "u1", "{d}");
         } else {
             assert_eq!(d["metadata"]["name"], "u1", "{d}");
+            // P1 DL6 (`etcd3/store.go:462`): immediate DELETE stamps the
+            // returned object with the delete transaction's revision (> pre-delete).
+            let del_rv: u64 = d["metadata"]["resourceVersion"]
+                .as_str()
+                .expect("delete rv")
+                .parse()
+                .unwrap();
+            assert!(
+                del_rv > pre_rv,
+                "{coll}: DELETE returned stale resourceVersion {del_rv} (pre-delete was {pre_rv})"
+            );
         }
     }
 

@@ -162,6 +162,17 @@ impl ResourceDef {
         }
     }
 
+    /// Upstream Go internal package name for `fmt.Sprintf("%T", obj)` in
+    /// `endpoints/handlers/response.go:418,438` (e.g. `core`, `apps`, `rbac`).
+    #[must_use]
+    pub fn go_pkg(&self) -> &str {
+        if self.group.is_empty() {
+            "core"
+        } else {
+            self.group.split('.').next().unwrap_or(self.group)
+        }
+    }
+
     /// Whether `sub` (`SUB_*`) is served.
     #[must_use]
     pub const fn has(&self, sub: u8) -> bool {
@@ -243,13 +254,15 @@ impl ResourceDef {
         match self.id {
             // `pkg/apis/core/v1/conversion.go:34-55` (Pod), `:75-87` (ReplicationController),
             // `:267-289` (Event), `:304-316` (Secret), `:318-331` (Service);
-            // `pkg/apis/events/v1/conversion.go:63-86` (events.k8s.io Event).
+            // `pkg/apis/events/v1/conversion.go:63-86` (events.k8s.io Event);
+            // `pkg/apis/batch/v1/conversion.go` (Job: `status.successful`).
             R::Pods
             | R::ReplicationControllers
             | R::Events
             | R::Secrets
             | R::Services
-            | R::EventsV1 => FieldLabelConversion::Custom { namespace: true },
+            | R::EventsV1
+            | R::Jobs => FieldLabelConversion::Custom { namespace: true },
             // `pkg/apis/core/v1/conversion.go:60-72` (Node), `:291-302` (Namespace);
             // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest).
             R::Nodes | R::Namespaces | R::CertificateSigningRequests => {
@@ -888,6 +901,8 @@ mod tests {
         assert_eq!(
             ret,
             [
+                "csidrivers",
+                "csinodes",
                 "namespaces",
                 "persistentvolumeclaims",
                 "persistentvolumes",
@@ -896,6 +911,9 @@ mod tests {
                 "resourcequotas",
                 "serviceaccounts",
                 "services",
+                "storageclasses",
+                "volumeattachments",
+                "volumeattributesclasses",
             ]
         );
     }
@@ -917,6 +935,8 @@ mod tests {
         assert!(!CERTIFICATESIGNINGREQUESTS.supports_field("metadata.namespace"));
         assert!(PODS.supports_field("metadata.namespace"));
         assert!(EVENTS_V1.supports_field("metadata.namespace"));
+        assert!(JOBS.supports_field("status.successful"));
+        assert!(JOBS.supports_field("metadata.namespace"));
         assert!(!REPLICASETS.supports_field("status.replicas"));
         assert!(REPLICATIONCONTROLLERS.supports_field("status.replicas"));
         // Cluster-scoped default kinds still accept `metadata.namespace`.

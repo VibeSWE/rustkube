@@ -632,10 +632,42 @@ fn is_label_value(value: &str) -> Vec<String> {
     errs
 }
 
-/// Go `%q` (`strconv.Quote`): ASCII controls are escaped; other runes are
-/// kept (Go additionally escapes non-printable Unicode, which never reaches
-/// a label error in practice: such runes already fail the ASCII-only label
-/// grammar and are echoed verbatim by both servers' JSON encoders).
+/// Whether a non-ASCII Unicode scalar value is printable under Go's
+/// `strconv.IsPrint` (`L | M | N | P | S`, excluding `C` controls/formats/
+/// unassigned/private-use and `Z` spaces/separators).
+fn is_go_printable_non_ascii(c: char) -> bool {
+    // Prefix with `'a'` so combining marks (`Mn`/`Mc`/`Me`) are not treated
+    // as leading grapheme extenders by `str::escape_debug`.
+    let mut buf = [0u8; 5];
+    if let Some(first) = buf.first_mut() {
+        *first = b'a';
+    }
+    let n = match buf.get_mut(1..) {
+        Some(rest) => 1 + c.encode_utf8(rest).len(),
+        None => return true,
+    };
+    let s = buf
+        .get(..n)
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let mut esc = s.escape_debug();
+    let _ = esc.next();
+    esc.next() != Some('\\')
+}
+
+fn push_lower_hex(out: &mut String, v: u32, digits: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut i = digits;
+    while i > 0 {
+        i -= 1;
+        let nibble = usize::try_from((v >> (i * 4)) & 0xf).unwrap_or(0);
+        out.push(char::from(HEX.get(nibble).copied().unwrap_or(b'0')));
+    }
+}
+
+/// Go `%q` (`strconv.Quote`, used by `field/errors.go:131`): ASCII controls
+/// use Go's single-letter or `\xNN` escapes; non-printable Unicode uses
+/// `\uXXXX` (BMP) or `\UXXXXXXXX` (astral).
 fn go_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -651,15 +683,20 @@ fn go_quote(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{b}' => out.push_str("\\v"),
             c if u32::from(c) < 0x20 || c == '\u{7f}' => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let v = u32::from(c);
                 out.push_str("\\x");
-                for shift in [4u32, 0] {
-                    let nibble = usize::try_from((v >> shift) & 0xf).unwrap_or(0);
-                    out.push(char::from(HEX.get(nibble).copied().unwrap_or(b'0')));
+                push_lower_hex(&mut out, u32::from(c), 2);
+            }
+            c if c.is_ascii() || is_go_printable_non_ascii(c) => out.push(c),
+            c => {
+                let v = u32::from(c);
+                if v <= 0xffff {
+                    out.push_str("\\u");
+                    push_lower_hex(&mut out, v, 4);
+                } else {
+                    out.push_str("\\U");
+                    push_lower_hex(&mut out, v, 8);
                 }
             }
-            c => out.push(c),
         }
     }
     out.push('"');
@@ -669,8 +706,14 @@ fn go_quote(s: &str) -> String {
 /// The exact error message upstream `labels.Parse(input)` returns
 /// (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:910-930`), or
 /// `None` when upstream accepts `input`.
+///
+/// Empty and Kubernetes-whitespace-only inputs short-circuit with zero
+/// allocations (`v1/conversion.go:226`).
 #[must_use]
 pub fn label_parse_error(input: &str) -> Option<String> {
+    if input.is_empty() || input.bytes().all(is_whitespace) {
+        return None;
+    }
     let mut lexer = Lexer {
         s: input.as_bytes(),
         pos: 0,
@@ -776,6 +819,30 @@ mod tests {
                 "foo/bar/baz=1",
                 Some(
                     "unable to parse requirement: <nil>: Invalid value: \"foo/bar/baz\": a valid label key must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]') with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
+                ),
+            ),
+            (
+                "k=a\u{200b}b",
+                Some(
+                    "unable to parse requirement: values[0][k]: Invalid value: \"a\\u200bb\": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')",
+                ),
+            ),
+            (
+                "k=a\u{00a0}b",
+                Some(
+                    "unable to parse requirement: values[0][k]: Invalid value: \"a\\u00a0b\": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')",
+                ),
+            ),
+            (
+                "k=a\u{e0001}b",
+                Some(
+                    "unable to parse requirement: values[0][k]: Invalid value: \"a\\U000e0001b\": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')",
+                ),
+            ),
+            (
+                "k=café",
+                Some(
+                    "unable to parse requirement: values[0][k]: Invalid value: \"café\": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')",
                 ),
             ),
         ];

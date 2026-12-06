@@ -355,12 +355,13 @@ where
             .next()
             .ok_or_else(|| ApiError::not_found(gr(GROUP, "nodemetrics"), &r.info.name))?;
         let m = wire::node_metrics(&item, r.now);
-        Ok(single(
+        single(
             r.shape,
+            "NodeMetrics",
             &m.metadata,
             |pretty| wire::to_json(&m, pretty),
             |sh| wire::node_table(core::slice::from_ref(&m), sh.include, sh.meta_api_version),
-        ))
+        )
     }
 
     async fn node_metrics_list(&self, r: &Req<'_, '_>) -> ApiResult<RestReply> {
@@ -373,7 +374,12 @@ where
                 &wire::node_table(&list.items, r.shape.include, r.shape.meta_api_version),
                 r.shape.pretty,
             ),
-            Target::PartialObjectMetadataList | Target::PartialObjectMetadata => render_value(
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*metrics.NodeMetricsList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => render_value(
                 &wire::partial_object_metadata_list(
                     list.items.iter().map(|i| &i.metadata),
                     r.shape.meta_api_version,
@@ -411,12 +417,13 @@ where
         })?;
         let totals = item.item.totals();
         let m = wire::pod_metrics(&item, r.now);
-        Ok(single(
+        single(
             r.shape,
+            "PodMetrics",
             &m.metadata,
             |pretty| wire::to_json(&m, pretty),
             |sh| wire::pod_table(&[(m.clone(), totals)], sh.include, sh.meta_api_version),
-        ))
+        )
     }
 
     async fn pod_metrics_list(&self, r: &Req<'_, '_>) -> ApiResult<RestReply> {
@@ -438,7 +445,12 @@ where
                     r.shape.pretty,
                 )
             }
-            Target::PartialObjectMetadataList | Target::PartialObjectMetadata => {
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*metrics.PodMetricsList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => {
                 let list = wire::pod_metrics_list(&items, r.now);
                 render_value(
                     &wire::partial_object_metadata_list(
@@ -459,18 +471,24 @@ where
 /// A single-object reply in the negotiated shape.
 fn single(
     shape: &Shape,
+    kind: &str,
     meta: &wire::ObjectMeta,
     object: impl FnOnce(bool) -> Vec<u8>,
     table: impl FnOnce(&Shape) -> Value,
-) -> RestReply {
-    match shape.target {
+) -> ApiResult<RestReply> {
+    Ok(match shape.target {
         Target::Table => render_value(&table(shape), shape.pretty),
-        Target::PartialObjectMetadata | Target::PartialObjectMetadataList => render_value(
+        Target::PartialObjectMetadata => render_value(
             &wire::partial_object_metadata(meta, shape.meta_api_version),
             shape.pretty,
         ),
+        Target::PartialObjectMetadataList => {
+            return Err(ApiError::not_acceptable(format!(
+                "you requested PartialObjectMetadataList, but the requested object is not a list (*metrics.{kind})"
+            )));
+        }
         Target::Object => json_reply(object(shape.pretty)),
-    }
+    })
 }
 
 /// metrics-server's lister `NotFound` (`node "x" not found`); other errors

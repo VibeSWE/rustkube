@@ -486,17 +486,7 @@ pub(crate) struct CrSelectors {
 
 impl CrSelectors {
     pub(crate) fn parse(ver: &CompiledVersion, label: &str, field: &str) -> ApiResult<Self> {
-        // Upstream's exact `labels.Parse` error text (`400 BadRequest`).
-        if let Some(msg) = rk_meta_soa::label_parse_error(label) {
-            return Err(ApiError::bad_request(msg));
-        }
-        let labels = if label.trim().is_empty() {
-            None
-        } else {
-            let sel = LabelSelector::parse(label)
-                .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
-            (!sel.is_everything()).then_some(sel)
-        };
+        let labels = crate::selector::parse_label_selector(label)?;
         let fields = FieldSelector::parse(field)?;
         for t in &fields.terms {
             let ok = matches!(t.field.as_str(), "metadata.name" | "metadata.namespace")
@@ -718,7 +708,7 @@ where
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok {
+        if !sub_ok || !scope_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
         let mut qbuf = Vec::new();
@@ -1238,8 +1228,14 @@ where
                 );
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            Target::PartialObjectMetadata => {
                 json(&partial(obj, n.meta_version.api_version()), pretty)?
+            }
+            // Upstream `endpoints/handlers/response.go:438`.
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*unstructured.Unstructured)",
+                ));
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1298,7 +1294,13 @@ where
                 let t = rk_crd::table::table(&r.ver, &items, meta, &self.cr_table_opts(c, n));
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            // Upstream `endpoints/handlers/response.go:418`.
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*unstructured.UnstructuredList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => {
                 let mav = n.meta_version.api_version();
                 let mut l = Map::new();
                 l.insert("kind".into(), Value::from("PartialObjectMetadataList"));
@@ -2052,7 +2054,7 @@ where
         if !scale.metadata.resource_version.is_empty() && !pinned {
             return Err(cr_unconditional_update_invalid(r, c.name()));
         }
-        let w = CrWrite {
+        let mut w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
@@ -2077,12 +2079,41 @@ where
         if !scale.metadata.resource_version.is_empty() && !post_pinned {
             return Err(cr_unconditional_update_invalid(r, c.name()));
         }
+        // Upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:316-367`:
+        // track `/scale` updates in `autoscaling/v1.Scale` space via
+        // `ScaleHandler` so unowned replicas stay untracked and new entries
+        // sort without a timestamp.
+        let segs: Vec<&str> = paths
+            .spec_replicas_path
+            .trim_start_matches('.')
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let api_version = r.crd.api_version(&r.ver.name);
+        let mut new_scale = old.clone();
+        new_scale.spec.replicas = scale.spec.replicas;
+        let mut meta = stored_meta(&obj)?;
+        match crate::ssa::track_scale_at(
+            &api_version,
+            &meta.managed_fields,
+            &old,
+            &new_scale,
+            &c.manager,
+            self.now(),
+            &segs,
+        ) {
+            Some(m) => {
+                meta.managed_fields = m;
+                w.tracking = Tracking::Applied;
+            }
+            None => w.tracking = Tracking::Off,
+        }
         set_path(
             &mut obj,
             &paths.spec_replicas_path,
             Value::from(scale.spec.replicas),
         );
-        let meta = stored_meta(&obj)?;
+        set_meta(&mut obj, &meta)?;
         let out = self
             .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
             .await?;
@@ -2238,8 +2269,8 @@ where
                 }
                 return Ok((obj, false));
             }
-            if !dry_run
-                && self
+            if !dry_run {
+                match self
                     .cr_put(
                         r,
                         name,
@@ -2250,9 +2281,13 @@ where
                         Fence::Write,
                     )
                     .await?
-                    .is_none()
-            {
-                continue;
+                {
+                    // Upstream `etcd3/store.go:462`: stamp the deleted object
+                    // with the delete transaction's revision (observable in
+                    // DeleteCollection list items).
+                    Some(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                    None => continue,
+                }
             }
             return Ok((obj, true));
         }

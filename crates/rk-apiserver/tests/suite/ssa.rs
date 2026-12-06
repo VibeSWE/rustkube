@@ -689,3 +689,165 @@ fn deployment_status_revision_keeps_generation_and_names_manager() {
         "unexpected conflict message: {msg}"
     );
 }
+
+/// PA-7 R3 (`Deployment storage.go:438`, `skipnonapplied.go:60`,
+/// `managedfields.go:202`):
+/// 1. Across every scale-capable kind (Deployment, ReplicaSet, StatefulSet,
+///    ReplicationController, and CR `/scale`), when the parent has
+///    `managedFields` but NO owner of `spec.replicas`, a `/scale` PATCH/PUT
+///    must NOT acquire `spec.replicas` (projected Scale managedFields is empty,
+///    so `skipNonAppliedManager.Update` skips tracking).
+/// 2. When an earlier timestamped `Update` manager owns `spec.replicas` and
+///    another field, `/scale` PATCH strips `spec.replicas` from that manager
+///    and places timeless `hpa` BEFORE the timestamped `Update` manager.
+#[test]
+fn pa7_scale_unowned_skip_and_timeless_ordering_all_kinds() {
+    let api = crate::crd::api();
+    crate::crd::create_crd(&api);
+    let cases: &[(&str, &str, &str, Value)] = &[
+        (
+            "Deployment",
+            "/apis/apps/v1/namespaces/ns/deployments",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: u1\nspec:\n  selector:\n    matchLabels:\n      app: a\n  template:\n    metadata:\n      labels:\n        app: a\n    spec:\n      containers:\n      - name: c\n        image: busybox\n",
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "o1"},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app": "a"}},
+                    "template": {"metadata": {"labels": {"app": "a"}},
+                                 "spec": {"containers": [{"name": "c", "image": "busybox"}]}}
+                }
+            }),
+        ),
+        (
+            "ReplicaSet",
+            "/apis/apps/v1/namespaces/ns/replicasets",
+            "apiVersion: apps/v1\nkind: ReplicaSet\nmetadata:\n  name: u1\nspec:\n  selector:\n    matchLabels:\n      app: a\n  template:\n    metadata:\n      labels:\n        app: a\n    spec:\n      containers:\n      - name: c\n        image: busybox\n",
+            json!({
+                "apiVersion": "apps/v1", "kind": "ReplicaSet",
+                "metadata": {"name": "o1"},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app": "a"}},
+                    "template": {"metadata": {"labels": {"app": "a"}},
+                                 "spec": {"containers": [{"name": "c", "image": "busybox"}]}}
+                }
+            }),
+        ),
+        (
+            "StatefulSet",
+            "/apis/apps/v1/namespaces/ns/statefulsets",
+            "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: u1\nspec:\n  serviceName: svc\n  selector:\n    matchLabels:\n      app: a\n  template:\n    metadata:\n      labels:\n        app: a\n    spec:\n      containers:\n      - name: c\n        image: busybox\n",
+            json!({
+                "apiVersion": "apps/v1", "kind": "StatefulSet",
+                "metadata": {"name": "o1"},
+                "spec": {
+                    "serviceName": "svc",
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app": "a"}},
+                    "template": {"metadata": {"labels": {"app": "a"}},
+                                 "spec": {"containers": [{"name": "c", "image": "busybox"}]}}
+                }
+            }),
+        ),
+        (
+            "ReplicationController",
+            "/api/v1/namespaces/ns/replicationcontrollers",
+            "apiVersion: v1\nkind: ReplicationController\nmetadata:\n  name: u1\nspec:\n  selector:\n    app: a\n  template:\n    metadata:\n      labels:\n        app: a\n    spec:\n      containers:\n      - name: c\n        image: busybox\n",
+            json!({
+                "apiVersion": "v1", "kind": "ReplicationController",
+                "metadata": {"name": "o1"},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"app": "a"},
+                    "template": {"metadata": {"labels": {"app": "a"}},
+                                 "spec": {"containers": [{"name": "c", "image": "busybox"}]}}
+                }
+            }),
+        ),
+        (
+            "CustomResource",
+            crate::crd::WIDGETS,
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: u1\nspec:\n  color: blue\n",
+            json!({
+                "apiVersion": "example.com/v1", "kind": "Widget",
+                "metadata": {"name": "o1"},
+                "spec": {"color": "blue", "replicas": 1}
+            }),
+        ),
+    ];
+
+    for (label, coll, apply_yaml, create_json) in cases {
+        // 1. Unowned `spec.replicas`: SSA apply omitting replicas, then merge-patch `/scale`.
+        let r = apply(&api, &format!("{coll}/u1?fieldManager=applier"), apply_yaml);
+        assert_eq!(r.code, 201, "{label} apply: {}", r.body);
+        let r = send(
+            &api,
+            Method::Patch,
+            &format!("{coll}/u1/scale?fieldManager=hpa"),
+            br#"{"spec":{"replicas":3}}"#,
+            "application/merge-patch+json",
+        );
+        assert_eq!(r.code, 200, "{label} unowned scale patch: {}", r.body);
+        assert_eq!(r.body["spec"]["replicas"], 3, "{label}: {}", r.body);
+        let r = send(&api, Method::Get, &format!("{coll}/u1"), b"", "");
+        assert_eq!(r.code, 200, "{label} get u1: {}", r.body);
+        let mf = managed(&r.body);
+        assert!(
+            mf.iter().all(|e| e["manager"] != "hpa"),
+            "{label}: `/scale` must not acquire unowned spec.replicas: {mf:?}"
+        );
+
+        // 2. Owned `spec.replicas` by earlier timestamped `Update` manager:
+        //    timeless `hpa` must sort BEFORE the earlier timestamped `Update` manager.
+        let r = send(
+            &api,
+            Method::Post,
+            &format!("{coll}?fieldManager=creator"),
+            &serde_json::to_vec(create_json).unwrap(),
+            "application/json",
+        );
+        assert_eq!(r.code, 201, "{label} create o1: {}", r.body);
+        let r = send(
+            &api,
+            Method::Patch,
+            &format!("{coll}/o1/scale?fieldManager=hpa"),
+            br#"{"spec":{"replicas":3}}"#,
+            "application/merge-patch+json",
+        );
+        assert_eq!(r.code, 200, "{label} owned scale patch: {}", r.body);
+        let r = send(&api, Method::Get, &format!("{coll}/o1"), b"", "");
+        assert_eq!(r.code, 200, "{label} get o1: {}", r.body);
+        let mf = managed(&r.body);
+        let hpa_idx = mf
+            .iter()
+            .position(|e| e["manager"] == "hpa" && e["operation"] == "Update")
+            .unwrap_or_else(|| panic!("{label}: missing hpa in {mf:?}"));
+        let creator_idx = mf
+            .iter()
+            .position(|e| e["manager"] == "creator" && e["operation"] == "Update")
+            .unwrap_or_else(|| panic!("{label}: missing creator in {mf:?}"));
+        assert!(
+            mf[hpa_idx].get("time").is_none(),
+            "{label}: hpa must have no time: {}",
+            mf[hpa_idx]
+        );
+        assert!(
+            mf[creator_idx].get("time").is_some(),
+            "{label}: creator must retain time: {}",
+            mf[creator_idx]
+        );
+        assert!(
+            hpa_idx < creator_idx,
+            "{label}: timeless hpa (idx {hpa_idx}) must sort before timestamped creator (idx {creator_idx}): {mf:?}"
+        );
+        assert!(
+            mf[creator_idx]["fieldsV1"]["f:spec"]
+                .get("f:replicas")
+                .is_none(),
+            "{label}: creator must have lost spec.replicas: {}",
+            mf[creator_idx]
+        );
+    }
+}

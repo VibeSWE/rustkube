@@ -312,12 +312,30 @@ impl<S: KvStore> ApiPipeline<S> {
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
                     .map_err(ApiError::storage_race)?;
+            let old_scale = scale_of(&obj)?;
             let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            let mut new_scale = old_scale.clone();
+            new_scale.spec.replicas = admitted.spec.replicas;
+            // Upstream `pkg/registry/apps/deployment/storage/storage.go:427-481`
+            // (and replicaset/statefulset/replicationcontroller): project only
+            // replicas owners into `Scale`, track the update in `Scale` space
+            // (so an unowned replicas field skips tracking via
+            // `skipnonapplied.go:60`), and project back to the parent.
+            let mut write_opts = *w;
+            if let crate::ssa::Tracking::Update(manager) = w.tracking {
+                match crate::ssa::track_scale(&obj, &old_scale, &new_scale, manager, self.now()) {
+                    Some(m) => {
+                        obj.meta_mut().managed_fields = m;
+                        write_opts.tracking = crate::ssa::Tracking::Applied;
+                    }
+                    None => write_opts.tracking = crate::ssa::Tracking::Off,
+                }
+            }
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
             obj.meta_mut().resource_version = rv_string(entry.mod_rev);
-            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
+            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, &write_opts)).await {
                 Ok((out, _)) => return scale_of(&out),
                 Err(e) if e.code() == 409 && !pinned => {}
                 Err(e) => return Err(e),

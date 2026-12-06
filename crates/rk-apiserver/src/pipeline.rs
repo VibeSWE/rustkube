@@ -190,6 +190,8 @@ pub struct ListParams {
     pub resource_version: String,
     /// `resourceVersionMatch`.
     pub resource_version_match: ResourceVersionMatch,
+    /// Unrecognized `resourceVersionMatch` value (`""` when valid or absent).
+    pub resource_version_match_raw: String,
     /// `limit` (`<= 0` = unlimited).
     pub limit: i64,
     /// `continue`.
@@ -1864,7 +1866,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 .write_with::<K>(name, key, ExpectRev::Exact(expect), WriteOp::Delete, &side)
                 .await;
             match out {
-                Ok(Some(_)) => {}
+                Ok(Some(rev)) => {
+                    // Upstream `etcd3/store.go:462`: stamp the returned deleted
+                    // object with the delete transaction's revision.
+                    obj.meta_mut().resource_version = rv_string(rev);
+                }
                 // CAS race (the object or a reservation moved): re-read;
                 // caller preconditions are re-checked on the fresh object.
                 Ok(None) => return Ok(None),
@@ -2205,11 +2211,14 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 }
 
-/// `ValidateListOptions` (non-watch): `422 meta.k8s.io ListOptions`.
+/// `ValidateListOptions` (non-watch): `422 meta.k8s.io ListOptions`
+/// (`staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/validation/validation.go:28-51`).
 pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
     let mut errs = ErrorList::new();
     let path = FieldPath::new("resourceVersionMatch");
-    if p.resource_version_match != ResourceVersionMatch::Unset {
+    let has_match = p.resource_version_match != ResourceVersionMatch::Unset
+        || !p.resource_version_match_raw.is_empty();
+    if has_match {
         if p.resource_version.is_empty() {
             errs.push(rk_api_meta::validation::FieldError::forbidden(
                 &path,
@@ -2220,6 +2229,13 @@ pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
             errs.push(rk_api_meta::validation::FieldError::forbidden(
                 &path,
                 "resourceVersionMatch is forbidden when continue is provided",
+            ));
+        }
+        if !p.resource_version_match_raw.is_empty() {
+            errs.push(rk_api_meta::validation::FieldError::not_supported(
+                &path,
+                p.resource_version_match_raw.as_str(),
+                &["Exact", "NotOlderThan", ""],
             ));
         }
         if p.resource_version_match == ResourceVersionMatch::Exact && p.resource_version == "0" {
@@ -2461,30 +2477,68 @@ pub fn encode_continue(rev: Revision, rel_key: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
 }
 
-/// Inverse of [`encode_continue`].
+/// Formats a `continue` JSON syntax error like Go's `encoding/json.Unmarshal`
+/// (`staging/src/k8s.io/apiserver/pkg/storage/continue.go:53-55`).
+#[cold]
+#[inline(never)]
+fn continue_json_error(raw: &[u8], err: &serde_json::Error) -> String {
+    let trimmed = raw
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .and_then(|i| raw.get(i..))
+        .unwrap_or(&[]);
+    let Some(&first) = trimmed.first() else {
+        return "unexpected end of JSON input".to_owned();
+    };
+    if !matches!(
+        first,
+        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+    ) {
+        return match first {
+            b'\'' => "invalid character '\\'' looking for beginning of value".to_owned(),
+            0x20..=0x7e => format!(
+                "invalid character '{}' looking for beginning of value",
+                char::from(first)
+            ),
+            b => format!("invalid character '\\x{b:02x}' looking for beginning of value"),
+        };
+    }
+    err.to_string()
+}
+
+/// Inverse of [`encode_continue`], matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:375` and
+/// `staging/src/k8s.io/apiserver/pkg/storage/continue.go:47-80`.
 pub fn decode_continue(token: &str) -> ApiResult<(Revision, String)> {
-    let bad = |why: &str| ApiError::bad_request(format!("continue key is not valid: {why}"));
-    let trimmed = token.trim_end_matches('=');
+    let bad = |why: &str| {
+        ApiError::bad_request(format!(
+            "invalid continue token: continue key is not valid: {why}"
+        ))
+    };
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .map_err(|_err| bad("illegal base64 data"))?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_err| bad("invalid JSON"))?;
-    if v.get("v").and_then(serde_json::Value::as_str) != Some("meta.k8s.io/v1") {
-        return Err(bad("server does not recognize this encoded version"));
+        .decode(token)
+        .map_err(|err| bad(&format!("illegal base64 data: {err}")))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|err| bad(&continue_json_error(&raw, &err)))?;
+    let version = v.get("v").and_then(serde_json::Value::as_str).unwrap_or("");
+    if version != "meta.k8s.io/v1" {
+        return Err(bad(&format!(
+            "server does not recognize this encoded version {version}"
+        )));
     }
     let rv = v
         .get("rv")
         .and_then(serde_json::Value::as_u64)
         .filter(|r| *r > 0)
         .ok_or_else(|| bad("incorrect encoded start resourceVersion (version meta.k8s.io/v1)"))?;
-    let start = v
+    let raw_start = v
         .get("start")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("encoded start key empty (version meta.k8s.io/v1)"))?;
-    let start = start.strip_suffix('\u{0}').unwrap_or(start);
+    let start = raw_start.strip_suffix('\u{0}').unwrap_or(raw_start);
     if start.starts_with('/') || start.split('/').any(|seg| seg == "..") {
-        return Err(bad("path traversal attempt detected"));
+        return Err(bad(raw_start));
     }
     Ok((Revision(rv), start.to_owned()))
 }

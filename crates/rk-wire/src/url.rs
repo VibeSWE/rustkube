@@ -301,6 +301,10 @@ pub struct QueryOptions<'a> {
     flags: u16,
     /// `resourceVersionMatch`.
     pub resource_version_match: ResourceVersionMatch,
+    /// Unrecognized `resourceVersionMatch` value (`""` when valid or absent);
+    /// validated in `ValidateListOptions` so the `422 ListOptions` envelope
+    /// and causes match upstream (`validation.go:41`).
+    resource_version_match_raw: &'a str,
     /// `fieldValidation` (default [`FieldValidation::Warn`]).
     pub field_validation: FieldValidation,
     /// `propagationPolicy`.
@@ -313,7 +317,7 @@ pub struct QueryOptions<'a> {
     include_object_raw: &'a str,
 }
 
-const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 144);
+const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 160);
 
 impl Default for QueryOptions<'_> {
     fn default() -> Self {
@@ -329,6 +333,7 @@ impl Default for QueryOptions<'_> {
             grace_period_seconds: UNSET_I64,
             flags: 0,
             resource_version_match: ResourceVersionMatch::Unset,
+            resource_version_match_raw: "",
             field_validation: FieldValidation::Warn,
             propagation_policy: PropagationPolicy::Unset,
             include_object: IncludeObject::Metadata,
@@ -400,6 +405,12 @@ impl QueryOptions<'_> {
         } else {
             Some(self.timeout_seconds)
         }
+    }
+
+    /// Raw unrecognized `resourceVersionMatch` value (`""` when valid or absent).
+    #[must_use]
+    pub const fn resource_version_match_raw(&self) -> &str {
+        self.resource_version_match_raw
     }
 
     /// `gracePeriodSeconds` (`None` = not specified).
@@ -612,17 +623,23 @@ fn validate_path(path: &str) -> Result<(), WireError> {
         return Ok(());
     }
     let body = body.strip_suffix('/').unwrap_or(body);
-    if body
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    if body.split('/').any(|seg| seg == "." || seg == "..") {
         return Err(err_value(
             WireErrorKind::BadPath,
-            "path contains an empty, '.' or '..' segment",
+            "path contains a '.' or '..' segment",
             path,
         ));
     }
     Ok(())
+}
+
+/// Whether `path` contains an empty segment (`//`) before an optional single
+/// trailing slash (e.g. `/api/v1/namespaces//nodes` or `/api//v1`). Upstream
+/// `go-restful` never matches such paths (`404`, `endpoints/installer.go:503`).
+fn has_empty_segment(path: &str) -> bool {
+    let body = path.strip_prefix('/').unwrap_or(path);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    !body.is_empty() && body.split('/').any(str::is_empty)
 }
 
 /// The first [`MAX_SEGS`] path segments with their byte offsets.
@@ -731,6 +748,23 @@ fn route<'a>(
     path: &'a str,
     query: QueryOptions<'a>,
 ) -> Result<RequestInfo<'a>, WireError> {
+    if has_empty_segment(path) {
+        return Ok(RequestInfo {
+            path,
+            kind: RequestKind::NonResource,
+            non_resource: NonResourcePath::Other,
+            verb: Verb::for_non_resource(method),
+            api_prefix: "",
+            api_group: "",
+            api_version: "",
+            namespace: "",
+            resource: "",
+            name: Cow::Borrowed(""),
+            subresource: "",
+            rest: "",
+            query,
+        });
+    }
     let s = Segs::split(path);
     let prefix = s.get(0);
     let grouped = prefix == "apis";
@@ -1194,7 +1228,16 @@ impl<'a> QueryOptions<'a> {
         match idx {
             0 => self.set(0, F_WATCH, parse_bool(v)),
             1 => self.resource_version = v,
-            2 => self.resource_version_match = parse_rv_match(v)?,
+            2 => match parse_rv_match(v) {
+                Some(m) => {
+                    self.resource_version_match = m;
+                    self.resource_version_match_raw = "";
+                }
+                None => {
+                    self.resource_version_match = ResourceVersionMatch::Unset;
+                    self.resource_version_match_raw = v;
+                }
+            },
             3 => self.set(0, F_BOOKMARKS, parse_bool(v)),
             4 => self.set(F_SIE_SET, F_SIE, parse_bool(v)),
             5 => self.timeout_seconds = parse_i64(v)?,
@@ -1226,16 +1269,12 @@ impl<'a> QueryOptions<'a> {
     }
 }
 
-fn parse_rv_match(v: &str) -> Result<ResourceVersionMatch, WireError> {
+fn parse_rv_match(v: &str) -> Option<ResourceVersionMatch> {
     match v {
-        "" => Ok(ResourceVersionMatch::Unset),
-        "Exact" => Ok(ResourceVersionMatch::Exact),
-        "NotOlderThan" => Ok(ResourceVersionMatch::NotOlderThan),
-        _ => Err(unsupported(
-            "resourceVersionMatch",
-            v,
-            &["Exact", "NotOlderThan"],
-        )),
+        "" => Some(ResourceVersionMatch::Unset),
+        "Exact" => Some(ResourceVersionMatch::Exact),
+        "NotOlderThan" => Some(ResourceVersionMatch::NotOlderThan),
+        _ => None,
     }
 }
 
@@ -1286,12 +1325,26 @@ fn bad_include_object(v: &str) -> WireError {
     )
 }
 
+/// Classification of a single malformed `fieldSelector` term, held without
+/// heap allocation while scanning for the lexicographically first bad term.
+#[derive(Clone, Copy)]
+enum BadFieldTerm {
+    Unparsed,
+    BadEscape(Option<char>),
+    Unescaped(char),
+}
+
 /// `fields.ParseSelector` (validation only, zero-alloc): splits on unescaped
 /// `,`, requires every non-empty term to be `<field>(=|==|!=)<value>` with a
 /// valid escaped value, and returns the raw (still escaped) value of the
 /// lexicographically first `metadata.name=` / `metadata.name==` term.
+///
+/// Matches upstream `fields/selector.go:432` (`sort.StringSlice(parts).Sort()`)
+/// on errors without allocating: when multiple terms are malformed, reports
+/// the lexicographically smallest failing term.
 fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
     let mut best: Option<(&str, &str)> = None;
+    let mut first_err: Option<(&str, BadFieldTerm)> = None;
     let mut start = 0;
     let mut in_slash = false;
     let bytes = sel.as_bytes();
@@ -1316,12 +1369,27 @@ fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
             continue;
         }
         let Some((lhs, op, rhs)) = split_term(part) else {
-            return Err(bad_selector(sel, part));
+            if first_err.is_none_or(|(p, _)| part < p) {
+                first_err = Some((part, BadFieldTerm::Unparsed));
+            }
+            continue;
         };
-        check_selector_value(rhs)?;
+        if let Err(e) = check_selector_value(rhs) {
+            if first_err.is_none_or(|(p, _)| part < p) {
+                first_err = Some((part, e));
+            }
+            continue;
+        }
         if lhs == "metadata.name" && op != "!=" && best.is_none_or(|(p, _)| part < p) {
             best = Some((part, rhs));
         }
+    }
+    if let Some((part, kind)) = first_err {
+        return Err(match kind {
+            BadFieldTerm::Unparsed => bad_selector(sel, part),
+            BadFieldTerm::BadEscape(c) => bad_escape(c),
+            BadFieldTerm::Unescaped(c) => unescaped_rune(c),
+        });
     }
     Ok(best.map(|(_, v)| v))
 }
@@ -1363,24 +1431,24 @@ fn unescape_selector_value(v: &str) -> Cow<'_, str> {
 
 /// `fields.UnescapeValue` validation: only `\\`, `\,` and `\=` escapes,
 /// no unescaped `,` / `=`.
-fn check_selector_value(v: &str) -> Result<(), WireError> {
+fn check_selector_value(v: &str) -> Result<(), BadFieldTerm> {
     let mut in_slash = false;
     for c in v.chars() {
         if in_slash {
             if !matches!(c, '\\' | ',' | '=') {
-                return Err(bad_escape(Some(c)));
+                return Err(BadFieldTerm::BadEscape(Some(c)));
             }
             in_slash = false;
             continue;
         }
         match c {
             '\\' => in_slash = true,
-            ',' | '=' => return Err(unescaped_rune(c)),
+            ',' | '=' => return Err(BadFieldTerm::Unescaped(c)),
             _ => {}
         }
     }
     if in_slash {
-        return Err(bad_escape(None));
+        return Err(BadFieldTerm::BadEscape(None));
     }
     Ok(())
 }
@@ -1458,6 +1526,17 @@ mod tests {
         );
         let r = parse(Method::Delete, "/api/v1/namespaces/ns/pods").unwrap();
         assert_eq!(r.verb, Verb::DeleteCollection);
+        // LS8: field-selector terms are sorted before reporting malformed terms (`fields/selector.go:432`).
+        let e = parse(Method::Get, "/api/v1/pods?fieldSelector=z,a").unwrap_err();
+        assert_eq!(e.detail(), "invalid selector: 'z,a'; can't understand 'a'");
+        // LS8: unrecognized resourceVersionMatch is deferred to ValidateListOptions (`validation.go:41`).
+        let r = parse(
+            Method::Get,
+            "/api/v1/configmaps?resourceVersion=1&resourceVersionMatch=Bogus",
+        )
+        .unwrap();
+        assert_eq!(r.query.resource_version_match, ResourceVersionMatch::Unset);
+        assert_eq!(r.query.resource_version_match_raw(), "Bogus");
         let r = parse(Method::Put, "/api/v1/namespaces/ns/finalize").unwrap();
         assert_eq!(
             (r.verb, r.resource, &*r.name, r.subresource),
@@ -1519,7 +1598,6 @@ mod tests {
             "/api/v1/../secrets",
             "/api/v1/%2e%2e/x",
             "/api/v1/a%2fb",
-            "/api//v1",
             "/api/v1/a%00",
             "/api/v1/a\\b",
             "api/v1",
@@ -1528,6 +1606,16 @@ mod tests {
         ] {
             let e = parse(Method::Get, p).unwrap_err();
             assert_eq!(e.kind(), WireErrorKind::BadPath, "{p}");
+        }
+        // Empty path segments (`//`) do not match any resource/discovery route
+        // and surface as 404 (upstream `endpoints/installer.go:503`).
+        for p in ["/api//v1", "/api/v1/namespaces//nodes"] {
+            let r = parse(Method::Get, p).unwrap();
+            assert_eq!(
+                (r.kind, r.non_resource),
+                (RequestKind::NonResource, NonResourcePath::Other),
+                "{p}"
+            );
         }
     }
 

@@ -700,10 +700,16 @@ fn transform(
         {
             Target::Table
         }
-        EndpointKind::Get | EndpointKind::Watch if kind.eq_str("PartialObjectMetadata") => {
+        // Upstream `NegotiateOutputMediaType` accepts both `PartialObjectMetadata`
+        // and `PartialObjectMetadataList` on GET and LIST; response rendering
+        // (`endpoints/handlers/response.go:418,438`) rejects the mismatch with
+        // a 406 naming the Go object/list type.
+        EndpointKind::Get | EndpointKind::List | EndpointKind::Watch
+            if kind.eq_str("PartialObjectMetadata") =>
+        {
             Target::PartialObjectMetadata
         }
-        EndpointKind::List if kind.eq_str("PartialObjectMetadataList") => {
+        EndpointKind::Get | EndpointKind::List if kind.eq_str("PartialObjectMetadataList") => {
             Target::PartialObjectMetadataList
         }
         _ => return None,

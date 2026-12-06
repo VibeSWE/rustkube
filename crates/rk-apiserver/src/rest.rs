@@ -568,6 +568,7 @@ pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
         field_selector: q.field_selector.to_owned(),
         resource_version: q.resource_version.to_owned(),
         resource_version_match: q.resource_version_match,
+        resource_version_match_raw: q.resource_version_match_raw().to_owned(),
         limit: q.limit.max(0),
         continue_token: q.continue_token.to_owned(),
     }
@@ -585,28 +586,39 @@ pub(crate) fn list_options_invalid(errs: &ErrorList) -> ApiError {
 /// forbidden without `sendInitialEvents` or together with `continue`.
 pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     let mut errs = ErrorList::new();
-    match q.send_initial_events() {
-        Some(_) => {
-            if q.resource_version_match != ResourceVersionMatch::NotOlderThan {
-                errs.push(FieldError::forbidden(
-                    &FieldPath::new("resourceVersionMatch"),
-                    "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
-                ));
-            }
-        }
-        None if q.resource_version_match != ResourceVersionMatch::Unset => {
+    let path = FieldPath::new("resourceVersionMatch");
+    let raw_match = q.resource_version_match_raw();
+    let has_match =
+        q.resource_version_match != ResourceVersionMatch::Unset || !raw_match.is_empty();
+    if q.send_initial_events().is_some()
+        && q.resource_version_match != ResourceVersionMatch::NotOlderThan
+    {
+        errs.push(FieldError::forbidden(
+            &path,
+            "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
+        ));
+    }
+    if has_match {
+        if q.send_initial_events().is_none() {
             errs.push(FieldError::forbidden(
-                &FieldPath::new("resourceVersionMatch"),
+                &path,
                 "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
             ));
         }
-        None => {}
-    }
-    if q.resource_version_match != ResourceVersionMatch::Unset && !q.continue_token.is_empty() {
-        errs.push(FieldError::forbidden(
-            &FieldPath::new("resourceVersionMatch"),
-            "resourceVersionMatch is forbidden when continue is provided",
-        ));
+        if q.resource_version_match != ResourceVersionMatch::NotOlderThan {
+            let bad = if !raw_match.is_empty() {
+                raw_match
+            } else {
+                "Exact"
+            };
+            errs.push(FieldError::not_supported(&path, bad, &["NotOlderThan"]));
+        }
+        if !q.continue_token.is_empty() {
+            errs.push(FieldError::forbidden(
+                &path,
+                "resourceVersionMatch is forbidden when continue is provided",
+            ));
+        }
     }
     if errs.is_empty() {
         Ok(())
@@ -936,7 +948,10 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
                 && *info.name == *info.namespace
                 && !nested_namespaces_path(info.path))
     };
-    sub_ok && scope_ok
+    // Upstream `endpoints/installer.go:534`: standard REST / subresource
+    // handlers register exact paths without arbitrary trailing subpaths
+    // (e.g. `/api/v1/namespaces/default/status/extra` is 404).
+    sub_ok && scope_ok && info.rest.is_empty()
 }
 
 /// `/…/namespaces/{ns}/namespaces[/…]`: the namespaced-path form of the
@@ -1914,7 +1929,7 @@ where
                     .map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            Target::PartialObjectMetadata => {
                 let mut out = Vec::new();
                 let r = if n.format == WireFormat::Protobuf {
                     rk_wire::encode_partial_protobuf(obj, n.meta_version, &mut out)
@@ -1923,6 +1938,14 @@ where
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
                 out
+            }
+            // Upstream `endpoints/handlers/response.go:438`.
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(format!(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*{}.{})",
+                    K::DEF.go_pkg(),
+                    K::DEF.kind,
+                )));
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1967,7 +1990,15 @@ where
                 let t = K::table(&items, Some(&meta), &opts).map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            // Upstream `endpoints/handlers/response.go:418`.
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(format!(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*{}.{})",
+                    K::DEF.go_pkg(),
+                    K::DEF.list_kind,
+                )));
+            }
+            Target::PartialObjectMetadataList => {
                 let list = K::new_list(meta, items);
                 let mut out = Vec::new();
                 let r = if n.format == WireFormat::Protobuf {
