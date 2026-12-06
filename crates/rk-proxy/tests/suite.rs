@@ -2622,3 +2622,66 @@ async fn r6_p1_1_controller_rebuilds_all_rules_on_empty_diff_after_cleanup_enoen
         .expect("join")
         .expect("clean controller exit");
 }
+
+/// R7 P1-2: a restarted controller that adopted the persisted owner marker
+/// of a crash-surviving table and is stopped while still waiting for
+/// informer cache sync (no `sync_full` ever ran) hands back an applier whose
+/// `teardown_owned_outcome` probes the kernel under the ownership lock and
+/// deletes that survivor — never reports it "not owned" and leaks it.
+#[tokio::test]
+async fn r7_p1_2_adopted_marker_cancelled_before_cache_sync_still_tears_down_survivor() {
+    use rk_proxy_nft::{OwnedTeardown, TableOwnerProbe, TableOwnership, TableOwnershipState};
+
+    let table = format!("rk_r7p12_{}", std::process::id());
+    let backend = Arc::new(FakeNftBackend::new());
+    let mut cfg = ProxyControllerConfig::for_node("node-1").without_health_check_server();
+    cfg.table_name.clone_from(&table);
+
+    // Crashed predecessor: programmed the table, never tore it down.
+    let marker = {
+        let mut crashed = ProxyNftApplier::with_proxy_config(
+            Arc::clone(&backend),
+            table.as_str(),
+            &ProxyConfig::for_node("node-1"),
+        )
+        .expect("crashed applier");
+        crashed
+            .sync_full(&ProxyState::empty(ProxyConfig::for_node("node-1")))
+            .expect("program table");
+        crashed.owner_marker().to_vec()
+    };
+
+    // Restart: adopt the persisted marker, then stop before cache sync
+    // (the watch streams never deliver, the shutdown is already requested).
+    let controller = ProxyController::new(cfg, Arc::clone(&backend))
+        .expect("controller")
+        .with_owner_marker(marker.clone())
+        .expect("adopt persisted marker");
+    let client = RoutingMockClient::new(MockClient::with_format(ContentFormat::Protobuf));
+    let factory = SharedInformerFactory::new(client);
+    let shutdown = ShutdownController::new();
+    shutdown.shutdown();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(controller.run_retaining(&factory, shutdown.signal())),
+    )
+    .await
+    .expect("cancelled run returns promptly");
+    let mut applier = outcome.applier.expect("applier handed back");
+    assert!(!applier.is_bootstrapped(), "stopped before the first sync");
+    assert_eq!(
+        applier.table_ownership(),
+        TableOwnershipState::PendingVerification
+    );
+
+    let own = TableOwnership::acquire(&table).expect("ownership lock");
+    assert!(matches!(
+        applier.teardown_owned_outcome(&own).expect("teardown"),
+        OwnedTeardown::Deleted(_)
+    ));
+    assert_eq!(
+        rk_proxy_nft::NftBackend::probe_table_owner(&*backend, &table).expect("probe"),
+        TableOwnerProbe::Absent,
+        "crash survivor deleted"
+    );
+}

@@ -1229,7 +1229,9 @@ pub enum TableOwnershipState {
     /// replaced): [`ProxyNftApplier::teardown_owned`] deletes nothing.
     NotOwned,
     /// This applier's exclusive, owner-marked create returned an ambiguous
-    /// result (lost ACK) AND the follow-up `NFT_MSG_GETTABLE` probe failed:
+    /// result (lost ACK) AND the follow-up `NFT_MSG_GETTABLE` probe failed,
+    /// or it adopted a persisted marker ([`ProxyNftApplier::with_owner_marker`])
+    /// whose crashed predecessor may have left its table behind:
     /// the table may be ours and serving rules. Teardown must re-probe and
     /// reports `Err` (never a silent `Ok`) while ownership stays unknown.
     PendingVerification,
@@ -1373,7 +1375,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     /// delete) the table a predecessor carrying exactly that marker created
     /// — e.g. a restart that persisted its marker, or a same-owner restore.
     /// Any other pre-existing table stays refused. Two **live** appliers
-    /// must never share one marker. Only before the first sync.
+    /// must never share one marker. Only before the first sync (and only
+    /// once). Ownership becomes [`TableOwnershipState::PendingVerification`]
+    /// until a sync or [`Self::teardown_owned`] probes the live table.
     ///
     /// # Errors
     /// [`NftErrorKind::InvalidInput`] unless `marker` starts with
@@ -1394,6 +1398,13 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             ));
         }
         self.owner_marker = marker;
+        // R7 P1-2: a predecessor carrying this marker may have crashed and
+        // left its table behind, so ownership is unknown until probed —
+        // NOT `NotOwned`. A run stopped before its first sync (e.g. while
+        // waiting for informer cache sync) then still makes
+        // `teardown_owned` probe under the lock and delete a surviving
+        // table carrying exactly this marker (a foreign one stays).
+        self.table_ownership = TableOwnershipState::PendingVerification;
         Ok(self)
     }
 }
