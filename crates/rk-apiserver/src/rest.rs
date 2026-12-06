@@ -334,6 +334,12 @@ fn decode_object<K: ApiKind>(
     q: &QueryOptions<'_>,
 ) -> ApiResult<(K, Vec<String>)> {
     let (mut obj, w) = decode_body::<K>(req, q)?;
+    obj.check_incoming().map_err(|e| {
+        let (kind, version) = (K::DEF.kind, K::DEF.version);
+        ApiError::bad_request(format!(
+            "{kind} in version \"{version}\" cannot be handled as a {kind}: {e}"
+        ))
+    })?;
     obj.apply_defaults();
     mark_managed_fields_reset(&mut obj, req.body);
     Ok((obj, w))
@@ -1817,7 +1823,7 @@ where
             _ => UpdateMode::Main,
         };
         let (out, created) = self
-            .update::<K>(ns, c.name(), obj, mode, &c.write_opts())
+            .update_put::<K>(ns, c.name(), obj, mode, &c.write_opts())
             .await?;
         self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
     }

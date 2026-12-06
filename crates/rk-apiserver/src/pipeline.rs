@@ -1225,15 +1225,45 @@ impl<S: KvStore> ApiPipeline<S> {
     // UPDATE
     // -----------------------------------------------------------------------
 
-    /// PUT on the main resource, `/status` or `/finalize`. Returns the stored
-    /// object and whether it was created (`AllowCreateOnUpdate`).
+    /// Update of the main resource, `/status` or `/finalize` (the store
+    /// write behind PATCH, apply and internal writers: no UID
+    /// precondition). Returns the stored object and whether it was created
+    /// (`AllowCreateOnUpdate`).
     pub async fn update<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool)> {
+        self.update_with(ns, name, obj, mode, w, false).await
+    }
+
+    /// PUT: [`Self::update`] with the body's non-empty `metadata.uid` as a
+    /// storage UID precondition (`rest.DefaultUpdatedObjectInfo(obj)
+    /// .Preconditions()`, `registry/rest/update.go:201-216`), checked before
+    /// the resourceVersion and validation: a mismatch is `409 Conflict`, not
+    /// a `422` immutable-field error (PATCH keeps the `422`).
+    pub async fn update_put<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool)> {
+        self.update_with(ns, name, obj, mode, w, true).await
+    }
+
+    async fn update_with<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
         mut obj: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
+        uid_precondition: bool,
     ) -> ApiResult<(K, bool)> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if obj.meta().name != name {
@@ -1248,7 +1278,12 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await
+        let uid = if uid_precondition && !obj.meta().uid.is_empty() {
+            Some(obj.meta().uid.clone())
+        } else {
+            None
+        };
+        Box::pin(self.update_locked(ns, name, obj, mode, w, want, uid.as_deref(), alloc)).await
     }
 
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
@@ -1262,6 +1297,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         want: Option<Revision>,
+        uid: Option<&str>,
         alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool)> {
         let key = K::DEF.key(ns, name);
@@ -1272,6 +1308,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
+                if let Some(u) = uid.filter(|_| mode == UpdateMode::Main && K::DEF.create_on_update)
+                {
+                    // `GuaranteedUpdate(ignoreNotFound)` checks the
+                    // precondition against the empty object.
+                    return Err(ApiError::update_precondition_uid(
+                        qr::<K>(),
+                        name,
+                        &key,
+                        u,
+                        "",
+                    ));
+                }
                 if mode == UpdateMode::Main && K::DEF.create_on_update && want.is_none() {
                     // `rest.Update` create-on-update: the caller must also
                     // be authorized to `create` this object.
@@ -1282,13 +1330,22 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 return Err(ApiError::not_found(qr::<K>(), name).storage_race());
             };
+            let old = decode_stored::<K>(&entry)?;
+            if let Some(u) = uid.filter(|u| *u != old.meta().uid) {
+                return Err(ApiError::update_precondition_uid(
+                    qr::<K>(),
+                    name,
+                    &key,
+                    u,
+                    &old.meta().uid,
+                ));
+            }
             if want.is_none() && !K::DEF.unconditional_update {
                 return Err(unconditional_update_invalid::<K>(name));
             }
             if want.is_some_and(|r| r != entry.mod_rev) {
                 return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
-            let old = decode_stored::<K>(&entry)?;
             let mut attempt = obj.clone();
             if want.is_none() {
                 // Unconditional update (`AllowUnconditionalUpdate`): adopt
@@ -2471,9 +2528,42 @@ pub(crate) fn clear_type_meta<K: ApiKind>(obj: &mut K) {
     tm.kind.clear();
 }
 
+/// The handwritten errors as `rest.BeforeCreate` / `rest.BeforeUpdate`
+/// report them: de-duplicated by message for declarative-validation
+/// strategies ([`ApiKind::DECLARATIVE_VALIDATION`]).
+fn strategy_errors<K: ApiKind>(errs: ErrorList) -> ErrorList {
+    if K::DECLARATIVE_VALIDATION {
+        errs.dedup_by_message()
+    } else {
+        errs
+    }
+}
+
+/// `rest.validateCommonFields` (`registry/rest/update.go:92-108`), which
+/// `rest.ValidateUpdate` runs **before** the strategy's `ValidateUpdate`:
+/// the apimachinery `ValidateObjectMetaAccessor` (path-segment name rule) and
+/// `ValidateObjectMetaAccessorUpdate`. Its errors usually repeat the
+/// strategy's own and are then folded by [`strategy_errors`], but they fix
+/// the cause order (e.g. a bad finalizer's `metadata.finalizers` before
+/// `metadata.finalizers[0]`).
+fn validate_common_fields<K: ApiKind>(
+    new: &rk_api_meta::ObjectMeta,
+    old: &rk_api_meta::ObjectMeta,
+) -> ErrorList {
+    let path = FieldPath::new("metadata");
+    let mut errs = rk_api_meta::validation::validate_generic_object_meta(
+        new,
+        K::DEF.namespaced,
+        rk_api_meta::validation::validate_path_segment_name,
+        &path,
+    );
+    errs.append(rk_api_meta::validation::validate_generic_object_meta_update(new, old, &path));
+    errs
+}
+
 /// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]).
 pub(crate) fn validate_create<K: ApiKind>(obj: &K) -> ApiResult<()> {
-    let errs = obj.validate();
+    let errs = strategy_errors::<K>(obj.validate());
     if errs.is_empty() {
         Ok(())
     } else {
@@ -2504,12 +2594,14 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         }
     };
     fill_identity(new.meta_mut(), old.meta());
-    let errs = match mode {
+    let mut errs = validate_common_fields::<K>(new.meta(), old.meta());
+    errs.append(match mode {
         UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
         UpdateMode::Status => new.validate_status_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),
-    };
+    });
+    let errs = strategy_errors::<K>(errs);
     if !errs.is_empty() {
         return Err(invalid::<K>(&new.meta().name, &errs));
     }
@@ -2547,6 +2639,7 @@ fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
     if let Some(reset) = K::STATUS_RESET {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
     }
+    base.finish_status_update(old);
     base.meta_mut().resource_version = rv;
     base
 }

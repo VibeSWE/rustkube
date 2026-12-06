@@ -24,6 +24,50 @@ pub const IS_NOT_POSITIVE_ERROR_MSG: &str = "must be greater than zero";
 const FINALIZER_ORPHAN: &str = "orphan";
 /// `metav1.FinalizerDeleteDependents`.
 const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
+/// `core.FinalizerKubernetes`.
+const FINALIZER_KUBERNETES: &str = "kubernetes";
+
+/// `helper.standardFinalizers` (`pkg/apis/core/helper/helpers.go:341`): the
+/// only finalizer names that may be used without a `<domain>/` prefix on
+/// objects validated through `pkg/apis/core/validation`.
+pub const STANDARD_FINALIZERS: [&str; 3] =
+    [FINALIZER_KUBERNETES, FINALIZER_ORPHAN, FINALIZER_FOREGROUND];
+
+/// `helper.IsStandardFinalizerName` (`pkg/apis/core/helper/helpers.go:348`).
+#[must_use]
+pub fn is_standard_finalizer_name(name: &str) -> bool {
+    STANDARD_FINALIZERS.contains(&name)
+}
+
+/// `validateKubeFinalizerName` (`pkg/apis/core/validation/validation.go:8618`):
+/// a name without any `/` must be one of [`STANDARD_FINALIZERS`]; the error
+/// is reported at the finalizer's own (indexed) path.
+#[must_use]
+pub fn validate_kube_finalizer_name(name: &str, path: &FieldPath) -> ErrorList {
+    if name.contains('/') || is_standard_finalizer_name(name) {
+        ErrorList::new()
+    } else {
+        FieldError::invalid(
+            path,
+            name,
+            "name is neither a standard finalizer name nor is it fully qualified",
+        )
+        .into()
+    }
+}
+
+/// The `for i := range meta.Finalizers { validateKubeFinalizerName(...,
+/// fldPath.Child("finalizers").Index(i)) }` loop that `pkg/apis/core/validation`
+/// `ValidateObjectMeta` / `ValidateObjectMetaUpdate` append
+/// (`validation.go:432-449`).
+fn validate_kube_finalizer_names(finalizers: &[String], path: &FieldPath) -> ErrorList {
+    let fp = path.child("finalizers");
+    let mut errs = ErrorList::new();
+    for (i, f) in finalizers.iter().enumerate() {
+        errs.append(validate_kube_finalizer_name(f, &fp.index(i)));
+    }
+    errs
+}
 
 /// One `field.Invalid(path, value, msg)` per message (the idiom every
 /// upstream `for _, msg := range validation.IsXxx(v)` loop expands to).
@@ -232,11 +276,36 @@ pub fn validate_finalizers(finalizers: &[String], path: &FieldPath) -> ErrorList
     errs
 }
 
-/// `ValidateObjectMeta(meta, requiresNamespace, nameFn, path)`.
+/// `pkg/apis/core/validation.ValidateObjectMeta(meta, requiresNamespace,
+/// nameFn, path)` (`validation.go:432`): [`validate_generic_object_meta`]
+/// plus [`validate_kube_finalizer_name`] for every `metadata.finalizers[i]`.
+///
+/// Every in-tree kind validated through `pkg/apis/core/validation` (core,
+/// apps, batch, rbac, networking, policy, scheduling, discovery, events,
+/// certificates, autoscaling, storage, ...) uses this flavour. Kinds whose
+/// upstream validation calls the apimachinery `ValidateObjectMeta` directly
+/// (coordination `Lease`, `RuntimeClass`, admissionregistration,
+/// `CustomResourceDefinition`, `APIService`, custom resources) must call
+/// [`validate_generic_object_meta`] instead.
+#[must_use]
+pub fn validate_object_meta(
+    meta: &ObjectMeta,
+    requires_namespace: bool,
+    name_fn: ValidateNameFn,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = validate_generic_object_meta(meta, requires_namespace, name_fn, path);
+    errs.append(validate_kube_finalizer_names(&meta.finalizers, path));
+    errs
+}
+
+/// `k8s.io/apimachinery/pkg/api/validation.ValidateObjectMeta(meta,
+/// requiresNamespace, nameFn, path)` (`objectmeta.go`): no standard-finalizer
+/// rule (an unqualified `foo` finalizer is accepted).
 ///
 /// Managed-fields validation is not ported (server-side apply owns it).
 #[must_use]
-pub fn validate_object_meta(
+pub fn validate_generic_object_meta(
     meta: &ObjectMeta,
     requires_namespace: bool,
     name_fn: ValidateNameFn,
@@ -298,9 +367,28 @@ pub fn validate_object_meta(
     errs
 }
 
-/// `ValidateObjectMetaUpdate(new, old, path)`.
+/// `pkg/apis/core/validation.ValidateObjectMetaUpdate(new, old, path)`
+/// (`validation.go:442`): [`validate_generic_object_meta_update`] plus
+/// [`validate_kube_finalizer_name`] for every **new** `finalizers[i]`.
+///
+/// Upstream does not ratchet this rule: a stored object that still carries
+/// an unqualified non-standard finalizer can only be updated by a write that
+/// drops it (deleting it, and removing the finalizer, stay possible).
 #[must_use]
 pub fn validate_object_meta_update(
+    new: &ObjectMeta,
+    old: &ObjectMeta,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = validate_generic_object_meta_update(new, old, path);
+    errs.append(validate_kube_finalizer_names(&new.finalizers, path));
+    errs
+}
+
+/// `k8s.io/apimachinery/pkg/api/validation.ValidateObjectMetaUpdate(new,
+/// old, path)` (`objectmeta.go:337`).
+#[must_use]
+pub fn validate_generic_object_meta_update(
     new: &ObjectMeta,
     old: &ObjectMeta,
     path: &FieldPath,
@@ -544,5 +632,88 @@ mod tests {
             FieldErrorType::Required,
             "spec.selector.matchExpressions[0].values"
         ));
+    }
+
+    fn fields(errs: &ErrorList) -> Vec<String> {
+        errs.iter().map(|e| e.field.clone()).collect()
+    }
+
+    #[test]
+    fn core_object_meta_requires_standard_or_qualified_finalizers() {
+        let p = FieldPath::new("metadata");
+        let mut m = meta("a", "default");
+        m.finalizers = ["foo", "bad finalizer", "x.io/ok", "kubernetes", "orphan"]
+            .map(str::to_owned)
+            .to_vec();
+        // `pkg/apis/core/validation.ValidateObjectMeta`: the apimachinery
+        // error first, then one `validateKubeFinalizerName` per index.
+        let errs = validate_object_meta(&m, true, name_is_dns_subdomain, &p);
+        assert_eq!(
+            fields(&errs),
+            [
+                "metadata.finalizers",
+                "metadata.finalizers[0]",
+                "metadata.finalizers[1]"
+            ]
+        );
+        assert_eq!(
+            errs.iter()
+                .nth(1)
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            r#"metadata.finalizers[0]: Invalid value: "foo": name is neither a standard finalizer name nor is it fully qualified"#
+        );
+        // The apimachinery flavour only checks qualified-name syntax.
+        let generic = validate_generic_object_meta(&m, true, name_is_dns_subdomain, &p);
+        assert_eq!(fields(&generic), ["metadata.finalizers"]);
+        // Every standard name and any `domain/name` passes.
+        m.finalizers = STANDARD_FINALIZERS
+            .iter()
+            .filter(|f| **f != "orphan")
+            .map(|f| (*f).to_owned())
+            .chain(["example.com/x".to_owned()])
+            .collect();
+        assert!(validate_object_meta(&m, true, name_is_dns_subdomain, &p).is_empty());
+        assert!(is_standard_finalizer_name("orphan"));
+        assert!(!is_standard_finalizer_name("foo"));
+    }
+
+    #[test]
+    fn core_object_meta_update_checks_new_finalizers_without_ratcheting() {
+        let p = FieldPath::new("metadata");
+        let mut old = meta("a", "default");
+        old.resource_version = "1".to_owned();
+        old.finalizers = vec!["foo".to_owned()];
+        let mut new = old.clone();
+        // `ValidateObjectMetaUpdate` re-checks the new list even when the
+        // stored object already carried the name.
+        assert_eq!(
+            fields(&validate_object_meta_update(&new, &old, &p)),
+            ["metadata.finalizers[0]"]
+        );
+        assert!(validate_generic_object_meta_update(&new, &old, &p).is_empty());
+        // Dropping it is the way out.
+        new.finalizers.clear();
+        assert!(validate_object_meta_update(&new, &old, &p).is_empty());
+    }
+
+    #[test]
+    fn dedup_by_message_keeps_first_occurrences() {
+        let p = FieldPath::new("metadata").child("finalizers").index(0);
+        let mut errs = validate_kube_finalizer_name("foo", &p);
+        errs.append(validate_kube_finalizer_name("bar", &p));
+        errs.append(validate_kube_finalizer_name("foo", &p));
+        errs.append(validate_kube_finalizer_name("foo", &FieldPath::new("x")));
+        let d = errs.dedup_by_message();
+        assert_eq!(d.len(), 3);
+        assert_eq!(
+            fields(&d),
+            ["metadata.finalizers[0]", "metadata.finalizers[0]", "x"]
+        );
+        assert!(
+            d.iter()
+                .nth(1)
+                .is_some_and(|e| e.to_string().contains(r#""bar""#))
+        );
     }
 }

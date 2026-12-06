@@ -9,7 +9,9 @@
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
 //! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Deployment, ReplicaSet, DaemonSet
 //!   and StatefulSet,
-//!   returning `rk_api_meta::validation::ErrorList`.
+//!   returning `rk_api_meta::validation::ErrorList`, plus ControllerRevision.
+//! * [`strategy`]: the DaemonSet `templateGeneration` bookkeeping
+//!   (`deprecated.daemonset.template.generation`).
 //!
 //! Zero async, zero I/O, zero `unsafe`.
 
@@ -18,6 +20,7 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
+pub mod strategy;
 pub mod validation;
 #[rustfmt::skip]
 pub mod generated;

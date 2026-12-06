@@ -5,7 +5,7 @@
 use rk_api_apiregistration::APIService;
 use rk_api_meta::validation::{
     ErrorList, FieldError, FieldPath, invalid_each, is_dns1035_label, is_dns1123_subdomain,
-    is_valid_port_num, validate_object_meta, validate_object_meta_update,
+    is_valid_port_num, validate_generic_object_meta, validate_generic_object_meta_update,
     validate_path_segment_name,
 };
 
@@ -57,7 +57,8 @@ pub fn required_name(group: &str, version: &str) -> String {
 #[must_use]
 pub fn validate_api_service(a: &APIService) -> ErrorList {
     let meta = FieldPath::new("metadata");
-    let mut errs = validate_object_meta(&a.metadata, false, validate_path_segment_name, &meta);
+    let mut errs =
+        validate_generic_object_meta(&a.metadata, false, validate_path_segment_name, &meta);
     let required = required_name(&a.spec.group, &a.spec.version);
     if !a.metadata.name.is_empty()
         && validate_path_segment_name(&a.metadata.name, false).is_empty()
@@ -157,8 +158,11 @@ pub fn validate_api_service(a: &APIService) -> ErrorList {
 /// `ValidateAPIServiceUpdate`.
 #[must_use]
 pub fn validate_api_service_update(new: &APIService, old: &APIService) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let mut errs = validate_generic_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    );
     errs.append(validate_api_service(new));
     errs
 }
@@ -167,8 +171,11 @@ pub fn validate_api_service_update(new: &APIService, old: &APIService) -> ErrorL
 /// condition carrying a type and a `True` / `False` / `Unknown` status.
 #[must_use]
 pub fn validate_api_service_status_update(new: &APIService, old: &APIService) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let mut errs = validate_generic_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    );
     let conds = FieldPath::new("status").child("conditions");
     for (i, c) in new.status.conditions.iter().enumerate() {
         let p = conds.index(i);

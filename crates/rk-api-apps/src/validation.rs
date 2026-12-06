@@ -28,9 +28,9 @@ use rk_api_meta::Quantity;
 use rk_api_meta::generated::meta_v1::LabelSelector;
 
 use crate::apps_v1::{
-    DaemonSet, DaemonSetUpdateStrategy, Deployment, DeploymentStrategy, ReplicaSet,
-    RollingUpdateDaemonSet, RollingUpdateDeployment, RollingUpdateStatefulSetStrategy, StatefulSet,
-    StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
+    ControllerRevision, DaemonSet, DaemonSetUpdateStrategy, Deployment, DeploymentStrategy,
+    ReplicaSet, RollingUpdateDaemonSet, RollingUpdateDeployment, RollingUpdateStatefulSetStrategy,
+    StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
 };
 
 pub use rk_api_meta::validation::*;
@@ -617,6 +617,97 @@ pub fn validate_daemon_set_update(new: &DaemonSet, old: &DaemonSet) -> ErrorList
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
+    ));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// ControllerRevision.
+// ---------------------------------------------------------------------------
+
+/// `validateControllerRevision` (`pkg/apis/apps/validation/validation.go:328`):
+/// DNS-subdomain name and a non-negative `revision`.
+fn validate_controller_revision_common(cr: &ControllerRevision) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&cr.metadata, true, name_is_dns_subdomain, &metadata_path());
+    errs.append(validate_nonnegative_field(
+        cr.revision,
+        &FieldPath::new("revision"),
+    ));
+    errs
+}
+
+/// `ValidateControllerRevisionCreate` (`validation.go:335-351`): `data` must
+/// be present and hold a JSON object (`null` and a missing `data` are
+/// "mandatory", any other JSON value "must be a valid JSON object").
+#[must_use]
+pub fn validate_controller_revision(cr: &ControllerRevision) -> ErrorList {
+    let mut errs = validate_controller_revision_common(cr);
+    let path = FieldPath::new("data");
+    match cr.data.raw().map(<[u8]>::trim_ascii) {
+        None | Some(b"null") => errs.push(FieldError::required(&path, "data is mandatory")),
+        Some([b'{', ..]) => {}
+        // `json.Unmarshal` of anything else: a scalar or array decodes (and is
+        // not an object); bytes that are not JSON at all (e.g. a CBOR or
+        // protobuf payload) fail to parse.
+        Some(raw @ [b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n', ..])
+            if rk_api_meta::wellknown::is_valid_json(raw) =>
+        {
+            errs.push(FieldError::required(
+                &path,
+                "data must be a valid JSON object",
+            ));
+        }
+        Some(raw) => errs.push(FieldError::invalid(
+            &path,
+            "<value omitted>",
+            format!("error parsing data: {}", json_syntax_error(raw)),
+        )),
+    }
+    errs
+}
+
+/// `encoding/json`'s `SyntaxError` text for a payload that is not JSON
+/// (`invalid character 'x' looking for beginning of value`, or `unexpected
+/// end of JSON input`).
+fn json_syntax_error(raw: &[u8]) -> String {
+    match raw.first() {
+        None => "unexpected end of JSON input".to_owned(),
+        Some(&b) => {
+            let c = char::from(b);
+            let quoted = match c {
+                '\'' => "'\\''".to_owned(),
+                '"' => "'\"'".to_owned(),
+                c if c.is_ascii_graphic() || !c.is_ascii() => format!("'{c}'"),
+                c => format!("'{}'", c.escape_default()),
+            };
+            format!("invalid character {quoted} looking for beginning of value")
+        }
+    }
+}
+
+/// `ValidateControllerRevisionUpdate` (`validation.go:356-363`): `data` is
+/// immutable (byte-for-byte, as `Semantic.DeepEqual` compares
+/// `RawExtension.Raw`).
+#[must_use]
+pub fn validate_controller_revision_update(
+    new: &ControllerRevision,
+    old: &ControllerRevision,
+) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_controller_revision_common(new));
+    errs.append(validate_immutable_field(
+        &new.data,
+        &old.data,
+        &FieldPath::new("data"),
+        || {
+            // `json.Marshal(RawExtension)` is the raw payload (`null` when nil).
+            let mut out = Vec::new();
+            match new.data.write_json(&mut out) {
+                Ok(()) => BadValue::GoSyntax(String::from_utf8_lossy(&out).into_owned()),
+                Err(_) => BadValue::Omitted,
+            }
+        },
     ));
     errs
 }
