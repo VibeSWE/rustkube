@@ -563,17 +563,23 @@ Ident = tuple[str, str, str]  # (namespace, name, uid)
 Idents = dict[str, set[Ident]]  # per kubectl resource
 
 
+def imported(fx: Fixture) -> list[fixture.Expected]:
+    """Every imported object: the 28 CRD definitions and everything in `fx.expected`."""
+    return fixture.crd_expected(fx) + list(fx.expected.values())
+
+
 def imported_names(fx: Fixture) -> dict[str, set[tuple[str, str]]]:
     out: dict[str, set[tuple[str, str]]] = {}
-    for ex in fx.expected.values():
+    for ex in imported(fx):
         out.setdefault(ex.resource, set()).add((ex.namespace, ex.name))
     return out
 
 
 def expected_idents(fx: Fixture) -> Idents:
-    """The exact `(namespace, name, uid)` set of every imported resource."""
+    """The exact `(namespace, name, uid)` set of every imported object, the CRD
+    definitions included (`customresourcedefinitions.apiextensions.k8s.io`)."""
     out: Idents = {}
-    for ex in fx.expected.values():
+    for ex in imported(fx):
         out.setdefault(ex.resource, set()).add((ex.namespace, ex.name, ex.obj["metadata"]["uid"]))
     return out
 
@@ -587,6 +593,8 @@ def idents_of(items: list[dict[str, Any]], names: set[tuple[str, str]] | None) -
 
 
 def live_idents(k: Kubectl, fx: Fixture) -> Idents:
+    """The live identities of every imported resource; the CRD definitions are
+    filtered to the imported names (a test may create a fresh one)."""
     crds = {c.name for c in fx.crds}
     out: Idents = {}
     for res, names in sorted(imported_names(fx).items()):
@@ -797,6 +805,8 @@ def self_test() -> int:
         docs = [json.loads(line) for line in paths["bundle"].read_text().splitlines() if line.strip()]
         items = [i for d in docs for i in d["items"]]
         expect(len(items) == 28 + len(fx.expected), f"bundle items {len(items)}")
+        bundle_crds = {(i["metadata"]["name"], i["metadata"]["uid"]) for i in items if i["kind"] == "CustomResourceDefinition"}
+        expect(bundle_crds == {(ex.name, ex.obj["metadata"]["uid"]) for ex in fixture.crd_expected(fx)}, "bundle CRD uids")
         expect(all(i["metadata"].get("resourceVersion", "").isdigit() for i in items), "bundle resourceVersions")
 
     # Gate helpers.
@@ -813,7 +823,8 @@ def self_test() -> int:
     except GateError:
         pass
     self_test_restart_verdict(fx)
-    print(json.dumps({"self_test": "ok", "crds": 28, "objects": len(fx.expected), "writes": len(fx.events),
+    print(json.dumps({"self_test": "ok", "crds": 28, "objects": len(fx.expected),
+                      "identities": len(imported(fx)), "writes": len(fx.events),
                       "optimize": sys.flags.optimize}))
     return 0
 
@@ -821,6 +832,13 @@ def self_test() -> int:
 def self_test_restart_verdict(fx: Fixture) -> None:
     """The restart gate fails on any unrelated loss or any reappearance."""
     pre = expected_idents(fx)
+    crd_res = fixture.CRD_RESOURCE
+    # Every imported object is covered: the 28 CRD definitions and all of fx.expected.
+    total = sum(len(ids) for ids in pre.values())
+    expect(total == fixture.CRD_COUNT + len(fx.expected) == len(imported(fx)), f"identity set covers {total} objects")
+    expect(pre.get(crd_res) == {("", c.name, fixture.crd_object(c)["metadata"]["uid"]) for c in fx.crds},
+           "identity set holds every CRD definition with its source uid")
+    expect(set(imported_names(fx)[crd_res]) == {("", c.name) for c in fx.crds}, "live CRD listing covers every imported CRD")
     c = next(c for c in fx.crds if c.namespaced and (c.name, "team-a", f"{c.kind.lower()}-1") in fx.expected
              and "ownerReferences" in fx.expected[(c.name, "team-a", f"{c.kind.lower()}-1")].obj["metadata"])
     owner = next(i for i in pre[c.name] if i[1] == f"{c.kind.lower()}-0")
@@ -837,7 +855,7 @@ def self_test_restart_verdict(fx: Fixture) -> None:
 
     # Losing ANY unrelated object fails (the old `want - 2` count rule let two go).
     other_crd = next(r for r in pre if r != c.name and r.endswith("import.rk.test") and pre[r])
-    for res in (c.name, other_crd, "configmaps", "secrets", "namespaces"):
+    for res in (c.name, other_crd, "configmaps", "secrets", "namespaces", crd_res):
         victim = sorted(good[res])[0]
         d = restart_verdict(pre, removed, variant(res, lambda ids, v=victim: ids.discard(v)))
         expect(d is not None and "missing" in d, f"unrelated loss in {res} passed: {d}")
@@ -852,6 +870,19 @@ def self_test_restart_verdict(fx: Fixture) -> None:
     victim = sorted(good["configmaps"])[0]
     swapped = variant("configmaps", lambda ids: (ids.discard(victim), ids.add((victim[0], victim[1], "other"))))
     expect(restart_verdict(pre, removed, swapped) is not None, "uid change passed")
+    # A CRD definition whose uid changed (recreated) fails, alongside the GC removal.
+    crd = next(i for i in sorted(good[crd_res]) if i[1] == c.name)
+    recreated = variant(crd_res, lambda ids: (ids.discard(crd), ids.add((crd[0], crd[1], "recreated-uid"))))
+    d = restart_verdict(pre, removed, recreated)
+    expect(d is not None and d.startswith(crd_res) and "recreated-uid" in d, f"CRD definition uid change passed: {d}")
+    for other in sorted(good[crd_res]):
+        d = restart_verdict(pre, removed, variant(crd_res, lambda ids, o=other: (ids.discard(o), ids.add((o[0], o[1], "new")))))
+        expect(d is not None and d.startswith(crd_res), f"uid change of CRD {other[1]} passed: {d}")
+    # A deleted (missing) CRD definition fails, and so does losing them all.
+    d = restart_verdict(pre, removed, variant(crd_res, lambda ids: ids.discard(crd)))
+    expect(d is not None and d.startswith(crd_res) and "missing" in d, f"deleted CRD definition passed: {d}")
+    no_crds = {r: set(ids) for r, ids in good.items() if r != crd_res}
+    expect(restart_verdict(pre, removed, no_crds) is not None, "missing CRD definitions passed")
     # A removed identity that was never recorded is refused.
     expect(restart_verdict(pre, {c.name: {("team-a", "ghost", "u")}}, good) is not None, "unrecorded removal passed")
     # Listing filters: an imported CRD's resource keeps every object; a built-in only the imported ones.

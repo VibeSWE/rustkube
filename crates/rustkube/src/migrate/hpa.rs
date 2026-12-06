@@ -14,7 +14,9 @@
 //!   conditions in `…/conditions` (pre-existing round-trip annotations dropped
 //!   first), each in the `autoscaling/v1` (behavior: internal) JSON shape upstream
 //!   writes, fields in Go struct order — so nothing the v2 object held is lost and
-//!   upstream's own v1→v2 conversion would restore it.
+//!   upstream's own v1→v2 conversion would restore it. A metric's label selector is a
+//!   Go pointer (`*metav1.LabelSelector`, `omitempty`): a set but empty selector is
+//!   kept as `{}` (it differs from an absent one), only an absent one is omitted.
 //!
 //! The result is `autoscaling/v1` JSON, which the planner transcodes to the storage
 //! protobuf with the API server's own codec.
@@ -131,6 +133,16 @@ impl GoObj {
         }
     }
 
+    /// A `*metav1.LabelSelector` `omitempty` field: omitted only when the pointer is
+    /// nil (absent or `null`); a set selector — even an empty one — is written, in Go
+    /// order, so `selector: {}` stays `{}`.
+    fn selector(self, key: &str, v: Option<&Value>) -> Self {
+        match v {
+            Some(v) if !v.is_null() => self.raw(key, &label_selector(v)),
+            _ => self,
+        }
+    }
+
     /// A pointer field without `omitempty`: the value or `null`.
     fn ptr(self, key: &str, v: Option<&Value>) -> Self {
         self.or(key, v, "null")
@@ -139,6 +151,28 @@ impl GoObj {
     fn done(mut self) -> String {
         self.0.push('}');
         self.0
+    }
+}
+
+/// A `metav1.LabelSelector` in Go struct order (`matchLabels`, `matchExpressions`,
+/// both `omitempty`; each requirement `key`, `operator`, `values,omitempty`).
+fn label_selector(v: &Value) -> String {
+    let exprs = at(v, &["matchExpressions"])
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            json_array(a.iter().map(|r| {
+                GoObj::new()
+                    .or("key", at(r, &["key"]), "\"\"")
+                    .or("operator", at(r, &["operator"]), "\"\"")
+                    .omit("values", at(r, &["values"]))
+                    .done()
+            }))
+        });
+    let o = GoObj::new().omit("matchLabels", at(v, &["matchLabels"]));
+    match exprs {
+        Some(e) => o.raw("matchExpressions", &e).done(),
+        None => o.done(),
     }
 }
 
@@ -162,7 +196,7 @@ fn metric_spec(m: &Value) -> String {
             .raw("target", &xref(at(x, &["describedObject"])))
             .or("metricName", at(x, &["metric", "name"]), "\"\"")
             .or("targetValue", at(x, &["target", "value"]), ZERO_QUANTITY)
-            .omit("selector", at(x, &["metric", "selector"]))
+            .selector("selector", at(x, &["metric", "selector"]))
             .omit("averageValue", at(x, &["target", "averageValue"]))
             .done();
         o = o.raw("object", &inner);
@@ -175,7 +209,7 @@ fn metric_spec(m: &Value) -> String {
                 at(x, &["target", "averageValue"]),
                 ZERO_QUANTITY,
             )
-            .omit("selector", at(x, &["metric", "selector"]))
+            .selector("selector", at(x, &["metric", "selector"]))
             .done();
         o = o.raw("pods", &inner);
     }
@@ -205,7 +239,7 @@ fn metric_spec(m: &Value) -> String {
     if let Some(x) = at(m, &["external"]) {
         let inner = GoObj::new()
             .or("metricName", at(x, &["metric", "name"]), "\"\"")
-            .omit("metricSelector", at(x, &["metric", "selector"]))
+            .selector("metricSelector", at(x, &["metric", "selector"]))
             .omit("targetValue", at(x, &["target", "value"]))
             .omit("targetAverageValue", at(x, &["target", "averageValue"]))
             .done();
@@ -222,7 +256,7 @@ fn metric_status(m: &Value) -> String {
             .raw("target", &xref(at(x, &["describedObject"])))
             .or("metricName", at(x, &["metric", "name"]), "\"\"")
             .or("currentValue", at(x, &["current", "value"]), ZERO_QUANTITY)
-            .omit("selector", at(x, &["metric", "selector"]))
+            .selector("selector", at(x, &["metric", "selector"]))
             .omit("averageValue", at(x, &["current", "averageValue"]))
             .done();
         o = o.raw("object", &inner);
@@ -235,7 +269,7 @@ fn metric_status(m: &Value) -> String {
                 at(x, &["current", "averageValue"]),
                 ZERO_QUANTITY,
             )
-            .omit("selector", at(x, &["metric", "selector"]))
+            .selector("selector", at(x, &["metric", "selector"]))
             .done();
         o = o.raw("pods", &inner);
     }
@@ -273,7 +307,7 @@ fn metric_status(m: &Value) -> String {
     if let Some(x) = at(m, &["external"]) {
         let inner = GoObj::new()
             .or("metricName", at(x, &["metric", "name"]), "\"\"")
-            .omit("metricSelector", at(x, &["metric", "selector"]))
+            .selector("metricSelector", at(x, &["metric", "selector"]))
             .or("currentValue", at(x, &["current", "value"]), ZERO_QUANTITY)
             .omit("currentAverageValue", at(x, &["current", "averageValue"]))
             .done();
@@ -520,6 +554,110 @@ mod tests {
         assert_eq!(
             ann[CONDITIONS_ANNOTATION],
             r#"[{"type":"AbleToScale","status":"True","lastTransitionTime":"2026-01-02T03:04:05Z","reason":"ReadyForNewScale"}]"#
+        );
+    }
+
+    /// One metric of each selector-carrying type (`Object`, `Pods`, `External`) with
+    /// the given `metric` identifier, as a spec metric and as a current metric.
+    fn selector_hpa(metric: &Value) -> Value {
+        let obj = json!({"kind": "Service", "name": "front", "apiVersion": "v1"});
+        json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "sel", "namespace": "demo", "uid": "u2"},
+            "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "web"}, "maxReplicas": 3,
+                "metrics": [
+                    {"type": "Object", "object": {"describedObject": obj, "metric": metric,
+                        "target": {"type": "Value", "value": "5"}}},
+                    {"type": "Pods", "pods": {"metric": metric,
+                        "target": {"type": "AverageValue", "averageValue": "1k"}}},
+                    {"type": "External", "external": {"metric": metric,
+                        "target": {"type": "Value", "value": "7"}}}]},
+            "status": {"desiredReplicas": 1, "currentMetrics": [
+                {"type": "Object", "object": {"describedObject": obj, "metric": metric,
+                    "current": {"value": "4"}}},
+                {"type": "Pods", "pods": {"metric": metric, "current": {"averageValue": "900"}}},
+                {"type": "External", "external": {"metric": metric, "current": {"value": "6"}}}]}
+        })
+    }
+
+    /// The `(spec, status)` round-trip annotations of `v2` (JSON) converted through
+    /// the codec exactly as an import does: from v2 JSON and from v2 protobuf.
+    fn selector_annotations(v2: &Value) -> [(String, String); 2] {
+        let json_v2 = serde_json::to_vec(v2).unwrap();
+        let mut w = Vec::new();
+        let typed: autoscaling_v2::HorizontalPodAutoscaler =
+            rk_wire::decode_json(&json_v2, &DecodeOptions::default(), &mut w).unwrap();
+        let mut pb_v2 = Vec::new();
+        rk_wire::encode_protobuf(&typed, &mut pb_v2).unwrap();
+        [json_v2, pb_v2].map(|bytes| {
+            let v1: Value =
+                serde_json::from_slice(&v2_as_v1_json(&bytes).unwrap().unwrap()).unwrap();
+            let ann = &v1["metadata"]["annotations"];
+            (
+                ann[METRIC_SPECS_ANNOTATION].as_str().unwrap().to_owned(),
+                ann[METRIC_STATUSES_ANNOTATION].as_str().unwrap().to_owned(),
+            )
+        })
+    }
+
+    #[test]
+    fn an_explicitly_empty_metric_selector_is_kept_and_an_absent_one_omitted() {
+        // `selector: {}` is a set (non-nil) pointer: upstream writes `{}`.
+        let empty = json!({"name": "m", "selector": {}});
+        for (spec, status) in selector_annotations(&selector_hpa(&empty)) {
+            assert_eq!(
+                spec,
+                concat!(
+                    r#"[{"type":"Object","object":{"target":{"kind":"Service","name":"front","apiVersion":"v1"},"metricName":"m","targetValue":"5","selector":{}}},"#,
+                    r#"{"type":"Pods","pods":{"metricName":"m","targetAverageValue":"1k","selector":{}}},"#,
+                    r#"{"type":"External","external":{"metricName":"m","metricSelector":{},"targetValue":"7"}}]"#
+                )
+            );
+            assert_eq!(
+                status,
+                concat!(
+                    r#"[{"type":"Object","object":{"target":{"kind":"Service","name":"front","apiVersion":"v1"},"metricName":"m","currentValue":"4","selector":{}}},"#,
+                    r#"{"type":"Pods","pods":{"metricName":"m","currentAverageValue":"900","selector":{}}},"#,
+                    r#"{"type":"External","external":{"metricName":"m","metricSelector":{},"currentValue":"6"}}]"#
+                )
+            );
+        }
+        // An absent (nil) selector — or an explicit `null` — is omitted.
+        for metric in [json!({"name": "m"}), json!({"name": "m", "selector": null})] {
+            for (spec, status) in selector_annotations(&selector_hpa(&metric)) {
+                assert!(!spec.contains("elector"), "{spec}");
+                assert!(!status.contains("elector"), "{status}");
+                assert!(spec.contains(r#""external":{"metricName":"m","targetValue":"7"}"#));
+                assert!(
+                    status.contains(r#""pods":{"metricName":"m","currentAverageValue":"900"}"#)
+                );
+            }
+        }
+        // A populated selector is written in Go struct order.
+        let full = json!({"name": "m", "selector": {
+            "matchExpressions": [{"values": ["a", "b"], "operator": "In", "key": "tier"},
+                {"operator": "Exists", "key": "zone"}],
+            "matchLabels": {"b": "2", "a": "1"}}});
+        let want = r#"{"matchLabels":{"a":"1","b":"2"},"matchExpressions":[{"key":"tier","operator":"In","values":["a","b"]},{"key":"zone","operator":"Exists"}]}"#;
+        for (spec, status) in selector_annotations(&selector_hpa(&full)) {
+            assert!(
+                spec.contains(&format!(r#""metricSelector":{want}"#)),
+                "{spec}"
+            );
+            assert!(spec.contains(&format!(r#""selector":{want}"#)), "{spec}");
+            assert!(
+                status.contains(&format!(r#""metricSelector":{want}"#)),
+                "{status}"
+            );
+            assert!(
+                status.contains(&format!(r#""selector":{want}"#)),
+                "{status}"
+            );
+        }
+        assert_eq!(label_selector(&json!({})), "{}");
+        assert_eq!(
+            label_selector(&json!({"matchLabels": {}, "matchExpressions": []})),
+            "{}"
         );
     }
 

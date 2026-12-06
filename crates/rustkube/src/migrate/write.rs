@@ -20,9 +20,13 @@
 //! * **Publication.** Without `--force` the staged store is moved into place with
 //!   `renameat2(RENAME_NOREPLACE)` **only** — a `store/` that appeared after the
 //!   emptiness check (a concurrent import) is never replaced. With `--force` an
-//!   existing store is swapped with `renameat2(RENAME_EXCHANGE)` while holding the
-//!   existing WAL directory's `flock` (a running server holds it, so it is never
-//!   swapped out from under) and kept as `store.pre-import-<nonce>`, never deleted.
+//!   existing store is swapped with `renameat2(RENAME_EXCHANGE)` **only** while this
+//!   import holds the `flock` it took on that store's WAL directory before staging (a
+//!   running server holds it, so it is never swapped out from under) and `store/wal`
+//!   is still that locked directory; it is kept as `store.pre-import-<nonce>`, never
+//!   deleted. A forced import that locked no WAL (no `store/wal` at the lock check)
+//!   publishes with `RENAME_NOREPLACE` like an unforced one, so a `store/` a server
+//!   created (and locked) while the import staged is never exchanged.
 //!   If keeping it under that name fails, the staging directory — which then holds
 //!   the previous store — is left in place and its exact path is reported.
 //! * **Durability.** Before success is reported, the data dir, every directory the
@@ -31,7 +35,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use rk_raft_store::{
@@ -225,8 +229,29 @@ fn inspect(dir: &Path) -> Result<bool, Error> {
     }
 }
 
-/// Takes the exclusive `flock` the running store holds on its WAL directory.
-fn lock_existing_wal(data_dir: &Path) -> Result<Option<File>, Error> {
+/// The exclusive `flock` this import holds on an existing store's WAL directory,
+/// with that directory's identity. Dropping it releases the lock.
+#[derive(Debug)]
+struct WalLock {
+    _file: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl WalLock {
+    /// Whether `store` is a real directory whose `wal` is still the directory this
+    /// lock holds (not a store that replaced it since the lock was taken).
+    fn guards(&self, store: &Path) -> bool {
+        let real_dir = fs::symlink_metadata(store).is_ok_and(|m| m.file_type().is_dir());
+        real_dir
+            && fs::symlink_metadata(store.join(WAL_SUBDIR))
+                .is_ok_and(|m| m.file_type().is_dir() && m.dev() == self.dev && m.ino() == self.ino)
+    }
+}
+
+/// Takes the exclusive `flock` the running store holds on its WAL directory
+/// (`None` when there is no `store/wal` to lock).
+fn lock_existing_wal(data_dir: &Path) -> Result<Option<WalLock>, Error> {
     let wal = data_dir.join(STORE_SUBDIR).join(WAL_SUBDIR);
     let f = match File::open(&wal) {
         Ok(f) => f,
@@ -234,7 +259,14 @@ fn lock_existing_wal(data_dir: &Path) -> Result<Option<File>, Error> {
         Err(e) => return Err(io_err("open", &wal, &e)),
     };
     match rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => {
+            let m = f.metadata().map_err(|e| io_err("stat", &wal, &e))?;
+            Ok(Some(WalLock {
+                _file: f,
+                dev: m.dev(),
+                ino: m.ino(),
+            }))
+        }
         Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::new(
             ErrorKind::Refused,
             format!(
@@ -315,7 +347,8 @@ pub fn install(
         ));
     }
     let created = create_dir_chain(data_dir)?;
-    let _wal_lock = lock_existing_wal(data_dir)?;
+    // Held until publication: the only licence to exchange an existing store.
+    let wal_lock = lock_existing_wal(data_dir)?;
     let n = nonce();
     let staging = data_dir.join(format!(".rk-import-{n}"));
     fs::DirBuilder::new()
@@ -327,7 +360,8 @@ pub fn install(
         drop(fs::remove_dir_all(&staging));
         return Err(e);
     }
-    let written = publish(data_dir, &staging, &n, enc, force)?;
+    let written = publish(data_dir, &staging, &n, enc, force, wal_lock.as_ref())?;
+    drop(wal_lock);
     sync_dir(data_dir)?;
     for d in dirs_to_sync(&created) {
         sync_dir(&d)?;
@@ -344,15 +378,17 @@ enum SwapError {
 }
 
 /// Moves `staging/store` into place and cleans up `staging` — except when the swap
-/// left the previous store in it, which is then preserved and reported.
+/// left the previous store in it, which is then preserved and reported. `lock` is
+/// the WAL lock [`install`] took before staging (`None` when there was no store).
 fn publish(
     data_dir: &Path,
     staging: &Path,
     n: &str,
     enc: &Encoded,
     force: bool,
+    lock: Option<&WalLock>,
 ) -> Result<Written, Error> {
-    match swap(data_dir, &staging.join(STORE_SUBDIR), n, enc, force) {
+    match swap(data_dir, &staging.join(STORE_SUBDIR), n, enc, force, lock) {
         Ok(w) => {
             // Both paths moved `staging/store` out: only an empty directory remains.
             drop(fs::remove_dir(staging));
@@ -375,11 +411,15 @@ fn swap(
     n: &str,
     enc: &Encoded,
     force: bool,
+    lock: Option<&WalLock>,
 ) -> Result<Written, SwapError> {
     let target = data_dir.join(STORE_SUBDIR);
-    // Without --force never exchange: a store that appeared since the emptiness
-    // check (a concurrent import) makes RENAME_NOREPLACE fail with EEXIST.
-    let exchange = force && fs::symlink_metadata(&target).is_ok();
+    // Exchange only a store whose WAL this import has held locked since before
+    // staging. Otherwise (no --force, or no store/wal at the lock check, or a store
+    // that replaced the locked one) RENAME_NOREPLACE fails with EEXIST on any
+    // `store/` that appeared since: a concurrent import, or a server that started,
+    // created and locked `store/wal` meanwhile, is never swapped out.
+    let exchange = force && lock.is_some_and(|l| l.guards(&target));
     let flags = if exchange {
         RenameFlags::EXCHANGE
     } else {
@@ -388,7 +428,23 @@ fn swap(
     if let Err(e) =
         rustix::fs::renameat_with(rustix::fs::CWD, staged, rustix::fs::CWD, &target, flags)
     {
-        let err = if e == rustix::io::Errno::EXIST {
+        let err = if e == rustix::io::Errno::EXIST && force && lock.is_some() {
+            Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "`{}` was replaced while importing (a server or a concurrent import?): it is no longer the store whose WAL this import locked, refusing to exchange it",
+                    target.display()
+                ),
+            )
+        } else if e == rustix::io::Errno::EXIST && force {
+            Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "`{}` has no lockable `{WAL_SUBDIR}/` (or appeared while importing: a server or a concurrent import?): --force only replaces a store whose WAL it holds locked, refusing to exchange it",
+                    target.display()
+                ),
+            )
+        } else if e == rustix::io::Errno::EXIST {
             Error::new(
                 ErrorKind::Refused,
                 format!(
@@ -461,6 +517,7 @@ mod tests {
     fn fake_store(dir: &Path, marker: &str) -> PathBuf {
         let s = dir.join(STORE_SUBDIR);
         fs::create_dir_all(s.join(CHECKPOINT_SUBDIR)).unwrap();
+        fs::create_dir_all(s.join(WAL_SUBDIR)).unwrap();
         fs::write(s.join("marker"), marker).unwrap();
         s
     }
@@ -496,7 +553,8 @@ mod tests {
         fs::create_dir_all(backup.join("occupied")).unwrap();
         let enc = encode(&empty_plan()).unwrap();
 
-        let e = publish(&dd, &staging, n, &enc, true).unwrap_err();
+        let lock = lock_existing_wal(&dd).unwrap().unwrap();
+        let e = publish(&dd, &staging, n, &enc, true, Some(&lock)).unwrap_err();
         let kept = staging.join(STORE_SUBDIR);
         assert_eq!(e.kind(), ErrorKind::Io);
         assert!(
@@ -520,7 +578,8 @@ mod tests {
         let staging = dd.join(".rk-import-t");
         fake_store(&staging, "imported");
         let enc = encode(&empty_plan()).unwrap();
-        let w = publish(&dd, &staging, "n1", &enc, true).unwrap();
+        let lock = lock_existing_wal(&dd).unwrap().unwrap();
+        let w = publish(&dd, &staging, "n1", &enc, true, Some(&lock)).unwrap();
         let backup = w.replaced.unwrap();
         assert_eq!(
             fs::read_to_string(backup.join("marker")).unwrap(),
@@ -542,7 +601,7 @@ mod tests {
         let staging = dd.join(".rk-import-t");
         fake_store(&staging, "imported");
         let enc = encode(&empty_plan()).unwrap();
-        let e = publish(&dd, &staging, "n2", &enc, false).unwrap_err();
+        let e = publish(&dd, &staging, "n2", &enc, false, None).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert_eq!(
             fs::read_to_string(dd.join(STORE_SUBDIR).join("marker")).unwrap(),
@@ -562,7 +621,7 @@ mod tests {
         let dd2 = tmp("noreplace-fresh");
         let staging2 = dd2.join(".rk-import-t");
         fake_store(&staging2, "imported");
-        let w = publish(&dd2, &staging2, "n3", &enc, false).unwrap();
+        let w = publish(&dd2, &staging2, "n3", &enc, false, None).unwrap();
         assert!(w.replaced.is_none());
         assert_eq!(
             fs::read_to_string(dd2.join(STORE_SUBDIR).join("marker")).unwrap(),
@@ -570,6 +629,88 @@ mod tests {
         );
         drop(fs::remove_dir_all(&dd));
         drop(fs::remove_dir_all(&dd2));
+    }
+
+    /// Nothing named `store.pre-import-*` exists in `dd` (nothing was swapped out).
+    fn nothing_swapped_out(dd: &Path) -> bool {
+        fs::read_dir(dd)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains("pre-import"))
+    }
+
+    /// A server that starts after a forced import's lock check: `store/` was absent
+    /// (so no WAL lock was taken), then the server creates and locks `store/wal`
+    /// while the import stages. Publication must refuse, never exchange it.
+    #[test]
+    fn force_without_a_held_wal_lock_never_exchanges_a_store_that_appeared() {
+        let dd = tmp("force-race");
+        let enc = encode(&empty_plan()).unwrap();
+        // The lock check of a forced import into a data dir without a store.
+        let lock = lock_existing_wal(&dd).unwrap();
+        assert!(lock.is_none());
+        let staging = dd.join(".rk-import-t");
+        fake_store(&staging, "imported");
+        // Meanwhile a server starts: creates `store/` and holds its WAL lock.
+        let live = fake_store(&dd, "server");
+        let server_lock = File::open(live.join(WAL_SUBDIR)).unwrap();
+        rustix::fs::flock(&server_lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let e = publish(&dd, &staging, "n4", &enc, true, lock.as_ref()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains("refusing to exchange"), "{e}");
+        // The running server's store is untouched and still in place.
+        assert_eq!(
+            fs::read_to_string(dd.join(STORE_SUBDIR).join("marker")).unwrap(),
+            "server"
+        );
+        assert!(nothing_swapped_out(&dd), "nothing was swapped out");
+        assert!(
+            !staging.exists(),
+            "the untouched staged copy was cleaned up"
+        );
+        drop(server_lock);
+
+        // The same holds through `install` for a forced import whose `store/` has no
+        // lockable WAL: refused, the existing store kept in place.
+        let dd2 = tmp("force-no-wal");
+        let s = dd2.join(STORE_SUBDIR);
+        fs::create_dir_all(&s).unwrap();
+        fs::write(s.join("marker"), "walless").unwrap();
+        let e = install(&dd2, &enc, true, true).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert_eq!(fs::read_to_string(s.join("marker")).unwrap(), "walless");
+        assert!(nothing_swapped_out(&dd2));
+        let left: Vec<_> = fs::read_dir(&dd2).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "staging removed: {left:?}");
+        drop(fs::remove_dir_all(&dd));
+        drop(fs::remove_dir_all(&dd2));
+    }
+
+    /// A store that replaced the locked one before publication (the locked store was
+    /// moved away and another `store/` put in its place) is never exchanged either.
+    #[test]
+    fn force_never_exchanges_a_store_other_than_the_locked_one() {
+        let dd = tmp("force-replaced");
+        let enc = encode(&empty_plan()).unwrap();
+        fake_store(&dd, "locked");
+        let lock = lock_existing_wal(&dd).unwrap().unwrap();
+        assert!(lock.guards(&dd.join(STORE_SUBDIR)));
+        fs::rename(dd.join(STORE_SUBDIR), dd.join("moved")).unwrap();
+        fake_store(&dd, "other");
+        assert!(!lock.guards(&dd.join(STORE_SUBDIR)));
+        let staging = dd.join(".rk-import-t");
+        fake_store(&staging, "imported");
+
+        let e = publish(&dd, &staging, "n5", &enc, true, Some(&lock)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert_eq!(
+            fs::read_to_string(dd.join(STORE_SUBDIR).join("marker")).unwrap(),
+            "other"
+        );
+        assert!(nothing_swapped_out(&dd));
+        assert!(!staging.exists());
+        drop(fs::remove_dir_all(&dd));
     }
 
     #[test]

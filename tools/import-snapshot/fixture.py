@@ -48,6 +48,8 @@ KINDS = (
 )
 GROUPS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta")
 CRD_COUNT = 28
+# The kubectl resource of the imported CRD definitions themselves.
+CRD_RESOURCE = "customresourcedefinitions.apiextensions.k8s.io"
 
 
 class FixtureError(Exception):
@@ -448,10 +450,26 @@ def cr_status(c: CrdSpec, n: int) -> dict[str, Any]:
     return st
 
 
+def crd_key(c: CrdSpec) -> str:
+    return f"/registry/apiextensions.k8s.io/customresourcedefinitions/{c.name}"
+
+
+def crd_expected(fx: Fixture) -> list[Expected]:
+    """Every imported CRD definition (all `CRD_COUNT` of them live outside
+    `fx.expected`, which holds the objects they serve and the built-ins), as the gate
+    reads it back: `fx.expected` plus these is every imported object."""
+    out: list[Expected] = []
+    for c in fx.crds:
+        key = crd_key(c)
+        rev = max(e.rev for e in fx.events if e.key == key and e.value is not None)
+        # The server's CRD controller rewrites status: never rv-stable.
+        out.append(Expected(CRD_RESOURCE, "", c.name, crd_object(c), rev, False))
+    return out
+
+
 def add_custom_resources(fx: Fixture) -> None:
     for c in fx.crds:
-        fx.put(f"/registry/apiextensions.k8s.io/customresourcedefinitions/{c.name}",
-               json.dumps(crd_object(c), sort_keys=True).encode())
+        fx.put(crd_key(c), json.dumps(crd_object(c), sort_keys=True).encode())
     for c in fx.crds:
         ns_list = NAMESPACES if c.namespaced else ("",)
         for n in range(3):
@@ -882,12 +900,7 @@ def kine_state_db(fx: Fixture, out_dir: Path, wal_tail: int = 12) -> Path:
 
 def final_objects(fx: Fixture) -> list[dict[str, Any]]:
     objs: list[dict[str, Any]] = []
-    for c in fx.crds:
-        o = crd_object(c)
-        o["metadata"]["resourceVersion"] = str(next(
-            e.rev for e in fx.events if e.key.endswith(f"/customresourcedefinitions/{c.name}")))
-        objs.append(o)
-    for ex in fx.expected.values():
+    for ex in crd_expected(fx) + list(fx.expected.values()):
         o = copy.deepcopy(ex.obj)
         o["metadata"]["resourceVersion"] = str(ex.mod_rev)
         objs.append(o)
