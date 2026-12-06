@@ -37,6 +37,7 @@ use rk_proxy::rk_proxy_nft::{
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::server::SingleNodeLoopback;
+use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
@@ -57,6 +58,7 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 pub(crate) struct Addons {
     controller_mgr: Option<Box<ManagerHandle>>,
+    storage_protection: Option<Box<StorageProtectionHandle>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
 }
@@ -102,6 +104,13 @@ impl Addons {
                 loopback,
                 root_ca_pem,
             )?));
+            match start_storage_protection_controllers(loopback) {
+                Ok(h) => addons.storage_protection = Some(Box::new(h)),
+                Err(e) => {
+                    let _teardown = Box::pin(addons.stop()).await;
+                    return Err(e);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
@@ -171,6 +180,9 @@ impl Addons {
     /// removed, or the run loop lost its applier (the table is then left in
     /// place, never deleted through a fresh applier).
     pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
+        if let Some(sp) = self.storage_protection.take() {
+            Box::pin(sp.shutdown()).await;
+        }
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
         }

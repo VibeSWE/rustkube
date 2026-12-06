@@ -48,10 +48,19 @@ pub fn validate_runtime_class(rc: &RuntimeClass) -> ErrorList {
     errs
 }
 
-/// `ValidateRuntimeClassUpdate`: `handler` is immutable.
+/// The RuntimeClass strategy's `ValidateUpdate`
+/// (`pkg/registry/node/runtimeclass/strategy.go`): `ValidateRuntimeClass` on
+/// the **resulting** object (overhead quantities, scheduling tolerations and
+/// node selector stay valid across updates), then
+/// `ValidateRuntimeClassUpdate` (`handler` is immutable).
 #[must_use]
 pub fn validate_runtime_class_update(new: &RuntimeClass, old: &RuntimeClass) -> ErrorList {
-    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    let mut errs = validate_runtime_class(new);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &metadata_path(),
+    ));
     errs.append(validate_immutable_field(
         &new.handler,
         &old.handler,

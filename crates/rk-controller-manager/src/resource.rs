@@ -21,7 +21,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_policy::PodDisruptionBudget;
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -257,6 +257,15 @@ api_kind!(
     "storage.k8s.io/v1",
     "VolumeAttachment",
     "volumeattachments",
+    false
+);
+api_kind!(
+    VolumeAttributesClass,
+    "storage.k8s.io",
+    "v1",
+    "storage.k8s.io/v1",
+    "VolumeAttributesClass",
+    "volumeattributesclasses",
     false
 );
 

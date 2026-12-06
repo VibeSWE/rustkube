@@ -925,9 +925,28 @@ fn admit_service_account(
     Ok(())
 }
 
+/// Resolves the CSI driver name for a PVC-backed volume (`pvc -> pv -> csi.driver`).
+fn csi_driver_from_pvc(
+    namespace: &str,
+    claim_name: &str,
+    state: &dyn ClusterStateLookup,
+) -> Option<String> {
+    if claim_name.is_empty() {
+        return None;
+    }
+    let pvc = state.get_pvc(namespace, claim_name)?;
+    if pvc.spec.volume_name.is_empty() {
+        return None;
+    }
+    let pv = state.get_pv(&pvc.spec.volume_name)?;
+    let driver = &pv.spec.persistent_volume_source.csi.as_deref()?.driver;
+    (!driver.is_empty()).then(|| driver.clone())
+}
+
 /// Checks whether `pod.spec.volumes` references `audience` via a projected
-/// `serviceAccountToken` volume or an inline CSI volume whose `CSIDriver`
-/// declares `audience` in `spec.tokenRequests` (upstream `admission.go:765-820`).
+/// `serviceAccountToken` volume or a CSI volume (inline, PVC-backed, or
+/// generic-ephemeral PVC-backed) whose `CSIDriver` declares `audience` in
+/// `spec.tokenRequests` (upstream `admission.go:765-860`).
 fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLookup) -> bool {
     for vol in &pod.spec.volumes {
         if let Some(proj) = vol.volume_source.projected.as_deref() {
@@ -939,9 +958,22 @@ fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLo
                 }
             }
         }
-        if let Some(csi) = vol.volume_source.csi.as_deref() {
-            if !csi.driver.is_empty() && state.csi_driver_has_token_audience(&csi.driver, audience)
-            {
+        let driver = if let Some(eph) = vol.volume_source.ephemeral.as_deref() {
+            if eph.volume_claim_template.is_some() {
+                let claim_name = format!("{}-{}", pod.metadata.name, vol.name);
+                csi_driver_from_pvc(&pod.metadata.namespace, &claim_name, state)
+            } else {
+                None
+            }
+        } else if let Some(pvc) = vol.volume_source.persistent_volume_claim.as_deref() {
+            csi_driver_from_pvc(&pod.metadata.namespace, &pvc.claim_name, state)
+        } else if let Some(csi) = vol.volume_source.csi.as_deref() {
+            (!csi.driver.is_empty()).then(|| csi.driver.clone())
+        } else {
+            None
+        };
+        if let Some(driver) = driver {
+            if state.csi_driver_has_token_audience(&driver, audience) {
                 return true;
             }
         }

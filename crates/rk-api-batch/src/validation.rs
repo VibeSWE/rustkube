@@ -188,13 +188,17 @@ fn uncounted_value(u: &UncountedTerminatedPods) -> BadValue {
 // Strategy helpers (`pkg/registry/batch/job/strategy.go`, `pkg/api/job`).
 // ---------------------------------------------------------------------------
 
-/// `job.DropDisabledFields` with `WorkloadWithJob` off: `spec.scheduling` is
-/// cleared unless the stored object already uses it.
+/// `job.DropDisabledFields` with `WorkloadWithJob` off (`spec.scheduling` is
+/// cleared unless the stored object already uses it) plus
+/// `pod.DropDisabledTemplateFields` on `spec.template`.
 pub fn drop_disabled_fields(spec: &mut JobSpec, old: Option<&JobSpec>) {
-    if old.is_some_and(|o| o.scheduling.is_some()) {
-        return;
+    if !old.is_some_and(|o| o.scheduling.is_some()) {
+        spec.scheduling = None;
     }
-    spec.scheduling = None;
+    rk_api_core::template::drop_disabled_template_fields(
+        &mut spec.template,
+        old.map(|o| &o.template),
+    );
 }
 
 /// `generateSelectorIfNeeded`: unless `spec.manualSelector` is `true`, the
@@ -236,6 +240,10 @@ pub fn generate_selector_if_needed(job: &mut Job) {
 pub struct JobValidationOptions {
     /// Pod-template validation options.
     pub pod: PodValidationOptions,
+    /// `AllowInvalidLabelValueInSelector`: legacy selector values in
+    /// `spec.selector.matchExpressions` remain valid on update when the stored
+    /// Job already carried them.
+    pub allow_invalid_label_value_in_selector: bool,
     /// Scheduling directives of the template may change (suspended, never
     /// started Job).
     pub allow_mutable_scheduling_directives: bool,
@@ -260,11 +268,14 @@ pub fn validation_options_for_job(old: Option<&Job>) -> JobValidationOptions {
         pod: old.map_or(PodValidationOptions::TEMPLATE, |o| {
             PodValidationOptions::for_pod_template_update(&o.spec.template)
         }),
+        allow_invalid_label_value_in_selector: false,
         allow_mutable_scheduling_directives: false,
         require_prefixed_labels: true,
         allow_mutable_pod_resources: false,
     };
     if let Some(old) = old {
+        opts.allow_invalid_label_value_in_selector =
+            label_selector_has_invalid_label_value(old.spec.selector.as_deref());
         let allow = should_allow_mutable_pod_template(old);
         opts.allow_mutable_pod_resources = allow;
         opts.allow_mutable_scheduling_directives = allow;
@@ -365,11 +376,7 @@ pub fn validate_job(job: &Job) -> ErrorList {
         job,
         opts.require_prefixed_labels,
     ));
-    errs.append(validate_job_spec(
-        &job.spec,
-        &FieldPath::new("spec"),
-        opts.pod,
-    ));
+    errs.append(validate_job_spec(&job.spec, &FieldPath::new("spec"), opts));
     errs.append(validate_name_allows_completions(job));
     errs
 }
@@ -400,13 +407,19 @@ fn selector_mismatch(sel: Option<&LabelSelector>, labels: &BTreeMap<String, Stri
 }
 
 /// `ValidateJobSpec`.
-fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: PodValidationOptions) -> ErrorList {
-    let mut errs = validate_job_spec_inner(spec, path, opts);
+fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: JobValidationOptions) -> ErrorList {
+    let mut errs = validate_job_spec_inner(spec, path, opts.pod);
     let sel = spec.selector.as_deref();
     if sel.is_none() {
         errs.push(FieldError::required(&path.child("selector"), ""));
     } else {
-        errs.append(validate_label_selector(sel, &path.child("selector")));
+        errs.append(validate_label_selector_with_options(
+            sel,
+            LabelSelectorValidationOptions {
+                allow_invalid_label_value_in_selector: opts.allow_invalid_label_value_in_selector,
+            },
+            &path.child("selector"),
+        ));
     }
     let empty = BTreeMap::new();
     let labels = spec.template.metadata.labels.as_ref();
@@ -617,6 +630,8 @@ fn validate_job_spec_inner(
         spec,
         &path.child("podReplacementPolicy"),
     ));
+    errs.append(validate_gang_min_count(spec, &path.child("scheduling")));
+    errs.append(validate_job_scheduling(spec, &path.child("scheduling")));
     let tp = path.child("template");
     errs.append(validate_pod_template_spec_with_options(
         &spec.template,
@@ -976,6 +991,86 @@ fn validate_success_policy_rule(
     errs
 }
 
+/// `validateGangMinCount`: rejects an explicit `gang.minCount` exceeding
+/// `spec.parallelism` (default 1 when unset). No-op when `spec.scheduling` is
+/// unset.
+fn validate_gang_min_count(spec: &JobSpec, path: &FieldPath) -> ErrorList {
+    let Some(min_count) = spec
+        .scheduling
+        .as_deref()
+        .and_then(|s| s.scheduling_policy.as_deref())
+        .and_then(|p| p.gang.as_deref())
+        .and_then(|g| g.min_count)
+    else {
+        return ErrorList::new();
+    };
+    let parallelism = spec.parallelism.unwrap_or(1);
+    if min_count > parallelism {
+        FieldError::invalid(
+            &path
+                .child("schedulingPolicy")
+                .child("gang")
+                .child("minCount"),
+            min_count,
+            format!("must not be greater than parallelism ({parallelism})"),
+        )
+        .into()
+    } else {
+        ErrorList::new()
+    }
+}
+
+/// `validateJobScheduling` (workloadbuilder cross-field check): a `Basic`
+/// scheduling policy cannot be combined with `All` disruption mode.
+fn validate_job_scheduling(spec: &JobSpec, path: &FieldPath) -> ErrorList {
+    let Some(sched) = spec.scheduling.as_deref() else {
+        return ErrorList::new();
+    };
+    let is_basic = sched
+        .scheduling_policy
+        .as_deref()
+        .is_some_and(|p| p.basic.is_some());
+    let is_all = sched
+        .disruption_mode
+        .as_deref()
+        .is_some_and(|d| d.all.is_some());
+    if is_basic && is_all {
+        FieldError::invalid(
+            &path.child("disruptionMode"),
+            "",
+            "the disruptionMode `all` is not supported with the Basic scheduling policy",
+        )
+        .into()
+    } else {
+        ErrorList::new()
+    }
+}
+
+/// `validateJobSchedulingUpdate`: the basic/gang policy variant is frozen
+/// after creation; only `schedulingPolicy.gang.minCount` may change.
+fn validate_job_scheduling_update(spec: &JobSpec, old: &JobSpec, path: &FieldPath) -> ErrorList {
+    let (Some(new_p), Some(old_p)) = (
+        spec.scheduling
+            .as_deref()
+            .and_then(|s| s.scheduling_policy.as_deref()),
+        old.scheduling
+            .as_deref()
+            .and_then(|s| s.scheduling_policy.as_deref()),
+    ) else {
+        return ErrorList::new();
+    };
+    if old_p.basic.is_some() != new_p.basic.is_some() {
+        FieldError::invalid(
+            &path.child("schedulingPolicy"),
+            BadValue::Null,
+            "the basic/gang policy variant is immutable after creation; only schedulingPolicy.gang.minCount may be updated",
+        )
+        .into()
+    } else {
+        ErrorList::new()
+    }
+}
+
 /// `ValidateJobSpecUpdate`.
 fn validate_job_spec_update(
     spec: &JobSpec,
@@ -983,9 +1078,9 @@ fn validate_job_spec_update(
     path: &FieldPath,
     opts: JobValidationOptions,
 ) -> ErrorList {
-    let mut errs = validate_job_spec(spec, path, opts.pod);
+    let mut errs = validate_job_spec(spec, path, opts);
     errs.append(validate_completions(spec, old, &path.child("completions")));
-    errs.append(validate_immutable_field(
+    errs.append(validate_immutable_field_semantic(
         &spec.selector,
         &old.selector,
         &path.child("selector"),
@@ -998,7 +1093,7 @@ fn validate_job_spec_update(
         &path.child("completionMode"),
         || BadValue::opt_str(spec.completion_mode.as_deref()),
     ));
-    errs.append(validate_immutable_field(
+    errs.append(validate_immutable_field_semantic(
         &spec.pod_failure_policy,
         &old.pod_failure_policy,
         &path.child("podFailurePolicy"),
@@ -1016,7 +1111,7 @@ fn validate_job_spec_update(
         &path.child("managedBy"),
         || BadValue::opt_str(spec.managed_by.as_deref()),
     ));
-    errs.append(validate_immutable_field(
+    errs.append(validate_immutable_field_semantic(
         &spec.success_policy,
         &old.success_policy,
         &path.child("successPolicy"),
@@ -1025,6 +1120,11 @@ fn validate_job_spec_update(
                 .as_deref()
                 .map_or(BadValue::Null, success_policy_value)
         },
+    ));
+    errs.append(validate_job_scheduling_update(
+        spec,
+        old,
+        &path.child("scheduling"),
     ));
     errs
 }
@@ -1094,7 +1194,7 @@ fn validate_pod_template_update(
 }
 
 fn template_immutable(new: &PodTemplateSpec, old: &PodTemplateSpec, path: &FieldPath) -> ErrorList {
-    validate_immutable_field(new, old, path, || BadValue::Omitted)
+    validate_immutable_field_semantic(new, old, path, || BadValue::Omitted)
 }
 
 /// `validatePodResourceUpdatesOnly`.
@@ -1120,7 +1220,7 @@ fn validate_pod_resource_updates_only(
             }
         }
     }
-    validate_immutable_field(new, &old, path, || BadValue::Omitted)
+    validate_immutable_field_semantic(new, &old, path, || BadValue::Omitted)
 }
 
 /// `validateCompletions`: immutable for non-indexed Jobs; an Indexed Job may

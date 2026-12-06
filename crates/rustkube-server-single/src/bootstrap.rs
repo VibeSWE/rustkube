@@ -937,6 +937,10 @@ where
     // bootstrap included: it only created what was absent above).
     crate::rbac_migration::run(client, &ctx, store).await?;
 
+    // Wave 6: one-time narrowing of the persisted `ClusterRole/system:node`
+    // (`get volumeattachments` is decided by the Node authorizer only).
+    crate::node_role::migrate_node_role(client, &ctx, store, needs_full_bootstrap).await?;
+
     Ok(())
 }
 

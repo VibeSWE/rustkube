@@ -19,14 +19,24 @@
 //! building the snapshot fail the request (they are never silently treated
 //! as "no state").
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_admission::plugins::default_storage_class::{
+    BETA_IS_DEFAULT_STORAGE_CLASS_ANNOTATION, IS_DEFAULT_STORAGE_CLASS_ANNOTATION,
+};
 use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
-    ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
+    ConnectOptions, NamespaceState, PriorityClassInfo, RuntimeClassInfo, ServiceAccountInfo,
+    StorageClassInfo, select_default_storage_class,
 };
 use rk_api_authentication::TokenRequest;
-use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
+use rk_api_core::{
+    LimitRange, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, ServiceAccount,
+};
 use rk_api_meta::ObjectMeta;
+use rk_api_node::RuntimeClass;
 use rk_api_scheduling::PriorityClass;
+use rk_api_storage::{CSIDriver, StorageClass};
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
 use rk_store_api::KvStore;
@@ -104,6 +114,11 @@ pub(crate) struct Snapshot {
     node: Option<Box<Node>>,
     limit_ranges: Vec<LimitRange>,
     priority_classes: Option<Vec<PriorityClassInfo>>,
+    runtime_class: Option<RuntimeClassInfo>,
+    storage_classes: Vec<StorageClassInfo>,
+    pvcs: BTreeMap<(String, String), PersistentVolumeClaim>,
+    pvs: BTreeMap<String, PersistentVolume>,
+    csi_driver_audiences: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn pc_info(pc: &PriorityClass) -> PriorityClassInfo {
@@ -112,6 +127,43 @@ fn pc_info(pc: &PriorityClass) -> PriorityClassInfo {
         value: pc.value,
         global_default: pc.global_default,
         preemption_policy: pc.preemption_policy.clone(),
+    }
+}
+
+fn rc_info(rc: &RuntimeClass) -> RuntimeClassInfo {
+    RuntimeClassInfo {
+        name: rc.metadata.name.clone(),
+        handler: rc.handler.clone(),
+        has_overhead: rc.overhead.is_some(),
+        overhead_pod_fixed: rc.overhead.as_deref().and_then(|o| o.pod_fixed.clone()),
+        has_scheduling: rc.scheduling.is_some(),
+        node_selector: rc
+            .scheduling
+            .as_deref()
+            .and_then(|s| s.node_selector.clone()),
+        tolerations: rc
+            .scheduling
+            .as_deref()
+            .map(|s| s.tolerations.clone())
+            .unwrap_or_default(),
+    }
+}
+
+fn sc_info(sc: &StorageClass) -> StorageClassInfo {
+    let is_default = sc.metadata.annotations.as_ref().is_some_and(|a| {
+        a.get(IS_DEFAULT_STORAGE_CLASS_ANNOTATION)
+            .is_some_and(|v| v == "true")
+            || a.get(BETA_IS_DEFAULT_STORAGE_CLASS_ANNOTATION)
+                .is_some_and(|v| v == "true")
+    });
+    let ts = sc.metadata.creation_timestamp;
+    let creation_timestamp_nanos =
+        i128::from(ts.unix_seconds()) * 1_000_000_000 + i128::from(ts.nanos());
+    StorageClassInfo {
+        name: sc.metadata.name.clone(),
+        is_default,
+        creation_timestamp_nanos,
+        allow_volume_expansion: sc.allow_volume_expansion == Some(true),
     }
 }
 
@@ -174,6 +226,40 @@ impl ClusterStateLookup for Snapshot {
             .filter(|n| n.metadata.name == name)
             .map(|n| (**n).clone())
     }
+
+    fn get_runtime_class(&self, name: &str) -> Option<RuntimeClassInfo> {
+        self.runtime_class
+            .as_ref()
+            .filter(|rc| rc.name == name)
+            .cloned()
+    }
+
+    fn get_storage_class(&self, name: &str) -> Option<StorageClassInfo> {
+        self.storage_classes
+            .iter()
+            .find(|sc| sc.name == name)
+            .cloned()
+    }
+
+    fn default_storage_class(&self) -> Option<StorageClassInfo> {
+        select_default_storage_class(&self.storage_classes).cloned()
+    }
+
+    fn get_pvc(&self, namespace: &str, name: &str) -> Option<PersistentVolumeClaim> {
+        self.pvcs
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned()
+    }
+
+    fn get_pv(&self, name: &str) -> Option<PersistentVolume> {
+        self.pvs.get(name).cloned()
+    }
+
+    fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> bool {
+        self.csi_driver_audiences
+            .get(driver_name)
+            .is_some_and(|auds| auds.contains(audience))
+    }
 }
 
 fn subresource(sub: &str) -> Option<Subresource> {
@@ -211,10 +297,16 @@ impl<S: KvStore> ApiPipeline<S> {
         if pod.is_some() || obj.as_pvc().is_some() {
             snap.limit_ranges = self.list_all::<LimitRange>(ns).await?;
         }
+        if obj.as_pvc().is_some() {
+            let classes = Box::pin(self.list_all::<StorageClass>("")).await?;
+            snap.storage_classes = classes.iter().map(sc_info).collect();
+        }
         if let Some(tr) = obj.as_token_request() {
             if let Some(bound) = tr.spec.bound_object_ref.as_deref() {
                 if bound.kind == "Pod" && !bound.name.is_empty() && !ns.is_empty() {
                     if let Some(bound_pod) = self.lookup::<Pod>(ns, &bound.name).await? {
+                        Box::pin(self.populate_pod_csi_audiences(&mut snap, ns, &bound_pod))
+                            .await?;
                         snap.pod = Some((ns.to_owned(), bound.name.clone(), bound_pod));
                     }
                 }
@@ -223,6 +315,13 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(pod) = pod else {
             return Ok(snap);
         };
+        if let Some(rc_name) = pod.spec.runtime_class_name.as_deref() {
+            if !rc_name.is_empty() {
+                if let Some(rc) = Box::pin(self.lookup::<RuntimeClass>("", rc_name)).await? {
+                    snap.runtime_class = Some(rc_info(&rc));
+                }
+            }
+        }
         if let Some(owner) = pod
             .metadata
             .owner_references
@@ -248,6 +347,78 @@ impl<S: KvStore> ApiPipeline<S> {
             ));
         }
         Ok(snap)
+    }
+
+    /// Populates `snap.pvcs`, `snap.pvs` and `snap.csi_driver_audiences` for
+    /// every inline, PVC-backed and generic-ephemeral CSI volume referenced by
+    /// `bound_pod`, so `NodeRestriction` can validate Pod-bound CSI token
+    /// audiences from stored `CSIDriver` objects.
+    async fn populate_pod_csi_audiences(
+        &self,
+        snap: &mut Snapshot,
+        ns: &str,
+        bound_pod: &Pod,
+    ) -> ApiResult<()> {
+        let mut drivers = BTreeSet::new();
+        for vol in &bound_pod.spec.volumes {
+            let claim_name = if let Some(eph) = vol.volume_source.ephemeral.as_deref() {
+                eph.volume_claim_template
+                    .is_some()
+                    .then(|| format!("{}-{}", bound_pod.metadata.name, vol.name))
+            } else if let Some(pvc) = vol.volume_source.persistent_volume_claim.as_deref() {
+                (!pvc.claim_name.is_empty()).then(|| pvc.claim_name.clone())
+            } else {
+                None
+            };
+            if let Some(claim_name) = claim_name {
+                let key = (ns.to_owned(), claim_name.clone());
+                if !snap.pvcs.contains_key(&key) {
+                    if let Some(pvc) = self
+                        .lookup::<PersistentVolumeClaim>(ns, &claim_name)
+                        .await?
+                    {
+                        snap.pvcs.insert(key.clone(), pvc);
+                    }
+                }
+                if let Some(vol_name) = snap
+                    .pvcs
+                    .get(&key)
+                    .map(|pvc| pvc.spec.volume_name.clone())
+                    .filter(|v| !v.is_empty())
+                {
+                    if !snap.pvs.contains_key(&vol_name) {
+                        if let Some(pv) = self.lookup::<PersistentVolume>("", &vol_name).await? {
+                            snap.pvs.insert(vol_name.clone(), pv);
+                        }
+                    }
+                    if let Some(driver) = snap
+                        .pvs
+                        .get(&vol_name)
+                        .and_then(|pv| pv.spec.persistent_volume_source.csi.as_deref())
+                        .map(|c| c.driver.as_str())
+                        .filter(|d| !d.is_empty())
+                    {
+                        drivers.insert(driver.to_owned());
+                    }
+                }
+            } else if let Some(csi) = vol.volume_source.csi.as_deref() {
+                if !csi.driver.is_empty() {
+                    drivers.insert(csi.driver.clone());
+                }
+            }
+        }
+        for driver_name in drivers {
+            if let Some(driver) = self.lookup::<CSIDriver>("", &driver_name).await? {
+                let auds: BTreeSet<String> = driver
+                    .spec
+                    .token_requests
+                    .into_iter()
+                    .map(|tr| tr.audience)
+                    .collect();
+                snap.csi_driver_audiences.insert(driver_name, auds);
+            }
+        }
+        Ok(())
     }
 
     fn attributes(gvr: Gvr<'_>, a: &Admit<'_>, w: &WriteOpts<'_>) -> AdmissionAttributes {
@@ -290,7 +461,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let snap = Box::pin(self.snapshot(a.ns, obj)).await?;
             chain
                 .admit_mutate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -329,7 +500,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let snap = Box::pin(self.snapshot(a.ns, obj)).await?;
             chain
                 .admit_validate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -520,7 +691,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj)).await?;
             chain
                 .admit_mutate(&attrs, &mut obj, None, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -529,7 +700,7 @@ impl<S: KvStore> ApiPipeline<S> {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj)).await?;
             chain
                 .admit_validate(&attrs, &obj, None, &snap)
                 .map_err(|e| rejected(&e))?;

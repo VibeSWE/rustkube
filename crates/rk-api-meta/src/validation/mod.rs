@@ -40,9 +40,11 @@ pub use self::names::{
     name_is_dns1035_label, validate_path_segment_name,
 };
 pub use self::object::{
-    FIELD_IMMUTABLE_ERROR_MSG, IS_NEGATIVE_ERROR_MSG, IS_NOT_POSITIVE_ERROR_MSG, invalid_each,
+    FIELD_IMMUTABLE_ERROR_MSG, IS_NEGATIVE_ERROR_MSG, IS_NOT_POSITIVE_ERROR_MSG,
+    LabelSelectorValidationOptions, invalid_each, label_selector_has_invalid_label_value,
     validate_annotations, validate_dns1123_label, validate_dns1123_subdomain, validate_finalizers,
-    validate_immutable_field, validate_label_name, validate_label_selector, validate_labels,
+    validate_immutable_field, validate_immutable_field_semantic, validate_label_name,
+    validate_label_selector, validate_label_selector_with_options, validate_labels,
     validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
     validate_owner_references, validate_positive_field, validate_qualified_name,
 };

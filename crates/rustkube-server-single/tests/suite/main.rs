@@ -63,6 +63,7 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod rbac_migration;
+mod served_r2;
 mod served_surface;
 
 macro_rules! test_obj {
