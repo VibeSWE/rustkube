@@ -204,16 +204,40 @@ impl ApiError {
         boxed(Status::method_not_allowed(qr, action))
     }
 
-    /// The generic `404 the server could not find the requested resource`.
+    /// Route-level `405 MethodNotAllowed` matching upstream
+    /// `serviceErrorHandler` -> `errors.NewGenericServerResponse`
+    /// (`staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`,
+    /// `staging/src/k8s.io/apimachinery/pkg/api/errors/errors.go:473-475,511-524`):
+    /// `"the server does not allow this method on the requested resource"`
+    /// with `details: {}`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn method_not_allowed() -> Self {
+        let mut s = Status::failure(
+            405,
+            "MethodNotAllowed",
+            "the server does not allow this method on the requested resource",
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
+    }
+
+    /// The generic `404 the server could not find the requested resource`
+    /// with `details: {}` (go-restful's unmatched route ->
+    /// `errors.NewGenericServerResponse(404, ...)`,
+    /// `staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`).
     #[cold]
     #[inline(never)]
     #[must_use]
     pub fn route_not_found() -> Self {
-        boxed(Status::failure(
+        let mut s = Status::failure(
             404,
             "NotFound",
             "the server could not find the requested resource",
-        ))
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
     }
 
     /// `errors.NewForbidden`.

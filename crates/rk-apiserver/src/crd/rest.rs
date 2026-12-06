@@ -750,6 +750,7 @@ where
                 path: info.path,
             },
         )?;
+        crate::rest::head_not_routed(req, info)?;
         let call = Call {
             info,
             req,
