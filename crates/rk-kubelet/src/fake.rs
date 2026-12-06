@@ -1516,6 +1516,15 @@ impl FakeRuntime {
         lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
     }
 
+    /// Sandbox config as created for `pod_uid`.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|s| s.0.clone())
+    }
+
     /// Op log.
     #[must_use]
     pub fn ops(&self) -> Vec<RuntimeOp> {
@@ -1655,6 +1664,16 @@ impl PodRuntime for FakeRuntime {
 
     fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
         ready(Self::remove_sandbox_now(&self.inner, pod_uid))
+    }
+
+    fn release_container_filesystems(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_container_filesystems {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
     }
 
     fn remove_sandbox_held(

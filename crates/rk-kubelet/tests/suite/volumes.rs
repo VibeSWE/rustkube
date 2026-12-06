@@ -514,6 +514,79 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
+/// directory outside any runtime `--volume-root`) is never written to by the
+/// kubelet: a missing writable `subPath` fails closed instead of being
+/// created on the host, both through `container_mounts` and for a hand-built
+/// writable mount of the pinned handle.
+#[test]
+fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+
+    let root = scratch("hostpath-subpath");
+    let host_dir = root.join("host-outside-volume-root");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let plans = vec![VolumePlan {
+        name: "host".to_owned(),
+        kind: VolumeKind::HostPath {
+            path: host_dir.to_str().expect("utf-8").to_owned(),
+            type_: "Directory".to_owned(),
+        },
+    }];
+    let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
+
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "host".to_owned(),
+        mount_path: "/host".to_owned(),
+        sub_path: "created/by/kubelet".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mounts = container_mounts(
+        &c,
+        &vols,
+        &std::collections::BTreeSet::new(),
+        &str::to_owned,
+    )
+    .expect("mounts");
+    let host = mounts
+        .iter()
+        .find(|m| m.container_path == "/host")
+        .expect("host mount");
+    assert!(!host.read_only && !host.atomic_writer);
+    let e = host.open_source().expect_err("missing hostPath subPath");
+    assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+    assert!(
+        !host_dir.join("created").exists(),
+        "the kubelet must never create a directory beneath a hostPath root"
+    );
+    let hand = Mount {
+        host_path: host_dir.clone(),
+        root: vols.handles.get("host").cloned(),
+        sub_path: "other".to_owned(),
+        container_path: "/h".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+    };
+    assert_eq!(
+        hand.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert_eq!(
+        std::fs::read_dir(&host_dir).expect("read host dir").count(),
+        0,
+        "host directory untouched"
+    );
+
+    mgr.teardown("pod-hostpath-subpath-1").expect("teardown");
+    assert!(host_dir.exists(), "hostPath sources are never removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A recording [`CsiVolumeHost`] publishing every volume as a directory
 /// under `root/<uid>/<name>`.
 struct RecordingCsi {

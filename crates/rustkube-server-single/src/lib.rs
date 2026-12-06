@@ -44,6 +44,7 @@ pub mod csi;
 pub mod error;
 mod https;
 mod kubelet_api;
+pub mod log;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;

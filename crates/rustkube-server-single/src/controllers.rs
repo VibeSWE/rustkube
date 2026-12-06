@@ -52,6 +52,7 @@ pub use crate::authz::{
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;
 use crate::error::ServerError;
+use crate::log;
 
 const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
@@ -209,22 +210,24 @@ pub async fn run_rbac_syncer_with_source<S>(
     // cancellable bounded exponential backoff (`50ms..2s`) instead of aborting startup.
     let mut init_backoff = RBAC_RETRY_INITIAL;
     let mut compact_fast_retries = 0usize;
-    let (mut cr_w, mut crb_w, mut r_w, mut rb_w) = loop {
+    let mut logged_init_err = false;
+    let (mut cr_w, mut crb_w, mut r_w, mut rb_w, init_rev) = loop {
         let loaded = tokio::select! {
             () = shutdown.cancelled() => {
                 healthy.store(false, Ordering::Release);
                 if let Some(tx) = ready_tx.take() {
                     let _sent = tx.send(false);
                 }
+                log::info("rbac-syncer", "stopped", "reason=cancelled_during_init");
                 return;
             }
             res = source.load_snapshot() => res,
         };
         match loaded {
             Ok((cache, rev)) => match subscribe_rbac_watches(&store, rev) {
-                Ok(quad) => {
+                Ok((w1, w2, w3, w4)) => {
                     publisher.publish(&cache, rev);
-                    break quad;
+                    break (w1, w2, w3, w4, rev);
                 }
                 Err(StoreError::Compacted { .. })
                     if compact_fast_retries < RBAC_COMPACT_FAST_RETRIES =>
@@ -233,12 +236,28 @@ pub async fn run_rbac_syncer_with_source<S>(
                     healthy.store(false, Ordering::Release);
                     continue;
                 }
-                Err(_) => {
+                Err(e) => {
                     healthy.store(false, Ordering::Release);
+                    if !logged_init_err {
+                        logged_init_err = true;
+                        log::warn(
+                            "rbac-syncer",
+                            "init_failed",
+                            format!("error={}", log::quote_value(&e.to_string())),
+                        );
+                    }
                 }
             },
-            Err(_) => {
+            Err(e) => {
                 healthy.store(false, Ordering::Release);
+                if !logged_init_err {
+                    logged_init_err = true;
+                    log::warn(
+                        "rbac-syncer",
+                        "init_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                }
             }
         }
         tokio::select! {
@@ -246,6 +265,7 @@ pub async fn run_rbac_syncer_with_source<S>(
                 if let Some(tx) = ready_tx.take() {
                     let _sent = tx.send(false);
                 }
+                log::info("rbac-syncer", "stopped", "reason=cancelled_during_init");
                 return;
             }
             () = tokio::time::sleep(init_backoff) => {}
@@ -254,12 +274,14 @@ pub async fn run_rbac_syncer_with_source<S>(
     };
 
     healthy.store(true, Ordering::Release);
+    log::info("rbac-syncer", "started", format!("rev={init_rev}"));
     if let Some(tx) = ready_tx.take() {
         let _sent = tx.send(true);
     }
 
     let mut dirty = false;
     let mut needs_resubscribe = false;
+    let mut in_error_streak = false;
     let mut backoff = RBAC_RETRY_INITIAL;
     let mut next_retry: Option<Instant> = None;
 
@@ -282,7 +304,10 @@ pub async fn run_rbac_syncer_with_source<S>(
             let mut retry_due = false;
             while !retry_due {
                 tokio::select! {
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => {
+                        log::info("rbac-syncer", "stopped", "");
+                        return;
+                    }
                     () = tokio::time::sleep_until(deadline) => {
                         retry_due = true;
                     }
@@ -343,8 +368,16 @@ pub async fn run_rbac_syncer_with_source<S>(
                             rb_w = w4;
                             needs_resubscribe = false;
                         }
-                        Err(_) => {
+                        Err(e) => {
                             healthy.store(false, Ordering::Release);
+                            if !in_error_streak {
+                                in_error_streak = true;
+                                log::warn(
+                                    "rbac-syncer",
+                                    "refresh_failed",
+                                    format!("error={}", log::quote_value(&e.to_string())),
+                                );
+                            }
                             next_retry = Some(Instant::now() + backoff);
                             backoff = (backoff * 2).min(RBAC_RETRY_MAX);
                             continue;
@@ -355,15 +388,28 @@ pub async fn run_rbac_syncer_with_source<S>(
                 next_retry = None;
                 backoff = RBAC_RETRY_INITIAL;
                 healthy.store(true, Ordering::Release);
+                if in_error_streak {
+                    in_error_streak = false;
+                    log::info("rbac-syncer", "recovered", format!("rev={rev}"));
+                }
             }
-            Err(_) => {
+            Err(e) => {
                 // Do NOT clear `dirty`; degrade `/readyz` and retry with bounded exponential backoff.
                 healthy.store(false, Ordering::Release);
+                if !in_error_streak {
+                    in_error_streak = true;
+                    log::warn(
+                        "rbac-syncer",
+                        "refresh_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                }
                 next_retry = Some(Instant::now() + backoff);
                 backoff = (backoff * 2).min(RBAC_RETRY_MAX);
             }
         }
     }
+    log::info("rbac-syncer", "stopped", "");
 }
 
 /// Returns `true` when `node` reports condition `Ready=True`.
@@ -686,6 +732,7 @@ pub async fn run_node_controller_with_ready<C>(
 /// (`min(5s, grace / 2)`) a worker whose `kube-node-lease` Lease is older
 /// than `grace` is tainted `node.kubernetes.io/unreachable:NoSchedule` until
 /// it renews again, so a powered-off worker stops receiving new Pods.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
@@ -705,29 +752,64 @@ pub async fn run_node_controller_with_join<C>(
         .with_overflow_policy(OverflowPolicy::Wait)
         .with_initial_snapshot(false);
 
-    let Ok(node_inf) = factory.informer::<NodeObj>() else {
-        if let Some(tx) = initial_reconcile_tx.take() {
-            let _sent = tx.send(false);
+    let node_inf = match factory.informer::<NodeObj>() {
+        Ok(inf) => inf,
+        Err(e) => {
+            log::error(
+                "node-controller",
+                "start_failed",
+                format!("error={}", log::quote_value(&format!("node informer: {e}"))),
+            );
+            if let Some(tx) = initial_reconcile_tx.take() {
+                let _sent = tx.send(false);
+            }
+            return;
         }
-        return;
     };
-    let Ok(mut node_sub) = node_inf.subscribe(sub) else {
-        if let Some(tx) = initial_reconcile_tx.take() {
-            let _sent = tx.send(false);
+    let mut node_sub = match node_inf.subscribe(sub) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error(
+                "node-controller",
+                "start_failed",
+                format!(
+                    "error={}",
+                    log::quote_value(&format!("subscribe nodes: {e}"))
+                ),
+            );
+            if let Some(tx) = initial_reconcile_tx.take() {
+                let _sent = tx.send(false);
+            }
+            return;
         }
-        return;
     };
-    let Ok(handle) = factory.start() else {
-        if let Some(tx) = initial_reconcile_tx.take() {
-            let _sent = tx.send(false);
+    let handle = match factory.start() {
+        Ok(h) => h,
+        Err(e) => {
+            log::error(
+                "node-controller",
+                "start_failed",
+                format!(
+                    "error={}",
+                    log::quote_value(&format!("start informer: {e}"))
+                ),
+            );
+            if let Some(tx) = initial_reconcile_tx.take() {
+                let _sent = tx.send(false);
+            }
+            return;
         }
-        return;
     };
     let synced = tokio::select! {
         () = shutdown.cancelled() => false,
         res = handle.wait_for_cache_sync() => res.is_ok(),
     };
     if !synced {
+        log::error(
+            "node-controller",
+            "start_failed",
+            "error=\"cache sync failed or cancelled\"",
+        );
         if let Some(tx) = initial_reconcile_tx.take() {
             let _sent = tx.send(false);
         }
@@ -747,6 +829,14 @@ pub async fn run_node_controller_with_join<C>(
         )
         .await
         {
+            log::error(
+                "node-controller",
+                "reconcile_failed",
+                format!(
+                    "phase=initial node={}",
+                    log::quote_value(&node.0.metadata.name)
+                ),
+            );
             init_ok = false;
         }
     }
@@ -757,6 +847,11 @@ pub async fn run_node_controller_with_join<C>(
         handle.shutdown_and_join().await;
         return;
     }
+    log::info(
+        "node-controller",
+        "started",
+        format!("node={}", log::quote_value(&local_node_name)),
+    );
 
     let monitor_period = lease_grace.map_or(Duration::from_secs(3600), |g| {
         (g / 2).clamp(Duration::from_millis(100), Duration::from_secs(5))
@@ -782,7 +877,7 @@ pub async fn run_node_controller_with_join<C>(
             else => break,
         };
         for name in names {
-            let _ok = reconcile_node(
+            if !reconcile_node(
                 &client,
                 &ctx,
                 &name,
@@ -790,10 +885,18 @@ pub async fn run_node_controller_with_join<C>(
                 pod_cidr,
                 lease_grace,
             )
-            .await;
+            .await
+            {
+                log::warn(
+                    "node-controller",
+                    "reconcile_failed",
+                    format!("node={}", log::quote_value(&name)),
+                );
+            }
         }
     }
     handle.shutdown_and_join().await;
+    log::info("node-controller", "stopped", "");
 }
 
 /// Runs the in-process default-ServiceAccount controller
@@ -817,12 +920,27 @@ where
         factory.informer::<NamespaceObj>(),
         factory.informer::<ServiceAccountObj>(),
     ) else {
+        log::error(
+            "default-sa-controller",
+            "start_failed",
+            "error=\"failed to register namespace/serviceaccount informers\"",
+        );
         return;
     };
     let (Ok(mut ns_sub), Ok(mut sa_sub)) = (ns_inf.subscribe(sub), sa_inf.subscribe(sub)) else {
+        log::error(
+            "default-sa-controller",
+            "start_failed",
+            "error=\"failed to subscribe namespace/serviceaccount informers\"",
+        );
         return;
     };
     let Ok(handle) = factory.start() else {
+        log::error(
+            "default-sa-controller",
+            "start_failed",
+            "error=\"failed to start informer factory\"",
+        );
         return;
     };
     let synced = tokio::select! {
@@ -830,9 +948,15 @@ where
         res = handle.wait_for_cache_sync() => res.is_ok(),
     };
     if !synced {
+        log::error(
+            "default-sa-controller",
+            "start_failed",
+            "error=\"cache sync failed or cancelled\"",
+        );
         handle.shutdown_and_join().await;
         return;
     }
+    log::info("default-sa-controller", "started", "");
 
     // `namespace -> (next_due, current_backoff)` for bounded exponential retry.
     let mut retries: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
@@ -935,6 +1059,7 @@ where
         }
     }
     handle.shutdown_and_join().await;
+    log::info("default-sa-controller", "stopped", "");
 }
 
 async fn try_ensure_default_sa<C: RkClient>(
@@ -955,7 +1080,18 @@ async fn try_ensure_default_sa<C: RkClient>(
         Err(e) if e.is_already_exists() || e.is_not_found() => {
             retries.remove(namespace);
         }
-        Err(_) => {
+        Err(e) => {
+            if !retries.contains_key(namespace) {
+                log::warn(
+                    "default-sa-controller",
+                    "reconcile_failed",
+                    format!(
+                        "namespace={} error={}",
+                        log::quote_value(namespace),
+                        log::quote_value(&e.to_string())
+                    ),
+                );
+            }
             let next_backoff = retries
                 .get(namespace)
                 .map_or(SA_RETRY_INITIAL, |(_, cur)| (*cur * 2).min(SA_RETRY_MAX));

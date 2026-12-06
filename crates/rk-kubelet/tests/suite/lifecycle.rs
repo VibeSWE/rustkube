@@ -166,12 +166,31 @@ async fn job_with_sidecar_succeeds_and_sidecar_is_terminated() {
         h.op_index("stop proxy#0").is_some(),
         "sidecar killed after the job finished"
     );
-    assert!(h.rt.sandbox_uids().is_empty());
+    // Completed pod retains its stopped sandbox and exited container records
+    // until the pod itself is deleted (so `pods/log` remains readable).
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(false));
+    assert!(
+        h.containers_named(&uid, "app")
+            .iter()
+            .any(|c| c.state == rk_kubelet::runtime::ContainerRunState::Exited),
+        "exited app container record retained for completed pod logs"
+    );
     let app = status_of(&p, "app").expect("app");
     assert_eq!(
         app.state.terminated.as_ref().map(|t| t.reason.as_str()),
         Some("Completed")
     );
+
+    // Deleting the completed pod removes the retained sandbox and container records.
+    h.api
+        .delete::<v1::Pod>("default", "job", None)
+        .expect("delete completed job");
+    wait_until("deleted and cleaned up", Duration::from_secs(30), || {
+        h.pod("job").is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.containers_named(&uid, "app").is_empty());
     h.kubelet.shutdown().await;
 }
 
@@ -453,4 +472,214 @@ async fn shutdown_teardown_with_a_wedged_runtime_goes_offline_promptly() {
     );
     assert!(h.rt.sandbox_uids().is_empty());
     assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_pod_retains_records_and_logs_until_deleted() {
+    let base =
+        std::env::temp_dir().join(format!("rk-kubelet-completed-logs-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let mut p = pod("done", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+
+    let pod_log_dir = base.join("logs").join(format!("default_done_{uid}"));
+    let ctr_log_dir = pod_log_dir.join("app");
+    std::fs::create_dir_all(&ctr_log_dir).unwrap();
+    std::fs::write(
+        ctr_log_dir.join("0.log"),
+        b"2026-01-01T00:00:00Z stdout F hello completed\n",
+    )
+    .unwrap();
+
+    wait_until("Succeeded + Terminated", Duration::from_secs(30), || {
+        h.pod("done").is_some_and(|p| p.status.phase == "Succeeded")
+            && h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+    })
+    .await;
+
+    // Sandbox stopped, CNI detached, volumes torn down — but sandbox/container
+    // records AND on-disk log files are retained while the pod exists in API.
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(false));
+    assert_eq!(h.containers_named(&uid, "app").len(), 1);
+    assert!(ctr_log_dir.join("0.log").exists());
+    assert!(h.net.teardowns().contains(&uid));
+    assert!(h.vols.teardowns().contains(&uid));
+    // Astra R1 P1 (rule 6): the writable container filesystems (overlay
+    // rootfs + upper layers) are released at completion — independently of
+    // the retained sandbox / records / logs — exactly once, and the sandbox
+    // is NOT removed yet.
+    assert_eq!(
+        h.ops_matching(&format!("release_container_filesystems {uid}"))
+            .len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(h.op_index(&format!("remove_sandbox {uid}")).is_none());
+    // Status and logs stay readable after the release.
+    let st = h.pod("done").expect("pod");
+    assert!(
+        status_of(&st, "app").is_some_and(|c| c.state.terminated.is_some()),
+        "terminated container status retained"
+    );
+    assert_eq!(
+        std::fs::read(ctr_log_dir.join("0.log")).expect("log readable"),
+        b"2026-01-01T00:00:00Z stdout F hello completed\n"
+    );
+
+    // Once deleted, retained sandbox, container records, and log directory are all cleaned up.
+    h.api
+        .delete::<v1::Pod>("default", "done", None)
+        .expect("delete");
+    wait_until("deleted and cleaned up", Duration::from_secs(30), || {
+        h.pod("done").is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.containers_named(&uid, "app").is_empty());
+    assert!(
+        !pod_log_dir.exists(),
+        "pod log directory must be removed after pod deletion"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 6): a pod whose runtime records, rootfs and volumes
+/// are already gone but whose log directory survived (a failed log removal)
+/// is still discovered by the orphan sweep through its validated
+/// `<ns>_<name>_<uid>` log directory and reaped, while an active pod's log
+/// directory is never touched.
+#[tokio::test(start_paused = true)]
+async fn orphan_sweep_reaps_a_pod_whose_logs_are_its_only_state() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-orphan-logs-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::build(cfg);
+    let live = h.create_pod(&pod("live", vec![container("app")]));
+    let live_dir = base
+        .join("logs")
+        .join(format!("default_live_{}", live.metadata.uid));
+    let orphan_uid = "orphan-logs-uid-1";
+    let orphan_dir = base.join("logs").join(format!("default_gone_{orphan_uid}"));
+    let unrelated = base.join("logs").join("not-a-pod-dir");
+    for d in [&live_dir, &orphan_dir, &unrelated] {
+        std::fs::create_dir_all(d.join("app")).expect("mkdir");
+        std::fs::write(d.join("app").join("0.log"), b"x\n").expect("log");
+    }
+    // Nothing but the log directory is left of the orphan.
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(!h.vols.teardowns().contains(&orphan_uid.to_owned()));
+    h.kubelet.start().await.expect("start");
+    wait_until("orphan log dir reaped", Duration::from_secs(30), || {
+        !orphan_dir.exists()
+    })
+    .await;
+    wait_until("live pod Running", Duration::from_secs(30), || {
+        h.pod("live").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert!(
+        live_dir.join("app").join("0.log").exists(),
+        "an active pod's logs are never touched"
+    );
+    assert!(unrelated.join("app").join("0.log").exists());
+    assert_eq!(h.kubelet.stats().orphans_cleaned, 1);
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 3): a valid 211-byte pod name in `default` makes the
+/// `<ns>_<name>_<uid>` log directory name 256 bytes (> `NAME_MAX`); its
+/// removal (`ENAMETOOLONG`: it can never have existed) must not wedge the
+/// deletion.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_pod_with_a_211_byte_name_finalizes() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-long-name-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::create_dir_all(base.join("logs")).expect("log root");
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::start_with(cfg).await;
+    let name = "a".repeat(211);
+    h.api
+        .force_next_uid("pods", "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11");
+    let created = h.create_pod(&pod(&name, vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    assert_eq!(format!("default_{name}_{uid}").len(), 256);
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod(&name).is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.api
+        .delete::<v1::Pod>("default", &name, None)
+        .expect("delete");
+    wait_until("deleted and finalized", Duration::from_secs(60), || {
+        h.pod(&name).is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(
+        !h.has_event("FailedKillPod", "pod log directory cleanup failed"),
+        "log cleanup never failed"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_pod_name_truncates_sandbox_hostname_to_63_chars_without_trailing_dash() {
+    let h = Harness::start().await;
+    let long_name = format!("{}-x", "a".repeat(62));
+    assert_eq!(long_name.len(), 64);
+    let created = h.create_pod(&pod(&long_name, vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod(&long_name)
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let sb = h.rt.sandbox_config(&uid).expect("sandbox config");
+    assert_eq!(sb.hostname, "a".repeat(62));
+    assert!(sb.hostname.len() <= 63);
+    assert!(!sb.hostname.ends_with('-'));
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_status_observed_generation_converges_across_updates() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("genpod", vec![container("app")]));
+    wait_until("observedGeneration=1", Duration::from_secs(30), || {
+        h.pod("genpod")
+            .is_some_and(|p| p.status.phase == "Running" && p.status.observed_generation == 1)
+    })
+    .await;
+
+    for target_gen in [2_i64, 5, 42] {
+        let mut cur = h.pod("genpod").expect("pod");
+        cur.metadata.generation = target_gen;
+        cur.spec.active_deadline_seconds = Some(3600 + target_gen);
+        h.api.force_update(&cur).expect("update generation");
+        wait_until(
+            "observedGeneration converged",
+            Duration::from_secs(30),
+            || {
+                h.pod("genpod")
+                    .is_some_and(|p| p.status.observed_generation == target_gen)
+            },
+        )
+        .await;
+    }
+    h.kubelet.shutdown().await;
 }

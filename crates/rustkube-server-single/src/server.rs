@@ -52,6 +52,7 @@ use crate::error::{
 };
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::kubelet_api::{self, KubeletApi, KubeletApiSetup};
+use crate::log;
 use crate::node_graph::run_node_graph_feeder;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
 use rk_controller_manager::csr::run_csr_controller;
@@ -581,8 +582,16 @@ impl SingleNodeServer {
             false,
             Some(node_proxy),
         ) {
-            Ok(h) => h,
+            Ok(h) => {
+                log::info("apiserver", "started", format!("addr={actual_addr}"));
+                h
+            }
             Err(e) => {
+                log::error(
+                    "apiserver",
+                    "start_failed",
+                    format!("error={}", log::quote_value(&e.to_string())),
+                );
                 shutdown_store(store).await;
                 return Err(e);
             }
@@ -646,31 +655,40 @@ impl SingleNodeServer {
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         ))];
-        bg_tasks.push(tokio::spawn(run_node_graph_feeder(
-            store.clone(),
-            node_graph,
-            bg_shutdown.signal(),
-        )));
+        let node_graph_sig = bg_shutdown.signal();
+        let node_graph_store = store.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            log::info("node-graph-feeder", "started", "");
+            run_node_graph_feeder(node_graph_store, node_graph, node_graph_sig).await;
+            log::info("node-graph-feeder", "stopped", "");
+        }));
         if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
             let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
-            bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
-                store.clone(),
-                slice_loopback,
-                pending,
-                bg_shutdown.signal(),
-            )));
+            let slice_store = store.clone();
+            let slice_sig = bg_shutdown.signal();
+            bg_tasks.push(tokio::spawn(async move {
+                log::info("kubernetes-slice-reconciler", "started", "");
+                Box::pin(run_kubernetes_endpoint_slice_reconciler(
+                    slice_store,
+                    slice_loopback,
+                    pending,
+                    slice_sig,
+                ))
+                .await;
+                log::info("kubernetes-slice-reconciler", "stopped", "");
+            }));
         }
         // The reserved control-plane node name is part of the controller's
         // config from its very first reconcile, so a bootstrap CSR for it is
         // Denied even if it was created before the local Node registers.
         if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
-            bg_tasks.push(tokio::spawn(run_csr_controller(
-                loopback.clone(),
-                ca,
-                csr_cfg,
-                None,
-                bg_shutdown.signal(),
-            )));
+            let csr_loopback = loopback.clone();
+            let csr_sig = bg_shutdown.signal();
+            bg_tasks.push(tokio::spawn(async move {
+                log::info("csr-controller", "started", "");
+                Box::pin(run_csr_controller(csr_loopback, ca, csr_cfg, None, csr_sig)).await;
+                log::info("csr-controller", "stopped", "");
+            }));
         }
         // Agent-join mode: joined workers' `rk-proxy` programs Services from
         // EndpointSlices, maintained by the in-process EndpointSlice
@@ -678,19 +696,31 @@ impl SingleNodeServer {
         // (`system:controller:endpointslice-controller`, see
         // `AgentJoinAuthorizer`).
         if config.agent_join.is_some() {
-            bg_tasks.push(tokio::spawn(run_endpointslice_controller(
-                loopback.clone(),
-                RequestContext::new(endpointslice_controller_identity()),
-                ENDPOINTSLICE_WORKERS,
-                None,
-                bg_shutdown.signal(),
-            )));
+            let es_loopback = loopback.clone();
+            let es_sig = bg_shutdown.signal();
+            bg_tasks.push(tokio::spawn(async move {
+                log::info("endpointslice-controller", "started", "");
+                run_endpointslice_controller(
+                    es_loopback,
+                    RequestContext::new(endpointslice_controller_identity()),
+                    ENDPOINTSLICE_WORKERS,
+                    None,
+                    es_sig,
+                )
+                .await;
+                log::info("endpointslice-controller", "stopped", "");
+            }));
         }
 
         // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
         // not-ready handle NOW and finish bringup in the background once the
         // syncer loads a clean snapshot after the admin repair.
         if degraded_rbac {
+            log::warn(
+                "server",
+                "degraded",
+                "reason=\"corrupt persisted RBAC; /readyz 503 until repaired\"",
+            );
             let (kubelet, kubelet_api) =
                 match build_kubelet(&config, loopback.clone(), kubelet_setup) {
                     Ok((k, api)) => (Arc::new(k), api),
@@ -770,6 +800,11 @@ impl SingleNodeServer {
             },
         };
         if let Err(e) = rbac_ready {
+            log::error(
+                "rbac-syncer",
+                "start_failed",
+                format!("error={}", log::quote_value(&e.to_string())),
+            );
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -789,14 +824,26 @@ impl SingleNodeServer {
             },
         };
         if let Err(e) = controllers_ready {
+            log::error(
+                "node-controller",
+                "start_failed",
+                format!("error={}", log::quote_value(&e.to_string())),
+            );
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
 
         // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
         let sched_sig = bg_shutdown.signal();
+        let sched_node = config.node_name.clone();
         bg_tasks.push(tokio::spawn(async move {
+            log::info(
+                "scheduler",
+                "started",
+                format!("node={}", log::quote_value(&sched_node)),
+            );
             let _stats = scheduler.run(sched_sig).await;
+            log::info("scheduler", "stopped", "");
         }));
 
         // 8b. Start the shared add-ons (Phase-1 `rk-controller-manager` core
@@ -825,6 +872,15 @@ impl SingleNodeServer {
         let (kubelet, kubelet_api) = match build_kubelet(&config, loopback.clone(), kubelet_setup) {
             Ok(v) => v,
             Err(e) => {
+                log::error(
+                    "kubelet",
+                    "start_failed",
+                    format!(
+                        "node={} error={}",
+                        log::quote_value(&config.node_name),
+                        log::quote_value(&e.to_string())
+                    ),
+                );
                 let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
@@ -836,12 +892,26 @@ impl SingleNodeServer {
             res = Box::pin(kubelet.start()) => res,
         };
         if let Err(e) = kubelet_start_res {
+            log::error(
+                "kubelet",
+                "start_failed",
+                format!(
+                    "node={} error={}",
+                    log::quote_value(&config.node_name),
+                    log::quote_value(&e.to_string())
+                ),
+            );
             kubelet_api.shutdown().await;
             let _stopped = kubelet.stop(owns_runtime).await;
             let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
+        log::info(
+            "kubelet",
+            "started",
+            format!("node={}", log::quote_value(&config.node_name)),
+        );
 
         // 10. Wait for current-process kubelet health + fresh node-status publication
         //     + Node Ready=True + `not-ready` taint cleared.
@@ -855,12 +925,26 @@ impl SingleNodeServer {
         ))
         .await
         {
+            log::error(
+                "kubelet",
+                "ready_failed",
+                format!(
+                    "node={} error={}",
+                    log::quote_value(&config.node_name),
+                    log::quote_value(&e.to_string())
+                ),
+            );
             kubelet_api.shutdown().await;
             let _stopped = kubelet.stop(owns_runtime).await;
             let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
+        log::info(
+            "kubelet",
+            "ready",
+            format!("node={}", log::quote_value(&config.node_name)),
+        );
 
         // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
         drop(bootstrap_loopback);
@@ -1038,6 +1122,22 @@ impl ServerHandle {
         //    owned runtime, also tear every sandbox down (CNI DEL, netns
         //    unpin, overlay unmount) while rt and the CNI plugins still run.
         let teardown = self.kubelet.stop(self.owns_runtime).await;
+        match &teardown {
+            Ok(()) => log::info(
+                "kubelet",
+                "stopped",
+                format!("node={}", log::quote_value(&self.node_name)),
+            ),
+            Err(e) => log::error(
+                "kubelet",
+                "stop_failed",
+                format!(
+                    "node={} error={}",
+                    log::quote_value(&self.node_name),
+                    log::quote_value(&e.to_string())
+                ),
+            ),
+        }
 
         // 2. Stop the add-ons (controller manager; rk-proxy + removal of its
         //    owned nftables table), then scheduler and in-process controllers.
@@ -1384,7 +1484,11 @@ async fn reconcile_nodes_with_retry(
 /// repaired degraded boot never marks ready without them.
 /// Returns every task it spawned and the add-ons it started so
 /// [`ServerHandle::shutdown`] can join and stop them.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 async fn degraded_bringup(
     config: ServerConfig,
     loopback: SingleNodeLoopback,
@@ -1428,8 +1532,15 @@ async fn degraded_bringup(
         return (tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
+    let sched_node = config.node_name.clone();
     tasks.push(tokio::spawn(async move {
+        log::info(
+            "scheduler",
+            "started",
+            format!("node={}", log::quote_value(&sched_node)),
+        );
         let _stats = scheduler.run(sched_sig).await;
+        log::info("scheduler", "stopped", "");
     }));
 
     // Stage 3: shared add-ons (controller manager + rk-proxy initial sync),
@@ -1457,13 +1568,35 @@ async fn degraded_bringup(
 
     // Stage 4: kubelet start (Node registration) + Node schedulable.
     let mut backoff = DEGRADED_RETRY_INITIAL;
+    let mut logged_kubelet_err = false;
     loop {
-        let started = tokio::select! {
+        let res = tokio::select! {
             () = cancel.cancelled() => return (tasks, addons),
-            res = Box::pin(kubelet.start()) => res.is_ok(),
+            res = Box::pin(kubelet.start()) => res,
         };
-        if started {
-            break;
+        match res {
+            Ok(()) => {
+                log::info(
+                    "kubelet",
+                    "started",
+                    format!("node={}", log::quote_value(&config.node_name)),
+                );
+                break;
+            }
+            Err(e) => {
+                if !logged_kubelet_err {
+                    logged_kubelet_err = true;
+                    log::warn(
+                        "kubelet",
+                        "start_failed",
+                        format!(
+                            "node={} error={}",
+                            log::quote_value(&config.node_name),
+                            log::quote_value(&e.to_string())
+                        ),
+                    );
+                }
+            }
         }
         if !backoff_or_cancel(&mut cancel, &mut backoff).await {
             return (tasks, addons);
@@ -1481,6 +1614,11 @@ async fn degraded_bringup(
         if waited.is_ok() {
             // `NOT_READY -> READY` only: a no-op once shutdown began.
             pipeline.mark_ready();
+            log::info(
+                "kubelet",
+                "ready",
+                format!("node={}", log::quote_value(&config.node_name)),
+            );
             break;
         }
     }
