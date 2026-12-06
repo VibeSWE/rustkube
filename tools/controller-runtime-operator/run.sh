@@ -9,8 +9,9 @@
 # that kubeconfig: CRD install + watch/cache, reconciler with finalizers,
 # `/status` and `/scale` subresources, SSA, OwnerReference GC of CR children,
 # CRD conversion webhooks, dynamic / metadata clients, RESTMapper, leader
-# election, and admission webhooks whenever admissionregistration.k8s.io/v1
-# is served.
+# election, and admission webhooks (both mutatingwebhookconfigurations and
+# validatingwebhookconfigurations in admissionregistration.k8s.io/v1 are
+# required by default unless RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=1 is set).
 #
 # Environment knobs:
 #   RK_SERVER_SINGLE_BIN=<path>      Use a pre-built release binary (skips cargo)
@@ -18,6 +19,10 @@
 #                                    (default: first non-loopback IPv4; the shipped
 #                                    server refuses loopback webhook destinations)
 #   RK_OPERATOR_ARTIFACTS_DIR=<dir>  Keep server.log + audit.log of failed runs there
+#   RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=1
+#                                    Explicit opt-in to allow skipping admission
+#                                    webhook tests when admissionregistration.k8s.io/v1
+#                                    is unavailable (marks run partial: true)
 #   GO_TEST_FLAGS="..."              Flags for `go test`
 #                                    (default: "-v -race -count=1 -timeout 8m")
 #
@@ -57,6 +62,9 @@ echo "==> [test-controller-runtime-operator] server under test: ${server_bin}"
 echo "    version: $("$server_bin" --version 2>&1 | head -n 1)"
 if command -v sha256sum >/dev/null 2>&1; then
     echo "    sha256:  $(sha256sum "$server_bin" | cut -d' ' -f1)"
+fi
+if [[ "${RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION:-}" == "1" || "${RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION:-}" == "true" ]]; then
+    echo "==> [test-controller-runtime-operator] WARNING: explicit partial mode enabled (partial: true; RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=${RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION})"
 fi
 echo "==> [test-controller-runtime-operator] running controller-runtime operator suite ($(go version))"
 # shellcheck disable=SC2086

@@ -14,6 +14,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -22,8 +23,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -147,6 +151,13 @@ func logTail(path string) string {
 	return string(raw)
 }
 
+// artifactTestDir returns the per-test artifact directory under dir,
+// sanitizing path separators so subtest names cannot collide or escape dir.
+func artifactTestDir(dir, testName string) string {
+	safe := strings.NewReplacer("/", "_", "\\", "_").Replace(testName)
+	return filepath.Join(dir, filepath.Base(safe))
+}
+
 // keepArtifacts copies the server log and JSON-lines audit log of a failed
 // run into `$RK_OPERATOR_ARTIFACTS_DIR/<test>/` (no-op when unset).
 func keepArtifacts(t *testing.T, paths ...string) {
@@ -154,7 +165,7 @@ func keepArtifacts(t *testing.T, paths ...string) {
 	if dir == "" {
 		return
 	}
-	dst := filepath.Join(dir, filepath.Base(t.Name()))
+	dst := artifactTestDir(dir, t.Name())
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		t.Logf("keep artifacts: %v", err)
 		return
@@ -169,6 +180,133 @@ func keepArtifacts(t *testing.T, paths ...string) {
 		}
 	}
 	t.Logf("kept server artifacts in %s", dst)
+}
+
+// managedProcess tracks a spawned child process group tied to the test binary
+// lifetime (via Linux Pdeathsig on a locked OS thread + a SIGINT/SIGTERM
+// handler that tears down active child process groups before exit).
+type managedProcess struct {
+	pid      int
+	done     chan struct{}
+	waitErr  error
+	termOnce sync.Once
+	killOnce sync.Once
+}
+
+const signalShutdownGrace = 5 * time.Second
+
+var (
+	processRegistryMu sync.Mutex
+	activeProcesses   = map[int]*managedProcess{}
+	signalHandlerOnce sync.Once
+)
+
+func installProcessSignalHandler() {
+	signalHandlerOnce.Do(func() {
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			sig := <-ch
+			terminateAllActiveProcesses(signalShutdownGrace)
+			signal.Reset(sig)
+			if s, ok := sig.(syscall.Signal); ok {
+				_ = syscall.Kill(os.Getpid(), s)
+			}
+			os.Exit(130)
+		}()
+	})
+}
+
+func registerActiveProcess(p *managedProcess) {
+	processRegistryMu.Lock()
+	activeProcesses[p.pid] = p
+	processRegistryMu.Unlock()
+}
+
+func unregisterActiveProcess(pid int) {
+	processRegistryMu.Lock()
+	delete(activeProcesses, pid)
+	processRegistryMu.Unlock()
+}
+
+func terminateAllActiveProcesses(grace time.Duration) {
+	processRegistryMu.Lock()
+	procs := make([]*managedProcess, 0, len(activeProcesses))
+	for _, p := range activeProcesses {
+		procs = append(procs, p)
+	}
+	processRegistryMu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, p := range procs {
+		wg.Add(1)
+		go func(proc *managedProcess) {
+			defer wg.Done()
+			_, _ = proc.terminate(grace)
+		}(p)
+	}
+	wg.Wait()
+}
+
+func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
+	installProcessSignalHandler()
+	configureChildSysProcAttr(cmd)
+
+	started := make(chan error, 1)
+	p := &managedProcess{done: make(chan struct{})}
+	go func() {
+		// Keep the OS thread that forks the child alive until cmd.Wait returns
+		// so Linux PR_SET_PDEATHSIG fires only if this test binary exits.
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+
+		if err := cmd.Start(); err != nil {
+			started <- err
+			return
+		}
+		pid := cmd.Process.Pid
+		p.pid = pid
+		registerActiveProcess(p)
+		started <- nil
+
+		err := cmd.Wait()
+		unregisterActiveProcess(pid)
+		p.waitErr = err
+		close(p.done)
+	}()
+
+	if err := <-started; err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *managedProcess) exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *managedProcess) terminate(grace time.Duration) (error, bool) {
+	if p.exited() {
+		return p.waitErr, false
+	}
+	p.termOnce.Do(func() {
+		_ = syscall.Kill(-p.pid, syscall.SIGTERM)
+	})
+	select {
+	case <-p.done:
+		return p.waitErr, false
+	case <-time.After(grace):
+		p.killOnce.Do(func() {
+			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+		})
+		<-p.done
+		return p.waitErr, true
+	}
 }
 
 // StartShippedServer boots the release `rustkube-server-single` exactly like
@@ -205,35 +343,29 @@ func StartShippedServer(t *testing.T) *ShippedServer {
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	proc, err := startManagedProcess(cmd)
+	if err != nil {
 		_ = logFile.Close()
 		t.Fatalf("start %s: %v", bin, err)
 	}
-	t.Logf("started release %s (pid %d) on https://127.0.0.1:%d, log %s", bin, cmd.Process.Pid, port, logPath)
+	t.Logf("started release %s (pid %d) on https://127.0.0.1:%d, log %s", bin, proc.pid, port, logPath)
 
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	exited := false
+	var startupExited atomic.Bool
 
 	t.Cleanup(func() {
-		defer logFile.Close()
-		if exited {
-			return
-		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		select {
-		case err := <-done:
-			if err != nil {
+		if !startupExited.Load() {
+			err, killed := proc.terminate(serverStopTimeout)
+			if killed {
+				t.Errorf("release server ignored SIGTERM for %s and was SIGKILLed\nlog tail:\n%s", serverStopTimeout, logTail(logPath))
+			} else if err != nil {
 				t.Errorf("release server did not exit cleanly on SIGTERM (want status 0): %v\nlog tail:\n%s", err, logTail(logPath))
 			}
-		case <-time.After(serverStopTimeout):
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-done
-			t.Errorf("release server ignored SIGTERM for %s and was SIGKILLed\nlog tail:\n%s", serverStopTimeout, logTail(logPath))
 		}
+		_ = logFile.Close()
 		if t.Failed() {
-			t.Logf("release server log tail:\n%s", logTail(logPath))
+			if !startupExited.Load() {
+				t.Logf("release server log tail:\n%s", logTail(logPath))
+			}
 			keepArtifacts(t, logPath, auditPath)
 		}
 	})
@@ -243,9 +375,9 @@ func StartShippedServer(t *testing.T) *ShippedServer {
 	var lastErr error
 	for {
 		select {
-		case err := <-done:
-			exited = true
-			t.Fatalf("release server exited during startup: %v\nlog tail:\n%s", err, logTail(logPath))
+		case <-proc.done:
+			startupExited.Store(true)
+			t.Fatalf("release server exited during startup: %v\nlog tail:\n%s", proc.waitErr, logTail(logPath))
 		default:
 		}
 		if time.Now().After(deadline) {
@@ -255,7 +387,12 @@ func StartShippedServer(t *testing.T) *ShippedServer {
 		if lastErr == nil {
 			break
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-proc.done:
+			startupExited.Store(true)
+			t.Fatalf("release server exited during startup: %v\nlog tail:\n%s", proc.waitErr, logTail(logPath))
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	return srv
 }
@@ -359,23 +496,147 @@ func webhookHostIP(t *testing.T) string {
 	return ""
 }
 
-// servesAdmissionWebhooks reports whether discovery serves both
-// `admissionregistration.k8s.io/v1` webhook configuration resources.
-func servesAdmissionWebhooks(t *testing.T, cs *kubernetes.Clientset) bool {
-	t.Helper()
-	list, err := cs.Discovery().ServerResourcesForGroupVersion("admissionregistration.k8s.io/v1")
+const (
+	admissionRegistrationGV       = "admissionregistration.k8s.io/v1"
+	mutatingWebhookResource       = "mutatingwebhookconfigurations"
+	validatingWebhookResource     = "validatingwebhookconfigurations"
+	allowPartialNoAdmissionEnv    = "RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION"
+	forbiddenTitleDenialSubstring = `title "forbidden" is prohibited by widget validator`
+)
+
+type groupVersionResourcesGetter interface {
+	ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error)
+}
+
+type admissionDiscoveryStatus struct {
+	Served  bool     `json:"served"`
+	Partial bool     `json:"partial"`
+	Missing []string `json:"missing,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+}
+
+type gateResult struct {
+	Gate            string   `json:"gate"`
+	Partial         bool     `json:"partial"`
+	AdmissionServed bool     `json:"admission_served"`
+	Missing         []string `json:"missing,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+}
+
+func (s admissionDiscoveryStatus) gateResult() gateResult {
+	return gateResult{
+		Gate:            "test-controller-runtime-operator",
+		Partial:         s.Partial,
+		AdmissionServed: s.Served,
+		Missing:         append([]string(nil), s.Missing...),
+		Reason:          s.Reason,
+	}
+}
+
+func allowPartialNoAdmission() bool {
+	v := strings.TrimSpace(os.Getenv(allowPartialNoAdmissionEnv))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// checkAdmissionWebhookDiscovery verifies that discovery serves BOTH
+// `mutatingwebhookconfigurations` and `validatingwebhookconfigurations` under
+// `admissionregistration.k8s.io/v1`. In the default release gate
+// (`allowPartial == false`), missing discovery (404) or either missing
+// resource returns an error naming the exact missing resource(s). Only when
+// `allowPartial == true` does it succeed with `Partial: true`.
+func checkAdmissionWebhookDiscovery(disc groupVersionResourcesGetter, allowPartial bool) (admissionDiscoveryStatus, error) {
+	list, err := disc.ServerResourcesForGroupVersion(admissionRegistrationGV)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return false
+			missing := []string{mutatingWebhookResource, validatingWebhookResource}
+			reason := fmt.Sprintf("%s is not served (404); missing required resources: %s",
+				admissionRegistrationGV, strings.Join(missing, ", "))
+			if !allowPartial {
+				return admissionDiscoveryStatus{
+					Served:  false,
+					Partial: false,
+					Missing: missing,
+					Reason:  reason,
+				}, fmt.Errorf("%s (set %s=1 only for an explicit partial run)", reason, allowPartialNoAdmissionEnv)
+			}
+			return admissionDiscoveryStatus{
+				Served:  false,
+				Partial: true,
+				Missing: missing,
+				Reason:  reason,
+			}, nil
 		}
-		t.Fatalf("discovery of admissionregistration.k8s.io/v1: %v", err)
+		return admissionDiscoveryStatus{}, fmt.Errorf("discovery of %s failed: %w", admissionRegistrationGV, err)
 	}
-	var mut, val bool
-	for _, r := range list.APIResources {
-		mut = mut || r.Name == "mutatingwebhookconfigurations"
-		val = val || r.Name == "validatingwebhookconfigurations"
+
+	var hasMut, hasVal bool
+	if list != nil {
+		for _, r := range list.APIResources {
+			hasMut = hasMut || r.Name == mutatingWebhookResource
+			hasVal = hasVal || r.Name == validatingWebhookResource
+		}
 	}
-	return mut && val
+	var missing []string
+	if !hasMut {
+		missing = append(missing, mutatingWebhookResource)
+	}
+	if !hasVal {
+		missing = append(missing, validatingWebhookResource)
+	}
+	if len(missing) == 0 {
+		return admissionDiscoveryStatus{Served: true, Partial: false}, nil
+	}
+	reason := fmt.Sprintf("%s discovery is missing required resource(s): %s",
+		admissionRegistrationGV, strings.Join(missing, ", "))
+	if !allowPartial {
+		return admissionDiscoveryStatus{
+			Served:  false,
+			Partial: false,
+			Missing: missing,
+			Reason:  reason,
+		}, fmt.Errorf("%s (set %s=1 only for an explicit partial run)", reason, allowPartialNoAdmissionEnv)
+	}
+	return admissionDiscoveryStatus{
+		Served:  false,
+		Partial: true,
+		Missing: missing,
+		Reason:  reason,
+	}, nil
+}
+
+func requireAdmissionWebhooks(t *testing.T, disc groupVersionResourcesGetter) admissionDiscoveryStatus {
+	t.Helper()
+	status, err := checkAdmissionWebhookDiscovery(disc, allowPartialNoAdmission())
+	if err != nil {
+		t.Fatalf("admission webhook release-gate requirement failed: %v", err)
+	}
+	return status
+}
+
+func recordGateResult(t *testing.T, status admissionDiscoveryStatus) {
+	t.Helper()
+	res := status.gateResult()
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal gate result: %v", err)
+	}
+	if status.Partial {
+		t.Logf("PARTIAL GATE RUN (partial: true): %s", raw)
+	} else {
+		t.Logf("FULL GATE RUN (partial: false): %s", raw)
+	}
+	dir := os.Getenv("RK_OPERATOR_ARTIFACTS_DIR")
+	if dir == "" {
+		return
+	}
+	dst := artifactTestDir(dir, t.Name())
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Logf("write gate result dir: %v", err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dst, "gate-result.json"), append(raw, '\n'), 0o644); err != nil {
+		t.Logf("write gate-result.json: %v", err)
+	}
 }
 
 func buildOperatorScheme(t *testing.T) *runtime.Scheme {
@@ -680,9 +941,10 @@ func installCRDs(ctx context.Context, t *testing.T, cfg *rest.Config, convertURL
 // installAdmissionWebhooks creates the Widget MutatingWebhookConfiguration and
 // ValidatingWebhookConfiguration through the served
 // `admissionregistration.k8s.io/v1` API, then runs the readiness hook: a
-// server-side dry-run create of a probe Widget is retried until the apiserver
-// returns it defaulted by the mutating webhook (webhook configurations are
-// picked up asynchronously, exactly like upstream's informer-fed webhook
+// server-side dry-run create of a valid probe Widget must be defaulted by the
+// mutating webhook AND a server-side dry-run create of a forbidden probe
+// Widget must be rejected by the validating webhook (webhook configurations
+// are picked up asynchronously, exactly like upstream's informer-fed webhook
 // manager), proving both hooks are live before the suite relies on them.
 func installAdmissionWebhooks(ctx context.Context, t *testing.T, cs *kubernetes.Clientset, c client.Client, ns, webhookBaseURL string, caBundle []byte) {
 	t.Helper()
@@ -734,21 +996,56 @@ func installAdmissionWebhooks(ctx context.Context, t *testing.T, cs *kubernetes.
 		t.Fatalf("create ValidatingWebhookConfiguration: %v", err)
 	}
 
+	if err := waitForAdmissionWebhooksReady(ctx, c, ns, 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("admission webhooks never became ready on the shipped server: %v", err)
+	}
+}
+
+func isExpectedValidationDenial(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+		return false
+	}
+	return strings.Contains(err.Error(), forbiddenTitleDenialSubstring)
+}
+
+func waitForAdmissionWebhooksReady(ctx context.Context, c client.Client, ns string, interval, timeout time.Duration) error {
 	var lastErr error
-	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
-		probe := &widgetv1.Widget{
+	err := wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+		mutProbe := &widgetv1.Widget{
 			ObjectMeta: metav1.ObjectMeta{Name: "webhook-readiness-probe", Namespace: ns},
 			Spec:       widgetv1.WidgetSpec{Title: "readiness-probe"},
 		}
-		if err := c.Create(ctx, probe, client.DryRunAll); err != nil {
-			lastErr = err
+		if err := c.Create(ctx, mutProbe, client.DryRunAll); err != nil {
+			lastErr = fmt.Errorf("mutating readiness dry-run create failed: %w", err)
 			return false, nil
 		}
-		lastErr = fmt.Errorf("dry-run probe not defaulted yet (annotations=%v)", probe.Annotations)
-		return probe.Annotations[webhooks.DefaultedAnnotation] != "", nil
-	}); err != nil {
-		t.Fatalf("admission webhooks never became ready on the shipped server: %v (last: %v)", err, lastErr)
+		if mutProbe.Annotations[webhooks.DefaultedAnnotation] == "" {
+			lastErr = fmt.Errorf("mutating webhook not ready: dry-run probe not defaulted yet (annotations=%v)", mutProbe.Annotations)
+			return false, nil
+		}
+
+		valProbe := &widgetv1.Widget{
+			ObjectMeta: metav1.ObjectMeta{Name: "webhook-validate-readiness-probe", Namespace: ns},
+			Spec:       widgetv1.WidgetSpec{Title: "forbidden"},
+		}
+		err := c.Create(ctx, valProbe, client.DryRunAll)
+		if err == nil {
+			lastErr = errors.New("validating webhook not ready: dry-run forbidden probe was unexpectedly admitted")
+			return false, nil
+		}
+		if !isExpectedValidationDenial(err) {
+			lastErr = fmt.Errorf("validating webhook not ready: expected Forbidden/Invalid denial containing %q, got: %w", forbiddenTitleDenialSubstring, err)
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w (last: %v)", err, lastErr)
 	}
+	return nil
 }
 
 func ensureNamespace(ctx context.Context, t *testing.T, cs *kubernetes.Clientset, name string) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,26 +138,33 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		t.Fatalf("create direct controller-runtime client: %v", err)
 	}
 
-	// Admission webhooks are exercised whenever the shipped server serves
-	// admissionregistration.k8s.io/v1 (owned by rk-admission-policy-webhooks):
-	// the configurations are created through that API and a readiness hook
-	// waits until they are enforced.
-	admissionServed := servesAdmissionWebhooks(t, cs)
-	if admissionServed {
+	// Admission webhooks (both mutatingwebhookconfigurations and
+	// validatingwebhookconfigurations in admissionregistration.k8s.io/v1) are
+	// REQUIRED by the default release gate. Skipping them is permitted only
+	// when RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=1 is explicitly set, which
+	// marks the run as partial: true.
+	admissionStatus := requireAdmissionWebhooks(t, cs.Discovery())
+	recordGateResult(t, admissionStatus)
+	if admissionStatus.Served {
 		installAdmissionWebhooks(ctx, t, cs, directClient, testNS, webhookBaseURL, caBundle)
 	} else {
-		t.Logf("NOTE: admissionregistration.k8s.io/v1 webhook configurations are not served by %s; "+
-			"the admission webhook subtest is skipped (conversion webhooks are still exercised)", srv.Binary)
+		t.Logf("WARNING: partial gate run (partial: true; %s=%q): %s — "+
+			"AdmissionDefaultingAndValidatingWebhooks will be skipped (not a full release-gate pass)",
+			allowPartialNoAdmissionEnv, os.Getenv(allowPartialNoAdmissionEnv), admissionStatus.Reason)
 	}
 
 	t.Run("ShippedServerDiscovery", func(t *testing.T) {
 		// The operator's API surface is reachable through the shipped binary.
-		for gv, want := range map[string][]string{
+		required := map[string][]string{
 			"apiextensions.k8s.io/v1":      {"customresourcedefinitions", "customresourcedefinitions/status"},
 			"coordination.k8s.io/v1":       {"leases"},
 			"example.rustkube.io/v1":       {"widgets", "widgets/status", "widgets/scale", "widgetchildren", "widgetchildren/status"},
 			"example.rustkube.io/v1alpha1": {"widgets", "widgets/status"},
-		} {
+		}
+		if !admissionStatus.Partial {
+			required[admissionRegistrationGV] = []string{mutatingWebhookResource, validatingWebhookResource}
+		}
+		for gv, want := range required {
 			list, err := cs.Discovery().ServerResourcesForGroupVersion(gv)
 			if err != nil {
 				t.Fatalf("discovery %s: %v", gv, err)
@@ -174,8 +182,8 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 	})
 
 	t.Run("AdmissionDefaultingAndValidatingWebhooks", func(t *testing.T) {
-		if !admissionServed {
-			t.Skip("admissionregistration.k8s.io/v1 is not served by the shipped server")
+		if admissionStatus.Partial {
+			t.Skipf("partial: true (%s=1): %s", allowPartialNoAdmissionEnv, admissionStatus.Reason)
 		}
 		// 1. Defaulting webhook populates omitted spec.tier, spec.replicas, and annotation.
 		w := &widgetv1.Widget{
@@ -226,7 +234,7 @@ func TestControllerRuntimeOperatorEndToEnd(t *testing.T) {
 		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 			t.Fatalf("expected 403 Forbidden or 422 Invalid from validating webhook, got: %v", err)
 		}
-		if !strings.Contains(err.Error(), `title "forbidden" is prohibited by widget validator`) {
+		if !strings.Contains(err.Error(), forbiddenTitleDenialSubstring) {
 			t.Fatalf("expected exact denial message, got: %v", err)
 		}
 		var check widgetv1.Widget
