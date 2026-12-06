@@ -218,10 +218,26 @@ async fn cd4_restarted_daemonset_keeps_revision_with_legacy_hash() {
         cur.metadata.label(CONTROLLER_REVISION_HASH_LABEL),
         Some(legacy.as_str())
     );
-    // Rewrite the history into what an older RustKube wrote: same canonical
-    // patch bytes, renamed/relabelled to the legacy hash, pods relabelled.
-    // Upstream DaemonSet `Match` compares raw patch bytes (`update.go:493`),
-    // never the revision name or hash label.
+    // Rewrite the history into the EXACT bytes pre-W2-8 RustKube (`bb42f904`)
+    // wrote: struct-field-order JSON (`"name"` before `"image"`, unsorted keys),
+    // legacy hash name, both hash labels, and pods carrying the legacy hash.
+    // On restart, `construct_daemon_history` must retain the original revision
+    // name and preserve every pod UID without rolling pods.
+    let legacy_data = legacy_revision_patch(&ds.spec.template);
+    let legacy_str = std::str::from_utf8(&legacy_data).unwrap();
+    let name_pos = legacy_str.find("\"name\":").expect("legacy JSON has name");
+    let image_pos = legacy_str
+        .find("\"image\":")
+        .expect("legacy JSON has image");
+    assert!(
+        name_pos < image_pos,
+        "bb42f904 writer emits \"name\" before \"image\": {legacy_str}"
+    );
+    assert_ne!(
+        Some(legacy_data.as_slice()),
+        cur.data.raw(),
+        "bb42f904 unsorted patch bytes must differ from new sorted-key writer"
+    );
     let old = ControllerRevision {
         metadata: ObjectMeta {
             namespace: "ds".to_owned(),
@@ -229,11 +245,12 @@ async fn cd4_restarted_daemonset_keeps_revision_with_legacy_hash() {
             labels: Some(labels(&[
                 ("app", "agent"),
                 (CONTROLLER_REVISION_HASH_LABEL, legacy.as_str()),
+                (CONTROLLER_HASH_LABEL, legacy.as_str()),
             ])),
             owner_references: cur.metadata.owner_references.clone(),
             ..ObjectMeta::default()
         },
-        data: cur.data.clone(),
+        data: RawExtension::new(legacy_data),
         revision: cur.revision,
         ..ControllerRevision::default()
     };
