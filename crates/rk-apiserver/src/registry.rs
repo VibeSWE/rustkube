@@ -168,6 +168,16 @@ impl ResourceDef {
         self.sub & sub != 0
     }
 
+    /// Whether `DELETE` on the collection (`deletecollection`) is supported.
+    ///
+    /// Upstream `pkg/registry/core/namespace/storage/storage.go:44-308`:
+    /// `namespaces` implements `rest.GracefulDeleter` but not
+    /// `rest.CollectionDeleter`, so no `deletecollection` route is installed.
+    #[must_use]
+    pub const fn allows_delete_collection(&self) -> bool {
+        !matches!(self.id, ResourceId::Namespaces)
+    }
+
     /// Storage key of one object.
     #[must_use]
     pub fn key(&self, namespace: &str, name: &str) -> String {

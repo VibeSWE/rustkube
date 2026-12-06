@@ -208,10 +208,7 @@ where
             return Err(ApiError::route_not_found());
         }
         if info.verb != Verb::Create {
-            return Err(ApiError::method_not_supported(
-                gr(group, info.resource),
-                info.verb.as_str(),
-            ));
+            return Err(ApiError::method_not_allowed());
         }
         let ns = if namespaced { info.namespace } else { "" };
         check(

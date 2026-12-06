@@ -708,7 +708,8 @@ where
             "scale" => c.ver.scale.is_some(),
             _ => false,
         };
-        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection)
+            || (info.verb == Verb::Patch && info.name.is_empty());
         let scope_ok = if c.crd.namespaced {
             collection || !info.namespace.is_empty()
         } else {
@@ -729,11 +730,12 @@ where
         let verb = info.verb;
         let not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+            Verb::Patch => info.name.is_empty(),
             Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
             _ => false,
         };
         if not_allowed {
-            return Err(ApiError::method_not_supported(c.gr(), verb.as_str()));
+            return Err(ApiError::method_not_allowed());
         }
         let ns = if c.crd.namespaced { info.namespace } else { "" };
         check(
@@ -797,7 +799,7 @@ where
             (Verb::Patch, "scale") => self.cr_patch_scale_reply(c, r).await,
             (Verb::Delete, "") => self.cr_delete_reply(c, r).await,
             (Verb::DeleteCollection, "") => self.cr_delete_collection_reply(c, r).await,
-            (verb, _) => Err(ApiError::method_not_supported(r.gr(), verb.as_str())),
+            (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
