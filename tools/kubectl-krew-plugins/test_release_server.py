@@ -429,16 +429,14 @@ def cleanup_node_local(
             stat(cg_kill)
             cg_kill_present = True
         except OSError as exc:
-            if exc.errno != errno.ENOENT:
-                teardown_confirmed = False
-                errors.append(f"failed to stat {cg_kill}: {exc}")
+            teardown_confirmed = False
+            errors.append(f"failed to stat {cg_kill}: {exc}")
         if cg_kill_present:
             try:
                 cg_kill.write_text("1", encoding="utf-8")
             except OSError as exc:
-                if exc.errno != errno.ENOENT:
-                    teardown_confirmed = False
-                    errors.append(f"failed to write {cg_kill}: {exc}")
+                teardown_confirmed = False
+                errors.append(f"failed to write {cg_kill}: {exc}")
 
         deadline = time.monotonic() + timeout_s
         live_procs: list[tuple[str, str]] = []
@@ -951,6 +949,7 @@ def _self_test_mount_cleanup() -> None:
         wk_dir.mkdir()
         cg_dir.mkdir()
         (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+        (cg_dir / "cgroup.kill").write_text("", encoding="utf-8")
 
         rm_called: list[Path] = []
         errs_srv = cleanup_node_local(
@@ -1303,6 +1302,99 @@ def _self_test_mount_cleanup() -> None:
                 Path.read_bytes = real_read_bytes  # type: ignore[method-assign]
             expect(not errs_vanished, f"vanished PID errno={vanished_no} was not skipped: {errs_vanished}")
             expect(rm_called == [rt_dir, wk_dir], f"clean cleanup skipped deletion on vanished PID: {rm_called}")
+
+        # Case 12 (R11 P1): when `cg_parent` is present with empty `cgroup.procs`, `ENOENT` on
+        # EITHER `os.stat(cgroup.kill)` (Case A) OR `cgroup.kill.write_text("1")` (Case B) MUST
+        # fail closed (record error, clear `teardown_confirmed`, skip `rmtree_fn` for BOTH
+        # `rt_run_dir` and `workdir`, and preserve both trees on disk).
+        # Case A: `cgroup.kill` absent -> `ENOENT` on `os.stat(cgroup.kill)`.
+        cg_no_kill = base / "cg-no-kill"
+        cg_no_kill.mkdir()
+        (cg_no_kill / "cgroup.procs").write_text("", encoding="utf-8")
+        expect(not (cg_no_kill / "cgroup.kill").exists(), "cgroup.kill must be absent for Case A")
+        rm_called.clear()
+        errs_kill_stat_enoent = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_no_kill,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            proc_root=empty_proc,
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(
+            errs_kill_stat_enoent
+            and any("failed to stat" in e and "cgroup.kill" in e for e in errs_kill_stat_enoent)
+            and any("teardown not confirmed" in e for e in errs_kill_stat_enoent),
+            f"ENOENT on stat(cgroup.kill) did not block deletion: {errs_kill_stat_enoent}",
+        )
+        expect(not rm_called, f"rmtree ran despite ENOENT on stat(cgroup.kill): {rm_called}")
+        expect(rt_dir.exists() and wk_dir.exists(), "trees not preserved after ENOENT on stat(cgroup.kill)")
+
+        # Case B: `os.stat(cgroup.kill)` succeeds, then `write_text("1")` raises `FileNotFoundError(ENOENT)`.
+        cg_write_enoent = base / "cg-write-enoent"
+        cg_write_enoent.mkdir()
+        (cg_write_enoent / "cgroup.procs").write_text("", encoding="utf-8")
+        cg_write_kill = cg_write_enoent / "cgroup.kill"
+        cg_write_kill.write_text("", encoding="utf-8")
+        real_write_text = Path.write_text
+        write_enoent_hit = False
+
+        def _enoent_on_cg_kill_write(self: Path, *a, _orig=real_write_text, **kw):
+            nonlocal write_enoent_hit
+            if self == cg_write_kill:
+                write_enoent_hit = True
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self))
+            return _orig(self, *a, **kw)
+
+        rm_called.clear()
+        Path.write_text = _enoent_on_cg_kill_write  # type: ignore[method-assign]
+        try:
+            errs_kill_write_enoent = cleanup_node_local(
+                server_clean_exit=True,
+                cg_parent=cg_write_enoent,
+                rt_run_dir=rt_dir,
+                workdir=wk_dir,
+                read_mounts=lambda: b"",
+                unmount_fn=lambda mp: (True, ""),
+                rmtree_fn=lambda p: rm_called.append(p),
+                proc_root=empty_proc,
+                timeout_s=0.0,
+                sleep_fn=lambda _: None,
+            )
+        finally:
+            Path.write_text = real_write_text  # type: ignore[method-assign]
+        expect(write_enoent_hit, "Case B did not reach cgroup.kill.write_text('1') after stat")
+        expect(
+            errs_kill_write_enoent
+            and any("failed to write" in e and "cgroup.kill" in e for e in errs_kill_write_enoent)
+            and any("teardown not confirmed" in e for e in errs_kill_write_enoent),
+            f"ENOENT on write_text(cgroup.kill) did not block deletion: {errs_kill_write_enoent}",
+        )
+        expect(not rm_called, f"rmtree ran despite ENOENT on write_text(cgroup.kill): {rm_called}")
+        expect(rt_dir.exists() and wk_dir.exists(), "trees not preserved after ENOENT on write_text(cgroup.kill)")
+
+        # Clean shutdown where `cg_parent` itself was already removed skips `cg_kill` cleanly.
+        cg_absent = base / "cg-already-removed"
+        expect(not cg_absent.exists(), "cg_absent must not exist")
+        rm_called.clear()
+        errs_cg_absent = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_absent,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            proc_root=empty_proc,
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(not errs_cg_absent, f"clean shutdown with absent cg_parent failed: {errs_cg_absent}")
+        expect(rm_called == [rt_dir, wk_dir], f"clean shutdown with absent cg_parent skipped rmtree: {rm_called}")
 
 
 def _self_test_websocket_validation() -> None:
