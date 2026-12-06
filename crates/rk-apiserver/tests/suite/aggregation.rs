@@ -2248,4 +2248,48 @@ async fn a_discovery_upgrade_never_outwaits_the_header_timeout() {
     );
 }
 
+/// A2-P2-HTTP R4 P1 (rule 2): an escaped `%3F` (`?`) or `%23` (`#`) in an
+/// aggregated object name must NEVER be re-parsed as a query/fragment
+/// delimiter during authz attribute derivation (`requestinfo.go:135`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_escaped_question_mark_in_name_preserves_full_authz_name() {
+    let mut rig = Rig::start().await;
+    let ext = available_wardle(&mut rig).await;
+    let before = ext.seen().len();
+
+    // Path containing `%2F` (which triggers the `UnroutablePath` fallback)
+    // AND `%3F` (`?`) inside the object name.
+    let escaped_q = "/apis/wardle.example.com/v1alpha1%2Fnamespaces/default/flunders/foo%3Fbar";
+    let (code, v) = rig.call("mallory", "GET", escaped_q, &Value::Null).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(ext.seen().len(), before);
+    assert!(
+        rig.authz_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "mallory:get:wardle.example.com:flunders::default:foo?bar"),
+        "expected full name 'foo?bar' in authz log: {:?}",
+        rig.authz_log.lock().unwrap()
+    );
+
+    // `%3Fwatch=true` inside the object name must authorize as `get` on
+    // `foo?watch=true`, NOT `watch` on `foo`.
+    let escaped_watch =
+        "/apis/wardle.example.com/v1alpha1%2Fnamespaces/default/flunders/foo%3Fwatch=true";
+    let (code, v) = rig
+        .call("mallory", "GET", escaped_watch, &Value::Null)
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{v}");
+    assert!(
+        rig.authz_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "mallory:get:wardle.example.com:flunders::default:foo?watch=true"),
+        "expected full name 'foo?watch=true' with verb 'get': {:?}",
+        rig.authz_log.lock().unwrap()
+    );
+}
+
 mod metrics_api;

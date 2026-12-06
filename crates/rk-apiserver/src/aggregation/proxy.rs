@@ -375,6 +375,12 @@ pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
     let info = match rk_wire::parse_request_allow_dots(m, no_frag, &mut scratch) {
         Ok(i) => i,
         Err(e) if e.kind() == rk_wire::WireErrorKind::UnroutablePath => {
+            // Upstream `RequestInfoFactory.NewRequestInfo` (`requestinfo.go:135`)
+            // splits the once-decoded `req.URL.Path` and reads query parameters
+            // from the original `req.URL.RawQuery` separately — never re-parsing
+            // the decoded path as a raw target (where an escaped `%3F` in an
+            // object name would become a `?` query delimiter and truncate the
+            // authorized name).
             let (raw_path, raw_q) = no_frag
                 .split_once('?')
                 .map_or((no_frag, None), |(p, q)| (p, Some(q)));
@@ -411,6 +417,134 @@ pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
         discovery,
         long_running,
         verb: t.verb,
+    })
+}
+
+/// Derives authorization attributes from a once-decoded path and the original
+/// raw query string as separate inputs, mirroring upstream
+/// `RequestInfoFactory.NewRequestInfo` (`requestinfo.go:127-258`).
+///
+/// Unlike re-parsing `decoded + "?" + raw_q`, splitting `decoded` strictly on
+/// `'/'` preserves escaped delimiters such as `%3F` (`?`) and `%23` (`#`)
+/// inside resource names so the authorized name matches the forwarded request.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn attrs_from_decoded_path(
+    method: &str,
+    m: rk_wire::Method,
+    decoded_path: &str,
+    raw_q: Option<&str>,
+) -> ApiResult<RequestAttrs> {
+    let parts: Vec<&str> = decoded_path.split('/').filter(|s| !s.is_empty()).collect();
+    let non_resource = |discovery: bool| RequestAttrs {
+        resource_request: false,
+        path: decoded_path.to_owned(),
+        discovery,
+        long_running: false,
+        verb: rk_wire::non_resource_verb(method).into_owned(),
+        ..RequestAttrs::default()
+    };
+    if parts.len() < 3 {
+        let discovery = matches!(parts.as_slice(), ["api", _]);
+        return Ok(non_resource(discovery));
+    }
+    let Some(&api_prefix) = parts.first() else {
+        return Ok(non_resource(false));
+    };
+    if api_prefix != "api" && api_prefix != "apis" {
+        return Ok(non_resource(false));
+    }
+    let mut rest = parts.get(1..).unwrap_or_default();
+    let api_group = if api_prefix == "apis" {
+        if rest.len() < 3 {
+            return Ok(non_resource(rest.len() == 2));
+        }
+        let g = rest.first().copied().unwrap_or("");
+        rest = rest.get(1..).unwrap_or_default();
+        g
+    } else {
+        ""
+    };
+    let api_version = rest.first().copied().unwrap_or("");
+    rest = rest.get(1..).unwrap_or_default();
+
+    let mut verb = if matches!(rest.first().copied(), Some("proxy" | "watch")) {
+        if rest.len() < 2 {
+            return Err(ApiError::bad_request(format!(
+                "unable to determine kind and namespace from url, {decoded_path}"
+            )));
+        }
+        let v = rest.first().copied().unwrap_or("").to_owned();
+        rest = rest.get(1..).unwrap_or_default();
+        v
+    } else {
+        match m {
+            rk_wire::Method::Post => "create",
+            rk_wire::Method::Get | rk_wire::Method::Head => "get",
+            rk_wire::Method::Put => "update",
+            rk_wire::Method::Patch => "patch",
+            rk_wire::Method::Delete => "delete",
+            _ => "",
+        }
+        .to_owned()
+    };
+
+    let namespace = if rest.first().copied() == Some("namespaces") {
+        let ns = rest.get(1).copied().unwrap_or("");
+        if rest.len() > 2 && !matches!(rest.get(2).copied(), Some("status" | "finalize")) {
+            rest = rest.get(2..).unwrap_or_default();
+        }
+        ns
+    } else {
+        ""
+    };
+
+    let resource = rest.first().copied().unwrap_or("");
+    let mut name = rest.get(1).copied().unwrap_or("").to_owned();
+    let subresource = if rest.len() >= 3 && verb != "proxy" {
+        rest.get(2).copied().unwrap_or("")
+    } else {
+        ""
+    };
+
+    if name.is_empty() && verb == "get" {
+        let is_watch = raw_q.is_some_and(crate::rest::query_routes_watch);
+        verb = if is_watch { "watch" } else { "list" }.to_owned();
+        if let Some(q) = raw_q {
+            let mut qscratch = UrlScratch::new();
+            let qtarget = format!("/api/v1/pods?{q}");
+            if let Ok(qi) = rk_wire::parse_request(rk_wire::Method::Get, &qtarget, &mut qscratch) {
+                if let Some(fs_name) = qi.query.field_selector_name() {
+                    name = fs_name.into_owned();
+                }
+            }
+        }
+    } else if name.is_empty() && verb == "delete" {
+        verb = "deletecollection".to_owned();
+    }
+
+    let (field_selector, label_selector) =
+        crate::auth::extract_request_selectors(decoded_path, &verb, raw_q);
+    let long_running = matches!(verb.as_str(), "watch" | "proxy")
+        || matches!(
+            subresource,
+            "attach" | "exec" | "proxy" | "log" | "portforward"
+        );
+    Ok(RequestAttrs {
+        resource_request: true,
+        api_group: api_group.to_owned(),
+        api_version: api_version.to_owned(),
+        namespace: namespace.to_owned(),
+        resource: resource.to_owned(),
+        subresource: subresource.to_owned(),
+        name,
+        path: decoded_path.to_owned(),
+        field_selector,
+        label_selector,
+        discovery: false,
+        long_running,
+        verb,
     })
 }
 

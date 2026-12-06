@@ -4,16 +4,19 @@
 //! Supported: one document (optional `---` / `...`), block mappings and
 //! sequences (compact `- key: v` items, sequences at their key's
 //! indentation), flow collections spanning lines (so every JSON body
-//! parses), plain / single- / double-quoted scalars, literal `|` and folded
-//! `>` block scalars with chomping and indentation indicators, comments.
+//! parses), single- and multi-line plain / single- / double-quoted scalars,
+//! literal `|` and folded `>` block scalars with chomping and indentation
+//! indicators (preserving content whitespace beyond the detected
+//! indentation), anchors `&` and bounded aliases `*` (with `go-yaml` v2
+//! `allowedAliasRatio` + node / depth / expanded-byte caps), and comments.
 //! Plain scalars resolve like `yaml.v2` into `interface{}` (`~`/`null`,
 //! YAML 1.1 booleans `yes`/`no`/`on`/`off`/`y`/`n`, `ParseInt(s, 0, 64)`
 //! integers, `yamlStyleFloat` floats; timestamps stay strings).
 //!
-//! Rejected (400, never silently misread): anchors `&`, aliases `*`, tags
-//! `!`, directives `%`, complex keys `?`, merge keys `<<`, multiple
-//! documents, tab indentation, multi-line quoted or plain scalars,
-//! `.inf`/`.nan`, input over the byte / depth / node limits.
+//! Rejected (400, never silently misread): tags `!`, directives `%`,
+//! complex keys `?`, merge keys `<<`, multiple documents, tab indentation,
+//! `.inf`/`.nan`, cyclic or excessive aliasing, and input over the byte /
+//! depth / node limits.
 //!
 //! Duplicate mapping keys keep the last value (non-strict decoding) and are
 //! reported in [`YamlDoc::duplicates`] for `fieldValidation`, at most
@@ -97,14 +100,36 @@ pub fn parse(input: &[u8], limits: &YamlLimits) -> Result<YamlDoc, String> {
         line_start: 0,
         depth: 0,
         nodes: 0,
+        alias_nodes: 0,
+        expanded_bytes: 0,
         limits: *limits,
         dups: Vec::new(),
+        anchors: BTreeMap::new(),
+        active_anchors: Vec::new(),
     };
     let value = p.document()?;
     Ok(YamlDoc {
         value,
         duplicates: p.dups,
     })
+}
+
+/// `go.yaml.in/yaml/v2@v2.4.4/decode.go:324-348` alias-expansion ratio curve.
+const ALIAS_RATIO_RANGE_LOW: usize = 400_000;
+const ALIAS_RATIO_RANGE_HIGH: usize = 4_000_000;
+
+fn allowed_alias_ratio(decode_count: usize) -> f64 {
+    if decode_count <= ALIAS_RATIO_RANGE_LOW {
+        0.99
+    } else if decode_count >= ALIAS_RATIO_RANGE_HIGH {
+        0.10
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let span = (ALIAS_RATIO_RANGE_HIGH - ALIAS_RATIO_RANGE_LOW) as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let progress = (decode_count - ALIAS_RATIO_RANGE_LOW) as f64;
+        0.99 - 0.89 * (progress / span)
+    }
 }
 
 struct Parser<'a> {
@@ -114,8 +139,12 @@ struct Parser<'a> {
     line_start: usize,
     depth: usize,
     nodes: usize,
+    alias_nodes: usize,
+    expanded_bytes: usize,
     limits: YamlLimits,
     dups: Vec<Duplicate>,
+    anchors: BTreeMap<String, Value>,
+    active_anchors: Vec<String>,
 }
 
 const fn is_blank(c: u8) -> bool {
@@ -305,8 +334,103 @@ impl Parser<'_> {
         Ok(Value::Null)
     }
 
+    fn scan_anchor_name(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if is_blank(c) || is_break(c) || is_flow_indicator(c) {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.err("did not find expected alphabetic or numeric character"));
+        }
+        self.slice(start, self.pos)
+    }
+
+    fn account_alias_value(&mut self, v: &Value, rel_depth: usize) -> Result<(), String> {
+        if self.depth + rel_depth > self.limits.max_depth {
+            return Err(self.err("exceeded max depth"));
+        }
+        self.count_node()?;
+        self.alias_nodes += 1;
+        #[allow(clippy::cast_precision_loss)]
+        if self.alias_nodes > 100
+            && self.nodes > 1000
+            && (self.alias_nodes as f64) / (self.nodes as f64) > allowed_alias_ratio(self.nodes)
+        {
+            return Err(self.err("document contains excessive aliasing"));
+        }
+        let max_bytes = self
+            .limits
+            .max_bytes
+            .saturating_mul(16)
+            .max(4 * 1024 * 1024);
+        match v {
+            Value::Str(s) => {
+                self.expanded_bytes = self.expanded_bytes.saturating_add(s.len());
+                if self.expanded_bytes > max_bytes {
+                    return Err(self.err("document contains excessive aliasing"));
+                }
+            }
+            Value::List(items) => {
+                if self.depth + rel_depth + 1 > self.limits.max_depth {
+                    return Err(self.err("exceeded max depth"));
+                }
+                for item in items {
+                    self.account_alias_value(item, rel_depth + 1)?;
+                }
+            }
+            Value::Map(map) => {
+                if self.depth + rel_depth + 1 > self.limits.max_depth {
+                    return Err(self.err("exceeded max depth"));
+                }
+                for (k, val) in map {
+                    self.expanded_bytes = self.expanded_bytes.saturating_add(k.len());
+                    if self.expanded_bytes > max_bytes {
+                        return Err(self.err("document contains excessive aliasing"));
+                    }
+                    self.account_alias_value(val, rel_depth + 1)?;
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Expands `*name` (`go.yaml.in/yaml/v2@v2.4.4/decode.go:390-401`), enforcing
+    /// self-reference detection, `allowedAliasRatio`, depth, node, and byte caps.
+    fn expand_alias(&mut self, name: &str) -> Result<Value, String> {
+        if self.active_anchors.iter().any(|a| a == name) {
+            return Err(self.err(&format!("anchor '{name}' value contains itself")));
+        }
+        let Some(val) = self.anchors.get(name).cloned() else {
+            return Err(self.err(&format!("unknown anchor '{name}' referenced")));
+        };
+        self.account_alias_value(&val, 0)?;
+        Ok(val)
+    }
+
+    fn value_as_key(&self, v: &Value) -> Result<String, String> {
+        match v {
+            Value::Null => Ok("null".to_owned()),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Int(i) => Ok(i.to_string()),
+            Value::Float(f) => {
+                let mut o = Vec::new();
+                rk_api_meta::write_json_float(*f, &mut o);
+                Ok(String::from_utf8_lossy(&o).into_owned())
+            }
+            Value::Str(s) => Ok(s.clone()),
+            Value::List(_) | Value::Map(_) => {
+                Err(self.err("collection aliases as mapping keys are not supported"))
+            }
+        }
+    }
+
     /// A node starting at the cursor. `compact`: a `key:` here starts a
     /// block mapping at this column.
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn node_here(&mut self, parent: isize, compact: bool) -> Result<Value, String> {
         let col = self.col();
         match self.peek() {
@@ -330,8 +454,37 @@ impl Parser<'_> {
                 Ok(v)
             }
             Some(b'|' | b'>') => self.block_scalar(parent),
-            Some(b'&') => Err(self.err("anchors are not supported")),
-            Some(b'*') => Err(self.err("aliases are not supported")),
+            Some(b'&') => {
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                self.active_anchors.push(name.clone());
+                let res = if self.at_line_end() {
+                    self.block_value(parent, true, true)
+                } else {
+                    self.skip_blanks();
+                    self.node_here(parent, compact)
+                };
+                self.active_anchors.pop();
+                let v = res?;
+                self.anchors.insert(name, v.clone());
+                Ok(v)
+            }
+            Some(b'*') => {
+                let line = self.line;
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                let v = self.expand_alias(&name)?;
+                self.skip_blanks();
+                if self.peek() == Some(b':') && self.indicator_at(0) {
+                    if !compact {
+                        return Err(self.err("mapping values are not allowed in this context"));
+                    }
+                    self.pos += 1;
+                    let key = self.value_as_key(&v)?;
+                    return self.block_mapping(col, Some((key, line)));
+                }
+                Ok(v)
+            }
             Some(b'!') => Err(self.err("tags are not supported")),
             Some(b'%') => Err(self.err("directives are not supported")),
             Some(b'?') if self.indicator_at(0) => Err(self.err("complex keys are not supported")),
@@ -353,7 +506,7 @@ impl Parser<'_> {
             Some(b',' | b']' | b'}') => Err(self.err("did not find expected node content")),
             Some(_) => {
                 let line = self.line;
-                let (text, is_key) = self.plain_block()?;
+                let (mut text, is_key) = self.plain_block()?;
                 if is_key {
                     if !compact {
                         return Err(self.err("mapping values are not allowed in this context"));
@@ -361,21 +514,80 @@ impl Parser<'_> {
                     let key = self.key_string(&text)?;
                     return self.block_mapping(col, Some((key, line)));
                 }
-                if self.at_line_end() {
-                    // A plain scalar continued on a more-indented line is
-                    // not supported (fail closed rather than mis-fold).
-                    let save = (self.pos, self.line, self.line_start);
-                    if let Some(next) = self.advance()? {
-                        if isize::try_from(next).unwrap_or(isize::MAX) > parent {
-                            return Err(self.err("multi-line plain scalars are not supported"));
-                        }
-                    }
-                    (self.pos, self.line, self.line_start) = save;
+                if self.peek().is_some_and(is_break) {
+                    self.continue_plain_block(&mut text, parent)?;
                 }
                 self.count_node()?;
                 resolve_plain(&text).map_err(|e| self.err(&e))
             }
         }
+    }
+
+    /// Folds continuation lines of a block plain scalar
+    /// (`go.yaml.in/yaml/v2@v2.4.4/scannerc.go:2570-2710`).
+    fn continue_plain_block(&mut self, out: &mut String, parent: isize) -> Result<(), String> {
+        let min_col = usize::try_from((parent + 1).max(0)).unwrap_or(0);
+        loop {
+            let save = (self.pos, self.line, self.line_start);
+            let mut leading_break = false;
+            let mut trailing_breaks = 0_usize;
+            while let Some(c) = self.peek() {
+                if is_blank(c) {
+                    if leading_break && self.col() < min_col && c == b'\t' {
+                        return Err(self.err("found a tab character that violates indentation"));
+                    }
+                    self.pos += 1;
+                } else if is_break(c) {
+                    if !leading_break {
+                        leading_break = true;
+                    } else {
+                        trailing_breaks += 1;
+                    }
+                    self.newline();
+                } else {
+                    break;
+                }
+            }
+            if !leading_break
+                || self.peek().is_none()
+                || self.col() < min_col
+                || self.peek() == Some(b'#')
+                || self.at_document_marker()
+            {
+                (self.pos, self.line, self.line_start) = save;
+                break;
+            }
+            let start = self.pos;
+            let mut end = self.pos;
+            while let Some(c) = self.peek() {
+                if is_break(c) {
+                    break;
+                }
+                if c == b':' && self.indicator_at(0) {
+                    break;
+                }
+                if c == b'#' && self.comment_here() {
+                    break;
+                }
+                self.pos += 1;
+                if !is_blank(c) {
+                    end = self.pos;
+                }
+            }
+            if end == start {
+                break;
+            }
+            if trailing_breaks == 0 {
+                out.push(' ');
+            } else {
+                out.extend(core::iter::repeat_n('\n', trailing_breaks));
+            }
+            out.push_str(&self.slice(start, end)?);
+            if !self.peek().is_some_and(is_break) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// A plain scalar in block context; `true` when it is a mapping key
@@ -503,8 +715,29 @@ impl Parser<'_> {
                     Err(self.err("could not find expected ':'"))
                 }
             }
+            Some(b'&') => {
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                self.skip_blanks();
+                let (k, l) = self.block_key()?;
+                self.anchors.insert(name, Value::Str(k.clone()));
+                Ok((k, l))
+            }
+            Some(b'*') => {
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                let v = self.expand_alias(&name)?;
+                let k = self.value_as_key(&v)?;
+                self.skip_blanks();
+                if self.peek() == Some(b':') && self.indicator_at(0) {
+                    self.pos += 1;
+                    Ok((k, line))
+                } else {
+                    Err(self.err("could not find expected ':'"))
+                }
+            }
             Some(b'?') => Err(self.err("complex keys are not supported")),
-            Some(b'&' | b'*' | b'!' | b'[' | b'{' | b'|' | b'>' | b'%' | b'@' | b'`') => {
+            Some(b'!' | b'[' | b'{' | b'|' | b'>' | b'%' | b'@' | b'`') => {
                 Err(self.err("did not find expected key"))
             }
             _ => match self.plain_block()? {
@@ -536,7 +769,47 @@ impl Parser<'_> {
         Ok(Value::List(items))
     }
 
-    /// `|` / `>` block scalar (header at the cursor).
+    /// Eats block-scalar indentation spaces and blank lines, determining the
+    /// indentation level if not yet known (`go.yaml.in/yaml/v2@v2.4.4/scannerc.go:2260-2311`).
+    /// Once `indent > 0`, stops eating spaces at `col == indent` so any
+    /// further spaces on the line remain scalar content (not blank lines).
+    fn scan_block_scalar_breaks(
+        &mut self,
+        indent: &mut usize,
+        parent: isize,
+        trailing_breaks: &mut usize,
+        end_mark: &mut (usize, usize, usize),
+    ) -> Result<(), String> {
+        *end_mark = (self.pos, self.line, self.line_start);
+        let mut max_indent = 0_usize;
+        loop {
+            while (*indent == 0 || self.col() < *indent) && self.peek() == Some(b' ') {
+                self.pos += 1;
+            }
+            if self.col() > max_indent {
+                max_indent = self.col();
+            }
+            if (*indent == 0 || self.col() < *indent) && self.peek() == Some(b'\t') {
+                return Err(
+                    self.err("found a tab character where an indentation space is expected")
+                );
+            }
+            if !self.peek().is_some_and(is_break) {
+                break;
+            }
+            self.newline();
+            *trailing_breaks += 1;
+            *end_mark = (self.pos, self.line, self.line_start);
+        }
+        if *indent == 0 {
+            let min_indent = usize::try_from((parent + 1).max(1)).unwrap_or(1);
+            *indent = max_indent.max(min_indent);
+        }
+        Ok(())
+    }
+
+    /// `|` / `>` block scalar (header at the cursor), matching
+    /// `go.yaml.in/yaml/v2@v2.4.4/scannerc.go:2170-2311`.
     fn block_scalar(&mut self, parent: isize) -> Result<Value, String> {
         self.count_node()?;
         let literal = self.peek() == Some(b'|');
@@ -564,69 +837,53 @@ impl Parser<'_> {
             return Err(self.err("did not find expected comment or line break"));
         }
         self.skip_to_break();
+        if !self.peek().is_some_and(is_break) {
+            return Ok(Value::Str(String::new()));
+        }
+        self.newline();
+
         let base = usize::try_from(parent.max(0)).unwrap_or(0);
-        let mut indent = explicit.map(|d| if parent < 0 { d - 1 } else { base + d });
+        let mut indent = explicit.map_or(0, |d| if parent >= 0 { base + d } else { d });
         let mut out = String::new();
         let mut leading_break = false;
-        // Whether the last content line ended with a line break: a final
-        // line cut off by the end of input has none to keep (`READ_LINE` at
-        // EOF reads nothing), so `|` + `hello<EOF>` is `"hello"`.
-        let mut final_break = false;
         let mut trailing_breaks = 0_usize;
         let mut leading_blank = false;
-        while self.peek().is_some_and(is_break) {
-            // Start of a candidate line.
-            let save = (self.pos, self.line, self.line_start);
-            self.newline();
-            let mut n = 0;
-            while self.peek() == Some(b' ') {
-                n += 1;
-                self.pos += 1;
-            }
-            let blank_line = self.peek().is_none_or(is_break);
-            if blank_line {
-                if self.peek().is_none() {
-                    break;
-                }
-                trailing_breaks += 1;
-                continue;
-            }
-            let want = match indent {
-                Some(i) => i,
-                None => {
-                    let parent_i = isize::try_from(n).unwrap_or(isize::MAX);
-                    if parent_i <= parent {
-                        (self.pos, self.line, self.line_start) = save;
-                        break;
-                    }
-                    indent = Some(n);
-                    n
-                }
-            };
-            if n < want {
-                (self.pos, self.line, self.line_start) = save;
-                break;
-            }
-            // Re-include spaces beyond the content indentation.
-            self.pos = self.line_start + want;
+        let mut end_mark = (self.pos, self.line, self.line_start);
+        self.scan_block_scalar_breaks(&mut indent, parent, &mut trailing_breaks, &mut end_mark)?;
+
+        while self.col() == indent && self.peek().is_some() {
             let trailing_blank = self.peek().is_some_and(is_blank);
-            if !literal && leading_break && !leading_blank && !trailing_blank {
+            if !literal && !leading_blank && !trailing_blank && leading_break {
                 if trailing_breaks == 0 {
                     out.push(' ');
                 }
             } else if leading_break {
                 out.push('\n');
             }
+            leading_break = false;
             out.extend(core::iter::repeat_n('\n', trailing_breaks));
             trailing_breaks = 0;
             leading_blank = trailing_blank;
+
             let start = self.pos;
             self.skip_to_break();
             out.push_str(&self.slice(start, self.pos)?);
-            leading_break = true;
-            final_break = self.peek().is_some();
+
+            if self.peek().is_some_and(is_break) {
+                self.newline();
+                leading_break = true;
+            }
+            self.scan_block_scalar_breaks(
+                &mut indent,
+                parent,
+                &mut trailing_breaks,
+                &mut end_mark,
+            )?;
         }
-        if chomp != -1 && leading_break && final_break {
+        // Rewind to the start of the terminating line so the parent mapping
+        // or sequence sees its true column.
+        (self.pos, self.line, self.line_start) = end_mark;
+        if chomp != -1 && leading_break {
             out.push('\n');
         }
         if chomp == 1 {
@@ -635,17 +892,55 @@ impl Parser<'_> {
         Ok(Value::Str(out))
     }
 
-    /// A single-line quoted scalar at the cursor.
+    /// A single- or multi-line quoted scalar at the cursor
+    /// (`go.yaml.in/yaml/v2@v2.4.4/scannerc.go:2314-2555`).
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn quoted(&mut self) -> Result<String, String> {
         let q = self.peek().unwrap_or(b'"');
         self.pos += 1;
         let mut out = String::new();
         loop {
+            if self.at_document_marker() {
+                return Err(self.err("found unexpected document indicator"));
+            }
             let Some(c) = self.peek() else {
                 return Err(self.err("found unexpected end of stream"));
             };
-            if is_break(c) {
-                return Err(self.err("multi-line quoted scalars are not supported"));
+            if is_blank(c) || is_break(c) {
+                let mut whitespaces = String::new();
+                let mut leading_break = false;
+                let mut trailing_breaks = 0_usize;
+                while let Some(w) = self.peek() {
+                    if is_blank(w) {
+                        if !leading_break {
+                            whitespaces.push(char::from(w));
+                        }
+                        self.pos += 1;
+                    } else if is_break(w) {
+                        if !leading_break {
+                            whitespaces.clear();
+                            leading_break = true;
+                        } else {
+                            trailing_breaks += 1;
+                        }
+                        self.newline();
+                        if self.at_document_marker() {
+                            return Err(self.err("found unexpected document indicator"));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if leading_break {
+                    if trailing_breaks == 0 {
+                        out.push(' ');
+                    } else {
+                        out.extend(core::iter::repeat_n('\n', trailing_breaks));
+                    }
+                } else {
+                    out.push_str(&whitespaces);
+                }
+                continue;
             }
             if q == b'\'' {
                 if c == b'\'' {
@@ -662,6 +957,28 @@ impl Parser<'_> {
                 return Ok(out);
             } else if c == b'\\' {
                 self.pos += 1;
+                if self.peek().is_some_and(is_break) {
+                    // Escaped line break in double-quoted scalar (`scannerc.go:2412`):
+                    // consumes the break and any leading indentation blanks on the
+                    // next line, folding extra blank lines as newlines.
+                    self.newline();
+                    let mut trailing_breaks = 0_usize;
+                    while let Some(w) = self.peek() {
+                        if is_blank(w) {
+                            self.pos += 1;
+                        } else if is_break(w) {
+                            trailing_breaks += 1;
+                            self.newline();
+                            if self.at_document_marker() {
+                                return Err(self.err("found unexpected document indicator"));
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    out.extend(core::iter::repeat_n('\n', trailing_breaks));
+                    continue;
+                }
                 self.escape(&mut out)?;
                 continue;
             }
@@ -736,90 +1053,128 @@ impl Parser<'_> {
         }
     }
 
+    fn flow_seq(&mut self) -> Result<Value, String> {
+        self.enter()?;
+        self.count_node()?;
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.flow_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                break;
+            }
+            items.push(self.flow_value()?);
+            self.flow_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {}
+                Some(b':') => {
+                    return Err(self.err("flow mappings inside flow sequences are not supported"));
+                }
+                _ => return Err(self.err("did not find expected ',' or ']'")),
+            }
+        }
+        self.depth -= 1;
+        Ok(Value::List(items))
+    }
+
+    fn flow_map(&mut self) -> Result<Value, String> {
+        self.enter()?;
+        self.count_node()?;
+        self.pos += 1;
+        let mut m = BTreeMap::new();
+        loop {
+            self.flow_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                break;
+            }
+            let line = self.line;
+            let (key, quoted) = match self.peek() {
+                Some(b'"' | b'\'') => (self.quoted()?, true),
+                Some(b'&') => {
+                    self.pos += 1;
+                    let name = self.scan_anchor_name()?;
+                    self.flow_ws();
+                    let k = match self.peek() {
+                        Some(b'"' | b'\'') => self.quoted()?,
+                        _ => {
+                            let raw = self.plain_flow()?;
+                            self.key_string(&raw)?
+                        }
+                    };
+                    self.anchors.insert(name, Value::Str(k.clone()));
+                    (k, true)
+                }
+                Some(b'*') => {
+                    self.pos += 1;
+                    let name = self.scan_anchor_name()?;
+                    let v = self.expand_alias(&name)?;
+                    (self.value_as_key(&v)?, true)
+                }
+                Some(b'[' | b'{') => {
+                    return Err(self.err("flow collections as mapping keys are not supported"));
+                }
+                _ => (self.plain_flow()?, false),
+            };
+            let key = if quoted { key } else { self.key_string(&key)? };
+            self.flow_ws();
+            let v = if self.peek() == Some(b':') {
+                self.pos += 1;
+                self.flow_ws();
+                if matches!(self.peek(), Some(b',' | b'}')) {
+                    // `{a:}`: an implicit null is a node too.
+                    self.count_node()?;
+                    Value::Null
+                } else {
+                    self.flow_value()?
+                }
+            } else {
+                self.count_node()?;
+                Value::Null
+            };
+            self.insert(&mut m, key, line, v);
+            self.flow_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {}
+                _ => return Err(self.err("did not find expected ',' or '}'")),
+            }
+        }
+        self.depth -= 1;
+        Ok(Value::Map(m))
+    }
+
     fn flow_value(&mut self) -> Result<Value, String> {
         self.flow_ws();
         match self.peek() {
-            Some(b'[') => {
-                self.enter()?;
-                self.count_node()?;
-                self.pos += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.flow_ws();
-                    if self.peek() == Some(b']') {
-                        self.pos += 1;
-                        break;
-                    }
-                    items.push(self.flow_value()?);
-                    self.flow_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {}
-                        Some(b':') => {
-                            return Err(
-                                self.err("flow mappings inside flow sequences are not supported")
-                            );
-                        }
-                        _ => return Err(self.err("did not find expected ',' or ']'")),
-                    }
-                }
-                self.depth -= 1;
-                Ok(Value::List(items))
-            }
-            Some(b'{') => {
-                self.enter()?;
-                self.count_node()?;
-                self.pos += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.flow_ws();
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        break;
-                    }
-                    let line = self.line;
-                    let (key, quoted) = match self.peek() {
-                        Some(b'"' | b'\'') => (self.quoted()?, true),
-                        Some(b'[' | b'{') => {
-                            return Err(
-                                self.err("flow collections as mapping keys are not supported")
-                            );
-                        }
-                        _ => (self.plain_flow()?, false),
-                    };
-                    let key = if quoted { key } else { self.key_string(&key)? };
-                    self.flow_ws();
-                    let v = if self.peek() == Some(b':') {
-                        self.pos += 1;
-                        self.flow_ws();
-                        if matches!(self.peek(), Some(b',' | b'}')) {
-                            // `{a:}`: an implicit null is a node too.
-                            self.count_node()?;
-                            Value::Null
-                        } else {
-                            self.flow_value()?
-                        }
-                    } else {
-                        self.count_node()?;
-                        Value::Null
-                    };
-                    self.insert(&mut m, key, line, v);
-                    self.flow_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {}
-                        _ => return Err(self.err("did not find expected ',' or '}'")),
-                    }
-                }
-                self.depth -= 1;
-                Ok(Value::Map(m))
-            }
+            Some(b'[') => self.flow_seq(),
+            Some(b'{') => self.flow_map(),
             Some(b'"' | b'\'') => {
                 self.count_node()?;
                 Ok(Value::Str(self.quoted()?))
             }
-            Some(b'&') => Err(self.err("anchors are not supported")),
-            Some(b'*') => Err(self.err("aliases are not supported")),
+            Some(b'&') => {
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                self.flow_ws();
+                self.active_anchors.push(name.clone());
+                let res = if matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
+                    self.count_node().map(|()| Value::Null)
+                } else {
+                    self.flow_value()
+                };
+                self.active_anchors.pop();
+                let v = res?;
+                self.anchors.insert(name, v.clone());
+                Ok(v)
+            }
+            Some(b'*') => {
+                self.pos += 1;
+                let name = self.scan_anchor_name()?;
+                self.expand_alias(&name)
+            }
             Some(b'!') => Err(self.err("tags are not supported")),
             None => Err(self.err("found unexpected end of stream")),
             Some(_) => {
@@ -833,32 +1188,88 @@ impl Parser<'_> {
         }
     }
 
-    /// A plain scalar in flow context (ends at a flow indicator, `: `, a
-    /// comment or a line break).
+    /// A single- or multi-line plain scalar in flow context (ends at a flow
+    /// indicator, `: `, a comment, or a document marker; folds line breaks per
+    /// `go.yaml.in/yaml/v2@v2.4.4/scannerc.go:2570-2695`).
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn plain_flow(&mut self) -> Result<String, String> {
-        let start = self.pos;
-        let mut end = self.pos;
+        let mut out = String::new();
+        let mut first = true;
         loop {
-            match self.peek() {
-                None => break,
-                Some(c) if is_break(c) || is_flow_indicator(c) => break,
-                Some(b':')
-                    if self
-                        .peek_at(1)
-                        .is_none_or(|n| is_blank(n) || is_break(n) || is_flow_indicator(n)) =>
+            let save = (self.pos, self.line, self.line_start);
+            let mut leading_break = false;
+            let mut trailing_breaks = 0_usize;
+            if !first {
+                while let Some(c) = self.peek() {
+                    if is_blank(c) {
+                        self.pos += 1;
+                    } else if is_break(c) {
+                        if !leading_break {
+                            leading_break = true;
+                        } else {
+                            trailing_breaks += 1;
+                        }
+                        self.newline();
+                    } else {
+                        break;
+                    }
+                }
+                if !leading_break
+                    || self.peek().is_none()
+                    || self.peek().is_some_and(is_flow_indicator)
+                    || self.peek() == Some(b'#')
+                    || self.at_document_marker()
+                    || (self.peek() == Some(b':')
+                        && self
+                            .peek_at(1)
+                            .is_none_or(|n| is_blank(n) || is_break(n) || is_flow_indicator(n)))
                 {
+                    (self.pos, self.line, self.line_start) = save;
                     break;
                 }
-                Some(b'#') if self.comment_here() => break,
-                Some(c) => {
-                    self.pos += 1;
-                    if !is_blank(c) {
-                        end = self.pos;
+            }
+            let start = self.pos;
+            let mut end = self.pos;
+            loop {
+                match self.peek() {
+                    None => break,
+                    Some(c) if is_break(c) || is_flow_indicator(c) => break,
+                    Some(b':')
+                        if self
+                            .peek_at(1)
+                            .is_none_or(|n| is_blank(n) || is_break(n) || is_flow_indicator(n)) =>
+                    {
+                        break;
+                    }
+                    Some(b'#') if self.comment_here() => break,
+                    Some(c) => {
+                        self.pos += 1;
+                        if !is_blank(c) {
+                            end = self.pos;
+                        }
                     }
                 }
             }
+            if end == start {
+                if !first {
+                    (self.pos, self.line, self.line_start) = save;
+                }
+                break;
+            }
+            if !first {
+                if trailing_breaks == 0 {
+                    out.push(' ');
+                } else {
+                    out.extend(core::iter::repeat_n('\n', trailing_breaks));
+                }
+            }
+            out.push_str(&self.slice(start, end)?);
+            first = false;
+            if !self.peek().is_some_and(is_break) {
+                break;
+            }
         }
-        self.slice(start, end)
+        Ok(out)
     }
 }
 
@@ -1046,7 +1457,6 @@ mod tests {
     fn unsafe_constructs_fail_closed() {
         let l = YamlLimits::default();
         for bad in [
-            "a: &x 1\nb: *x\n",
             "a: !!str 1\n",
             "a: 1\n---\nb: 2\n",
             "? a\n: b\n",
@@ -1064,6 +1474,79 @@ mod tests {
             ..YamlLimits::default()
         };
         assert!(parse(b"a: 12345", &small).is_err());
+    }
+
+    #[test]
+    fn block_scalar_preserves_whitespace_beyond_indent() {
+        // `go-yaml` v2 `scannerc.go:2270`: spaces beyond the detected content
+        // indentation are preserved as scalar content, not dropped as blank lines.
+        assert_eq!(
+            json("script: |-\n    A\n      \n    B\n"),
+            r#"{"script":"A\n  \nB"}"#
+        );
+        assert_eq!(
+            json("script: >-\n    A\n      \n    B\n"),
+            r#"{"script":"A\n  \nB"}"#
+        );
+        // Blank line with fewer spaces than content indent stays empty.
+        assert_eq!(
+            json("script: |-\n    A\n  \n    B\n"),
+            r#"{"script":"A\n\nB"}"#
+        );
+        // Explicit indentation indicator preserves extra spaces too.
+        assert_eq!(
+            json("script: |2-\n  A\n    \n  B\n"),
+            r#"{"script":"A\n  \nB"}"#
+        );
+    }
+
+    #[test]
+    fn anchors_and_aliases_work_and_bound_expansion() {
+        // Flow anchors & aliases (Astra R2 repro).
+        assert_eq!(
+            json("{first: &value hello, second: *value}"),
+            r#"{"first":"hello","second":"hello"}"#
+        );
+        // Block scalar, mapping, and sequence anchors & aliases.
+        assert_eq!(
+            json(
+                "defaults: &def\n  replicas: 2\n  labels:\n    app: web\ncopy: *def\nlist: &l\n- a\n- b\nlist2: *l\n"
+            ),
+            r#"{"copy":{"labels":{"app":"web"},"replicas":2},"defaults":{"labels":{"app":"web"},"replicas":2},"list":["a","b"],"list2":["a","b"]}"#
+        );
+        // Unknown anchor fails closed.
+        let l = YamlLimits::default();
+        assert!(parse(b"a: *missing\n", &l).is_err());
+        // Self-referential anchor fails closed.
+        assert!(parse(b"a: &self\n  b: *self\n", &l).is_err());
+        // Billion-laughs alias bomb trips `allowedAliasRatio` well before max_nodes.
+        let bomb = concat!(
+            "a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\n",
+            "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n",
+            "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n",
+            "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n",
+        );
+        let err = parse(bomb.as_bytes(), &l).unwrap_err();
+        assert!(err.contains("excessive aliasing"), "{err}");
+    }
+
+    #[test]
+    fn multiline_plain_and_quoted_scalars_fold_like_go_yaml() {
+        assert_eq!(
+            json("a: hello\n  world\n\n  again\nb: 1\n"),
+            r#"{"a":"hello world\nagain","b":1}"#
+        );
+        assert_eq!(
+            json("{a: hello\n  world, b: 'one\n  two', c: \"three\n  four\"}"),
+            r#"{"a":"hello world","b":"one two","c":"three four"}"#
+        );
+        // Escaped newline and escaped leading space in double-quoted scalars.
+        assert_eq!(
+            json("a: \"hello\\\n  world\"\nb: \"foo\n  \\ bar\"\n"),
+            r#"{"a":"helloworld","b":"foo  bar"}"#
+        );
+        // Indented `key: val` after a plain scalar is still rejected.
+        assert!(parse(b"a: hello\n  b: world\n", &YamlLimits::default()).is_err());
     }
 
     #[test]

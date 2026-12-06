@@ -94,12 +94,21 @@ fn write_ssa_json(v: &SsaValue, out: &mut Vec<u8>) {
             out.extend_from_slice(i.to_string().as_bytes());
         }
         SsaValue::Float(f) => {
-            if f.is_finite() {
-                if let Ok(s) = serde_json::to_string(f) {
-                    out.extend_from_slice(s.as_bytes());
+            if !f.is_finite() {
+                out.extend_from_slice(b"null");
+            } else if f.fract() == 0.0 && f.abs() < 1e21 {
+                // Go `encoding/json` (`floatEncoder`, used by
+                // `sigs.k8s.io/yaml@v1.6.0/yaml.go:174`) emits integral finite
+                // floats without a trailing `.0` (`2.0` -> `2`), so integer
+                // fields like Scale `spec.replicas: 2.0` decode cleanly.
+                if *f == 0.0 {
+                    out.extend_from_slice(if f.is_sign_negative() { b"-0" } else { b"0" });
                 } else {
-                    out.extend_from_slice(b"null");
+                    let s = format!("{f:.0}");
+                    out.extend_from_slice(s.as_bytes());
                 }
+            } else if let Ok(s) = serde_json::to_string(f) {
+                out.extend_from_slice(s.as_bytes());
             } else {
                 out.extend_from_slice(b"null");
             }

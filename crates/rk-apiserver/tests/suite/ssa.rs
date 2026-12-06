@@ -312,9 +312,9 @@ fn options_and_body_validation() {
             .unwrap()
             .starts_with("CreateOptions.meta.k8s.io")
     );
-    // Anchors / aliases / tags fail closed.
+    // Unknown aliases and explicit tags fail closed.
     for bad in [
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata: &d\n  a: b\nbinaryData: *d\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata:\n  a: *missing\n",
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !!str cm\n",
     ] {
         let r = apply(&api, &format!("{CMS}/cm?fieldManager=m"), bad);
@@ -658,4 +658,31 @@ fn deployment_status_revision_keeps_generation_and_names_manager() {
         ),
         "unexpected conflict message: {msg}"
     );
+}
+
+/// A2-P2-HTTP R4 (P1 rules 1, 3): `application/apply-patch+yaml` preserves
+/// block-scalar content whitespace beyond the detected indentation
+/// (`go-yaml` v2 `scannerc.go:2270`).
+#[test]
+fn r4_ssa_yaml_block_scalar_preserves_whitespace_beyond_indent() {
+    let api = ApiPipeline::new(MvccCacher::new());
+    let patch = concat!(
+        "apiVersion: v1\n",
+        "kind: ConfigMap\n",
+        "metadata:\n",
+        "  name: ssa-ws\n",
+        "data:\n",
+        "  script: |-\n",
+        "    A\n",
+        "      \n",
+        "    B\n",
+        "  folded: >-\n",
+        "    A\n",
+        "      \n",
+        "    B\n",
+    );
+    let r = apply(&api, &format!("{CMS}/ssa-ws?fieldManager=ssa-test"), patch);
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["data"]["script"], "A\n  \nB", "{}", r.body);
+    assert_eq!(r.body["data"]["folded"], "A\n  \nB", "{}", r.body);
 }

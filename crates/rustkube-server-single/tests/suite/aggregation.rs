@@ -932,3 +932,108 @@ fn base64_matches_rfc4648_vectors() {
         assert_eq!(base64(raw.as_bytes()), enc);
     }
 }
+
+/// R4 shipped-server proof for aggregation encoded-prefix `503` and escaped
+/// `%3F` (`?`) name authz:
+/// - `GET /apis/wardle.example.com/v1alpha1%2Fflunders` routes to the
+///   registered unavailable `APIService` and returns `503` (`service
+///   unavailable`) rather than falling through to a local `404`.
+/// - Impersonating a user whose RBAC `Role` allows ONLY `resourceNames: ["foo"]`
+///   receives `403` for `.../flunders/foo%3Fbar` (full name `"foo?bar"` is
+///   authorized, never truncated at `?`) and `503` for `.../flunders/foo`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_shipped_aggregation_encoded_prefix_503_and_escaped_question_authz() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let ca = kc.ca_cert_pem.clone();
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    let (code, out) = raw_https_post_json(
+        addr,
+        "/apis/apiregistration.k8s.io/v1/apiservices",
+        &ca,
+        Some(admin),
+        r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1alpha1.wardle.example.com"},"spec":{"group":"wardle.example.com","version":"v1alpha1","service":{"namespace":"default","name":"missing-svc","port":443},"groupPriorityMinimum":1000,"versionPriority":15}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create APIService: {out}");
+
+    let (code, out) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+        &ca,
+        Some(admin),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"only-foo","namespace":"default"},"rules":[{"apiGroups":["wardle.example.com"],"resources":["flunders"],"resourceNames":["foo"],"verbs":["get"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create Role: {out}");
+
+    let (code, out) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+        &ca,
+        Some(admin),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"only-foo","namespace":"default"},"subjects":[{"kind":"User","name":"alice","apiGroup":"rbac.authorization.k8s.io"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"only-foo"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create RoleBinding: {out}");
+
+    // 1. Encoded-prefix `/apis/<g>/<v>%2F<resource>` returns 503 (not 404).
+    let (code, _, body) = raw_https_exchange(
+        addr,
+        "GET",
+        "/apis/wardle.example.com/v1alpha1%2Fflunders",
+        &ca,
+        Some(admin),
+        &[("accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    let txt = String::from_utf8_lossy(&body);
+    assert_eq!(code, 503, "encoded prefix must hit proxy 503: {txt}");
+    assert!(txt.contains("service unavailable"), "{txt}");
+
+    // 2. Escaped `?` (`%3F`) in object name must NOT truncate authorized name
+    // to `"foo"`: `alice` (allowed only `"foo"`) must be denied with 403.
+    let (code, _, body) = raw_https_exchange(
+        addr,
+        "GET",
+        "/apis/wardle.example.com/v1alpha1%2Fnamespaces/default/flunders/foo%3Fbar",
+        &ca,
+        Some(admin),
+        &[
+            ("accept", "application/json"),
+            ("impersonate-user", "alice"),
+        ],
+    )
+    .await
+    .unwrap();
+    let txt = String::from_utf8_lossy(&body);
+    assert_eq!(code, 403, "escaped ? name must authorize full name: {txt}");
+    assert!(txt.contains("foo?bar"), "{txt}");
+
+    // 3. Control: exact `"foo"` IS authorized for `alice` and reaches 503.
+    let (code, _, body) = raw_https_exchange(
+        addr,
+        "GET",
+        "/apis/wardle.example.com/v1alpha1%2Fnamespaces/default/flunders/foo",
+        &ca,
+        Some(admin),
+        &[
+            ("accept", "application/json"),
+            ("impersonate-user", "alice"),
+        ],
+    )
+    .await
+    .unwrap();
+    let txt = String::from_utf8_lossy(&body);
+    assert_eq!(
+        code, 503,
+        "control allowed name must reach proxy 503: {txt}"
+    );
+
+    handle.shutdown().await.unwrap();
+}

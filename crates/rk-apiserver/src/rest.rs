@@ -523,16 +523,47 @@ pub(crate) fn created_status() -> Status {
 
 /// A review body decode with upstream's `transformDecodeError` framing for
 /// the endpoint's kind (`M::GVK`).
+/// Negotiates the request input format and normalizes YAML bodies into JSON
+/// bytes up front so every downstream decoder, `TypeMeta` check, decode-error
+/// formatter, and `managedFields` reset detector runs through the single
+/// existing JSON path (`staging/src/k8s.io/apimachinery/pkg/runtime/serializer/json/json.go:140-147`).
+fn normalize_request_body<'a>(
+    req: &'a RestRequest<'a>,
+    fv: rk_wire::FieldValidation,
+    warnings: &mut Vec<String>,
+) -> ApiResult<(WireFormat, std::borrow::Cow<'a, [u8]>)> {
+    let format =
+        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
+    if format == WireFormat::Yaml && !req.body.is_empty() {
+        let json_bytes = crate::yaml::yaml_to_json(req.body, fv, warnings)?;
+        return Ok((WireFormat::Json, std::borrow::Cow::Owned(json_bytes)));
+    }
+    Ok((format, std::borrow::Cow::Borrowed(req.body)))
+}
+
 pub(crate) fn decode_body_for_review<M: Message>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(M, Vec<String>)> {
-    decode_body(req, q).map_err(|e| match M::GVK {
-        Some(g) => {
-            transform_decode_error_for(g.kind, &format!("{}/{}", g.group, g.version), req, e)
-        }
+    let mut warnings = Vec::new();
+    let (format, body) = normalize_request_body(req, q.field_validation, &mut warnings)?;
+    let opts = DecodeOptions::with_validation(q.field_validation);
+    let m = if req.body.is_empty() {
+        Err(ApiError::bad_request("the request body must not be empty"))
+    } else {
+        rk_wire::decode::<M>(&body, format, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))
+    }
+    .map_err(|e| match M::GVK {
+        Some(g) => transform_decode_error_with_body(
+            g.kind,
+            &format!("{}/{}", g.group, g.version),
+            format,
+            &body,
+            e,
+        ),
         None => e,
-    })
+    })?;
+    Ok((m, warnings))
 }
 
 pub(crate) fn decode_body<M: Message>(
@@ -542,18 +573,11 @@ pub(crate) fn decode_body<M: Message>(
     if req.body.is_empty() {
         return Err(ApiError::bad_request("the request body must not be empty"));
     }
-    let format =
-        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
+    let (format, body) = normalize_request_body(req, q.field_validation, &mut warnings)?;
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let m = if format == WireFormat::Yaml {
-        let json_bytes = crate::yaml::yaml_to_json(req.body, q.field_validation, &mut warnings)?;
-        rk_wire::decode::<M>(&json_bytes, WireFormat::Json, &opts, &mut warnings)
-            .map_err(|e| ApiError::wire(&e))?
-    } else {
-        rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
-            .map_err(|e| ApiError::wire(&e))?
-    };
+    let m = rk_wire::decode::<M>(&body, format, &opts, &mut warnings)
+        .map_err(|e| ApiError::wire(&e))?;
     Ok((m, warnings))
 }
 
@@ -563,11 +587,22 @@ fn decode_object<K: ApiKind>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(K, Vec<String>)> {
-    let (mut obj, w) =
-        decode_body::<K>(req, q).map_err(|e| transform_decode_error(K::DEF, req, e))?;
+    let mut warnings = Vec::new();
+    let (format, body) = normalize_request_body(req, q.field_validation, &mut warnings)?;
+    let opts = DecodeOptions::with_validation(q.field_validation);
+    let mut obj = if req.body.is_empty() {
+        Err(ApiError::bad_request("the request body must not be empty"))
+    } else {
+        rk_wire::decode::<K>(&body, format, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))
+    }
+    .map_err(|e| {
+        transform_decode_error_with_body(K::DEF.kind, K::DEF.api_version(), format, &body, e)
+    })?;
     obj.apply_defaults();
-    mark_managed_fields_reset(&mut obj, req.body);
-    Ok((obj, w))
+    // Inspect the normalized JSON bytes (not raw YAML) so YAML PUT with
+    // `metadata.managedFields: []` clears ownership (`fieldmanager.go:96`).
+    mark_managed_fields_reset(&mut obj, &body);
+    Ok((obj, warnings))
 }
 
 /// An explicit `metadata.managedFields: []` in a JSON body resets field
@@ -1051,35 +1086,26 @@ pub(crate) fn unrecognized_object(target_kind: &str, err: &str, body: &[u8]) -> 
 /// (<summary>)` (`summarizeData`).
 #[cold]
 #[inline(never)]
-fn transform_decode_error(def: &ResourceDef, req: &RestRequest<'_>, e: ApiError) -> ApiError {
-    transform_decode_error_for(def.kind, def.api_version(), req, e)
-}
-
-/// [`transform_decode_error`] for an endpoint of `target_kind` served as
-/// `target_av`.
-#[cold]
-#[inline(never)]
-pub(crate) fn transform_decode_error_for(
+fn transform_decode_error_with_body(
     target_kind: &str,
     target_av: &str,
-    req: &RestRequest<'_>,
+    format: WireFormat,
+    body: &[u8],
     e: ApiError,
 ) -> ApiError {
     if e.code() != 400 {
         return e;
     }
-    let json = req.body.is_empty()
-        || rk_wire::negotiate_input(req.content_type, SERVED).is_ok_and(|f| f == WireFormat::Json);
-    if !json {
+    if !(body.is_empty() || format == WireFormat::Json) {
         return e;
     }
-    let (api_version, kind) = match peek_type_meta(req.body) {
+    let (api_version, kind) = match peek_type_meta(body) {
         Ok(tm) => tm,
         Err(inner) => {
             return unrecognized_object(
                 target_kind,
                 &format!("couldn't get version/kind; json parse error: {inner}"),
-                req.body,
+                body,
             );
         }
     };
@@ -1348,10 +1374,93 @@ pub(crate) fn request_dry_run(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> 
 #[cold]
 #[inline(never)]
 fn body_dry_run(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> bool {
-    match decode_body::<DeleteOptions>(req, q) {
-        Ok((o, _)) => !o.dry_run.is_empty(),
+    match decode_delete_options_body(req, q) {
+        Ok(o) => !o.dry_run.is_empty(),
         Err(_) => true,
     }
+}
+
+/// Decodes a non-empty `DeleteOptions` request body (converting YAML to JSON
+/// first, then validating `apiVersion`/`kind` identically across JSON, YAML
+/// and Protobuf, mirroring upstream `handlers/delete.go:103-114`).
+fn decode_delete_options_body(
+    req: &RestRequest<'_>,
+    q: &QueryOptions<'_>,
+) -> ApiResult<DeleteOptions> {
+    let (o, _) = decode_body::<DeleteOptions>(req, q)?;
+    check_delete_options_type_meta(&o.type_meta)?;
+    Ok(o)
+}
+
+/// Validates `DeleteOptions` `TypeMeta` against upstream
+/// `metainternalversionscheme.Scheme` (`handlers/delete.go:103-114`,
+/// `apis/meta/internalversion/register.go:52-77`): `DeleteOptions` is
+/// unversioned (any valid `group/version` or empty is accepted when `kind` is
+/// empty or `"DeleteOptions"`), while any other `kind` or malformed
+/// `apiVersion` is rejected with `400 BadRequest` before storage deletion.
+fn check_delete_options_type_meta(tm: &TypeMeta) -> ApiResult<()> {
+    let av = tm.api_version.as_str();
+    if !av.is_empty() {
+        let mut parts = av.split('/');
+        let first = parts.next().unwrap_or("");
+        if let Some(second) = parts.next() {
+            if parts.next().is_some() {
+                return Err(delete_options_bad_gv(av));
+            }
+            if second.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "Object 'apiVersion' is missing a version in {av:?}"
+                )));
+            }
+            let _ = first;
+        }
+    }
+    let kind = tm.kind.as_str();
+    if kind.is_empty() || kind == "DeleteOptions" {
+        return Ok(());
+    }
+    Err(delete_options_wrong_kind(av, kind))
+}
+
+#[cold]
+#[inline(never)]
+fn delete_options_bad_gv(av: &str) -> ApiError {
+    ApiError::bad_request(format!("unexpected GroupVersion string: {av}"))
+}
+
+#[cold]
+#[inline(never)]
+fn delete_options_wrong_kind(api_version: &str, kind: &str) -> ApiError {
+    // Other types registered in `meta/internalversion` decode into a non-
+    // `DeleteOptions` struct (`delete.go:110-114`); everything else fails
+    // scheme lookup (`delete.go:104-108`).
+    if matches!(
+        kind,
+        "ListOptions"
+            | "GetOptions"
+            | "CreateOptions"
+            | "UpdateOptions"
+            | "PatchOptions"
+            | "Table"
+            | "TableOptions"
+            | "PartialObjectMetadata"
+            | "PartialObjectMetadataList"
+            | "Status"
+            | "APIVersions"
+            | "APIGroupList"
+            | "APIGroup"
+            | "APIResourceList"
+    ) {
+        return ApiError::bad_request("decoded object cannot be converted to DeleteOptions");
+    }
+    let av = if api_version.is_empty() {
+        "v1"
+    } else {
+        api_version
+    };
+    ApiError::bad_request(format!(
+        "no kind {kind:?} is registered for version {av:?} in scheme \"k8s.io/apimachinery/pkg/apis/meta/internalversion/scheme/register.go:27\""
+    ))
 }
 
 /// Merges query parameters into body `DeleteOptions` and validates them.
@@ -1362,7 +1471,7 @@ pub(crate) fn delete_options(
     let mut o = if req.body.is_empty() {
         DeleteOptions::default()
     } else {
-        decode_body::<DeleteOptions>(req, q)?.0
+        decode_delete_options_body(req, q)?
     };
     if let Some(g) = q.grace_period_seconds() {
         o.grace_period_seconds = Some(g);
@@ -1979,9 +2088,11 @@ where
     }
 
     /// Serves one request.
-    pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
+    pub fn handle<'a>(
+        &'a self,
+        req: &'a RestRequest<'a>,
+    ) -> impl core::future::Future<Output = RestReply> + Send + 'a {
         self.handle_with_method_inner(req.method.as_str(), req, false)
-            .await
     }
 
     /// Serves one request while preserving the original raw HTTP method token
@@ -2012,9 +2123,39 @@ where
         let pretty = rk_wire::url::pretty_print(raw_query, req.user_agent);
         let res = match rk_wire::parse_request_allow_dots(req.method, req.target, &mut scratch) {
             Ok(mut info) => {
+                type BoxFut<'a, T> =
+                    core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'a>>;
                 info.query.set_pretty(pretty);
-                self.dispatch_routed(&info, raw_method, req, pre_authorized)
-                    .await
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed, type-erased)
+                    // reload only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` request only loads
+                    // (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = request_dry_run(&info, req);
+                        let fut: BoxFut<'_, ()> = Box::pin(self.ensure_crds_loaded_slow(dry_run));
+                        fut.await;
+                    }
+                }
+                let r = if self.hooks.active() {
+                    let fut: BoxFut<'_, (ApiResult<RestReply>, Vec<String>)> =
+                        Box::pin(crate::webhook::collect_warnings(self.dispatch(
+                            &info,
+                            raw_method,
+                            req,
+                            pre_authorized,
+                        )));
+                    let (r, warnings) = fut.await;
+                    with_warnings(r, warnings)
+                } else {
+                    self.dispatch(&info, raw_method, req, pre_authorized).await
+                };
+                match r {
+                    Err(e) if is_route_not_found(&e) && self.outside_go_restful(&info) => {
+                        Ok(page_not_found())
+                    }
+                    r => r,
+                }
             }
             Err(e)
                 if e.kind() == rk_wire::WireErrorKind::UnroutablePath
@@ -2064,42 +2205,6 @@ where
             Box::pin(self.aggregation_load()).await?;
         }
         Ok(self.catalog.snapshot())
-    }
-
-    /// Serves one routed request; an unmatched route outside the go-restful
-    /// web services is Go's plain-text `404 page not found`.
-    async fn dispatch_routed(
-        &self,
-        info: &RequestInfo<'_>,
-        raw_method: &str,
-        req: &RestRequest<'_>,
-        pre_authorized: bool,
-    ) -> ApiResult<RestReply> {
-        if let Some(st) = &self.crds {
-            // Two atomic loads on the hot path; the (boxed) reload
-            // only runs until the first load succeeded or after a
-            // failed reconcile — and a `dryRun` request only loads
-            // (it never runs the writing controllers).
-            if st.needs_reconcile() {
-                let dry_run = request_dry_run(info, req);
-                Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-            }
-        }
-        let r = if self.hooks.active() {
-            let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                self.dispatch(info, raw_method, req, pre_authorized),
-            ))
-            .await;
-            with_warnings(r, warnings)
-        } else {
-            self.dispatch(info, raw_method, req, pre_authorized).await
-        };
-        match r {
-            Err(e) if is_route_not_found(&e) && self.outside_go_restful(info) => {
-                Ok(page_not_found())
-            }
-            r => r,
-        }
     }
 
     async fn dispatch(
@@ -3337,8 +3442,11 @@ fn builtin_method_allowed(def: &ResourceDef, verb: Verb, info: &RequestInfo<'_>)
         (Verb::DeleteCollection, "") => has_ns,
         (Verb::Create, "") => !has_name && has_ns,
         (Verb::Create, "token") => def.id == ResourceId::ServiceAccounts && has_name,
-        (Verb::Get | Verb::Patch, "" | "status" | "approval" | "scale")
-        | (Verb::Update, "" | "status" | "finalize" | "approval" | "scale")
+        (Verb::Get | Verb::Patch, "" | "status" | "approval" | "scale" | "ephemeralcontainers")
+        | (
+            Verb::Update,
+            "" | "status" | "finalize" | "approval" | "scale" | "ephemeralcontainers",
+        )
         | (Verb::Create, "binding" | "eviction")
         | (Verb::Delete, "") => has_name,
         _ => false,

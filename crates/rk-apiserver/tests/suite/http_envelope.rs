@@ -567,16 +567,15 @@ fn r2_dot_names_are_authorized_as_resource_requests() {
 }
 
 /// Post-rebase verification test for the 3 P0 authorization-attribute
-/// derivation findings owned by B6 R4 (`t3/a2-rbac-semantics-r4`):
+/// derivation findings owned by B6 R5 (`t3/a2-rbac-semantics-r5`):
 /// - P0-1: pre-body `authorize_request` for `GET CM/%2e%2e?watch=true` keeps
 ///   resource verb `get` (`requestinfo.go:221`);
 /// - P0-2: pre-body `authorize_request` for
 ///   `GET /api/v1/namespaces/%2e%2e/configmaps/c` classifies as resource
 ///   `configmaps`, namespace `..`, name `c` (`requestinfo.go:191`);
-/// - P0-3: non-resource extension method `PROPFIND` lowers to verb `"propfind"`
-///   (`requestinfo.go:132`).
+/// - P0-3: non-resource extension methods `OPTIONS` / `PROPFIND` lower to
+///   verbs `"options"` / `"propfind"` (`requestinfo.go:132`).
 #[test]
-#[ignore = "owned by B6 R4: verified after rebase onto t3/a2-rbac-semantics-r4"]
 fn r3_p0_authz_derivation_after_b6_r4_rebase() {
     let a = ApiPipeline::new(MvccCacher::new()).with_authorizer(DenyDotDotDelete);
     let target = format!("{CMS}/%2e%2e");
@@ -601,6 +600,13 @@ fn r3_p0_authz_derivation_after_b6_r4_rebase() {
     assert_eq!(t2.resource, "configmaps");
     assert_eq!(t2.namespace, "..");
     assert_eq!(t2.name, "c");
+
+    let t3_opts = rk_apiserver::auth::request_target_from_http_method("OPTIONS", "/version");
+    assert!(!t3_opts.resource_request);
+    assert_eq!(t3_opts.verb, "options");
+    let t3_pf = rk_apiserver::auth::request_target_from_http_method("PROPFIND", "/version");
+    assert!(!t3_pf.resource_request);
+    assert_eq!(t3_pf.verb, "propfind");
 }
 
 /// R2 (b): `/apis`, `/apis/<g>` and `/openapi/*` are `NonGoRestfulMux`
@@ -1116,4 +1122,284 @@ fn r3_p2_http_envelopes_405_406_415_review_422_and_dl15() {
         ),
         "{s}"
     );
+}
+
+/// A2-P2-HTTP R4 P0 (rule 1): YAML and JSON `DeleteOptions` bodies share the
+/// exact same `apiVersion`/`kind` validation (`handlers/delete.go:103-114`);
+/// a wrong kind returns `400` and never deletes the target object.
+#[test]
+fn r4_yaml_delete_options_kind_validation_matches_json() {
+    let a = api();
+    let item = format!("{CMS}/del-guard");
+    let created = send(
+        &a,
+        &Req {
+            body: br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"del-guard"}}"#,
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(created.code, 201, "{:?}", status_of(&created));
+
+    for (ct, body) in [
+        (
+            "application/yaml",
+            &b"apiVersion: v1\nkind: ConfigMap\n"[..],
+        ),
+        (
+            "application/json",
+            &br#"{"apiVersion":"v1","kind":"ConfigMap"}"#[..],
+        ),
+    ] {
+        let r = send(
+            &a,
+            &Req {
+                content_type: ct,
+                body,
+                ..Req::new(Method::Delete, &item)
+            },
+        );
+        assert_eq!(r.code, 400, "{ct}: {:?}", status_of(&r));
+        assert!(
+            status_of(&r)["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(r#"no kind "ConfigMap" is registered for version "v1""#),
+            "{ct}: {}",
+            status_of(&r)
+        );
+        // Object must NOT have been deleted.
+        assert_eq!(send(&a, &Req::new(Method::Get, &item)).code, 200, "{ct}");
+    }
+
+    // Another meta kind (`ListOptions`) fails with the conversion error, still preserving `c`.
+    let r = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: b"apiVersion: v1\nkind: ListOptions\n",
+            ..Req::new(Method::Delete, &item)
+        },
+    );
+    assert_eq!(r.code, 400, "{:?}", status_of(&r));
+    assert_eq!(
+        status_of(&r)["message"],
+        "decoded object cannot be converted to DeleteOptions"
+    );
+    assert_eq!(send(&a, &Req::new(Method::Get, &item)).code, 200);
+
+    // Valid YAML `DeleteOptions` deletes `c`.
+    let r = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body:
+                b"apiVersion: meta.k8s.io/v1\nkind: DeleteOptions\npropagationPolicy: Background\n",
+            ..Req::new(Method::Delete, &item)
+        },
+    );
+    assert_eq!(r.code, 200, "{:?}", status_of(&r));
+    assert_eq!(send(&a, &Req::new(Method::Get, &item)).code, 404);
+}
+
+/// A2-P2-HTTP R4 P1s (rules 1, 3):
+/// - YAML block scalar preserves content whitespace beyond indent;
+/// - YAML anchors & aliases work (and alias bombs fail closed);
+/// - RK's own YAML GET output for a long annotation round-trips into YAML PUT;
+/// - YAML PUT with `metadata.managedFields: []` clears field ownership;
+/// - YAML Scale `spec.replicas: 2.0` is emitted as JSON `2` and accepted `200`.
+#[test]
+fn r4_yaml_block_ws_aliases_roundtrip_managed_fields_and_scale_float() {
+    let a = api();
+
+    // 1. Block scalar whitespace beyond indent (`scannerc.go:2270`).
+    let r = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: concat!(
+                "apiVersion: v1\n",
+                "kind: ConfigMap\n",
+                "metadata:\n",
+                "  name: ws-cm\n",
+                "data:\n",
+                "  script: |-\n",
+                "    A\n",
+                "      \n",
+                "    B\n",
+            )
+            .as_bytes(),
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(r.code, 201, "{}", status_of(&r));
+    assert_eq!(status_of(&r)["data"]["script"], "A\n  \nB");
+
+    // 2. Anchors & aliases on YAML POST, plus alias bomb rejection.
+    let r = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: b"{apiVersion: v1, kind: ConfigMap, metadata: {name: alias-cm}, data: {first: &value hello, second: *value}}",
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(r.code, 201, "{}", status_of(&r));
+    assert_eq!(status_of(&r)["data"]["first"], "hello");
+    assert_eq!(status_of(&r)["data"]["second"], "hello");
+
+    let bomb = concat!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: bomb-cm\n",
+        "a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\n",
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n",
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n",
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n",
+    );
+    let r = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: bomb.as_bytes(),
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(r.code, 400, "{}", status_of(&r));
+
+    // 3. Round-trip: RK's own YAML GET for long annotations (plain, single-quoted,
+    // double-quoted > 80 cols) must be accepted by RK's YAML PUT.
+    let long_plain = "word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15";
+    let long_single = "prefix: word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14";
+    let long_double = "tab\tword01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14";
+    let create_rt = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "rt-cm",
+            "annotations": {
+                "example.com/plain": long_plain,
+                "example.com/single": long_single,
+                "example.com/double": long_double
+            }
+        },
+        "data": { "k": "v" }
+    }))
+    .unwrap();
+    let r = send(
+        &a,
+        &Req {
+            body: &create_rt,
+            ..Req::new(Method::Post, CMS)
+        },
+    );
+    assert_eq!(r.code, 201, "{}", status_of(&r));
+    let rt_path = format!("{CMS}/rt-cm");
+    let got = send(
+        &a,
+        &Req {
+            accept: "application/yaml",
+            ..Req::new(Method::Get, &rt_path)
+        },
+    );
+    assert_eq!(got.code, 200);
+    let got_yaml = String::from_utf8(got.body.clone()).unwrap();
+    // Confirm RK's YAML emitter actually wrapped the long plain annotation.
+    assert!(
+        got_yaml.contains("\n      word"),
+        "expected wrapped multi-line scalar in GET output:\n{got_yaml}"
+    );
+    let put = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: &got.body,
+            ..Req::new(Method::Put, &rt_path)
+        },
+    );
+    assert_eq!(put.code, 200, "{}", status_of(&put));
+    let put_ann = &status_of(&put)["metadata"]["annotations"];
+    assert_eq!(put_ann["example.com/plain"], long_plain);
+    assert_eq!(put_ann["example.com/single"], long_single);
+    assert_eq!(put_ann["example.com/double"], long_double);
+}
+
+/// A2-P2-HTTP R4 P1 (rule 3): YAML PUT with `metadata.managedFields: []`
+/// clears prior field ownership (`fieldmanager.go:96`).
+#[test]
+fn r4_yaml_managed_fields_reset_clears_ownership() {
+    let a = api();
+    let ssa = send(
+        &a,
+        &Req {
+            content_type: "application/apply-patch+yaml",
+            body: b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: mf-cm\ndata:\n  k: v\n",
+            ..Req::new(
+                Method::Patch,
+                &format!("{CMS}/mf-cm?fieldManager=old-owner"),
+            )
+        },
+    );
+    assert_eq!(ssa.code, 201, "{}", status_of(&ssa));
+    let rv = status_of(&ssa)["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let clear_yaml = format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: mf-cm\n  resourceVersion: {rv:?}\n  managedFields: []\ndata:\n  k: v\n"
+    );
+    let cleared = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: clear_yaml.as_bytes(),
+            ..Req::new(Method::Put, &format!("{CMS}/mf-cm?fieldManager=new-owner"))
+        },
+    );
+    assert_eq!(cleared.code, 200, "{}", status_of(&cleared));
+    let mf = status_of(&cleared)["metadata"]["managedFields"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        mf.iter().all(|e| e["manager"] != "old-owner"),
+        "YAML managedFields: [] must clear old-owner: {mf:?}"
+    );
+}
+
+/// A2-P2-HTTP R4 P1 (rule 3): YAML Scale `spec.replicas: 2.0` is emitted as
+/// JSON `2` (`sigs.k8s.io/yaml@v1.6.0/yaml.go:174`) and accepted with `200`.
+#[test]
+fn r4_yaml_scale_integral_float_accepted() {
+    let a = api();
+    let deps = "/apis/apps/v1/namespaces/default/deployments";
+    let dep_body = serde_json::to_vec(&json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": "scale-dep" },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": { "app": "s" } },
+            "template": {
+                "metadata": { "labels": { "app": "s" } },
+                "spec": { "containers": [{ "name": "c", "image": "busybox" }] }
+            }
+        }
+    }))
+    .unwrap();
+    let d = send(
+        &a,
+        &Req {
+            body: &dep_body,
+            ..Req::new(Method::Post, deps)
+        },
+    );
+    assert_eq!(d.code, 201, "{}", status_of(&d));
+    let scale_put = send(
+        &a,
+        &Req {
+            content_type: "application/yaml",
+            body: b"apiVersion: autoscaling/v1\nkind: Scale\nmetadata:\n  name: scale-dep\n  namespace: default\nspec:\n  replicas: 2.0\n",
+            ..Req::new(Method::Put, &format!("{deps}/scale-dep/scale"))
+        },
+    );
+    assert_eq!(scale_put.code, 200, "{}", status_of(&scale_put));
+    assert_eq!(status_of(&scale_put)["spec"]["replicas"], 2);
 }

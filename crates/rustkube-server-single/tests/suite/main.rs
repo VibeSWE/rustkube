@@ -9294,6 +9294,46 @@ async fn a2_r2_shipped_names_routes_and_accept() {
     assert_eq!(code, 200, "YAML GET CR: {body}");
     assert!(body.contains("kind: Widget\n"), "{body}");
 
+    // R4 shipped-server YAML checks: block scalar whitespace + aliases on POST,
+    // and wrong-kind YAML DELETE returns 400 without deleting the ConfigMap.
+    let (code, resp) = send(
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &[("Content-Type", "application/yaml")],
+        concat!(
+            "apiVersion: v1\n",
+            "kind: ConfigMap\n",
+            "metadata:\n",
+            "  name: r4-shipped\n",
+            "data:\n",
+            "  first: &val hello\n",
+            "  second: *val\n",
+            "  script: |-\n",
+            "    A\n",
+            "      \n",
+            "    B\n",
+        ),
+    )
+    .await;
+    assert_eq!(code, 201, "YAML POST CM: {resp}");
+    assert!(resp.contains(r#""second":"hello""#), "{resp}");
+    assert!(resp.contains(r#""script":"A\n  \nB""#), "{resp}");
+    let (code, resp) = send(
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-shipped",
+        &[("Content-Type", "application/yaml")],
+        "apiVersion: v1\nkind: ConfigMap\n",
+    )
+    .await;
+    assert_eq!(code, 400, "YAML wrong-kind DELETE: {resp}");
+    let (code, _) = req(
+        "GET",
+        "/api/v1/namespaces/default/configmaps/r4-shipped",
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200, "ConfigMap must survive wrong-kind YAML DELETE");
+
     handle.shutdown().await.unwrap();
 }
 
