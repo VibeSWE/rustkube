@@ -11,7 +11,9 @@ use rk_api_core::{Node, NodeSelectorRequirement, NodeSelectorTerm, Pod, Taint, T
 use rk_api_meta::{
     Condition, DeleteOptions, LabelSelector, ObjectMeta, OwnerReference, Preconditions, Time,
 };
-use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{
+    GetOptions, NamespaceScope, PatchBody, PatchOptions, ResourceObject, RkClient,
+};
 use rk_controller_runtime::{ControllerError, WriteSink};
 
 use crate::resource::{ApiKind, Kube};
@@ -318,6 +320,65 @@ where
 /// (swallowed) included — before the error propagates: per-write cleanup
 /// of whatever `on_release` recorded for it, which a later failure of
 /// another child's write never touches.
+/// Encodes a JSON Merge Patch updating `metadata.ownerReferences` (and
+/// `metadata.finalizers` when changed), guarded by `metadata.uid` and
+/// `metadata.resourceVersion` — upstream `PodControllerRefManager`
+/// (`pkg/controller/controller_ref_manager.go`) uses `PATCH` so controllers
+/// such as `daemon-set-controller` (which holds `patch` but NOT `update` on
+/// `pods`, `controller_policy.go:109`) can adopt and release children.
+fn claim_meta_patch(before: &ObjectMeta, after: &ObjectMeta) -> Result<Vec<u8>, ControllerError> {
+    let mut meta = serde_json::Map::new();
+    if !before.uid.is_empty() {
+        meta.insert(
+            "uid".to_owned(),
+            serde_json::Value::String(before.uid.clone()),
+        );
+    }
+    if !before.resource_version.is_empty() {
+        meta.insert(
+            "resourceVersion".to_owned(),
+            serde_json::Value::String(before.resource_version.clone()),
+        );
+    }
+    let refs: Vec<serde_json::Value> = after
+        .owner_references
+        .iter()
+        .map(|r| {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "apiVersion".to_owned(),
+                serde_json::Value::String(r.api_version.clone()),
+            );
+            m.insert("kind".to_owned(), serde_json::Value::String(r.kind.clone()));
+            m.insert("name".to_owned(), serde_json::Value::String(r.name.clone()));
+            m.insert("uid".to_owned(), serde_json::Value::String(r.uid.clone()));
+            if let Some(c) = r.controller {
+                m.insert("controller".to_owned(), serde_json::Value::Bool(c));
+            }
+            if let Some(b) = r.block_owner_deletion {
+                m.insert("blockOwnerDeletion".to_owned(), serde_json::Value::Bool(b));
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    meta.insert("ownerReferences".to_owned(), serde_json::Value::Array(refs));
+    if after.finalizers != before.finalizers {
+        let fins: Vec<serde_json::Value> = after
+            .finalizers
+            .iter()
+            .map(|f| serde_json::Value::String(f.clone()))
+            .collect();
+        meta.insert("finalizers".to_owned(), serde_json::Value::Array(fins));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+    serde_json::to_vec(&serde_json::Value::Object(root))
+        .map_err(|e| ControllerError::reconcile(format!("encode claim patch: {e}")))
+}
+
+/// Like [`claim_children`], with an additional `on_release_failed` callback
+/// notified whenever a release patch fails (so callers can roll back local
+/// expectations before returning the error).
 #[allow(clippy::too_many_arguments)]
 pub async fn claim_children_with<C, S, O, T>(
     ctx: &ControllerContext<C, S>,
@@ -353,12 +414,27 @@ where
                     .owner_references
                     .push(new_controller_ref(owner));
                 on_adopt(&mut updated);
+                let body = claim_meta_patch(child.meta(), updated.meta())?;
+                let scope = if T::NAMESPACED {
+                    NamespaceScope::namespaced(child.meta().namespace.clone())
+                } else {
+                    NamespaceScope::Cluster
+                };
                 match ctx
                     .sink
-                    .update_typed(&ctx.request, &updated, &UpdateOptions::default())
+                    .patch_typed::<Kube<T>>(
+                        &ctx.request,
+                        scope,
+                        &child.meta().name,
+                        PatchBody::merge_patch(body),
+                        &PatchOptions::default(),
+                    )
                     .await
                 {
-                    Ok(fresh) => claimed.push(Arc::new(fresh)),
+                    Ok(raw) => {
+                        let fresh = Kube::<T>::decode(&raw.body).map_err(client_err)?;
+                        claimed.push(Arc::new(fresh));
+                    }
                     Err(e) if is_not_found(&e) => {}
                     Err(e) => return Err(e),
                 }
@@ -370,9 +446,21 @@ where
                     continue;
                 }
                 updated.meta_mut().owner_references.retain(|r| r.uid != uid);
+                let body = claim_meta_patch(child.meta(), updated.meta())?;
+                let scope = if T::NAMESPACED {
+                    NamespaceScope::namespaced(child.meta().namespace.clone())
+                } else {
+                    NamespaceScope::Cluster
+                };
                 match ctx
                     .sink
-                    .update_typed(&ctx.request, &updated, &UpdateOptions::default())
+                    .patch_typed::<Kube<T>>(
+                        &ctx.request,
+                        scope,
+                        &child.meta().name,
+                        PatchBody::merge_patch(body),
+                        &PatchOptions::default(),
+                    )
                     .await
                 {
                     Ok(_) => {}

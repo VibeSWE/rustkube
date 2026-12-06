@@ -48,26 +48,53 @@ const MAX_COLLISION_RETRIES: i32 = 32;
 /// Cached `ControllerRevision`.
 pub type CrObj = Kube<ControllerRevision>;
 
-/// Encodes `template` as the upstream "replace" patch stored in a
-/// revision's `data`.
+/// Maximum prefix length before `-<hash>` in a StatefulSet `ControllerRevision`
+/// name (`pkg/controller/history/controller_history.go:95-101`).
+pub const MAX_REVISION_NAME_PREFIX: usize = 223;
+
+/// Upstream `history.ControllerRevisionName`
+/// (`pkg/controller/history/controller_history.go:95-101`): returns
+/// `<prefix>-<hash>`, truncating `prefix` to [`MAX_REVISION_NAME_PREFIX`]
+/// (223) bytes so the resulting name fits within the 253-byte DNS subdomain
+/// limit.
+#[must_use]
+pub fn controller_revision_name(prefix: &str, hash: &str) -> String {
+    let prefix = if prefix.len() > MAX_REVISION_NAME_PREFIX {
+        let mut end = MAX_REVISION_NAME_PREFIX;
+        while end > 0 && !prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        prefix.get(..end).unwrap_or(prefix)
+    } else {
+        prefix
+    };
+    format!("{prefix}-{hash}")
+}
+
+/// Encodes `template` as the upstream strategic-merge "replace" patch stored
+/// in a revision's `data` (`pkg/controller/statefulset/stateful_set_utils.go:552-571`,
+/// `pkg/controller/daemon/update.go:505-526`): marshals through sorted-key JSON
+/// maps (Go `json.Unmarshal` into `map[string]interface{}` followed by
+/// `json.Marshal`) so every nested object's keys are sorted lexicographically.
 #[must_use]
 pub fn revision_patch(template: &PodTemplateSpec) -> Vec<u8> {
     let mut tmpl = Vec::new();
     if rk_wire::encode_json(template, &mut tmpl).is_err() {
         tmpl.clear();
     }
-    let body = tmpl
-        .strip_prefix(b"{")
-        .and_then(|rest| rest.strip_suffix(b"}"))
-        .unwrap_or_default();
-    let mut out = Vec::with_capacity(body.len() + 48);
-    out.extend_from_slice(b"{\"spec\":{\"template\":{\"$patch\":\"replace\"");
-    if !body.is_empty() {
-        out.push(b',');
-        out.extend_from_slice(body);
-    }
-    out.extend_from_slice(b"}}}");
-    out
+    let mut tmpl_map = match serde_json::from_slice::<serde_json::Value>(&tmpl) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    tmpl_map.insert(
+        "$patch".to_owned(),
+        serde_json::Value::String("replace".to_owned()),
+    );
+    let mut spec_map = serde_json::Map::new();
+    spec_map.insert("template".to_owned(), serde_json::Value::Object(tmpl_map));
+    let mut root = serde_json::Map::new();
+    root.insert("spec".to_owned(), serde_json::Value::Object(spec_map));
+    serde_json::to_vec(&serde_json::Value::Object(root)).unwrap_or_default()
 }
 
 /// Decodes the pod template stored in a revision (`None` if undecodable).
@@ -267,7 +294,10 @@ where
     for _ in 0..MAX_COLLISION_RETRIES {
         let hash = naming.hash(template, &data, collision_count);
         let mut cr = ControllerRevision::default();
-        cr.metadata.name = format!("{}-{hash}", meta.name);
+        cr.metadata.name = match naming {
+            RevisionNaming::StatefulSet => controller_revision_name(&meta.name, &hash),
+            RevisionNaming::DaemonSet => format!("{}-{hash}", meta.name),
+        };
         cr.metadata.namespace.clone_from(&meta.namespace);
         cr.metadata.labels = Some(with_labels(
             template.metadata.labels.as_ref(),
@@ -276,6 +306,10 @@ where
                 (CONTROLLER_HASH_LABEL, &hash),
             ],
         ));
+        // Upstream copies parent annotations onto ControllerRevisions
+        // (`pkg/controller/statefulset/stateful_set_utils.go:591-596`,
+        // `pkg/controller/daemon/update.go:540`).
+        cr.metadata.annotations.clone_from(&meta.annotations);
         cr.metadata.owner_references = vec![new_controller_ref(owner)];
         cr.data = RawExtension::new(data.clone());
         cr.revision = revision;
@@ -422,5 +456,64 @@ mod tests {
             ..ControllerRevision::default()
         };
         assert!(!equal_data(&junk, &ours));
+    }
+
+    /// Astra R1 P1-2: StatefulSet revision patch sorts every nested JSON
+    /// object's keys (`stateful_set_utils.go:569`) and produces the exact
+    /// upstream v1.37.3 hash (`sts-785d5d46df` on the defaulted CD2 template),
+    /// while truncating prefixes > 223 bytes (`controller_history.go:95`).
+    #[test]
+    fn p1_2_statefulset_revision_hash_and_prefix_limit_match_upstream() {
+        use rk_api_core::{Container, PodSecurityContext, PodSpec};
+        let mut tmpl = PodTemplateSpec::default();
+        tmpl.metadata.labels = Some([("app".to_owned(), "sts".to_owned())].into());
+        tmpl.spec = PodSpec {
+            containers: Some(vec![Container {
+                name: "c".to_owned(),
+                image: "busybox:1.36".to_owned(),
+                image_pull_policy: "IfNotPresent".to_owned(),
+                termination_message_path: "/dev/termination-log".to_owned(),
+                termination_message_policy: "File".to_owned(),
+                ..Container::default()
+            }]),
+            dns_policy: "ClusterFirst".to_owned(),
+            node_selector: Some([("nope".to_owned(), "nope".to_owned())].into()),
+            restart_policy: "Always".to_owned(),
+            scheduler_name: "default-scheduler".to_owned(),
+            security_context: Some(Box::new(PodSecurityContext::default())),
+            termination_grace_period_seconds: Some(30),
+            ..PodSpec::default()
+        };
+        let patch = revision_patch(&tmpl);
+        // Keys inside container must be sorted lexicographically (`image` < `imagePullPolicy` < `name` < `resources`).
+        let s = core::str::from_utf8(&patch).unwrap();
+        let idx_image = s.find("\"image\":").unwrap();
+        let idx_name = s.find("\"name\":").unwrap();
+        assert!(idx_image < idx_name, "container keys must be sorted: {s}");
+        // Known-answer upstream v1.37.3 StatefulSet revision hash (CD2 repro).
+        assert_eq!(revision_hash(&patch, 0), "785d5d46df");
+        assert_eq!(
+            RevisionNaming::StatefulSet.hash(&tmpl, &patch, Some(0)),
+            "785d5d46df"
+        );
+
+        // 223-byte prefix limit (`controller_history.go:95`).
+        let exact = "a".repeat(223);
+        assert_eq!(
+            controller_revision_name(&exact, "785d5d46df"),
+            format!("{exact}-785d5d46df")
+        );
+        let long = "b".repeat(240);
+        let name = controller_revision_name(&long, "785d5d46df");
+        assert_eq!(name, format!("{}-785d5d46df", "b".repeat(223)));
+        assert!(name.len() <= 253);
+
+        // DaemonSet revision hash matches upstream Go DeepHashObject/fnv32a (`controller_utils.go:1395`).
+        let ds_hash = RevisionNaming::DaemonSet.hash(&tmpl, &patch, None);
+        assert_eq!(ds_hash, crate::template_hash::compute_hash(&tmpl, None));
+        assert_ne!(
+            ds_hash,
+            RevisionNaming::DaemonSet.hash(&tmpl, &patch, Some(0))
+        );
     }
 }

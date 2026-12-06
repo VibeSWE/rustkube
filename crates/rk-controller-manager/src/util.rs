@@ -19,19 +19,30 @@ use crate::resource::{ApiKind, Kube};
 /// Default bounded capacity of the asynchronous Event recorder channel.
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
+/// Queued `core/v1` [`Event`] together with an optional per-controller
+/// [`RequestContext`] so each controller's events are created under its own
+/// identity.
+#[derive(Clone, Debug)]
+pub struct RecordedEvent {
+    /// Emitting controller identity (`None` falls back to the manager default).
+    pub request: Option<RequestContext>,
+    /// Event object to persist.
+    pub event: Kube<Event>,
+}
+
 /// Bounded non-blocking handle used by controllers to enqueue `core/v1`
 /// [`Event`] objects for asynchronous persistence by a background recorder
 /// task. When the queue is full (or closed), events are dropped best-effort so
 /// reconciliation never stalls on slow or hanging Event writes.
 #[derive(Clone, Debug)]
 pub struct EventRecorder {
-    tx: mpsc::Sender<Kube<Event>>,
+    tx: mpsc::Sender<RecordedEvent>,
 }
 
 impl EventRecorder {
     /// Creates a bounded [`EventRecorder`] and its draining receiver.
     #[must_use]
-    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<Kube<Event>>) {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<RecordedEvent>) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         (Self { tx }, rx)
     }
@@ -39,7 +50,22 @@ impl EventRecorder {
     /// Enqueues `event` without awaiting. Returns `true` if queued, or `false`
     /// if dropped because the bounded channel was full or closed.
     pub fn try_record(&self, event: Event) -> bool {
-        self.tx.try_send(Kube::new(event)).is_ok()
+        self.tx
+            .try_send(RecordedEvent {
+                request: None,
+                event: Kube::new(event),
+            })
+            .is_ok()
+    }
+
+    /// Enqueues `event` under an explicit emitting controller [`RequestContext`].
+    pub fn try_record_with(&self, request: RequestContext, event: Event) -> bool {
+        self.tx
+            .try_send(RecordedEvent {
+                request: Some(request),
+                event: Kube::new(event),
+            })
+            .is_ok()
     }
 }
 
@@ -80,6 +106,14 @@ impl<C, S> ControllerContext<C, S> {
     #[must_use]
     pub fn with_event_recorder(mut self, recorder: EventRecorder) -> Self {
         self.event_recorder = Some(recorder);
+        self
+    }
+
+    /// Returns a copy of this context bound to a different [`RequestContext`]
+    /// (for per-controller least-privilege identities).
+    #[must_use]
+    pub fn with_request(mut self, request: RequestContext) -> Self {
+        self.request = request;
         self
     }
 
@@ -185,7 +219,7 @@ impl<C, S> ControllerContext<C, S> {
         ev.count = 1;
         ev.type_ = event_type.to_owned();
         ev.reporting_component = component.to_owned();
-        let _ = recorder.try_record(ev);
+        let _ = recorder.try_record_with(self.request.clone(), ev);
     }
 }
 
@@ -664,27 +698,15 @@ pub fn fnv32a(chunks: &[&[u8]]) -> u32 {
     h
 }
 
-/// Deterministic `pod-template-hash` (`controller.ComputeHash`): FNV-32a over
-/// the canonical JSON encoding of `template` followed by the little-endian
-/// `collisionCount`, rendered in decimal and passed through
-/// [`safe_encode_string`].
-///
-/// Upstream hashes Go's `dump.ForHash` rendering of the struct, which has no
-/// Rust equivalent; this uses the byte-stable `rk-wire` JSON encoding instead,
-/// preserving every behavioural property (determinism, collision-count
-/// perturbation, DNS-safe alphabet).
+/// Upstream `controller.ComputeHash(template, collisionCount)`
+/// (`pkg/controller/controller_utils.go:1395-1407`): FNV-32a over go-spew's
+/// `%#v` dump of the template, then `collisionCount` as 8 bytes
+/// (`PutUint32` little-endian + 4 zero bytes), rendered in decimal and passed
+/// through [`safe_encode_string`]. Byte-identical to upstream; see
+/// [`crate::template_hash`].
 #[must_use]
 pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
-    let mut buf = Vec::new();
-    if rk_wire::encode_json(template, &mut buf).is_err() {
-        buf.clear();
-    }
-    let cc = collision_count.map(i32::to_le_bytes);
-    let h = match &cc {
-        Some(bytes) => fnv32a(&[&buf, bytes]),
-        None => fnv32a(&[&buf]),
-    };
-    safe_encode_string(&h.to_string())
+    crate::template_hash::compute_hash(template, collision_count)
 }
 
 #[cfg(test)]

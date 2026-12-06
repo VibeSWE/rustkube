@@ -26,13 +26,13 @@
 //!   `SyncFailed` fail-safe), `observedGeneration`; no-op writes skipped.
 
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rk_api_apps::{Deployment, ReplicaSet, StatefulSet};
 use rk_api_autoscaling::Scale;
-use rk_api_core::{Pod, ReplicationController};
+use rk_api_core::{Pod, PodCondition, ReplicationController};
 use rk_api_meta::{Condition, OwnerReference, Time};
 use rk_api_policy::{PodDisruptionBudget, PodDisruptionBudgetStatus};
 use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, RkClient, Subresource, UpdateOptions};
@@ -45,15 +45,30 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::registry::ResourceRegistry;
 use crate::resource::Kube;
 use crate::util::{
-    ControllerContext, client_err, controller_ref, is_not_found, is_pod_ready,
-    scaled_value_from_int_or_percent, selector_matches, time_add_secs,
+    ControllerContext, client_err, controller_ref, is_not_found, is_pod_ready, now_time,
+    object_ref, phase, scaled_value_from_int_or_percent, selector_matches, time_add_secs,
 };
 use crate::workloads::common::{set_status_condition, until};
 use crate::workloads::timer::DeadlineTimer;
 
 /// Upstream `DeletionTimeout`: how long an eviction's `disruptedPods` entry
-/// shields the pod from counting as healthy.
+/// shields the pod from counting as healthy
+/// (`pkg/controller/disruption/disruption.go:70`).
 pub const DEFAULT_DELETION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upstream `stalePodDisruptionTimeout`: maximum time a non-terminating pod
+/// may keep `DisruptionTarget=True` before it is reset to `False`
+/// (`pkg/controller/disruption/disruption.go:77`).
+pub const STALE_POD_DISRUPTION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pod condition type reset on timeout (`DisruptionTarget`).
+pub const DISRUPTION_TARGET_CONDITION: &str = "DisruptionTarget";
+/// Kubelet-set `DisruptionTarget` reason that is never considered stale
+/// (`pkg/controller/disruption/disruption.go:1051`).
+pub const REASON_TERMINATION_BY_KUBELET: &str = "TerminationByKubelet";
+/// Warning event reason emitted for unmanaged pods under a percentage PDB
+/// (`pkg/controller/disruption/disruption.go:751`).
+pub const REASON_UNMANAGED_PODS: &str = "UnmanagedPods";
+/// Internal workqueue sentinel key triggering stale `DisruptionTarget` cleanup.
+const STALE_POD_SENTINEL: &str = "__rk_disruption_stale_pod__";
 /// `DisruptionAllowed` condition type.
 pub const DISRUPTION_ALLOWED: &str = "DisruptionAllowed";
 /// `SufficientPods`.
@@ -206,6 +221,80 @@ pub fn unmanaged_pods_message(unmanaged: &[String]) -> String {
     msg
 }
 
+/// Upstream `nonTerminatingPodHasStaleDisruptionCondition`
+/// (`pkg/controller/disruption/disruption.go:1043-1059`): returns `Some(wait)`
+/// when a non-terminating, non-terminal pod carries `DisruptionTarget=True`
+/// (other than `TerminationByKubelet`), with `wait == Duration::ZERO` once
+/// `timeout` has elapsed since `lastTransitionTime`.
+#[must_use]
+pub fn stale_disruption_target_wait(pod: &Pod, now: Time, timeout: Duration) -> Option<Duration> {
+    if pod.metadata.deletion_timestamp.is_some()
+        || pod.status.phase == phase::SUCCEEDED
+        || pod.status.phase == phase::FAILED
+    {
+        return None;
+    }
+    let cond = pod
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == DISRUPTION_TARGET_CONDITION)?;
+    if cond.status != "True" || cond.reason == REASON_TERMINATION_BY_KUBELET {
+        return None;
+    }
+    let secs = i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX);
+    let deadline = time_add_secs(cond.last_transition_time, secs);
+    if deadline <= now {
+        Some(Duration::ZERO)
+    } else {
+        Some(until(now, deadline))
+    }
+}
+
+/// Upstream `syncStalePodDisruption` condition reset
+/// (`pkg/controller/disruption/disruption.go:800-804`): updates
+/// `DisruptionTarget` to `Status: "False"` carrying `observedGeneration =
+/// generation`. Returns `true` when modified.
+pub fn reset_disruption_target(conds: &mut Vec<PodCondition>, generation: i64, now: Time) -> bool {
+    let want = PodCondition {
+        type_: DISRUPTION_TARGET_CONDITION.to_owned(),
+        observed_generation: generation,
+        status: "False".to_owned(),
+        last_transition_time: now,
+        ..PodCondition::default()
+    };
+    match conds
+        .iter_mut()
+        .find(|c| c.type_ == DISRUPTION_TARGET_CONDITION)
+    {
+        Some(c)
+            if c.status == want.status
+                && c.reason == want.reason
+                && c.message == want.message
+                && c.observed_generation == want.observed_generation =>
+        {
+            false
+        }
+        Some(c) => {
+            let transition = if c.status == want.status {
+                c.last_transition_time
+            } else {
+                now
+            };
+            *c = PodCondition {
+                last_transition_time: transition,
+                last_probe_time: c.last_probe_time,
+                ..want
+            };
+            true
+        }
+        None => {
+            conds.push(want);
+            true
+        }
+    }
+}
+
 /// Disruption reconciler.
 pub struct DisruptionController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -217,7 +306,10 @@ pub struct DisruptionController<C, S> {
     rc_lister: Lister<Kube<ReplicationController>>,
     registry: ResourceRegistry,
     timer: DeadlineTimer<ObjectKey>,
+    stale_timer: DeadlineTimer<ObjectKey>,
+    stale_ready: Arc<Mutex<VecDeque<ObjectKey>>>,
     deletion_timeout: Duration,
+    stale_pod_disruption_timeout: Duration,
     scale_recheck: Duration,
 }
 
@@ -282,6 +374,7 @@ where
     #[must_use]
     pub fn new(ctx: ControllerContext<C, S>, inf: &DisruptionInformers) -> Self {
         let timer = DeadlineTimer::new(ctx.clock.clone());
+        let stale_timer = DeadlineTimer::new(ctx.clock.clone());
         Self {
             ctx,
             pdb_lister: inf.pdbs.lister(),
@@ -292,7 +385,10 @@ where
             rc_lister: inf.replication_controllers.lister(),
             registry: ResourceRegistry::builtin(),
             timer,
+            stale_timer,
+            stale_ready: Arc::default(),
             deletion_timeout: DEFAULT_DELETION_TIMEOUT,
+            stale_pod_disruption_timeout: STALE_POD_DISRUPTION_TIMEOUT,
             scale_recheck: GENERIC_SCALE_RECHECK,
         }
     }
@@ -319,6 +415,14 @@ where
         self
     }
 
+    /// Overrides the stale `DisruptionTarget` cleanup timeout (default 2m,
+    /// `pkg/controller/disruption/disruption.go:77`).
+    #[must_use]
+    pub const fn with_stale_pod_disruption_timeout(mut self, timeout: Duration) -> Self {
+        self.stale_pod_disruption_timeout = timeout;
+        self
+    }
+
     /// Builds the informer-wired [`Controller`].
     pub fn into_controller(
         self,
@@ -327,10 +431,40 @@ where
     ) -> Result<Arc<Controller<ObjectKey, Self>>, ControllerError> {
         let lister = self.pdb_lister.clone();
         let timer = self.timer.clone();
+        let stale_timer = self.stale_timer.clone();
+        let stale_ready = Arc::clone(&self.stale_ready);
+        let clock = self.ctx.clock.clone();
+        let stale_timeout = self.stale_pod_disruption_timeout;
         let ctrl = Arc::new(Controller::new(self, config)?);
         ctrl.watch_informer_keys(&inf.pdbs);
         let l = lister.clone();
-        ctrl.watch_informer_many(&inf.pods, move |ev| map_pod_event(&l, ev));
+        let st_timer = stale_timer.clone();
+        let st_ready = Arc::clone(&stale_ready);
+        ctrl.watch_informer_many(&inf.pods, move |ev| {
+            let mut keys = map_pod_event(&l, ev);
+            let pod = ev.object();
+            let pod_key = ObjectKey::namespaced(&pod.metadata.namespace, &pod.metadata.name);
+            if matches!(ev, InformerEvent::Deleted(_)) {
+                st_timer.forget(&pod_key);
+            } else {
+                match stale_disruption_target_wait(pod, now_time(&clock), stale_timeout) {
+                    Some(wait) if wait.is_zero() => {
+                        let mut q = st_ready.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !q.contains(&pod_key) {
+                            q.push_back(pod_key);
+                        }
+                        keys.push(ObjectKey::cluster(STALE_POD_SENTINEL));
+                    }
+                    Some(wait) => {
+                        st_timer.schedule_after(pod_key, wait);
+                    }
+                    None => {
+                        st_timer.forget(&pod_key);
+                    }
+                }
+            }
+            keys
+        });
         let l = lister.clone();
         ctrl.watch_informer_many(&inf.replicasets, move |ev| {
             namespace_pdbs(&l, &ev.object().metadata.namespace)
@@ -351,6 +485,18 @@ where
         timer.spawn(move |k| {
             if let Some(c) = weak.upgrade() {
                 c.enqueue(k);
+            }
+        });
+        let weak_stale: Weak<Controller<ObjectKey, Self>> = Arc::downgrade(&ctrl);
+        stale_timer.spawn(move |pod_key| {
+            {
+                let mut q = stale_ready.lock().unwrap_or_else(PoisonError::into_inner);
+                if !q.contains(&pod_key) {
+                    q.push_back(pod_key);
+                }
+            }
+            if let Some(c) = weak_stale.upgrade() {
+                c.enqueue(ObjectKey::cluster(STALE_POD_SENTINEL));
             }
         });
         Ok(ctrl)
@@ -403,7 +549,7 @@ where
             return Ok(None);
         };
         let target = ObjectRef::new(
-            info.gvr,
+            info.gvr.clone(),
             if info.namespaced {
                 NamespaceScope::namespaced(ns.to_owned())
             } else {
@@ -429,6 +575,17 @@ where
             Err(e) => {
                 let e = client_err(e);
                 if is_not_found(&e) {
+                    // Upstream `disruption.go:394-401`: distinguish a missing
+                    // resource instance from a kind that does not implement
+                    // `/scale`.
+                    if self.registry.implements_scale(&info.gvr) == Some(false) {
+                        let gr = if info.gvr.group.is_empty() {
+                            info.gvr.resource.clone()
+                        } else {
+                            format!("{}.{}", info.gvr.resource, info.gvr.group)
+                        };
+                        return Err(format!("{gr} does not implement the scale subresource"));
+                    }
                     Ok(None)
                 } else {
                     Err(format!(
@@ -543,7 +700,68 @@ where
             .map(|_| ())
     }
 
+    /// Upstream `syncStalePodDisruption`
+    /// (`pkg/controller/disruption/disruption.go:771-813`): resets a stale
+    /// `DisruptionTarget=True` pod condition to `False` once
+    /// `stale_pod_disruption_timeout` elapses without a `deletionTimestamp`.
+    async fn sync_stale_pod(&self, pod_key: &ObjectKey) -> Result<(), ControllerError> {
+        let Some(pod) = self.pod_lister.get(pod_key.namespace(), pod_key.name()) else {
+            return Ok(());
+        };
+        let now = self.ctx.now();
+        let Some(wait) = stale_disruption_target_wait(&pod, now, self.stale_pod_disruption_timeout)
+        else {
+            return Ok(());
+        };
+        if !wait.is_zero() {
+            self.stale_timer.schedule_after(pod_key.clone(), wait);
+            return Ok(());
+        }
+        let mut updated = (*pod).clone();
+        let generation = updated.metadata.generation;
+        if !reset_disruption_target(&mut updated.status.conditions, generation, now) {
+            return Ok(());
+        }
+        match self
+            .ctx
+            .sink
+            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
+        if key.namespace().is_empty() && key.name() == STALE_POD_SENTINEL {
+            let (next_pod, more) = {
+                let mut q = self
+                    .stale_ready
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (q.pop_front(), !q.is_empty())
+            };
+            let Some(pod_key) = next_pod else {
+                return Ok(ReconcileAction::Done);
+            };
+            if let Err(e) = self.sync_stale_pod(&pod_key).await {
+                let mut q = self
+                    .stale_ready
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !q.contains(&pod_key) {
+                    q.push_back(pod_key);
+                }
+                return Err(e);
+            }
+            return Ok(if more {
+                ReconcileAction::Requeue
+            } else {
+                ReconcileAction::Done
+            });
+        }
         let Some(pdb) = self.pdb_lister.get(key.namespace(), key.name()) else {
             self.timer.forget(key);
             return Ok(ReconcileAction::Done);
@@ -590,8 +808,26 @@ where
         st.current_healthy = healthy;
         st.desired_healthy = desired;
         st.expected_pods = expected;
-        let message = unmanaged_pods_message(&scale.unmanaged);
-        let cond = allowed_condition(&st, now, message);
+        // Upstream `disruption.go:749-755`: unmanaged pods under a percentage
+        // PDB emit an `UnmanagedPods` Warning Event rather than stuffing text
+        // into the `DisruptionAllowed` condition message.
+        if !scale.unmanaged.is_empty() {
+            let msg = format!(
+                "Pods selected by this PodDisruptionBudget (selector: {:?}) were found \
+                 to be unmanaged. As a result, the status of the PDB cannot be calculated \
+                 correctly, which may result in undefined behavior. To account for these \
+                 pods please set \".spec.minAvailable\" field of the PDB to an integer value.",
+                pdb.spec.selector
+            );
+            self.ctx.emit_event(
+                "controllermanager",
+                object_ref(&pdb.0),
+                "Warning",
+                REASON_UNMANAGED_PODS,
+                msg,
+            );
+        }
+        let cond = allowed_condition(&st, now, String::new());
         set_status_condition(&mut st.conditions, cond);
         self.write(&pdb, st).await?;
         // A generic `/scale` owner announces no change through any

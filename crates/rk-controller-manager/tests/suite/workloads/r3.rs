@@ -24,9 +24,7 @@ use rk_controller_manager::ResourceInfo;
 use rk_controller_manager::workloads::common::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE,
 };
-use rk_controller_manager::workloads::disruption::{
-    MAX_CONDITION_MESSAGE_BYTES, UNMANAGED_PODS_MESSAGE,
-};
+use rk_controller_manager::workloads::disruption::REASON_UNMANAGED_PODS;
 use rk_controller_manager::workloads::job::{
     COMPLETE, CONTROLLER_UID_LABEL, FAILED, FAILURE_TARGET, JOB_COMPLETION_INDEX,
     JOB_INDEX_FAILURE_COUNT, JOB_TRACKING_FINALIZER, REASON_BACKOFF_LIMIT, REASON_DEADLINE,
@@ -1212,23 +1210,37 @@ async fn r3_pdb_generic_scale_rechecked_and_unmanaged_message_bounded() {
         None,
         Some(IntOrString::from(1)),
     ));
-    let message = || {
-        server
-            .get::<PodDisruptionBudget>("pdb3", "flood")
-            .and_then(|b| {
-                b.status
-                    .conditions
-                    .into_iter()
-                    .find(|c| c.type_ == "DisruptionAllowed")
-            })
-            .map(|c| c.message)
-            .unwrap_or_default()
-    };
-    eventually(&server, "pdb3", "bounded unmanaged message", || {
-        let m = message();
-        m.starts_with(UNMANAGED_PODS_MESSAGE) && m.ends_with("more)")
-    })
+    // Upstream `disruption.go:751`: unmanaged pods emit an `UnmanagedPods`
+    // Warning Event and keep the `DisruptionAllowed` condition message empty.
+    eventually(
+        &server,
+        "pdb3",
+        "UnmanagedPods warning event for flood",
+        || {
+            server
+                .list::<rk_api_core::Event>(Some("pdb3"))
+                .iter()
+                .any(|e| {
+                    e.involved_object.name == "flood"
+                        && e.type_ == "Warning"
+                        && e.reason == REASON_UNMANAGED_PODS
+                })
+        },
+    )
     .await;
-    assert!(message().len() <= MAX_CONDITION_MESSAGE_BYTES);
+    let msg = server
+        .get::<PodDisruptionBudget>("pdb3", "flood")
+        .and_then(|b| {
+            b.status
+                .conditions
+                .into_iter()
+                .find(|c| c.type_ == "DisruptionAllowed")
+        })
+        .map(|c| c.message)
+        .unwrap_or_default();
+    assert!(
+        msg.is_empty(),
+        "expected empty condition message, got {msg:?}"
+    );
     stop(h).await;
 }

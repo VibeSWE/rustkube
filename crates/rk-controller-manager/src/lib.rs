@@ -78,6 +78,7 @@ pub mod rootca;
 pub mod serviceaccount;
 pub mod sink;
 pub mod storage;
+pub mod template_hash;
 pub mod util;
 pub mod workloads;
 
@@ -89,7 +90,7 @@ pub use manager::{
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
-pub use registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
+pub use registry::{KindLookup, RegisterHookGuard, ResourceInfo, ResourceRegistry, ScaleLookup};
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
@@ -99,4 +100,4 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
-pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};

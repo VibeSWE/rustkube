@@ -41,6 +41,7 @@ use super::{
     template,
 };
 
+mod a2_r2;
 mod r2;
 mod r3;
 mod r4;
@@ -338,7 +339,9 @@ async fn daemonset_places_pods_by_selector_affinity_taints_and_tracks_nodes() {
             p.metadata.label(CONTROLLER_REVISION_HASH_LABEL),
             Some(hash.as_str())
         );
-        assert_eq!(p.metadata.label("pod-template-generation"), Some("1"));
+        // Upstream `daemonset_util.go:35,115`: `pod-template-generation` is
+        // omitted unless `deprecated.daemonset.template.generation` is set.
+        assert_eq!(p.metadata.label("pod-template-generation"), None);
         assert!(
             p.spec.tolerations.iter().any(|t| t.key == TAINT_NOT_READY
                 && t.effect == NO_EXECUTE
@@ -411,11 +414,19 @@ async fn daemonset_places_pods_by_selector_affinity_taints_and_tracks_nodes() {
         }];
     });
     eventually(&server, "ds", "agent tolerates n2 and rolls", || {
+        let crs = owned_crs(&server, "ds", &ds.metadata.uid);
+        let Some(newest) = crs.iter().max_by_key(|c| c.revision) else {
+            return false;
+        };
+        let Some(nh) = newest.metadata.label(CONTROLLER_REVISION_HASH_LABEL) else {
+            return false;
+        };
         let pods = pods_of(&server, "ds", "agent");
-        nodes_of(&pods) == set_of(&["n2", "n3", "n5"])
+        nh != hash
+            && nodes_of(&pods) == set_of(&["n2", "n3", "n5"])
             && pods
                 .iter()
-                .all(|p| p.metadata.label("pod-template-generation") == Some("2"))
+                .all(|p| p.metadata.label(CONTROLLER_REVISION_HASH_LABEL) == Some(nh))
             && ds_status_is(&server, "ds", "agent", (3, 3, 3, 3, 3, 0, 0))
     })
     .await;

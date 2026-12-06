@@ -167,7 +167,8 @@ fn revision_of(pod: &Pod) -> &str {
         .unwrap_or_default()
 }
 
-/// Upstream `newStatefulSetPod` + `setPodRevision`.
+/// Upstream `newStatefulSetPod` + `setPodRevision`
+/// (`pkg/controller/statefulset/stateful_set_utils.go:523-529`).
 #[must_use]
 pub fn new_set_pod(
     set: &StatefulSet,
@@ -186,12 +187,15 @@ pub fn new_set_pod(
         pod.metadata.labels.as_ref(),
         &[(CONTROLLER_REVISION_HASH_LABEL, revision)],
     ));
-    fix_identity(set, &mut pod);
+    init_identity(set, &mut pod);
     fix_storage(set, &mut pod);
     pod
 }
 
-/// Upstream `identityMatches`.
+/// Upstream `identityMatches`
+/// (`pkg/controller/statefulset/stateful_set_utils.go:380-395`): checks name,
+/// namespace and identity labels only — `hostname` and `subdomain` are
+/// immutable after creation and are never repaired on adoption.
 #[must_use]
 pub fn identity_matches(set: &StatefulSet, pod: &Pod) -> bool {
     let ord = ordinal_of(pod);
@@ -200,20 +204,26 @@ pub fn identity_matches(set: &StatefulSet, pod: &Pod) -> bool {
         && pod.metadata.namespace == set.metadata.namespace
         && pod.metadata.label(POD_NAME_LABEL) == Some(pod.metadata.name.as_str())
         && pod.metadata.label(POD_INDEX_LABEL) == Some(ord.to_string().as_str())
-        && pod.spec.hostname == pod.metadata.name
-        && pod.spec.subdomain == set.spec.service_name
 }
 
-/// Upstream `updateIdentity`.
-fn fix_identity(set: &StatefulSet, pod: &mut Pod) {
+/// Upstream `initIdentity` (`pkg/controller/statefulset/stateful_set_utils.go:446-451`):
+/// sets the immutable `spec.hostname` and `spec.subdomain` ONLY at pod creation.
+fn init_identity(set: &StatefulSet, pod: &mut Pod) {
+    fix_identity(set, pod);
+    pod.spec.hostname.clone_from(&pod.metadata.name);
+    pod.spec.subdomain.clone_from(&set.spec.service_name);
+}
+
+/// Upstream `updateIdentity` (`pkg/controller/statefulset/stateful_set_utils.go:455-464`):
+/// repairs mutable identity labels on existing/adopted pods without touching
+/// immutable `spec.hostname` or `spec.subdomain`.
+fn fix_identity(_set: &StatefulSet, pod: &mut Pod) {
     let ord = ordinal_of(pod).to_string();
     let name = pod.metadata.name.clone();
     pod.metadata.labels = Some(with_labels(
         pod.metadata.labels.as_ref(),
         &[(POD_NAME_LABEL, &name), (POD_INDEX_LABEL, &ord)],
     ));
-    pod.spec.hostname = name;
-    pod.spec.subdomain.clone_from(&set.spec.service_name);
 }
 
 fn claim_volume(pod: &Pod, name: &str) -> Option<String> {
@@ -701,12 +711,20 @@ where
                 return Ok(());
             }
         }
-        let first_unhealthy = v
+        // Upstream `updateStatefulSet` (`pkg/controller/statefulset/stateful_set_control.go:633-650`)
+        // and `processCondemned` (`:523-533`): compute the first unavailable
+        // pod (considering `minReadySeconds`) in ascending ordinal order, and
+        // in monotonic `OrderedReady` mode block scale-down if the condemned
+        // pod is not yet Ready & Available and is not that first unavailable pod.
+        let now = self.ctx.now();
+        let min_ready = v.set.spec.min_ready_seconds;
+        let is_unavailable = |p: &Pod| !is_healthy(p) || !is_pod_available(p, min_ready, now);
+        let first_unavailable = v
             .replicas
             .iter()
             .flatten()
             .chain(v.condemned.iter())
-            .find(|p| !is_healthy(p))
+            .find(|p| is_unavailable(p))
             .map(|p| p.metadata.uid.clone());
         for pod in v.condemned.iter().rev() {
             if is_terminating(pod) {
@@ -716,8 +734,8 @@ where
                 continue;
             }
             if v.monotonic
-                && !is_running_and_ready(pod)
-                && first_unhealthy.as_deref() != Some(pod.metadata.uid.as_str())
+                && (!is_running_and_ready(pod) || !is_pod_available(pod, min_ready, now))
+                && first_unavailable.as_deref() != Some(pod.metadata.uid.as_str())
             {
                 return Ok(());
             }
