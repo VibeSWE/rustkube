@@ -1,7 +1,7 @@
 //! # `rk-apiserver` — Tier-2 Kubernetes v1.37 API server core
 //!
-//! * [`registry`] — the built-in Phase-1 resource registry (35 resources over
-//!   10 API groups): storage prefixes, scope, subresources, short names,
+//! * [`registry`] — the built-in resource registry (38 resources over
+//!   12 API groups): storage prefixes, scope, subresources, short names,
 //!   generation tracking, field labels.
 //! * [`kind`] — per-kind strategies ([`ApiKind`]): defaulting,
 //!   `PrepareForCreate` / `PrepareForUpdate` (status/spec reset rules),
@@ -30,6 +30,10 @@
 //!   and the aggregation layer: availability, front-proxy mTLS proxying to
 //!   extension API servers, merged discovery / OpenAPI and the
 //!   `extension-apiserver-authentication` ConfigMap.
+//! * [`flowcontrol`] — opt-in live `flowcontrol.apiserver.k8s.io/v1`
+//!   configuration: bootstrap `FlowSchema` / `PriorityLevelConfiguration`
+//!   maintenance, API Priority and Fairness reload from storage and
+//!   `Dangling` status.
 //! * [`metrics_api`] — opt-in built-in `metrics.k8s.io/v1beta1`
 //!   ([`rk_metrics_api`]): read-only, never written to storage, and
 //!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
@@ -55,6 +59,7 @@ pub mod catalog;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
+pub mod flowcontrol;
 pub mod httpcache;
 pub mod kind;
 pub mod loopback;

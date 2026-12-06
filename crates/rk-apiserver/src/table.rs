@@ -1,6 +1,7 @@
 //! Upstream v1.37 `meta.k8s.io/v1` `Table` printers for Phase-1 kinds whose
 //! API groups live outside `rk-wire`'s minimal dependency set (`events.k8s.io`,
-//! `networking.k8s.io`, `policy`, `autoscaling`, `scheduling.k8s.io`).
+//! `networking.k8s.io`, `policy`, `autoscaling`, `scheduling.k8s.io`,
+//! `flowcontrol.apiserver.k8s.io`).
 //!
 //! Column names, types, formats, priorities and cell formatting mirror
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
@@ -8,6 +9,7 @@
 use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::HorizontalPodAutoscaler;
 use rk_api_events::Event as EventV1;
+use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
 use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_policy::PodDisruptionBudget;
@@ -698,6 +700,126 @@ pub(crate) fn priority_class(
         row.push_bool(pc.global_default);
         row.push_str(&since(&pc.metadata.creation_timestamp, now));
         row.push_str(pc.preemption_policy.as_deref().unwrap_or(""));
+    })
+}
+
+// ===========================================================================
+// flowcontrol.apiserver.k8s.io/v1 FlowSchema / PriorityLevelConfiguration
+// ===========================================================================
+
+const FLOW_SCHEMA_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "PriorityLevel",
+        "string",
+        "`name` is the name of the priority level configuration being referenced Required.",
+    ),
+    col(
+        "MatchingPrecedence",
+        "string",
+        "`matchingPrecedence` is used to choose among the FlowSchemas that match a given request. The chosen FlowSchema is among those with the numerically lowest (which we take to be logically highest) MatchingPrecedence.  Each MatchingPrecedence value must be ranged in [1,10000]. Note that if the precedence is not specified, it will be set to 1000 as default.",
+    ),
+    col(
+        "DistinguisherMethod",
+        "string",
+        "`distinguisherMethod` defines how to compute the flow distinguisher for requests that match this schema. `nil` specifies that the distinguisher is disabled and thus will always be the empty string.",
+    ),
+    AGE,
+    col(
+        "MissingPL",
+        "string",
+        "indicates if the priority level is missing",
+    ),
+];
+
+/// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1` `FlowSchema`
+/// (upstream `printFlowSchema`: `<none>` without a distinguisher, the
+/// `Dangling` condition status, `?` before the config controller set it).
+pub(crate) fn flow_schema(
+    items: &[FlowSchema],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, FLOW_SCHEMA_COLUMNS, opts, |fs, now, row| {
+        row.push_str(&fs.metadata.name);
+        row.push_str(&fs.spec.priority_level_configuration.name);
+        row.push_int(i64::from(fs.spec.matching_precedence));
+        row.push_str(
+            fs.spec
+                .distinguisher_method
+                .as_deref()
+                .map_or("<none>", |d| d.type_.as_str()),
+        );
+        row.push_str(&since(&fs.metadata.creation_timestamp, now));
+        row.push_str(
+            fs.status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "Dangling")
+                .map_or("?", |c| c.status.as_str()),
+        );
+    })
+}
+
+const PRIORITY_LEVEL_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Type",
+        "string",
+        "`type` indicates whether this priority level is subject to limitation on request execution.  A value of `\"Exempt\"` means that requests of this priority level are not subject to a limit (and thus are never queued) and do not detract from the capacity made available to other priority levels.  A value of `\"Limited\"` means that (a) requests of this priority level _are_ subject to limits and (b) some of the server's limited capacity is made available exclusively to this priority level. Required.",
+    ),
+    col(
+        "NominalConcurrencyShares",
+        "string",
+        "`nominalConcurrencyShares` (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level.",
+    ),
+    col(
+        "Queues",
+        "string",
+        "`queues` is the number of queues for this priority level. The queues exist independently at each apiserver. The value must be positive.  Setting it to 1 effectively precludes shufflesharding and thus makes the distinguisher method of associated flow schemas irrelevant.  This field has a default value of 64.",
+    ),
+    col(
+        "HandSize",
+        "string",
+        "`handSize` is a small positive number that configures the shuffle sharding of requests into queues.  When enqueuing a request at this priority level the request's flow identifier (a string pair) is hashed and the hash value is used to shuffle the list of queues and deal a hand of the size specified here.",
+    ),
+    col(
+        "QueueLengthLimit",
+        "string",
+        "`queueLengthLimit` is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time; excess requests are rejected.  This value must be positive.  If not specified, it will be defaulted to 50.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1`
+/// `PriorityLevelConfiguration` (upstream `printPriorityLevelConfiguration`:
+/// `<none>` for every limited / queuing cell the spec does not carry).
+pub(crate) fn priority_level_configuration(
+    items: &[PriorityLevelConfiguration],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, PRIORITY_LEVEL_COLUMNS, opts, |pl, now, row| {
+        row.push_str(&pl.metadata.name);
+        row.push_str(&pl.spec.type_);
+        let limited = pl.spec.limited.as_deref();
+        match limited {
+            Some(l) => row.push_int(i64::from(l.nominal_concurrency_shares.unwrap_or(0))),
+            None => row.push_str("<none>"),
+        }
+        match limited.and_then(|l| l.limit_response.queuing.as_deref()) {
+            Some(q) => {
+                row.push_int(i64::from(q.queues));
+                row.push_int(i64::from(q.hand_size));
+                row.push_int(i64::from(q.queue_length_limit));
+            }
+            None => {
+                for _ in 0..3 {
+                    row.push_str("<none>");
+                }
+            }
+        }
+        row.push_str(&since(&pl.metadata.creation_timestamp, now));
     })
 }
 

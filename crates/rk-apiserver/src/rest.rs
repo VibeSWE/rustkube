@@ -693,6 +693,10 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
         }
     }
 
+    fn initial_events_done(&self) -> bool {
+        self.inner.initial_events_done()
+    }
+
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
         if !self.inner.bookmarks_allowed() {
             return None;
@@ -702,10 +706,6 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             rev,
             initial_events_end: false,
         }))
-    }
-
-    fn initial_events_done(&self) -> bool {
-        self.inner.initial_events_done()
     }
 }
 
@@ -1424,6 +1424,16 @@ where
         if api_service_write {
             // Boxed (cold): routes and the discovery overlay follow at once.
             return Box::pin(self.after_api_service_write(out)).await;
+        }
+        if matches!(
+            def.id,
+            ResourceId::FlowSchemas | ResourceId::PriorityLevelConfigurations
+        ) && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req)
+        {
+            // The live APF configuration follows (`with_flowcontrol`).
+            self.kick_flowcontrol();
         }
         out
     }

@@ -1,4 +1,4 @@
-//! Built-in resource registry (36 resources over 11 API groups).
+//! Built-in resource registry (38 resources over 12 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -64,6 +64,8 @@ pub enum ResourceId {
     HorizontalPodAutoscalers,
     PriorityClasses,
     CertificateSigningRequests,
+    FlowSchemas,
+    PriorityLevelConfigurations,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -136,6 +138,7 @@ impl ResourceDef {
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
+            ("flowcontrol.apiserver.k8s.io", _) => "flowcontrol.apiserver.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             _ => "",
@@ -399,6 +402,20 @@ def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.i
     gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
     fields = ["spec.signerName"]);
 
+// ---- flowcontrol.apiserver.k8s.io/v1 ------------------------------------------
+// Upstream `registry/flowcontrol/{flowschema,prioritylevelconfiguration}`:
+// generation tracked (`Generation = 1` on create, `+1` on spec change),
+// status preserved on main updates, unconditional updates allowed.
+def!(FLOWSCHEMAS, FlowSchemas, "flowcontrol.apiserver.k8s.io", "v1", "flowschemas",
+    "flowschema", "FlowSchema", "FlowSchemaList", ns = false,
+    prefix = "/registry/flowschemas/", sub = SUB_STATUS, gen = true, ret = false, cou = false,
+    uu = true, ttl = 0, short = [], fields = []);
+def!(PRIORITYLEVELCONFIGURATIONS, PriorityLevelConfigurations, "flowcontrol.apiserver.k8s.io",
+    "v1", "prioritylevelconfigurations", "prioritylevelconfiguration",
+    "PriorityLevelConfiguration", "PriorityLevelConfigurationList", ns = false,
+    prefix = "/registry/prioritylevelconfigurations/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -417,7 +434,7 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 36] = [
+pub static ALL: [&ResourceDef; 38] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -454,10 +471,12 @@ pub static ALL: [&ResourceDef; 36] = [
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
     &CERTIFICATESIGNINGREQUESTS,
+    &FLOWSCHEMAS,
+    &PRIORITYLEVELCONFIGURATIONS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 11] = [
+pub static GROUPS: [(&str, &str); 12] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v1"),
@@ -468,6 +487,7 @@ pub static GROUPS: [(&str, &str); 11] = [
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
     ("scheduling.k8s.io", "v1"),
+    ("flowcontrol.apiserver.k8s.io", "v1"),
     ("", "v1"),
 ];
 
@@ -675,6 +695,14 @@ macro_rules! with_kind {
             }
             __Rid::CertificateSigningRequests => {
                 type $K = $crate::kind::types::CertificateSigningRequest;
+                $body
+            }
+            __Rid::FlowSchemas => {
+                type $K = $crate::kind::types::FlowSchema;
+                $body
+            }
+            __Rid::PriorityLevelConfigurations => {
+                type $K = $crate::kind::types::PriorityLevelConfiguration;
                 $body
             }
             __Rid::CustomResourceDefinitions => {

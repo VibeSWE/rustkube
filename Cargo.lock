@@ -2466,6 +2466,7 @@ dependencies = [
  "hyper-util",
  "ring",
  "rk-admission",
+ "rk-apf",
  "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",

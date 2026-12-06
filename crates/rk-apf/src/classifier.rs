@@ -511,13 +511,15 @@ fn merge_flow_schema_condition(
 
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if let Some(prev_time) = prev_matching_time {
+            if cond.status == desired_status && !cond.last_transition_time.is_zero() {
+                // Persisted status already matches `desired_status` with a real
+                // transition timestamp: keep it so a fresh in-memory bootstrap
+                // snapshot never rewrites stored statuses across a restart.
+            } else if let Some(prev_time) = prev_matching_time {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = prev_time;
-            } else if cond.status != desired_status {
+            } else {
                 cond.status = desired_status.to_owned();
-                cond.last_transition_time = now;
-            } else if cond.last_transition_time.is_zero() {
                 cond.last_transition_time = now;
             }
             cond.reason = desired_reason.to_owned();
@@ -600,13 +602,15 @@ fn merge_priority_level_condition(
 
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if let Some(prev_time) = prev_matching_time {
+            if cond.status == desired_status && !cond.last_transition_time.is_zero() {
+                // Persisted status already matches `desired_status` with a real
+                // transition timestamp: keep it so a fresh in-memory bootstrap
+                // snapshot never rewrites stored statuses across a restart.
+            } else if let Some(prev_time) = prev_matching_time {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = prev_time;
-            } else if cond.status != desired_status {
+            } else {
                 cond.status = desired_status.to_owned();
-                cond.last_transition_time = now;
-            } else if cond.last_transition_time.is_zero() {
                 cond.last_transition_time = now;
             }
             cond.reason = desired_reason.to_owned();

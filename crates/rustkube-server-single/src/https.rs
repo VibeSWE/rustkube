@@ -23,6 +23,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES, TLS_HANDSHAKE_TIMEOUT,
@@ -91,6 +92,8 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
+    /// Live API Priority and Fairness (`None` on the metrics-only listener).
+    apf: Option<Arc<ApfController>>,
     stop: watch::Receiver<Option<Instant>>,
 }
 
@@ -318,6 +321,7 @@ pub(crate) fn serve_https<S>(
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
+    apf: Option<Arc<ApfController>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: KvStore + 'static,
@@ -334,6 +338,7 @@ where
         rbac_authoritative,
         rbac_syncer_healthy,
         metrics_only,
+        apf,
         stop: stop_rx,
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
@@ -724,6 +729,15 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
+/// Negotiation headers of one request.
+struct ReqHeaders {
+    accept: String,
+    content_type: String,
+    user_agent: String,
+    if_none_match: String,
+    accept_encoding: String,
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
@@ -737,17 +751,20 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header_list(&req, &http::header::ACCEPT);
-    let content_type = header(&req, CONTENT_TYPE).to_owned();
-    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
-    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
-    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let hdrs = ReqHeaders {
+        accept: header_list(&req, &http::header::ACCEPT),
+        content_type: header(&req, CONTENT_TYPE).to_owned(),
+        user_agent: header(&req, http::header::USER_AGENT).to_owned(),
+        if_none_match: header_list(&req, &http::header::IF_NONE_MATCH),
+        accept_encoding: header_list(&req, &http::header::ACCEPT_ENCODING),
+    };
+    let accept = hdrs.accept.as_str();
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
         let msg = "server RBAC policy not yet loaded".to_owned();
         let resp = full(error_response(
-            &accept,
+            accept,
             &ApiError::from_status(rk_api_meta::Status::failure(
                 503,
                 "ServiceUnavailable",
@@ -789,13 +806,13 @@ where
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
-    let identity = match shared.authn.authenticate(&creds).await {
+    let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(caller),
                     status_code: code,
                     reason,
@@ -810,7 +827,7 @@ where
                         let code = e.code();
                         let reason = e.status().message.clone();
                         return HandleOutcome {
-                            response: full(error_response(&accept, &e)),
+                            response: full(error_response(accept, &e)),
                             identity: Some(caller),
                             status_code: code,
                             reason,
@@ -823,7 +840,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: None,
                 status_code: code,
                 reason,
@@ -831,12 +848,83 @@ where
         }
     };
 
+    // API Priority and Fairness (upstream `WithPriorityAndFairness`: after
+    // authentication + impersonation, before authorization). Long-running
+    // non-watch requests are served untracked; every tracked response —
+    // including `403`s and errors — carries both `X-Kubernetes-PF-*` UIDs.
+    let mut permit: Option<Permit> = None;
+    if let Some(apf) = shared.apf.as_ref() {
+        if let Some(info) = rk_apiserver::flowcontrol::apf_request(
+            req.method().as_str(),
+            method,
+            target,
+            req.uri(),
+            &identity,
+        ) {
+            match apf.acquire(&info, WorkEstimate::single()).await {
+                Ok(p) => permit = Some(p),
+                Err(err) => return apf_rejected(&err, identity),
+            }
+        }
+    }
+    let mut outcome = Box::pin(handle_admitted(
+        shared,
+        req,
+        method,
+        target,
+        path,
+        &hdrs,
+        identity,
+        &mut permit,
+    ))
+    .await;
+    if let Some(p) = permit {
+        p.write_http_headers(outcome.response.headers_mut());
+    }
+    outcome
+}
+
+/// `429 Too Many Requests` (`Retry-After` + both PF UID headers).
+#[cold]
+#[inline(never)]
+fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
+    let (parts, body) = err.to_status_json_response().into_parts();
+    let mut response = Response::new(ResBody::Full(Some(Bytes::from(body))));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = parts.headers;
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: parts.status.as_u16(),
+        reason: err.to_string(),
+    }
+}
+
+/// Everything after APF admission. A watch takes `permit` (its seats are
+/// held until the initial events are sent); otherwise the caller stamps
+/// the PF headers and releases it.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_admitted<S>(
+    shared: &Arc<Shared<S>>,
+    req: Request<Incoming>,
+    method: Method,
+    target: &str,
+    path: &str,
+    hdrs: &ReqHeaders,
+    identity: Identity,
+    permit: &mut Option<Permit>,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let accept = hdrs.accept.as_str();
     let mut decoded_path_buf = Vec::new();
     let decoded_path = rk_wire::url::decode_path(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
         let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, method, &accept);
+            handle_metrics(&*shared.authz, &identity, method, accept);
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -849,7 +937,7 @@ where
         let code = err.code();
         let reason = err.status().message.clone();
         return HandleOutcome {
-            response: full(error_response(&accept, &err)),
+            response: full(error_response(accept, &err)),
             identity: Some(identity),
             status_code: code,
             reason,
@@ -862,7 +950,7 @@ where
                 &identity,
                 method,
                 decoded_path,
-                &accept,
+                accept,
                 "startup failed: server not ready",
             );
             return HandleOutcome {
@@ -878,7 +966,7 @@ where
                 &identity,
                 method,
                 decoded_path,
-                &accept,
+                accept,
                 "rbac-syncer failed: RBAC snapshot refresh degraded",
             );
             return HandleOutcome {
@@ -910,7 +998,7 @@ where
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(identity),
                     status_code: code,
                     reason,
@@ -921,7 +1009,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -931,14 +1019,14 @@ where
     let rest = RestRequest {
         method,
         target,
-        accept: &accept,
-        content_type: &content_type,
+        accept,
+        content_type: &hdrs.content_type,
         body: &body,
         identity: &identity,
-        user_agent: &user_agent,
+        user_agent: &hdrs.user_agent,
         raw_items: false,
-        if_none_match: &if_none_match,
-        accept_encoding: &accept_encoding,
+        if_none_match: &hdrs.if_none_match,
+        accept_encoding: &hdrs.accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
         RestReply::Response(r) => {
@@ -960,7 +1048,7 @@ where
             let code = err.code();
             let reason = err.status().message.clone();
             HandleOutcome {
-                response: full(error_response(&accept, &err)),
+                response: full(error_response(accept, &err)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -972,6 +1060,9 @@ where
         RestReply::Watch(w) if method == Method::Head => {
             let ct = w.content_type;
             drop(w);
+            if let Some(p) = permit.as_ref() {
+                p.finish_watch_init();
+            }
             HandleOutcome {
                 response: watch_headers(ct, ResBody::Full(None)),
                 identity: Some(identity),
@@ -980,7 +1071,7 @@ where
             }
         }
         RestReply::Watch(w) => HandleOutcome {
-            response: stream_watch(w, shared),
+            response: stream_watch(w, shared, permit.take()),
             identity: Some(identity),
             status_code: 200,
             reason: String::new(),
@@ -1082,11 +1173,36 @@ where
     }
 }
 
-fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
+/// Streams a watch. An APF `permit` stamps the PF headers and keeps its
+/// watch-init seats until the initial events are sent (released at once
+/// when there are none).
+fn stream_watch<S: KvStore>(
+    w: WatchResponse,
+    shared: &Shared<S>,
+    permit: Option<Permit>,
+) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
-    tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
-    watch_headers(ct, ResBody::Stream(rx))
+    let mut resp_headers = http::HeaderMap::new();
+    let init_permit = permit.and_then(|p| {
+        p.write_http_headers(&mut resp_headers);
+        if w.stream.initial_events_done() {
+            p.finish_watch_init();
+            None
+        } else {
+            Some(p)
+        }
+    });
+    tokio::spawn(pump(
+        w,
+        tx,
+        BOOKMARK_INTERVAL,
+        shared.stop.clone(),
+        init_permit,
+    ));
+    let mut resp = watch_headers(ct, ResBody::Stream(rx));
+    resp.headers_mut().extend(resp_headers);
+    resp
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
@@ -1117,18 +1233,30 @@ enum Step {
     Stop,
 }
 
+/// Pumps watch frames. `init_permit` (APF watch-init seats) is released as
+/// soon as the initial events are done (checked whenever the stream has
+/// nothing ready), or when the stream ends.
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
+    mut init_permit: Option<Permit>,
 ) {
     let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     loop {
         let step = tokio::select! {
-            ev = core::future::poll_fn(|cx| w.stream.poll_out(cx)) => Step::Event(ev),
+            ev = core::future::poll_fn(|cx| {
+                let p = w.stream.poll_out(cx);
+                if p.is_pending() && init_permit.is_some() && w.stream.initial_events_done() {
+                    if let Some(permit) = init_permit.take() {
+                        permit.finish_watch_init();
+                    }
+                }
+                p
+            }) => Step::Event(ev),
             _ = tick.tick() => Step::Tick,
             () = &mut deadline => Step::Stop,
             () = tx.closed() => Step::Stop,

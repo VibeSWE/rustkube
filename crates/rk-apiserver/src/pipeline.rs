@@ -333,6 +333,9 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) hooks: Arc<crate::webhook::AdmissionHooks>,
     /// Built-in `metrics.k8s.io/v1beta1` ([`Self::with_metrics_api`]).
     pub(crate) metrics_api: Option<Arc<rk_metrics_api::MetricsApi>>,
+    /// Live `flowcontrol.apiserver.k8s.io/v1` configuration of an APF
+    /// controller ([`Self::with_flowcontrol`]).
+    pub(crate) flowcontrol: Option<Arc<crate::flowcontrol::FlowControlState>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -455,6 +458,7 @@ impl<S: KvStore> ApiPipeline<S> {
             aggregation: None,
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
             metrics_api: None,
+            flowcontrol: None,
         }
     }
 

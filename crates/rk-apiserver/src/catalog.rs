@@ -1035,7 +1035,8 @@ mod tests {
                 "rbac.authorization.k8s.io",
                 "scheduling.k8s.io",
                 "coordination.k8s.io",
-                "discovery.k8s.io"
+                "discovery.k8s.io",
+                "flowcontrol.apiserver.k8s.io",
             ]
         );
         assert!(

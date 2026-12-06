@@ -257,7 +257,8 @@ fn legacy_discovery_documents_match_upstream() {
             "rbac.authorization.k8s.io",
             "scheduling.k8s.io",
             "coordination.k8s.io",
-            "discovery.k8s.io"
+            "discovery.k8s.io",
+            "flowcontrol.apiserver.k8s.io",
         ]
     );
     let core = body_json(&get(&api, "/api/v1", "application/json", ""));

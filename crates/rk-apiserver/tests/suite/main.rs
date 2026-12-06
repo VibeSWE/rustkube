@@ -29,6 +29,8 @@
 //!   orphan reservation newly held on update is preconditioned, conflict
 //!   diagnosis at one pinned revision, `spec.clusterIP` vs
 //!   `spec.clusterIPs[0]` field paths of a lost ClusterIP).
+//! * [`flowcontrol`] — `flowcontrol.apiserver.k8s.io/v1` serving, bootstrap
+//!   maintenance (upstream ensurer rules) and live APF reload / PF headers.
 //! * [`ssa`] — server-side apply and `managedFields` tracking (conflicts,
 //!   `force`, pruning, status / scale isolation, create-on-apply RBAC,
 //!   option and YAML validation, protobuf round trips).
@@ -106,6 +108,7 @@ mod crd_r5;
 mod crd_r6;
 mod csr_signer;
 mod discovery_openapi;
+mod flowcontrol;
 mod http;
 mod loopback;
 mod node_proxy;

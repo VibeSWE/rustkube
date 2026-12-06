@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rk_admission::AdmissionChain;
+use rk_apf::{ApfConfig, ApfController};
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
@@ -354,10 +355,15 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        // Live API Priority and Fairness: compiled from the stored
+        // `flowcontrol.apiserver.k8s.io/v1` objects (bootstrap-maintained
+        // below) and enforced by the API HTTPS listener.
+        let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
         let pipeline = Arc::new(
             new_pipeline(&store, audited_authz)
                 .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer)),
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_flowcontrol(Arc::clone(&apf)),
         );
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
@@ -529,6 +535,11 @@ impl SingleNodeServer {
         let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
         pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
+        // Maintain the bootstrap FlowSchemas / PriorityLevelConfigurations
+        // and load them into APF before the first request is accepted, so
+        // the `X-Kubernetes-PF-*` headers carry the stored UIDs from the
+        // start. A failure is recorded and retried by the controller.
+        let _retried_by_controller = pipeline.flowcontrol_pass(true).await;
         let api_https = match serve_https(
             api_listener,
             actual_addr,
@@ -540,6 +551,7 @@ impl SingleNodeServer {
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             false,
+            Some(Arc::clone(&apf)),
         ) {
             Ok(h) => h,
             Err(e) => {
@@ -560,6 +572,7 @@ impl SingleNodeServer {
                 Arc::clone(&rbac_authoritative),
                 Arc::clone(&rbac_syncer_healthy),
                 true,
+                None,
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -608,6 +621,10 @@ impl SingleNodeServer {
         bg_tasks.push(tokio::spawn(run_node_graph_feeder(
             store.clone(),
             node_graph,
+            bg_shutdown.signal(),
+        )));
+        bg_tasks.push(tokio::spawn(run_flowcontrol(
+            Arc::clone(&pipeline),
             bg_shutdown.signal(),
         )));
         // The reserved control-plane node name is part of the controller's
@@ -1425,6 +1442,16 @@ fn new_pipeline(
             admission: Some(AdmissionChain::default()),
         })
         .with_authorizer(authz)
+}
+
+/// Runs the `flowcontrol.apiserver.k8s.io/v1` controller (bootstrap
+/// maintenance + live APF reload + `FlowSchema` status) until `shutdown`.
+async fn run_flowcontrol(pipeline: Arc<ApiPipeline<RaftStore>>, mut shutdown: ShutdownSignal) {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+    let ctl = tokio::spawn(pipeline.run_flowcontrol_controller(stop_rx));
+    shutdown.cancelled().await;
+    stop_tx.send_replace(Some(tokio::time::Instant::now()));
+    let _joined = ctl.await;
 }
 
 async fn shutdown_store(store: RaftStore) {
