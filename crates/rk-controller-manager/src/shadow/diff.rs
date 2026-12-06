@@ -57,13 +57,19 @@ const CONDITION_TIMES: [&str; 4] = [
 ];
 
 /// Shadowed controller whose intended writes are diffed.
+///
+/// Every intended write is attributed to the controller that EMITTED it
+/// (each controller records into its own dry-run sink), never guessed from
+/// the target kind: the ReplicaSets the Deployment controller creates /
+/// scales are `deployment` intents.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShadowController {
-    /// Deployment -> ReplicaSet reconciliation (Deployment objects/status).
+    /// Deployment reconciliation: Deployment status and the ReplicaSets it
+    /// creates / updates / scales / deletes.
     Deployment,
-    /// ReplicaSet reconciliation: ReplicaSet objects/status (also written by
-    /// the Deployment controller) and the Pods a ReplicaSet owns.
+    /// ReplicaSet reconciliation: ReplicaSet status and the Pods a
+    /// ReplicaSet owns.
     ReplicaSet,
     /// Service/Pod -> EndpointSlice reconciliation.
     EndpointSlice,
@@ -82,13 +88,25 @@ impl ShadowController {
             Self::EndpointSlice => "endpointslice",
         }
     }
+}
 
-    /// Bucket of a written resource (`None` for writes that are not diffed).
-    #[must_use]
-    pub fn for_gvr(gvr: &GroupVersionResource) -> Option<Self> {
+/// A diffed target kind (how an intent is evaluated, independent of the
+/// controller it is attributed to).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DiffedKind {
+    Deployment,
+    ReplicaSet,
+    Pod,
+    EndpointSlice,
+}
+
+impl DiffedKind {
+    /// `None` for writes that are not diffed (events, other kinds).
+    fn of(gvr: &GroupVersionResource) -> Option<Self> {
         match (gvr.group.as_str(), gvr.resource.as_str()) {
             ("apps", "deployments") => Some(Self::Deployment),
-            ("apps", "replicasets") | ("", "pods") => Some(Self::ReplicaSet),
+            ("apps", "replicasets") => Some(Self::ReplicaSet),
+            ("", "pods") => Some(Self::Pod),
             ("discovery.k8s.io", "endpointslices") => Some(Self::EndpointSlice),
             _ => None,
         }
@@ -313,11 +331,11 @@ fn count(v: &[Value]) -> u64 {
 
 impl ObservedState {
     fn items(&self, gvr: &GroupVersionResource) -> &[Value] {
-        match ShadowController::for_gvr(gvr) {
-            Some(ShadowController::Deployment) => &self.deployments,
-            Some(ShadowController::ReplicaSet) if gvr.resource == "pods" => &self.pods,
-            Some(ShadowController::ReplicaSet) => &self.replicasets,
-            Some(ShadowController::EndpointSlice) => &self.endpointslices,
+        match DiffedKind::of(gvr) {
+            Some(DiffedKind::Deployment) => &self.deployments,
+            Some(DiffedKind::ReplicaSet) => &self.replicasets,
+            Some(DiffedKind::Pod) => &self.pods,
+            Some(DiffedKind::EndpointSlice) => &self.endpointslices,
             None => &[],
         }
     }
@@ -429,7 +447,13 @@ pub struct Divergence {
 /// Per-controller diff result.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ControllerDiff {
-    /// Raw intended writes recorded for this controller.
+    /// Reconciles the controller ran (settle + measure phases).
+    pub reconciles: u64,
+    /// Reconciles that returned an error (settle + measure phases); any
+    /// makes the verdict incomplete, since a failed reconcile may never
+    /// have recorded the write it meant to make.
+    pub reconcile_errors: u64,
+    /// Raw intended writes EMITTED by this controller (measure phase).
     pub intended_writes: u64,
     /// Evaluated units (deduplicated objects, RS pod sets, Services) whose
     /// intent matches the observed state.
@@ -770,11 +794,24 @@ fn active_owned_pods(state: &ObservedState, ns: &str, rs: &str) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// Intents of one controller, split by how they are evaluated.
+#[derive(Default)]
+struct ControllerIntents {
+    /// Last intent per (object, write kind).
+    named: BTreeMap<(String, WriteOp), IntendedWrite>,
+    pods: Vec<IntendedWrite>,
+    slices: Vec<IntendedWrite>,
+}
+
 /// Diffs the intended writes (recorded on the settled `before` state)
 /// against the `after` state observed once the measure window closed.
+///
+/// Each write is attributed to the controller that EMITTED it (the
+/// [`ShadowController`] paired with it), whatever kind it targets: the
+/// ReplicaSet writes of the Deployment controller land in `deployment`.
 #[must_use]
 pub fn diff_intents(
-    writes: &[RecordedWrite],
+    writes: &[(ShadowController, RecordedWrite)],
     before: &ObservedState,
     after: &ObservedState,
 ) -> DiffOutcome {
@@ -782,12 +819,10 @@ pub fn diff_intents(
     for c in ShadowController::ALL {
         out.controllers.insert(c, ControllerDiff::default());
     }
-    let mut named: BTreeMap<(ShadowController, String, WriteOp), IntendedWrite> = BTreeMap::new();
-    let mut pod_writes: Vec<IntendedWrite> = Vec::new();
-    let mut slice_writes: Vec<IntendedWrite> = Vec::new();
-    for w in writes {
+    let mut intents: BTreeMap<ShadowController, ControllerIntents> = BTreeMap::new();
+    for (ctrl, w) in writes {
         let iw = IntendedWrite::from_recorded(w);
-        let Some(ctrl) = ShadowController::for_gvr(&iw.gvr) else {
+        let Some(kind) = DiffedKind::of(&iw.gvr) else {
             let key = if iw.gvr.resource == "events" {
                 "events".to_owned()
             } else {
@@ -797,32 +832,29 @@ pub fn diff_intents(
             *n = n.saturating_add(1);
             continue;
         };
-        if let Some(c) = out.controllers.get_mut(&ctrl) {
-            c.intended_writes = c.intended_writes.saturating_add(1);
-        }
-        if iw.gvr.resource == "pods" {
-            pod_writes.push(iw);
-        } else if ctrl == ShadowController::EndpointSlice {
-            slice_writes.push(iw);
-        } else {
-            // Last intent per object and write kind wins.
-            let op = match iw.op {
-                WriteOp::Update => WriteOp::Create,
-                other => other,
-            };
-            named.insert((ctrl, iw.object_label(), op), iw);
+        let c = out.controllers.entry(*ctrl).or_default();
+        c.intended_writes = c.intended_writes.saturating_add(1);
+        let mine = intents.entry(*ctrl).or_default();
+        match kind {
+            DiffedKind::Pod => mine.pods.push(iw),
+            DiffedKind::EndpointSlice => mine.slices.push(iw),
+            DiffedKind::Deployment | DiffedKind::ReplicaSet => {
+                // Last intent per object and write kind wins.
+                let op = match iw.op {
+                    WriteOp::Update => WriteOp::Create,
+                    other => other,
+                };
+                mine.named.insert((iw.object_label(), op), iw);
+            }
         }
     }
-    for ((ctrl, _, _), iw) in &named {
-        if let Some(c) = out.controllers.get_mut(ctrl) {
+    for (ctrl, mine) in intents {
+        let c = out.controllers.entry(ctrl).or_default();
+        for iw in mine.named.values() {
             eval_named(c, iw, after);
         }
-    }
-    if let Some(c) = out.controllers.get_mut(&ShadowController::ReplicaSet) {
-        eval_pods(c, &pod_writes, before, after);
-    }
-    if let Some(c) = out.controllers.get_mut(&ShadowController::EndpointSlice) {
-        eval_slices(c, &slice_writes, before, after);
+        eval_pods(c, &mine.pods, before, after);
+        eval_slices(c, &mine.slices, before, after);
     }
     out
 }
@@ -1269,5 +1301,48 @@ mod tests {
         let (d, truncated) = diff_json(&Value::Object(a), &json!({}));
         assert_eq!(d.len(), MAX_FIELD_DIFFS);
         assert!(truncated);
+    }
+
+    fn delete(seq: u64, gvr: GroupVersionResource, ns: &str, name: &str) -> RecordedWrite {
+        RecordedWrite {
+            seq,
+            identity: rk_client_api::Identity::new("shadow-test"),
+            fencing_token: None,
+            op: DryRunOp::Delete {
+                target: rk_client_api::ObjectRef::namespaced(gvr, ns, name),
+                options: rk_client_api::DeleteOptions::default(),
+            },
+        }
+    }
+
+    /// Astra R1 P1 #4: a ReplicaSet write EMITTED by the Deployment
+    /// controller is a `deployment` intent (never re-bucketed under
+    /// `replicaset` by its target kind), so a `--controllers deployment`
+    /// report keeps its details and its totals agree.
+    #[test]
+    fn writes_are_attributed_to_the_emitting_controller_not_the_target_kind() {
+        let rs = GroupVersionResource::new("apps", "v1", "replicasets");
+        let observed = ObservedState {
+            replicasets: vec![json!({"metadata": {"namespace": "a", "name": "web-old"}})],
+            ..ObservedState::default()
+        };
+        let writes = [
+            (
+                ShadowController::Deployment,
+                delete(1, rs.clone(), "a", "web-old"),
+            ),
+            (ShadowController::Deployment, delete(2, rs, "a", "web-gone")),
+        ];
+        let out = diff_intents(&writes, &observed, &observed);
+        let dep = &out.controllers[&ShadowController::Deployment];
+        assert_eq!(dep.intended_writes, 2, "{dep:?}");
+        assert_eq!(dep.converged, 1, "{dep:?}");
+        assert_eq!(dep.diverged, 1, "{dep:?}");
+        assert_eq!(dep.divergences[0].kind, DivergenceKind::UnexpectedExtra);
+        assert!(dep.divergences[0].object.ends_with("/a/web-old"), "{dep:?}");
+        let rsc = &out.controllers[&ShadowController::ReplicaSet];
+        assert_eq!(rsc.intended_writes, 0, "{rsc:?}");
+        assert_eq!(rsc.diverged, 0, "{rsc:?}");
+        assert_eq!(out.total_divergences(), dep.diverged);
     }
 }

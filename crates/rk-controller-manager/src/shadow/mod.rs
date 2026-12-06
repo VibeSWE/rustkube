@@ -6,8 +6,9 @@
 //! controller, where RustKube would have written something different.
 //!
 //! **Zero-write invariant (two independent layers):**
-//! 1. Every controller writes through a JSON [`DryRunWriteSink`]: intended
-//!    writes are recorded in memory, never dispatched.
+//! 1. Every controller writes through its OWN JSON [`DryRunWriteSink`]:
+//!    intended writes are recorded in memory, never dispatched, and are
+//!    attributed to the controller that emitted them.
 //! 2. Every API call — informer LIST/WATCH, controller live re-checks, the
 //!    observed-state snapshots — goes through a strict
 //!    [`gate::ReadOnlyClient`], which refuses every `POST` / `PUT` /
@@ -17,8 +18,9 @@
 //!    verdict into [`Verdict::Incomplete`] (an intent escaped the recorder).
 //!
 //! The identity itself is meant to be read-only as well
-//! ([`rbac::SHADOW_RBAC_RULES`], `get`/`list`/`watch` on six kinds), which
-//! [`rbac::preflight_read_only`] verifies against the server.
+//! ([`rbac::SHADOW_RBAC_RULES`], `get`/`list`/`watch` on the six watched
+//! kinds plus `namespaces`), which [`rbac::preflight_read_only`] verifies
+//! against the server.
 //!
 //! **Evaluation model ([`run_shadow`]):**
 //! 1. *Settle* (`settle`, optional): informers + controllers run on fresh
@@ -33,6 +35,11 @@
 //!    cluster meanwhile matches (same normalized object, same net Pod
 //!    delta per ReplicaSet, same endpoint multiset per Service) converged;
 //!    everything else is a [`diff::Divergence`] with field-level diffs.
+//!
+//! A reconcile that returned an error (in either phase) may never have
+//! recorded the write it meant to make, so any `reconcile_errors` turns the
+//! verdict into [`Verdict::Incomplete`]: a run is never `zero-diff` without
+//! every reconcile having succeeded.
 
 pub mod diff;
 pub mod gate;
@@ -41,7 +48,7 @@ pub mod rbac;
 use core::hash::Hash;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_core::{Node, Pod, Service};
@@ -163,12 +170,17 @@ pub struct ShadowReport {
     pub mode: &'static str,
     /// Overall verdict.
     pub verdict: Verdict,
-    /// Sum of every controller's `diverged`.
+    /// Sum of every reported controller's `diverged`.
     pub total_divergences: u64,
+    /// Sum of every reported controller's `reconcile_errors` (any makes
+    /// the verdict [`Verdict::Incomplete`]).
+    pub reconcile_errors: u64,
     /// Settle window (ms).
     pub settle_ms: u64,
     /// Measure window (ms).
     pub measure_ms: u64,
+    /// Wall-clock duration of the whole run (both phases + snapshots, ms).
+    pub elapsed_ms: u64,
     /// Namespace restriction, if any.
     pub namespace: Option<String>,
     /// Read-only gate counters over the whole run.
@@ -201,6 +213,8 @@ impl ShadowReport {
     /// Recomputes [`Self::verdict`] (e.g. after attaching a preflight).
     pub fn refresh_verdict(&mut self) {
         let incomplete = !self.errors.is_empty()
+            || self.reconcile_errors > 0
+            || self.controllers.values().any(|c| c.reconcile_errors > 0)
             || self.gate.mutations_blocked > 0
             || self.gate.mutations_forwarded > 0
             || self
@@ -257,13 +271,28 @@ type Task = (
     JoinHandle<Result<ControllerStats, ControllerError>>,
 );
 
-/// Writes and errors of one phase.
+/// Reconcile counters per controller.
+type ReconcileStats = BTreeMap<ShadowController, ControllerStats>;
+
+/// Intended writes, each paired with the controller that emitted it.
+type AttributedWrites = Vec<(ShadowController, RecordedWrite)>;
+
+/// Writes, errors and reconcile counters of one phase.
 struct Phase {
-    writes: Vec<RecordedWrite>,
+    writes: AttributedWrites,
     errors: Vec<String>,
+    stats: ReconcileStats,
 }
 
-type ShadowCtx<C> = ControllerContext<ReadOnlyClient<C>, DryRunWriteSink>;
+fn add_stats(into: &mut ReconcileStats, c: ShadowController, s: &ControllerStats) {
+    let e = into.entry(c).or_default();
+    e.reconciles = e.reconciles.saturating_add(s.reconciles);
+    e.succeeded = e.succeeded.saturating_add(s.succeeded);
+    e.requeued = e.requeued.saturating_add(s.requeued);
+    e.requeued_after = e.requeued_after.saturating_add(s.requeued_after);
+    e.errors = e.errors.saturating_add(s.errors);
+    e.lease_aborts = e.lease_aborts.saturating_add(s.lease_aborts);
+}
 
 struct ShadowInformers {
     pods: SharedIndexInformer<Kube<Pod>>,
@@ -293,48 +322,81 @@ impl ShadowInformers {
 /// Spawns one built controller on a phase's stop signal.
 type Starter = Box<dyn FnOnce(ShutdownSignal) -> Task + Send>;
 
+/// The enabled controllers of a phase, each with its own recorder.
+struct Built {
+    starters: Vec<Starter>,
+    sinks: Vec<(ShadowController, DryRunWriteSink)>,
+}
+
+impl Built {
+    /// A fresh dry-run context whose writes are attributed to `c`.
+    fn ctx_for<C: RkClient + Clone + 'static>(
+        &mut self,
+        c: ShadowController,
+        gate: &ReadOnlyClient<C>,
+        cfg: &ShadowConfig,
+    ) -> ControllerContext<ReadOnlyClient<C>, DryRunWriteSink> {
+        let sink = DryRunWriteSink::with_format(ContentFormat::Json);
+        self.sinks.push((c, sink.clone()));
+        ControllerContext::new(gate.clone(), sink, cfg.request.clone(), cfg.clock.clone())
+    }
+
+    /// Every recorded write, attributed to its emitting controller.
+    fn recorded_writes(&self) -> AttributedWrites {
+        self.sinks
+            .iter()
+            .flat_map(|(c, s)| s.recorded_writes().into_iter().map(move |w| (*c, w)))
+            .collect()
+    }
+}
+
 /// Builds the enabled controllers (before the informers start).
 fn build_controllers<C: RkClient + Clone + 'static>(
-    ctx: &ShadowCtx<C>,
+    gate: &ReadOnlyClient<C>,
     inf: &ShadowInformers,
     cfg: &ShadowConfig,
-) -> Result<Vec<Starter>, ControllerError> {
+) -> Result<Built, ControllerError> {
     let conf = |n: ControllerName| {
         ControllerConfig::new(n.as_str()).with_max_concurrent_reconciles(cfg.workers)
     };
-    let mut out: Vec<Starter> = Vec::new();
+    let mut built = Built {
+        starters: Vec::new(),
+        sinks: Vec::new(),
+    };
     if cfg.enabled(ShadowController::ReplicaSet) {
+        let ctx = built.ctx_for(ShadowController::ReplicaSet, gate, cfg);
         let exp =
             ControllerExpectations::with_ttl(DEFAULT_EXPECTATIONS_TIMEOUT, cfg.clock.clone())?;
         let c = Arc::new(
-            ReplicaSetController::new(ctx.clone(), &inf.rss, &inf.pods, exp).into_controller(
+            ReplicaSetController::new(ctx, &inf.rss, &inf.pods, exp).into_controller(
                 conf(ControllerName::ReplicaSet),
                 &inf.rss,
                 &inf.pods,
             )?,
         );
-        out.push(Box::new(move |s| {
+        built.starters.push(Box::new(move |s| {
             (ShadowController::ReplicaSet, spawn_controller(c, s))
         }));
     }
     if cfg.enabled(ShadowController::Deployment) {
+        let ctx = built.ctx_for(ShadowController::Deployment, gate, cfg);
         let c = Arc::new(
-            DeploymentController::new(ctx.clone(), &inf.deps, &inf.rss, &inf.pods)
-                .into_controller(
-                    conf(ControllerName::Deployment),
-                    &inf.deps,
-                    &inf.rss,
-                    &inf.pods,
-                )?,
+            DeploymentController::new(ctx, &inf.deps, &inf.rss, &inf.pods).into_controller(
+                conf(ControllerName::Deployment),
+                &inf.deps,
+                &inf.rss,
+                &inf.pods,
+            )?,
         );
-        out.push(Box::new(move |s| {
+        built.starters.push(Box::new(move |s| {
             (ShadowController::Deployment, spawn_controller(c, s))
         }));
     }
     if cfg.enabled(ShadowController::EndpointSlice) {
+        let ctx = built.ctx_for(ShadowController::EndpointSlice, gate, cfg);
         let c = Arc::new(
             EndpointSliceController::new(
-                ctx.clone(),
+                ctx,
                 &inf.svcs,
                 &inf.pods,
                 &inf.nodes,
@@ -349,17 +411,24 @@ fn build_controllers<C: RkClient + Clone + 'static>(
                 &inf.slices,
             )?,
         );
-        out.push(Box::new(move |s| {
+        built.starters.push(Box::new(move |s| {
             (ShadowController::EndpointSlice, spawn_controller(c, s))
         }));
     }
-    Ok(out)
+    Ok(built)
 }
 
-async fn drain(tasks: Vec<Task>, grace: Duration, errors: &mut Vec<String>) {
+/// Joins every controller task, keeping its [`ControllerStats`] (the
+/// reconcile errors decide the verdict) and its failure, if any.
+async fn drain(
+    tasks: Vec<Task>,
+    grace: Duration,
+    errors: &mut Vec<String>,
+    stats: &mut ReconcileStats,
+) {
     for (name, mut task) in tasks {
         match tokio::time::timeout(grace, &mut task).await {
-            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Ok(s))) => add_stats(stats, name, &s),
             Ok(Ok(Err(e))) => errors.push(format!("{}: {e}", name.as_str())),
             Ok(Err(e)) => errors.push(format!("{}: task failed: {e}", name.as_str())),
             Err(_elapsed) => {
@@ -381,14 +450,8 @@ async fn run_phase<C: RkClient + Clone + 'static>(
         InformerConfig::default().with_request_context(cfg.request.clone()),
     );
     let inf = ShadowInformers::new(&factory, cfg)?;
-    let sink = DryRunWriteSink::with_format(ContentFormat::Json);
-    let ctx = ControllerContext::new(
-        gate.clone(),
-        sink.clone(),
-        cfg.request.clone(),
-        cfg.clock.clone(),
-    );
-    let starters = build_controllers(&ctx, &inf, cfg)?;
+    let mut built = build_controllers(gate, &inf, cfg)?;
+    let starters = core::mem::take(&mut built.starters);
     let informers = factory.start()?;
     match tokio::time::timeout(cfg.sync_timeout, informers.wait_for_cache_sync()).await {
         Ok(Ok(())) => {}
@@ -409,15 +472,17 @@ async fn run_phase<C: RkClient + Clone + 'static>(
     tokio::time::sleep(window).await;
     stop.shutdown();
     let mut errors = Vec::new();
-    Box::pin(drain(tasks, cfg.drain_grace, &mut errors)).await;
+    let mut stats = ReconcileStats::new();
+    Box::pin(drain(tasks, cfg.drain_grace, &mut errors, &mut stats)).await;
     for r in Box::pin(informers.shutdown_and_join()).await {
         if let Err(e) = r {
             errors.push(format!("informer: {e}"));
         }
     }
     Ok(Phase {
-        writes: sink.recorded_writes(),
+        writes: built.recorded_writes(),
         errors,
+        stats,
     })
 }
 
@@ -469,42 +534,207 @@ pub async fn run_shadow<C: RkClient + Clone + 'static>(
                 .to_owned(),
         ));
     }
+    let started = Instant::now();
     let gate = ReadOnlyClient::new(client);
     let mut errors = Vec::new();
+    let mut stats = ReconcileStats::new();
     let mut warmup_writes = 0u64;
     if !cfg.settle.is_zero() {
         let p = Box::pin(run_phase(&gate, cfg, cfg.settle)).await?;
         warmup_writes = u64::try_from(p.writes.len()).unwrap_or(u64::MAX);
         errors.extend(p.errors.into_iter().map(|e| format!("settle: {e}")));
+        for (c, s) in &p.stats {
+            add_stats(&mut stats, *c, s);
+        }
     }
     let before = Box::pin(snapshot(&gate, cfg)).await?;
     let p = Box::pin(run_phase(&gate, cfg, cfg.measure)).await?;
     errors.extend(p.errors.into_iter().map(|e| format!("measure: {e}")));
+    for (c, s) in &p.stats {
+        add_stats(&mut stats, *c, s);
+    }
     let after = Box::pin(snapshot(&gate, cfg)).await?;
     let outcome = diff_intents(&p.writes, &before, &after);
-    let total_divergences = outcome.total_divergences();
+    let mut report = build_report(cfg, outcome, &stats, gate.stats().summary(), errors);
+    report.warmup_writes = warmup_writes;
+    report.cluster_changed_during_measure = before.fingerprint() != after.fingerprint();
+    report.observed = after.counts();
+    report.elapsed_ms = millis(started.elapsed());
+    report.refresh_verdict();
+    Ok(report)
+}
+
+/// Assembles the report of the ENABLED controllers: their diffs (every
+/// intent attributed to its emitting controller), reconcile counters and
+/// the totals over exactly the controllers reported.
+fn build_report(
+    cfg: &ShadowConfig,
+    outcome: DiffOutcome,
+    stats: &ReconcileStats,
+    gate: GateSummary,
+    errors: Vec<String>,
+) -> ShadowReport {
+    let controllers: BTreeMap<&'static str, ControllerDiff> = outcome
+        .controllers
+        .into_iter()
+        .filter(|(c, _)| cfg.enabled(*c))
+        .map(|(c, mut d)| {
+            if let Some(s) = stats.get(&c) {
+                d.reconciles = s.reconciles;
+                d.reconcile_errors = s.errors;
+            }
+            (c.as_str(), d)
+        })
+        .collect();
+    let sum = |f: fn(&ControllerDiff) -> u64| {
+        controllers
+            .values()
+            .fold(0u64, |a, d| a.saturating_add(f(d)))
+    };
     let mut report = ShadowReport {
         schema: REPORT_SCHEMA,
         mode: "shadow-read-only",
         verdict: Verdict::ZeroDiff,
-        total_divergences,
+        total_divergences: sum(|d| d.diverged),
+        reconcile_errors: sum(|d| d.reconcile_errors),
         settle_ms: millis(cfg.settle),
         measure_ms: millis(cfg.measure),
+        elapsed_ms: 0,
         namespace: cfg.namespace.clone(),
-        gate: gate.stats().summary(),
+        gate,
         rbac_preflight: None,
-        warmup_writes,
-        cluster_changed_during_measure: before.fingerprint() != after.fingerprint(),
-        observed: after.counts(),
-        controllers: outcome
-            .controllers
-            .into_iter()
-            .filter(|(c, _)| cfg.enabled(*c))
-            .map(|(c, d)| (c.as_str(), d))
-            .collect(),
+        warmup_writes: 0,
+        cluster_changed_during_measure: false,
+        observed: ObservedCounts::default(),
+        controllers,
         ignored_writes: outcome.ignored_writes,
         errors,
     };
     report.refresh_verdict();
-    Ok(report)
+    report
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use rk_client_api::{DeleteOptions, GroupVersionResource, ObjectRef};
+    use rk_controller_runtime::DryRunOp;
+    use serde_json::json;
+
+    use super::*;
+
+    /// Astra R1 P1 #3: reconciles that FAILED before recording a write
+    /// leave zero intents, but must never produce `zero-diff` / exit 0.
+    #[tokio::test]
+    async fn reconcile_errors_without_writes_fail_the_verdict() {
+        let tasks: Vec<Task> = vec![(
+            ShadowController::ReplicaSet,
+            tokio::spawn(async {
+                Ok(ControllerStats {
+                    reconciles: 3,
+                    errors: 2,
+                    ..ControllerStats::default()
+                })
+            }),
+        )];
+        let mut errors = Vec::new();
+        let mut stats = ReconcileStats::new();
+        Box::pin(drain(
+            tasks,
+            Duration::from_secs(5),
+            &mut errors,
+            &mut stats,
+        ))
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let empty = ObservedState::default();
+        let outcome = diff_intents(&[], &empty, &empty);
+        let report = build_report(
+            &ShadowConfig::default(),
+            outcome,
+            &stats,
+            GateSummary::default(),
+            errors,
+        );
+        assert_eq!(report.total_divergences, 0);
+        assert_eq!(report.controllers["replicaset"].intended_writes, 0);
+        assert_eq!(report.controllers["replicaset"].reconciles, 3);
+        assert_eq!(report.controllers["replicaset"].reconcile_errors, 2);
+        assert_eq!(report.reconcile_errors, 2);
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        assert_ne!(report.verdict.exit_code(), 0);
+        assert!(
+            report.to_json().contains("\"reconcile_errors\": 2"),
+            "{}",
+            report.to_json()
+        );
+
+        // The same counters without errors are a clean zero-diff.
+        let mut ok = ReconcileStats::new();
+        add_stats(
+            &mut ok,
+            ShadowController::ReplicaSet,
+            &ControllerStats {
+                reconciles: 3,
+                succeeded: 3,
+                ..ControllerStats::default()
+            },
+        );
+        let report = build_report(
+            &ShadowConfig::default(),
+            diff_intents(&[], &empty, &empty),
+            &ok,
+            GateSummary::default(),
+            Vec::new(),
+        );
+        assert_eq!(report.verdict, Verdict::ZeroDiff);
+    }
+
+    /// Astra R1 P1 #4: with `--controllers deployment`, the ReplicaSet
+    /// writes the Deployment controller emitted stay in the report details
+    /// and the totals count exactly the reported divergences.
+    #[test]
+    fn deployment_only_report_keeps_its_replicaset_intents_and_totals() {
+        let rs = GroupVersionResource::new("apps", "v1", "replicasets");
+        let observed = ObservedState {
+            replicasets: vec![json!({"metadata": {"namespace": "a", "name": "web-old"}})],
+            ..ObservedState::default()
+        };
+        let write = RecordedWrite {
+            seq: 1,
+            identity: Identity::new("shadow-test"),
+            fencing_token: None,
+            op: DryRunOp::Delete {
+                target: ObjectRef::namespaced(rs, "a", "web-old"),
+                options: DeleteOptions::default(),
+            },
+        };
+        let outcome = diff_intents(
+            &[(ShadowController::Deployment, write)],
+            &observed,
+            &observed,
+        );
+        let cfg = ShadowConfig {
+            controllers: vec![ShadowController::Deployment],
+            ..ShadowConfig::default()
+        };
+        let report = build_report(
+            &cfg,
+            outcome,
+            &ReconcileStats::new(),
+            GateSummary::default(),
+            Vec::new(),
+        );
+        assert_eq!(
+            report.controllers.keys().copied().collect::<Vec<_>>(),
+            ["deployment"]
+        );
+        let d = &report.controllers["deployment"];
+        assert_eq!(d.intended_writes, 1, "{d:?}");
+        assert_eq!(d.diverged, 1, "{d:?}");
+        assert_eq!(d.divergences.len(), 1, "{d:?}");
+        assert!(d.divergences[0].object.ends_with("/a/web-old"), "{d:?}");
+        assert_eq!(report.total_divergences, 1);
+        assert_eq!(report.verdict, Verdict::Diverged);
+    }
 }

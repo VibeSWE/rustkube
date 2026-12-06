@@ -18,9 +18,10 @@
 #                               admin identity, mints a token for the read-only
 #                               ServiceAccount, converges a Deployment + Service, then:
 #                                 1. shadows with the read-only identity: exit 0, zero-diff
-#                                    report, RBAC preflight read-only, and the server audit
-#                                    log shows ONLY get/list/watch (+ SelfSubjectAccessReview
-#                                    POSTs) from that identity;
+#                                    report with positive evidence (see evidence_errors), RBAC
+#                                    preflight read-only, and the server audit log shows ONLY
+#                                    get/list/watch (+ SelfSubject{Access,Rules}Review POSTs)
+#                                    from that identity;
 #                                 2. shadows with the ADMIN identity: refused (exit 4) by the
 #                                    preflight before any controller starts;
 #                                 3. shadows with the ADMIN identity and --rbac-preflight=off:
@@ -29,12 +30,18 @@
 #   --target-kubeconfig FILE    one shadow run against an EXTERNAL cluster (test VM; the
 #                               operator applied rbac-readonly.yaml and handed over the
 #                               read-only kubeconfig). Never applies anything; the harness
-#                               only checks report / exit-code agreement and the verdict.
+#                               checks report / exit-code agreement, the verdict, and positive
+#                               evidence: preflight present and read-only, reads > 0,
+#                               observations > 0, zero reconcile errors, every controller
+#                               reconciled, and a measured window >= --min-window (default:
+#                               --measure). `--measure` / `--duration` may be days long
+#                               (e.g. 168h for the 7-day exit criterion): the run timeout is
+#                               settle + measure + sync bounds + a grace period, never capped.
 #
-# Every artifact (kubeconfigs, tokens, reports, server data, audit log) lives in ONE
-# private 0700 directory under $TMPDIR (secrets 0600) that is removed on exit,
-# including on SIGTERM / SIGINT (exit 143 / 130), together with every child process
-# group the harness started.
+# Every artifact (kubeconfigs, tokens, reports, server data, audit log, server log) lives in
+# ONE private 0700 directory under $TMPDIR (files 0600; the harness runs with umask 077, which
+# its children inherit) that is removed on exit, including on SIGTERM / SIGINT (exit 143 /
+# 130), together with every child process group the harness started.
 #
 # Exit codes: 0 PASS, 1 FAIL, 2 usage, 130/143 interrupted.
 
@@ -69,6 +76,7 @@ SHADOW_ROLE = "rustkube:controller-shadow:read-only"
 SHADOW_USER = f"system:serviceaccount:{SHADOW_NS}:{SHADOW_SA}"
 REPORT_SCHEMA = "rustkube.dev/controller-shadow-report/v1"
 SHADOW_KINDS = (
+    ("", "namespaces"),
     ("", "nodes"),
     ("", "pods"),
     ("", "services"),
@@ -76,8 +84,33 @@ SHADOW_KINDS = (
     ("apps", "replicasets"),
     ("discovery.k8s.io", "endpointslices"),
 )
-# 6 kinds x (3 reads + 5 writes) + 2 event kinds x 5 writes.
-PREFLIGHT_REVIEWS = len(SHADOW_KINDS) * (len(READ_VERBS) + len(WRITE_VERBS)) + 2 * len(WRITE_VERBS)
+# Mirror of rk_controller_manager::shadow::rbac::WRITE_PROBES: every (group, resource) whose
+# writes the preflight proves denied, with the mutating subresources probed besides it.
+WRITE_PROBES = (
+    ("", "pods", ("status", "eviction", "binding", "ephemeralcontainers", "resize", "exec", "attach", "portforward")),
+    ("", "nodes", ("status", "proxy")),
+    ("", "services", ("status", "proxy")),
+    ("", "namespaces", ("status", "finalize")),
+    ("", "endpoints", ()),
+    ("", "serviceaccounts", ("token",)),
+    ("", "events", ()),
+    ("events.k8s.io", "events", ()),
+    ("apps", "deployments", ("status", "scale", "finalizers")),
+    ("apps", "replicasets", ("status", "scale", "finalizers")),
+    ("apps", "statefulsets", ("status", "scale", "finalizers")),
+    ("apps", "daemonsets", ("status", "finalizers")),
+    ("batch", "jobs", ("status", "finalizers")),
+    ("batch", "cronjobs", ("status",)),
+    ("discovery.k8s.io", "endpointslices", ()),
+)
+WRITE_TARGETS = sum(1 + len(subs) for _, _, subs in WRITE_PROBES)
+# SelfSubjectAccessReviews per preflight (rbac::PREFLIGHT_ACCESS_REVIEWS); one
+# SelfSubjectRulesReview per namespace comes on top.
+PREFLIGHT_ACCESS_REVIEWS = len(SHADOW_KINDS) * len(READ_VERBS) + WRITE_TARGETS * len(WRITE_VERBS)
+REVIEW_RESOURCES = ("selfsubjectaccessreviews", "selfsubjectrulesreviews")
+# Run-timeout model: both phases sync informers (--sync-timeout each), drain, snapshot.
+SYNC_TIMEOUT_S = 60.0
+TIMEOUT_GRACE_S = 300.0
 VERDICT_EXIT = {"zero-diff": 0, "diverged": 1, "incomplete": 3}
 EXIT_USAGE = 2
 EXIT_REFUSED = 4
@@ -103,6 +136,34 @@ def expect(cond: object, msg: object = "check failed") -> None:
 
 def log(msg: str) -> None:
     print(f"[{GATE}] {msg}", file=sys.stderr, flush=True)
+
+
+def harden_umask() -> int:
+    """Every file / dir the harness or its children create is private (0600 / 0700)."""
+    return os.umask(0o077)
+
+
+def open_private(path: Path):
+    """A NEW 0600 file (never follows a symlink, never reuses an existing file)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def parse_duration(v: str) -> float:
+    """Seconds of a `rustkube` duration (500ms, 30s, 2m, 1h or bare seconds)."""
+    m = re.fullmatch(r"(\d+)(ms|h|m|s)?", v.strip())
+    if m is None:
+        raise GateFailure(f"not a duration like 30s / 2m / 168h: {v!r}")
+    n = int(m.group(1))
+    return {"ms": n / 1000.0, "h": n * 3600.0, "m": n * 60.0, "s": float(n), None: float(n)}[m.group(2)]
+
+
+def shadow_timeout(settle_s: float, measure_s: float, sync_s: float = SYNC_TIMEOUT_S) -> float:
+    """Wall-clock bound of one shadow run: both windows, both informer syncs, a grace period.
+
+    Scales with the requested windows (a 7-day --measure gets > 7 days); never capped."""
+    return settle_s + measure_s + 2 * sync_s + TIMEOUT_GRACE_S
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +438,11 @@ def report_errors(obj: dict, exit_code: int, *, want_zero_diff: bool) -> list[st
             errs.append(f"{name}: diverged={c.get('diverged')} but {len(c.get('divergences') or [])} divergences listed")
     if (verdict == "zero-diff") != (total == 0 and not obj.get("errors") and verdict != "incomplete"):
         errs.append(f"verdict {verdict} inconsistent with {total} divergences / errors {obj.get('errors')}")
+    rec_total = sum(int(c.get("reconcile_errors", 0)) for c in ctrls.values())
+    if "reconcile_errors" in obj and rec_total != obj.get("reconcile_errors"):
+        errs.append(f"reconcile_errors {obj.get('reconcile_errors')} != sum of controllers {rec_total}")
+    if (rec_total or obj.get("reconcile_errors")) and verdict != "incomplete":
+        errs.append(f"{max(rec_total, int(obj.get('reconcile_errors') or 0))} failed reconcile(s) but verdict {verdict}")
     gate = obj.get("gate") or {}
     if gate.get("mutations_forwarded") != 0:
         errs.append(f"ZERO-WRITE INVARIANT: {gate.get('mutations_forwarded')} mutating request(s) forwarded")
@@ -393,6 +459,44 @@ def report_errors(obj: dict, exit_code: int, *, want_zero_diff: bool) -> list[st
             errs.append(f"report lacks controllers {missing}")
         if gate.get("mutations_blocked"):
             errs.append(f"{gate.get('mutations_blocked')} mutation(s) had to be refused: {gate.get('blocked')}")
+    return errs
+
+
+def evidence_errors(obj: dict, *, controllers: tuple[str, ...] = CONTROLLERS, min_window_s: float = 0.0) -> list[str]:
+    """Positive evidence a passing report must carry (an empty / blind run is never a PASS)."""
+    if obj.get("ok") is False or obj.get("schema") != REPORT_SCHEMA:
+        return ["no shadow report"]
+    errs: list[str] = []
+    pre = obj.get("rbac_preflight")
+    if not isinstance(pre, dict):
+        errs.append("no RBAC preflight in the report (run with --rbac-preflight required)")
+    else:
+        if pre.get("writes_denied") is not True or pre.get("reads_allowed") is not True:
+            errs.append(f"preflight not read-only: reads_allowed={pre.get('reads_allowed')} writes_denied={pre.get('writes_denied')}")
+        if int(pre.get("access_review_posts") or 0) < PREFLIGHT_ACCESS_REVIEWS:
+            errs.append(f"preflight sent {pre.get('access_review_posts')} reviews < {PREFLIGHT_ACCESS_REVIEWS}")
+        if not pre.get("rules_reviews"):
+            errs.append("preflight reviewed no namespace's rules")
+    if int((obj.get("gate") or {}).get("reads_forwarded") or 0) <= 0:
+        errs.append("zero reads: the run observed nothing")
+    observed = obj.get("observed") or {}
+    if sum(int(observed.get(k) or 0) for k in ("deployments", "replicasets", "pods", "endpointslices")) <= 0:
+        errs.append(f"zero observations: {observed}")
+    if obj.get("reconcile_errors") != 0:
+        errs.append(f"reconcile_errors={obj.get('reconcile_errors')} (must be present and 0)")
+    ctrls = obj.get("controllers") or {}
+    if sorted(ctrls) != sorted(controllers):
+        errs.append(f"controllers {sorted(ctrls)} != requested {sorted(controllers)}")
+    idle = [n for n, c in ctrls.items() if int(c.get("reconciles") or 0) <= 0]
+    if idle:
+        errs.append(f"controllers that never reconciled: {idle}")
+    window_ms = min_window_s * 1000.0
+    measure_ms = float(obj.get("measure_ms") or 0)
+    elapsed_ms = float(obj.get("elapsed_ms") or 0)
+    if measure_ms < window_ms:
+        errs.append(f"measure window {measure_ms:.0f}ms < required {window_ms:.0f}ms")
+    if elapsed_ms < max(window_ms, measure_ms + float(obj.get("settle_ms") or 0)):
+        errs.append(f"run lasted {elapsed_ms:.0f}ms, shorter than its windows / the required {window_ms:.0f}ms")
     return errs
 
 
@@ -423,7 +527,7 @@ def audit_check(lines: list[str], user: str, *, allow_reviews: bool) -> tuple[in
             allow_reviews
             and verb == "create"
             and rec.get("apiGroup") == "authorization.k8s.io"
-            and rec.get("resource") == "selfsubjectaccessreviews"
+            and rec.get("resource") in REVIEW_RESOURCES
         ):
             reviews += 1
         else:
@@ -687,7 +791,7 @@ def live(bin_dir: Path, work: PrivateWorkdir, settle: str, measure: str) -> list
         "--wal-fdatasync", "--allow-volatile-wal", "--audit-log", str(audit),
     ]
     log(f"starting shipped server: {' '.join(cmd[1:])}")
-    with open(server_log, "wb") as logf:
+    with open_private(server_log) as logf:
         server = spawn(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT)
     admin_kc = data / "admin.kubeconfig"
     try:
@@ -724,27 +828,32 @@ def _live_checks(rustkube: Path, work: PrivateWorkdir, server: subprocess.Popen,
     wait_for("cluster settled", lambda: settled(api), 60, server)
     passed.append("server converged Deployment web (2 replicas) and its EndpointSlice")
     admin_user = admin_username(api)
-    window = ["--settle", settle, "--measure", measure, "--sync-timeout", "60s"]
+    window = ["--settle", settle, "--measure", measure, "--sync-timeout", f"{int(SYNC_TIMEOUT_S)}s"]
+    timeout = shadow_timeout(parse_duration(settle), parse_duration(measure))
 
-    # 1. Read-only identity: zero-diff, preflight read-only, audit shows reads only.
+    # 1. Read-only identity: zero-diff with positive evidence, preflight read-only
+    #    (access reviews + one rules review per namespace), audit shows reads only.
     s0 = last_seq(audit)
-    r = run_shadow(rustkube, work, "read-only", ro_kc, window, 300)
+    r = run_shadow(rustkube, work, "read-only", ro_kc, window, timeout)
     time.sleep(1.0)
     s1 = last_seq(audit)
     check_run(r, "read-only", want_rc=0, want_zero_diff=True)
+    ev = evidence_errors(r.obj, min_window_s=parse_duration(measure))
+    expect(not ev, f"read-only: no positive evidence: {ev}")
     pre = r.obj.get("rbac_preflight") or {}
-    expect(pre.get("reads_allowed") and pre.get("writes_denied"), f"preflight not read-only: {pre}")
-    expect(pre.get("access_review_posts") == PREFLIGHT_REVIEWS, f"preflight posts {pre.get('access_review_posts')} != {PREFLIGHT_REVIEWS}")
-    expect((r.obj.get("observed") or {}).get("deployments", 0) >= 1, f"observed nothing: {r.obj.get('observed')}")
+    swept = sorted(x.get("namespace") for x in pre.get("rules_reviews") or [])
+    expect({SHADOW_NS, E2E_NS} <= set(swept), f"rules reviews skipped namespaces: {swept}")
+    want_posts = PREFLIGHT_ACCESS_REVIEWS + len(swept)
+    expect(pre.get("access_review_posts") == want_posts, f"preflight posts {pre.get('access_review_posts')} != {want_posts}")
     reads, reviews, bad = audit_check(audit_lines(audit, s0, s1), SHADOW_USER, allow_reviews=True)
     expect(not bad, f"read-only identity sent non-read requests: {bad}")
-    expect(reviews == PREFLIGHT_REVIEWS, f"audit shows {reviews} access reviews, report says {PREFLIGHT_REVIEWS}")
+    expect(reviews == want_posts, f"audit shows {reviews} access / rules reviews, report says {want_posts}")
     expect(reads > 0, "audit shows no reads by the shadow identity")
-    passed.append(f"read-only shadow: zero-diff, preflight read-only, audit: {reads} reads + {reviews} access reviews, 0 writes")
+    passed.append(f"read-only shadow: zero-diff, preflight read-only ({len(swept)} namespaces swept), audit: {reads} reads + {reviews} reviews, 0 writes")
 
     # 2. Over-privileged (admin) identity: refused by the preflight, nothing started.
     s0 = last_seq(audit)
-    r = run_shadow(rustkube, work, "admin-refused", admin_kc, window, 120)
+    r = run_shadow(rustkube, work, "admin-refused", admin_kc, window, timeout)
     time.sleep(1.0)
     s1 = last_seq(audit)
     check_run(r, "admin-refused", want_rc=EXIT_REFUSED, want_zero_diff=False)
@@ -756,7 +865,7 @@ def _live_checks(rustkube: Path, work: PrivateWorkdir, server: subprocess.Popen,
 
     # 3. Over-privileged token with the preflight OFF: the client gate alone holds.
     s0 = last_seq(audit)
-    r = run_shadow(rustkube, work, "admin-gate-only", admin_kc, [*window, "--rbac-preflight", "off"], 300)
+    r = run_shadow(rustkube, work, "admin-gate-only", admin_kc, [*window, "--rbac-preflight", "off"], timeout)
     time.sleep(1.0)
     s1 = last_seq(audit)
     check_run(r, "admin-gate-only", want_rc=0, want_zero_diff=True)
@@ -766,11 +875,20 @@ def _live_checks(rustkube: Path, work: PrivateWorkdir, server: subprocess.Popen,
     return passed
 
 
-def target(rustkube: Path, work: PrivateWorkdir, kubeconfig: Path, settle: str, measure: str) -> list[str]:
+def target(rustkube: Path, work: PrivateWorkdir, kubeconfig: Path, settle: str, measure: str, min_window: str | None) -> list[str]:
     expect(kubeconfig.is_file(), f"--target-kubeconfig {kubeconfig} is not a file")
-    r = run_shadow(rustkube, work, "target", kubeconfig, ["--settle", settle, "--measure", measure], 900)
+    settle_s, measure_s = parse_duration(settle), parse_duration(measure)
+    min_window_s = parse_duration(min_window) if min_window else measure_s
+    expect(measure_s >= min_window_s, f"--measure {measure} is shorter than --min-window {min_window}")
+    timeout = shadow_timeout(settle_s, measure_s)
+    log(f"target run: settle {settle_s:.0f}s + measure {measure_s:.0f}s, timeout {timeout:.0f}s")
+    extra = ["--settle", settle, "--measure", measure, "--sync-timeout", f"{int(SYNC_TIMEOUT_S)}s", "--rbac-preflight", "required"]
+    r = run_shadow(rustkube, work, "target", kubeconfig, extra, timeout)
     check_run(r, "target", want_rc=0, want_zero_diff=True)
-    return [f"target cluster: zero-diff ({json.dumps({k: v.get('intended_writes') for k, v in (r.obj.get('controllers') or {}).items()})} intended writes)"]
+    ev = evidence_errors(r.obj, min_window_s=min_window_s)
+    expect(not ev, f"target: no positive evidence: {ev}")
+    writes = {k: v.get("intended_writes") for k, v in (r.obj.get("controllers") or {}).items()}
+    return [f"target cluster: zero-diff over {r.obj.get('elapsed_ms', 0) / 1000:.0f}s, {r.obj['gate']['reads_forwarded']} reads, observed {r.obj.get('observed')}, intended writes {json.dumps(writes)}"]
 
 
 # ---------------------------------------------------------------------------
@@ -782,19 +900,36 @@ def _report(verdict: str, divs: dict[str, list[dict]] | None = None, **over) -> 
     ctrls = {}
     for c in CONTROLLERS:
         d = (divs or {}).get(c, [])
-        ctrls[c] = {"intended_writes": len(d), "converged": 0, "diverged": len(d), "divergences": d}
+        ctrls[c] = {"reconciles": 4, "reconcile_errors": 0, "intended_writes": len(d), "converged": 0, "diverged": len(d), "divergences": d}
     rep = {
         "schema": REPORT_SCHEMA,
         "mode": "shadow-read-only",
         "verdict": verdict,
         "total_divergences": sum(len(v) for v in (divs or {}).values()),
+        "reconcile_errors": 0,
+        "settle_ms": 5000,
+        "measure_ms": 8000,
+        "elapsed_ms": 14000,
         "gate": {"reads_forwarded": 10, "mutations_blocked": 0, "mutations_forwarded": 0, "access_reviews_forwarded": 0, "blocked": []},
         "rbac_preflight": None,
+        "observed": {"deployments": 1, "replicasets": 1, "pods": 2, "endpointslices": 1},
         "controllers": ctrls,
         "errors": [],
     }
     rep.update(over)
     return rep
+
+
+def _preflight(**over) -> dict:
+    pre = {
+        "checks": [],
+        "rules_reviews": [{"namespace": "default", "incomplete": False, "evaluation_error": "", "write_grants": []}],
+        "reads_allowed": True,
+        "writes_denied": True,
+        "access_review_posts": PREFLIGHT_ACCESS_REVIEWS + 1,
+    }
+    pre.update(over)
+    return pre
 
 
 def _self_test_rbac() -> None:
@@ -837,12 +972,64 @@ def _self_test_reports() -> None:
     expect(report_errors(over, 0, want_zero_diff=False), "over-privileged identity with a zero-diff verdict accepted")
     incomplete = _report("incomplete", errors=["measure: boom"])
     expect(report_errors(incomplete, 3, want_zero_diff=False) == [], "incomplete report rejected")
+    # Astra R1 P1 #3: failed reconciles (even with zero intents) are never zero-diff.
+    failed = _report("zero-diff", reconcile_errors=2)
+    failed["controllers"]["replicaset"]["reconcile_errors"] = 2
+    expect(any("failed reconcile" in e for e in report_errors(failed, 0, want_zero_diff=False)), "reconcile errors with a zero-diff verdict accepted")
+    failed_inc = dict(failed, verdict="incomplete")
+    expect(report_errors(failed_inc, 3, want_zero_diff=False) == [], report_errors(failed_inc, 3, want_zero_diff=False))
     for kind, code in FAILURE_EXIT.items():
         f = {"ok": False, "error": {"kind": kind, "exit_code": code}}
         expect(report_errors(f, code, want_zero_diff=False) == [], f"{kind} failure rejected")
         expect(report_errors(f, 0, want_zero_diff=False), f"{kind} failure with exit 0 accepted")
         expect(report_errors(f, code, want_zero_diff=True), f"{kind} failure accepted as zero-diff")
     expect(report_errors({"schema": "x"}, 0, want_zero_diff=False), "foreign JSON accepted")
+
+
+def _self_test_evidence() -> None:
+    """Astra R1 P1 #5: blind / empty / preflight-less runs are never a PASS; long windows are supported."""
+    good = _report("zero-diff", rbac_preflight=_preflight())
+    expect(evidence_errors(good, min_window_s=8.0) == [], evidence_errors(good, min_window_s=8.0))
+    blank = {k: v for k, v in good.items() if k not in ("observed", "reconcile_errors", "elapsed_ms")}
+    blank["gate"] = dict(good["gate"], reads_forwarded=0)
+    blank["rbac_preflight"] = None
+    blank["controllers"] = {}
+    errs = " ".join(evidence_errors(blank))
+    for needle in ("no RBAC preflight", "zero reads", "zero observations", "reconcile_errors", "controllers", "run lasted"):
+        expect(needle in errs, f"empty report: {needle!r} not flagged: {errs}")
+    cases = {
+        "no-preflight": _report("zero-diff"),
+        "writes-allowed": _report("zero-diff", rbac_preflight=_preflight(writes_denied=False)),
+        "no-namespace-sweep": _report("zero-diff", rbac_preflight=_preflight(rules_reviews=[])),
+        "few-reviews": _report("zero-diff", rbac_preflight=_preflight(access_review_posts=58)),
+        "zero-reads": _report("zero-diff", rbac_preflight=_preflight(), gate=dict(good["gate"], reads_forwarded=0)),
+        "zero-observations": _report("zero-diff", rbac_preflight=_preflight(), observed={"deployments": 0, "replicasets": 0, "pods": 0, "endpointslices": 0}),
+        "reconcile-errors": _report("zero-diff", rbac_preflight=_preflight(), reconcile_errors=1),
+        "missing-reconcile-errors": {k: v for k, v in good.items() if k != "reconcile_errors"},
+        "missing-controller": _report("zero-diff", rbac_preflight=_preflight(), controllers={c: v for c, v in good["controllers"].items() if c != "replicaset"}),
+        "idle-controller": _report("zero-diff", rbac_preflight=_preflight(), controllers=dict(good["controllers"], deployment=dict(good["controllers"]["deployment"], reconciles=0))),
+        "short-run": _report("zero-diff", rbac_preflight=_preflight(), elapsed_ms=100),
+        "failure-object": {"ok": False, "error": {"kind": "error", "exit_code": 3}},
+    }
+    for name, rep in cases.items():
+        expect(evidence_errors(rep), f"{name} report accepted as evidence")
+    week = 7 * 24 * 3600.0
+    expect(evidence_errors(good, min_window_s=week), "8s run accepted for a 7-day window")
+    long_run = _report("zero-diff", rbac_preflight=_preflight(), settle_ms=30000, measure_ms=int(week * 1000), elapsed_ms=int(week * 1000) + 45000)
+    expect(evidence_errors(long_run, min_window_s=week) == [], evidence_errors(long_run, min_window_s=week))
+    for v, secs in (("500ms", 0.5), ("30s", 30.0), ("2m", 120.0), ("168h", week), ("7", 7.0)):
+        expect(parse_duration(v) == secs, f"parse_duration({v!r}) = {parse_duration(v)} != {secs}")
+    for bad in ("7d", "x", "", "-1s", "1.5h"):
+        try:
+            parse_duration(bad)
+        except GateFailure:
+            continue
+        raise GateFailure(f"parse_duration({bad!r}) accepted")
+    t = shadow_timeout(parse_duration("30s"), parse_duration("168h"))
+    expect(t > week + 30 and t >= week + 30 + 2 * SYNC_TIMEOUT_S, f"7-day timeout {t} does not cover the run")
+    expect(shadow_timeout(0.0, 8 * 3600.0) > 8 * 3600.0, "timeout capped below the duration")
+    expect(shadow_timeout(5.0, 8.0) == 5 + 8 + 2 * SYNC_TIMEOUT_S + TIMEOUT_GRACE_S, "short-run timeout model changed")
+    expect(WRITE_TARGETS == 44 and PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 44 * 5, "preflight mirror drifted from rbac::WRITE_PROBES")
 
 
 def _self_test_audit() -> None:
@@ -854,6 +1041,8 @@ def _self_test_audit() -> None:
         "",
     ]
     expect(audit_check(lines, SHADOW_USER, allow_reviews=True) == (2, 1, []), audit_check(lines, SHADOW_USER, allow_reviews=True))
+    rules = json.dumps({"seq": 6, "user": {"username": SHADOW_USER}, "verb": "create", "apiGroup": "authorization.k8s.io", "resource": "selfsubjectrulesreviews"})
+    expect(audit_check([*lines, rules], SHADOW_USER, allow_reviews=True) == (2, 2, []), "rules review not counted as a review")
     r, v, bad = audit_check(lines, SHADOW_USER, allow_reviews=False)
     expect(r == 2 and v == 0 and len(bad) == 1, "access review accepted with reviews disallowed")
     write = json.dumps({"seq": 5, "user": {"username": SHADOW_USER}, "verb": "create", "apiGroup": "", "resource": "pods", "path": "/api/v1/namespaces/a/pods"})
@@ -891,6 +1080,41 @@ def _self_test_workdir() -> None:
             _CLEANUPS.pop()()
         expect(not w.path.exists(), "workdir survived cleanup")
     finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _self_test_umask() -> None:
+    """Astra R1 P1 #6: under a default umask 022, every artifact the live gate creates (its own
+    server log, files and dirs written by child processes) still passes audit_permissions."""
+    prev = os.umask(0o022)
+    base = Path(tempfile.mkdtemp(prefix="rk-shadow-umask-"))
+    try:
+        mark = len(_CLEANUPS)
+        child = "import os; open('child.out', 'w').write('x'); os.mkdir('child-dir'); open('child-dir/f', 'w').write('y')"
+        # Control: without hardening the same child leaks 0644 / 0755 artifacts.
+        w0 = PrivateWorkdir(str(base))
+        subprocess.run([sys.executable, "-c", child], cwd=w0.path, check=True)
+        expect(w0.audit_permissions(), "control: umask 022 artifacts not flagged")
+        # The gate's path: umask hardened before any artifact or child exists.
+        expect(harden_umask() == 0o022, "umask was not 022 before hardening")
+        w = PrivateWorkdir(str(base))
+        with open_private(w.confine("server.log")) as f:
+            f.write(b"log\n")
+        w.write_secret("kubeconfigs/ro.kubeconfig", "token: abc\n")
+        w.confine("reports").mkdir(mode=0o700)
+        proc = spawn([sys.executable, "-c", child], cwd=w.path, stdin=subprocess.DEVNULL)
+        expect(proc.wait(timeout=60) == 0, "artifact child failed")
+        expect(stat.S_IMODE(os.stat(w.confine("server.log")).st_mode) == 0o600, "server.log not 0600")
+        expect(w.audit_permissions() == [], f"live-gate artifacts under umask 022: {w.audit_permissions()}")
+        try:
+            open_private(w.confine("server.log"))
+            raise GateFailure("open_private reused an existing file")
+        except FileExistsError:
+            pass
+        while len(_CLEANUPS) > mark:
+            _CLEANUPS.pop()()
+    finally:
+        os.umask(prev)
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -956,7 +1180,9 @@ def self_test() -> int:
     checks = (
         ("rbac-read-only-lint", _self_test_rbac),
         ("report-exit-code-agreement", _self_test_reports),
+        ("positive-evidence-and-long-windows", _self_test_evidence),
         ("divergence-and-audit-detection", _self_test_audit),
+        ("artifact-permissions-under-umask-022", _self_test_umask),
         ("private-tempdir-confinement", _self_test_workdir),
         ("sigterm-cleanup", _self_test_sigterm),
     )
@@ -981,13 +1207,21 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--target-kubeconfig", type=Path)
     ap.add_argument("--rustkube", type=Path, help="rustkube binary for --target-kubeconfig")
     ap.add_argument("--settle", default="5s")
-    ap.add_argument("--measure", default="8s")
+    ap.add_argument("--measure", "--duration", dest="measure", default="8s", help="measured window, e.g. 8s or 168h (7 days)")
+    ap.add_argument("--min-window", default=None, help="--target-kubeconfig: minimum measured window the report must prove (default: --measure)")
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code else 0
+    harden_umask()
     if args.self_test_sigterm_child:
         return _sigterm_child()
+    try:
+        for v in (args.settle, args.measure, *([args.min_window] if args.min_window else [])):
+            parse_duration(v)
+    except GateFailure as e:
+        log(str(e))
+        return EXIT_USAGE
     install_signal_handlers()
     t0 = time.monotonic()
     try:
@@ -1003,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
             if rk is None:
                 log("--target-kubeconfig needs --rustkube PATH (or rustkube on PATH)")
                 return EXIT_USAGE
-            passed = target(Path(rk).resolve(), work, args.target_kubeconfig.resolve(), args.settle, args.measure)
+            passed = target(Path(rk).resolve(), work, args.target_kubeconfig.resolve(), args.settle, args.measure, args.min_window)
         loose = work.audit_permissions()
         expect(not loose, f"private workdir hygiene: {loose}")
         for p in passed:

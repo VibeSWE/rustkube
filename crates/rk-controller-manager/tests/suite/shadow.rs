@@ -10,8 +10,9 @@
 //! * real divergences (missing Pod, wrong endpoint readiness / port,
 //!   unexpected extra slice) are reported under the right controller;
 //! * the read-only RBAC manifest is lint-clean and matches the shipped
-//!   YAML, and the `SelfSubjectAccessReview` preflight flags an
-//!   over-privileged identity.
+//!   YAML, and the access / rules review preflight flags an
+//!   over-privileged identity, a `deployments/status` grant and a
+//!   namespace-local write grant.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,8 @@ use rk_client_api::{
     Subresource, UpdateOptions, WatchOptions, watch_typed_mapped,
 };
 use rk_controller_manager::shadow::rbac::{
-    READ_VERBS, SHADOW_RBAC_RULES, WRITE_VERBS, lint_rbac_yaml, preflight_read_only,
-    render_rbac_yaml,
+    PREFLIGHT_ACCESS_REVIEWS, READ_VERBS, SHADOW_RBAC_RULES, WRITE_TARGETS, WRITE_VERBS,
+    lint_rbac_yaml, preflight_read_only, render_rbac_yaml,
 };
 use rk_controller_manager::shadow::{
     DivergenceKind, ReadOnlyClient, ShadowConfig, ShadowController, ShadowReport, Verdict,
@@ -50,12 +51,23 @@ const RBAC_YAML: &str =
 // The "wire": everything a transport would send
 // ---------------------------------------------------------------------------
 
-/// How the wire answers `SelfSubjectAccessReview`s (`None`: forward).
+/// How the wire answers access / rules reviews (`None`: forward).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Policy {
     ReadOnly,
     OverPrivileged,
+    /// Read-only, except `update` on `deployments/status` (cluster-wide).
+    StatusWriter,
+    /// Read-only cluster-wide; a `RoleBinding` in [`WRITER_NS`] only grants
+    /// writes on Deployments (invisible to all-namespace access reviews).
+    NamespaceWriter,
 }
+
+/// The one namespace of [`Policy::NamespaceWriter`]'s write grant.
+const WRITER_NS: &str = "team-a";
+
+const SSAR: &str = "POST authorization.k8s.io/v1/selfsubjectaccessreviews";
+const SSRR: &str = "POST authorization.k8s.io/v1/selfsubjectrulesreviews";
 
 /// Records every request that reaches it; forwards to the fake API server.
 #[derive(Clone)]
@@ -95,14 +107,46 @@ impl Wire {
 
     fn ssar_answer(&self, body: &EncodedBody) -> RawObject {
         let mut v: serde_json::Value = serde_json::from_slice(body.as_slice()).unwrap();
-        let verb = v
-            .pointer("/spec/resourceAttributes/verb")
+        let attr = |k: &str| {
+            v.pointer(&format!("/spec/resourceAttributes/{k}"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (verb, resource, sub) = (attr("verb"), attr("resource"), attr("subresource"));
+        let allowed = match self.policy {
+            Some(Policy::OverPrivileged) => true,
+            Some(Policy::StatusWriter)
+                if verb == "update" && resource == "deployments" && sub == "status" =>
+            {
+                true
+            }
+            _ => READ_VERBS.contains(&verb.as_str()),
+        };
+        v["status"] = serde_json::json!({ "allowed": allowed });
+        RawObject::new(ContentFormat::Json, serde_json::to_vec(&v).unwrap())
+    }
+
+    fn ssrr_answer(&self, body: &EncodedBody) -> RawObject {
+        let mut v: serde_json::Value = serde_json::from_slice(body.as_slice()).unwrap();
+        let ns = v
+            .pointer("/spec/namespace")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let allowed =
-            self.policy == Some(Policy::OverPrivileged) || READ_VERBS.contains(&verb.as_str());
-        v["status"] = serde_json::json!({ "allowed": allowed });
+        let mut rules = vec![
+            serde_json::json!({"verbs": ["get", "list", "watch"], "apiGroups": [""], "resources": ["namespaces", "nodes", "pods", "services"]}),
+            serde_json::json!({"verbs": ["create"], "apiGroups": ["authorization.k8s.io"], "resources": ["selfsubjectaccessreviews", "selfsubjectrulesreviews"]}),
+            serde_json::json!({"verbs": ["create"], "apiGroups": ["authentication.k8s.io"], "resources": ["selfsubjectreviews"]}),
+        ];
+        if self.policy == Some(Policy::NamespaceWriter) && ns == WRITER_NS {
+            rules.push(serde_json::json!({"verbs": ["get", "create", "update"], "apiGroups": ["apps"], "resources": ["deployments"]}));
+        }
+        v["status"] = serde_json::json!({
+            "resourceRules": rules,
+            "nonResourceRules": [],
+            "incomplete": false,
+        });
         RawObject::new(ContentFormat::Json, serde_json::to_vec(&v).unwrap())
     }
 }
@@ -145,6 +189,9 @@ impl RkClient for Wire {
         self.mutation(format!("POST {}", collection.gvr));
         if self.policy.is_some() && collection.gvr.resource == "selfsubjectaccessreviews" {
             return Ok(self.ssar_answer(&body));
+        }
+        if self.policy.is_some() && collection.gvr.resource == "selfsubjectrulesreviews" {
+            return Ok(self.ssrr_answer(&body));
         }
         RkClient::create(&self.inner, ctx, collection, body, opts).await
     }
@@ -488,11 +535,17 @@ async fn gate_refuses_every_mutating_verb_before_dispatch() {
     pre.create(&c, &ssar, ssar_body, &CreateOptions::default())
         .await
         .unwrap();
-    assert_eq!(
-        wire.mutations(),
-        vec!["POST authorization.k8s.io/v1/selfsubjectaccessreviews".to_owned()]
-    );
-    assert_eq!(pre.stats().summary().access_reviews_forwarded, 1);
+    let ssrr = CollectionRef::cluster(GroupVersionResource::new(
+        "authorization.k8s.io",
+        "v1",
+        "selfsubjectrulesreviews",
+    ));
+    let ssrr_body = EncodedBody::json(br#"{"spec":{"namespace":"gate"}}"#.to_vec());
+    pre.create(&c, &ssrr, ssrr_body, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(wire.mutations(), vec![SSAR.to_owned(), SSRR.to_owned()]);
+    assert_eq!(pre.stats().summary().access_reviews_forwarded, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -693,32 +746,45 @@ fn rbac_manifest_is_read_only_and_matches_the_shipped_yaml() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rbac_preflight_proves_read_only_and_flags_over_privilege() {
     let server = FakeServer::new();
+    for ns in ["default", WRITER_NS, "team-b"] {
+        make_ns(&server, ns).await;
+    }
     let ro = Wire::new(server.clone()).with_policy(Policy::ReadOnly);
     let p = Box::pin(preflight_read_only(&ro, &ctx(), None))
         .await
         .unwrap();
     assert!(p.reads_allowed && p.writes_denied, "{p:?}");
-    assert_eq!(p.violations().count(), 0);
-    // 6 kinds x (3 reads + 5 writes) + 2 event kinds x 5 writes.
-    assert_eq!(p.checks.len(), 6 * 8 + 2 * 5);
+    assert_eq!(p.violation_count(), 0, "{p:?}");
+    // 7 readable kinds x 3 reads + 44 (sub)resources x 5 writes.
+    assert_eq!(p.checks.len(), PREFLIGHT_ACCESS_REVIEWS);
+    assert_eq!(p.checks.len(), 7 * 3 + WRITE_TARGETS * 5);
+    // ... then one rules review per namespace.
+    let mut reviewed: Vec<&str> = p
+        .rules_reviews
+        .iter()
+        .map(|r| r.namespace.as_str())
+        .collect();
+    reviewed.sort_unstable();
+    assert_eq!(reviewed, ["default", WRITER_NS, "team-b"]);
     assert_eq!(
         p.access_review_posts,
-        u64::try_from(p.checks.len()).unwrap()
+        u64::try_from(p.checks.len() + p.rules_reviews.len()).unwrap()
     );
-    // Every request on the wire was a SelfSubjectAccessReview.
+    // Every non-GET request on the wire was an access / rules review.
     let m = ro.mutations();
-    assert_eq!(m.len(), p.checks.len());
-    assert!(
-        m.iter()
-            .all(|x| x == "POST authorization.k8s.io/v1/selfsubjectaccessreviews")
-    );
+    assert_eq!(m.iter().filter(|x| *x == SSAR).count(), p.checks.len());
+    assert_eq!(m.iter().filter(|x| *x == SSRR).count(), 3);
+    assert_eq!(m.len(), p.checks.len() + 3);
 
-    let admin = Wire::new(server).with_policy(Policy::OverPrivileged);
+    let admin = Wire::new(server.clone()).with_policy(Policy::OverPrivileged);
     let p = Box::pin(preflight_read_only(&admin, &ctx(), Some("default")))
         .await
         .unwrap();
     assert!(!p.writes_denied);
-    assert_eq!(p.violations().count(), 6 * 5 + 2 * 5);
+    assert_eq!(p.violations().count(), WRITE_TARGETS * 5);
+    // Already refused by the access reviews: no namespace sweep.
+    assert!(p.rules_reviews.is_empty());
+    assert!(admin.mutations().iter().all(|x| x == SSAR));
     let mut report_like = p.violations().map(|c| c.verb.as_str()).collect::<Vec<_>>();
     report_like.sort_unstable();
     report_like.dedup();
@@ -726,4 +792,67 @@ async fn rbac_preflight_proves_read_only_and_flags_over_privilege() {
         report_like,
         ["create", "delete", "deletecollection", "patch", "update"]
     );
+}
+
+/// Astra R1 P1 #2: `update deployments/status` alone (parent resource
+/// denied) is NOT read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rbac_preflight_flags_a_status_subresource_write_grant() {
+    let server = FakeServer::new();
+    make_ns(&server, "default").await;
+    let wire = Wire::new(server).with_policy(Policy::StatusWriter);
+    let p = Box::pin(preflight_read_only(&wire, &ctx(), None))
+        .await
+        .unwrap();
+    assert!(p.reads_allowed, "{p:?}");
+    assert!(
+        !p.writes_denied,
+        "deployments/status update passed as read-only"
+    );
+    assert!(!p.is_read_only());
+    let v: Vec<_> = p.violations().collect();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(
+        (
+            v[0].group.as_str(),
+            v[0].resource.as_str(),
+            v[0].subresource.as_str(),
+            v[0].verb.as_str()
+        ),
+        ("apps", "deployments", "status", "update")
+    );
+}
+
+/// Astra R1 P1 #2: a write granted by a `RoleBinding` in ONE namespace is
+/// invisible to all-namespace access reviews but caught by that
+/// namespace's rules review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rbac_preflight_flags_a_namespace_local_write_grant() {
+    let server = FakeServer::new();
+    for ns in ["default", WRITER_NS, "team-b"] {
+        make_ns(&server, ns).await;
+    }
+    let wire = Wire::new(server).with_policy(Policy::NamespaceWriter);
+    // Even when the shadow run itself is scoped to another namespace.
+    let p = Box::pin(preflight_read_only(&wire, &ctx(), Some("team-b")))
+        .await
+        .unwrap();
+    assert_eq!(p.violations().count(), 0, "access reviews cannot see it");
+    assert!(p.reads_allowed, "{p:?}");
+    assert!(
+        !p.writes_denied,
+        "namespace-local write grant passed: {p:?}"
+    );
+    assert!(!p.is_read_only());
+    let bad: Vec<_> = p.rule_violations().collect();
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert_eq!(bad[0].namespace, WRITER_NS);
+    assert!(!bad[0].incomplete);
+    assert_eq!(bad[0].write_grants.len(), 1, "{bad:?}");
+    assert!(
+        bad[0].write_grants[0].starts_with("create,update on"),
+        "{bad:?}"
+    );
+    assert!(bad[0].write_grants[0].contains("deployments"), "{bad:?}");
+    assert_eq!(p.violation_count(), 1);
 }

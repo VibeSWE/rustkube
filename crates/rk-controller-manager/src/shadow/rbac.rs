@@ -2,32 +2,40 @@
 //!
 //! * [`SHADOW_RBAC_RULES`]: the ONLY permissions the shadow identity needs
 //!   (`get` / `list` / `watch` on the six kinds the shadowed controllers
-//!   read). A `const` assertion proves at compile time that no rule carries
-//!   anything but [`READ_VERBS`].
+//!   read, plus `namespaces` for the preflight's per-namespace sweep). A
+//!   `const` assertion proves at compile time that no rule carries anything
+//!   but [`READ_VERBS`].
 //! * [`render_rbac_yaml`]: the canonical manifest
 //!   (`tools/dogfood-controllers-shadow-k3s/rbac-readonly.yaml` is checked
 //!   against it byte for byte by the test suite).
 //! * [`lint_rbac_yaml`]: rejects any manifest granting a non-read verb, a
 //!   wildcard, an aggregated role, or binding the shadow subject to another
 //!   role.
-//! * [`preflight_read_only`]: asks the API server (one
-//!   `SelfSubjectAccessReview` per resource x verb, through a
-//!   [`GateMode::AccessReviewPreflight`](super::gate::GateMode) gate) that
+//! * [`preflight_read_only`]: asks the API server, through a
+//!   [`GateMode::AccessReviewPreflight`](super::gate::GateMode) gate, that
 //!   every read is allowed and every write is denied for the identity
-//!   actually in use.
+//!   actually in use: one `SelfSubjectAccessReview` per (resource or
+//!   mutating subresource of [`WRITE_PROBES`]) x write verb, then one
+//!   `SelfSubjectRulesReview` per namespace of the cluster, so a write
+//!   granted only on `deployments/status` or only by a namespace-local
+//!   `RoleBinding` can not pass as read-only.
 
 use rk_api_authorization::{
-    ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+    SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
 };
+use rk_api_core::Namespace;
 use rk_api_meta::TypeMeta;
 use rk_client_api::{
-    ClientError, CollectionRef, ContentFormat, CreateOptions, GroupVersionResource, RequestContext,
-    RkClient,
+    ClientError, CollectionRef, ContentFormat, CreateOptions, GroupVersionResource, ListOptions,
+    NamespaceScope, RequestContext, RkClient,
 };
 use serde::Serialize;
 
-use super::gate::{ACCESS_REVIEW_GROUP, ACCESS_REVIEW_RESOURCE, ReadOnlyClient};
-use crate::resource::{decode_message, encode_message};
+use super::gate::{
+    ACCESS_REVIEW_GROUP, ACCESS_REVIEW_RESOURCE, RULES_REVIEW_RESOURCE, ReadOnlyClient,
+};
+use crate::resource::{Kube, decode_message, encode_message};
 
 /// The only verbs the shadow identity may hold.
 pub const READ_VERBS: [&str; 3] = ["get", "list", "watch"];
@@ -55,7 +63,7 @@ pub struct ReadOnlyRule {
 pub const SHADOW_RBAC_RULES: [ReadOnlyRule; 3] = [
     ReadOnlyRule {
         api_group: "",
-        resources: &["nodes", "pods", "services"],
+        resources: &["namespaces", "nodes", "pods", "services"],
         verbs: &READ_VERBS,
     },
     ReadOnlyRule {
@@ -116,6 +124,152 @@ pub const fn rules_are_read_only(rules: &[ReadOnlyRule]) -> bool {
 }
 
 const _: () = assert!(rules_are_read_only(&SHADOW_RBAC_RULES));
+
+/// A resource whose writes the preflight proves are DENIED: the parent
+/// resource AND each of its mutating subresources, for every one of
+/// [`WRITE_VERBS`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WriteProbe {
+    /// API group.
+    pub api_group: &'static str,
+    /// Parent resource.
+    pub resource: &'static str,
+    /// Mutating subresources probed besides the parent.
+    pub subresources: &'static [&'static str],
+}
+
+/// Every write the shadow identity must NOT hold: the shadowed kinds, the
+/// workload kinds next to them, `events`, and their mutating subresources
+/// (`/status`, `/scale`, `/finalizers`, `pods/eviction`, `pods/binding`,
+/// `serviceaccounts/token`, …).
+pub const WRITE_PROBES: [WriteProbe; 15] = [
+    WriteProbe {
+        api_group: "",
+        resource: "pods",
+        subresources: &[
+            "status",
+            "eviction",
+            "binding",
+            "ephemeralcontainers",
+            "resize",
+            "exec",
+            "attach",
+            "portforward",
+        ],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "nodes",
+        subresources: &["status", "proxy"],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "services",
+        subresources: &["status", "proxy"],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "namespaces",
+        subresources: &["status", "finalize"],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "endpoints",
+        subresources: &[],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "serviceaccounts",
+        subresources: &["token"],
+    },
+    WriteProbe {
+        api_group: "",
+        resource: "events",
+        subresources: &[],
+    },
+    WriteProbe {
+        api_group: "events.k8s.io",
+        resource: "events",
+        subresources: &[],
+    },
+    WriteProbe {
+        api_group: "apps",
+        resource: "deployments",
+        subresources: &["status", "scale", "finalizers"],
+    },
+    WriteProbe {
+        api_group: "apps",
+        resource: "replicasets",
+        subresources: &["status", "scale", "finalizers"],
+    },
+    WriteProbe {
+        api_group: "apps",
+        resource: "statefulsets",
+        subresources: &["status", "scale", "finalizers"],
+    },
+    WriteProbe {
+        api_group: "apps",
+        resource: "daemonsets",
+        subresources: &["status", "finalizers"],
+    },
+    WriteProbe {
+        api_group: "batch",
+        resource: "jobs",
+        subresources: &["status", "finalizers"],
+    },
+    WriteProbe {
+        api_group: "batch",
+        resource: "cronjobs",
+        subresources: &["status"],
+    },
+    WriteProbe {
+        api_group: "discovery.k8s.io",
+        resource: "endpointslices",
+        subresources: &[],
+    },
+];
+
+const fn count_write_targets(probes: &[WriteProbe]) -> usize {
+    let mut n = 0;
+    let mut probes = probes;
+    while let Some((p, rest)) = probes.split_first() {
+        n += 1 + p.subresources.len();
+        probes = rest;
+    }
+    n
+}
+
+const fn count_read_targets(rules: &[ReadOnlyRule]) -> usize {
+    let mut n = 0;
+    let mut rules = rules;
+    while let Some((r, rest)) = rules.split_first() {
+        n += r.resources.len();
+        rules = rest;
+    }
+    n
+}
+
+/// Number of `(resource[/subresource])` write targets in [`WRITE_PROBES`].
+pub const WRITE_TARGETS: usize = count_write_targets(&WRITE_PROBES);
+
+/// `SelfSubjectAccessReview`s one preflight sends: every read verb of every
+/// [`SHADOW_RBAC_RULES`] resource plus every write verb of every
+/// [`WRITE_TARGETS`] target. (`SelfSubjectRulesReview`s come on top, one
+/// per namespace.)
+pub const PREFLIGHT_ACCESS_REVIEWS: usize =
+    count_read_targets(&SHADOW_RBAC_RULES) * READ_VERBS.len() + WRITE_TARGETS * WRITE_VERBS.len();
+
+const _: () = assert!(WRITE_TARGETS == 44);
+const _: () = assert!(PREFLIGHT_ACCESS_REVIEWS == 7 * 3 + 44 * 5);
+
+/// `(apiGroup, resource)` pairs every authenticated identity may `create`
+/// (upstream `system:basic-user`): virtual self-reviews, never persisted,
+/// so they are not write grants.
+pub const SELF_REVIEW_RESOURCES: [(&str, &str); 3] = [
+    ("authorization.k8s.io", "selfsubjectaccessreviews"),
+    ("authorization.k8s.io", "selfsubjectrulesreviews"),
+    ("authentication.k8s.io", "selfsubjectreviews"),
+];
 
 fn quoted_list(items: &[&str]) -> String {
     let q: Vec<String> = items.iter().map(|s| format!("\"{s}\"")).collect();
@@ -255,6 +409,8 @@ pub struct AccessCheck {
     pub group: String,
     /// Resource.
     pub resource: String,
+    /// Subresource (`""` for the parent resource).
+    pub subresource: String,
     /// Verb.
     pub verb: String,
     /// Server answer.
@@ -263,17 +419,50 @@ pub struct AccessCheck {
     pub expected: bool,
 }
 
+/// One `SelfSubjectRulesReview` of one namespace (it lists the rules of
+/// every `RoleBinding` in that namespace AND of every
+/// `ClusterRoleBinding`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct RulesReviewCheck {
+    /// Reviewed namespace.
+    pub namespace: String,
+    /// The server could not enumerate every rule (an authorizer that can
+    /// not list its policy): fail closed, the identity is not provably
+    /// read-only.
+    pub incomplete: bool,
+    /// `status.evaluationError` (informational).
+    pub evaluation_error: String,
+    /// Rules granting any verb besides `get` / `list` / `watch` (except
+    /// the [`SELF_REVIEW_RESOURCES`] creates), rendered
+    /// `verbs on [groups] [resources]`.
+    pub write_grants: Vec<String>,
+}
+
+impl RulesReviewCheck {
+    /// `true` when this namespace breaks the read-only contract.
+    #[must_use]
+    pub fn is_violation(&self) -> bool {
+        self.incomplete || !self.write_grants.is_empty()
+    }
+}
+
 /// Result of [`preflight_read_only`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct RbacPreflight {
-    /// Every check, in issue order.
+    /// Every `SelfSubjectAccessReview`, in issue order.
     pub checks: Vec<AccessCheck>,
+    /// One `SelfSubjectRulesReview` per namespace of the cluster (empty
+    /// when the access reviews already proved the identity is NOT
+    /// read-only: the sweep can not make that verdict worse).
+    pub rules_reviews: Vec<RulesReviewCheck>,
     /// `true` when every read verb is allowed.
     pub reads_allowed: bool,
-    /// `true` when every write verb is denied.
+    /// `true` when every write verb is denied: no access review allowed a
+    /// write (parent or subresource) and no namespace's rules grant one.
     pub writes_denied: bool,
-    /// `SelfSubjectAccessReview` POSTs sent (the ONLY non-GET requests a
-    /// shadow invocation ever issues; none at all with the preflight off).
+    /// `SelfSubjectAccessReview` + `SelfSubjectRulesReview` POSTs sent (the
+    /// ONLY non-GET requests a shadow invocation ever issues; none at all
+    /// with the preflight off).
     pub access_review_posts: u64,
 }
 
@@ -291,18 +480,92 @@ impl RbacPreflight {
         self.reads_allowed && self.writes_denied
     }
 
-    /// Checks that do not match the contract.
+    /// Access checks that do not match the contract.
     pub fn violations(&self) -> impl Iterator<Item = &AccessCheck> {
         self.checks.iter().filter(|c| c.allowed != c.expected)
     }
+
+    /// Namespaces whose rules break the contract.
+    pub fn rule_violations(&self) -> impl Iterator<Item = &RulesReviewCheck> {
+        self.rules_reviews.iter().filter(|r| r.is_violation())
+    }
+
+    /// Every violation (access checks + namespace rule reviews).
+    #[must_use]
+    pub fn violation_count(&self) -> usize {
+        self.violations()
+            .count()
+            .saturating_add(self.rule_violations().count())
+    }
+
+    fn record(&mut self, check: AccessCheck) {
+        if check.expected && !check.allowed {
+            self.reads_allowed = false;
+        }
+        if !check.expected && check.allowed {
+            self.writes_denied = false;
+        }
+        self.checks.push(check);
+    }
+
+    fn record_rules(&mut self, review: RulesReviewCheck) {
+        if review.is_violation() {
+            self.writes_denied = false;
+        }
+        self.rules_reviews.push(review);
+    }
+}
+
+fn is_self_review(group: &str, resource: &str) -> bool {
+    SELF_REVIEW_RESOURCES
+        .iter()
+        .any(|(g, r)| *g == group && *r == resource)
+}
+
+/// The non-read verbs `rule` grants, rendered, unless it only grants the
+/// [`SELF_REVIEW_RESOURCES`] creates (`None`: not a write grant).
+#[must_use]
+pub fn write_grant(rule: &ResourceRule) -> Option<String> {
+    let writes: Vec<&str> = rule
+        .verbs
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|v| !READ_VERBS.contains(v))
+        .collect();
+    if writes.is_empty() {
+        return None;
+    }
+    let self_review_only = writes.iter().all(|v| *v == "create")
+        && !rule.api_groups.is_empty()
+        && !rule.resources.is_empty()
+        && rule
+            .api_groups
+            .iter()
+            .all(|g| rule.resources.iter().all(|r| is_self_review(g, r)));
+    if self_review_only {
+        return None;
+    }
+    Some(format!(
+        "{} on apiGroups {:?} resources {:?}",
+        writes.join(","),
+        rule.api_groups,
+        rule.resources
+    ))
+}
+
+/// One access-review question.
+struct Probe<'a> {
+    group: &'a str,
+    resource: &'a str,
+    subresource: &'a str,
+    verb: &'a str,
 }
 
 async fn review<C: RkClient>(
     gate: &ReadOnlyClient<C>,
     ctx: &RequestContext,
-    group: &str,
-    resource: &str,
-    verb: &str,
+    probe: &Probe<'_>,
     namespace: &str,
 ) -> Result<bool, ClientError> {
     let ssar = SelfSubjectAccessReview {
@@ -313,9 +576,10 @@ async fn review<C: RkClient>(
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: Some(Box::new(ResourceAttributes {
                 namespace: namespace.to_owned(),
-                verb: verb.to_owned(),
-                group: group.to_owned(),
-                resource: resource.to_owned(),
+                verb: probe.verb.to_owned(),
+                group: probe.group.to_owned(),
+                resource: probe.resource.to_owned(),
+                subresource: probe.subresource.to_owned(),
                 ..ResourceAttributes::default()
             })),
             ..SelfSubjectAccessReviewSpec::default()
@@ -335,13 +599,99 @@ async fn review<C: RkClient>(
     Ok(answer.status.allowed && !answer.status.denied)
 }
 
-/// Verifies through `SelfSubjectAccessReview`s that the identity of
-/// `client` can read every shadowed kind and can write NONE of them (nor
-/// `events`). `namespace` scopes the reviews (`None` = all namespaces).
+async fn rules_review<C: RkClient>(
+    gate: &ReadOnlyClient<C>,
+    ctx: &RequestContext,
+    namespace: &str,
+) -> Result<RulesReviewCheck, ClientError> {
+    let ssrr = SelfSubjectRulesReview {
+        type_meta: TypeMeta {
+            api_version: format!("{ACCESS_REVIEW_GROUP}/v1"),
+            kind: "SelfSubjectRulesReview".to_owned(),
+        },
+        spec: SelfSubjectRulesReviewSpec {
+            namespace: namespace.to_owned(),
+        },
+        ..SelfSubjectRulesReview::default()
+    };
+    let body = encode_message(&ssrr, ContentFormat::Json)?;
+    let coll = CollectionRef::cluster(GroupVersionResource::new(
+        ACCESS_REVIEW_GROUP,
+        "v1",
+        RULES_REVIEW_RESOURCE,
+    ));
+    let raw = gate
+        .create(ctx, &coll, body, &CreateOptions::default())
+        .await?;
+    let answer: SelfSubjectRulesReview = decode_message(&raw.body)?;
+    Ok(RulesReviewCheck {
+        namespace: namespace.to_owned(),
+        incomplete: answer.status.incomplete,
+        evaluation_error: answer.status.evaluation_error,
+        write_grants: answer
+            .status
+            .resource_rules
+            .iter()
+            .flatten()
+            .filter_map(write_grant)
+            .collect(),
+    })
+}
+
+/// Every probe of one preflight: reads of [`SHADOW_RBAC_RULES`] (expected
+/// allowed), then every write verb of every [`WRITE_PROBES`] target
+/// (expected denied).
+fn access_probes() -> impl Iterator<Item = (Probe<'static>, bool)> {
+    const RULES: &[ReadOnlyRule] = &SHADOW_RBAC_RULES;
+    const PROBES: &[WriteProbe] = &WRITE_PROBES;
+    const READS: &[&str] = &READ_VERBS;
+    const WRITES: &[&str] = &WRITE_VERBS;
+    let reads = RULES.iter().flat_map(|r| {
+        r.resources.iter().flat_map(move |res| {
+            READS.iter().map(move |verb| {
+                let probe = Probe {
+                    group: r.api_group,
+                    resource: res,
+                    subresource: "",
+                    verb,
+                };
+                (probe, true)
+            })
+        })
+    });
+    let writes = PROBES.iter().flat_map(|p| {
+        core::iter::once("")
+            .chain(p.subresources.iter().copied())
+            .flat_map(move |sub| {
+                WRITES.iter().map(move |verb| {
+                    let probe = Probe {
+                        group: p.api_group,
+                        resource: p.resource,
+                        subresource: sub,
+                        verb,
+                    };
+                    (probe, false)
+                })
+            })
+    });
+    reads.chain(writes)
+}
+
+/// Verifies that the identity of `client` can read every shadowed kind and
+/// can write NOTHING:
+///
+/// 1. one `SelfSubjectAccessReview` per read / write question, scoped
+///    to `namespace` (`None` = all namespaces): the parent resources AND
+///    their mutating subresources (`deployments/status`, `pods/eviction`,
+///    …) for every write verb;
+/// 2. if those pass, one `SelfSubjectRulesReview` per namespace of the
+///    cluster (whatever `namespace` is): any non-read rule, e.g. from a
+///    `RoleBinding` that exists in a single namespace only, fails
+///    `writes_denied`, and so does an `incomplete` listing.
 ///
 /// # Errors
 ///
-/// A review request failed.
+/// A review (or the namespace LIST) failed.
 pub async fn preflight_read_only<C: RkClient + Clone>(
     client: &C,
     ctx: &RequestContext,
@@ -354,35 +704,27 @@ pub async fn preflight_read_only<C: RkClient + Clone>(
         writes_denied: true,
         ..RbacPreflight::default()
     };
-    let targets = SHADOW_RBAC_RULES
-        .iter()
-        .flat_map(|r| r.resources.iter().map(move |res| (r.api_group, *res)))
-        .chain([("", "events"), ("events.k8s.io", "events")]);
-    for (group, resource) in targets {
-        let reads: &[&str] = if resource == "events" {
-            &[]
-        } else {
-            &READ_VERBS
-        };
-        for (verb, expected) in reads
-            .iter()
-            .map(|v| (*v, true))
-            .chain(WRITE_VERBS.iter().map(|v| (*v, false)))
-        {
-            let allowed = Box::pin(review(&gate, ctx, group, resource, verb, ns)).await?;
-            if expected && !allowed {
-                out.reads_allowed = false;
-            }
-            if !expected && allowed {
-                out.writes_denied = false;
-            }
-            out.checks.push(AccessCheck {
-                group: group.to_owned(),
-                resource: resource.to_owned(),
-                verb: verb.to_owned(),
-                allowed,
-                expected,
-            });
+    for (probe, expected) in access_probes() {
+        let allowed = Box::pin(review(&gate, ctx, &probe, ns)).await?;
+        out.record(AccessCheck {
+            group: probe.group.to_owned(),
+            resource: probe.resource.to_owned(),
+            subresource: probe.subresource.to_owned(),
+            verb: probe.verb.to_owned(),
+            allowed,
+            expected,
+        });
+    }
+    if out.is_read_only() {
+        let namespaces = Box::pin(gate.list_typed::<Kube<Namespace>>(
+            ctx,
+            NamespaceScope::cluster(),
+            &ListOptions::default(),
+        ))
+        .await?;
+        for n in &namespaces.items {
+            let r = Box::pin(rules_review(&gate, ctx, &n.metadata.name)).await?;
+            out.record_rules(r);
         }
     }
     out.access_review_posts = gate.stats().summary().access_reviews_forwarded;
@@ -418,6 +760,146 @@ mod tests {
         assert!(joined.contains("aggregationRule"), "{joined}");
         assert!(joined.contains("cluster-admin"), "{joined}");
         assert_eq!(p.len(), 5, "{joined}");
+    }
+
+    fn rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> ResourceRule {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        ResourceRule {
+            verbs: Some(owned(verbs)),
+            api_groups: owned(groups),
+            resources: owned(resources),
+            resource_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn write_grants_are_every_non_read_rule_but_the_self_reviews() {
+        assert_eq!(
+            write_grant(&rule(&["get", "list"], &["apps"], &["*"])),
+            None
+        );
+        assert_eq!(
+            write_grant(&rule(
+                &["create"],
+                &["authorization.k8s.io"],
+                &["selfsubjectaccessreviews", "selfsubjectrulesreviews"],
+            )),
+            None
+        );
+        assert_eq!(
+            write_grant(&rule(
+                &["create"],
+                &["authentication.k8s.io"],
+                &["selfsubjectreviews"]
+            )),
+            None
+        );
+        for bad in [
+            rule(&["update"], &["apps"], &["deployments/status"]),
+            rule(&["get", "patch"], &[""], &["pods"]),
+            rule(&["*"], &["*"], &["*"]),
+            rule(
+                &["create", "delete"],
+                &["authorization.k8s.io"],
+                &["selfsubjectaccessreviews"],
+            ),
+            rule(&["create"], &["*"], &["selfsubjectaccessreviews"]),
+            rule(&["impersonate"], &[""], &["serviceaccounts"]),
+        ] {
+            assert!(write_grant(&bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn probes_cover_every_mutating_subresource_with_every_write_verb() {
+        let probes: Vec<(Probe<'static>, bool)> = access_probes().collect();
+        assert_eq!(probes.len(), PREFLIGHT_ACCESS_REVIEWS);
+        for (group, resource, sub) in [
+            ("apps", "deployments", "status"),
+            ("apps", "deployments", "scale"),
+            ("apps", "deployments", "finalizers"),
+            ("apps", "replicasets", "status"),
+            ("apps", "statefulsets", "status"),
+            ("apps", "daemonsets", "status"),
+            ("batch", "jobs", "status"),
+            ("", "pods", "status"),
+            ("", "pods", "eviction"),
+            ("", "pods", "binding"),
+            ("", "nodes", "status"),
+            ("", "services", "status"),
+            ("", "serviceaccounts", "token"),
+            ("discovery.k8s.io", "endpointslices", ""),
+        ] {
+            for verb in WRITE_VERBS {
+                assert!(
+                    probes.iter().any(|(p, expected)| !*expected
+                        && p.group == group
+                        && p.resource == resource
+                        && p.subresource == sub
+                        && p.verb == verb),
+                    "{group}/{resource}/{sub} {verb} not probed"
+                );
+            }
+        }
+        // Reads are only ever asked of parent resources, never expected of writes.
+        assert!(
+            probes
+                .iter()
+                .all(|(p, expected)| *expected == READ_VERBS.contains(&p.verb))
+        );
+    }
+
+    #[test]
+    fn a_status_grant_or_one_namespace_rule_fails_writes_denied() {
+        let mut p = RbacPreflight {
+            reads_allowed: true,
+            writes_denied: true,
+            ..RbacPreflight::default()
+        };
+        p.record(AccessCheck {
+            group: "apps".to_owned(),
+            resource: "deployments".to_owned(),
+            subresource: "status".to_owned(),
+            verb: "update".to_owned(),
+            allowed: true,
+            expected: false,
+        });
+        assert!(!p.writes_denied && !p.is_read_only());
+        assert_eq!(p.violation_count(), 1);
+
+        let mut p = RbacPreflight {
+            reads_allowed: true,
+            writes_denied: true,
+            ..RbacPreflight::default()
+        };
+        p.record_rules(RulesReviewCheck {
+            namespace: "default".to_owned(),
+            ..RulesReviewCheck::default()
+        });
+        assert!(p.is_read_only());
+        p.record_rules(RulesReviewCheck {
+            namespace: "team-a".to_owned(),
+            write_grants: vec![
+                "create on apiGroups [\"apps\"] resources [\"deployments\"]".to_owned(),
+            ],
+            ..RulesReviewCheck::default()
+        });
+        assert!(!p.writes_denied && !p.is_read_only());
+        p = RbacPreflight {
+            reads_allowed: true,
+            writes_denied: true,
+            ..RbacPreflight::default()
+        };
+        p.record_rules(RulesReviewCheck {
+            namespace: "opaque".to_owned(),
+            incomplete: true,
+            ..RulesReviewCheck::default()
+        });
+        assert!(
+            !p.writes_denied,
+            "an incomplete rules listing must fail closed"
+        );
+        assert_eq!(p.violation_count(), 1);
     }
 
     #[test]

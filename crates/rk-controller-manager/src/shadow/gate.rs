@@ -14,10 +14,11 @@
 //! same gate. [`RkClient::watch_typed`] maps the gated dynamic watch.
 //!
 //! The single allow-listed exception is [`GateMode::AccessReviewPreflight`]:
-//! a separately constructed gate that forwards ONLY `POST
-//! authorization.k8s.io/v1/selfsubjectaccessreviews` (a virtual, never
-//! persisted review) so the RBAC preflight can ask the API server what the
-//! identity may do. The shadow controllers never run behind that gate.
+//! a separately constructed gate that forwards ONLY cluster-scoped `POST
+//! authorization.k8s.io/v1/selfsubjectaccessreviews` and
+//! `.../selfsubjectrulesreviews` (virtual, never persisted reviews) so the
+//! RBAC preflight can ask the API server what the identity may do. The
+//! shadow controllers never run behind that gate.
 
 use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,10 +38,12 @@ use serde::Serialize;
 /// counting past it).
 pub const MAX_BLOCKED_LOG: usize = 256;
 
-/// API group of the only allow-listed preflight write.
+/// API group of the only allow-listed preflight writes.
 pub const ACCESS_REVIEW_GROUP: &str = "authorization.k8s.io";
-/// Resource of the only allow-listed preflight write.
+/// `SelfSubjectAccessReview` resource (allow-listed preflight write).
 pub const ACCESS_REVIEW_RESOURCE: &str = "selfsubjectaccessreviews";
+/// `SelfSubjectRulesReview` resource (allow-listed preflight write).
+pub const RULES_REVIEW_RESOURCE: &str = "selfsubjectrulesreviews";
 
 /// What a [`ReadOnlyClient`] lets through besides reads.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -48,7 +51,8 @@ pub enum GateMode {
     /// Reads only; every mutating verb is refused (the shadow-run gate).
     Strict,
     /// Reads plus `POST authorization.k8s.io/v1/selfsubjectaccessreviews`
-    /// (RBAC preflight only; never used to run controllers).
+    /// and `.../selfsubjectrulesreviews` (RBAC preflight only; never used
+    /// to run controllers).
     AccessReviewPreflight,
 }
 
@@ -80,7 +84,8 @@ pub struct GateSummary {
     /// Mutating requests forwarded to the wire. Always `0` for a
     /// [`GateMode::Strict`] gate (there is no code path that forwards one).
     pub mutations_forwarded: u64,
-    /// `SelfSubjectAccessReview` POSTs forwarded (preflight gate only).
+    /// `SelfSubjectAccessReview` + `SelfSubjectRulesReview` POSTs forwarded
+    /// (preflight gate only).
     pub access_reviews_forwarded: u64,
     /// The first [`MAX_BLOCKED_LOG`] refused requests.
     pub blocked: Vec<BlockedRequest>,
@@ -132,7 +137,7 @@ impl<C> ReadOnlyClient<C> {
         }
     }
 
-    /// The RBAC-preflight gate: reads plus `SelfSubjectAccessReview` POSTs.
+    /// The RBAC-preflight gate: reads plus self access / rules review POSTs.
     #[must_use]
     pub fn access_review_preflight(inner: C) -> Self {
         Self {
@@ -200,12 +205,13 @@ impl<C> ReadOnlyClient<C> {
     }
 }
 
-/// `true` for the single allow-listed preflight collection.
+/// `true` for the allow-listed preflight collections
+/// (`selfsubjectaccessreviews`, `selfsubjectrulesreviews`).
 #[must_use]
 pub fn is_access_review(gvr: &GroupVersionResource) -> bool {
     gvr.group == ACCESS_REVIEW_GROUP
         && gvr.version == "v1"
-        && gvr.resource == ACCESS_REVIEW_RESOURCE
+        && (gvr.resource == ACCESS_REVIEW_RESOURCE || gvr.resource == RULES_REVIEW_RESOURCE)
 }
 
 fn ns_part(ns: &NamespaceScope) -> String {

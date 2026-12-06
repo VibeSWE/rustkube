@@ -55,7 +55,7 @@
 //!   EndpointSlice controllers against a live cluster through a fail-closed
 //!   read-only client gate, diffing their intended writes against what the
 //!   cluster's own controller manager wrote (per-controller semantic report,
-//!   read-only RBAC manifest + `SelfSubjectAccessReview` preflight).
+//!   read-only RBAC manifest + self access / rules review preflight).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]

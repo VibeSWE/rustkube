@@ -22,7 +22,7 @@ metadata:
     app.kubernetes.io/name: rustkube-controller-shadow
 rules:
 - apiGroups: [""]
-  resources: ["nodes", "pods", "services"]
+  resources: ["namespaces", "nodes", "pods", "services"]
   verbs: ["get", "list", "watch"]
 - apiGroups: ["apps"]
   resources: ["deployments", "replicasets"]

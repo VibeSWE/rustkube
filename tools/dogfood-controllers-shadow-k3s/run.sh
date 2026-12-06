@@ -13,7 +13,8 @@
 #
 # Usage (test-VM K3s; the operator applied rbac-readonly.yaml there and passes the
 # read-only ServiceAccount kubeconfig; nothing is ever applied by the harness):
-#   tools/dogfood-controllers-shadow-k3s/run.sh --target-kubeconfig <ro.kubeconfig> [--rustkube <bin>]
+#   tools/dogfood-controllers-shadow-k3s/run.sh --target-kubeconfig <ro.kubeconfig> [--rustkube <bin>] [--duration 168h]
+# (the run timeout scales with --settle + --duration; the report must prove the full window)
 #
 # Without --bin-dir / --rustkube the release binaries are built first
 # (RK_RELEASE_BIN_DIR=<dir> skips the build as well).

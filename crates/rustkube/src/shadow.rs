@@ -13,12 +13,18 @@
 //!
 //! **Output:** a human summary by default; `-o json` prints exactly one JSON
 //! object (the report, or `{"ok":false,…}` on refusal / error) on stdout.
-//! `--report FILE` always receives the same JSON object (written to a
-//! temporary file in the same directory, then renamed).
+//! `--report FILE` always receives the same JSON object: written to a fresh
+//! `0600` temporary file created exclusively (`O_CREAT | O_EXCL |
+//! O_NOFOLLOW`, unpredictable name) in the same directory, synced, then
+//! renamed over `FILE`; a symbolic link at `FILE` is refused, never
+//! followed, so a shared directory can not be used to truncate another
+//! file.
 
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_client_remote::{RemoteClient, RemoteClientConfig};
 use rk_controller_manager::shadow::{
@@ -74,7 +80,7 @@ pub enum Preflight {
     Required,
     /// Verify and report, but run anyway (the client gate still holds).
     Warn,
-    /// No `SelfSubjectAccessReview`s (zero non-GET requests).
+    /// No access / rules reviews (zero non-GET requests).
     Off,
 }
 
@@ -338,19 +344,69 @@ fn failure_json(kind: &str, code: u8, message: &str, preflight: Option<&RbacPref
     o.finish()
 }
 
-/// Writes `body` to `path` via a same-directory temporary file + rename.
+/// Distinguishes the temporary report files of one process.
+static REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Creates `path` as a NEW private (`0600`) file: fails if anything,
+/// including a (dangling) symbolic link, already exists there.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let mode = Mode::RUSR | Mode::WUSR;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?;
+    // Exactly 0600 whatever the umask.
+    rustix::fs::fchmod(&fd, mode)?;
+    Ok(File::from(fd))
+}
+
+/// `Ok` when `path` is absent or a regular file (never a symbolic link).
+fn check_report_target(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "--report {}: is a symbolic link; refusing to replace it",
+            path.display()
+        )),
+        Ok(m) if !m.is_file() => Err(format!("--report {}: not a regular file", path.display())),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("--report {}: {e}", path.display())),
+    }
+}
+
+/// Writes `body` to `path`: exclusive `0600` temporary file with an
+/// unpredictable name in the same directory, `sync_all`, then an atomic
+/// rename over `path` (refused when `path` is a symbolic link).
 fn write_report(path: &Path, body: &str) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("--report {}: not a file path", path.display()))?;
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, format!("{body}\n"))
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| {
-            drop(std::fs::remove_file(&tmp));
-            format!("--report {}: {e}", path.display())
-        })
+    check_report_target(path)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{seq}.{nanos:x}.tmp",
+        std::process::id()
+    ));
+    let fail = |e: std::io::Error| format!("--report {}: {e}", path.display());
+    let mut file = create_private(&tmp).map_err(fail)?;
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(fail)
+        .and_then(|()| check_report_target(path))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(fail));
+    drop(file);
+    if written.is_err() {
+        drop(std::fs::remove_file(&tmp));
+    }
+    written
 }
 
 fn summary(report: &ShadowReport) -> String {
@@ -368,20 +424,21 @@ fn summary(report: &ShadowReport) -> String {
         ),
         match &report.rbac_preflight {
             Some(p) if p.is_read_only() => format!(
-                "  rbac preflight: read-only ({} access reviews)",
-                p.access_review_posts
+                "  rbac preflight: read-only ({} access / rules reviews, {} namespace(s))",
+                p.access_review_posts,
+                p.rules_reviews.len()
             ),
             Some(p) => format!(
                 "  rbac preflight: NOT read-only ({} violation(s))",
-                p.violations().count()
+                p.violation_count()
             ),
             None => "  rbac preflight: skipped".to_owned(),
         },
     ];
     for (name, c) in &report.controllers {
         lines.push(format!(
-            "  {name}: {} intended write(s), {} converged, {} diverged",
-            c.intended_writes, c.converged, c.diverged
+            "  {name}: {} reconcile(s) ({} failed), {} intended write(s), {} converged, {} diverged",
+            c.reconciles, c.reconcile_errors, c.intended_writes, c.converged, c.diverged
         ));
         for d in c.divergences.iter().take(20) {
             lines.push(format!("    - {:?} {}: {}", d.kind, d.object, d.detail));
@@ -428,15 +485,26 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         }
         Err(Failure::Refused(p)) => {
             let msg = "the identity is NOT read-only (a write verb is allowed or a read is denied); refusing to shadow";
+            let checks = p.violations().map(|c| {
+                let sub = if c.subresource.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", c.subresource)
+                };
+                format!(
+                    "  {} {}/{}{sub} allowed={}",
+                    c.verb, c.group, c.resource, c.allowed
+                )
+            });
+            let rules = p.rule_violations().map(|r| {
+                format!(
+                    "  namespace {}: incomplete={} write grants {:?}",
+                    r.namespace, r.incomplete, r.write_grants
+                )
+            });
             let text = format!(
                 "rustkube controller-manager: {msg}\n{}\n",
-                p.violations()
-                    .map(|c| format!(
-                        "  {} {}/{} allowed={}",
-                        c.verb, c.group, c.resource, c.allowed
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                checks.chain(rules).collect::<Vec<_>>().join("\n")
             );
             (
                 EXIT_REFUSED,
@@ -560,6 +628,71 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\"kind\":\"usage\""), "{s}");
         assert!(err.is_empty());
+    }
+
+    /// Astra R1 P1 #1: `--report` in a shared directory can not be used to
+    /// follow a planted symbolic link and truncate another file, and the
+    /// report is private (`0600`).
+    #[test]
+    fn report_file_never_follows_symlinks_and_is_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("rk-shadow-report-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let entries = || {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+
+        // A symlink AT the report path is refused, not followed.
+        let report = dir.join("report.json");
+        symlink(&victim, &report).unwrap();
+        let e = write_report(&report, "{}").unwrap_err();
+        assert!(e.contains("symbolic link"), "{e}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(
+            std::fs::symlink_metadata(&report)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            entries(),
+            ["report.json", "victim"],
+            "temp file left behind"
+        );
+
+        // A symlink (live or dangling) at a temporary path is never opened.
+        let planted = dir.join("planted.tmp");
+        symlink(&victim, &planted).unwrap();
+        assert!(create_private(&planted).is_err());
+        let dangling = dir.join("dangling.tmp");
+        symlink(dir.join("nowhere"), &dangling).unwrap();
+        assert!(create_private(&dangling).is_err());
+        assert!(!dir.join("nowhere").exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+
+        // A regular report path: written, replaced atomically, mode 0600.
+        std::fs::remove_file(&report).unwrap();
+        write_report(&report, "{\"a\":1}").unwrap();
+        std::fs::set_permissions(&report, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_report(&report, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\"a\":2}\n");
+        let meta = std::fs::symlink_metadata(&report).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            entries(),
+            ["dangling.tmp", "planted.tmp", "report.json", "victim"]
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
