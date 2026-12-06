@@ -1,0 +1,42 @@
+# dogfood-scheduler-on-k3s: least-privilege identity for `rustkube scheduler
+# --shadow-only --shadow-default-scheduler`. STRICTLY READ-ONLY: get/list/watch
+# of exactly the informer resources rk-scheduler needs, nothing else. No
+# Bindings, no patches, no Events, no Secrets.
+#
+# With `--no-default-spread` the services / replicationcontrollers /
+# replicasets / statefulsets rules may be dropped.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rustkube-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rustkube-scheduler-shadow
+  namespace: rustkube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rustkube-scheduler:read
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "nodes", "namespaces", "services", "replicationcontrollers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rustkube-scheduler-shadow:read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rustkube-scheduler:read
+subjects:
+  - kind: ServiceAccount
+    name: rustkube-scheduler-shadow
+    namespace: rustkube-system

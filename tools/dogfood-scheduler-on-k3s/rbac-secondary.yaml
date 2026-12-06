@@ -1,0 +1,57 @@
+# dogfood-scheduler-on-k3s: least-privilege identity for `rustkube scheduler
+# --scheduler-name rustkube --shadow-default-scheduler` (secondary scheduler +
+# read-only shadow). Apply rbac-shadow-readonly.yaml first (Namespace and the
+# shared `rustkube-scheduler:read` ClusterRole).
+#
+# The only writes granted are the ones kube-scheduler itself makes for the pods
+# it owns: `pods/binding` (create), `pods/status` (patch: PodScheduled=False)
+# and Events (create/patch/update). RBAC cannot scope them to
+# `schedulerName: rustkube` pods; that confinement is enforced by rk-scheduler
+# (shadowed pods never reach a write path) and verified by the gate through the
+# API server audit log.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rustkube-scheduler
+  namespace: rustkube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rustkube-scheduler:bind
+rules:
+  - apiGroups: [""]
+    resources: ["pods/binding"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["patch"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rustkube-scheduler:read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rustkube-scheduler:read
+subjects:
+  - kind: ServiceAccount
+    name: rustkube-scheduler
+    namespace: rustkube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rustkube-scheduler:bind
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rustkube-scheduler:bind
+subjects:
+  - kind: ServiceAccount
+    name: rustkube-scheduler
+    namespace: rustkube-system

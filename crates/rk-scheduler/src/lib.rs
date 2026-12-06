@@ -25,6 +25,11 @@
 //!   Filter / Score extension, Reserve / Unreserve (assume cache) and the
 //!   async PreBind run before `pods/binding`.
 //! * [`objects`]: `ResourceObject` newtypes encoded via `rk-wire`.
+//! * [`shadow`]: the read-only shadow mode (`SchedulerOptions::shadow`):
+//!   pods of other profiles (e.g. `default-scheduler`) are evaluated against
+//!   the snapshot without being assumed or written, and every pick is
+//!   re-checked by an independent node-local feasibility oracle
+//!   ([`node_admits`]).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -35,6 +40,7 @@ pub mod queue;
 pub mod report;
 mod rv;
 pub mod scheduler;
+pub mod shadow;
 pub mod translate;
 pub mod volume;
 
@@ -54,6 +60,10 @@ pub use scheduler::{
     BindCompletion, BindOutcome, BindRequest, CycleOutcome, ErrorReport, InvalidConfig,
     MAX_ASSUME_TTL, PREBIND_CANCELLED, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
     SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
+};
+pub use shadow::{
+    ShadowComparison, ShadowDecision, ShadowOptions, ShadowStats, ShadowVerdict, node_admits,
+    pod_requests, tolerates,
 };
 pub use translate::{DEFAULT_SCHEDULER_NAME, node_to_input, pod_key, pod_to_input, quantity_milli};
 pub use volume::{

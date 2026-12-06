@@ -2396,6 +2396,7 @@ dependencies = [
  "rk-proxy",
  "rk-raft-store",
  "rk-raft-store-snapshot",
+ "rk-scheduler",
  "rk-store-api",
  "rk-wal",
  "rustix 1.1.6",

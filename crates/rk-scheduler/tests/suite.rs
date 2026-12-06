@@ -4647,3 +4647,573 @@ mod volume_binding {
         assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
     }
 }
+
+// ============================================================================
+// dogfood-scheduler-on-k3s: secondary profile + read-only shadow mode
+// ============================================================================
+
+mod dogfood_shadow {
+    use super::*;
+    use rk_scheduler::{
+        ShadowOptions, ShadowStats, ShadowVerdict, node_admits, pod_requests, tolerates,
+    };
+
+    const OWN: &str = "rustkube";
+
+    fn shadow_options(shadow_only: bool) -> SchedulerOptions {
+        SchedulerOptions {
+            scheduler_name: OWN.to_owned(),
+            shadow: Some(ShadowOptions {
+                shadow_only,
+                ..ShadowOptions::default()
+            }),
+            ..SchedulerOptions::default()
+        }
+    }
+
+    fn shadow_core(shadow_only: bool) -> Core {
+        SchedulerCore::new(&shadow_options(shadow_only), FakeClock::new())
+    }
+
+    fn ours(mut p: Pod) -> Pod {
+        p.spec.scheduler_name = OWN.to_owned();
+        p
+    }
+
+    fn tolerate(mut p: Pod, key: &str, value: &str, effect: &str) -> Pod {
+        p.spec.tolerations.push(Toleration {
+            key: key.to_owned(),
+            operator: if value.is_empty() { "Exists" } else { "Equal" }.to_owned(),
+            value: value.to_owned(),
+            effect: effect.to_owned(),
+            toleration_seconds: None,
+        });
+        p
+    }
+
+    fn select(mut p: Pod, k: &str, v: &str) -> Pod {
+        p.spec
+            .node_selector
+            .get_or_insert_with(BTreeMap::new)
+            .insert(k.to_owned(), v.to_owned());
+        p
+    }
+
+    fn cordon(mut n: Node) -> Node {
+        n.spec.unschedulable = true;
+        n
+    }
+
+    fn taint_kv(mut n: Node, key: &str, value: &str, effect: &str) -> Node {
+        n.spec.taints.push(Taint {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            effect: effect.to_owned(),
+            time_added: None,
+        });
+        n
+    }
+
+    /// Four nodes, each excluding the others for some pod shape.
+    fn fixture(c: &mut Core) {
+        add_node(c, label_node(node("plain", "4", "8Gi"), "zone", "a"));
+        add_node(
+            c,
+            label_node(
+                taint_kv(node("gpu", "4", "8Gi"), "dedicated", "gpu", "NoSchedule"),
+                "zone",
+                "c",
+            ),
+        );
+        add_node(
+            c,
+            cordon(label_node(node("cordoned", "4", "8Gi"), "zone", "b")),
+        );
+        add_node(c, label_node(node("zone-b", "4", "8Gi"), "zone", "b"));
+        add_node(c, label_node(node("big", "256", "8Gi"), "zone", "d"));
+    }
+
+    fn decisions(c: &mut Core) -> BTreeMap<String, (Option<String>, ShadowVerdict)> {
+        c.take_shadow_decisions()
+            .into_iter()
+            .map(|d| (d.pod, (d.node, d.verdict)))
+            .collect()
+    }
+
+    #[test]
+    fn oracle_tolerations_match_upstream_semantics() {
+        let t = |key: &str, op: &str, value: &str, effect: &str| Toleration {
+            key: key.to_owned(),
+            operator: op.to_owned(),
+            value: value.to_owned(),
+            effect: effect.to_owned(),
+            toleration_seconds: None,
+        };
+        let taint = Taint {
+            key: "k".to_owned(),
+            value: "v".to_owned(),
+            effect: "NoSchedule".to_owned(),
+            time_added: None,
+        };
+        assert!(tolerates(&t("k", "Equal", "v", "NoSchedule"), &taint));
+        assert!(tolerates(&t("k", "", "v", ""), &taint));
+        assert!(tolerates(&t("k", "Exists", "", ""), &taint));
+        assert!(tolerates(&t("", "Exists", "", ""), &taint));
+        assert!(!tolerates(&t("k", "Equal", "w", "NoSchedule"), &taint));
+        assert!(!tolerates(&t("k", "Equal", "v", "NoExecute"), &taint));
+        assert!(!tolerates(&t("other", "Exists", "", ""), &taint));
+        // An empty key with `Equal` matches nothing.
+        assert!(!tolerates(&t("", "Equal", "v", ""), &taint));
+    }
+
+    #[test]
+    fn oracle_rejects_every_node_local_filter_reason() {
+        let p = pod("ns", "p", "500m", "256Mi");
+        let n = node("n", "1", "1Gi");
+        assert_eq!(node_admits(&p, &n, &[]), Ok(()));
+        // NodeUnschedulable (+ its toleration).
+        let err = node_admits(&p, &cordon(n.clone()), &[]).unwrap_err();
+        assert!(err.starts_with("NodeUnschedulable"), "{err}");
+        let tol = tolerate(
+            p.clone(),
+            "node.kubernetes.io/unschedulable",
+            "",
+            "NoSchedule",
+        );
+        assert_eq!(node_admits(&tol, &cordon(n.clone()), &[]), Ok(()));
+        // TaintToleration: NoSchedule and NoExecute filter, PreferNoSchedule
+        // does not.
+        for effect in ["NoSchedule", "NoExecute"] {
+            let tainted = taint_kv(n.clone(), "k", "v", effect);
+            let err = node_admits(&p, &tainted, &[]).unwrap_err();
+            assert!(err.starts_with("TaintToleration"), "{err}");
+            assert_eq!(
+                node_admits(&tolerate(p.clone(), "k", "v", effect), &tainted, &[]),
+                Ok(())
+            );
+        }
+        let soft = taint_kv(n.clone(), "k", "v", "PreferNoSchedule");
+        assert_eq!(node_admits(&p, &soft, &[]), Ok(()));
+        // NodeAffinity: nodeSelector, required terms (In / NotIn / Gt / Lt /
+        // DoesNotExist / matchFields metadata.name).
+        let zoned = label_node(label_node(n.clone(), "zone", "a"), "gen", "7");
+        assert_eq!(
+            node_admits(&select(p.clone(), "zone", "a"), &zoned, &[]),
+            Ok(())
+        );
+        let err = node_admits(&select(p.clone(), "zone", "b"), &zoned, &[]).unwrap_err();
+        assert!(err.starts_with("NodeAffinity"), "{err}");
+        for (op, values, ok) in [
+            ("In", &["a", "b"][..], true),
+            ("NotIn", &["a"][..], false),
+            ("Exists", &[][..], true),
+            ("DoesNotExist", &[][..], false),
+        ] {
+            let q = required_node_expr(p.clone(), "zone", op, values);
+            assert_eq!(node_admits(&q, &zoned, &[]).is_ok(), ok, "{op}");
+        }
+        for (op, bound, ok) in [("Gt", "6", true), ("Gt", "7", false), ("Lt", "8", true)] {
+            let q = required_node_expr(p.clone(), "gen", op, &[bound]);
+            assert_eq!(node_admits(&q, &zoned, &[]).is_ok(), ok, "{op} {bound}");
+        }
+        let mut by_name = required_node_expr(p.clone(), "zone", "Exists", &[]);
+        if let Some(terms) = by_name
+            .spec
+            .affinity
+            .as_deref_mut()
+            .and_then(|a| a.node_affinity.as_deref_mut())
+            .and_then(|na| {
+                na.required_during_scheduling_ignored_during_execution
+                    .as_deref_mut()
+            })
+            .and_then(|ns| ns.node_selector_terms.as_mut())
+        {
+            terms[0].match_fields.push(NodeSelectorRequirement {
+                key: "metadata.name".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["other".to_owned()],
+            });
+        }
+        assert!(node_admits(&by_name, &zoned, &[]).is_err());
+        // NodeResourcesFit: CPU, memory, pod count.
+        let used = on_node(pod("ns", "u", "600m", "64Mi"), "n");
+        let err = node_admits(&p, &n, &[&used]).unwrap_err();
+        assert!(err.contains("Insufficient cpu"), "{err}");
+        let fat = pod("ns", "fat", "100m", "2Gi");
+        let err = node_admits(&fat, &n, &[]).unwrap_err();
+        assert!(err.contains("Insufficient memory"), "{err}");
+        let mut one_slot = n.clone();
+        one_slot
+            .status
+            .allocatable
+            .as_mut()
+            .unwrap()
+            .insert("pods".to_owned(), q("1"));
+        let tiny = pod("ns", "t", "1m", "1Mi");
+        let err = node_admits(&p, &one_slot, &[&tiny]).unwrap_err();
+        assert!(err.contains("Too many pods"), "{err}");
+        // Extended resources missing from allocatable filter the node.
+        let mut gpu = p.clone();
+        gpu.spec.containers.as_mut().unwrap()[0]
+            .resources
+            .requests
+            .as_mut()
+            .unwrap()
+            .insert("example.com/gpu".to_owned(), q("1"));
+        let err = node_admits(&gpu, &n, &[]).unwrap_err();
+        assert!(err.contains("example.com/gpu"), "{err}");
+        // NodePorts.
+        let a = with_host_port(pod("ns", "a", "1m", "1Mi"), 8080);
+        let b = on_node(with_host_port(pod("ns", "b", "1m", "1Mi"), 8080), "n");
+        let err = node_admits(&a, &n, &[&b]).unwrap_err();
+        assert!(err.starts_with("NodePorts"), "{err}");
+    }
+
+    #[test]
+    fn oracle_pod_requests_count_sidecars_init_and_overhead() {
+        let mut p = pod("ns", "p", "500m", "100Mi");
+        let mut init = container("init", "2", "10Mi");
+        init.restart_policy = None;
+        let mut sidecar = container("side", "100m", "50Mi");
+        sidecar.restart_policy = Some("Always".to_owned());
+        p.spec.init_containers = vec![sidecar, init];
+        p.spec.overhead = Some(qmap(&[("cpu", "10m")]));
+        let r = pod_requests(&p);
+        // cpu: max(500m + 100m, 100m + 2) + 10m overhead; memory: max(150Mi, 60Mi).
+        assert_eq!(r.get("cpu"), Some(&2_110));
+        assert_eq!(r.get("memory"), Some(&(150 * 1024 * 1024 * 1000)));
+    }
+
+    #[test]
+    fn validate_rejects_shadowing_the_own_profile() {
+        let mut o = shadow_options(false);
+        assert!(o.validate().is_ok());
+        o.shadow.as_mut().unwrap().scheduler_names = vec![OWN.to_owned()];
+        assert_eq!(o.validate().unwrap_err().field, "shadow.scheduler_names");
+        o.shadow.as_mut().unwrap().shadow_only = true;
+        assert!(o.validate().is_ok(), "shadow-only may watch any profile");
+        o.shadow.as_mut().unwrap().scheduler_names.clear();
+        assert!(o.validate().is_err());
+    }
+
+    /// `schedulerName` filtering: only `rustkube` pods enter the queue and
+    /// bind; `default-scheduler` pods (explicit or empty) are shadow-only.
+    #[test]
+    fn core_schedules_own_profile_and_shadows_default_pods_read_only() {
+        let mut c = shadow_core(false);
+        fixture(&mut c);
+        let mut explicit = pod("ns", "d-explicit", "100m", "64Mi");
+        explicit.spec.scheduler_name = "default-scheduler".to_owned();
+        add_pod(&mut c, explicit);
+        add_pod(
+            &mut c,
+            select(pod("ns", "d-zone-b", "100m", "64Mi"), "zone", "b"),
+        );
+        add_pod(
+            &mut c,
+            required_node_expr(
+                tolerate(
+                    pod("ns", "d-gpu", "100m", "64Mi"),
+                    "dedicated",
+                    "gpu",
+                    "NoSchedule",
+                ),
+                "zone",
+                "In",
+                &["c"],
+            ),
+        );
+        add_pod(&mut c, pod("ns", "d-big", "200", "64Mi"));
+        add_pod(
+            &mut c,
+            select(pod("ns", "d-nowhere", "1m", "1Mi"), "zone", "z"),
+        );
+        let mut other = pod("ns", "other-profile", "1m", "1Mi");
+        other.spec.scheduler_name = "someone-else".to_owned();
+        add_pod(&mut c, other);
+        // No shadowed (or foreign) pod is ever queued.
+        assert_eq!(c.pending_len(), 0);
+        assert!(c.schedule_one().is_none());
+        let d = decisions(&mut c);
+        assert_eq!(d.len(), 5, "{d:?}");
+        assert!(!d.contains_key("ns/other-profile"));
+        assert_eq!(
+            d["ns/d-zone-b"],
+            (Some("zone-b".into()), ShadowVerdict::Feasible)
+        );
+        assert_eq!(d["ns/d-gpu"], (Some("gpu".into()), ShadowVerdict::Feasible));
+        assert_eq!(d["ns/d-big"], (Some("big".into()), ShadowVerdict::Feasible));
+        let (node, v) = &d["ns/d-explicit"];
+        assert_eq!(v, &ShadowVerdict::Feasible);
+        assert!(
+            matches!(node.as_deref(), Some("plain" | "zone-b" | "big")),
+            "{node:?}"
+        );
+        assert!(
+            matches!(&d["ns/d-nowhere"], (None, ShadowVerdict::Unschedulable(m)) if m.starts_with("0/5 nodes are available"))
+        );
+        // Our own pod is scheduled normally.
+        add_pod(
+            &mut c,
+            ours(select(pod("ns", "r1", "100m", "64Mi"), "zone", "b")),
+        );
+        assert_eq!(c.pending_len(), 1);
+        assert_eq!(cycle(&mut c).as_deref(), Some("zone-b"));
+        assert!(
+            c.take_shadow_decisions().is_empty(),
+            "own pods are never shadowed"
+        );
+        let s = c.shadow_stats();
+        assert_eq!(
+            s,
+            ShadowStats {
+                evaluated: 5,
+                feasible: 4,
+                unschedulable: 1,
+                ..ShadowStats::default()
+            }
+        );
+        assert_eq!(s.feasible_ppm(), 1_000_000);
+        assert!(s.all_feasible());
+    }
+
+    /// Each incarnation is evaluated once; the shadowed scheduler's binding
+    /// is compared with the shadow pick, and bound pods are then accounted
+    /// by the oracle on their node.
+    #[test]
+    fn core_compares_shadow_pick_with_actual_binding_and_accounts_it() {
+        let mut c = shadow_core(false);
+        add_node(&mut c, node("only", "1", "1Gi"));
+        let p = pod("ns", "d", "600m", "64Mi");
+        add_pod(&mut c, p.clone());
+        // A status-only update of the same incarnation is not re-evaluated.
+        add_pod(&mut c, bump(p.clone()));
+        assert_eq!(c.take_shadow_decisions().len(), 1);
+        add_pod(&mut c, on_node(p, "only"));
+        let cmp = c.take_shadow_comparisons();
+        assert_eq!(cmp.len(), 1);
+        assert_eq!(cmp[0].shadow_node.as_deref(), Some("only"));
+        assert_eq!(cmp[0].actual_node, "only");
+        // The node is now full for a second 600m pod: kernel and oracle agree.
+        add_pod(&mut c, pod("ns", "d2", "600m", "64Mi"));
+        let d = decisions(&mut c);
+        assert!(
+            matches!(&d["ns/d2"], (None, ShadowVerdict::Unschedulable(m)) if m.contains("Insufficient cpu")),
+            "{d:?}"
+        );
+        // Recreated with a new UID: evaluated again.
+        let mut again = pod("ns", "d2", "100m", "64Mi");
+        again.metadata.uid = "uid-ns-d2-v2".to_owned();
+        add_pod(&mut c, again);
+        let d = decisions(&mut c);
+        assert_eq!(d["ns/d2"], (Some("only".into()), ShadowVerdict::Feasible));
+        let s = c.shadow_stats();
+        assert_eq!((s.evaluated, s.agreed, s.disagreed, s.missed), (3, 1, 0, 0));
+    }
+
+    #[test]
+    fn shadow_only_never_schedules_any_profile() {
+        let mut c = shadow_core(true);
+        add_node(&mut c, node("n", "4", "8Gi"));
+        add_pod(&mut c, ours(pod("ns", "r", "100m", "64Mi")));
+        add_pod(&mut c, pod("ns", "d", "100m", "64Mi"));
+        assert_eq!(c.pending_len(), 0);
+        assert!(c.schedule_one().is_none());
+        let d = decisions(&mut c);
+        assert_eq!(d.keys().collect::<Vec<_>>(), ["ns/d"]);
+    }
+
+    /// Calls that write (anything but get / list / watch).
+    fn writes(cluster: &Cluster) -> Vec<(MockVerb, String)> {
+        let r = &cluster.router;
+        let mut all = r.informer_mocks().to_vec();
+        all.push(&r.rest);
+        all.iter()
+            .flat_map(|m| m.recorded_calls())
+            .filter(|c| {
+                !matches!(
+                    c.verb,
+                    MockVerb::Get | MockVerb::List | MockVerb::Watch | MockVerb::GetSubresource
+                )
+            })
+            .map(|c| (c.verb, c.path))
+            .collect()
+    }
+
+    /// End to end over the async run loop: the `rustkube` pod is bound and
+    /// gets its `Scheduled` Event; every default-scheduler pod (feasible,
+    /// tainted-only, affinity-filtered, unschedulable) is shadow-evaluated
+    /// with ZERO writes; wakeups and live stats are published.
+    #[tokio::test(start_paused = true)]
+    async fn e2e_secondary_binds_own_pods_and_never_writes_for_shadowed_pods() {
+        let nodes = [
+            label_node(node("plain", "4", "8Gi"), "zone", "a"),
+            label_node(
+                taint_kv(node("gpu", "4", "8Gi"), "dedicated", "gpu", "NoSchedule"),
+                "zone",
+                "c",
+            ),
+            cordon(label_node(node("cordoned", "4", "8Gi"), "zone", "b")),
+        ];
+        let pods = [
+            ours(pod("default", "mine", "100m", "64Mi")),
+            pod("default", "d-any", "100m", "64Mi"),
+            required_node_expr(
+                tolerate(
+                    pod("default", "d-gpu", "100m", "64Mi"),
+                    "dedicated",
+                    "gpu",
+                    "",
+                ),
+                "zone",
+                "In",
+                &["c"],
+            ),
+            select(pod("default", "d-cordoned-only", "1m", "1Mi"), "zone", "b"),
+        ];
+        let cluster = Cluster::new(&nodes, &pods);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (live_tx, mut live_rx) = tokio::sync::watch::channel(RunStats::default());
+        let ctl = ShutdownController::new();
+        let sched = Scheduler::new(cluster.router.clone(), shadow_options(false))
+            .unwrap()
+            .with_observer(tx)
+            .with_live_stats(live_tx);
+        let signal = ctl.signal();
+        let jh = tokio::spawn(async move { sched.run(signal).await.unwrap() });
+        let mut shadow = BTreeMap::new();
+        let mut bound = Vec::new();
+        while shadow.len() < 3 || bound.is_empty() {
+            match next(&mut rx).await {
+                SchedulerEvent::ShadowEvaluated(d) => {
+                    shadow.insert(d.pod.clone(), d);
+                }
+                SchedulerEvent::Bound { pod, node } => bound.push((pod, node)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        settle().await;
+        assert_eq!(bound, [("default/mine".to_owned(), "plain".to_owned())]);
+        assert_eq!(shadow["default/d-any"].node.as_deref(), Some("plain"));
+        assert_eq!(shadow["default/d-gpu"].node.as_deref(), Some("gpu"));
+        assert_eq!(shadow["default/d-gpu"].verdict, ShadowVerdict::Feasible);
+        assert_eq!(shadow["default/d-cordoned-only"].node, None);
+        assert_eq!(
+            shadow["default/d-cordoned-only"].verdict.label(),
+            "unschedulable"
+        );
+        // Writes: exactly the own pod's binding and its Scheduled Event.
+        let w = writes(&cluster);
+        assert_eq!(
+            w,
+            [
+                (
+                    MockVerb::CreateSubresource,
+                    "/api/v1/namespaces/default/pods/mine/binding".to_owned()
+                ),
+                (
+                    MockVerb::Create,
+                    "/api/v1/namespaces/default/events".to_owned()
+                ),
+            ],
+            "{w:?}"
+        );
+        assert!(w.iter().all(|(_, p)| !p.contains("/d-")));
+        let events = cluster.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, "Successfully assigned default/mine to plain");
+        assert!(live_rx.has_changed().unwrap());
+        let live = *live_rx.borrow_and_update();
+        assert_eq!(live.shadow.evaluated, 3);
+        let stats = stop(jh, &ctl).await;
+        assert_eq!(stats.bound, 1);
+        assert_eq!(
+            (
+                stats.shadow.evaluated,
+                stats.shadow.feasible,
+                stats.shadow.infeasible
+            ),
+            (3, 2, 0)
+        );
+        assert_eq!(stats.shadow.unschedulable, 1);
+        assert!(stats.wakeups > stats.cycles, "{stats:?}");
+        assert!(stats.wakeups >= live.wakeups);
+    }
+
+    /// `shadow_only`: strictly read-only — not a single write, even for a
+    /// `rustkube` pod and an unschedulable default pod.
+    #[tokio::test(start_paused = true)]
+    async fn e2e_shadow_only_issues_zero_writes() {
+        let cluster = Cluster::new(
+            &[node("n1", "1", "1Gi")],
+            &[
+                ours(pod("default", "mine", "100m", "64Mi")),
+                pod("default", "d-fits", "100m", "64Mi"),
+                pod("default", "d-huge", "64", "64Mi"),
+            ],
+        );
+        let (jh, ctl, mut rx) = cluster.start_with(shadow_options(true), None);
+        let mut seen = BTreeMap::new();
+        while seen.len() < 2 {
+            match next(&mut rx).await {
+                SchedulerEvent::ShadowEvaluated(d) => {
+                    seen.insert(d.pod.clone(), d.verdict);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // Let the loop idle: nothing else may happen.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(seen["default/d-fits"], ShadowVerdict::Feasible);
+        assert_eq!(seen["default/d-huge"].label(), "unschedulable");
+        assert!(writes(&cluster).is_empty(), "{:?}", writes(&cluster));
+        assert!(rx.try_recv().is_err(), "no further events");
+        let stats = stop(jh, &ctl).await;
+        assert_eq!(
+            (stats.cycles, stats.bound, stats.backoff_timer_fires),
+            (0, 0, 0)
+        );
+        assert_eq!(stats.shadow.evaluated, 2);
+    }
+
+    /// A newly added default pod is evaluated live, and the comparison with
+    /// the (simulated) default scheduler's binding is published.
+    #[tokio::test(start_paused = true)]
+    async fn e2e_live_shadow_comparison_with_default_binding() {
+        let cluster = Cluster::new(&[node("n1", "2", "2Gi")], &[]);
+        let (jh, ctl, mut rx) = cluster.start_with(shadow_options(true), None);
+        settle().await;
+        let p = pod("default", "web", "100m", "64Mi");
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Added(raw(&PodObject(p.clone()))))
+        );
+        match next(&mut rx).await {
+            SchedulerEvent::ShadowEvaluated(d) => {
+                assert_eq!(
+                    (d.pod.as_str(), d.node.as_deref()),
+                    ("default/web", Some("n1"))
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Modified(raw(&PodObject(on_node(
+                    p, "n1"
+                )))))
+        );
+        match next(&mut rx).await {
+            SchedulerEvent::ShadowCompared(c) => {
+                assert_eq!(c.shadow_node.as_deref(), Some("n1"));
+                assert_eq!(c.actual_node, "n1");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let stats = stop(jh, &ctl).await;
+        assert_eq!((stats.shadow.agreed, stats.shadow.disagreed), (1, 0));
+        assert!(writes(&cluster).is_empty());
+    }
+}

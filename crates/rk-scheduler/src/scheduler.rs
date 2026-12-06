@@ -82,6 +82,9 @@ use crate::report::{
     has_pod_scheduled_false, pod_event, pod_scheduled_false_patch, report_is_current,
 };
 use crate::rv::RvTracker;
+use crate::shadow::{
+    ShadowComparison, ShadowDecision, ShadowOptions, ShadowState, ShadowStats, ShadowVerdict,
+};
 use crate::translate::{
     DEFAULT_SCHEDULER_NAME, is_assigned, is_gated, is_terminal, namespace_labels, node_to_input,
     pod_key, pod_to_input, responsible_for,
@@ -133,6 +136,12 @@ pub struct SchedulerOptions {
     /// default until the single-node server serves `storage.k8s.io`) keeps
     /// pods with claims schedulable on the kernel plugins alone.
     pub volume_binding: Option<VolumeBindingOptions>,
+    /// Read-only shadow mode ([`crate::shadow`]): pending pods of the listed
+    /// profiles (default `default-scheduler`) are evaluated against the
+    /// snapshot and checked by the independent feasibility oracle, never
+    /// queued, assumed, bound, patched or reported. `None` (the default)
+    /// disables it.
+    pub shadow: Option<ShadowOptions>,
 }
 
 impl Default for SchedulerOptions {
@@ -149,6 +158,7 @@ impl Default for SchedulerOptions {
             default_spread: true,
             allowed_node: None,
             volume_binding: None,
+            shadow: None,
         }
     }
 }
@@ -182,6 +192,20 @@ impl SchedulerOptions {
                 "assume_ttl",
                 "must be at most 24h (MAX_ASSUME_TTL)",
             ));
+        }
+        if let Some(sh) = &self.shadow {
+            if sh.scheduler_names.is_empty() {
+                return Err(InvalidConfig::new(
+                    "shadow.scheduler_names",
+                    "must name at least one profile",
+                ));
+            }
+            if !sh.shadow_only && sh.scheduler_names.contains(&self.scheduler_name) {
+                return Err(InvalidConfig::new(
+                    "shadow.scheduler_names",
+                    "must not contain the scheduler's own profile (scheduler_name) unless shadow_only",
+                ));
+            }
         }
         Ok(())
     }
@@ -384,6 +408,10 @@ pub struct SchedulerCore<K: Clock> {
     confirmed_binds: Vec<(u64, Arc<str>)>,
     /// `VolumeBinding` / `NodeVolumeLimits` state (`None` when disabled).
     volumes: Option<VolumeState>,
+    /// `false` in [`ShadowOptions::shadow_only`] mode: no pod is ours.
+    owns_pods: bool,
+    /// Read-only shadow evaluation state (`None` when disabled).
+    shadow: Option<Box<ShadowState>>,
 }
 
 impl<K: Clock> SchedulerCore<K> {
@@ -412,7 +440,34 @@ impl<K: Clock> SchedulerCore<K> {
             last_invalid: None,
             confirmed_binds: Vec::new(),
             volumes: options.volume_binding.map(VolumeState::new),
+            owns_pods: !options.shadow.as_ref().is_some_and(|s| s.shadow_only),
+            shadow: options
+                .shadow
+                .clone()
+                .map(|o| Box::new(ShadowState::new(o))),
         }
+    }
+
+    /// Shadow-mode counters (all zero when shadow mode is disabled).
+    pub fn shadow_stats(&self) -> ShadowStats {
+        self.shadow.as_ref().map(|s| s.stats).unwrap_or_default()
+    }
+
+    /// Drains the shadow decisions recorded since the last call.
+    pub fn take_shadow_decisions(&mut self) -> Vec<ShadowDecision> {
+        self.shadow
+            .as_mut()
+            .map(|s| s.take_decisions())
+            .unwrap_or_default()
+    }
+
+    /// Drains the shadow-vs-actual binding comparisons recorded since the
+    /// last call.
+    pub fn take_shadow_comparisons(&mut self) -> Vec<ShadowComparison> {
+        self.shadow
+            .as_mut()
+            .map(|s| s.take_comparisons())
+            .unwrap_or_default()
     }
 
     /// `VolumeBinding` state (`None` when the plugin is disabled).
@@ -619,6 +674,9 @@ impl<K: Clock> SchedulerCore<K> {
                 if is_assigned(pod) {
                     self.confirm_or_drop_ticket(&key, &pod.metadata.uid, &pod.spec.node_name);
                 }
+                if let Some(sh) = self.shadow.as_mut() {
+                    sh.forget_pod(&key);
+                }
                 self.delete_pod(&key, &pod.metadata.uid);
                 true
             }
@@ -694,6 +752,9 @@ impl<K: Clock> SchedulerCore<K> {
         let pod = &obj.0;
         let uid = pod.metadata.uid.as_str();
         self.release_previous_incarnation(&key, uid);
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.observe_pod(&Arc::from(key.as_str()), obj);
+        }
         if is_terminal(pod) {
             // A terminal pod first observed already assigned to its ticket's
             // node is a successful bind: confirm it before the cleanup.
@@ -730,11 +791,16 @@ impl<K: Clock> SchedulerCore<K> {
             }
             return;
         }
-        if pod.metadata.deletion_timestamp.is_some()
+        let terminating = pod.metadata.deletion_timestamp.is_some();
+        if terminating
+            || !self.owns_pods
             || !responsible_for(pod, &self.scheduler_name)
             || is_gated(pod)
         {
             self.drop_unassigned(&key, uid);
+            if !terminating && !is_gated(pod) {
+                self.shadow_evaluate(key, obj);
+            }
             return;
         }
         let same_assumed = self.snapshot.is_assumed(&key)
@@ -760,6 +826,49 @@ impl<K: Clock> SchedulerCore<K> {
         }
         self.queue
             .add_or_update(&key, pod.spec.priority.unwrap_or(0));
+    }
+
+    /// Read-only shadow evaluation of a pending pod of a shadowed profile
+    /// (once per incarnation): compiles it, runs the kernel cycle against
+    /// the current snapshot WITHOUT assuming, and records the verdict (a
+    /// pick is re-checked by the independent oracle). Never queues, assumes,
+    /// nominates or reports the pod.
+    fn shadow_evaluate(&mut self, key: String, obj: &Arc<PodObject>) {
+        if !self
+            .shadow
+            .as_ref()
+            .is_some_and(|sh| sh.wants(&key, &obj.0))
+        {
+            return;
+        }
+        let key: Arc<str> = Arc::from(key);
+        let input = self.pod_input(&obj.0);
+        let pick = match self.snapshot.compile_pod(&input) {
+            Err(e) => Err(ShadowVerdict::Error(e.to_string())),
+            Ok(info) => match self.run_kernel(obj, &info) {
+                Err(message) => Err(ShadowVerdict::Unschedulable(message)),
+                Ok((ScheduleOutcome::Scheduled(res), _)) => {
+                    let node = self
+                        .snapshot
+                        .node_name(res.node)
+                        .unwrap_or_default()
+                        .to_owned();
+                    Ok((node, res.evaluated_nodes, res.feasible_nodes))
+                }
+                Ok((ScheduleOutcome::Unschedulable, _)) => {
+                    let diagnosis = self.scratch.diagnosis();
+                    Err(ShadowVerdict::Unschedulable(
+                        diagnosis.message(self.snapshot.interner()),
+                    ))
+                }
+                Ok((ScheduleOutcome::Error(e), _)) => {
+                    Err(ShadowVerdict::Error(e.message().to_owned()))
+                }
+            },
+        };
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.record(&key, &obj.0, pick);
+        }
     }
 
     /// A new UID at `key` without a delivered Delete of the previous one:
@@ -923,6 +1032,9 @@ impl<K: Clock> SchedulerCore<K> {
                     return false;
                 }
                 self.nodes.remove(&m.name);
+                if let Some(sh) = self.shadow.as_mut() {
+                    sh.remove_node(&m.name);
+                }
                 if let Some(v) = self.volumes.as_mut() {
                     v.set_node_labels(&m.name, None);
                 }
@@ -940,6 +1052,9 @@ impl<K: Clock> SchedulerCore<K> {
                     .admit_upsert(&m.name, &m.uid, &m.resource_version)
                 {
                     return false;
+                }
+                if let Some(sh) = self.shadow.as_mut() {
+                    sh.upsert_node(obj);
                 }
                 if self
                     .allowed_node
@@ -1462,6 +1577,10 @@ pub enum SchedulerEvent {
         /// Last error message.
         message: String,
     },
+    /// Shadow mode evaluated a pod of a shadowed profile (read-only).
+    ShadowEvaluated(ShadowDecision),
+    /// The shadowed scheduler bound a shadow-evaluated pod.
+    ShadowCompared(ShadowComparison),
 }
 
 /// Counters returned by [`Scheduler::run`].
@@ -1499,6 +1618,12 @@ pub struct RunStats {
     /// High-water mark of concurrently running report tasks (never above
     /// [`SchedulerOptions::max_in_flight_reports`]).
     pub peak_in_flight_reports: u64,
+    /// Event-loop wakeups: every completed `select!` (informer event, task
+    /// completion, timer, scheduling cycle). An idle scheduler with no
+    /// pending work and no informer traffic does not wake (no polling).
+    pub wakeups: u64,
+    /// Shadow-mode counters ([`SchedulerOptions::shadow`]).
+    pub shadow: ShadowStats,
 }
 
 #[derive(Debug)]
@@ -1841,6 +1966,7 @@ pub struct Scheduler<C> {
     ctx: RequestContext,
     options: SchedulerOptions,
     observer: Option<mpsc::Sender<SchedulerEvent>>,
+    live: Option<watch::Sender<RunStats>>,
 }
 
 impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
@@ -1857,6 +1983,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             ctx: RequestContext::new(rk_client_api::Identity::kube_scheduler()),
             options,
             observer: None,
+            live: None,
         })
     }
 
@@ -1872,6 +1999,16 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
     #[must_use]
     pub fn with_observer(mut self, tx: mpsc::Sender<SchedulerEvent>) -> Self {
         self.observer = Some(tx);
+        self
+    }
+
+    /// Publishes a live copy of the [`RunStats`] to `tx`: once when the
+    /// caches are synced and the core is seeded (the first value a receiver
+    /// sees change), then after every event-loop wakeup. Lossless for the
+    /// latest value (a `watch` channel); never blocks the loop.
+    #[must_use]
+    pub fn with_live_stats(mut self, tx: watch::Sender<RunStats>) -> Self {
+        self.live = Some(tx);
         self
     }
 
@@ -1892,6 +2029,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             ctx,
             options,
             observer,
+            live,
         } = self;
         let clock = TokioClock::new();
         // Boxed: keeps the `run` future small (snapshot + scratch live on the heap).
@@ -1934,6 +2072,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             patch_attempts: options.status_patch_attempts.max(1),
             reconcile_timeout: options.assume_ttl,
             volume_opts: options.volume_binding,
+            live,
         };
         let limits = (
             options.max_in_flight_binds.max(1),
@@ -2010,6 +2149,8 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     let (max_binds, max_reports) = limits;
     let mut binds: JoinSet<BindDone> = JoinSet::new();
     let mut reports = Reports::new(max_reports);
+    // Seeding may already have shadow-evaluated listed pending pods.
+    publish_shadow(core, io, &mut stats);
     loop {
         let wake = next_wake(core);
         let wake_at = clock.instant_at(wake.unwrap_or_default());
@@ -2057,6 +2198,8 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 run_cycle(core, io, &mut binds, &mut reports, &mut stats);
             }
         }
+        stats.wakeups += 1;
+        publish_shadow(core, io, &mut stats);
     }
     // Clean shutdown: cancel and join every in-flight task before the
     // informers stop.
@@ -2064,6 +2207,27 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     reports.waiting.clear();
     reports.tasks.shutdown().await;
     stats
+}
+
+/// Forwards drained shadow decisions / comparisons to the observer, copies
+/// the shadow counters into `stats` and publishes the live stats.
+fn publish_shadow<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
+    core: &mut SchedulerCore<K>,
+    io: &Io<C>,
+    stats: &mut RunStats,
+) {
+    if core.shadow.is_some() {
+        for d in core.take_shadow_decisions() {
+            io.notify(SchedulerEvent::ShadowEvaluated(d));
+        }
+        for c in core.take_shadow_comparisons() {
+            io.notify(SchedulerEvent::ShadowCompared(c));
+        }
+        stats.shadow = core.shadow_stats();
+    }
+    if let Some(tx) = &io.live {
+        tx.send_replace(*stats);
+    }
 }
 
 /// Message of a PreBind cancelled by its ticket's retirement.
@@ -2367,6 +2531,8 @@ struct Io<C> {
     reconcile_timeout: Duration,
     /// `VolumeBinding` PreBind options (`None`: plugin disabled).
     volume_opts: Option<VolumeBindingOptions>,
+    /// Live [`RunStats`] publisher.
+    live: Option<watch::Sender<RunStats>>,
 }
 
 impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
