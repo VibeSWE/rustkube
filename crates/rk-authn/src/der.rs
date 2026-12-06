@@ -367,12 +367,22 @@ impl<'a> DerReader<'a> {
         Ok((tag, body))
     }
 
+    /// Reads one TLV, returning `(identifier, body, raw)`.
+    ///
+    /// `identifier` is the first identifier octet. A high-tag-number
+    /// identifier (low 5 bits `0x1f`) is consumed in full, matching Go
+    /// `encoding/asn1.parseTagAndLength`; its first octet never equals any
+    /// low-tag-number `TAG_*` constant, so `expect_tag` refuses it and callers
+    /// that must reject the form test `identifier & 0x1f == 0x1f`.
     pub(crate) fn read_tlv_with_raw(&mut self) -> AuthResult<(u8, &'a [u8], &'a [u8])> {
         let start = self.rest;
-        let (&tag, after_tag) = self
+        let (&tag, mut after_tag) = self
             .rest
             .split_first()
             .ok_or_else(|| AuthError::invalid_certificate("unexpected end of DER input"))?;
+        if tag & 0x1F == 0x1F {
+            after_tag = skip_high_tag_number(after_tag)?;
+        }
         let (&len_byte, mut rem) = after_tag
             .split_first()
             .ok_or_else(|| AuthError::invalid_certificate("truncated DER length"))?;
@@ -450,6 +460,46 @@ impl<'a> DerReader<'a> {
         }
         Ok(())
     }
+}
+
+/// Consumes the base-128 tag number that follows a high-tag-number identifier
+/// octet, mirroring Go `encoding/asn1.parseBase128Int` + `parseTagAndLength`:
+/// the first octet must not be `0x80` (non-minimal), at most 5 octets are
+/// accepted (a 6th is "too large"), the value must fit `i32::MAX`, and it
+/// must be `>= 31` (smaller numbers belong in the low-tag-number form).
+fn skip_high_tag_number(bytes: &[u8]) -> AuthResult<&[u8]> {
+    let mut rest = bytes;
+    let mut acc: i64 = 0;
+    for shifted in 0..5u8 {
+        let Some((&b, tail)) = rest.split_first() else {
+            return Err(AuthError::invalid_certificate(
+                "truncated DER high-tag-number identifier",
+            ));
+        };
+        if shifted == 0 && b == 0x80 {
+            return Err(AuthError::invalid_certificate(
+                "non-minimal DER high-tag-number identifier",
+            ));
+        }
+        acc = (acc << 7) | i64::from(b & 0x7F);
+        rest = tail;
+        if b & 0x80 == 0 {
+            if acc > i64::from(i32::MAX) {
+                return Err(AuthError::invalid_certificate(
+                    "DER high-tag-number identifier too large",
+                ));
+            }
+            if acc < 0x1F {
+                return Err(AuthError::invalid_certificate(
+                    "non-minimal DER high-tag-number identifier",
+                ));
+            }
+            return Ok(rest);
+        }
+    }
+    Err(AuthError::invalid_certificate(
+        "DER high-tag-number identifier too large",
+    ))
 }
 
 /// Compact bitflags extracted from X.509 v3 certificate extensions.
@@ -1044,6 +1094,13 @@ fn parse_san(
     let mut sr = DerReader::new(seq);
     while !sr.is_empty() {
         let (tag, body) = sr.read_tlv()?;
+        // Go parses `GeneralNames` with `cryptobyte`, which refuses the
+        // high-tag-number identifier form.
+        if tag & 0x1F == 0x1F {
+            return Err(AuthError::invalid_certificate(
+                "high-tag-number DER form in subjectAltName",
+            ));
+        }
         match tag {
             TAG_CTX_IMPLICIT_2 => {
                 let dns = core::str::from_utf8(body).map_err(|_err| {
@@ -1441,6 +1498,50 @@ mod tests {
         assert!(DerReader::new(&buf).read_tlv().is_err());
         // Truncated body
         assert!(DerReader::new(&[0x04, 0x05, 1, 2]).read_tlv().is_err());
+    }
+
+    #[test]
+    fn der_reader_consumes_high_tag_number_identifiers_like_go() {
+        // (input, expected raw length) for valid high-tag-number forms.
+        let ok: [(&[u8], usize); 4] = [
+            (&[0x9F, 0x1F, 0x00, 0xEE], 3),
+            (&[0xBF, 0x1F, 0x02, 0x05, 0x00], 5),
+            (&[0x9F, 0x81, 0x00, 0x01, 0xAA], 5),
+            (&[0x9F, 0x87, 0xFF, 0xFF, 0xFF, 0x7F, 0x00], 7),
+        ];
+        for (input, raw_len) in ok {
+            let mut r = DerReader::new(input);
+            let (tag, _body, raw) = r.read_tlv_with_raw().expect("valid high tag");
+            assert_eq!(tag, input.first().copied().unwrap_or_default());
+            assert_eq!(raw.len(), raw_len, "{input:02x?}");
+            assert_eq!(r.remaining().len(), input.len() - raw_len);
+        }
+        for bad in [
+            &[0x9F, 0x80, 0x1F, 0x00][..], // non-minimal leading 0x80
+            &[0x9F, 0x1E, 0x00][..],       // tag < 31 in long form
+            &[0x9F, 0x00, 0x00][..],       // tag 0 in long form
+            &[0x9F][..],                   // truncated identifier
+            &[0x9F, 0x81, 0x81][..],       // truncated base-128
+            &[0x9F, 0x1F][..],             // missing length
+            &[0x9F, 0x88, 0x80, 0x80, 0x80, 0x00, 0x00][..], // > i32::MAX
+            &[0x9F, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00][..], // 6 octets
+        ] {
+            assert!(DerReader::new(bad).read_tlv().is_err(), "{bad:02x?}");
+        }
+        // `expect_tag` never matches a high-tag identifier against a low tag.
+        assert!(
+            DerReader::new(&[0x3F, 0x10, 0x00])
+                .expect_tag(TAG_SEQUENCE)
+                .is_err()
+        );
+        assert!(
+            DerReader::new(&[0x3F, 0x1F, 0x00])
+                .expect_tag(TAG_SEQUENCE)
+                .is_err()
+        );
+        // SAN GeneralNames refuse the high-tag form (Go `cryptobyte`).
+        let san = encode_sequence(&[0x9F, 0x1F, 0x00]);
+        assert!(parse_san_pub(&san, &mut Vec::new(), &mut Vec::new()).is_err());
     }
 
     #[test]

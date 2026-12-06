@@ -621,9 +621,12 @@ fn parse_pkcs10_attribute(tag: u8, attr: &[u8]) -> Option<(&[u8], &[u8])> {
 /// `[]asn1.RawValue` unmarshal of `RawAttributes`), unrecognized or malformed
 /// individual attributes are skipped (matching Go `crypto/x509.parseCSRExtensions`),
 /// and every `extensionRequest` attribute's first `SET` value (`Values[0]`) is
-/// strictly validated (`SEQUENCE { OID, BOOLEAN?, OCTET STRING }` with valid
-/// DER OID and well-formed `extnValue` DER).
+/// strictly decoded as `[]pkix.Extension` (see [`parse_csr_extension`]) with
+/// well-formed `extnValue` DER. Like Go `crypto/x509.parseCSRExtensions`, an
+/// extension OID requested twice (within one or across several
+/// `extensionRequest` attributes) fails the whole request.
 fn validate_attributes(body: &[u8]) -> AuthResult<()> {
+    let mut seen: Vec<&[u8]> = Vec::new();
     let mut r = DerReader::new(body);
     while !r.is_empty() {
         let (tag, attr) = r.read_tlv()?;
@@ -633,24 +636,51 @@ fn validate_attributes(body: &[u8]) -> AuthResult<()> {
         if oid != OID_EXTENSION_REQUEST {
             continue;
         }
-        validate_der_elements(first_value_raw, MAX_NESTED_DER_DEPTH)?;
-        let mut vr = DerReader::new(first_value_raw);
-        let exts = vr.expect_tag(TAG_SEQUENCE)?;
-        let mut er = DerReader::new(exts);
+        let mut er = csr_extension_list(first_value_raw)?;
         while !er.is_empty() {
-            let ext = er.expect_tag(TAG_SEQUENCE)?;
-            let mut xr = DerReader::new(ext);
-            let ext_oid = xr.expect_tag(TAG_OID)?;
-            der::validate_der_oid(ext_oid, "CSR extension OID")?;
-            if xr.peek_tag() == Some(TAG_BOOLEAN) {
-                let _critical = xr.expect_tag(TAG_BOOLEAN)?;
+            let (ext_oid, value) = parse_csr_extension(er.expect_tag(TAG_SEQUENCE)?)?;
+            if seen.contains(&ext_oid) {
+                return Err(AuthError::invalid_certificate(
+                    "certificate request contains duplicate requested extensions",
+                ));
             }
-            let value = xr.expect_tag(TAG_OCTET_STRING)?;
-            xr.ensure_empty()?;
+            seen.push(ext_oid);
             validate_single_der(value, "extension value")?;
         }
     }
     Ok(())
+}
+
+/// Reader over the `Extension` elements of an `extensionRequest` `Values[0]`
+/// (`SEQUENCE OF Extension`), as Go `asn1.Unmarshal(Values[0].FullBytes,
+/// &[]pkix.Extension)`.
+fn csr_extension_list(first_value_raw: &[u8]) -> AuthResult<DerReader<'_>> {
+    let mut vr = DerReader::new(first_value_raw);
+    let exts = vr.expect_tag(TAG_SEQUENCE)?;
+    vr.ensure_empty()?;
+    Ok(DerReader::new(exts))
+}
+
+/// Decodes one `Extension` `SEQUENCE` body as Go `encoding/asn1` decodes
+/// `pkix.Extension`: `Id` (valid DER OID), optional `Critical` (`BOOLEAN`
+/// whose single octet is `0x00` or `0xff`), then `Value` (`OCTET STRING`).
+/// Anything after `Value` inside the `SEQUENCE` is ignored, as Go struct
+/// decoding allows extra bytes at the end of a `SEQUENCE`. Returns
+/// `(oid, value)`.
+fn parse_csr_extension(ext: &[u8]) -> AuthResult<(&[u8], &[u8])> {
+    let mut xr = DerReader::new(ext);
+    let oid = xr.expect_tag(TAG_OID)?;
+    der::validate_der_oid(oid, "CSR extension OID")?;
+    if xr.peek_tag() == Some(TAG_BOOLEAN) {
+        let critical = xr.expect_tag(TAG_BOOLEAN)?;
+        if critical != [0x00] && critical != [0xFF] {
+            return Err(AuthError::invalid_certificate(
+                "invalid BOOLEAN in CSR extension critical flag",
+            ));
+        }
+    }
+    let value = xr.expect_tag(TAG_OCTET_STRING)?;
+    Ok((oid, value))
 }
 
 #[cold]
@@ -732,18 +762,9 @@ fn parse_attributes(body: &[u8], out: &mut ParsedCsr) -> AuthResult<()> {
         if oid != OID_EXTENSION_REQUEST {
             continue;
         }
-        let mut vr = DerReader::new(first_value_raw);
-        let exts = vr.expect_tag(TAG_SEQUENCE)?;
-        let mut er = DerReader::new(exts);
+        let mut er = csr_extension_list(first_value_raw)?;
         while !er.is_empty() {
-            let ext = er.expect_tag(TAG_SEQUENCE)?;
-            let mut xr = DerReader::new(ext);
-            let ext_oid = xr.expect_tag(TAG_OID)?;
-            if xr.peek_tag() == Some(0x01) {
-                let _critical = xr.read_tlv()?;
-            }
-            let value = xr.expect_tag(TAG_OCTET_STRING)?;
-            xr.ensure_empty()?;
+            let (ext_oid, value) = parse_csr_extension(er.expect_tag(TAG_SEQUENCE)?)?;
             if ext_oid == OID_SUBJECT_ALT_NAME {
                 out.has_other_sans |=
                     der::parse_san_pub(value, &mut out.dns_names, &mut out.ip_addresses)?;
@@ -1769,5 +1790,214 @@ mod tests {
             validate_kubelet_client_csr(&parsed, &client_usages()),
             Ok("node-a")
         );
+    }
+
+    /// Valid (empty-bodied) high-tag-number identifiers: tag 31 primitive
+    /// and constructed, tag 128 (two-octet), and tag `i32::MAX` (five-octet).
+    const HIGH_TAG_SIBLINGS: [&[u8]; 4] = [
+        &[0x9F, 0x1F, 0x00],
+        &[0xBF, 0x1F, 0x00],
+        &[0x9F, 0x81, 0x00, 0x00],
+        &[0x9F, 0x87, 0xFF, 0xFF, 0xFF, 0x7F, 0x00],
+    ];
+
+    /// Invalid high-tag-number identifiers per Go `parseTagAndLength`:
+    /// non-minimal leading `0x80`, tag `< 31`, truncated, `> i32::MAX`, and
+    /// six base-128 octets.
+    const BAD_HIGH_TAGS: [&[u8]; 6] = [
+        &[0x9F, 0x80, 0x1F, 0x00],
+        &[0x9F, 0x1E, 0x00],
+        &[0x9F, 0x81],
+        &[0x9F],
+        &[0x9F, 0x88, 0x80, 0x80, 0x80, 0x00, 0x00],
+        &[0x9F, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00],
+    ];
+
+    fn ext_request_attr(set_body: &[u8]) -> Vec<u8> {
+        let mut attr_body = der::encode_oid(OID_EXTENSION_REQUEST);
+        attr_body.extend_from_slice(&der::encode_set(set_body));
+        der::encode_sequence(&attr_body)
+    }
+
+    #[test]
+    fn extension_request_high_tag_number_set_sibling_retains_set0() {
+        let orgs = [NODES_GROUP.to_owned()];
+        let san_exts = der::encode_sequence(&encode_san_extension(
+            Some("evil.example.com"),
+            Some([10, 0, 0, 99]),
+        ));
+        let empty_exts = der::encode_sequence(&[]);
+
+        for sibling in HIGH_TAG_SIBLINGS {
+            for first in [&san_exts, &empty_exts] {
+                let set_body = [first.as_slice(), sibling].concat();
+                let attr = ext_request_attr(&set_body);
+
+                let mut r = DerReader::new(&attr);
+                let (tag, body) = r.read_tlv().unwrap();
+                let (oid, first_raw) = parse_pkcs10_attribute(tag, body).unwrap();
+                assert_eq!(oid, OID_EXTENSION_REQUEST);
+                assert_eq!(first_raw, first.as_slice());
+
+                let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+                verify_pkcs10_pem(pem.as_bytes()).unwrap();
+                parse_csr_subject_pem(pem.as_bytes()).unwrap();
+                let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+                if first == &san_exts {
+                    assert_eq!(parsed.dns_names, vec!["evil.example.com"], "{sibling:02x?}");
+                    assert_eq!(parsed.ip_addresses, vec![IpAddr::from([10, 0, 0, 99])]);
+                    let err = validate_kubelet_client_csr(&parsed, &client_usages()).unwrap_err();
+                    assert!(err.contains("subjectAltNames"), "{err}");
+                } else {
+                    assert!(parsed.dns_names.is_empty() && parsed.ip_addresses.is_empty());
+                    assert_eq!(
+                        validate_kubelet_client_csr(&parsed, &client_usages()),
+                        Ok("node-a")
+                    );
+                }
+            }
+        }
+
+        // Go skips an attribute whose `SET` member has a malformed identifier
+        // (`pkcs10Attribute` fails to unmarshal), so its SANs are not seen.
+        for bad in BAD_HIGH_TAGS {
+            let attr = ext_request_attr(&[san_exts.as_slice(), bad].concat());
+            let mut r = DerReader::new(&attr);
+            let (tag, body) = r.read_tlv().unwrap();
+            assert!(parse_pkcs10_attribute(tag, body).is_none(), "{bad:02x?}");
+            let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+            let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+            assert!(parsed.dns_names.is_empty(), "{bad:02x?}");
+        }
+    }
+
+    #[test]
+    fn top_level_high_tag_number_raw_attribute_is_skipped() {
+        let orgs = [NODES_GROUP.to_owned()];
+        let san_attr = ext_request_attr(&der::encode_sequence(&encode_san_extension(
+            Some("evil.example.com"),
+            None,
+        )));
+        // A constructed high-tag raw attribute with content, plus each valid
+        // empty high-tag form, before and after the `extensionRequest`.
+        let constructed = vec![0xBF, 0x1F, 0x02, TAG_NULL, 0x00];
+        for sibling in HIGH_TAG_SIBLINGS
+            .iter()
+            .copied()
+            .chain([constructed.as_slice()])
+        {
+            for attrs in [
+                [sibling, san_attr.as_slice()].concat(),
+                [san_attr.as_slice(), sibling].concat(),
+            ] {
+                let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attrs);
+                verify_pkcs10_pem(pem.as_bytes()).unwrap();
+                parse_csr_subject_pem(pem.as_bytes()).unwrap();
+                let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+                assert_eq!(parsed.dns_names, vec!["evil.example.com"], "{sibling:02x?}");
+                assert!(validate_kubelet_client_csr(&parsed, &client_usages()).is_err());
+            }
+        }
+
+        // Go's `[]asn1.RawValue` unmarshal of `RawAttributes` fails the whole
+        // request on a malformed top-level identifier.
+        for bad in BAD_HIGH_TAGS {
+            let attrs = [san_attr.as_slice(), bad].concat();
+            let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attrs);
+            assert!(verify_pkcs10_pem(pem.as_bytes()).is_err(), "{bad:02x?}");
+            assert!(parse_csr_subject_pem(pem.as_bytes()).is_err(), "{bad:02x?}");
+            assert!(parse_csr_pem(pem.as_bytes()).is_err(), "{bad:02x?}");
+        }
+    }
+
+    #[test]
+    fn extension_trailing_fields_ignored_like_go_struct_decoding() {
+        let orgs = [NODES_GROUP.to_owned()];
+        let san_value = der::encode_sequence(&der::encode_tlv(
+            der::TAG_CTX_IMPLICIT_2,
+            b"evil.example.com",
+        ));
+        let trailers: [&[u8]; 4] = [
+            &der::encode_integer_unsigned(&[0]),
+            &[TAG_NULL, 0x00],
+            &[0x9F, 0x1F, 0x00],
+            // Go never inspects bytes after the last struct field.
+            &[0xFF, 0xFF, 0x80],
+        ];
+        for critical in [false, true] {
+            for trailing in trailers {
+                let mut ext_body = der::encode_oid(OID_SUBJECT_ALT_NAME);
+                if critical {
+                    ext_body.extend_from_slice(&der::encode_boolean(true));
+                }
+                ext_body.extend_from_slice(&der::encode_octet_string(&san_value));
+                ext_body.extend_from_slice(trailing);
+                let attr =
+                    ext_request_attr(&der::encode_sequence(&der::encode_sequence(&ext_body)));
+
+                let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+                verify_pkcs10_pem(pem.as_bytes()).unwrap();
+                let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+                assert_eq!(
+                    parsed.dns_names,
+                    vec!["evil.example.com"],
+                    "{trailing:02x?}"
+                );
+                let err = validate_kubelet_client_csr(&parsed, &client_usages()).unwrap_err();
+                assert!(err.contains("subjectAltNames"), "{err}");
+            }
+        }
+
+        // The declared fields themselves must still decode: a non-DER
+        // `Critical` octet (Go `parseBool`) or a missing `Value` fails.
+        let mut bad_bool = der::encode_oid(OID_SUBJECT_ALT_NAME);
+        bad_bool.extend_from_slice(&der::encode_tlv(TAG_BOOLEAN, &[0x01]));
+        bad_bool.extend_from_slice(&der::encode_octet_string(&san_value));
+        let no_value = [
+            der::encode_oid(OID_SUBJECT_ALT_NAME),
+            der::encode_boolean(true),
+        ]
+        .concat();
+        for ext_body in [bad_bool, no_value] {
+            let attr = ext_request_attr(&der::encode_sequence(&der::encode_sequence(&ext_body)));
+            let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+            assert!(verify_pkcs10_pem(pem.as_bytes()).is_err());
+            assert!(parse_csr_pem(pem.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn duplicate_requested_extension_oids_fail_like_go() {
+        let orgs = [NODES_GROUP.to_owned()];
+        let san_a = encode_san_extension(Some("a.example.com"), None);
+        let san_b = encode_san_extension(Some("b.example.com"), None);
+        let bc = basic_constraints_extension(false);
+
+        let within_one = ext_request_attr(&der::encode_sequence(&[san_a.clone(), san_b].concat()));
+        let across_two = [
+            ext_request_attr(&der::encode_sequence(&san_a)),
+            ext_request_attr(&der::encode_sequence(&[bc.clone(), san_a.clone()].concat())),
+        ]
+        .concat();
+        for attrs in [within_one, across_two] {
+            let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attrs);
+            let err = verify_pkcs10_pem(pem.as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("duplicate"), "{err}");
+            assert!(parse_csr_subject_pem(pem.as_bytes()).is_err());
+            assert!(parse_csr_pem(pem.as_bytes()).is_err());
+        }
+
+        // Distinct OIDs across attributes are fine, and duplicates in an
+        // ignored `SET` member (`Values[1]`) are never inspected.
+        let ignored_dupes = der::encode_sequence(&[san_a.clone(), san_a.clone()].concat());
+        let ok_attrs = [
+            ext_request_attr(&[der::encode_sequence(&san_a), ignored_dupes].concat()),
+            ext_request_attr(&der::encode_sequence(&bc)),
+        ]
+        .concat();
+        let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &ok_attrs);
+        verify_pkcs10_pem(pem.as_bytes()).unwrap();
+        let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+        assert_eq!(parsed.dns_names, vec!["a.example.com"]);
     }
 }
