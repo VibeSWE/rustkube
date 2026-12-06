@@ -291,6 +291,7 @@ fn routing_and_negotiation_are_zero_alloc() {
         "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9",
         "text/html, application/xhtml+xml, */*;q=0.8",
         "application/vnd.kubernetes.protobuf, */*",
+        r#"application/json;sv=v9, application/json;note="a;q=0, b";as="Ta\ble";g=meta.k8s.io;v="v\1""#,
         "",
     ];
     assert_steady_state_zero_allocs("negotiate_output / negotiate_input", || {

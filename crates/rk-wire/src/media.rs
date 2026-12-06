@@ -364,27 +364,108 @@ fn parse_q(v: &str) -> u16 {
     }
 }
 
+/// Splits `s` on `sep` bytes **outside** RFC 9110 §5.6.4 quoted strings
+/// (`"…"`, with `\"` / `\\` quoted-pairs), so a parameter value such as
+/// `note="a;q=0, b"` never splits a list member or a parameter. Zero-alloc.
+fn split_unquoted(s: &str, sep: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(s);
+    core::iter::from_fn(move || {
+        let cur = rest?;
+        let (mut quoted, mut escaped) = (false, false);
+        let end = cur.bytes().position(|b| {
+            if escaped {
+                escaped = false;
+            } else if quoted && b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = !quoted;
+            } else if !quoted && b == sep {
+                return true;
+            }
+            false
+        });
+        match end {
+            Some(i) => {
+                rest = cur.get(i + 1..);
+                cur.get(..i)
+            }
+            None => {
+                rest = None;
+                Some(cur)
+            }
+        }
+    })
+}
+
+/// One `Accept` media-range parameter value: a token, or a quoted string's
+/// body whose RFC 9110 §5.6.4 quoted-pairs (`\X` -> `X`) are decoded on
+/// comparison (zero-alloc), so `v="v\2"` compares equal to `v2`.
+#[derive(Clone, Copy, Default)]
+struct AcceptValue<'a> {
+    raw: &'a str,
+    quoted: bool,
+}
+
+impl<'a> AcceptValue<'a> {
+    fn new(v: &'a str) -> Self {
+        let v = trim(v);
+        match v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            Some(raw) => Self { raw, quoted: true },
+            None => Self {
+                raw: v,
+                quoted: false,
+            },
+        }
+    }
+
+    /// The decoded value bytes.
+    fn bytes(self) -> impl Iterator<Item = u8> + Clone + 'a {
+        let b = self.raw.as_bytes();
+        let quoted = self.quoted;
+        let mut i = 0;
+        core::iter::from_fn(move || {
+            let mut c = *b.get(i)?;
+            i += 1;
+            if quoted && c == b'\\' {
+                if let Some(&n) = b.get(i) {
+                    i += 1;
+                    c = n;
+                }
+            }
+            Some(c)
+        })
+    }
+
+    fn is_empty(self) -> bool {
+        self.raw.is_empty()
+    }
+
+    /// Whether the decoded value is exactly `lit`.
+    fn is(self, lit: &str) -> bool {
+        self.bytes().eq(lit.bytes())
+    }
+}
+
+impl PartialEq for AcceptValue<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes().eq(other.bytes())
+    }
+}
+
 /// Media-range parameters of one clause, minus `q` (and everything after it:
-/// RFC 7231 accept-ext).
-fn params(clause: &str) -> impl Iterator<Item = (&str, &str)> {
-    clause
-        .split(';')
+/// RFC 7231 accept-ext). Quoted values may contain `;` / `,`.
+fn params(clause: &str) -> impl Iterator<Item = (&str, AcceptValue<'_>)> {
+    split_unquoted(clause, b';')
         .skip(1)
         .map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            let v = trim(v);
-            let v = v
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(v);
-            (trim(k), v)
+            (trim(k), AcceptValue::new(v))
         })
         .take_while(|(k, _)| !k.eq_ignore_ascii_case("q"))
 }
 
 fn clause_q(clause: &str) -> u16 {
-    clause
-        .split(';')
+    split_unquoted(clause, b';')
         .skip(1)
         .find_map(|p| {
             let (k, v) = p.split_once('=')?;
@@ -397,10 +478,10 @@ fn clause_q(clause: &str) -> u16 {
 fn parse_accept(header: &str, out: &mut [Clause; MAX_ACCEPT_CLAUSES]) -> usize {
     let mut n = 0;
     let mut at = 0_usize;
-    for raw in header.split(',') {
+    for raw in split_unquoted(header, b',') {
         let start = at;
         at += raw.len() + 1;
-        let range = raw.split(';').next().unwrap_or("");
+        let range = split_unquoted(raw, b';').next().unwrap_or("");
         let Some((t, s)) = split_range(range) else {
             continue;
         };
@@ -447,8 +528,13 @@ fn range_matches(range: &str, f: WireFormat) -> bool {
 }
 
 fn clause_range(header: &str, c: Clause) -> &str {
-    clause_text(header, c).split(';').next().unwrap_or("")
+    split_unquoted(clause_text(header, c), b';')
+        .next()
+        .unwrap_or("")
 }
+
+/// `(as, g, v, pretty)` of a clause (see [`xform_id`]).
+type XformId<'a> = (AcceptValue<'a>, AcceptValue<'a>, AcceptValue<'a>, bool);
 
 /// The representation a transform clause requests: its (last) `as` / `g` /
 /// `v` values plus whether it asks for `pretty=1` output (`("", "", "",
@@ -456,14 +542,14 @@ fn clause_range(header: &str, c: Clause) -> &str {
 /// `pretty` is part of the identity, so `...;as=Table;...;pretty=1;q=0`
 /// excludes only pretty Table output and leaves an ordinary
 /// `...;as=Table;...` clause selectable.
-fn xform_id(text: &str) -> (&str, &str, &str, bool) {
-    let mut id = ("", "", "", false);
+fn xform_id(text: &str) -> XformId<'_> {
+    let mut id = XformId::default();
     for (k, v) in params(text) {
         match k {
             "as" => id.0 = v,
             "g" => id.1 = v,
             "v" => id.2 = v,
-            "pretty" if v == "1" => id.3 = true,
+            "pretty" if v.is("1") => id.3 = true,
             _ => {}
         }
     }
@@ -531,19 +617,25 @@ fn accept_options(text: &str, f: WireFormat, ctx: NegotiationContext) -> Option<
         format: f,
         ..Negotiated::default()
     };
-    let (mut kind, mut group, mut version, mut convert) = ("", "", "", false);
+    let empty = AcceptValue::default();
+    let (mut kind, mut group, mut version, mut convert) = (empty, empty, empty, false);
     for (k, v) in params(text) {
         match k {
             "as" => (kind, convert) = (v, true),
             "g" => (group, convert) = (v, true),
             "v" => (version, convert) = (v, true),
             "stream" if !v.is_empty() => {
-                if v != "watch" || !f.streams() {
+                if !v.is("watch") || !f.streams() {
                     return None;
                 }
                 out.flags |= N_STREAM;
             }
-            "pretty" if v == "1" => out.flags |= N_PRETTY,
+            // `DefaultEndpointRestrictions.AllowsServerVersion` is `false`
+            // for every endpoint: a non-empty `sv` makes the clause
+            // unusable (so it governs nothing and a later clause may
+            // still match).
+            "sv" if !v.is_empty() => return None,
+            "pretty" if v.is("1") => out.flags |= N_PRETTY,
             _ => {}
         }
     }
@@ -554,20 +646,30 @@ fn accept_options(text: &str, f: WireFormat, ctx: NegotiationContext) -> Option<
 }
 
 fn transform(
-    kind: &str,
-    group: &str,
-    version: &str,
+    kind: AcceptValue<'_>,
+    group: AcceptValue<'_>,
+    version: AcceptValue<'_>,
     f: WireFormat,
     ctx: NegotiationContext,
 ) -> Option<(Target, MetaVersion)> {
-    if group != "meta.k8s.io" {
+    if !group.is("meta.k8s.io") {
         return None;
     }
-    let mv = match version {
-        "v1" => MetaVersion::V1,
-        "v1beta1" => MetaVersion::V1Beta1,
-        _ => return None,
+    let mv = if version.is("v1") {
+        MetaVersion::V1
+    } else if version.is("v1beta1") {
+        MetaVersion::V1Beta1
+    } else {
+        return None;
     };
+    let kind = [
+        "Table",
+        "PartialObjectMetadata",
+        "PartialObjectMetadataList",
+    ]
+    .into_iter()
+    .find(|k| kind.is(k))
+    .unwrap_or("");
     let target = match (kind, ctx.endpoint) {
         ("Table", EndpointKind::Get | EndpointKind::List | EndpointKind::Watch)
             if ctx.tables && matches!(f, WireFormat::Json | WireFormat::Yaml) =>
@@ -1328,5 +1430,80 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.http_status(), 406);
+    }
+
+    /// R4 P2-3: `;` / `,` inside a quoted parameter value split nothing, so
+    /// `note="a;q=0;b"` is one parameter (not a `q=0` exclusion) and
+    /// `note="x, text/html"` one clause.
+    #[test]
+    fn quoted_parameters_split_nothing() {
+        let other = ctx(EndpointKind::Other);
+        for accept in [
+            r#"application/json;note="a;q=0;b""#,
+            r#"application/json;note="a, b;q=0""#,
+            r#"application/json;note="a\";q=0;b""#,
+        ] {
+            let n = negotiate_output(accept, &other).unwrap();
+            assert_eq!(n.format, WireFormat::Json, "{accept}");
+        }
+        // The quoted `q=0` is not the clause's quality: JSON (q=1) beats
+        // protobuf (q=0.5).
+        let n = negotiate_output(
+            r#"application/vnd.kubernetes.protobuf;q=0.5, application/json;note="q=0;x""#,
+            &other,
+        )
+        .unwrap();
+        assert_eq!(n.format, WireFormat::Json);
+        // A real `q=0` after a quoted value still excludes.
+        let e = negotiate_output(r#"application/json;note="a;b";q=0"#, &other).unwrap_err();
+        assert_eq!(e.http_status(), 406);
+        // A quoted comma joins no second clause.
+        let e = negotiate_output(r#"text/html;note="x, application/json""#, &other).unwrap_err();
+        assert_eq!(e.http_status(), 406);
+    }
+
+    /// R4 P2-4: RFC 9110 quoted-pairs are decoded before comparison
+    /// (`v="v\1"` is `v1`, `stream="wa\tch"` is `watch`).
+    #[test]
+    fn quoted_pairs_are_decoded() {
+        let n = negotiate_output(
+            r#"application/json;as="Ta\ble";g="meta.k8s.io";v="v\1""#,
+            &ctx(EndpointKind::List),
+        )
+        .unwrap();
+        assert_eq!((n.target, n.meta_version), (Target::Table, MetaVersion::V1));
+        let n = negotiate_output(
+            r#"application/vnd.kubernetes.protobuf;stream="wa\tch";pretty="\1""#,
+            &ctx(EndpointKind::Watch),
+        )
+        .unwrap();
+        assert!(n.stream_watch() && n.pretty());
+        assert!(AcceptValue::new(r#""a\"b\\""#).is(r#"a"b\"#));
+        assert!(AcceptValue::new("tok").is("tok"));
+        assert!(!AcceptValue::new(r#""v\2""#).is(r"v\2"));
+    }
+
+    /// R4 P2-5: `AllowsServerVersion` is `false` for every endpoint, so a
+    /// non-empty `sv` rejects the clause (an empty one is ignored) without
+    /// shadowing a later usable clause.
+    #[test]
+    fn server_version_rejects_clause_without_shadowing() {
+        for e in [EndpointKind::Other, EndpointKind::Get, EndpointKind::List] {
+            let c = ctx(e);
+            let err = negotiate_output("application/json;sv=v9", &c).unwrap_err();
+            assert_eq!(err.http_status(), 406, "{e:?}");
+            let err = negotiate_output(r#"application/json;sv="v9""#, &c).unwrap_err();
+            assert_eq!(err.http_status(), 406, "{e:?}");
+            let n = negotiate_output("application/json;sv=v9, application/json", &c).unwrap();
+            assert_eq!(n.format, WireFormat::Json, "{e:?}");
+            let n = negotiate_output(
+                "application/json;sv=v9, application/vnd.kubernetes.protobuf;q=0.5",
+                &c,
+            )
+            .unwrap();
+            assert_eq!(n.format, WireFormat::Protobuf, "{e:?}");
+            let n = negotiate_output(r#"application/json;sv="""#, &c).unwrap();
+            assert_eq!(n.format, WireFormat::Json, "{e:?}");
+        }
     }
 }

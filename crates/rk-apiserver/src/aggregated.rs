@@ -148,6 +148,10 @@ fn usable(c: &httpcache::AcceptClause<'_>, cand: Candidate) -> Option<RootChoice
             RootChoice::AggregatedProtobuf
         });
     }
+    // The legacy negotiator gets the concrete candidate type plus the
+    // clause's parameters (already unquoted and quoted-pair decoded),
+    // re-quoted where needed; `q` is omitted (ranking happens here) and
+    // `rk-wire` splits quote-aware, so `note="a;q=0"` stays one parameter.
     let mut text = format!("{ty}/{subtype}");
     for (k, v) in &c.params {
         text.push(';');

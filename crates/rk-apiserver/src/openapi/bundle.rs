@@ -566,9 +566,13 @@ struct PatchScope<'a> {
 }
 
 /// Follows a v3 `requestBody` through `$ref`s to
-/// `#/components/requestBodies/<name>` (percent-decoded, `~`-unescaped;
-/// chains bounded) to the Request Body Object; `None` when a `$ref` is
-/// external, dangling, points elsewhere or into a component.
+/// `#/components/requestBodies/<name>` (percent-decoded, `~`-unescaped) to
+/// the Request Body Object. Every acyclic chain resolves, however long
+/// (each hop names a distinct component of the finite
+/// `components.requestBodies` map, so a `visited` set bounds the walk
+/// without truncating it); `None` when a `$ref` is external, dangling,
+/// points elsewhere or into a component, or the chain revisits a
+/// component (a cycle).
 fn resolve_request_body<'a>(
     body: &'a Value,
     bodies: Option<&'a Map<String, Value>>,
@@ -576,8 +580,9 @@ fn resolve_request_body<'a>(
     let section = V3_SECTIONS
         .iter()
         .position(|(_, k)| *k == "requestBodies")?;
+    let mut visited = BTreeSet::new();
     let mut cur = body;
-    for _ in 0..8 {
+    loop {
         let Some(r) = cur.get("$ref").and_then(Value::as_str) else {
             return Some(cur);
         };
@@ -586,8 +591,10 @@ fn resolve_request_body<'a>(
             return None;
         }
         cur = bodies?.get(&name)?;
+        if !visited.insert(name) {
+            return None;
+        }
     }
-    None
 }
 
 /// Restricts a bundled path item's PATCH request media types — v2
@@ -598,7 +605,11 @@ fn resolve_request_body<'a>(
 /// `consumes` when it has none, and the v3 `requestBodies` component its
 /// `requestBody.$ref` names (inlined, so a non-PATCH operation sharing the
 /// component keeps every media type, and pruning drops the component once
-/// nothing else references it).
+/// nothing else references it). A `requestBody.$ref` that resolves to no
+/// Request Body Object (cyclic, dangling, external, or pointing anywhere
+/// but a whole `requestBodies` component) cannot be filtered, so the
+/// PATCH operation loses its `requestBody` rather than publish an
+/// unvetted reference that might advertise an unserved media type.
 fn restrict_patch(item: &mut Value, scope: PatchScope<'_>) {
     let Some(Value::Object(op)) = item.get_mut("patch") else {
         return;
@@ -614,10 +625,15 @@ fn restrict_patch(item: &mut Value, scope: PatchScope<'_>) {
     let inlined = op
         .get("requestBody")
         .filter(|b| b.get("$ref").is_some())
-        .and_then(|b| resolve_request_body(b, scope.request_bodies))
-        .cloned();
-    if let Some(body) = inlined {
-        op.insert("requestBody".to_owned(), body);
+        .map(|b| resolve_request_body(b, scope.request_bodies).cloned());
+    match inlined {
+        Some(Some(body)) => {
+            op.insert("requestBody".to_owned(), body);
+        }
+        Some(None) => {
+            op.remove("requestBody");
+        }
+        None => {}
     }
     if let Some(Value::Object(content)) =
         op.get_mut("requestBody").and_then(|b| b.get_mut("content"))
@@ -807,8 +823,9 @@ fn gvk_of(e: &Value) -> (String, String, String) {
 /// `com.example.v1.Widget`) is dropped; one whose claims moved to several
 /// distinct successors (`com.example.v1.Widget` and `…v2.Widget`) has no
 /// single replacement, so it stays (without the extension) for the
-/// `$ref`s still naming it. Returns `dropped name -> successor` for
-/// [`rewrite_refs`].
+/// `$ref`s still naming it. Returns the replacement candidates
+/// `old name -> successor` (still in `defs`, their emptied claim list in
+/// place) for [`replace_evicted`].
 fn evict_stale_claims(
     defs: &mut Map<String, Value>,
     written: &BTreeSet<String>,
@@ -856,10 +873,113 @@ fn evict_stale_claims(
             }
         }
     }
+    dropped
+}
+
+/// Collects every `$ref` string under `v` except those inside `skip`
+/// (compared by address).
+fn collect_refs_except<'a>(v: &'a Value, skip: &Map<String, Value>, out: &mut Vec<&'a str>) {
+    match v {
+        Value::Object(m) if core::ptr::eq(m, skip) => {}
+        Value::Object(m) => {
+            for (k, x) in m {
+                if k == "$ref" {
+                    if let Some(r) = x.as_str() {
+                        out.push(r);
+                    }
+                } else {
+                    collect_refs_except(x, skip, out);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_refs_except(x, skip, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The replacement candidates (`old -> successor`) a retained `$ref` still
+/// needs: one pointing **into** `old` (`#/definitions/z.Widget/properties/legacy`)
+/// whose JSON pointer suffix (RFC 6901: `~1` / `~0` unescaped, array
+/// indices) does not resolve in the successor would dangle once rewritten.
+/// Retained `$ref`s are those outside the `defs` section (paths,
+/// parameters, responses, request bodies, …) plus those of every
+/// definition that stays — non-candidates and, to a fixed point, the
+/// candidates kept here.
+fn stranded(
+    doc: &Value,
+    defs: &Map<String, Value>,
+    prefix: &str,
+    dropped: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut outside = Vec::new();
+    collect_refs_except(doc, defs, &mut outside);
+    let mut keep = BTreeSet::new();
+    loop {
+        let mut refs = outside.clone();
+        for (name, d) in defs {
+            if !dropped.contains_key(name) || keep.contains(name) {
+                collect_refs(d, &mut refs);
+            }
+        }
+        let before = keep.len();
+        for r in refs {
+            let Some((_, name, suffix)) = resolve_pointer(&[(prefix, "")], r) else {
+                continue;
+            };
+            if suffix.is_empty() || keep.contains(&name) {
+                continue;
+            }
+            let Some(succ) = dropped.get(&name) else {
+                continue;
+            };
+            if defs.get(succ).and_then(|d| d.pointer(&suffix)).is_none() {
+                keep.insert(name);
+            }
+        }
+        if keep.len() == before {
+            return keep;
+        }
+    }
+}
+
+/// Completes [`evict_stale_claims`] on `doc`'s definitions at JSON pointer
+/// `defs_at` (`$ref` prefix `prefix`): a candidate some retained `$ref`
+/// still needs ([`stranded`]) is kept — without its stale
+/// `x-kubernetes-group-version-kind`, its `$ref`s untouched — and every
+/// other candidate is dropped with its `$ref`s repointed at the successor
+/// ([`rewrite_refs`]).
+fn replace_evicted(
+    doc: &mut Value,
+    prefix: &str,
+    defs_at: &str,
+    mut dropped: BTreeMap<String, String>,
+) {
+    if dropped.is_empty() {
+        return;
+    }
+    let keep = match doc.pointer(defs_at).and_then(Value::as_object) {
+        Some(defs) => stranded(doc, defs, prefix, &dropped),
+        None => return,
+    };
+    let Some(Value::Object(defs)) = doc.pointer_mut(defs_at) else {
+        return;
+    };
+    for name in &keep {
+        dropped.remove(name);
+        if let Some(Value::Object(o)) = defs.get_mut(name) {
+            o.remove(GVK_EXT);
+        }
+    }
     for old in dropped.keys() {
         defs.remove(old);
     }
-    dropped
+    if !dropped.is_empty() {
+        rewrite_refs(doc, prefix, &dropped);
+    }
 }
 
 /// Repoints every `$ref` to a `renamed` component (`prefix` + name) at its
@@ -896,7 +1016,8 @@ fn rewrite_refs(v: &mut Value, prefix: &str, renamed: &BTreeMap<String, String>)
 /// the bundle lacks are added; definitions under an `owned` prefix (kinds
 /// of group-versions installed after the bundle was loaded) replace the
 /// bundled ones. A merged definition becomes the only one claiming its
-/// GVKs ([`evict_stale_claims`]); `$ref`s to an evicted one follow it.
+/// GVKs ([`evict_stale_claims`]); `$ref`s to an evicted one follow it
+/// unless one still needs it ([`replace_evicted`]).
 pub(crate) fn merge_v2(doc: &mut Value, extra: &Value, owned: &[String]) {
     let Value::Object(dst) = doc else {
         return;
@@ -907,9 +1028,7 @@ pub(crate) fn merge_v2(doc: &mut Value, extra: &Value, owned: &[String]) {
         Some(Value::Object(defs)) => evict_stale_claims(defs, &written),
         _ => BTreeMap::new(),
     };
-    if !renamed.is_empty() {
-        rewrite_refs(doc, V2_SECTIONS[0].0, &renamed);
-    }
+    replace_evicted(doc, V2_SECTIONS[0].0, "/definitions", renamed);
 }
 
 /// Merges generated `extra` into bundled `doc` (v3): paths and
@@ -935,9 +1054,7 @@ pub(crate) fn merge_v3(doc: &mut Value, extra: &Value) {
             renamed = evict_stale_claims(schemas, &written);
         }
     }
-    if !renamed.is_empty() {
-        rewrite_refs(doc, V3_SECTIONS[0].0, &renamed);
-    }
+    replace_evicted(doc, V3_SECTIONS[0].0, "/components/schemas", renamed);
 }
 
 #[cfg(test)]
@@ -1418,7 +1535,9 @@ mod tests {
                 } }
             }
         });
-        let new_def = json!({ "type": "object", GVK_EXT: gvk, "properties": { "spec": { "type": "object" } } });
+        let new_def = json!({ "type": "object", GVK_EXT: gvk, "properties": {
+            "spec": { "type": "object" }, "a/b%": { "type": "string" }
+        } });
         let extra = json!({ "paths": {}, "definitions": { "com.example.v1.Widget": new_def } });
         merge_v2(&mut v2, &extra, &["com.example.v1.".to_owned()]);
         let want = "#/definitions/com.example.v1.Widget/properties/spec";
@@ -1501,5 +1620,196 @@ mod tests {
             let (_, name) = resolve_ref(&V2_SECTIONS, r).unwrap();
             assert!(defs.contains_key(&name), "dangling {r}");
         }
+    }
+
+    /// R4 P2-1: a PATCH `requestBody.$ref` chain resolves however long it
+    /// is (8 hops — the old loop bound — and 12), and is inlined and
+    /// filtered; a cyclic or dangling chain cannot be filtered, so the
+    /// PATCH loses its `requestBody` instead of advertising server-side
+    /// apply, while a non-PATCH operation sharing it is left alone.
+    #[test]
+    fn v3_patch_request_body_chains_resolve_or_fail_closed() {
+        let snap = ApiCatalog::builtin().snapshot();
+        let content: Map<String, Value> = all_patch_types()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t.as_str().unwrap().to_owned(), json!({ "schema": {} })))
+            .collect();
+        let rb = |n: &str| json!({ "$ref": format!("#/components/requestBodies/{n}") });
+        let mut bodies = Map::new();
+        for (chain, hops) in [("A", 8), ("B", 12)] {
+            for i in 1..hops {
+                bodies.insert(format!("{chain}{i}"), rb(&format!("{chain}{}", i + 1)));
+            }
+            bodies.insert(format!("{chain}{hops}"), json!({ "content": content }));
+        }
+        bodies.insert("C1".to_owned(), rb("C2"));
+        bodies.insert("C2".to_owned(), rb("C1"));
+        bodies.insert("Self".to_owned(), rb("Self"));
+        let op = |r: Value| json!({ "requestBody": r, "responses": {} });
+        let v3 = json!({
+            "openapi": "3.0.0", "info": {},
+            "paths": {
+                "/api/v1/namespaces/{name}": { "patch": op(rb("A1")) },
+                "/api/v1/namespaces/{name}/status": { "patch": op(rb("B1")) },
+                "/api/v1/namespaces/{name}/finalize": { "patch": op(rb("C1")), "put": op(rb("C1")) },
+                "/api/v1/nodes/{name}": { "patch": op(rb("Self")) },
+                "/api/v1/nodes/{name}/status": { "patch": op(rb("Missing")) },
+                "/api/v1/nodes/{name}/proxy": { "patch": op(json!({ "$ref": "#/components/schemas/X" })) }
+            },
+            "components": { "schemas": {}, "requestBodies": bodies }
+        });
+        let p = prune_v3(&snap, &v3);
+        let mut want = crate::rest::PATCH_MEDIA_TYPES.to_vec();
+        want.sort_unstable();
+        for path in [
+            "/api/v1/namespaces/{name}",
+            "/api/v1/namespaces/{name}/status",
+        ] {
+            let rb = &p["paths"][path]["patch"]["requestBody"];
+            assert!(rb.get("$ref").is_none(), "{path}: {rb}");
+            let got: Vec<&String> = rb["content"].as_object().unwrap().keys().collect();
+            assert_eq!(got, want, "{path}");
+        }
+        for path in [
+            "/api/v1/namespaces/{name}/finalize",
+            "/api/v1/nodes/{name}",
+            "/api/v1/nodes/{name}/status",
+            "/api/v1/nodes/{name}/proxy",
+        ] {
+            let patch = &p["paths"][path]["patch"];
+            assert!(patch.get("requestBody").is_none(), "{path}: {patch}");
+        }
+        assert_eq!(
+            p["paths"]["/api/v1/namespaces/{name}/finalize"]["put"]["requestBody"],
+            rb("C1")
+        );
+        let s = serde_json::to_string(&p["paths"]).unwrap();
+        assert!(!s.contains("apply-patch"), "{s}");
+        super::super::gnostic_v3::encode_document(&p).unwrap();
+    }
+
+    /// R4 P2-2: a retained `$ref` into a nested pointer of a superseded
+    /// schema (`z.Widget/properties/legacy`) that the successor lacks keeps
+    /// `z.Widget` (minus its stale GVK claim) and every `$ref` to it
+    /// intact; a pointer the successor resolves (RFC 6901 `~1`, array
+    /// index) still moves. Both v2 and v3.
+    #[test]
+    fn nested_pointer_into_superseded_schema_keeps_it() {
+        let gvk = json!([{ "group": "example.com", "kind": "Widget", "version": "v1" }]);
+        let old = json!({ "type": "object", GVK_EXT: gvk, "properties": {
+            "legacy": { "type": "string" }, "spec": { "type": "object" }
+        } });
+        let new_def = json!({ "type": "object", GVK_EXT: gvk, "properties": {
+            "spec": { "type": "object" }, "a/b": { "allOf": [{ "type": "string" }] }
+        } });
+        let check =
+            |doc: &Value, prefix: &str, defs: &Map<String, Value>, at: &dyn Fn(&str) -> Value| {
+                let succ = if prefix.starts_with("#/definitions/") {
+                    "com.example.v1.Widget"
+                } else {
+                    "Widget"
+                };
+                assert_eq!(
+                    at("legacy"),
+                    json!(format!("{prefix}z.Widget/properties/legacy"))
+                );
+                assert_eq!(at("whole"), json!(format!("{prefix}z.Widget")));
+                assert_eq!(
+                    at("spec"),
+                    json!(format!("{prefix}z.Widget/properties/spec"))
+                );
+                let kept = &defs["z.Widget"];
+                assert!(kept.get(GVK_EXT).is_none(), "{kept}");
+                assert_eq!(kept["properties"]["legacy"], json!({ "type": "string" }));
+                assert!(defs[succ].get(GVK_EXT).is_some());
+                let mut refs = Vec::new();
+                collect_refs(doc, &mut refs);
+                for r in refs {
+                    let (_, name, suffix) = resolve_pointer(&[(prefix, "")], r).unwrap();
+                    assert!(defs[&name].pointer(&suffix).is_some(), "dangling {r}");
+                }
+            };
+        // v2: the stranded ref lives in a response; another in a definition.
+        let r = |p: &str| json!({ "$ref": p });
+        let mut v2 = json!({
+            "swagger": "2.0", "info": {},
+            "paths": { "/x": { "get": { "responses": { "200": {
+                "description": "OK", "schema": r("#/definitions/z.Widget/properties/legacy")
+            } } } } },
+            "definitions": {
+                "z.Widget": old,
+                "z.Holder": { "properties": {
+                    "whole": r("#/definitions/z.Widget"),
+                    "spec": r("#/definitions/z.Widget/properties/spec")
+                } }
+            }
+        });
+        let extra = json!({ "paths": {}, "definitions": { "com.example.v1.Widget": new_def } });
+        merge_v2(&mut v2, &extra, &["com.example.v1.".to_owned()]);
+        let defs = v2["definitions"].as_object().unwrap().clone();
+        let at = |k: &str| match k {
+            "legacy" => v2["paths"]["/x"]["get"]["responses"]["200"]["schema"]["$ref"].clone(),
+            k => defs["z.Holder"]["properties"][k]["$ref"].clone(),
+        };
+        check(&v2, "#/definitions/", &defs, &at);
+        // v3: the stranded ref lives in a shared response component.
+        let mut v3 = json!({
+            "openapi": "3.0.0", "info": {}, "paths": {},
+            "components": {
+                "responses": { "Legacy": { "description": "OK", "content": { "application/json": {
+                    "schema": r("#/components/schemas/z.Widget/properties/legacy")
+                } } } },
+                "schemas": {
+                    "z.Widget": old,
+                    "z.Holder": { "properties": {
+                        "whole": r("#/components/schemas/z.Widget"),
+                        "spec": r("#/components/schemas/z.Widget/properties/spec")
+                    } }
+                }
+            }
+        });
+        let extra = json!({ "paths": {}, "components": { "schemas": { "Widget": new_def } } });
+        merge_v3(&mut v3, &extra);
+        let defs = v3["components"]["schemas"].as_object().unwrap().clone();
+        let at =
+            |k: &str| match k {
+                "legacy" => v3["components"]["responses"]["Legacy"]["content"]["application/json"]
+                    ["schema"]["$ref"]
+                    .clone(),
+                k => defs["z.Holder"]["properties"][k]["$ref"].clone(),
+            };
+        check(&v3, "#/components/schemas/", &defs, &at);
+        // Every retained nested pointer resolving in the successor
+        // (`~1`-escaped name, array index): the old schema is replaced —
+        // unless a kept definition (`z.Legacy`) still points into it.
+        let doc = |legacy: bool| {
+            let mut schemas = json!({ "z.Widget": old });
+            if legacy {
+                schemas["z.Legacy"] = r("#/components/schemas/z.Widget/properties/legacy");
+            }
+            json!({
+                "openapi": "3.0.0", "info": {},
+                "paths": { "/y": { "get": { "responses": { "200": { "description": "OK", "content": {
+                    "application/json": { "schema": r("#/components/schemas/z.Widget/properties/a~1b/allOf/0") }
+                } } } } } },
+                "components": { "schemas": schemas }
+            })
+        };
+        let mut kept = doc(true);
+        merge_v3(&mut kept, &extra);
+        assert!(
+            kept["components"]["schemas"]["z.Widget"]
+                .get(GVK_EXT)
+                .is_none()
+        );
+        let mut v3 = doc(false);
+        merge_v3(&mut v3, &extra);
+        assert!(v3["components"]["schemas"].get("z.Widget").is_none());
+        assert_eq!(
+            v3["paths"]["/y"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Widget/properties/a~1b/allOf/0"
+        );
     }
 }

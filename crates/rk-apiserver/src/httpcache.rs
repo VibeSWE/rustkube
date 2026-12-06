@@ -18,6 +18,7 @@
 //!   takes the quality of its **most specific** matching media range, so an
 //!   explicit `application/json;q=0` excludes JSON even under `*/*`.
 
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::OnceLock;
 
@@ -250,8 +251,9 @@ pub struct AcceptClause<'a> {
     pub ty: &'a str,
     /// Media subtype (`json`, `*`).
     pub subtype: &'a str,
-    /// Parameters other than `q`, in header order.
-    pub params: Vec<(&'a str, &'a str)>,
+    /// Parameters other than `q`, in header order; quoted values are
+    /// unquoted with their RFC 9110 quoted-pairs decoded (`"v\2"` → `v2`).
+    pub params: Vec<(&'a str, Cow<'a, str>)>,
     /// Quality (`1.0` when absent).
     pub q: f32,
 }
@@ -263,7 +265,7 @@ impl AcceptClause<'_> {
         self.params
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map_or("", |(_, v)| *v)
+            .map_or("", |(_, v)| v.as_ref())
     }
 
     /// Whether this clause's range matches `ty/subtype`.
@@ -317,11 +319,27 @@ fn split_unquoted(s: &str, sep: u8) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A parameter value without its surrounding quotes (`"x"` → `x`).
-fn unquote(v: &str) -> &str {
-    v.strip_prefix('"')
-        .and_then(|x| x.strip_suffix('"'))
-        .unwrap_or(v)
+/// A parameter value without its surrounding quotes, RFC 9110 §5.6.4
+/// quoted-pairs decoded (`"x"` → `x`, `"v\2"` → `v2`, `"a\"b"` →
+/// `a"b`); a token is returned as is. Borrows unless a quoted-pair has to
+/// be decoded.
+fn unquote(v: &str) -> Cow<'_, str> {
+    let Some(body) = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')) else {
+        return Cow::Borrowed(v);
+    };
+    if !body.contains('\\') {
+        return Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    Cow::Owned(out)
 }
 
 /// The non-empty comma-separated members of an `Accept` value: RFC 9110
@@ -418,7 +436,7 @@ fn match_level(c: &AcceptClause<'_>, o: &Offer<'_>) -> Option<(u8, usize)> {
         let ok = o
             .params
             .iter()
-            .any(|(ok, ov)| ok.eq_ignore_ascii_case(k) && ov == v);
+            .any(|(ok, ov)| ok.eq_ignore_ascii_case(k) && *ov == v.as_ref());
         if !ok {
             return None;
         }
@@ -534,7 +552,7 @@ mod tests {
         let c = accept_clauses(r#"text/html;n="x\";q=0.1, application/json";q=0.5, image/png"#);
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].ty, c[0].subtype), ("image", "png"));
-        assert_eq!(c[1].param("n"), r#"x\";q=0.1, application/json"#);
+        assert_eq!(c[1].param("n"), r#"x";q=0.1, application/json"#);
         assert!((c[1].q - 0.5).abs() < f32::EPSILON);
         let c = accept_clauses(r#"text/html;n="a\\", application/json"#);
         assert_eq!(c.len(), 2);

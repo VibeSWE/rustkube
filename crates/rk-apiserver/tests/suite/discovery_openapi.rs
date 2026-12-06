@@ -2143,3 +2143,92 @@ fn http_head_watch_streams_nothing() {
         srv.shutdown().await;
     });
 }
+
+/// Every legacy discovery endpoint with the `kind` it answers.
+const LEGACY_DISCOVERY: [(&str, &str); 5] = [
+    ("/api", "APIVersions"),
+    ("/apis", "APIGroupList"),
+    ("/api/v1", "APIResourceList"),
+    ("/apis/apps", "APIGroup"),
+    ("/apis/apps/v1", "APIResourceList"),
+];
+
+/// R4 P2-3: a matching legacy clause whose quoted parameter contains `;`
+/// (`note="a;q=0;b"`) is not re-split into a `q=0` exclusion when root
+/// negotiation hands it to the legacy negotiator, nor on the other
+/// discovery endpoints.
+#[test]
+fn quoted_semicolons_in_legacy_discovery_clause_are_not_q() {
+    let api = api();
+    for accept in [
+        r#"application/json;note="a;q=0;b""#,
+        r#"application/json;note="a\";q=0;b""#,
+        r#"application/json;note="x, application/foo;q=0""#,
+    ] {
+        for (target, kind) in LEGACY_DISCOVERY {
+            let r = get(&api, target, accept, "");
+            assert_eq!(r.code, 200, "{target} {accept}");
+            assert_eq!(r.content_type, "application/json", "{target} {accept}");
+            assert_eq!(body_json(&r)["kind"], kind, "{target} {accept}");
+        }
+    }
+}
+
+/// R4 P2-4: RFC 9110 quoted-pairs are decoded before parameters are
+/// compared — `v="v\2"` is `v2`, so the clause selects aggregated
+/// discovery v2 on `/api` and `/apis`.
+#[test]
+fn quoted_pair_parameters_select_aggregated_discovery() {
+    let api = api();
+    for accept in [
+        r#"application/json;g=apidiscovery.k8s.io;v="v\2";as=APIGroupDiscoveryList"#,
+        r#"application/json;g="apidiscovery\.k8s.io";v="v2";as="APIGroup\DiscoveryList""#,
+    ] {
+        for target in ["/api", "/apis"] {
+            let r = get(&api, target, accept, "");
+            assert_eq!(r.code, 200, "{target} {accept}");
+            assert_eq!(r.content_type, AGGREGATED_JSON, "{target} {accept}");
+            assert_eq!(
+                body_json(&r)["kind"],
+                "APIGroupDiscoveryList",
+                "{target} {accept}"
+            );
+        }
+    }
+    // A decoded legacy `pretty="\1"` still pretty-prints.
+    let r = get(&api, "/api/v1", r#"application/json;pretty="\1""#, "");
+    assert_eq!(r.code, 200);
+    assert!(r.body.contains(&b'\n'));
+}
+
+/// R4 P2-5: a non-empty `sv` makes the clause unusable on **every**
+/// discovery endpoint (root, legacy group, legacy version): alone it is
+/// `406`, while a later usable clause still answers.
+#[test]
+fn server_version_clause_is_rejected_on_every_discovery_endpoint() {
+    let api = api();
+    for (target, kind) in LEGACY_DISCOVERY {
+        for accept in ["application/json;sv=v9", r#"application/json;sv="v9""#] {
+            assert_eq!(get(&api, target, accept, "").code, 406, "{target} {accept}");
+        }
+        let r = get(&api, target, "application/json;sv=v9, application/json", "");
+        assert_eq!(r.code, 200, "{target}");
+        assert_eq!(r.content_type, "application/json", "{target}");
+        assert_eq!(body_json(&r)["kind"], kind, "{target}");
+        let r = get(
+            &api,
+            target,
+            "application/json;sv=v9, application/vnd.kubernetes.protobuf;q=0.5",
+            "",
+        );
+        assert_eq!(r.code, 200, "{target}");
+        assert_eq!(
+            r.content_type, "application/vnd.kubernetes.protobuf",
+            "{target}"
+        );
+    }
+    for target in ["/api", "/apis"] {
+        let accept = format!("{AGGREGATED_JSON};sv=v9");
+        assert_eq!(get(&api, target, &accept, "").code, 406, "{target}");
+    }
+}
