@@ -4,7 +4,7 @@
 //! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
 
 use core::future::Future;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -97,6 +97,10 @@ pub struct AuditRecord {
     pub duration_us: u64,
     /// Optional denial or failure reason.
     pub reason: String,
+    /// Admission and policy audit annotations (e.g.
+    /// `pod-security.kubernetes.io/enforce-policy`,
+    /// `pod-security.kubernetes.io/audit-violations`).
+    pub annotations: BTreeMap<String, String>,
 }
 
 impl AuditRecord {
@@ -122,6 +126,7 @@ impl AuditRecord {
             "statusCode": self.status_code,
             "durationUs": self.duration_us,
             "reason": self.reason,
+            "annotations": self.annotations,
         });
         v.to_string()
     }
@@ -158,6 +163,8 @@ pub struct AuditCompletion {
     pub duration: Duration,
     /// Denial / error detail.
     pub reason: String,
+    /// Admission audit annotations captured for this request.
+    pub annotations: BTreeMap<String, String>,
 }
 
 /// Captured authorization step within a tracked HTTPS or Loopback request.
@@ -177,18 +184,33 @@ pub(crate) struct CapturedAuthz {
     pub(crate) reason: String,
 }
 
+/// Captured authorization and admission audit metadata within a tracked HTTPS
+/// or Loopback request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturedAudit {
+    pub(crate) authz: Option<CapturedAuthz>,
+    pub(crate) annotations: BTreeMap<String, String>,
+}
+
 tokio::task_local! {
     static REQUEST_AUTHZ_CAPTURE: Arc<Mutex<Option<CapturedAuthz>>>;
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
-/// attaches its authorization decision to the caller's single completion record
-/// instead of emitting a duplicate pre-outcome event.
-pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, Option<CapturedAuthz>) {
+/// attaches its authorization decision and admission plugins attach their audit
+/// annotations to the caller's single completion record instead of emitting a
+/// duplicate pre-outcome event.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, CapturedAudit) {
     let slot = Arc::new(Mutex::new(None));
-    let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
-    let captured = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-    (out, captured)
+    let (out, raw_annotations) = REQUEST_AUTHZ_CAPTURE
+        .scope(
+            Arc::clone(&slot),
+            Box::pin(rk_apiserver::scope_audit_annotations(fut)),
+        )
+        .await;
+    let authz = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
+    (out, CapturedAudit { authz, annotations })
 }
 
 fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
@@ -408,6 +430,7 @@ impl AuditSink {
             status_code: item.status_code,
             duration_us,
             reason: item.reason,
+            annotations: item.annotations,
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -457,6 +480,7 @@ impl AuditSink {
             status_code,
             duration: Duration::ZERO,
             reason,
+            annotations: BTreeMap::new(),
         });
     }
 
@@ -593,7 +617,7 @@ impl AuditingLoopback {
             ),
         };
 
-        let completion = match captured {
+        let completion = match captured.authz {
             Some(c) => {
                 let reason = if !c.reason.is_empty() {
                     c.reason
@@ -615,6 +639,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    annotations: captured.annotations,
                 }
             }
             None => {
@@ -634,6 +659,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    annotations: captured.annotations,
                 }
             }
         };
@@ -719,9 +745,9 @@ impl AuditingLoopback {
         status_code: u16,
         err_reason: String,
         duration: Duration,
-        captured: Option<CapturedAuthz>,
+        captured: CapturedAudit,
     ) {
-        let completion = match captured {
+        let completion = match captured.authz {
             Some(c) => {
                 let reason = if !c.reason.is_empty() {
                     c.reason
@@ -743,6 +769,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
+                    annotations: captured.annotations,
                 }
             }
             None => {
@@ -762,6 +789,7 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
+                    annotations: captured.annotations,
                 }
             }
         };
@@ -920,7 +948,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    CapturedAudit::default(),
                 );
                 return Err(e);
             }
@@ -1020,7 +1048,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    CapturedAudit::default(),
                 );
                 return Err(e);
             }

@@ -57,8 +57,90 @@ pub const AUDIT_ANNOTATION_ENFORCE_POLICY: &str = "pod-security.kubernetes.io/en
 /// Audit annotation carrying `audit`-level violations.
 pub const AUDIT_ANNOTATION_AUDIT_VIOLATIONS: &str = "pod-security.kubernetes.io/audit-violations";
 
+/// Legacy pod-level seccomp alpha annotation (`v1.0`–`v1.18` baseline policy).
+pub const SECCOMP_POD_ANNOTATION: &str = "seccomp.security.alpha.kubernetes.io/pod";
+/// Legacy container-level seccomp alpha annotation prefix (`v1.0`–`v1.18` baseline policy).
+pub const SECCOMP_CONTAINER_ANNOTATION_PREFIX: &str =
+    "container.seccomp.security.alpha.kubernetes.io/";
+
 /// Latest policy minor version this implementation knows (`v1.37`).
 pub const LATEST_MINOR: u16 = 37;
+
+/// Pod Security Admission exemptions (upstream
+/// `PodSecurityConfiguration.exemptions`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PodSecurityExemptions {
+    /// Authenticated usernames exempt from Pod Security enforcement, auditing
+    /// and warnings on Pods and pod-template controllers.
+    pub usernames: BTreeSet<String>,
+    /// Namespaces exempt from Pod Security enforcement, auditing and warnings
+    /// (and from namespace-level enforcement checks on existing Pods).
+    pub namespaces: BTreeSet<String>,
+    /// `spec.runtimeClassName` values exempt from Pod Security enforcement,
+    /// auditing and warnings.
+    pub runtime_classes: BTreeSet<String>,
+}
+
+impl PodSecurityExemptions {
+    /// Empty exemption set (nothing exempt).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds exempt authenticated usernames.
+    #[must_use]
+    pub fn with_usernames<I, S>(mut self, usernames: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.usernames.extend(usernames.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds exempt namespace names.
+    #[must_use]
+    pub fn with_namespaces<I, S>(mut self, namespaces: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.namespaces
+            .extend(namespaces.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds exempt `runtimeClassName` values.
+    #[must_use]
+    pub fn with_runtime_classes<I, S>(mut self, runtime_classes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.runtime_classes
+            .extend(runtime_classes.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether `username` is exempt.
+    #[must_use]
+    pub fn is_username_exempt(&self, username: &str) -> bool {
+        !username.is_empty() && self.usernames.contains(username)
+    }
+
+    /// Whether `namespace` is exempt.
+    #[must_use]
+    pub fn is_namespace_exempt(&self, namespace: &str) -> bool {
+        !namespace.is_empty() && self.namespaces.contains(namespace)
+    }
+
+    /// Whether `runtime_class` is exempt.
+    #[must_use]
+    pub fn is_runtime_class_exempt(&self, runtime_class: Option<&str>) -> bool {
+        runtime_class.is_some_and(|rc| !rc.is_empty() && self.runtime_classes.contains(rc))
+    }
+}
 
 /// Pod Security Standards level.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -800,7 +882,12 @@ fn check_restricted_volumes(spec: &PodSpec) -> Option<Violation> {
 }
 
 /// `runAsNonRoot` (restricted).
-fn check_run_as_non_root(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+fn check_run_as_non_root(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    // User-namespaced Pods (`hostUsers: false`) are exempt from `runAsNonRoot`
+    // starting in v1.35 (upstream `pod-security-admission` v0.35+ / KEP-127).
+    if v.at_least(35) && spec.host_users == Some(false) {
+        return None;
+    }
     let pod = spec
         .security_context
         .as_deref()
@@ -833,9 +920,12 @@ fn check_run_as_non_root(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
     (!setters.is_empty()).then(|| violation("runAsNonRoot != true", setters.join("; ")))
 }
 
-/// `runAsUser` (restricted, v1.23+).
+/// `runAsUser` (restricted, v1.23+; relaxed for `hostUsers: false` in v1.35+).
 fn check_run_as_user(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
     if !v.at_least(23) {
+        return None;
+    }
+    if v.at_least(35) && spec.host_users == Some(false) {
         return None;
     }
     let mut setters = Vec::new();
@@ -933,8 +1023,41 @@ fn seccomp_type(sc: Option<&rk_api_core::SeccompProfile>) -> Option<&str> {
     sc.map(|p| p.type_.as_str())
 }
 
-/// `seccompProfile_baseline`.
-fn check_seccomp_baseline(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+fn seccomp_annotation_ok(val: &str) -> bool {
+    val == "runtime/default" || val == "docker/default" || val.starts_with("localhost/")
+}
+
+/// `seccompProfile_baseline` (`v1.0`–`v1.18`: legacy annotations; `v1.19+`:
+/// structured `securityContext.seccompProfile`).
+fn check_seccomp_baseline(
+    meta: &ObjectMeta,
+    spec: &PodSpec,
+    cs: &[C<'_>],
+    v: Version,
+) -> Option<Violation> {
+    if !v.at_least(19) {
+        let bad_annotations: Vec<String> = meta
+            .annotations
+            .iter()
+            .flatten()
+            .filter(|(k, val)| {
+                (*k == SECCOMP_POD_ANNOTATION || k.starts_with(SECCOMP_CONTAINER_ANNOTATION_PREFIX))
+                    && !seccomp_annotation_ok(val)
+            })
+            .map(|(k, val)| format!("{k}={}", quote(val)))
+            .collect();
+        return (!bad_annotations.is_empty()).then(|| {
+            violation(
+                "seccompProfile",
+                format!(
+                    "forbidden seccomp {} {}",
+                    pluralize("annotation", "annotations", bad_annotations.len()),
+                    bad_annotations.join(", ")
+                ),
+            )
+        });
+    }
+    let ok = |t: &str| t == "RuntimeDefault" || t == "Localhost";
     let mut setters = Vec::new();
     let mut values = BTreeSet::new();
     let pod = seccomp_type(
@@ -942,14 +1065,14 @@ fn check_seccomp_baseline(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
             .as_deref()
             .and_then(|s| s.seccomp_profile.as_deref()),
     );
-    if let Some(t) = pod.filter(|t| *t == "Unconfined") {
+    if let Some(t) = pod.filter(|t| !ok(t)) {
         setters.push("pod".to_owned());
         values.insert(t.to_owned());
     }
     let mut bad = Vec::new();
     for c in cs {
-        if let Some(t) = seccomp_type(c.sc.and_then(|s| s.seccomp_profile.as_deref()))
-            .filter(|t| *t == "Unconfined")
+        if let Some(t) =
+            seccomp_type(c.sc.and_then(|s| s.seccomp_profile.as_deref())).filter(|t| !ok(t))
         {
             bad.push(c.name.to_owned());
             values.insert(t.to_owned());
@@ -1119,14 +1242,14 @@ pub fn evaluate(lv: LevelVersion, meta: &ObjectMeta, spec: &PodSpec) -> Vec<Viol
     push(check_proc_mount(spec, &cs, v));
     if restricted {
         push(check_restricted_volumes(spec));
-        push(check_run_as_non_root(spec, &cs));
+        push(check_run_as_non_root(spec, &cs, v));
         push(check_run_as_user(spec, &cs, v));
     }
     push(check_selinux(spec, &cs, v));
-    if restricted {
+    if restricted && v.at_least(19) {
         push(check_seccomp_restricted(spec, &cs, v));
     } else {
-        push(check_seccomp_baseline(spec, &cs));
+        push(check_seccomp_baseline(meta, spec, &cs, v));
     }
     push(check_sysctls(spec, v));
     push(check_windows_host_process(spec, &cs));
@@ -1254,16 +1377,32 @@ fn label_errors_invalid(
     AdmissionError::from_status(PLUGIN_NAME, status)
 }
 
-/// Validating phase of `PodSecurity`.
+/// Validating phase of `PodSecurity` (no exemptions).
 ///
 /// # Errors
-/// `403 Forbidden` for an `enforce` violation of a Pod or invalid
-/// namespace labels.
+/// `403 Forbidden` for an `enforce` violation of a Pod or `422 Invalid` for
+/// invalid namespace labels.
 pub fn validate(
     attrs: &AdmissionAttributes,
     obj: &AdmissionObject,
     old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
+) -> Result<PodSecurityResult, AdmissionError> {
+    validate_with_exemptions(attrs, obj, old_obj, state, None)
+}
+
+/// Validating phase of `PodSecurity` with optional [`PodSecurityExemptions`].
+///
+/// # Errors
+/// `403 Forbidden` for an `enforce` violation of a Pod (carrying any evaluated
+/// audit annotations and warnings on the error) or `422 Invalid` for invalid
+/// namespace labels.
+pub fn validate_with_exemptions(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+    exemptions: Option<&PodSecurityExemptions>,
 ) -> Result<PodSecurityResult, AdmissionError> {
     if !matches!(
         attrs.operation,
@@ -1272,13 +1411,13 @@ pub fn validate(
         return Ok(PodSecurityResult::default());
     }
     if attrs.is_core_resource("namespaces") {
-        return validate_namespace(attrs, obj, old_obj, state);
+        return validate_namespace(attrs, obj, old_obj, state, exemptions);
     }
     if attrs.is_core_resource("pods") {
-        return validate_pod(attrs, obj, old_obj, state);
+        return validate_pod(attrs, obj, old_obj, state, exemptions);
     }
     if is_controller_resource(attrs) && !attrs.has_subresource() {
-        return Ok(validate_controller(attrs, obj, old_obj, state));
+        return Ok(validate_controller(attrs, obj, old_obj, state, exemptions));
     }
     Ok(PodSecurityResult::default())
 }
@@ -1288,6 +1427,7 @@ fn validate_pod(
     obj: &AdmissionObject,
     old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
+    exemptions: Option<&PodSecurityExemptions>,
 ) -> Result<PodSecurityResult, AdmissionError> {
     let sub = attrs.subresource_str();
     if !(sub.is_empty() || sub == "ephemeralcontainers") {
@@ -1304,6 +1444,14 @@ fn validate_pod(
         }
     }
     let ns = attrs.effective_namespace(obj);
+    if let Some(ex) = exemptions {
+        if ex.is_username_exempt(&attrs.identity.username)
+            || ex.is_namespace_exempt(ns)
+            || ex.is_runtime_class_exempt(pod.spec.runtime_class_name.as_deref())
+        {
+            return Ok(PodSecurityResult::default());
+        }
+    }
     let labels = state.get_namespace_labels(ns);
     let (policy, _errs) = policy_to_evaluate(labels.as_ref());
     let mut out = PodSecurityResult::default();
@@ -1314,6 +1462,10 @@ fn validate_pod(
             policy.enforce.to_string(),
         ));
     }
+    // Always evaluate audit and warn even when enforce denies, so denied
+    // requests still carry `audit-violations` and `enforce-policy` into the
+    // request audit record.
+    warn_and_audit(&policy, &pod.metadata, &pod.spec, &mut out);
     if !enforce.is_empty() {
         let msg = format!(
             "violates PodSecurity {}: {}",
@@ -1325,9 +1477,10 @@ fn validate_pod(
             GroupResource::new("", "pods"),
             attrs.effective_name(obj),
             &msg,
-        ));
+        )
+        .with_warnings(out.warnings)
+        .with_audit_annotations(out.audit_annotations));
     }
-    warn_and_audit(&policy, &pod.metadata, &pod.spec, &mut out);
     Ok(out)
 }
 
@@ -1358,6 +1511,7 @@ fn validate_controller(
     obj: &AdmissionObject,
     old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
+    exemptions: Option<&PodSecurityExemptions>,
 ) -> PodSecurityResult {
     let mut out = PodSecurityResult::default();
     let Some((meta, spec)) = template_of(obj) else {
@@ -1370,7 +1524,16 @@ fn validate_controller(
             }
         }
     }
-    let labels = state.get_namespace_labels(attrs.effective_namespace(obj));
+    let ns = attrs.effective_namespace(obj);
+    if let Some(ex) = exemptions {
+        if ex.is_username_exempt(&attrs.identity.username)
+            || ex.is_namespace_exempt(ns)
+            || ex.is_runtime_class_exempt(spec.runtime_class_name.as_deref())
+        {
+            return out;
+        }
+    }
+    let labels = state.get_namespace_labels(ns);
     let (policy, _errs) = policy_to_evaluate(labels.as_ref());
     warn_and_audit(&policy, meta, spec, &mut out);
     out
@@ -1381,6 +1544,7 @@ fn validate_namespace(
     obj: &AdmissionObject,
     old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
+    exemptions: Option<&PodSecurityExemptions>,
 ) -> Result<PodSecurityResult, AdmissionError> {
     if attrs.has_subresource() {
         return Ok(PodSecurityResult::default());
@@ -1394,16 +1558,24 @@ fn validate_namespace(
     if attrs.operation != AdmissionOperation::Update {
         return Ok(out);
     }
+    let name = attrs.effective_name(obj);
+    if exemptions.is_some_and(|ex| ex.is_namespace_exempt(name)) {
+        return Ok(out);
+    }
     let old_policy = old_obj.map_or_else(Policy::default, |o| {
         policy_to_evaluate(o.metadata().labels.as_ref()).0
     });
     if policy.enforce == old_policy.enforce || policy.enforce.level == Level::Privileged {
         return Ok(out);
     }
-    let name = attrs.effective_name(obj);
     // Group the violating Pods by their (reason-only) violation summary.
     let mut by_summary: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for pod in state.list_pods(name) {
+        if exemptions
+            .is_some_and(|ex| ex.is_runtime_class_exempt(pod.spec.runtime_class_name.as_deref()))
+        {
+            continue;
+        }
         let v = evaluate(policy.enforce, &pod.metadata, &pod.spec);
         if v.is_empty() {
             continue;

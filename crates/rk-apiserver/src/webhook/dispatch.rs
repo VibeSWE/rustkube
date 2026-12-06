@@ -61,6 +61,33 @@ use crate::pipeline::{ApiPipeline, WriteOpts};
 
 tokio::task_local! {
     static WARNINGS: RefCell<Vec<String>>;
+    static AUDIT_ANNOTATIONS: RefCell<Vec<(String, String)>>;
+}
+
+/// Runs `fut` with a per-request admission audit-annotation sink; returns its
+/// output together with every `(key, value)` audit annotation recorded during
+/// admission (both allowed and denied requests).
+pub async fn scope_audit_annotations<F: core::future::Future>(
+    fut: F,
+) -> (F::Output, Vec<(String, String)>) {
+    AUDIT_ANNOTATIONS
+        .scope(RefCell::new(Vec::new()), async move {
+            let out = fut.await;
+            let annotations = AUDIT_ANNOTATIONS.with(RefCell::take);
+            (out, annotations)
+        })
+        .await
+}
+
+/// Records `annotations` into the active per-request admission audit sink, if
+/// any.
+pub(crate) fn push_audit_annotations(annotations: &[(String, String)]) {
+    if annotations.is_empty() {
+        return;
+    }
+    let _absent = AUDIT_ANNOTATIONS.try_with(|c| {
+        c.borrow_mut().extend(annotations.iter().cloned());
+    });
 }
 
 /// Runs `fut` with an admission warning sink; returns its output and the

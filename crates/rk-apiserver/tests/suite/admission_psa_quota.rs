@@ -6,17 +6,24 @@
 //! concurrency) and `LimitRanger` (defaults, and upstream-exact min / max /
 //! ratio errors for Containers and PVCs).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin, PodSecurityExemptions};
 use rk_apiserver::rest::{RestReply, RestRequest};
-use rk_apiserver::{ApiPipeline, PipelineConfig};
+use rk_apiserver::{ApiPipeline, PipelineConfig, scope_audit_annotations};
 use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest,
+};
 use rk_wire::Method;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
-use crate::common::{call, json_of};
+use crate::common::{call, call_as, json_of};
 
 type Api = ApiPipeline<MvccCacher>;
 
@@ -587,4 +594,815 @@ fn quota_never_overshoots_under_concurrency() {
         quota_status(&a, "conc", "q")["used"]["pods"],
         stored.to_string()
     );
+}
+
+#[derive(Clone)]
+struct PauseBatchStore {
+    inner: MvccCacher,
+    target_key: Vec<u8>,
+    pause_after: bool,
+    armed: Arc<AtomicBool>,
+    paused: Arc<Notify>,
+    release: Arc<Notify>,
+    hit: Arc<AtomicBool>,
+}
+
+impl PauseBatchStore {
+    fn new(inner: MvccCacher, target_key: &str, pause_after: bool) -> Self {
+        Self {
+            inner,
+            target_key: target_key.as_bytes().to_vec(),
+            pause_after,
+            armed: Arc::new(AtomicBool::new(true)),
+            paused: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            hit: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl KvStore for PauseBatchStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+
+    async fn read_index(&self) -> Result<Revision, StoreError> {
+        self.inner.read_index().await
+    }
+
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        self.inner.get(key, at).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_page(prefix, start_after, limit, at).await
+    }
+
+    async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+        self.inner.txn(req).await
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        let matches = req.ops.iter().any(|o| o.key.as_ref() == self.target_key);
+        if matches && self.armed.swap(false, Ordering::AcqRel) {
+            if !self.pause_after {
+                self.hit.store(true, Ordering::Release);
+                self.paused.notify_one();
+                self.release.notified().await;
+                return self.inner.batch_txn(req).await;
+            }
+            let res = self.inner.batch_txn(req).await;
+            self.hit.store(true, Ordering::Release);
+            self.paused.notify_one();
+            self.release.notified().await;
+            return res;
+        }
+        self.inner.batch_txn(req).await
+    }
+
+    async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+        self.inner.compact(rev).await
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+fn api_on<S: KvStore>(store: S, cfg: AdmissionConfig) -> ApiPipeline<S> {
+    ApiPipeline::new(store).with_config(PipelineConfig {
+        elide_noop_updates: true,
+        admission: Some(AdmissionChain::with_config(cfg)),
+    })
+}
+
+fn default_psa_quota_cfg() -> AdmissionConfig {
+    AdmissionConfig::none()
+        .with_plugin(BuiltinPlugin::BuiltinDefaulting, true)
+        .with_plugin(BuiltinPlugin::NamespaceLifecycle, true)
+        .with_plugin(BuiltinPlugin::LimitRanger, true)
+        .with_plugin(BuiltinPlugin::PodSecurity, true)
+        .with_plugin(BuiltinPlugin::ResourceQuota, true)
+}
+
+async fn async_req<S: KvStore>(
+    a: &ApiPipeline<S>,
+    method: Method,
+    target: &str,
+    body: &Value,
+) -> (u16, Value)
+where
+    S::Watch: 'static,
+{
+    let raw = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    let id = Identity::new("system:admin").with_group("system:masters");
+    json_of(
+        a.handle(&RestRequest {
+            method,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &raw,
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await,
+    )
+}
+
+#[test]
+fn quota_install_concurrent_with_object_write_never_loses_charge() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Case 1: Pod writer sees empty quota list, pauses right before batch_txn;
+    // ResourceQuota(pods=1) installs; Pod writer resumes -> GEN_KEY conflict ->
+    // retries against new quota and charges it (`used.pods == "1"`).
+    rt.block_on(async {
+        let base = MvccCacher::new();
+        let pause = PauseBatchStore::new(base.clone(), "/registry/pods/race1/p1", false);
+        let paused = Arc::clone(&pause.paused);
+        let release = Arc::clone(&pause.release);
+        let hit = Arc::clone(&pause.hit);
+        let a1 = Arc::new(api_on(pause, default_psa_quota_cfg()));
+        let a2 = Arc::new(api_on(base, default_psa_quota_cfg()));
+        let (c, _) = async_req(
+            &a2,
+            Method::Post,
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "race1"}}),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let a1_pod = Arc::clone(&a1);
+        let pod_task = tokio::spawn(async move {
+            async_req(&a1_pod, Method::Post, &pods("race1"), &plain_pod("p1")).await
+        });
+        paused.notified().await;
+        assert!(hit.load(Ordering::Acquire));
+
+        let (c, b) = async_req(
+            &a2,
+            Method::Post,
+            "/api/v1/namespaces/race1/resourcequotas",
+            &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "q"}, "spec": {"hard": {"pods": "1"}}}),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+        release.notify_one();
+
+        let (c, b) = pod_task.await.unwrap();
+        assert_eq!(c, 201, "{b}");
+        let (c, q) = async_req(
+            &a2,
+            Method::Get,
+            "/api/v1/namespaces/race1/resourcequotas/q",
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(c, 200);
+        assert_eq!(q["status"]["used"]["pods"], "1", "{q}");
+    });
+
+    // Case 2: Same race with hard `pods: 0` -> retried Pod is rejected (403).
+    rt.block_on(async {
+        let base = MvccCacher::new();
+        let pause = PauseBatchStore::new(base.clone(), "/registry/pods/race2/p1", false);
+        let paused = Arc::clone(&pause.paused);
+        let release = Arc::clone(&pause.release);
+        let hit = Arc::clone(&pause.hit);
+        let a1 = Arc::new(api_on(pause, default_psa_quota_cfg()));
+        let a2 = Arc::new(api_on(base, default_psa_quota_cfg()));
+        let (c, _) = async_req(
+            &a2,
+            Method::Post,
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "race2"}}),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let a1_pod = Arc::clone(&a1);
+        let pod_task = tokio::spawn(async move {
+            async_req(&a1_pod, Method::Post, &pods("race2"), &plain_pod("p1")).await
+        });
+        paused.notified().await;
+        assert!(hit.load(Ordering::Acquire));
+
+        let (c, b) = async_req(
+            &a2,
+            Method::Post,
+            "/api/v1/namespaces/race2/resourcequotas",
+            &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "q"}, "spec": {"hard": {"pods": "0"}}}),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+        release.notify_one();
+
+        let (c, b) = pod_task.await.unwrap();
+        assert_eq!(c, 403, "{b}");
+        assert!(b["message"].as_str().unwrap().contains("exceeded quota: q"));
+        let (_, q) = async_req(
+            &a2,
+            Method::Get,
+            "/api/v1/namespaces/race2/resourcequotas/q",
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(q["status"]["used"]["pods"], "0", "{q}");
+    });
+
+    // Case 3: Quota install pauses right after staging uninitialized quota in
+    // Step 1; concurrent Pods on another pipeline trigger on-demand recount,
+    // admit p1, reject p2, and quota install returns `used.pods == "1"`.
+    rt.block_on(async {
+        let base = MvccCacher::new();
+        let pause = PauseBatchStore::new(base.clone(), "/registry/resourcequotas/race3/q", true);
+        let paused = Arc::clone(&pause.paused);
+        let release = Arc::clone(&pause.release);
+        let hit = Arc::clone(&pause.hit);
+        let a1 = Arc::new(api_on(pause, default_psa_quota_cfg()));
+        let a2 = Arc::new(api_on(base, default_psa_quota_cfg()));
+        let (c, _) = async_req(
+            &a2,
+            Method::Post,
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "race3"}}),
+        )
+        .await;
+        assert_eq!(c, 201);
+
+        let a1_q = Arc::clone(&a1);
+        let quota_task = tokio::spawn(async move {
+            async_req(
+                &a1_q,
+                Method::Post,
+                "/api/v1/namespaces/race3/resourcequotas",
+                &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                    "metadata": {"name": "q"}, "spec": {"hard": {"pods": "1"}}}),
+            )
+            .await
+        });
+        paused.notified().await;
+        assert!(hit.load(Ordering::Acquire));
+
+        let (c1, b1) = async_req(&a2, Method::Post, &pods("race3"), &plain_pod("p1")).await;
+        assert_eq!(c1, 201, "{b1}");
+        let (c2, b2) = async_req(&a2, Method::Post, &pods("race3"), &plain_pod("p2")).await;
+        assert_eq!(c2, 403, "{b2}");
+        release.notify_one();
+
+        let (cq, bq) = quota_task.await.unwrap();
+        assert_eq!(cq, 201, "{bq}");
+        assert_eq!(bq["status"]["used"]["pods"], "1", "{bq}");
+    });
+}
+
+#[test]
+fn quota_preexisting_uninitialized_enforced_after_upgrade() {
+    let store = MvccCacher::new();
+    // Simulate a pre-upgrade server (admission disabled) persisting a Pod and
+    // a ResourceQuota with `spec.hard` set and empty `status.hard`.
+    let legacy = ApiPipeline::new(store.clone());
+    namespace(&legacy, "upg", &json!({}));
+    let (c, b) = req(&legacy, Method::Post, &pods("upg"), &plain_pod("pre"));
+    assert_eq!(c, 201, "{b}");
+    let (c, b) = req(
+        &legacy,
+        Method::Post,
+        "/api/v1/namespaces/upg/resourcequotas",
+        &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+            "metadata": {"name": "q-ondemand"}, "spec": {"hard": {"pods": "1"}}}),
+    );
+    assert_eq!(c, 201, "{b}");
+    assert!(b["status"]["hard"].is_null(), "{b}");
+
+    // Upgraded pipeline enforces the uninitialized quota immediately (dry-run AND real write).
+    let upgraded = api_on(store.clone(), default_psa_quota_cfg());
+    let (c, b) = req(
+        &upgraded,
+        Method::Post,
+        &format!("{}?dryRun=All", pods("upg")),
+        &plain_pod("p2"),
+    );
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded quota: q-ondemand")
+    );
+
+    let (c, b) = req(&upgraded, Method::Post, &pods("upg"), &plain_pod("p2"));
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded quota: q-ondemand")
+    );
+    let st = quota_status(&upgraded, "upg", "q-ondemand");
+    assert_eq!(st["hard"], json!({"pods": "1"}), "{st}");
+    assert_eq!(st["used"], json!({"pods": "1"}), "{st}");
+
+    // Startup reconciliation initializes pre-existing quotas before any write.
+    let (c, b) = req(
+        &legacy,
+        Method::Post,
+        "/api/v1/namespaces/upg/resourcequotas",
+        &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+            "metadata": {"name": "q-startup"}, "spec": {"hard": {"pods": "2"}}}),
+    );
+    assert_eq!(c, 201, "{b}");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let initialized = rt
+        .block_on(upgraded.reconcile_uninitialized_quotas())
+        .unwrap();
+    assert_eq!(initialized, 1);
+    let st = quota_status(&upgraded, "upg", "q-startup");
+    assert_eq!(st["hard"], json!({"pods": "2"}), "{st}");
+    assert_eq!(st["used"], json!({"pods": "1"}), "{st}");
+}
+
+#[test]
+fn quota_pod_update_moves_charge_across_terminating_scopes() {
+    let a = api();
+    namespace(&a, "sc", &json!({}));
+    for (name, scope, hard) in [
+        ("not-term", "NotTerminating", "2"),
+        ("term", "Terminating", "1"),
+    ] {
+        let (c, b) = req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/sc/resourcequotas",
+            &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": name},
+                "spec": {"hard": {"pods": hard}, "scopes": [scope]}}),
+        );
+        assert_eq!(c, 201, "{b}");
+    }
+    let (c, mut p1) = req(&a, Method::Post, &pods("sc"), &plain_pod("p1"));
+    assert_eq!(c, 201, "{p1}");
+    let (c, mut p2) = req(&a, Method::Post, &pods("sc"), &plain_pod("p2"));
+    assert_eq!(c, 201, "{p2}");
+    assert_eq!(quota_status(&a, "sc", "not-term")["used"]["pods"], "2");
+    assert_eq!(quota_status(&a, "sc", "term")["used"]["pods"], "0");
+
+    // Setting activeDeadlineSeconds moves p1 from NotTerminating -> Terminating.
+    p1["spec"]["activeDeadlineSeconds"] = json!(60);
+    let (c, b) = req(&a, Method::Put, &format!("{}/p1", pods("sc")), &p1);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(quota_status(&a, "sc", "not-term")["used"]["pods"], "1");
+    assert_eq!(quota_status(&a, "sc", "term")["used"]["pods"], "1");
+
+    // Moving p2 into Terminating exceeds Terminating's hard limit of 1.
+    p2["spec"]["activeDeadlineSeconds"] = json!(60);
+    let (c, b) = req(&a, Method::Put, &format!("{}/p2", pods("sc")), &p2);
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded quota: term")
+    );
+    assert_eq!(quota_status(&a, "sc", "not-term")["used"]["pods"], "1");
+    assert_eq!(quota_status(&a, "sc", "term")["used"]["pods"], "1");
+}
+
+#[test]
+fn quota_pod_level_resources_and_status_enforcement() {
+    let a = api();
+    namespace(&a, "pl", &json!({}));
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/pl/resourcequotas",
+        &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+            "metadata": {"name": "nbe"},
+            "spec": {"hard": {"pods": "1", "requests.cpu": "500m", "requests.memory": "512Mi"},
+                "scopes": ["NotBestEffort"]}}),
+    );
+    assert_eq!(c, 201, "{b}");
+    let pod_level = json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p1"},
+        "spec": {
+            "resources": {"requests": {"cpu": "250m", "memory": "128Mi"}},
+            "containers": [{"name": "c", "image": "busybox"}]
+        }
+    });
+    // Pod-level resources satisfy compute constraints and charge NotBestEffort.
+    let (c, mut p1) = req(&a, Method::Post, &pods("pl"), &pod_level);
+    assert_eq!(c, 201, "{p1}");
+    assert_eq!(quota_status(&a, "pl", "nbe")["used"]["pods"], "1");
+    assert_eq!(
+        quota_status(&a, "pl", "nbe")["used"]["requests.cpu"],
+        "250m"
+    );
+
+    // Transitioning p1 to Succeeded releases quota, allowing p2.
+    p1["status"]["phase"] = json!("Succeeded");
+    let (c, mut p1) = req(&a, Method::Put, &format!("{}/p1/status", pods("pl")), &p1);
+    assert_eq!(c, 200, "{p1}");
+    assert_eq!(quota_status(&a, "pl", "nbe")["used"]["pods"], "0");
+
+    let mut pod_level2 = pod_level.clone();
+    pod_level2["metadata"]["name"] = json!("p2");
+    let (c, b) = req(&a, Method::Post, &pods("pl"), &pod_level2);
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(quota_status(&a, "pl", "nbe")["used"]["pods"], "1");
+
+    // Attempting to revert terminal p1 back to Running/Pending is rejected (422).
+    for phase in ["Running", "Pending"] {
+        p1["status"]["phase"] = json!(phase);
+        let (c, b) = req(&a, Method::Put, &format!("{}/p1/status", pods("pl")), &p1);
+        assert_eq!(c, 422, "{phase}: {b}");
+    }
+    assert_eq!(quota_status(&a, "pl", "nbe")["used"]["pods"], "1");
+
+    // Positive quota delta on `/status` (PVC `status.allocatedResources.storage`)
+    // is enforced against hard quota.
+    quota(&a, "pl", "stor", &json!({"requests.storage": "2Gi"}));
+    let (c, mut pvc) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/pl/persistentvolumeclaims",
+        &json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "c1"},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}}}),
+    );
+    assert_eq!(c, 201, "{pvc}");
+    pvc["status"]["allocatedResources"] = json!({"storage": "3Gi"});
+    let (c, b) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/pl/persistentvolumeclaims/c1/status",
+        &pvc,
+    );
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded quota: stor")
+    );
+    assert_eq!(
+        quota_status(&a, "pl", "stor")["used"]["requests.storage"],
+        "1Gi"
+    );
+}
+
+#[test]
+fn quota_negative_pvc_and_explicit_lb_nodeports() {
+    let a = api();
+    namespace(&a, "np", &json!({}));
+    quota(
+        &a,
+        "np",
+        "q",
+        &json!({"requests.storage": "5Gi", "services.loadbalancers": "2", "services.nodeports": "1"}),
+    );
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/np/persistentvolumeclaims",
+        &json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "good"},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "2Gi"}}}}),
+    );
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(
+        quota_status(&a, "np", "q")["used"]["requests.storage"],
+        "2Gi"
+    );
+
+    // Negative PVC storage is rejected by validation (422) and cannot reduce usage.
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/np/persistentvolumeclaims",
+        &json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "neg"},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "-2Gi"}}}}),
+    );
+    assert_eq!(c, 422, "{b}");
+    assert_eq!(
+        quota_status(&a, "np", "q")["used"]["requests.storage"],
+        "2Gi"
+    );
+
+    // LoadBalancer with allocateLoadBalancerNodePorts: false and 1 explicit nodePort
+    // consumes 1 services.nodeports; a second one is rejected (403).
+    let lb = |name: &str, np_val: i32| {
+        json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": name},
+            "spec": {
+                "type": "LoadBalancer",
+                "allocateLoadBalancerNodePorts": false,
+                "ports": [
+                    {"name": "a", "port": 80, "nodePort": np_val},
+                    {"name": "b", "port": 443}
+                ]
+            }
+        })
+    };
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/np/services",
+        &lb("lb1", 30101),
+    );
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(
+        quota_status(&a, "np", "q")["used"]["services.nodeports"],
+        "1"
+    );
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/np/services",
+        &lb("lb2", 30102),
+    );
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("services.nodeports=1")
+    );
+}
+
+#[test]
+fn quota_namespaced_custom_resource_count_recounts_charges_and_releases() {
+    let a = api().with_crds();
+    namespace(&a, "crq", &json!({}));
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {"size": {"type": "integer"}}}
+                }}}
+            }]
+        }
+    });
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        &crd,
+    );
+    assert_eq!(c, 201, "{b}");
+    let url = "/apis/example.com/v1/namespaces/crq/widgets";
+    let widget = |name: &str| {
+        json!({"apiVersion": "example.com/v1", "kind": "Widget",
+            "metadata": {"name": name}, "spec": {"size": 1}})
+    };
+    // Pre-existing CR is counted when the quota is created.
+    let (c, b) = req(&a, Method::Post, url, &widget("w0"));
+    assert_eq!(c, 201, "{b}");
+    quota(
+        &a,
+        "crq",
+        "cr-quota",
+        &json!({"count/widgets.example.com": "2"}),
+    );
+    assert_eq!(
+        quota_status(&a, "crq", "cr-quota")["used"]["count/widgets.example.com"],
+        "1"
+    );
+    let (c, b) = req(&a, Method::Post, url, &widget("w1"));
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(
+        quota_status(&a, "crq", "cr-quota")["used"]["count/widgets.example.com"],
+        "2"
+    );
+    // Exceeding hard limit rejects both real create and dry-run.
+    let (c, b) = req(
+        &a,
+        Method::Post,
+        &format!("{url}?dryRun=All"),
+        &widget("w2"),
+    );
+    assert_eq!(c, 403, "{b}");
+    let (c, b) = req(&a, Method::Post, url, &widget("w2"));
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded quota: cr-quota"),
+        "{b}"
+    );
+    // Deleting releases the count and allows creating w2.
+    let (c, b) = req(&a, Method::Delete, &format!("{url}/w0"), &Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(
+        quota_status(&a, "crq", "cr-quota")["used"]["count/widgets.example.com"],
+        "1"
+    );
+    let (c, b) = req(&a, Method::Post, url, &widget("w2"));
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(
+        quota_status(&a, "crq", "cr-quota")["used"]["count/widgets.example.com"],
+        "2"
+    );
+}
+
+#[test]
+fn psa_audit_annotations_captured_for_allowed_and_denied_requests() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = api();
+    namespace(
+        &a,
+        "aud",
+        &json!({
+            "pod-security.kubernetes.io/enforce": "baseline",
+            "pod-security.kubernetes.io/audit": "restricted",
+            "pod-security.kubernetes.io/warn": "restricted"
+        }),
+    );
+    let mut bad = plain_pod("denied");
+    bad["spec"]["hostNetwork"] = json!(true);
+    let ((c, b), denied_ann) = rt.block_on(scope_audit_annotations(async_req(
+        &a,
+        Method::Post,
+        &pods("aud"),
+        &bad,
+    )));
+    assert_eq!(c, 403, "{b}");
+    let denied_map: BTreeMap<String, String> = denied_ann.into_iter().collect();
+    assert_eq!(
+        denied_map
+            .get("pod-security.kubernetes.io/enforce-policy")
+            .map(String::as_str),
+        Some("baseline:latest"),
+        "{denied_map:?}"
+    );
+    assert!(
+        denied_map
+            .get("pod-security.kubernetes.io/audit-violations")
+            .is_some_and(|v| v.contains("would violate PodSecurity \"restricted:latest\"")),
+        "{denied_map:?}"
+    );
+
+    let ((c, b), allowed_ann) = rt.block_on(scope_audit_annotations(async_req(
+        &a,
+        Method::Post,
+        &pods("aud"),
+        &plain_pod("allowed"),
+    )));
+    assert_eq!(c, 201, "{b}");
+    let allowed_map: BTreeMap<String, String> = allowed_ann.into_iter().collect();
+    assert_eq!(
+        allowed_map
+            .get("pod-security.kubernetes.io/enforce-policy")
+            .map(String::as_str),
+        Some("baseline:latest"),
+        "{allowed_map:?}"
+    );
+    assert!(
+        allowed_map
+            .get("pod-security.kubernetes.io/audit-violations")
+            .is_some_and(|v| v.contains("would violate PodSecurity \"restricted:latest\"")),
+        "{allowed_map:?}"
+    );
+}
+
+#[test]
+fn psa_exemptions_honored_in_apiserver() {
+    let exemptions = PodSecurityExemptions::new()
+        .with_usernames(["system:exempt-admin"])
+        .with_namespaces(["exempt-ns"])
+        .with_runtime_classes(["kata"]);
+    let a = api_on(
+        MvccCacher::new(),
+        default_psa_quota_cfg().with_pod_security_exemptions(exemptions),
+    );
+    namespace(
+        &a,
+        "enforced",
+        &json!({
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/warn": "restricted"
+        }),
+    );
+    namespace(
+        &a,
+        "exempt-ns",
+        &json!({
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/warn": "restricted"
+        }),
+    );
+
+    let post_as = |user: &str, ns: &str, doc: &Value| {
+        let id = Identity::new(user);
+        let raw = serde_json::to_vec(doc).unwrap();
+        match call_as(&a, &id, Method::Post, &pods(ns), &raw, "application/json") {
+            RestReply::Response(r) => (
+                r.code,
+                serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null),
+                r.warnings,
+            ),
+            other => {
+                let (c, v) = json_of(other);
+                (c, v, Vec::new())
+            }
+        }
+    };
+
+    // Non-exempt caller in enforced namespace is denied.
+    let (c, _, _) = post_as("alice", "enforced", &plain_pod("denied"));
+    assert_eq!(c, 403);
+
+    // 1. Exempt username is allowed without warnings.
+    let (c, b, w) = post_as("system:exempt-admin", "enforced", &plain_pod("by-user"));
+    assert_eq!(c, 201, "{b}");
+    assert!(w.is_empty(), "{w:?}");
+
+    // 2. Exempt namespace allows violating Pods without warnings and skips
+    //    namespace-level enforcement tightening warnings.
+    let (c, b, w) = post_as("alice", "exempt-ns", &plain_pod("in-exempt-ns"));
+    assert_eq!(c, 201, "{b}");
+    assert!(w.is_empty(), "{w:?}");
+    let (c, b, w) = req_w(
+        &a,
+        Method::Patch,
+        "/api/v1/namespaces/exempt-ns",
+        &json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce-version": "v1.35"}}}),
+    );
+    assert_eq!(c, 200, "{b}");
+    assert!(
+        w.is_empty(),
+        "exempt namespace should not warn on tightening: {w:?}"
+    );
+    // Invalid labels on an exempt namespace are still rejected (422).
+    let (c, b) = req(
+        &a,
+        Method::Patch,
+        "/api/v1/namespaces/exempt-ns",
+        &json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "bogus"}}}),
+    );
+    assert_eq!(c, 422, "{b}");
+
+    // 3. Exempt runtimeClassName is allowed without warnings; non-exempt denied.
+    let mut kata_pod = plain_pod("kata-pod");
+    kata_pod["spec"]["runtimeClassName"] = json!("kata");
+    let (c, b, w) = post_as("alice", "enforced", &kata_pod);
+    assert_eq!(c, 201, "{b}");
+    assert!(w.is_empty(), "{w:?}");
+
+    let mut runc_pod = plain_pod("runc-pod");
+    runc_pod["spec"]["runtimeClassName"] = json!("runc");
+    let (c, _, _) = post_as("alice", "enforced", &runc_pod);
+    assert_eq!(c, 403);
 }

@@ -49,7 +49,8 @@ use serde_json::Value;
 pub use client::{
     CallError, ClientIdentity, Endpoint, MAX_RESPONSE_BYTES, WebhookClient, check_destination,
 };
-pub(crate) use dispatch::{collect_warnings, push_warnings};
+pub use dispatch::scope_audit_annotations;
+pub(crate) use dispatch::{collect_warnings, push_audit_annotations, push_warnings};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
@@ -199,6 +200,7 @@ impl AdmissionHooks {
         if rec.annotations.is_empty() {
             return;
         }
+        push_audit_annotations(&rec.annotations);
         let mut log = self.audit.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() >= MAX_AUDIT_RECORDS {
             log.pop_front();

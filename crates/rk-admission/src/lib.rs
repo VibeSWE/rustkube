@@ -77,6 +77,7 @@ pub use object::{
     CustomObject, PriorityClass, canonicalize_subresource,
 };
 pub use plugins::MIRROR_POD_ANNOTATION_KEY;
+pub use plugins::pod_security::PodSecurityExemptions;
 
 #[cfg(test)]
 mod tests {

@@ -282,6 +282,12 @@ pub trait ApiKind:
 
     /// `Some` for a `ResourceQuota` (recounted when created or its `spec`
     /// is updated, see [`crate::quota`]).
+    fn resource_quota(&self) -> Option<&rk_api_core::ResourceQuota> {
+        None
+    }
+
+    /// `Some` for a `ResourceQuota` (recounted when created or its `spec`
+    /// is updated, see [`crate::quota`]).
     fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
         None
     }
@@ -480,6 +486,42 @@ macro_rules! admission_variant {
 /// (init) container.
 #[must_use]
 pub fn pod_qos(spec: &rk_api_core::PodSpec) -> &'static str {
+    if let Some(pod_res) = spec.resources.as_deref() {
+        let pod_level_set = pod_res
+            .requests
+            .iter()
+            .flatten()
+            .chain(pod_res.limits.iter().flatten())
+            .any(|(k, _)| k == "cpu" || k == "memory" || k.starts_with("hugepages-"));
+        if pod_level_set {
+            let mut any = false;
+            let mut guaranteed = true;
+            for res in ["cpu", "memory"] {
+                let req = pod_res
+                    .requests
+                    .as_ref()
+                    .and_then(|m| m.get(res))
+                    .filter(|q| !q.is_zero());
+                let lim = pod_res
+                    .limits
+                    .as_ref()
+                    .and_then(|m| m.get(res))
+                    .filter(|q| !q.is_zero());
+                any |= req.is_some() || lim.is_some();
+                match (req, lim) {
+                    (Some(r), Some(l)) if quantity_eq(r, l) => {}
+                    _ => guaranteed = false,
+                }
+            }
+            return if !any {
+                "BestEffort"
+            } else if guaranteed {
+                "Guaranteed"
+            } else {
+                "Burstable"
+            };
+        }
+    }
     let mut any = false;
     let mut guaranteed = true;
     let containers = spec
@@ -569,7 +611,9 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     /// `ValidatePodStatusUpdate`: generic `ValidateObjectMetaUpdate` plus
     /// Pod-specific annotation update validation (`pod-deletion-cost` with
     /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
-    /// mirror-pod and legacy AppArmor annotation immutability).
+    /// mirror-pod and legacy AppArmor annotation immutability) and rejection
+    /// of terminal-to-active phase transitions (`Succeeded`/`Failed` ->
+    /// non-terminal).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let mp = FieldPath::new("metadata");
         let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
@@ -580,6 +624,15 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
                 &mp.child("annotations"),
             ),
         );
+        if matches!(old.status.phase.as_str(), "Succeeded" | "Failed")
+            && !matches!(self.status.phase.as_str(), "Succeeded" | "Failed")
+        {
+            errs.push(FieldError::invalid(
+                &FieldPath::new("status").child("phase"),
+                self.status.phase.as_str(),
+                "cannot transition from terminal phase to non-terminal phase",
+            ));
+        }
         errs
     }
 
@@ -867,6 +920,42 @@ fn storage_request(m: Option<&BTreeMap<String, Quantity>>) -> Option<&Quantity> 
     m.and_then(|m| m.get("storage"))
 }
 
+fn validate_non_negative_resources(
+    list: Option<&BTreeMap<String, Quantity>>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let zero = Quantity::default();
+    for (k, q) in list.into_iter().flatten() {
+        if *q < zero {
+            errs.push(FieldError::invalid(
+                &path.key(k),
+                q.as_str(),
+                "must be greater than or equal to 0",
+            ));
+        }
+    }
+}
+
+/// Validates a `PersistentVolumeClaim` on create: metadata plus non-negative
+/// `spec.resources.{requests,limits}` quantities.
+#[must_use]
+pub fn validate_pvc_create(pvc: &PersistentVolumeClaim) -> ErrorList {
+    let mut errs = validate_meta::<PersistentVolumeClaim>(&pvc.metadata);
+    let rp = FieldPath::new("spec").child("resources");
+    validate_non_negative_resources(
+        pvc.spec.resources.requests.as_ref(),
+        &rp.child("requests"),
+        &mut errs,
+    );
+    validate_non_negative_resources(
+        pvc.spec.resources.limits.as_ref(),
+        &rp.child("limits"),
+        &mut errs,
+    );
+    errs
+}
+
 /// `ValidatePersistentVolumeClaimUpdate`: the spec is immutable except a
 /// one-time `volumeName` bind, the beta storage-class annotation upgrade and,
 /// for bound claims, `resources.requests` (expansion) and
@@ -877,6 +966,17 @@ fn storage_request(m: Option<&BTreeMap<String, Quantity>>) -> Option<&Quantity> 
 pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeClaim) -> ErrorList {
     let mut errs =
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let rp = FieldPath::new("spec").child("resources");
+    validate_non_negative_resources(
+        new.spec.resources.requests.as_ref(),
+        &rp.child("requests"),
+        &mut errs,
+    );
+    validate_non_negative_resources(
+        new.spec.resources.limits.as_ref(),
+        &rp.child("limits"),
+        &mut errs,
+    );
     let mut want = new.spec.clone();
     if old.spec.volume_name.is_empty() {
         want.volume_name.clone_from(&old.spec.volume_name);
@@ -960,8 +1060,29 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
     /// `persistentvolumeclaimStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
+    fn validate(&self) -> ErrorList {
+        validate_pvc_create(self)
+    }
+
     fn validate_update(&self, old: &Self) -> ErrorList {
         validate_pvc_update(self, old)
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        let mut errs =
+            validate_object_meta_update(&self.metadata, &old.metadata, &FieldPath::new("metadata"));
+        let sp = FieldPath::new("status");
+        validate_non_negative_resources(
+            self.status.allocated_resources.as_ref(),
+            &sp.child("allocatedResources"),
+            &mut errs,
+        );
+        validate_non_negative_resources(
+            self.status.capacity.as_ref(),
+            &sp.child("capacity"),
+            &mut errs,
+        );
+        errs
     }
 
     fn prepare_for_create(&mut self) {
@@ -1024,6 +1145,10 @@ api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
 
 api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
     printer_table!();
+
+    fn resource_quota(&self) -> Option<&rk_api_core::ResourceQuota> {
+        Some(self)
+    }
 
     fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
         Some(self)

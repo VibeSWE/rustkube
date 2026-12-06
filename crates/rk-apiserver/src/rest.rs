@@ -1155,12 +1155,20 @@ where
                     }
                 }
                 // A write admitted by the built-in chain may warn too
-                // (`PodSecurity` `warn`), so it also gets a warning sink.
+                // (`PodSecurity` `warn`), even when `enforce` denies, so it
+                // also gets a warning sink.
                 let writes = !matches!(req.method, Method::Get | Method::Head);
                 if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
                     let (r, warnings) =
                         Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
-                    with_warnings(r, warnings)
+                    match r {
+                        Ok(reply) => with_warnings(Ok(reply), warnings),
+                        Err(e) => {
+                            let mut resp = error_response(req.accept, &e);
+                            resp.warnings.extend(warnings);
+                            Ok(RestReply::Response(resp))
+                        }
+                    }
                 } else {
                     self.dispatch(&info, req).await
                 }

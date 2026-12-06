@@ -172,6 +172,55 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def prepare_run_dir(work_dir: str | None) -> tuple[Path, Path | None]:
+    """Create a private child directory for this run without symlink escape.
+
+    Returns `(run_dir, parent_root)`. When `--work-dir` is given, `run_dir` is a
+    freshly created private (`0700`) child inside the validated `--work-dir`, so
+    cleanup removes ONLY `run_dir` and never touches pre-existing files in
+    `--work-dir`.
+    """
+    if not work_dir:
+        run_dir = Path(tempfile.mkdtemp(prefix="rk-psa-quota-"))
+        expect(not run_dir.is_symlink() and run_dir.is_dir(), f"invalid temp dir: {run_dir}")
+        return run_dir, None
+
+    raw = Path(work_dir)
+    # Reject a symlink at `--work-dir` itself (even if dangling).
+    expect(not raw.is_symlink(), f"--work-dir must not be a symlink: {work_dir}")
+    # Also ensure no existing ancestor component we traverse differs via symlink
+    # only for non-system paths? No: validate the final target and ensure the
+    # created child lives strictly inside the resolved parent with no symlinks.
+    if raw.exists():
+        expect(raw.is_dir(), f"--work-dir is not a directory: {work_dir}")
+    raw.mkdir(parents=True, exist_ok=True)
+    expect(not raw.is_symlink() and raw.is_dir(), f"--work-dir must be a real directory: {work_dir}")
+    parent = raw.resolve(strict=True)
+    child = Path(tempfile.mkdtemp(prefix="run-", dir=str(parent)))
+    expect(not child.is_symlink() and child.is_dir(), f"invalid run child dir: {child}")
+    child_resolved = child.resolve(strict=True)
+    expect(
+        child_resolved.parent == parent and child_resolved != parent,
+        f"run dir escaped work-dir: {child_resolved} not directly under {parent}",
+    )
+    return child_resolved, parent
+
+
+def cleanup_run_dir(run_dir: Path, parent_root: Path | None = None) -> None:
+    """Remove only the private run directory created by `prepare_run_dir`."""
+    if not run_dir.exists() and not run_dir.is_symlink():
+        return
+    expect(not run_dir.is_symlink(), f"refusing to delete symlink run dir: {run_dir}")
+    resolved = run_dir.resolve(strict=True)
+    if parent_root is not None:
+        parent_resolved = parent_root.resolve(strict=True)
+        expect(
+            resolved.parent == parent_resolved and resolved != parent_resolved,
+            f"refusing to delete {resolved}: outside {parent_resolved}",
+        )
+    shutil.rmtree(resolved)
+
+
 def self_test() -> int:
     """Offline checks of the helpers and of `expect` under `-O`."""
     failed = False
@@ -212,6 +261,49 @@ def self_test() -> int:
     expect(short == RESTRICTED_SHORT, short)
     port = free_port()
     expect(0 < port < 65536, port)
+
+    # Verify `--work-dir` creates a private child directory, preserves
+    # pre-existing files on cleanup, and rejects symlink targets.
+    base = Path(tempfile.mkdtemp(prefix="rk-psa-quota-selftest-"))
+    try:
+        sentinel = base / "preexisting.txt"
+        sentinel.write_text("keep-me", encoding="utf-8")
+        subdir = base / "preexisting-sub"
+        subdir.mkdir()
+        subfile = subdir / "nested.txt"
+        subfile.write_text("nested-keep", encoding="utf-8")
+
+        run_dir, parent_root = prepare_run_dir(str(base))
+        expect(parent_root == base.resolve(strict=True), (parent_root, base))
+        expect(run_dir.parent == parent_root and run_dir != parent_root, (run_dir, parent_root))
+        expect(run_dir.is_dir() and not run_dir.is_symlink(), run_dir)
+        expect((run_dir.stat().st_mode & 0o777) == 0o700, oct(run_dir.stat().st_mode))
+        (run_dir / "ephemeral.log").write_text("temp", encoding="utf-8")
+
+        cleanup_run_dir(run_dir, parent_root)
+        expect(not run_dir.exists(), f"child run dir was not removed: {run_dir}")
+        expect(base.is_dir(), f"work-dir parent was deleted: {base}")
+        expect(sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "keep-me", "sentinel lost")
+        expect(subfile.is_file() and subfile.read_text(encoding="utf-8") == "nested-keep", "nested file lost")
+
+        # Symlink `--work-dir` must be rejected.
+        sym = base / "sym-work"
+        sym.symlink_to(subdir)
+        sym_rejected = False
+        try:
+            prepare_run_dir(str(sym))
+        except GateFailure:
+            sym_rejected = True
+        expect(sym_rejected, "symlink --work-dir must be rejected")
+
+        # Default (None) creates a fresh temp dir and cleans it up.
+        auto_dir, auto_parent = prepare_run_dir(None)
+        expect(auto_parent is None and auto_dir.is_dir(), (auto_dir, auto_parent))
+        cleanup_run_dir(auto_dir, auto_parent)
+        expect(not auto_dir.exists(), f"auto run dir was not removed: {auto_dir}")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
     log("self-test OK")
     return 0
 
@@ -532,8 +624,7 @@ def main() -> int:
     server_bin = Path(args.server_bin).resolve()
     expect(server_bin.is_file() and os.access(server_bin, os.X_OK), f"not executable: {server_bin}")
     kubectl = resolve_kubectl(args.kubectl)
-    work = Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="rk-psa-quota-"))
-    work.mkdir(parents=True, exist_ok=True)
+    work, work_parent = prepare_run_dir(args.work_dir)
     server = Server(server_bin, work, args.startup_timeout)
     k = Kubectl(kubectl, server, work)
     rc = 1
@@ -563,7 +654,7 @@ def main() -> int:
         if args.keep or rc != 0:
             log(f"work dir kept: {work}")
         else:
-            shutil.rmtree(work, ignore_errors=True)
+            cleanup_run_dir(work, work_parent)
     return rc
 
 

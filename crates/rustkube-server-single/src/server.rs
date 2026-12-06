@@ -491,6 +491,19 @@ impl SingleNodeServer {
         bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
 
+        // 6b. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
+        //     populated while `status.hard` is empty (e.g. after an upgrade or
+        //     restart) before accepting external HTTPS traffic. On-demand
+        //     reconciliation inside `ApiPipeline::quota_charge` also enforces
+        //     any quota that failed or arrived later.
+        if let Err(e) = Box::pin(pipeline.reconcile_uninitialized_quotas()).await {
+            let mut stderr = std::io::stderr().lock();
+            let _ignored = std::io::Write::write_fmt(
+                &mut stderr,
+                format_args!("warning: startup ResourceQuota reconciliation failed: {e}\n"),
+            );
+        }
+
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
         let server_url = format!("https://{}:{}", config.advertise_host(), actual_addr.port());
         let kubeconfig_path = config.kubeconfig_path();

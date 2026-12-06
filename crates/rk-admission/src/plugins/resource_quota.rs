@@ -54,23 +54,26 @@ fn zero() -> Quantity {
     Quantity::new(0, Format::DecimalSI)
 }
 
-fn add_to(list: &mut ResourceList, name: &str, q: &Quantity) {
+fn add_to(list: &mut ResourceList, name: &str, q: &Quantity) -> Result<(), String> {
     match list.get_mut(name) {
         Some(cur) => {
-            if let Some(sum) = cur.checked_add(q) {
-                *cur = sum;
-            }
+            let sum = cur
+                .checked_add(q)
+                .ok_or_else(|| format!("resource quantity overflow adding {name} ({cur} + {q})"))?;
+            *cur = sum;
         }
         None => {
             list.insert(name.to_owned(), q.clone());
         }
     }
+    Ok(())
 }
 
-fn add_list(into: &mut ResourceList, from: &ResourceList) {
+fn add_list(into: &mut ResourceList, from: &ResourceList) -> Result<(), String> {
     for (k, v) in from {
-        add_to(into, k, v);
+        add_to(into, k, v)?;
     }
+    Ok(())
 }
 
 /// Element-wise max of `into` and `from` (upstream `maxResourceList`).
@@ -166,27 +169,43 @@ fn container_limits(c: &Container) -> ResourceList {
 /// Upstream `AggregateContainerRequests` / `AggregateContainerLimits`:
 /// regular containers plus restartable (sidecar) init containers, maxed
 /// against each one-shot init container (plus the sidecars before it).
-fn aggregate(pod: &Pod, of: fn(&Container) -> ResourceList) -> ResourceList {
+fn aggregate(pod: &Pod, of: fn(&Container) -> ResourceList) -> Result<ResourceList, String> {
     let mut total = ResourceList::new();
     for c in pod.spec.containers.iter().flatten() {
-        add_list(&mut total, &of(c));
+        add_list(&mut total, &of(c))?;
     }
     let mut sidecars = ResourceList::new();
     let mut init = ResourceList::new();
     for c in &pod.spec.init_containers {
         let r = of(c);
         if c.restart_policy.as_deref() == Some("Always") {
-            add_list(&mut total, &r);
-            add_list(&mut sidecars, &r);
+            add_list(&mut total, &r)?;
+            add_list(&mut sidecars, &r)?;
             max_list(&mut init, &sidecars);
         } else {
             let mut tmp = r;
-            add_list(&mut tmp, &sidecars);
+            add_list(&mut tmp, &sidecars)?;
             max_list(&mut init, &tmp);
         }
     }
     max_list(&mut total, &init);
-    total
+    Ok(total)
+}
+
+fn is_supported_pod_level_resource(name: &str) -> bool {
+    name == "cpu" || name == "memory" || name.starts_with("hugepages-")
+}
+
+/// Upstream `component-helpers/resource.IsPodLevelResourcesSet`.
+fn is_pod_level_resources_set(pod: &Pod) -> bool {
+    let Some(r) = pod.spec.resources.as_deref() else {
+        return false;
+    };
+    r.requests
+        .iter()
+        .flatten()
+        .chain(r.limits.iter().flatten())
+        .any(|(k, _)| is_supported_pod_level_resource(k))
 }
 
 fn pod_level(pod: &Pod, requests: bool, list: &mut ResourceList) {
@@ -195,32 +214,45 @@ fn pod_level(pod: &Pod, requests: bool, list: &mut ResourceList) {
     };
     let src = if requests { &r.requests } else { &r.limits };
     for (k, v) in src.iter().flatten() {
-        if k == "cpu" || k == "memory" || k.starts_with("hugepages-") {
+        if is_supported_pod_level_resource(k) {
             list.insert(k.clone(), v.clone());
         }
     }
 }
 
 /// Upstream `PodRequests` (with Pod-level resources and overhead).
-#[must_use]
-pub fn pod_requests(pod: &Pod) -> ResourceList {
-    let mut r = aggregate(pod, container_requests);
+///
+/// # Errors
+/// Returns an error if summing quantities overflows [`Quantity`] precision.
+pub fn pod_requests(pod: &Pod) -> Result<ResourceList, String> {
+    let mut r = aggregate(pod, container_requests)?;
     pod_level(pod, true, &mut r);
     if let Some(o) = pod.spec.overhead.as_ref() {
-        add_list(&mut r, o);
+        add_list(&mut r, o)?;
     }
-    r
+    Ok(r)
 }
 
 /// Upstream `PodLimits` (with Pod-level resources and overhead).
-#[must_use]
-pub fn pod_limits(pod: &Pod) -> ResourceList {
-    let mut r = aggregate(pod, container_limits);
+///
+/// # Errors
+/// Returns an error if summing quantities overflows [`Quantity`] precision.
+pub fn pod_limits(pod: &Pod) -> Result<ResourceList, String> {
+    let mut r = aggregate(pod, container_limits)?;
     pod_level(pod, false, &mut r);
     if let Some(o) = pod.spec.overhead.as_ref() {
-        add_list(&mut r, o);
+        for (k, v) in o {
+            if let Some(cur) = r.get_mut(k) {
+                if !cur.is_zero() {
+                    let sum = cur.checked_add(v).ok_or_else(|| {
+                        format!("resource quantity overflow adding {k} ({cur} + {v})")
+                    })?;
+                    *cur = sum;
+                }
+            }
+        }
     }
-    r
+    Ok(r)
 }
 
 /// Upstream `QuotaV1Pod`: terminal Pods no longer consume compute quota.
@@ -259,17 +291,18 @@ fn pod_compute_usage(requests: &ResourceList, limits: &ResourceList) -> Resource
 }
 
 /// Upstream `PodUsageFunc`.
-#[must_use]
-pub fn pod_usage(pod: &Pod) -> ResourceList {
+///
+/// # Errors
+/// Returns an error if summing Pod quantities overflows [`Quantity`] precision.
+pub fn pod_usage(pod: &Pod) -> Result<ResourceList, String> {
     let mut out = ResourceList::new();
     out.insert("count/pods".to_owned(), one());
     if quota_v1_pod(pod) {
-        add_list(
-            &mut out,
-            &pod_compute_usage(&pod_requests(pod), &pod_limits(pod)),
-        );
+        let reqs = pod_requests(pod)?;
+        let lims = pod_limits(pod)?;
+        add_list(&mut out, &pod_compute_usage(&reqs, &lims))?;
     }
-    out
+    Ok(out)
 }
 
 fn n_quantity(n: usize) -> Quantity {
@@ -291,7 +324,10 @@ pub fn service_usage(svc: &Service) -> ResourceList {
         }
         "LoadBalancer" => {
             out.insert("services.loadbalancers".to_owned(), one());
-            if svc.spec.allocate_load_balancer_node_ports != Some(false) {
+            if svc.spec.allocate_load_balancer_node_ports == Some(false) {
+                let explicit = svc.spec.ports.iter().filter(|p| p.node_port != 0).count();
+                out.insert("services.nodeports".to_owned(), n_quantity(explicit));
+            } else {
                 out.insert("services.nodeports".to_owned(), ports);
             }
         }
@@ -350,30 +386,56 @@ pub fn pvc_usage(pvc: &PersistentVolumeClaim) -> ResourceList {
     out
 }
 
+fn check_non_negative_usage(list: &ResourceList) -> Result<(), String> {
+    let z = zero();
+    for (k, v) in list {
+        if *v < z {
+            return Err(format!("negative resource quantity for {k}: {v}"));
+        }
+    }
+    Ok(())
+}
+
 /// Evaluator `Usage` of `obj`, an object of `(group, resource)`.
-#[must_use]
-pub fn object_usage(group: &str, resource: &str, obj: &AdmissionObject) -> ResourceList {
-    if group.is_empty() {
+///
+/// # Errors
+/// Returns an error if computing usage overflows [`Quantity`] precision or
+/// encounters a negative resource quantity.
+pub fn object_usage(
+    group: &str,
+    resource: &str,
+    obj: &AdmissionObject,
+) -> Result<ResourceList, String> {
+    let out = if group.is_empty() {
         match resource {
             "pods" => {
                 if let Some(p) = obj.as_pod() {
-                    return pod_usage(p);
+                    pod_usage(p)?
+                } else {
+                    count_usage(group, resource)
                 }
             }
             "services" => {
                 if let Some(s) = obj.as_service() {
-                    return service_usage(s);
+                    service_usage(s)
+                } else {
+                    count_usage(group, resource)
                 }
             }
             "persistentvolumeclaims" => {
                 if let Some(p) = obj.as_pvc() {
-                    return pvc_usage(p);
+                    pvc_usage(p)
+                } else {
+                    count_usage(group, resource)
                 }
             }
-            _ => {}
+            _ => count_usage(group, resource),
         }
-    }
-    count_usage(group, resource)
+    } else {
+        count_usage(group, resource)
+    };
+    check_non_negative_usage(&out)?;
+    Ok(out)
 }
 
 /// Usage of one object that is only counted.
@@ -387,20 +449,52 @@ pub fn count_usage(group: &str, resource: &str) -> ResourceList {
     out
 }
 
+fn req_has_nonzero_compute(r: &rk_api_core::ResourceRequirements) -> bool {
+    ["cpu", "memory"].iter().any(|k| {
+        r.requests
+            .as_ref()
+            .and_then(|m| m.get(*k))
+            .is_some_and(|q| !q.is_zero())
+            || r.limits
+                .as_ref()
+                .and_then(|m| m.get(*k))
+                .is_some_and(|q| !q.is_zero())
+    })
+}
+
 fn pod_is_best_effort(pod: &Pod) -> bool {
-    let has = |c: &Container| {
-        let r = &c.resources;
-        ["cpu", "memory"].iter().any(|k| {
-            r.requests.as_ref().is_some_and(|m| m.contains_key(*k))
-                || r.limits.as_ref().is_some_and(|m| m.contains_key(*k))
-        })
-    };
+    if is_pod_level_resources_set(pod) {
+        return pod
+            .spec
+            .resources
+            .as_deref()
+            .is_none_or(|r| !req_has_nonzero_compute(r));
+    }
     !pod.spec
         .containers
         .iter()
         .flatten()
         .chain(&pod.spec.init_containers)
-        .any(has)
+        .any(|c| req_has_nonzero_compute(&c.resources))
+}
+
+fn pod_is_terminating(pod: &Pod) -> bool {
+    pod.spec.active_deadline_seconds.is_some_and(|s| s >= 0)
+}
+
+/// Whether `a` and `b` match the exact same set of quota scopes.
+#[must_use]
+pub fn same_quota_scopes(a: &AdmissionObject, b: &AdmissionObject) -> bool {
+    match (a.as_pod(), b.as_pod()) {
+        (Some(pa), Some(pb)) => {
+            pod_is_terminating(pa) == pod_is_terminating(pb)
+                && pod_is_best_effort(pa) == pod_is_best_effort(pb)
+                && pod_has_cross_namespace_affinity(pa) == pod_has_cross_namespace_affinity(pb)
+                && pa.spec.priority_class_name == pb.spec.priority_class_name
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn pod_has_cross_namespace_affinity(pod: &Pod) -> bool {
@@ -431,8 +525,8 @@ fn pod_has_cross_namespace_affinity(pod: &Pod) -> bool {
 
 fn pod_matches_scope(pod: &Pod, scope: &str, op: &str, values: &[String]) -> bool {
     match scope {
-        "Terminating" => pod.spec.active_deadline_seconds.is_some_and(|s| s >= 0),
-        "NotTerminating" => pod.spec.active_deadline_seconds.is_none(),
+        "Terminating" => pod_is_terminating(pod),
+        "NotTerminating" => !pod_is_terminating(pod),
         "BestEffort" => pod_is_best_effort(pod),
         "NotBestEffort" => !pod_is_best_effort(pod),
         "CrossNamespacePodAffinity" => pod_has_cross_namespace_affinity(pod),
@@ -495,6 +589,11 @@ const VALIDATION_SET: &[&str] = &[
 
 /// Upstream `podEvaluator.Constraints`.
 fn pod_constraints(pod: &Pod, hard: &ResourceList) -> Result<(), String> {
+    // Upstream `pkg/quota/v1/evaluator/core/pods.go`: when Pod-level resources
+    // are set, per-container requests/limits are not mandatory.
+    if is_pod_level_resources_set(pod) {
+        return Ok(());
+    }
     let required: BTreeSet<&str> = VALIDATION_SET
         .iter()
         .copied()
@@ -572,110 +671,146 @@ pub struct QuotaWrite<'a> {
 ///
 /// # Errors
 /// `403 Forbidden` when an increase exceeds a quota or a Pod misses a
-/// required cpu / memory request or limit.
+/// required cpu / memory request or limit, or `400 BadRequest` when resource
+/// quantities are negative or overflow [`Quantity`] precision.
 pub fn charge(
     quotas: &[ResourceQuota],
     w: &QuotaWrite<'_>,
 ) -> Result<Vec<(usize, ResourceList)>, AdmissionError> {
-    let gr = GroupResource::new(w.group, w.resource);
-    let forbidden = |msg: &str| AdmissionError::forbidden(PLUGIN_NAME, gr, w.name, msg);
-    let new_usage = w.new.map(|o| object_usage(w.group, w.resource, o));
-    let old_usage = w.old.map(|o| object_usage(w.group, w.resource, o));
+    let new_usage = w
+        .new
+        .map(|o| object_usage(w.group, w.resource, o))
+        .transpose()
+        .map_err(|e| AdmissionError::bad_request(PLUGIN_NAME, &e))?;
+    let old_usage = w
+        .old
+        .map(|o| object_usage(w.group, w.resource, o))
+        .transpose()
+        .map_err(|e| AdmissionError::bad_request(PLUGIN_NAME, &e))?;
     let mut out = Vec::new();
     for (i, q) in quotas.iter().enumerate() {
-        let Some(hard) = q.status.hard.as_ref().filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let keys: BTreeSet<&str> = hard.keys().map(String::as_str).collect();
-        let new_masked = match (w.new, &new_usage) {
-            (Some(o), Some(u)) if quota_matches(q, o) => mask(u, &keys),
-            _ => ResourceList::new(),
-        };
-        let old_masked = match (w.old, &old_usage) {
-            (Some(o), Some(u)) if quota_matches(q, o) => mask(u, &keys),
-            _ => ResourceList::new(),
-        };
-        if w.enforce && w.old.is_none() {
-            if let Some(pod) = w
-                .new
-                .filter(|o| quota_matches(q, o))
-                .and_then(AdmissionObject::as_pod)
-            {
-                pod_constraints(pod, hard)
-                    .map_err(|e| forbidden(&format!("failed quota: {}: {e}", q.metadata.name)))?;
-            }
+        if let Some(new_used) = charge_one(q, w, new_usage.as_ref(), old_usage.as_ref())? {
+            out.push((i, new_used));
         }
-        let used = q.status.used.clone().unwrap_or_default();
-        let mut new_used = used.clone();
-        let mut requested = ResourceList::new();
-        let mut changed = false;
-        for k in &keys {
-            let n = new_masked.get(*k).cloned().unwrap_or_else(zero);
-            let o = old_masked.get(*k).cloned().unwrap_or_else(zero);
-            if n == o {
-                continue;
-            }
-            let delta = n.checked_sub(&o).unwrap_or_else(zero);
-            let cur = used.get(*k).cloned().unwrap_or_else(zero);
-            let mut next = cur.checked_add(&delta).unwrap_or(cur);
-            if next < zero() {
-                next = zero();
-            }
-            if delta > zero() {
-                requested.insert((*k).to_owned(), delta);
-            }
-            new_used.insert((*k).to_owned(), next);
-            changed = true;
-        }
-        if !changed {
-            continue;
-        }
-        if w.enforce {
-            let exceeded: BTreeSet<&str> = requested
-                .keys()
-                .filter(|k| {
-                    let h = hard.get(k.as_str());
-                    let n = new_used.get(k.as_str());
-                    matches!((h, n), (Some(h), Some(n)) if n > h)
-                })
-                .map(String::as_str)
-                .collect();
-            if !exceeded.is_empty() {
-                return Err(forbidden(&format!(
-                    "exceeded quota: {}, requested: {}, used: {}, limited: {}",
-                    q.metadata.name,
-                    pretty_print(&mask(&requested, &exceeded)),
-                    pretty_print(&mask(&used, &exceeded)),
-                    pretty_print(&mask(hard, &exceeded)),
-                )));
-            }
-        }
-        out.push((i, new_used));
     }
     Ok(out)
+}
+
+fn charge_one(
+    q: &ResourceQuota,
+    w: &QuotaWrite<'_>,
+    new_usage: Option<&ResourceList>,
+    old_usage: Option<&ResourceList>,
+) -> Result<Option<ResourceList>, AdmissionError> {
+    let Some(hard) = q.status.hard.as_ref().filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let gr = GroupResource::new(w.group, w.resource);
+    let forbidden = |msg: &str| AdmissionError::forbidden(PLUGIN_NAME, gr, w.name, msg);
+    let keys: BTreeSet<&str> = hard.keys().map(String::as_str).collect();
+    let new_matches = w.new.is_some_and(|o| quota_matches(q, o));
+    let old_matches = w.old.is_some_and(|o| quota_matches(q, o));
+    let new_masked = match (new_usage, new_matches) {
+        (Some(u), true) => mask(u, &keys),
+        _ => ResourceList::new(),
+    };
+    let old_masked = match (old_usage, old_matches) {
+        (Some(u), true) => mask(u, &keys),
+        _ => ResourceList::new(),
+    };
+    if w.enforce && new_matches && (w.old.is_none() || !old_matches) {
+        if let Some(pod) = w.new.and_then(AdmissionObject::as_pod) {
+            pod_constraints(pod, hard)
+                .map_err(|e| forbidden(&format!("failed quota: {}: {e}", q.metadata.name)))?;
+        }
+    }
+    let used = q.status.used.clone().unwrap_or_default();
+    let mut new_used = used.clone();
+    let mut requested = ResourceList::new();
+    let mut changed = false;
+    for k in &keys {
+        let n = new_masked.get(*k).cloned().unwrap_or_else(zero);
+        let o = old_masked.get(*k).cloned().unwrap_or_else(zero);
+        if n == o {
+            continue;
+        }
+        let delta = n.checked_sub(&o).ok_or_else(|| {
+            AdmissionError::bad_request(
+                PLUGIN_NAME,
+                &format!("resource quantity overflow computing delta for {k} ({n} - {o})"),
+            )
+        })?;
+        let cur = used.get(*k).cloned().unwrap_or_else(zero);
+        let mut next = cur.checked_add(&delta).ok_or_else(|| {
+            AdmissionError::bad_request(
+                PLUGIN_NAME,
+                &format!(
+                    "resource quantity overflow updating quota {} for {k} ({cur} + {delta})",
+                    q.metadata.name
+                ),
+            )
+        })?;
+        if next < zero() {
+            next = zero();
+        }
+        if delta > zero() {
+            requested.insert((*k).to_owned(), delta);
+        }
+        new_used.insert((*k).to_owned(), next);
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if w.enforce {
+        let exceeded: BTreeSet<&str> = requested
+            .keys()
+            .filter(|k| {
+                let h = hard.get(k.as_str());
+                let n = new_used.get(k.as_str());
+                matches!((h, n), (Some(h), Some(n)) if n > h)
+            })
+            .map(String::as_str)
+            .collect();
+        if !exceeded.is_empty() {
+            return Err(forbidden(&format!(
+                "exceeded quota: {}, requested: {}, used: {}, limited: {}",
+                q.metadata.name,
+                pretty_print(&mask(&requested, &exceeded)),
+                pretty_print(&mask(&used, &exceeded)),
+                pretty_print(&mask(hard, &exceeded)),
+            )));
+        }
+    }
+    Ok(Some(new_used))
 }
 
 /// Adds the usage of `obj` (an object of `(group, resource)`) to `used`
 /// when `quota` covers it, masked to the quota's `hard` keys (a full
 /// recount of `status.used`).
+///
+/// # Errors
+/// Returns an error if computing or summing quantities overflows [`Quantity`]
+/// precision or encounters a negative resource quantity.
 pub fn accumulate(
     quota: &ResourceQuota,
     group: &str,
     resource: &str,
     obj: &AdmissionObject,
     used: &mut ResourceList,
-) {
+) -> Result<(), String> {
     let Some(hard) = quota.spec.hard.as_ref() else {
-        return;
+        return Ok(());
     };
     if !quota_matches(quota, obj) {
-        return;
+        return Ok(());
     }
-    for (k, v) in object_usage(group, resource, obj) {
+    for (k, v) in object_usage(group, resource, obj)? {
         if hard.contains_key(&k) {
-            add_to(used, &k, &v);
+            add_to(used, &k, &v)?;
         }
     }
+    Ok(())
 }
 
 /// A zero `status.used` for every `spec.hard` key.

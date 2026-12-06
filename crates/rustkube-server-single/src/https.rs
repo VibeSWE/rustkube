@@ -1027,7 +1027,7 @@ where
         scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
     let duration = started.elapsed();
 
-    let completion = match captured {
+    let completion = match captured.authz {
         Some(c) => {
             let reason = if !c.reason.is_empty() {
                 c.reason
@@ -1049,6 +1049,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason,
+                annotations: captured.annotations,
             }
         }
         None => {
@@ -1071,6 +1072,7 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason: outcome.reason,
+                annotations: captured.annotations,
             }
         }
     };

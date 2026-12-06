@@ -335,16 +335,32 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let attrs = Self::attributes(gvr, a, w);
-        if let Some(chain) = self.cfg.admission {
+        if let Some(chain) = &self.cfg.admission {
             let snap = self.snapshot(a.ns, obj).await?;
-            chain
-                .admit_mutate(&attrs, obj, old, &snap)
-                .map_err(|e| rejected(&e))?;
+            match chain.admit_mutate(&attrs, obj, old, &snap) {
+                Ok(out) => self.admission_outcome(out),
+                Err(e) => {
+                    self.record_error_outcome(&e);
+                    return Err(rejected(&e));
+                }
+            }
         }
         for p in &self.admission_plugins {
             p.admit(&attrs, obj, old).map_err(|e| rejected(&e))?;
         }
         Ok(())
+    }
+
+    /// Records warnings and audit annotations carried by a rejecting
+    /// [`AdmissionError`] (e.g. `PodSecurity` `enforce-policy` and
+    /// `audit-violations` on a `403` denial).
+    fn record_error_outcome(&self, e: &AdmissionError) {
+        if !e.warnings().is_empty() || !e.audit_annotations().is_empty() {
+            self.admission_outcome(AdmissionOutcome {
+                warnings: e.warnings().to_vec(),
+                audit_annotations: e.audit_annotations().to_vec(),
+            });
+        }
     }
 
     /// Validating admission over an erased object of resource `def`.
@@ -374,12 +390,15 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let attrs = Self::attributes(gvr, a, w);
-        if let Some(chain) = self.cfg.admission {
+        if let Some(chain) = &self.cfg.admission {
             let snap = self.snapshot(a.ns, obj).await?;
-            let out = chain
-                .admit_validate(&attrs, obj, old, &snap)
-                .map_err(|e| rejected(&e))?;
-            self.admission_outcome(out);
+            match chain.admit_validate(&attrs, obj, old, &snap) {
+                Ok(out) => self.admission_outcome(out),
+                Err(e) => {
+                    self.record_error_outcome(&e);
+                    return Err(rejected(&e));
+                }
+            }
         }
         for p in &self.admission_plugins {
             p.validate(&attrs, obj, old).map_err(|e| rejected(&e))?;
@@ -566,20 +585,28 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_namespace(ns)
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
-        if let Some(chain) = self.cfg.admission {
+        if let Some(chain) = &self.cfg.admission {
             let snap = self.snapshot(ns, &obj).await?;
-            chain
-                .admit_mutate(&attrs, &mut obj, None, &snap)
-                .map_err(|e| rejected(&e))?;
+            match chain.admit_mutate(&attrs, &mut obj, None, &snap) {
+                Ok(out) => self.admission_outcome(out),
+                Err(e) => {
+                    self.record_error_outcome(&e);
+                    return Err(rejected(&e));
+                }
+            }
         }
         for p in &self.admission_plugins {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
-        if let Some(chain) = self.cfg.admission {
+        if let Some(chain) = &self.cfg.admission {
             let snap = self.snapshot(ns, &obj).await?;
-            chain
-                .admit_validate(&attrs, &obj, None, &snap)
-                .map_err(|e| rejected(&e))?;
+            match chain.admit_validate(&attrs, &obj, None, &snap) {
+                Ok(out) => self.admission_outcome(out),
+                Err(e) => {
+                    self.record_error_outcome(&e);
+                    return Err(rejected(&e));
+                }
+            }
         }
         for p in &self.admission_plugins {
             p.validate(&attrs, &obj, None).map_err(|e| rejected(&e))?;

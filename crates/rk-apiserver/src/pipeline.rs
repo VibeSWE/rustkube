@@ -88,7 +88,7 @@ impl Clock for SystemClock {
 }
 
 /// Pipeline behaviour switches.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PipelineConfig {
     /// Skip byte-identical updates (upstream etcd3 `GuaranteedUpdate`
     /// behaviour). The reference `K8sModelOracle` always commits, so the
@@ -1080,20 +1080,28 @@ impl<S: KvStore> ApiPipeline<S> {
         let (mut renames, mut reallocs) = (0, 0);
         loop {
             // `ResourceQuota` (upstream's last admission step): a new quota
-            // is recounted, and the write is charged in its own batch.
+            // commits uninitialized while bumping the namespace's quota
+            // generation key (fencing any concurrent writer that saw an
+            // earlier quota set), then immediately recounts and initializes
+            // `status.hard`/`status.used` before returning.
             let name = obj.meta().name.clone();
             let key = K::DEF.key(a.ns, &name);
-            if self.quota_enabled() {
+            let stage = if self.quota_enabled() {
                 if let Some(q) = obj.resource_quota_mut() {
-                    Box::pin(self.quota_recount(a.ns, &key, q)).await?;
+                    Box::pin(self.stage_quota_write(a.ns, &key, q, None, w.dry_run)).await?
+                } else {
+                    crate::quota::QuotaStage::default()
                 }
-            }
+            } else {
+                crate::quota::QuotaStage::default()
+            };
             let req = ChargeReq {
                 ns: a.ns,
                 name: &name,
                 key: &key,
                 enforce: true,
                 dry_run: w.dry_run,
+                bump_gen: stage.bump_gen,
             };
             let charge = Box::pin(self.quota_charge::<K>(&req, Some(&obj), None)).await?;
             let base = plan.ops.len();
@@ -1102,7 +1110,18 @@ impl<S: KvStore> ApiPipeline<S> {
             plan.ops.truncate(base);
             drop(charge);
             match res {
-                Ok(Some(out)) => return Ok(out),
+                Ok(Some(mut out)) => {
+                    if stage.needs_reconcile {
+                        if let Some(reconciled) =
+                            Box::pin(self.reconcile_quota_by_key(a.ns, &key)).await?
+                        {
+                            if let Some(q) = out.resource_quota_mut() {
+                                *q = reconciled;
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
                 Ok(None) => {
                     reallocs += 1;
                     if reallocs >= ALLOC_ATTEMPTS {
@@ -1279,6 +1298,29 @@ impl<S: KvStore> ApiPipeline<S> {
         Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await
     }
 
+    async fn stage_update_quota<K: ApiKind>(
+        &self,
+        ns: &str,
+        entry_key: &str,
+        new: &mut K,
+        old: &K,
+        dry_run: bool,
+    ) -> ApiResult<crate::quota::QuotaStage> {
+        if self.quota_enabled() {
+            if let Some(q) = new.resource_quota_mut() {
+                return Box::pin(self.stage_quota_write(
+                    ns,
+                    entry_key,
+                    q,
+                    old.resource_quota(),
+                    dry_run,
+                ))
+                .await;
+            }
+        }
+        Ok(crate::quota::QuotaStage::default())
+    }
+
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
     /// allocation lock `alloc`, if any).
     #[allow(clippy::too_many_arguments)]
@@ -1370,20 +1412,24 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
-            // `ResourceQuota`: a quota's `spec` update recounts it; a
-            // usage change is charged (released) in the update's batch.
-            if mode == UpdateMode::Main && self.quota_enabled() {
-                if let Some(q) = new.resource_quota_mut() {
-                    Box::pin(self.quota_recount(ns, &entry_key, q)).await?;
-                }
-            }
+            // `ResourceQuota`: a quota's `spec` update stages a recount and
+            // bumps the namespace's quota generation key; any usage or scope
+            // change is charged (or released) in the update's batch, enforcing
+            // positive deltas on both main and `/status` transitions.
             let removing = should_delete_during_update(&new, &old);
+            let stage = if mode == UpdateMode::Main && !removing {
+                self.stage_update_quota(ns, &entry_key, &mut new, &old, w.dry_run)
+                    .await?
+            } else {
+                crate::quota::QuotaStage::default()
+            };
             let req = ChargeReq {
                 ns,
                 name,
                 key: &entry_key,
-                enforce: mode == UpdateMode::Main && !removing,
+                enforce: !removing,
                 dry_run: w.dry_run,
+                bump_gen: stage.bump_gen,
             };
             let charge =
                 Box::pin(self.quota_charge::<K>(&req, (!removing).then_some(&new), Some(&old)))
@@ -1394,7 +1440,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await;
             drop(charge);
             match committed? {
-                Commit::Done(out) => return Ok((out, false)),
+                Commit::Done(mut out) => {
+                    if stage.needs_reconcile {
+                        if let Some(reconciled) =
+                            Box::pin(self.reconcile_quota_by_key(ns, &entry_key)).await?
+                        {
+                            if let Some(q) = out.resource_quota_mut() {
+                                *q = reconciled;
+                            }
+                        }
+                    }
+                    return Ok((out, false));
+                }
                 Commit::Changed if want.is_some() => {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
@@ -1572,7 +1629,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let noop = !migrating
             && self.cfg.elide_noop_updates
             && value == entry.value
-            && plan.ops.is_empty();
+            && plan.ops.iter().all(|o| o.op.is_check());
         if w.dry_run || noop {
             let mut out = if w.dry_run { new.clone() } else { old.clone() };
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
@@ -1871,6 +1928,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 key,
                 enforce: false,
                 dry_run: false,
+                bump_gen: false,
             };
             let charge = Box::pin(self.quota_charge::<K>(&req, None, Some(&obj))).await?;
             plan.ops.extend(charge.ops.iter().cloned());

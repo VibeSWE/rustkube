@@ -44,6 +44,8 @@ struct AdmissionErrorInner {
     plugin: &'static str,
     kind: AdmissionErrorKind,
     status: Status,
+    warnings: Vec<String>,
+    audit_annotations: Vec<(String, String)>,
 }
 
 /// Compact admission rejection error (`<= 24 B`, single boxed pointer on the stack).
@@ -64,6 +66,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::BadRequest,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -82,6 +86,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::Forbidden,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -104,6 +110,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::Forbidden,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -117,6 +125,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::NotFound,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -136,6 +146,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::Invalid,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -149,6 +161,8 @@ impl AdmissionError {
             plugin,
             kind: AdmissionErrorKind::Internal,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
     }
 
@@ -177,7 +191,45 @@ impl AdmissionError {
             plugin,
             kind,
             status,
+            warnings: Vec::new(),
+            audit_annotations: Vec::new(),
         }))
+    }
+
+    /// Attaches non-fatal admission `Warning` headers produced before/during
+    /// this denial (e.g. `PodSecurity` `warn` evaluated alongside an `enforce`
+    /// denial).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.0.warnings.extend(warnings);
+        self
+    }
+
+    /// Attaches admission audit annotations produced before/during this denial
+    /// (e.g. `pod-security.kubernetes.io/enforce-policy` and
+    /// `pod-security.kubernetes.io/audit-violations`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn with_audit_annotations(mut self, annotations: Vec<(String, String)>) -> Self {
+        self.0.audit_annotations.extend(annotations);
+        self
+    }
+
+    /// Admission `Warning` headers accumulated before/during this rejection.
+    #[inline]
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.0.warnings
+    }
+
+    /// Admission audit annotations accumulated before/during this rejection.
+    #[inline]
+    #[must_use]
+    pub fn audit_annotations(&self) -> &[(String, String)] {
+        &self.0.audit_annotations
     }
 
     /// Name of the admission plugin that rejected the request.

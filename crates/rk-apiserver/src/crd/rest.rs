@@ -50,6 +50,7 @@ use super::object::{
 use super::terminating_error;
 use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
+use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
@@ -57,6 +58,7 @@ use crate::pipeline::{
     ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
     encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
 };
+use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
@@ -87,8 +89,20 @@ enum Fence {
     Create,
     /// Any other client write: reload the CRD and re-encode.
     Write,
-    /// The cleanup controller: never reload, report the race (`Ok(None)`).
+    /// The cleanup controller: never reload, report the race (`ObjectConflict`).
     Strict,
+}
+
+/// Result of a fenced custom resource write ([`ApiPipeline::cr_put`]).
+enum PutOutcome {
+    /// Committed at `Put::rev`.
+    Committed(Put),
+    /// The custom resource's own precondition (`expect`) failed (or the CRD
+    /// raced under `Fence::Strict`).
+    ObjectConflict,
+    /// The object and CRD are both unchanged, but a side op (e.g. a
+    /// `ResourceQuota` or namespace quota generation key) raced.
+    SideConflict,
 }
 
 /// What one cleanup pass ([`ApiPipeline::delete_all_custom_resources`])
@@ -831,10 +845,11 @@ where
     }
 
     /// The fenced write of a custom resource: ONE atomic batch puts the
-    /// object (or, with `enc == None`, deletes it) under `expect` **and**
-    /// compares the CRD's storage key against exactly the `mod_revision`
-    /// the request resolved it at ([`CompiledCrd::mod_rev`]). `Ok(None)` is
-    /// a compare-and-swap conflict on the object itself.
+    /// object (or, with `enc == None`, deletes it) under `expect`, compares
+    /// the CRD's storage key against exactly the `mod_revision` the request
+    /// resolved it at ([`CompiledCrd::mod_rev`]), and applies any `side` ops
+    /// (such as `ResourceQuota` usage updates and the namespace generation
+    /// fence).
     ///
     /// When the CRD key moved on (deletion marking, a storage-version
     /// switch, a delete + recreate, any spec / status write) nothing was
@@ -858,8 +873,9 @@ where
         expect: ExpectRev,
         enc: Option<Encode<'_>>,
         old: Option<&[u8]>,
+        side: &[BatchOp],
         mode: Fence,
-    ) -> ApiResult<Option<Put>> {
+    ) -> ApiResult<PutOutcome> {
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
         let mut redone: Option<Redone> = None;
@@ -869,21 +885,21 @@ where
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
-            let ops = vec![
-                BatchOp {
-                    key: Bytes::copy_from_slice(key.as_bytes()),
-                    op,
-                    expect,
-                },
-                BatchOp::check(
-                    Bytes::copy_from_slice(crd.key.as_bytes()),
-                    ExpectRev::Exact(Revision(crd.mod_rev)),
-                ),
-            ];
+            let mut ops = Vec::with_capacity(2 + side.len());
+            ops.push(BatchOp {
+                key: Bytes::copy_from_slice(key.as_bytes()),
+                op,
+                expect,
+            });
+            ops.push(BatchOp::check(
+                Bytes::copy_from_slice(crd.key.as_bytes()),
+                ExpectRev::Exact(Revision(crd.mod_rev)),
+            ));
+            ops.extend_from_slice(side);
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             match self.store.batch_txn(req).await {
                 Ok(resp) => {
-                    return Ok(Some(Put {
+                    return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),
                     }));
@@ -892,7 +908,7 @@ where
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
             }
             if mode == Fence::Strict {
-                return Ok(None);
+                return Ok(PutOutcome::ObjectConflict);
             }
             let (live, _) = self
                 .store
@@ -900,7 +916,23 @@ where
                 .await
                 .map_err(|e| ApiError::store(r.gr(), name, &e))?;
             if live.is_some_and(|e| e.mod_rev == Revision(crd.mod_rev)) {
-                return Ok(None);
+                if !side.is_empty() {
+                    let (cur, _) = self
+                        .store
+                        .get(key.as_bytes(), None)
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), name, &e))?;
+                    let cur_rev = cur.map(|e| e.mod_rev);
+                    let unchanged = match expect {
+                        ExpectRev::Any => true,
+                        ExpectRev::Absent => cur_rev.is_none(),
+                        ExpectRev::Exact(rev) => cur_rev == Some(rev),
+                    };
+                    if unchanged {
+                        return Ok(PutOutcome::SideConflict);
+                    }
+                }
+                return Ok(PutOutcome::ObjectConflict);
             }
             crd = self.reload_crd(r, &crd, name, mode).await?;
             // The live CRD must still serve the request version, and the
@@ -1533,15 +1565,43 @@ where
         }
         validate(&r.crd, &r.ver, &obj, &meta, None)?;
         self.cr_admit_validate(r, &a, &obj, &meta, None, w).await?;
-        for _ in 0..8 {
+        Box::pin(self.cr_store_create(r, obj, meta, generated, w.dry_run)).await
+    }
+
+    /// Commits a validated custom-resource create with `ResourceQuota` count
+    /// charging and bounded retries on `generateName` or quota races.
+    async fn cr_store_create(
+        &self,
+        r: &CrRef,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        generated: bool,
+        dry_run: bool,
+    ) -> ApiResult<Value> {
+        let (mut renames, mut quota_races) = (0usize, 0usize);
+        loop {
             let key = r.key(&meta.namespace, &meta.name);
-            if w.dry_run {
+            let charge = if r.crd.namespaced {
+                let req = ChargeReq {
+                    ns: &meta.namespace,
+                    name: &meta.name,
+                    key: &key,
+                    enforce: true,
+                    dry_run,
+                    bump_gen: false,
+                };
+                Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, true)).await?
+            } else {
+                QuotaCharge::none()
+            };
+            if dry_run {
+                drop(charge);
                 if self.cr_entry(r, &key, &meta.name).await?.is_some() {
                     return Err(ApiError::already_exists(r.gr(), &meta.name));
                 }
                 return Ok(obj);
             }
-            match self
+            let res = self
                 .cr_put(
                     r,
                     &meta.name,
@@ -1549,25 +1609,35 @@ where
                     ExpectRev::Absent,
                     Some(Encode::Full(&obj)),
                     None,
+                    &charge.ops,
                     Fence::Create,
                 )
-                .await?
-            {
-                Some(put) => {
+                .await?;
+            drop(charge);
+            match res {
+                PutOutcome::Committed(put) => {
                     if let Some(o) = put.obj {
                         obj = o;
                     }
                     set_rv(&mut obj, &rv_string(put.rev));
                     return Ok(obj);
                 }
-                None if generated => {
+                PutOutcome::SideConflict => {
+                    quota_races += 1;
+                    if quota_races >= ALLOC_ATTEMPTS {
+                        return Err(alloc_exhausted());
+                    }
+                }
+                PutOutcome::ObjectConflict if generated && renames + 1 < 8 => {
+                    renames += 1;
                     meta.name = self.generate_name(&meta.generate_name);
                     set_meta(&mut obj, &meta)?;
                 }
-                None => return Err(ApiError::already_exists(r.gr(), &meta.name)),
+                PutOutcome::ObjectConflict => {
+                    return Err(ApiError::already_exists(r.gr(), &meta.name));
+                }
             }
         }
-        Err(ApiError::already_exists(r.gr(), &meta.name))
     }
 
     // -----------------------------------------------------------------------
@@ -1721,13 +1791,46 @@ where
             && ometa.deletion_timestamp.is_some()
             && ometa.deletion_grace_period_seconds.is_none_or(|g| g == 0);
         if delete_now {
-            if !w.dry_run
-                && self
-                    .cr_put(r, name, &key, expect, None, None, Fence::Write)
-                    .await?
-                    .is_none()
-            {
-                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            if !w.dry_run {
+                let mut deleted = false;
+                for _ in 0..ALLOC_ATTEMPTS {
+                    let charge = if r.crd.namespaced {
+                        let req = ChargeReq {
+                            ns,
+                            name,
+                            key: &key,
+                            enforce: false,
+                            dry_run: false,
+                            bump_gen: false,
+                        };
+                        Box::pin(self.quota_charge_cr(
+                            &req,
+                            &r.crd.group,
+                            &r.crd.spec_plural,
+                            false,
+                        ))
+                        .await?
+                    } else {
+                        QuotaCharge::none()
+                    };
+                    let res = self
+                        .cr_put(r, name, &key, expect, None, None, &charge.ops, Fence::Write)
+                        .await?;
+                    drop(charge);
+                    match res {
+                        PutOutcome::Committed(_) => {
+                            deleted = true;
+                            break;
+                        }
+                        PutOutcome::SideConflict => {}
+                        PutOutcome::ObjectConflict => {
+                            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+                        }
+                    }
+                }
+                if !deleted {
+                    return Err(alloc_exhausted());
+                }
             }
             set_rv(&mut obj, &rv_string(entry.mod_rev));
             return Ok(obj);
@@ -1752,7 +1855,7 @@ where
         if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
             return Ok(old);
         }
-        let Some(put) = self
+        let PutOutcome::Committed(put) = self
             .cr_put(
                 r,
                 name,
@@ -1760,6 +1863,7 @@ where
                 expect,
                 Some(enc),
                 Some(&entry.value),
+                &[],
                 Fence::Write,
             )
             .await?
@@ -2147,18 +2251,33 @@ where
                             expect,
                             Some(enc),
                             Some(&entry.value),
+                            &[],
                             Fence::Write,
                         )
                         .await?
                     {
-                        Some(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                        None => continue,
+                        PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                        PutOutcome::ObjectConflict | PutOutcome::SideConflict => continue,
                     }
                 }
                 return Ok((obj, false));
             }
-            if !dry_run
-                && self
+            if !dry_run {
+                let charge = if r.crd.namespaced {
+                    let req = ChargeReq {
+                        ns,
+                        name,
+                        key: &key,
+                        enforce: false,
+                        dry_run: false,
+                        bump_gen: false,
+                    };
+                    Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, false))
+                        .await?
+                } else {
+                    QuotaCharge::none()
+                };
+                let res = self
                     .cr_put(
                         r,
                         name,
@@ -2166,12 +2285,14 @@ where
                         ExpectRev::Exact(entry.mod_rev),
                         None,
                         None,
+                        &charge.ops,
                         Fence::Write,
                     )
-                    .await?
-                    .is_none()
-            {
-                continue;
+                    .await?;
+                drop(charge);
+                if !matches!(res, PutOutcome::Committed(_)) {
+                    continue;
+                }
             }
             return Ok((obj, true));
         }
@@ -2293,8 +2414,34 @@ where
             let expect = ExpectRev::Exact(e.mod_rev);
             apply_gc_finalizers(&mut m, &opts);
             let committed = if m.finalizers.is_empty() {
-                self.cr_put(&r, &m.name, key, expect, None, None, Fence::Strict)
-                    .await?
+                let charge = if r.crd.namespaced {
+                    let req = ChargeReq {
+                        ns: &m.namespace,
+                        name: &m.name,
+                        key,
+                        enforce: false,
+                        dry_run: false,
+                        bump_gen: false,
+                    };
+                    Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, false))
+                        .await?
+                } else {
+                    QuotaCharge::none()
+                };
+                let res = self
+                    .cr_put(
+                        &r,
+                        &m.name,
+                        key,
+                        expect,
+                        None,
+                        None,
+                        &charge.ops,
+                        Fence::Strict,
+                    )
+                    .await?;
+                drop(charge);
+                res
             } else {
                 mark_as_deleting(&mut m, self.now());
                 set_meta(&mut obj, &m)?;
@@ -2304,10 +2451,19 @@ where
                     obj: &obj,
                     part: Splice::Metadata,
                 };
-                self.cr_put(&r, &m.name, key, expect, Some(enc), None, Fence::Strict)
-                    .await?
+                self.cr_put(
+                    &r,
+                    &m.name,
+                    key,
+                    expect,
+                    Some(enc),
+                    None,
+                    &[],
+                    Fence::Strict,
+                )
+                .await?
             };
-            if committed.is_none() {
+            if !matches!(committed, PutOutcome::Committed(_)) {
                 out.raced = true;
                 return Ok(out);
             }

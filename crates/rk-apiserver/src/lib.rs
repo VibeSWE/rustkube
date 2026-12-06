@@ -109,7 +109,10 @@ pub use server::{
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};
-pub use webhook::{AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, WebhookOptions};
+pub use webhook::{
+    AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, WebhookOptions,
+    scope_audit_annotations,
+};
 
 /// The default single-process pipeline over the in-memory MVCC store.
 pub type InMemoryPipeline = ApiPipeline<rk_mvcc_cacher::MvccCacher>;

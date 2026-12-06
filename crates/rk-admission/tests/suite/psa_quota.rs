@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use rk_admission::plugins::pod_security::{
     self, AUDIT_ANNOTATION_AUDIT_VIOLATIONS, AUDIT_ANNOTATION_ENFORCE_POLICY, ENFORCE_LEVEL_LABEL,
-    Level, LevelVersion, Version, WARN_LEVEL_LABEL,
+    Level, LevelVersion, PodSecurityExemptions, SECCOMP_CONTAINER_ANNOTATION_PREFIX,
+    SECCOMP_POD_ANNOTATION, Version, WARN_LEVEL_LABEL,
 };
 use rk_admission::plugins::resource_quota::{self, QuotaWrite, ResourceList};
 use rk_admission::{
@@ -448,7 +449,7 @@ fn quota_sidecar_aggregation_scopes_and_other_resources() {
             {"name": "side", "image": "i", "restartPolicy": "Always", "resources": {"requests": {"cpu": "100m"}}},
             {"name": "init", "image": "i", "resources": {"requests": {"cpu": "2"}}}],
         "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "200m"}}}]}));
-    assert_eq!(resource_quota::pod_requests(&p)["cpu"], q("2100m"));
+    assert_eq!(resource_quota::pod_requests(&p).unwrap()["cpu"], q("2100m"));
 
     // BestEffort / NotBestEffort scopes.
     let mut be = quota("be", &json!({"pods": "1"}), &json!({"pods": "1"}));
@@ -559,4 +560,384 @@ fn quota_charge_proptest_never_exceeds_hard() {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn psa_version_pins_legacy_seccomp_and_v135_host_users() {
+    // v1.0-v1.18 baseline seccomp checks legacy annotations.
+    let mut pod_bad_ann = restricted(|_| {});
+    pod_bad_ann
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(SECCOMP_POD_ANNOTATION.to_owned(), "unconfined".to_owned());
+    let v18 = eval(Level::Baseline, Version::v1(18), &pod_bad_ann);
+    assert!(
+        v18.contains("seccompProfile") && v18.contains(SECCOMP_POD_ANNOTATION),
+        "{v18}"
+    );
+    // restricted:v1.18 inherits baseline legacy seccomp check too.
+    let v18_r = eval(Level::Restricted, Version::v1(18), &pod_bad_ann);
+    assert!(
+        v18_r.contains("seccompProfile") && v18_r.contains(SECCOMP_POD_ANNOTATION),
+        "{v18_r}"
+    );
+    // Container-level legacy annotation.
+    let mut ctr_bad_ann = restricted(|_| {});
+    ctr_bad_ann
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            format!("{SECCOMP_CONTAINER_ANNOTATION_PREFIX}c"),
+            "unconfined".to_owned(),
+        );
+    assert!(
+        eval(Level::Baseline, Version::v1(18), &ctr_bad_ann).contains("seccompProfile"),
+        "v1.18 must reject container seccomp unconfined annotation"
+    );
+    // Valid legacy annotations pass v1.18.
+    for ok_val in ["runtime/default", "docker/default", "localhost/custom.json"] {
+        let mut p = restricted(|_| {});
+        p.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(SECCOMP_POD_ANNOTATION.to_owned(), ok_val.to_owned());
+        assert_eq!(eval(Level::Baseline, Version::v1(18), &p), "", "{ok_val}");
+    }
+    // v1.19+ stops checking legacy annotations and checks structured seccompProfile.
+    assert_eq!(eval(Level::Baseline, Version::v1(19), &pod_bad_ann), "");
+
+    // v1.35+ relaxes runAsNonRoot (and runAsUser) when hostUsers: false.
+    let userns_pod = pod(&json!({
+        "hostUsers": false,
+        "securityContext": {
+            "runAsUser": 0,
+            "seccompProfile": {"type": "RuntimeDefault"}
+        },
+        "containers": [{
+            "name": "c",
+            "image": "i",
+            "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {"drop": ["ALL"]}
+            }
+        }]
+    }));
+    // < v1.35 still enforces runAsNonRoot and runAsUser.
+    let v34 = eval(Level::Restricted, Version::v1(34), &userns_pod);
+    assert!(v34.contains("runAsNonRoot != true"), "{v34}");
+    assert!(v34.contains("runAsUser=0"), "{v34}");
+    // v1.35 and latest allow it.
+    assert_eq!(eval(Level::Restricted, Version::v1(35), &userns_pod), "");
+    assert_eq!(eval(Level::Restricted, LATEST, &userns_pod), "");
+}
+
+#[test]
+fn psa_enforce_denial_still_carries_audit_and_warn() {
+    let chain = psa_chain();
+    let bad = AdmissionObject::pod(pod(&json!({
+        "hostNetwork": true,
+        "containers": [{"name": "c", "image": "i"}]
+    })));
+    let st = psa_state(&[
+        (ENFORCE_LEVEL_LABEL, "baseline"),
+        ("pod-security.kubernetes.io/audit", "restricted"),
+        (WARN_LEVEL_LABEL, "restricted"),
+    ]);
+    let err = chain
+        .admit_validate(&pod_attrs(AdmissionOperation::Create), &bad, None, &st)
+        .unwrap_err();
+    assert_eq!(err.status_code(), 403);
+    assert!(
+        err.audit_annotations()
+            .iter()
+            .any(|(k, v)| k == AUDIT_ANNOTATION_ENFORCE_POLICY && v == "baseline:latest"),
+        "{:?}",
+        err.audit_annotations()
+    );
+    assert!(
+        err.audit_annotations().iter().any(|(k, v)| {
+            k == AUDIT_ANNOTATION_AUDIT_VIOLATIONS
+                && v.contains("would violate PodSecurity \"restricted:latest\"")
+        }),
+        "{:?}",
+        err.audit_annotations()
+    );
+    assert!(
+        err.warnings()
+            .iter()
+            .any(|w| w.contains("would violate PodSecurity \"restricted:latest\"")),
+        "{:?}",
+        err.warnings()
+    );
+}
+
+#[test]
+fn psa_exemptions_unit_all_three_dimensions() {
+    let exemptions = PodSecurityExemptions::new()
+        .with_usernames(["system:exempt-user"])
+        .with_namespaces(["exempt-ns"])
+        .with_runtime_classes(["kata"]);
+    let chain = AdmissionChain::with_config(
+        AdmissionConfig::only(BuiltinPlugin::PodSecurity).with_pod_security_exemptions(exemptions),
+    );
+    let mut st = psa_state(&[
+        (ENFORCE_LEVEL_LABEL, "restricted"),
+        ("pod-security.kubernetes.io/audit", "restricted"),
+        (WARN_LEVEL_LABEL, "restricted"),
+    ]);
+    st.add_namespace("exempt-ns", NamespaceState::Active);
+    st.set_namespace_labels(
+        "exempt-ns",
+        BTreeMap::from([
+            (ENFORCE_LEVEL_LABEL.to_owned(), "restricted".to_owned()),
+            (
+                "pod-security.kubernetes.io/audit".to_owned(),
+                "restricted".to_owned(),
+            ),
+            (WARN_LEVEL_LABEL.to_owned(), "restricted".to_owned()),
+        ]),
+    );
+
+    let bad = AdmissionObject::pod(pod(&json!({
+        "hostNetwork": true,
+        "containers": [{"name": "c", "image": "i"}]
+    })));
+    // Non-exempt request is denied.
+    assert!(
+        chain
+            .admit_validate(&pod_attrs(AdmissionOperation::Create), &bad, None, &st)
+            .is_err()
+    );
+    // 1. Exempt username bypasses enforce, warn, and audit.
+    let exempt_user_attrs = AdmissionAttributes::for_pod(
+        "ns",
+        "p",
+        AdmissionOperation::Create,
+        Identity::new("system:exempt-user"),
+    );
+    let out = chain
+        .admit_validate(&exempt_user_attrs, &bad, None, &st)
+        .unwrap();
+    assert!(out.warnings.is_empty() && out.audit_annotations.is_empty());
+
+    // 2. Exempt namespace bypasses enforce, warn, and audit.
+    let exempt_ns_attrs = AdmissionAttributes::for_pod(
+        "exempt-ns",
+        "p",
+        AdmissionOperation::Create,
+        Identity::new("regular-user"),
+    );
+    let out = chain
+        .admit_validate(&exempt_ns_attrs, &bad, None, &st)
+        .unwrap();
+    assert!(out.warnings.is_empty() && out.audit_annotations.is_empty());
+
+    // 3. Exempt runtimeClassName bypasses enforce, warn, and audit.
+    let bad_kata = AdmissionObject::pod(pod(&json!({
+        "runtimeClassName": "kata",
+        "hostNetwork": true,
+        "containers": [{"name": "c", "image": "i"}]
+    })));
+    let out = chain
+        .admit_validate(&pod_attrs(AdmissionOperation::Create), &bad_kata, None, &st)
+        .unwrap();
+    assert!(out.warnings.is_empty() && out.audit_annotations.is_empty());
+
+    // Non-exempt runtimeClassName is still denied.
+    let bad_runc = AdmissionObject::pod(pod(&json!({
+        "runtimeClassName": "runc",
+        "hostNetwork": true,
+        "containers": [{"name": "c", "image": "i"}]
+    })));
+    assert!(
+        chain
+            .admit_validate(&pod_attrs(AdmissionOperation::Create), &bad_runc, None, &st)
+            .is_err()
+    );
+}
+
+#[test]
+fn quota_pod_level_resources_and_zero_best_effort() {
+    let mut be = quota("be", &json!({"pods": "1"}), &json!({"pods": "1"}));
+    be.spec.scopes = vec!["BestEffort".to_owned()];
+    let mut nbe = quota("nbe", &json!({"pods": "1"}), &json!({"pods": "1"}));
+    nbe.spec.scopes = vec!["NotBestEffort".to_owned()];
+    let compute = quota(
+        "compute",
+        &json!({"requests.cpu": "1", "requests.memory": "1Gi"}),
+        &json!({"requests.cpu": "0", "requests.memory": "0"}),
+    );
+
+    // Positive pod-level resources with empty container maps -> NotBestEffort,
+    // and satisfies compute constraints without per-container requests.
+    let pod_level = AdmissionObject::pod(pod(&json!({
+        "resources": {"requests": {"cpu": "250m", "memory": "128Mi"}},
+        "containers": [{"name": "c", "image": "i"}]
+    })));
+    let err = charge(
+        &[be.clone(), nbe.clone()],
+        "pods",
+        Some(&pod_level),
+        None,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeded quota: nbe"), "{err}");
+    let out = charge(
+        std::slice::from_ref(&compute),
+        "pods",
+        Some(&pod_level),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(out[0].1["requests.cpu"], q("250m"));
+    assert_eq!(out[0].1["requests.memory"], q("128Mi"));
+
+    // Zero container requests -> BestEffort (not NotBestEffort).
+    let zero_ctr = AdmissionObject::pod(pod(&json!({
+        "containers": [{"name": "c", "image": "i",
+            "resources": {"requests": {"cpu": "0", "memory": "0"}}}]
+    })));
+    let err = charge(&[be, nbe], "pods", Some(&zero_ctr), None, true).unwrap_err();
+    assert!(err.contains("exceeded quota: be"), "{err}");
+}
+
+#[test]
+fn quota_negative_pvc_and_arithmetic_overflow_errors() {
+    let quotas = [quota(
+        "q",
+        &json!({"requests.storage": "10Gi", "requests.cpu": "10"}),
+        &json!({"requests.storage": "5Gi", "requests.cpu": "0"}),
+    )];
+    // Negative PVC storage is rejected before quota accounting.
+    let neg_pvc: rk_api_core::PersistentVolumeClaim = decode(&json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "neg"},
+        "spec": {"resources": {"requests": {"storage": "-5Gi"}}}
+    }));
+    let neg_obj = AdmissionObject::persistent_volume_claim(neg_pvc);
+    assert!(
+        charge(
+            &quotas,
+            "persistentvolumeclaims",
+            Some(&neg_obj),
+            None,
+            true
+        )
+        .is_err(),
+        "negative PVC storage must be rejected"
+    );
+    let mut recount_used = resource_quota::zero_used(&quotas[0]);
+    assert!(
+        resource_quota::accumulate(
+            &quotas[0],
+            "",
+            "persistentvolumeclaims",
+            &neg_obj,
+            &mut recount_used
+        )
+        .is_err(),
+        "recount must reject negative PVC storage"
+    );
+
+    // Arithmetic overflow during Pod container aggregation.
+    let huge_pod = pod(&json!({
+        "containers": [
+            {"name": "c1", "image": "i", "resources": {"requests": {"cpu": "1e4096"}}},
+            {"name": "c2", "image": "i", "resources": {"requests": {"cpu": "1"}}}
+        ]
+    }));
+    assert!(resource_quota::pod_requests(&huge_pod).is_err());
+    let huge_obj = AdmissionObject::pod(huge_pod);
+    assert!(charge(&quotas, "pods", Some(&huge_obj), None, true).is_err());
+
+    // Arithmetic overflow during charging loop addition (used + delta).
+    let overflow_used_q = [quota(
+        "ov",
+        &json!({"requests.cpu": "1e4096"}),
+        &json!({"requests.cpu": "1e4096"}),
+    )];
+    let one_cpu = AdmissionObject::pod(pod(&json!({
+        "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1"}}}]
+    })));
+    assert!(charge(&overflow_used_q, "pods", Some(&one_cpu), None, true).is_err());
+
+    // Arithmetic overflow during delta subtraction (new - old).
+    let huge_single = AdmissionObject::pod(pod(&json!({
+        "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1e1000000"}}}]
+    })));
+    assert!(
+        charge(&quotas, "pods", Some(&huge_single), Some(&one_cpu), true).is_err(),
+        "delta subtraction overflow must error"
+    );
+
+    // Arithmetic overflow during recount accumulation.
+    let big_single = AdmissionObject::pod(pod(&json!({
+        "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1e4096"}}}]
+    })));
+    let mut used = resource_quota::zero_used(&overflow_used_q[0]);
+    resource_quota::accumulate(&overflow_used_q[0], "", "pods", &big_single, &mut used).unwrap();
+    assert!(
+        resource_quota::accumulate(&overflow_used_q[0], "", "pods", &one_cpu, &mut used).is_err(),
+        "recount overflow must error"
+    );
+}
+
+#[test]
+fn quota_loadbalancer_explicit_nodeports_when_auto_alloc_disabled() {
+    let svc_explicit: rk_api_core::Service = decode(&json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "lb"},
+        "spec": {
+            "type": "LoadBalancer",
+            "allocateLoadBalancerNodePorts": false,
+            "ports": [
+                {"port": 80, "nodePort": 30123},
+                {"port": 443}
+            ]
+        }
+    }));
+    let usage = resource_quota::service_usage(&svc_explicit);
+    assert_eq!(usage["services.loadbalancers"], q("1"));
+    assert_eq!(usage["services.nodeports"], q("1"));
+
+    let quotas = [quota(
+        "svc",
+        &json!({"services.loadbalancers": "2", "services.nodeports": "0"}),
+        &json!({"services.loadbalancers": "0", "services.nodeports": "0"}),
+    )];
+    let err = charge(
+        &quotas,
+        "services",
+        Some(&AdmissionObject::service(svc_explicit)),
+        None,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("requested: services.nodeports=1")
+            && err.contains("limited: services.nodeports=0"),
+        "{err}"
+    );
+
+    // Without explicit nodePort, allocateLoadBalancerNodePorts: false charges 0 nodePorts.
+    let svc_none: rk_api_core::Service = decode(&json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "lb2"},
+        "spec": {
+            "type": "LoadBalancer",
+            "allocateLoadBalancerNodePorts": false,
+            "ports": [{"port": 80}]
+        }
+    }));
+    assert_eq!(
+        resource_quota::service_usage(&svc_none)["services.nodeports"],
+        q("0")
+    );
 }
