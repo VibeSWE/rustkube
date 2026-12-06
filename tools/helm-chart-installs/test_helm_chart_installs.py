@@ -57,6 +57,8 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import errno
+import fcntl
 import gzip
 import hashlib
 import http.client
@@ -110,6 +112,7 @@ DEFAULT_WORK_DIR = "/tmp/rk-helm-chart-installs"
 # Real mode: runtime socket directory and cgroup parent, `<prefix><random>`
 # (never derived from the PID), created under these parents.
 NODE_DIR_PREFIX = "rkhc-"
+NODE_LOCK_NAME = "rk-helm-chart-installs.lock"
 RECOVERY_NOTE_PREFIX = "rk-helm-chart-installs-recovery-"
 NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
@@ -189,12 +192,16 @@ def check(condition: bool, message: str) -> None:
 
 
 def log(msg: str) -> None:
-    """Progress line on stderr. Never raises: a closed or broken stderr (the
-    SSH connection went away) must not stop the run, let alone its teardown."""
+    """Progress line on stderr. Never raises: a closed, absent (`None`) or
+    broken stderr (the SSH connection went away) must not stop the run, let
+    alone its teardown."""
+    stream = sys.stderr
+    if stream is None:
+        return
     try:
-        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] [{GATE}] {msg}\n")
-        sys.stderr.flush()
-    except (OSError, ValueError):
+        stream.write(f"[{time.strftime('%H:%M:%S')}] [{GATE}] {msg}\n")
+        stream.flush()
+    except (OSError, ValueError, AttributeError):
         pass
 
 
@@ -287,6 +294,10 @@ def chart_inputs(chart_dir: pathlib.Path = CHART_DIR) -> dict[str, Any]:
     initial = values["probe"]["initialDelaySeconds"]
     check(isinstance(startup, int) and startup >= 3, "backend.startupDelaySeconds must be a measurable delay (>= 3)")
     check(isinstance(initial, int) and initial >= 2, "probe.initialDelaySeconds must be a measurable delay (>= 2)")
+    replicas = dict(values["replicas"])
+    for tier in ("backend", "frontend"):
+        r = replicas.get(tier)
+        check(isinstance(r, int) and r >= 1, f"replicas.{tier} must be a positive integer (got {r!r})")
     return {
         "name": meta["name"],
         "version": str(meta["version"]),
@@ -294,7 +305,7 @@ def chart_inputs(chart_dir: pathlib.Path = CHART_DIR) -> dict[str, Any]:
         "message": values["message"],
         "startup_delay_s": startup,
         "probe_initial_delay_s": initial,
-        "replicas": dict(values["replicas"]),
+        "replicas": replicas,
         "frontend_port": values["frontend"]["port"],
         "backend_port": values["backend"]["port"],
         "token": values["token"],
@@ -637,33 +648,50 @@ def replay_rollout(rollout: dict[str, Any], expect: dict[str, Any]) -> dict[str,
         for obj in need(rollout, "baseline").get(kind) or []:
             state[kind][key(obj)] = obj
     track: dict[str, dict[str, Any]] = {
-        name: {"requested": None, "waited": False, "ready": None, "gaps": ["the Deployment does not exist"], "facts": {}}
+        name: {"requested": None, "waited": False, "complete": False, "ready": None, "gaps": ["the Deployment does not exist"], "facts": {}}
         for name in expect["deployments"]
     }
     record: dict[str, Any] = {"name": expect["record"], "statuses": [], "deployed": None}
+    common_ready: dict[str, Any] | None = None
 
     def observe(point: dict[str, Any] | None) -> None:
+        nonlocal common_ready
         deps = by_name(list(state["deployments"].values()))
         for name, tr in track.items():
-            if tr["ready"] is not None:
-                continue
             dep = deps.get(name)
             if dep is None:
+                tr["complete"] = False
+                tr["ready"] = None
                 tr["gaps"] = ["the Deployment does not exist"]
+                tr["facts"] = {}
                 continue
             gaps, facts = requested_rollout_gaps(dep, list(state["replicasets"].values()), list(state["pods"].values()), expect)
             tr["gaps"], tr["facts"] = gaps, facts
             if not facts["requested"]:
+                tr["complete"] = False
+                tr["ready"] = None
                 continue
             if point is None:
                 tr["requested"] = {"baseline": True}
+                if not gaps:
+                    tr["complete"] = True
+                    tr["ready"] = {"baseline": True}
                 continue
             if tr["requested"] is None:
                 tr["requested"] = point
             if gaps:
                 tr["waited"] = True
+                tr["complete"] = False
+                tr["ready"] = None
             else:
-                tr["ready"] = point
+                if not tr["complete"]:
+                    tr["complete"] = True
+                    tr["ready"] = point
+        if track and all(tr["complete"] for tr in track.values()):
+            if common_ready is None:
+                common_ready = point if point is not None else {"baseline": True}
+        else:
+            common_ready = None
         secret = by_name(list(state["secrets"].values())).get(expect["record"])
         status = ((secret or {}).get("metadata") or {}).get("labels", {}).get("status") if secret else None
         if status is not None and (not record["statuses"] or record["statuses"][-1] != status):
@@ -673,22 +701,32 @@ def replay_rollout(rollout: dict[str, Any], expect: dict[str, Any]) -> dict[str,
 
     observe(None)
     for rv, _, event in ordered:
+        # Once the release Secret was written as `deployed` AND all workloads
+        # were simultaneously complete through that revision, later events
+        # belong to post-deploy settling; if not yet complete at `deployed`,
+        # keep replaying so late completion is diagnosed as an early return.
+        if record["deployed"] is not None and not record["deployed"].get("baseline") and rv > int(record["deployed"]["rv"]) and common_ready is not None:
+            break
         obj = event.get("object") or {}
         if event["type"] == "DELETED":
             state[event["kind"]].pop(key(obj), None)
         else:
             state[event["kind"]][key(obj)] = obj
         observe({"rv": str(rv), "t_mono": event.get("t_mono"), "t_wall": event.get("t_wall")})
-    return {"problems": problems, "track": track, "record": record, "events": len(ordered)}
+    return {"problems": problems, "track": track, "record": record, "common_ready": common_ready, "events": len(ordered)}
 
 
 def rollout_observed(rollout: dict[str, Any], expect: dict[str, Any]) -> bool:
-    """Whether the watch has already seen every roll-out and Helm's record."""
+    """Whether the watch has already seen a common complete roll-out and Helm's record."""
     try:
         replay = replay_rollout(rollout, expect)
     except (VerificationError, KeyError, TypeError, AttributeError, ValueError):
         return False
-    return replay["record"]["deployed"] is not None and all(tr["ready"] is not None for tr in replay["track"].values())
+    return (
+        replay["record"]["deployed"] is not None
+        and replay["common_ready"] is not None
+        and all(tr["ready"] is not None for tr in replay["track"].values())
+    )
 
 
 def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[str, Any]) -> dict[str, Any]:
@@ -751,10 +789,12 @@ def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[s
     record = replay["record"]
     revision = expect["revision"]
     deployed = record["deployed"]
+    common_ready = replay["common_ready"]
     facts: dict[str, Any] = {
         "op": expect["op"],
         "requested_checksum": expect["checksum"],
         "record": {"name": record["name"], "statuses": record["statuses"], "deployed_rv": (deployed or {}).get("rv")},
+        "common_ready_rv": (common_ready or {}).get("rv"),
         "watch_events": replay["events"],
         "deployments": {},
     }
@@ -780,6 +820,11 @@ def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[s
         info.update(ready_rv=ready["rv"], waited_s=round(ready["t_mono"] - requested["t_mono"], 3), ready_before_exit_s=round(m_end - ready["t_mono"], 3))
         if not tr["waited"]:
             failures.append(f"deployment {name}: revision {revision} was rolled out by the very write that requested it (nothing to wait for)")
+        if not int(requested["rv"]) < int(ready["rv"]):
+            failures.append(
+                f"deployment {name}: revision {revision} was ready at resourceVersion {ready['rv']}, "
+                f"not strictly after its template was requested at resourceVersion {requested['rv']}"
+            )
         if deployed is not None and not int(ready["rv"]) < int(deployed["rv"]):
             failures.append(
                 f"deployment {name}: helm recorded revision {revision} as deployed at resourceVersion {deployed['rv']}, "
@@ -799,6 +844,17 @@ def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[s
                 continue
             if late:
                 failures.append(f"deployment {name}: {what} since {stamp}, after helm exited at {ts_utc(t_end)}")
+    if common_ready is None:
+        failures.append(
+            f"revision {revision}: deployments {list(replay['track'])} were not simultaneously complete through release Secret 'deployed'"
+        )
+    elif common_ready.get("baseline"):
+        failures.append(f"revision {revision}: deployments were already complete before the command started")
+    elif deployed is not None and not int(common_ready["rv"]) < int(deployed["rv"]):
+        failures.append(
+            f"revision {revision}: deployments reached a common complete state at resourceVersion {common_ready['rv']}, "
+            f"not before helm recorded status 'deployed' at resourceVersion {deployed['rv']} (--wait returned early)"
+        )
     return {"failures": failures, "facts": facts}
 
 
@@ -961,17 +1017,28 @@ def check_wait_timeout(ev: dict[str, Any]) -> list[str]:
         out.append(f"the timed-out install did not create its Deployments {names}")
     else:
         for name in names:
+            tier = "backend" if name.endswith("-backend") else "frontend"
+            want_replicas = need(ev, "chart", "replicas", tier)
+            if not isinstance(want_replicas, int) or want_replicas < 1:
+                out.append(f"chart replicas.{tier} is {want_replicas!r}, want a positive integer")
+                continue
             dep, _, pods = current_pods(snap, name)
             status = dep.get("status") or {}
             if condition(dep, "Available").get("status") == "True" or status.get("availableReplicas", 0) or status.get("readyReplicas", 0):
                 out.append(f"deployment {name} was Available at the timeout although its readiness is impossible")
-            if len(pods) != dep.get("spec", {}).get("replicas"):
-                out.append(f"deployment {name} had {len(pods)} pods at the timeout, want {dep.get('spec', {}).get('replicas')}: the timeout was not caused by readiness")
+            spec_replicas = dep.get("spec", {}).get("replicas")
+            if spec_replicas != want_replicas:
+                out.append(f"deployment {name} had spec.replicas={spec_replicas!r} at the timeout, want {want_replicas}")
+            if len(pods) != want_replicas:
+                out.append(f"deployment {name} had {len(pods)} pods at the timeout, want {want_replicas}: the timeout was not caused by readiness")
                 continue
             for pod in pods:
                 pname = pod["metadata"]["name"]
-                if condition(pod, "Ready").get("status") == "True":
+                ready_status = condition(pod, "Ready").get("status")
+                if ready_status == "True":
                     out.append(f"pod {pname} was Ready at the timeout")
+                elif variant == WAIT_VARIANT_REAL and ready_status != "False":
+                    out.append(f"pod {pname} has Ready condition {ready_status!r} at the timeout, want 'False'")
                 if variant == WAIT_VARIANT_REAL and not container_running(pod):
                     out.append(
                         f"pod {pname} had no running container at the timeout (phase {(pod.get('status') or {}).get('phase')!r}): "
@@ -1453,12 +1520,26 @@ def parse_wget_connect(text: str) -> dict[str, Any] | None:
     return {"host": host, "ip": ip, "port": int(port)}
 
 
+def parse_backend_probe(text: str) -> dict[str, Any] | None:
+    """Parse the frontend's atomic `/backend-probe` record bundling wget's
+    peer connect output and the fetched payload from ONE successful fetch."""
+    if not isinstance(text, str):
+        return None
+    m = re.fullmatch(r"===CONNECT===\n(.*?)\n===PAYLOAD===\n(.*)", text, re.S)
+    if m is None:
+        return None
+    connect_raw, payload_raw = m.group(1), m.group(2)
+    return {"connect_raw": connect_raw, "connect": parse_wget_connect(connect_raw), "payload": payload_raw.strip()}
+
+
 def check_cross_pod(ev: dict[str, Any]) -> list[str]:
     """EC2 (real containers only): the Ready frontend fetched the backend's
-    payload THROUGH THE BACKEND SERVICE. The frontend's probe records the
-    address its successful fetch connected to; that address must be the
-    Service's `spec.clusterIP` (not a pod IP that DNS might have handed out
-    behind a broken proxy), reached under the absolute Service DNS name."""
+    payload THROUGH THE BACKEND SERVICE. The frontend's probe bundles both
+    wget's peer connect record and the fetched payload from ONE successful
+    invocation into one atomically renamed file (`/backend-probe`), read in
+    ONE HTTP request; the address it connected to must be the Service's
+    `spec.clusterIP` (not a pod IP that DNS might have handed out behind a
+    broken proxy), reached under the absolute Service DNS name."""
     if need(ev, "mode") != MODE_REAL:
         raise VerificationError("cross-pod traffic can only be judged with real containers")
     want_host = backend_host(need(ev, "release"), need(ev, "namespace"), need(ev, "chart", "cluster_domain"))
@@ -1466,18 +1547,20 @@ def check_cross_pod(ev: dict[str, Any]) -> list[str]:
     out = []
     for stage, want in need(ev, "cross_pod", "expected").items():
         got = need(ev, "cross_pod", "observed").get(stage) or {}
-        if got.get("status") != 200 or (got.get("body") or "").strip() != want:
-            out.append(f"{stage}: frontend served {got.get('status')!r} {got.get('body')!r} for the backend payload, want {want!r}")
+        parsed = parse_backend_probe(got.get("body") or "") if got.get("status") == 200 else None
+        if parsed is None:
+            out.append(f"{stage}: frontend did not serve a valid atomic probe record ({got.get('status')!r} {str(got.get('body'))[:120]!r})")
+        elif parsed["payload"] != want:
+            out.append(f"{stage}: frontend served {got.get('status')!r} {parsed['payload']!r} for the backend payload, want {want!r}")
         if not got.get("backend_endpoint_ready"):
             out.append(f"{stage}: the backend Service has no ready EndpointSlice endpoint for the backend pod")
         service = got.get("backend_service") or {}
         cluster_ip, port = service.get("cluster_ip"), service.get("port")
-        record = got.get("connect") or {}
-        used = parse_wget_connect(record.get("body") or "") if record.get("status") == 200 else None
+        used = parsed["connect"] if parsed is not None else None
         if not isinstance(cluster_ip, str) or re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", cluster_ip) is None:
             out.append(f"{stage}: the backend Service has no ClusterIP ({cluster_ip!r})")
         elif used is None:
-            out.append(f"{stage}: the frontend did not record the address its fetch connected to ({record.get('status')!r} {str(record.get('body'))[:120]!r})")
+            out.append(f"{stage}: the frontend did not record the address its fetch connected to ({got.get('status')!r} {str(got.get('body'))[:120]!r})")
         else:
             if stage in stage_snaps:
                 snap_svc = by_name((ev.get(stage_snaps[stage][0]) or {}).get(stage_snaps[stage][1], {}).get("objects", {}).get("services") or {}).get(
@@ -1611,9 +1694,22 @@ def summarize_object(kind: str, obj: dict[str, Any]) -> dict[str, Any]:
     elif kind == "pods":
         ready = condition(obj, "Ready")
         out.update(
-            phase=status.get("phase"), created=meta.get("creationTimestamp"), ready=ready.get("status"),
-            ready_since=ready.get("lastTransitionTime"), pod_ip=status.get("podIP"),
-        )  # fmt: skip
+            uid=meta.get("uid"),
+            phase=status.get("phase"),
+            created=meta.get("creationTimestamp"),
+            ready=ready.get("status"),
+            ready_since=ready.get("lastTransitionTime"),
+            pod_ip=status.get("podIP"),
+            containers=[
+                {
+                    "name": cs.get("name"),
+                    "ready": cs.get("ready"),
+                    "state": sorted((cs.get("state") or {}).keys()),
+                    "running": isinstance((cs.get("state") or {}).get("running"), dict),
+                }
+                for cs in (status.get("containerStatuses") or [])
+            ],
+        )
     elif kind == "configmaps":
         out["data"] = obj.get("data")
     elif kind == "secrets":
@@ -1700,6 +1796,21 @@ def compact(value: Any) -> Any:
         for stream in ("stdout", "stderr"):
             text = value.get(stream) or ""
             out[stream] = text if len(text) <= 1500 else f"{text[:700]}\n... [{len(text) - 1400} chars omitted] ...\n{text[-700:]}"
+        parsed_json = value.get("json")
+        if isinstance(parsed_json, dict) and isinstance(parsed_json.get("items"), list):
+            items = parsed_json["items"]
+            if any(isinstance(e, dict) and ("involvedObject" in e or "regarding" in e) and "reason" in e for e in items):
+                out["events"] = [
+                    {
+                        "kind": (e.get("involvedObject") or e.get("regarding") or {}).get("kind"),
+                        "name": (e.get("involvedObject") or e.get("regarding") or {}).get("name"),
+                        "uid": (e.get("involvedObject") or e.get("regarding") or {}).get("uid"),
+                        "reason": e.get("reason"),
+                        "message": e.get("message") or e.get("note") or "",
+                    }
+                    for e in items
+                    if isinstance(e, dict)
+                ]
         return out
     return {k: compact(v) for k, v in value.items()}
 
@@ -1989,7 +2100,7 @@ class Lifecycle:
             "mode": mode,
             "namespace": self.ns,
             "release": RELEASE,
-            "chart": {k: chart[k] for k in ("name", "version", "message", "image", "token", "cluster_domain")},
+            "chart": {k: chart[k] for k in ("name", "version", "message", "image", "token", "cluster_domain", "replicas")},
         }
 
     def helm(self, step: str, *args: str, ns: str | None = None, timeout: float = 60.0, parse_json: bool = False) -> dict[str, Any]:
@@ -2051,10 +2162,10 @@ class Lifecycle:
         return tail
 
     def cross_pod(self, stage: str, snap: dict[str, Any], want: str) -> None:
-        """Real mode: read, straight from the frontend pod, the payload its
-        readiness probe fetched through the backend Service and the address
-        that fetch connected to (`wget`'s own record), next to the backend
-        Service's ClusterIP and the backend pod IPs."""
+        """Real mode: read, in ONE HTTP request to the frontend pod, the
+        atomically bundled probe record (`/backend-probe`) containing both
+        wget's peer connect record and the fetched payload from one successful
+        invocation, next to the backend Service's ClusterIP and pod IPs."""
         if self.mode != MODE_REAL:
             return
         cp = self.ev.setdefault("cross_pod", {"expected": {}, "observed": {}})
@@ -2075,16 +2186,22 @@ class Lifecycle:
             service = by_name(snap["objects"]["services"]).get(f"{RELEASE}-backend", {})
             ip = fpods[0]["status"]["podIP"]
             port = int(self.chart["frontend_port"])
+
+            def probe_ready(r: dict[str, Any]) -> bool:
+                if r.get("status") != 200:
+                    return False
+                parsed = parse_backend_probe(r.get("body") or "")
+                return parsed is not None and parsed["payload"] == want
+
             got, _ = poll(
-                lambda: http_get_text(ip, port, "/backend-message"),
-                lambda r: r.get("status") == 200 and (r.get("body") or "").strip() == want,
+                lambda: http_get_text(ip, port, "/backend-probe"),
+                probe_ready,
                 10.0,
                 0.5,
             )
             observed = {
                 **got,
                 "frontend_pod_ip": ip,
-                "connect": http_get_text(ip, port, "/backend-connect"),
                 "backend_service": {"cluster_ip": (service.get("spec") or {}).get("clusterIP"), "port": int(self.chart["backend_port"])},
                 "backend_pod_ips": sorted(str(a) for a in backend_ips),
                 "backend_host": backend_host(RELEASE, self.ns, self.chart["cluster_domain"]),
@@ -2288,23 +2405,127 @@ class Lifecycle:
 # ---------------------------------------------------------------------------
 
 
-def resolve_clients(cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], dict[str, dict[str, Any]]]:
-    """Fetch (or re-verify from the cache) the pinned helm 3.x / 4.x and
-    kubectl binaries exactly as the kubectl gates do (SHA-256 checked)."""
+def _cache_writable_trusted(cache: pathlib.Path, trusted_uids: frozenset[int], anchor: str = "/") -> bool:
+    """Whether `cache` (or its deepest existing ancestor when it does not yet
+    exist) is trusted for privileged writes."""
+    cur = pathlib.Path(os.path.normpath(str(cache)))
+    if cur.exists() or cur.is_symlink():
+        return not untrusted_reasons(str(cur), trusted_uids, anchor, sticky_ok=False)
+    parent = cur.parent
+    while not parent.exists() and not parent.is_symlink() and parent != parent.parent:
+        parent = parent.parent
+    return not untrusted_reasons(str(parent), trusted_uids, anchor, sticky_ok=True)
+
+
+def _stage_verified_client(
+    cache: pathlib.Path,
+    stage_dir: pathlib.Path,
+    tool_key: str,
+    pin: Any,
+    trusted_uids: frozenset[int],
+    anchor: str = "/",
+) -> tuple[pathlib.Path, str]:
+    """Copy a pinned client artifact into private 0700 `stage_dir`, verify its
+    SHA-256 against `pin.sha256` THERE (never trusting the cache path at exec
+    time), and return `(staged_binary_path, binary_sha256)`."""
+    cache_dest = pins.pin_path(cache, pin)
+    cache_src = pins.archive_path(cache_dest) if pin.member else cache_dest
+    staged_dest = stage_dir / tool_key
+    staged_arc = stage_dir / f"{tool_key}.archive"
+    target = staged_arc if pin.member else staged_dest
+    cache_trusted = _cache_writable_trusted(cache, trusted_uids, anchor)
+
+    def copy_and_check(src: pathlib.Path) -> bool:
+        if not src.is_file():
+            return False
+        shutil.copyfile(src, target)
+        os.chmod(target, 0o600 if pin.member else 0o700)
+        return pins.sha256_file(target) == pin.sha256
+
+    verified = copy_and_check(cache_src)
+    if not verified:
+        if cache_src.exists() and not cache_trusted:
+            target.unlink(missing_ok=True)
+            raise VerificationError(f"{tool_key} {pin.version} in untrusted cache {cache} failed SHA-256 verification")
+        if cache_trusted:
+            pins.install_pin(cache, pin, log=lambda m: log(m))
+            verified = copy_and_check(cache_src)
+        else:
+            dl_cache = stage_dir / f".dl-{tool_key}"
+            os.mkdir(dl_cache, 0o700)
+            try:
+                dl_dest = pins.install_pin(dl_cache, pin, log=lambda m: log(m))
+                dl_src = pins.archive_path(dl_dest) if pin.member else dl_dest
+                verified = copy_and_check(dl_src)
+            finally:
+                shutil.rmtree(dl_cache, ignore_errors=True)
+    if not verified:
+        target.unlink(missing_ok=True)
+        raise VerificationError(f"{tool_key} {pin.version}: staged copy SHA-256 does not match pinned {pin.sha256}")
+
+    if pin.member:
+        try:
+            with tarfile.open(staged_arc, "r:*") as tf:
+                member = tf.getmember(pin.member)
+                check(member.isfile(), f"{tool_key} {pin.version}: archive member {pin.member!r} is not a regular file")
+                src_fh = tf.extractfile(member)
+                check(src_fh is not None, f"{tool_key} {pin.version}: could not read archive member {pin.member!r}")
+                with open(staged_dest, "wb") as out_fh:
+                    shutil.copyfileobj(src_fh, out_fh, 1 << 20)  # type: ignore[arg-type]
+            os.chmod(staged_dest, 0o700)
+            bin_sha = pins.sha256_file(staged_dest)
+            member_sha = pins._member_sha256(staged_arc, pin.member)
+            check(member_sha is not None and bin_sha == member_sha, f"{tool_key} {pin.version}: extracted binary SHA-256 mismatch")
+        finally:
+            staged_arc.unlink(missing_ok=True)
+    else:
+        os.chmod(staged_dest, 0o700)
+        bin_sha = pins.sha256_file(staged_dest)
+        check(bin_sha == pin.sha256, f"{tool_key} {pin.version}: staged binary SHA-256 mismatch")
+
+    st = os.lstat(staged_dest)
+    check(
+        stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700,
+        f"{tool_key}: staged executable {staged_dest} failed ownership/mode check",
+    )
+    return staged_dest, bin_sha
+
+
+def resolve_clients(
+    cache: pathlib.Path,
+    stage_dir: pathlib.Path,
+    trusted_uids: frozenset[int] | None = None,
+    anchor: str = "/",
+) -> tuple[dict[str, pathlib.Path], dict[str, dict[str, Any]]]:
+    """Fetch (or read from the cache) the pinned helm 3.x / 4.x and kubectl
+    artifacts, copy them into private 0700 `stage_dir`, and verify their
+    SHA-256 digests on the private staged copies before execution."""
+    uids = trusted_uids if trusted_uids is not None else invoking_uids()
+    reasons = untrusted_reasons(str(stage_dir.parent), uids, anchor)
+    check(not reasons, f"refusing to stage clients under {stage_dir.parent}: {'; '.join(reasons)}")
+    os.mkdir(stage_dir, 0o700)
+    os.chmod(stage_dir, 0o700)
     versions = pins.load_versions(SKEW_VERSIONS)
     plat = pins.host_platform()
-    bins: dict[str, pathlib.Path] = {"kubectl": pins.resolve(cache, "kubectl", KUBECTL_SLOT)}
+    k_spec = versions["kubectl"][KUBECTL_SLOT]
+    k_art = k_spec["artifacts"].get(plat)
+    check(k_art is not None, f"no pinned kubectl {KUBECTL_SLOT} artifact for {plat}")
+    k_pin = pins.Pin("kubectl", KUBECTL_SLOT, k_spec["version"], k_art["url"], k_art["sha256"], k_art.get("member"), "kubectl")
+    k_bin, _ = _stage_verified_client(cache, stage_dir, "kubectl", k_pin, uids, anchor)
+    bins: dict[str, pathlib.Path] = {"kubectl": k_bin}
     meta: dict[str, dict[str, Any]] = {}
     for slot in HELM_SLOTS:
         spec = versions["helm"][slot]
         art = spec["artifacts"].get(plat)
         check(art is not None, f"no pinned helm {slot} artifact for {plat}")
-        bins[f"helm{slot}"] = pins.resolve(cache, "helm", slot)
+        h_pin = pins.Pin("helm", slot, spec["version"], art["url"], art["sha256"], art.get("member"), "helm")
+        h_bin, h_sha = _stage_verified_client(cache, stage_dir, f"helm{slot}", h_pin, uids, anchor)
+        bins[f"helm{slot}"] = h_bin
         meta[slot] = {
             "version": spec["version"],
             "url": art["url"],
             "archive_sha256": art["sha256"],
-            "binary_sha256": pins.sha256_file(bins[f"helm{slot}"]),
+            "binary_sha256": h_sha,
         }
     return bins, meta
 
@@ -2415,7 +2636,10 @@ def run_teardown(steps: list[tuple[str, Callable[[], str | None]]]) -> list[str]
             problem = f"{type(exc).__name__}: {exc}"
         if problem:
             failures.append(f"{name}: {problem}")
-        log(f"teardown: {name}: {problem or 'ok'}")
+        try:
+            log(f"teardown: {name}: {problem or 'ok'}")
+        except BaseException:  # noqa: BLE001 - logging must never abort remaining teardown steps
+            pass
     return failures
 
 
@@ -2494,14 +2718,16 @@ class Ledger:
 
     What a `--node-local` run (root) may create, and removes again:
       <work-dir>                        only its last component and only when
-                                        missing (0755); removed with `rmdir`,
+                                        missing (0700); removed with `rmdir`,
                                         and only if this run created it and
                                         `--work-dir` was not given
-      <work-dir>/rk-helm-run-XXXXXXXX/  `mkdtemp`; removed recursively unless
-                                        `--keep-workdir`, never while a mount
-                                        is left beneath it
-      /run/rkhc-XXXXXXXX/               `mkdtemp`; runtime socket directory
+      <work-dir>/rk-helm-run-XXXXXXXX/  `mkdtemp` (0700); removed recursively
+                                        unless `--keep-workdir`, never while a
+                                        mount is left beneath it
+      /run/rkhc-XXXXXXXX/               `mkdtemp` (0700); runtime socket dir
       /sys/fs/cgroup/rkhc-XXXXXXXX/     `mkdtemp`; removed with `rmdir` only
+      /run/rk-helm-chart-installs.lock  per-node exclusive flock (0600), held
+                                        from precheck through verified teardown
       /run/rk-helm-chart-installs-recovery-XXXXXXXX.txt
                                         this journal (0600), see below
     It sets `/proc/sys/net/ipv4/ip_forward` to 1 (restored and read back),
@@ -2667,6 +2893,44 @@ def remove_acquired_cgroup(item: dict[str, Any], timeout_s: float = 5.0) -> str 
         time.sleep(0.2)
 
 
+def acquire_node_lock(
+    run_parent: pathlib.Path,
+    trusted_uids: frozenset[int],
+    anchor: str = "/",
+    lock_uids: frozenset[int] = frozenset({0}),
+) -> tuple[int, pathlib.Path]:
+    """Acquire an exclusive, non-blocking, root-owned per-node flock under
+    `run_parent` BEFORE checking or mutating node-global network state.
+    Held through verified teardown; never unlinked on release."""
+    reasons = untrusted_reasons(str(run_parent), trusted_uids, anchor)
+    check(not reasons, f"refusing to acquire per-node lock under {run_parent}: {'; '.join(reasons)}")
+    lock_path = run_parent / NODE_LOCK_NAME
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise VerificationError(f"could not open per-node lock {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        check(stat.S_ISREG(st.st_mode), f"per-node lock {lock_path} is not a regular file")
+        check(st.st_uid in lock_uids, f"per-node lock {lock_path} is owned by untrusted uid {st.st_uid}")
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise VerificationError(
+                    f"another {GATE} real run is already active on this node (could not acquire {lock_path})"
+                ) from exc
+            raise VerificationError(f"could not flock {lock_path}: {exc}") from exc
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode("utf-8"), 0)
+        return fd, lock_path
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class Node:
     """Where node-global state lives. Tests point these at a temporary tree."""
 
@@ -2678,11 +2942,13 @@ class Node:
         mountinfo: str = "/proc/self/mountinfo",
         anchor: str = "/",
         note_dir: str | None = None,
+        lock_uids: frozenset[int] = frozenset({0}),
     ) -> None:
         self.run_parent, self.cgroup_root = pathlib.Path(run_parent), pathlib.Path(cgroup_root)
         self.ip_forward, self.mountinfo_path = pathlib.Path(ip_forward), pathlib.Path(mountinfo)
         self.anchor = anchor
         self.note_dir = pathlib.Path(note_dir) if note_dir else None
+        self.lock_uids = lock_uids
 
     def mountinfo(self) -> str:
         return self.mountinfo_path.read_text(encoding="utf-8", errors="replace")
@@ -2756,18 +3022,33 @@ def fixture_key(obj: dict[str, Any]) -> str:
 
 
 def parse_kubectl_objects(stdout: str) -> list[dict[str, Any]]:
-    """Objects of a `kubectl get -o json` (nothing, one object, or a List)."""
-    if not stdout.strip():
+    """Objects of a `kubectl ... -o json` (nothing, one object, a List, or a
+    stream of JSON objects)."""
+    text = stdout.strip()
+    if not text:
         return []
-    try:
-        doc = json.loads(stdout)
-    except ValueError as exc:
-        raise VerificationError(f"kubectl printed no JSON: {exc}") from exc
-    if isinstance(doc, dict) and isinstance(doc.get("items"), list):
-        return list(doc["items"])
-    if isinstance(doc, dict) and doc.get("kind"):
-        return [doc]
-    raise VerificationError(f"unexpected kubectl JSON output: {stdout[:200]!r}")
+    dec = json.JSONDecoder()
+    pos = 0
+    docs: list[Any] = []
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        try:
+            doc, pos = dec.raw_decode(text, pos)
+        except ValueError as exc:
+            raise VerificationError(f"kubectl printed no JSON: {exc}") from exc
+        docs.append(doc)
+    out: list[dict[str, Any]] = []
+    for doc in docs:
+        if isinstance(doc, dict) and isinstance(doc.get("items"), list):
+            out.extend(doc["items"])
+        elif isinstance(doc, dict) and doc.get("kind"):
+            out.append(doc)
+        else:
+            raise VerificationError(f"unexpected kubectl JSON output: {stdout[:200]!r}")
+    return out
 
 
 def cluster_dns_state(kube: Any) -> dict[str, Any]:
@@ -2880,11 +3161,9 @@ def setup_cluster_dns(
     check(cmd_ok(before), f"kubectl get of the CoreDNS fixtures failed: {describe_cmd(before)}")
     existing = [fixture_key(obj) for obj in parse_kubectl_objects(before["stdout"])]
     check(not existing, f"unexpected pre-existing cluster DNS object(s) {existing}: not created by this run (refusing)")
-    create = rec.run("cluster-dns/create", "kubectl", ["create", "-f", str(path)])
+    create = rec.run("cluster-dns/create", "kubectl", ["create", "-f", str(path), "-o", "json"])
     check(cmd_ok(create), f"kubectl create of the CoreDNS fixtures failed: {describe_cmd(create)}")
-    after = rec.run("cluster-dns/created", "kubectl", ["get", "-f", str(path), "-o", "json"])
-    check(cmd_ok(after), f"kubectl get of the created CoreDNS fixtures failed: {describe_cmd(after)}")
-    created = {fixture_key(obj): str(obj.get("metadata", {}).get("uid") or "") for obj in parse_kubectl_objects(after["stdout"])}
+    created = {fixture_key(obj): str(obj.get("metadata", {}).get("uid") or "") for obj in parse_kubectl_objects(create["stdout"])}
     missing = [key for key in wanted if not created.get(key)]
     check(not missing, f"kubectl create did not create {missing}")
 
@@ -2996,6 +3275,9 @@ class Cluster:
     def teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
         return [("rustkube server", self.stop_server_step)]
 
+    def post_teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
+        return []
+
 
 class FakeRuntimeCluster(Cluster):
     """Unprivileged pre-flight: the release server with `--fake-runtime`
@@ -3019,8 +3301,11 @@ class RealCluster(Cluster):
 
     def __init__(self, args: argparse.Namespace, run_dir: pathlib.Path, ledger: Ledger, node: Node, teardown: dict[str, Any]) -> None:
         super().__init__(args, run_dir, ledger, node, teardown)
+        self.lock_fd: int | None = None
+        self.lock_path: pathlib.Path | None = None
         self.rt_run_dir: pathlib.Path | None = None
         self.cg_parent: pathlib.Path | None = None
+        self.ip_forward_initial: str | None = None
         self.ip_forward_item: dict[str, Any] | None = None
         self.nft_item: dict[str, Any] | None = None
 
@@ -3028,6 +3313,13 @@ class RealCluster(Cluster):
         check(os.geteuid() == 0, "--node-local requires root (CAP_NET_ADMIN + mount/cgroup)")
         for b in cds.REQUIRED_BINS:
             check((self.bin_dir / b).is_file(), f"missing required binary {self.bin_dir / b}")
+        # Acquire the per-node lock BEFORE inspecting or mutating node-global
+        # network state (nftables, ip_forward, proxy) so two real runs can
+        # never race; held until the very end of verified teardown.
+        self.lock_fd, self.lock_path = acquire_node_lock(
+            self.node.run_parent, self.ledger.trusted_uids, self.node.anchor, self.node.lock_uids
+        )
+        self.teardown["node_lock"] = str(self.lock_path)
         # This run must own the proxy table it later verifies is torn down:
         # checked before anything node-global is acquired.
         table = " ".join(cds.PROXY_NFT_TABLE)
@@ -3035,6 +3327,8 @@ class RealCluster(Cluster):
         self.rt_run_dir = self.ledger.acquire_dir(self.node.run_parent, NODE_DIR_PREFIX, 0o700, "runtime socket directory")
         self.cg_parent = self.ledger.acquire_dir(self.node.cgroup_root, NODE_DIR_PREFIX, None, "cgroup", kind="cgroup")
         previous = self.node.ip_forward.read_text(encoding="utf-8").strip()
+        self.ip_forward_initial = previous
+        self.teardown["ip_forward_initial"] = previous
         if previous != "1":
             with signals_deferred():
                 self.ip_forward_item = self.ledger.add(
@@ -3088,15 +3382,43 @@ class RealCluster(Cluster):
 
     def ip_forward_step(self) -> str | None:
         item = self.ip_forward_item
-        if item is None:
+        initial = item["previous"] if item is not None else self.ip_forward_initial
+        if initial is None:
             return None
-        self.node.ip_forward.write_text(f"{item['previous']}\n", encoding="utf-8")
+        self.teardown["ip_forward_initial"] = initial
+        if item is not None:
+            self.node.ip_forward.write_text(f"{initial}\n", encoding="utf-8")
+            now = self.node.ip_forward.read_text(encoding="utf-8").strip()
+            self.teardown["ip_forward_final"] = now
+            self.teardown["ip_forward_restored_to"] = now
+            if now != initial:
+                return f"net.ipv4.ip_forward is {now!r} after restoring {initial!r}"
+            self.ledger.done(item)
+            return None
+        # Started at `initial` (e.g. "1") and harness did not write it: still
+        # read back at teardown on every run and fail if it drifted.
         now = self.node.ip_forward.read_text(encoding="utf-8").strip()
-        self.teardown["ip_forward_restored_to"] = now
-        if now != item["previous"]:
-            return f"net.ipv4.ip_forward is {now!r} after restoring {item['previous']!r}"
-        self.ledger.done(item)
-        return None
+        if now == initial:
+            self.teardown["ip_forward_final"] = now
+            return None
+        drifted = self.ledger.add(
+            "sysctl",
+            f"net.ipv4.ip_forward drifted from {initial} to {now} during run",
+            f"echo {shlex.quote(initial)} > {shlex.quote(str(self.node.ip_forward))}",
+            previous=initial,
+        )
+        try:
+            self.node.ip_forward.write_text(f"{initial}\n", encoding="utf-8")
+            after = self.node.ip_forward.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            self.teardown["ip_forward_final"] = now
+            return f"net.ipv4.ip_forward drifted from {initial!r} to {now!r} and could not be restored: {exc}"
+        self.teardown["ip_forward_final"] = after
+        self.teardown["ip_forward_restored_to"] = after
+        if after != initial:
+            return f"net.ipv4.ip_forward drifted from {initial!r} to {now!r} and is {after!r} after restoring {initial!r}"
+        self.ledger.done(drifted)
+        return f"net.ipv4.ip_forward changed from {initial!r} to {now!r} during the run (restored to {after!r})"
 
     def cgroup_step(self) -> str | None:
         item = self.ledger.item_for(self.cg_parent)
@@ -3118,16 +3440,27 @@ class RealCluster(Cluster):
 
     def unmount_step(self) -> str | None:
         """Unmount what the pods left mounted strictly beneath this run's work
-        directory (deepest first), and verify that nothing is left."""
-        if self.ledger.item_for(self.run_dir) is None:
+        directory (deepest first), verifying the acquired device and inode
+        BEFORE enumerating or unmounting any descendants."""
+        item = self.ledger.item_for(self.run_dir)
+        if item is None:
             return None
+        state = acquired_dir_state(item)
+        if state == "gone":
+            return None
+        if state == "replaced":
+            return f"{item['path']} is no longer the work directory this run created (not unmounting)"
         mounted = mounts_beneath(str(self.run_dir), self.node.mountinfo())
         errors = []
         for mount_point in mounted:
+            if acquired_dir_state(item) != "same":
+                return f"{item['path']} is no longer the work directory this run created (stopped unmounting)"
             proc = self.node.umount(mount_point)
             if proc.returncode != 0:
                 errors.append(f"umount -l {mount_point}: {(proc.stderr or '').strip()}")
         self.teardown["unmounted"] = len(mounted)
+        if acquired_dir_state(item) != "same":
+            return f"{item['path']} is no longer the work directory this run created (cannot verify unmounts)"
         left = mounts_beneath(str(self.run_dir), self.node.mountinfo())
         if left:
             self.ledger.add(
@@ -3136,6 +3469,16 @@ class RealCluster(Cluster):
                 "; ".join(f"umount -l {shlex.quote(m)}" for m in left),
             )
             return f"{len(left)} mount(s) could not be unmounted: {left[:5]} {errors[:3]}"
+        return None
+
+    def release_lock_step(self) -> str | None:
+        if self.lock_fd is None:
+            return None
+        fd, self.lock_fd = self.lock_fd, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
         return None
 
     def teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
@@ -3147,6 +3490,9 @@ class RealCluster(Cluster):
             ("runtime socket directory", self.rt_dir_step),
             ("pod mounts", self.unmount_step),
         ]
+
+    def post_teardown_steps(self) -> list[tuple[str, Callable[[], str | None]]]:
+        return [("node lock", self.release_lock_step)]
 
 
 # ---------------------------------------------------------------------------
@@ -3182,6 +3528,7 @@ class LocalRun:
         self.base = pathlib.Path(args.work_dir)
         self.base_created = False
         self.base_identity: dict[str, Any] | None = None
+        self.base_item: dict[str, Any] | None = None
         self.ledger: Ledger | None = None
         self.run_dir: pathlib.Path | None = None
         self.cluster: Cluster | None = None
@@ -3189,14 +3536,14 @@ class LocalRun:
 
     def acquire(self) -> pathlib.Path:
         """The base work directory (trusted, or created as one new entry of a
-        trusted parent) and, inside it, this run's fresh work directory."""
+        trusted parent) and, inside it, this run's fresh 0700 work directory."""
         base, anchor = self.base, self.node.anchor
         reasons = untrusted_reasons(str(base.parent), self.trusted_uids, anchor, sticky_ok=True)
         check(not reasons, f"--work-dir {base}: its parent cannot be trusted: {'; '.join(reasons)}")
         with signals_deferred():
             try:
-                os.mkdir(base, 0o755)
-                os.chmod(base, 0o755)
+                os.mkdir(base, 0o700)
+                os.chmod(base, 0o700)
                 st = os.lstat(base)
                 self.base_created = True
                 self.base_identity = {"path": str(base), "dev": st.st_dev, "ino": st.st_ino}
@@ -3208,8 +3555,16 @@ class LocalRun:
         # pre-flight keeps it in its own base directory.
         note_dir = self.node.note_dir or (self.node.run_parent if os.geteuid() == 0 else base)
         self.ledger = Ledger(note_dir, self.trusted_uids, anchor)
-        # 0755 like the CoreDNS gate: pod mounts live beneath it (data/ itself is 0700).
-        self.run_dir = self.ledger.acquire_dir(base, RUN_DIR_PREFIX, 0o755, "work directory")
+        if self.base_created and not self.args.work_dir_explicit and self.base_identity is not None and note_dir != base:
+            self.base_item = self.ledger.add(
+                "base-dir",
+                f"base directory {base}",
+                f"rmdir -- {shlex.quote(str(base))}",
+                path=str(base),
+                dev=self.base_identity["dev"],
+                ino=self.base_identity["ino"],
+            )
+        self.run_dir = self.ledger.acquire_dir(base, RUN_DIR_PREFIX, 0o700, "work directory")
         return self.run_dir
 
     def make_cluster(self) -> Cluster:
@@ -3242,22 +3597,49 @@ class LocalRun:
 
     def base_step(self) -> str | None:
         """The base directory is the caller's whenever `--work-dir` named it
-        or it existed already: then it is left alone. One this run created is
-        removed with `rmdir`, so only when nothing is left in it and only if
-        it still names the same directory (device and inode)."""
-        if self.base_created and not self.args.work_dir_explicit:
-            if self.base_identity is not None and acquired_dir_state(self.base_identity) != "same":
-                self.teardown["base_dir_kept"] = str(self.base)
-                return None
-            try:
-                os.rmdir(self.base)
-            except OSError:
-                self.teardown["base_dir_kept"] = str(self.base)
+        or it existed already: then it is left alone. One this run created for
+        the default path is removed with `rmdir` only after rechecking its
+        acquired `(dev, ino)` and verifying removal; unexpected failures
+        propagate into the verdict and keep a recovery record."""
+        if not self.base_created or self.args.work_dir_explicit:
+            return None
+        if self.args.keep_workdir:
+            self.teardown["base_dir_kept"] = str(self.base)
+            if self.ledger is not None:
+                self.ledger.done(self.base_item)
+            return None
+        state = acquired_dir_state(self.base_identity) if self.base_identity is not None else "gone"
+        if state == "gone":
+            if self.ledger is not None:
+                self.ledger.done(self.base_item)
+            return None
+        if state == "replaced":
+            self.teardown["base_dir_kept"] = str(self.base)
+            return f"{self.base} is no longer the base directory this run created (not touched)"
+        try:
+            os.rmdir(self.base)
+        except FileNotFoundError:
+            if self.ledger is not None:
+                self.ledger.done(self.base_item)
+            return None
+        except OSError as exc:
+            self.teardown["base_dir_kept"] = str(self.base)
+            if self.ledger is not None and self.ledger.note_dir == self.base:
+                self.teardown.setdefault("left_behind", []).append(f"base directory {self.base}")
+            return f"could not remove base directory {self.base}: {exc.strerror or exc}"
+        if os.path.lexists(self.base):
+            self.teardown["base_dir_kept"] = str(self.base)
+            return f"base directory {self.base} still exists after rmdir"
+        if self.ledger is not None:
+            self.ledger.done(self.base_item)
         return None
 
     def steps(self) -> list[tuple[str, Callable[[], str | None]]]:
         cluster_steps = self.cluster.teardown_steps() if self.cluster is not None else []
-        return [*cluster_steps, ("work directory", self.run_dir_step), ("recovery note", self.note_step), ("base directory", self.base_step)]
+        post_steps = self.cluster.post_teardown_steps() if self.cluster is not None else []
+        if self.ledger is not None and self.ledger.note_dir != self.base:
+            return [*cluster_steps, ("work directory", self.run_dir_step), ("base directory", self.base_step), ("recovery note", self.note_step), *post_steps]
+        return [*cluster_steps, ("work directory", self.run_dir_step), ("recovery note", self.note_step), ("base directory", self.base_step), *post_steps]
 
 
 def run_local(args: argparse.Namespace, node: Node | None = None, guard: SignalGuard | None = None) -> dict[str, Any]:
@@ -3280,7 +3662,7 @@ def run_local(args: argparse.Namespace, node: Node | None = None, guard: SignalG
         try:
             run_dir = run.acquire()
             cache = pathlib.Path(args.cache_dir) if args.cache_dir else pins.default_cache_dir()
-            bins, helm_meta = resolve_clients(cache)
+            bins, helm_meta = resolve_clients(cache, run_dir / "clients", run.trusted_uids, run.node.anchor)
             cluster = run.make_cluster()
             cluster.start()  # type: ignore[attr-defined]
             rec = Recorder(client_env(run_dir, cluster.kubeconfig), run_dir, bins)
@@ -3299,8 +3681,10 @@ def run_local(args: argparse.Namespace, node: Node | None = None, guard: SignalG
             log(f"FAIL: {exc}")
 
     def teardown() -> None:
-        log("tearing down: only what this run acquired")
-        teardown_failures.extend(run_teardown(run.steps()))
+        try:
+            log("tearing down: only what this run acquired")
+        finally:
+            teardown_failures.extend(run_teardown(run.steps()))
         for failure in teardown_failures:
             log(f"TEARDOWN FAILED: {failure}")
 
@@ -3350,9 +3734,11 @@ def build_stage_tar() -> bytes:
 
 
 def remote_stage_script(parent: str) -> str:
-    """Shell snippet (run as the SSH user) that prints `<created> <dir>`: an
-    exclusive 0700 staging directory under `parent`, and whether `parent`
-    itself had to be created (only its last component ever is).
+    """Shell snippet (run as the SSH user) that prints
+    `<created> <dir> <stage_dev:ino> <parent_dev:ino>`: an exclusive 0700
+    staging directory under `parent`, whether `parent` itself had to be
+    created (only its last component ever is), and the `(st_dev, st_ino)`
+    identities of both directories for verified cleanup.
 
     What `sudo python3` later runs from there must not be swappable by anyone
     else, so the rule of `untrusted_reasons` is applied to `parent` AND every
@@ -3380,16 +3766,96 @@ def remote_stage_script(parent: str) -> str:
         'if [ "$o" != "$me" ] && [ "$o" != 0 ]; then echo "stage path component $p is owned by uid $o" >&2; exit 3; fi; '
         'if [ $(( 0$m & 022 )) -ne 0 ]; then echo "stage path component $p is group/world-writable ($m)" >&2; exit 3; fi; '
         f'd=$(mktemp -d -- "$p/{RUN_DIR_PREFIX}stage-XXXXXXXXXX"); chmod 0700 -- "$d"; '
-        'mkdir -m 0700 -- "$d/bin"; printf "%s %s\\n" "$created" "$d"'
+        'mkdir -m 0700 -- "$d/bin"; '
+        'sid=$(stat -c "%d:%i" -- "$d"); pid=$(stat -c "%d:%i" -- "$p"); '
+        'printf "%s %s %s %s\\n" "$created" "$d" "$sid" "$pid"'
     )
 
 
-def parse_stage_output(out: str, work_dir: str) -> tuple[bool, str]:
-    """`<created> <dir>` of `remote_stage_script` -> (parent created, staging dir)."""
-    created, _, stage_dir = out.strip().partition(" ")
+def parse_stage_output(out: str, work_dir: str) -> dict[str, Any]:
+    """`<created> <dir> <stage_dev:ino> <parent_dev:ino>` of
+    `remote_stage_script` -> verified staging metadata."""
+    parts = out.strip().split(" ")
+    if len(parts) != 4:
+        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
+    created, stage_dir, stage_id, parent_id = parts
     if created not in ("0", "1") or not stage_dir:
         raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
-    return created == "1", validate_run_dir_under_base(stage_dir, work_dir)
+    if re.fullmatch(r"\d+:\d+", stage_id) is None or re.fullmatch(r"\d+:\d+", parent_id) is None:
+        raise VerificationError(f"invalid device:inode identity in remote staging output: {out!r}")
+    return {
+        "parent_created": created == "1",
+        "stage_dir": validate_run_dir_under_base(stage_dir, work_dir),
+        "stage_id": stage_id,
+        "parent_id": parent_id,
+    }
+
+
+def remote_cleanup_script(
+    stage_dir: str,
+    stage_id: str,
+    parent_dir: str,
+    parent_id: str,
+    remove_parent: bool,
+    use_sudo: bool = True,
+) -> str:
+    """Shell snippet that verifies the acquired `(dev, ino)` identities BEFORE
+    removing `stage_dir` (and, when `remove_parent` is True, `parent_dir`),
+    verifies removal afterwards, and exits non-zero on any mismatch or error."""
+    validate_run_dir_under_base(stage_dir, parent_dir)
+    check(re.fullmatch(r"\d+:\d+", stage_id) is not None, f"invalid stage identity {stage_id!r}")
+    check(re.fullmatch(r"\d+:\d+", parent_id) is not None, f"invalid parent identity {parent_id!r}")
+    qs, qsid = shlex.quote(stage_dir), shlex.quote(stage_id)
+    qp, qpid = shlex.quote(parent_dir.rstrip("/")), shlex.quote(parent_id)
+    rm_prefix = "sudo " if use_sudo else ""
+    rm_cmd = (
+        f'{rm_prefix}sh -c '
+        '\'set -eu; [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %d:%i -- "$1")" = "$2" ] && rm -rf --one-file-system -- "$1"\' '
+        '_ "$s" "$sid"'
+    )
+    script = (
+        "set -u; rc=0; "
+        f"s={qs}; sid={qsid}; p={qp}; pid={qpid}; "
+        'if [ -e "$s" ] || [ -L "$s" ]; then '
+        'if [ -L "$s" ] || [ ! -d "$s" ]; then echo "stage dir $s is no longer a directory (not touched)" >&2; rc=1; '
+        'else got=$(stat -c "%d:%i" -- "$s" 2>&1 || true); '
+        'if [ "$got" != "$sid" ]; then echo "stage dir $s identity changed ($got != $sid; not touched)" >&2; rc=1; '
+        f'elif ! {rm_cmd}; then echo "failed to remove stage dir $s" >&2; rc=1; '
+        'elif [ -e "$s" ] || [ -L "$s" ]; then echo "stage dir $s still exists after removal" >&2; rc=1; fi; fi; fi; '
+    )
+    if remove_parent:
+        script += (
+            'if [ "$rc" -eq 0 ] && { [ -e "$p" ] || [ -L "$p" ]; }; then '
+            'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
+            'else gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
+            'if [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; rc=1; '
+            'elif ! rmdir -- "$p"; then echo "failed to remove work dir $p" >&2; rc=1; '
+            'elif [ -e "$p" ] || [ -L "$p" ]; then echo "work dir $p still exists after rmdir" >&2; rc=1; fi; fi; fi; '
+        )
+    script += 'exit "$rc"'
+    return script
+
+
+def write_remote_recovery_note(record: dict[str, Any]) -> str:
+    """Write a local 0600 recovery record when remote staging cleanup fails."""
+    lines = [
+        f"# {GATE}: remote staging cleanup failed on {record['host']} (pid {os.getpid()}).",
+        f"host: {record['host']}",
+        f"stage_dir: {record['stage_dir']} (dev:ino={record['stage_id']})",
+    ]
+    if record.get("parent_dir"):
+        lines.append(f"parent_dir: {record['parent_dir']} (dev:ino={record['parent_id']})")
+    lines.append(f"error: {record['error']}")
+    for cmd_str in record.get("undo") or []:
+        lines.append(f"undo: {cmd_str}")
+    fd, path = tempfile.mkstemp(prefix=RECOVERY_NOTE_PREFIX, suffix=".txt")
+    try:
+        os.fchmod(fd, 0o600)
+        os.pwrite(fd, ("\n".join(lines) + "\n").encode("utf-8"), 0)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
 
 
 def remote_argv(args: argparse.Namespace, stage_dir: str) -> list[str]:
@@ -3431,7 +3897,10 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
     for b in cds.REQUIRED_BINS:
         check((bin_dir / b).is_file(), f"missing local binary {bin_dir / b}")
     ssh_cmd = cds.build_ssh_base_cmd(ssh_host, args.ssh_config)
-    stage_dir, parent_created = "", False
+    stage_info: dict[str, Any] | None = None
+    report: dict[str, Any] | None = None
+    cleanup_failures: list[str] = []
+    cleanup_record: dict[str, Any] | None = None
 
     def ssh_run(remote_cmd: str, data: bytes | None = None, must: bool = True) -> subprocess.CompletedProcess[bytes]:
         proc = subprocess.run([*ssh_cmd, remote_cmd], input=data, capture_output=True, check=False)
@@ -3441,7 +3910,8 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         out = ssh_run(remote_stage_script(args.work_dir)).stdout.decode("utf-8")
-        parent_created, stage_dir = parse_stage_output(out, args.work_dir)
+        stage_info = parse_stage_output(out, args.work_dir)
+        stage_dir = stage_info["stage_dir"]
         log(f"staging binaries, chart and harness onto {ssh_host}:{stage_dir} (exclusive 0700)")
         ssh_run(f"tar -xzf - -C {shlex.quote(stage_dir)}", data=build_stage_tar())
         scp = ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
@@ -3455,14 +3925,56 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
             [*ssh_cmd, " ".join(shlex.quote(x) for x in remote_argv(args, stage_dir))],
             stdout=subprocess.PIPE, stderr=sys.stderr, text=True, check=False,
         )  # fmt: skip
-        return remote_report(run_proc.returncode, run_proc.stdout)
+        report = remote_report(run_proc.returncode, run_proc.stdout)
     finally:
-        # Only what this invocation staged: its own staging directory, and
-        # the parent only if the staging script created it for a default path.
-        if stage_dir and not args.keep_workdir:
-            ssh_run(f"sudo rm -rf --one-file-system -- {shlex.quote(stage_dir)}", must=False)
-            if parent_created and not args.work_dir_explicit:
-                ssh_run(f"rmdir -- {shlex.quote(args.work_dir.rstrip('/'))} 2>/dev/null || true", must=False)
+        # Only what this invocation staged: its own staging directory (rechecked
+        # by dev:ino), and the parent only if the staging script created it for
+        # a default path (never an explicit caller-owned --work-dir).
+        if stage_info is not None and not args.keep_workdir:
+            stage_dir = stage_info["stage_dir"]
+            remove_parent = bool(stage_info["parent_created"] and not args.work_dir_explicit)
+            cleanup_cmd = remote_cleanup_script(
+                stage_dir,
+                stage_info["stage_id"],
+                args.work_dir.rstrip("/"),
+                stage_info["parent_id"],
+                remove_parent=remove_parent,
+            )
+            cproc = ssh_run(cleanup_cmd, must=False)
+            if cproc.returncode != 0:
+                detail = (cproc.stderr or cproc.stdout).decode("utf-8", "replace").strip() or f"cleanup exited rc={cproc.returncode}"
+                undo = [f"ssh {shlex.quote(ssh_host)} 'sudo rm -rf --one-file-system -- {shlex.quote(stage_dir)}'"]
+                if remove_parent:
+                    undo.append(f"ssh {shlex.quote(ssh_host)} 'rmdir -- {shlex.quote(args.work_dir.rstrip('/'))}'")
+                cleanup_record = {
+                    "ok": False,
+                    "host": ssh_host,
+                    "stage_dir": stage_dir,
+                    "stage_id": stage_info["stage_id"],
+                    "parent_dir": args.work_dir.rstrip("/") if remove_parent else None,
+                    "parent_id": stage_info["parent_id"] if remove_parent else None,
+                    "error": detail,
+                    "undo": undo,
+                }
+                cleanup_record["recovery_note"] = write_remote_recovery_note(cleanup_record)
+                msg = f"remote staging cleanup failed on {ssh_host}: {detail} (recovery note: {cleanup_record['recovery_note']})"
+                cleanup_failures.append(msg)
+                log(f"TEARDOWN FAILED: {msg}")
+            else:
+                cleanup_record = {
+                    "ok": True,
+                    "stage_dir": stage_dir,
+                    "stage_id": stage_info["stage_id"],
+                    "parent_removed": remove_parent,
+                }
+    if report is None:
+        raise VerificationError("remote run produced no report")
+    if cleanup_record is not None:
+        report.setdefault("teardown", {})["remote_staging_cleanup"] = cleanup_record
+    if cleanup_failures:
+        report["status"] = "FAIL"
+        report["failures"] = [*cleanup_failures, *(report.get("failures") or [])]
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -3513,15 +4025,19 @@ def validate_cli_args(args: argparse.Namespace) -> None:
 
 
 def emit_report(text: str) -> None:
-    """The report on stdout. A reader that went away must not turn a finished
-    run into a crash (the verdict is also in `--report-out` and the exit status)."""
+    """The report on stdout. A reader that went away (or closed fd 1) must not
+    turn a finished run into a crash (the verdict is also in `--report-out`
+    and the exit status)."""
+    stream = sys.stdout
+    if stream is None:
+        return
     try:
-        sys.stdout.write(text + "\n")
-        sys.stdout.flush()
-    except (OSError, ValueError):
+        stream.write(text + "\n")
+        stream.flush()
+    except (OSError, ValueError, AttributeError):
         try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        except (OSError, ValueError, AttributeError):
             pass
 
 

@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -384,10 +385,19 @@ def history(*statuses: str) -> list[dict[str, Any]]:
 def wget_connect_text(host: str = BACKEND_HOST, ip: str = BACKEND_CLUSTER_IP, port: int = BACKEND_PORT) -> str:
     return (
         f"Connecting to {host}:{port} ({ip}:{port})\n"
-        "saving to '/srv/www/.fetch'\n"
-        ".fetch               100% |********************************|     2  0:00:00 ETA\n"
-        "'/srv/www/.fetch' saved\n"
+        "saving to '/srv/www/.probe.42.body'\n"
+        ".probe.42.body       100% |********************************|     2  0:00:00 ETA\n"
+        "'/srv/www/.probe.42.body' saved\n"
     )
+
+
+def backend_probe_text(
+    payload: str = "v1",
+    host: str = BACKEND_HOST,
+    ip: str = BACKEND_CLUSTER_IP,
+    port: int = BACKEND_PORT,
+) -> str:
+    return f"===CONNECT===\n{wget_connect_text(host=host, ip=ip, port=port)}\n===PAYLOAD===\n{payload}\n"
 
 
 def good_evidence(slot: str, mode: str = mod.MODE_REAL) -> dict[str, Any]:
@@ -422,7 +432,15 @@ def good_evidence(slot: str, mode: str = mod.MODE_REAL) -> dict[str, Any]:
         "mode": mode,
         "namespace": NS,
         "release": REL,
-        "chart": {"name": "rk-two-tier", "version": "0.1.0", "message": "v1", "image": "x", "token": TOKEN, "cluster_domain": CLUSTER_DOMAIN},
+        "chart": {
+            "name": "rk-two-tier",
+            "version": "0.1.0",
+            "message": "v1",
+            "image": "x",
+            "token": TOKEN,
+            "cluster_domain": CLUSTER_DOMAIN,
+            "replicas": {"backend": 1, "frontend": 1},
+        },
         "helm_version": cmd("helm", "version", stdout=version),
         "install": {
             "cmd": cmd("helm", "install", REL, "chart", "--wait", "--timeout", "180s", stdout="STATUS: deployed\n", start=T0, m_start=M0, duration=6.5),
@@ -546,9 +564,8 @@ def good_evidence(slot: str, mode: str = mod.MODE_REAL) -> dict[str, Any]:
             "observed": {
                 stage: {
                     "status": 200,
-                    "body": body,
+                    "body": backend_probe_text(payload=body),
                     "frontend_pod_ip": POD_IP_FRONTEND,
-                    "connect": {"status": 200, "body": wget_connect_text()},
                     "backend_service": {"cluster_ip": BACKEND_CLUSTER_IP, "port": BACKEND_PORT},
                     "backend_pod_ips": [POD_IP_BACKEND],
                     "backend_host": BACKEND_HOST,
@@ -924,7 +941,7 @@ class TestCrossPodFinding5(EvidenceCase):
         """Reviewer's exact mutation: DNS answers with the backend Pod IP instead of ClusterIP."""
         for slot in mod.HELM_SLOTS:
             ev = good_evidence(slot)
-            ev["cross_pod"]["observed"]["install"]["connect"]["body"] = wget_connect_text(ip=POD_IP_BACKEND)
+            ev["cross_pod"]["observed"]["install"]["body"] = backend_probe_text(payload="v1", ip=POD_IP_BACKEND)
             got = failed(ev)
             self.assertEqual(sorted(got), [self.CHECK], got)
             joined = " | ".join(got[self.CHECK])
@@ -934,25 +951,29 @@ class TestCrossPodFinding5(EvidenceCase):
     def test_relative_dns_name_without_trailing_dot_fails(self) -> None:
         ev = good_evidence("4")
         rel_host = BACKEND_HOST.rstrip(".")
-        ev["cross_pod"]["observed"]["upgrade"]["connect"]["body"] = wget_connect_text(host=rel_host)
+        ev["cross_pod"]["observed"]["upgrade"]["body"] = backend_probe_text(payload="v2", host=rel_host)
         self.assert_only_fails(ev, self.CHECK, "want the absolute Service name")
 
     def test_missing_connect_record_or_wrong_port_or_mismatched_snapshot_ip_fails(self) -> None:
         ev = good_evidence("3")
-        ev["cross_pod"]["observed"]["install"]["connect"] = {"status": 404, "body": "Not Found"}
+        ev["cross_pod"]["observed"]["install"]["body"] = "===CONNECT===\nwget: failed\n===PAYLOAD===\nv1\n"
         self.assert_only_fails(ev, self.CHECK, "did not record the address its fetch connected to")
 
         ev = good_evidence("3")
-        ev["cross_pod"]["observed"]["rollback"]["connect"]["body"] = wget_connect_text(port=9090)
+        ev["cross_pod"]["observed"]["install"]["body"] = "v1"
+        self.assert_only_fails(ev, self.CHECK, "valid atomic probe record")
+
+        ev = good_evidence("3")
+        ev["cross_pod"]["observed"]["rollback"]["body"] = backend_probe_text(payload="v1", port=9090)
         self.assert_only_fails(ev, self.CHECK, f"connected to {BACKEND_CLUSTER_IP}:9090")
 
         ev = good_evidence("4")
         ev["cross_pod"]["observed"]["install"]["backend_service"]["cluster_ip"] = "10.96.0.99"
-        ev["cross_pod"]["observed"]["install"]["connect"]["body"] = wget_connect_text(ip="10.96.0.99")
+        ev["cross_pod"]["observed"]["install"]["body"] = backend_probe_text(payload="v1", ip="10.96.0.99")
         self.assert_only_fails(ev, self.CHECK, "differs from snapshot spec.clusterIP")
 
         ev = good_evidence("3")
-        ev["cross_pod"]["observed"]["upgrade"]["body"] = "v1"
+        ev["cross_pod"]["observed"]["upgrade"]["body"] = backend_probe_text(payload="v1")
         self.assert_only_fails(ev, self.CHECK, "upgrade: frontend served")
 
         ev = good_evidence("4")
@@ -1230,8 +1251,6 @@ class TestClusterDnsFinding6(unittest.TestCase):
                 if step == "cluster-dns/preexisting":
                     return cmd(tool, *args, stdout="")
                 if step == "cluster-dns/create":
-                    return cmd(tool, *args, stdout="created\n")
-                if step == "cluster-dns/created":
                     items = []
                     for o in mod.coredns_fixture_list(TestClusterDnsFinding6.IMAGE, TestClusterDnsFinding6.CLUSTER_DNS, TestClusterDnsFinding6.DOMAIN)["items"]:
                         o = copy.deepcopy(o)
@@ -1256,10 +1275,12 @@ class TestClusterDnsFinding6(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             info = mod.setup_cluster_dns(Rec(), Kube(), pathlib.Path(td), self.IMAGE, self.CLUSTER_DNS, self.DOMAIN, True, 1.0)
-        self.assertEqual([c[0] for c in calls], ["kubectl", "kubectl", "kubectl"])
+        self.assertEqual([c[0] for c in calls], ["kubectl", "kubectl"])
         self.assertEqual(calls[0][1][:2], ["get", "-f"])
         self.assertIn("--ignore-not-found", calls[0][1])
         self.assertEqual(calls[1][1][:2], ["create", "-f"])
+        self.assertIn("-o", calls[1][1])
+        self.assertIn("json", calls[1][1])
         self.assertEqual(info["applied_with"], "kubectl create -f")
         self.assertEqual(info["service_cluster_ip"], self.CLUSTER_DNS)
 
@@ -1379,8 +1400,9 @@ class TestNodeAcquisitionFinding7(unittest.TestCase):
                 (d / "keep.txt").write_text("foreign", encoding="utf-8")
 
             args = mod.parse_args(["--node-local", "--bin-dir", str(bin_dir), "--work-dir", str(work_base)])
-            node = mod.Node(str(run_parent), str(cg_root), str(ip_fwd), str(mountinfo), anchor=str(root), note_dir=str(run_parent))
-            run = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            uids = frozenset({0, os.geteuid()})
+            node = mod.Node(str(run_parent), str(cg_root), str(ip_fwd), str(mountinfo), anchor=str(root), note_dir=str(run_parent), lock_uids=uids)
+            run = mod.LocalRun(args, node, trusted_uids=uids)
             run_dir = run.acquire()
             cluster = run.make_cluster()
             with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(mod.cds, "nft_table_exists", return_value=True):
@@ -1474,10 +1496,15 @@ class TestNodeAcquisitionFinding7(unittest.TestCase):
             good_parent = root / "stage-parent"
             proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(good_parent))], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            created, stage_dir = mod.parse_stage_output(proc.stdout, str(good_parent))
-            self.assertTrue(created)
+            staged = mod.parse_stage_output(proc.stdout, str(good_parent))
+            self.assertTrue(staged["parent_created"])
+            stage_dir = staged["stage_dir"]
             self.assertTrue(pathlib.Path(stage_dir).is_dir())
-            self.assertEqual(os.stat(stage_dir).st_mode & 0o777, 0o700)
+            st_s = os.lstat(stage_dir)
+            st_p = os.lstat(good_parent)
+            self.assertEqual(stat.S_IMODE(st_s.st_mode), 0o700)
+            self.assertEqual(staged["stage_id"], f"{st_s.st_dev}:{st_s.st_ino}")
+            self.assertEqual(staged["parent_id"], f"{st_p.st_dev}:{st_p.st_ino}")
 
             # Symlink ancestor must be refused BEFORE mkdir.
             link = root / "sym"
@@ -1772,12 +1799,13 @@ class TestChartAndInputs(unittest.TestCase):
             self.assertEqual(len([ln for ln in text.splitlines() if ln == f"kind: {kind}"]), count, kind)
         self.assertNotIn("helm.sh/hook", text)
         self.assertNotIn("kind: Job", text)
-        # Frontend readiness probe records wget's connection address and uses an absolute DNS name.
+        # Frontend readiness probe bundles wget's connect output and fetched payload atomically into one file.
         frontend = templates["frontend.yaml"]
         probe = frontend[frontend.index("readinessProbe:") : frontend.index("volumeMounts:")]
-        self.assertIn('wget -T 2 -O /srv/www/.fetch "${BACKEND_URL}/${TOKEN}/message" 2>/srv/www/.connect', probe)
-        self.assertIn("mv /srv/www/.connect /srv/www/backend-connect", probe)
-        self.assertIn("mv /srv/www/.fetch /srv/www/backend-message", probe)
+        self.assertIn('wget -T 2 -O "${t}.body" "${BACKEND_URL}/${TOKEN}/message" 2>"${t}.err"', probe)
+        self.assertIn('mv "${t}.out" /srv/www/backend-probe', probe)
+        self.assertNotIn("/srv/www/backend-connect", probe)
+        self.assertNotIn("/srv/www/backend-message", probe)
         self.assertIn('value: "http://{{ include "rk-two-tier.backendHost" . }}:{{ .Values.backend.port }}"', frontend)
         self.assertIn("{{ .Release.Name }}-backend.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}.", templates["_helpers.tpl"])
         self.assertFalse([p for p in mod.CHART_DIR.rglob("*") if p.suffix == ".md"])
@@ -2014,6 +2042,631 @@ class TestCliAndStaging(unittest.TestCase):
         script = mod.remote_stage_script("/tmp/w")
         self.assertIn(mod.RUN_DIR_PREFIX + "stage-XXXXXXXXXX", script)
         self.assertIn("umask 077", script)
+
+
+class TestR3ReviewFindings(EvidenceCase):
+    """Fail-before regression tests for all 10 P0/P1 findings and 2 P2s from the Astra R2 review."""
+
+    # --- Finding 1 (P0): EC2 simultaneous readiness + strict requested_rv < ready_rv ---
+
+    def test_r3_1_backend_availability_loss_before_frontend_ready_fails(self) -> None:
+        """Backend becomes ready, then loses availability BEFORE frontend becomes ready."""
+        for slot in mod.HELM_SLOTS:
+            for op, check_id in (
+                ("install", "install-wait-observes-readiness"),
+                ("upgrade", "upgrade-wait-observes-readiness"),
+                ("rollback", "rollback-wait-observes-readiness"),
+            ):
+                ev = good_evidence(slot)
+                events = ev[op]["rollout"]["events"]
+                # Find backend's ready Deployment event and frontend's ready Deployment event.
+                b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend")
+                f_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend")
+                self.assertLess(b_idx, f_idx)
+                # Insert a backend availability loss strictly AFTER backend ready and BEFORE frontend ready.
+                b_lost = copy.deepcopy(events[b_idx])
+                b_lost["object"]["status"]["availableReplicas"] = 0
+                b_lost["object"]["status"]["readyReplicas"] = 0
+                b_lost["object"]["status"]["conditions"][0]["status"] = "False"
+                events.insert(b_idx + 1, b_lost)
+                # Re-number RVs strictly ascending so the timeline is valid.
+                base_rv = int(events[0]["rv"])
+                for offset, e in enumerate(events):
+                    e["rv"] = str(base_rv + offset)
+                self.assert_only_fails(ev, check_id)
+
+    def test_r3_1_backend_availability_loss_before_deployed_secret_fails(self) -> None:
+        """Both Deployments become ready together, then backend loses availability before `deployed` Secret RV."""
+        ev = good_evidence("4")
+        events = ev["install"]["rollout"]["events"]
+        b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend")
+        sec_idx = max(i for i, e in enumerate(events) if e["kind"] == "secrets")
+        b_lost = copy.deepcopy(events[b_idx])
+        b_lost["object"]["status"]["availableReplicas"] = 0
+        b_lost["object"]["status"]["readyReplicas"] = 0
+        b_lost["object"]["status"]["conditions"][0]["status"] = "False"
+        events.insert(sec_idx, b_lost)
+        base_rv = int(events[0]["rv"])
+        for offset, e in enumerate(events):
+            e["rv"] = str(base_rv + offset)
+        self.assert_only_fails(ev, "install-wait-observes-readiness")
+
+    def test_r3_1_requested_rv_equal_to_ready_rv_fails(self) -> None:
+        """Direct strict `requested_rv < ready_rv` enforcement even if `waited` was True."""
+        ev = good_evidence("4")
+        events = ev["install"]["rollout"]["events"]
+        # Give all events before the deployed Secret the exact same RV so requested_rv == ready_rv.
+        first_rv = events[0]["rv"]
+        sec_idx = max(i for i, e in enumerate(events) if e["kind"] == "secrets")
+        for i in range(sec_idx):
+            events[i]["rv"] = first_rv
+        events[sec_idx]["rv"] = str(int(first_rv) + 1)
+        self.assert_only_fails(ev, "install-wait-observes-readiness", "not strictly after its template was requested")
+
+    # --- Finding 2 (P1): Timeout control requires positive replicas, Ready=False, probe failure ---
+
+    def test_r3_2_zero_replicas_and_no_pods_or_events_at_timeout_fails(self) -> None:
+        for slot in mod.HELM_SLOTS:
+            for mode in (mod.MODE_REAL, mod.MODE_FAKE):
+                ev = good_evidence(slot, mode)
+                for dep in ev["wait_timeout"]["at_return"]["objects"]["deployments"]:
+                    dep["spec"]["replicas"] = 0
+                ev["wait_timeout"]["at_return"]["objects"]["replicasets"] = []
+                ev["wait_timeout"]["at_return"]["objects"]["pods"] = []
+                ev["wait_timeout"]["events"]["json"]["items"] = []
+                self.assert_only_fails(ev, "wait-fails-with-timeout")
+
+    def test_r3_2_missing_pod_ready_condition_at_timeout_fails(self) -> None:
+        for slot in mod.HELM_SLOTS:
+            ev = good_evidence(slot, mod.MODE_REAL)
+            for p in ev["wait_timeout"]["at_return"]["objects"]["pods"]:
+                p["status"]["conditions"] = []
+            self.assert_only_fails(ev, "wait-fails-with-timeout", "want 'False'")
+
+    # --- Finding 3 (P1): Atomic single-file payload + peer capture and single HTTP read ---
+
+    def test_r3_3_frontend_template_and_cross_pod_use_single_atomic_probe_file(self) -> None:
+        frontend = (mod.CHART_DIR / "templates" / "frontend.yaml").read_text(encoding="utf-8")
+        probe = frontend[frontend.index("readinessProbe:") : frontend.index("volumeMounts:")]
+        self.assertIn("/srv/www/backend-probe", probe)
+        self.assertNotIn("/srv/www/backend-connect", probe)
+        self.assertNotIn("/srv/www/backend-message", probe)
+
+        # Verify Lifecycle.cross_pod performs only ONE HTTP path fetch (`/backend-probe`).
+        paths_fetched: list[str] = []
+        atomic_body = f"===CONNECT===\n{wget_connect_text()}\n===PAYLOAD===\nv1\n"
+
+        def fake_http(host: str, port: int, path: str, timeout: float = 3.0) -> dict[str, Any]:
+            paths_fetched.append(path)
+            return {"status": 200, "body": atomic_body}
+
+        chart = mod.chart_inputs()
+        lc = mod.Lifecycle("4", {"version": "v4.3.2"}, object(), object(), mod.MODE_REAL, chart, mod.CHART_DIR)  # type: ignore[arg-type]
+        with mock.patch.object(mod, "http_get_text", side_effect=fake_http):
+            lc.cross_pod("install", world("4"), "v1")
+        self.assertEqual(paths_fetched, ["/backend-probe"])
+
+    # --- Finding 4 (P1): sys.stderr is None must not break log() or skip teardown ---
+
+    def test_r3_4_none_stderr_does_not_raise_or_skip_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            work_base = root / "work"
+            for d in (note_dir, work_base):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+            args = mod.parse_args(["--fake-runtime", "--bin-dir", str(root), "--work-dir", str(work_base)])
+            node = mod.Node(str(note_dir), str(root), str(root / "ip"), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            with (
+                mock.patch.object(sys, "stderr", None),
+                mock.patch.object(mod, "resolve_clients", side_effect=RuntimeError("mid-run crash")),
+            ):
+                mod.log("safe with sys.stderr is None")
+                with self.assertRaisesRegex(RuntimeError, "mid-run crash"):
+                    mod.run_local(args, node=node, guard=mod.SignalGuard())
+            self.assertEqual(list(work_base.iterdir()), [])
+            self.assertEqual(list(note_dir.glob(f"{mod.RECOVERY_NOTE_PREFIX}*")), [])
+
+    # --- Finding 5 (P1): Node-local work directory must remain 0700 ---
+
+    def test_r3_5_node_local_work_dir_is_strictly_0700(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            work_base = root / "work"
+            for d in (note_dir, work_base):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+            args = mod.parse_args(["--node-local", "--bin-dir", str(root), "--work-dir", str(work_base)])
+            node = mod.Node(str(note_dir), str(root), str(root / "ip"), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            run = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            run_dir = run.acquire()
+            try:
+                self.assertEqual(stat.S_IMODE(os.lstat(run_dir).st_mode), 0o700)
+            finally:
+                self.assertEqual(mod.run_teardown(run.steps()), [])
+
+    # --- Finding 6 (P1): Client binaries copied into private 0700 staging & verified there ---
+
+    def test_r3_6_resolve_clients_stages_verified_copies_into_private_0700_dir(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            shared_cache = root / "world-cache"
+            shared_cache.mkdir()
+            os.chmod(shared_cache, 0o777)
+            stage_parent = root / "private-run"
+            stage_parent.mkdir(mode=0o700)
+            os.chmod(stage_parent, 0o700)
+
+            plat = mod.pins.host_platform()
+            kubectl_bytes = b"#!/bin/sh\necho kubectl-good\n"
+            kubectl_sha = hashlib.sha256(kubectl_bytes).hexdigest()
+
+            def make_tar(member_name: str, payload: bytes) -> tuple[bytes, str]:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    ti = tarfile.TarInfo(member_name)
+                    ti.size = len(payload)
+                    ti.mode = 0o755
+                    tf.addfile(ti, io.BytesIO(payload))
+                raw = buf.getvalue()
+                return raw, hashlib.sha256(raw).hexdigest()
+
+            h3_payload = b"#!/bin/sh\necho helm3-good\n"
+            h4_payload = b"#!/bin/sh\necho helm4-good\n"
+            h3_tar, h3_sha = make_tar("linux/helm", h3_payload)
+            h4_tar, h4_sha = make_tar("linux/helm", h4_payload)
+
+            fake_versions = {
+                "kubectl": {mod.KUBECTL_SLOT: {"version": "v1.37.0", "artifacts": {plat: {"url": "https://x/k", "sha256": kubectl_sha}}}},
+                "helm": {
+                    "3": {"version": "v3.22.1", "artifacts": {plat: {"url": "https://x/h3.tgz", "sha256": h3_sha, "member": "linux/helm"}}},
+                    "4": {"version": "v4.3.2", "artifacts": {plat: {"url": "https://x/h4.tgz", "sha256": h4_sha, "member": "linux/helm"}}},
+                },
+            }
+            # Populate the shared world-writable cache.
+            (shared_cache / "kubectl" / "v1.37.0").mkdir(parents=True)
+            (shared_cache / "kubectl" / "v1.37.0" / "kubectl").write_bytes(kubectl_bytes)
+            (shared_cache / "helm" / "v3.22.1").mkdir(parents=True)
+            (shared_cache / "helm" / "v3.22.1" / "helm.archive").write_bytes(h3_tar)
+            (shared_cache / "helm" / "v3.22.1" / "helm").write_bytes(h3_payload)
+            (shared_cache / "helm" / "v4.3.2").mkdir(parents=True)
+            (shared_cache / "helm" / "v4.3.2" / "helm.archive").write_bytes(h4_tar)
+            (shared_cache / "helm" / "v4.3.2" / "helm").write_bytes(h4_payload)
+
+            with mock.patch.object(mod.pins, "load_versions", return_value=fake_versions):
+                bins, meta = mod.resolve_clients(shared_cache, stage_parent / "clients")
+
+            # Every returned binary MUST live inside private 0700 staging, NOT in shared_cache!
+            for name, bpath in bins.items():
+                self.assertTrue(str(bpath).startswith(str(stage_parent / "clients") + "/"), (name, bpath))
+                self.assertEqual(stat.S_IMODE(os.lstat(bpath).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(stage_parent / "clients").st_mode), 0o700)
+            # Mutating the shared cache afterwards cannot affect the staged executables!
+            (shared_cache / "kubectl" / "v1.37.0" / "kubectl").write_bytes(b"EVIL")
+            self.assertEqual(bins["kubectl"].read_bytes(), kubectl_bytes)
+            self.assertEqual(meta["3"]["binary_sha256"], hashlib.sha256(h3_payload).hexdigest())
+
+    # --- Finding 7 (P1): unmount_step must check (dev, ino) before enumerating/unmounting ---
+
+    def test_r3_7_unmount_step_refuses_replacement_dir_without_unmounting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            work_base = root / "work"
+            for d in (note_dir, work_base):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            mountinfo = root / "mountinfo"
+            unmounted_calls: list[str] = []
+
+            class SpyNode(mod.Node):
+                def umount(self, mount_point: str) -> subprocess.CompletedProcess[str]:
+                    unmounted_calls.append(mount_point)
+                    return subprocess.CompletedProcess(["umount", "-l", mount_point], 0, "", "")
+
+            args = mod.parse_args(["--node-local", "--bin-dir", str(root), "--work-dir", str(work_base)])
+            node = SpyNode(str(note_dir), str(root), str(root / "ip"), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            run = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            run_dir = run.acquire()
+            run.make_cluster()
+
+            # Move run_dir aside and put a replacement directory at the same path with a mount beneath it.
+            moved = root / "original-run-dir"
+            replacement = root / "replacement-run-dir"
+            replacement.mkdir()
+            (replacement / "victim-mnt").mkdir()
+            (replacement / "victim-mnt" / "keep.txt").write_text("do-not-touch", encoding="utf-8")
+            run_dir.rename(moved)
+            replacement.rename(run_dir)
+            mountinfo.write_text(f"100 1 0:50 / {run_dir}/victim-mnt rw - tmpfs tmpfs rw\n", encoding="utf-8")
+
+            failures = mod.run_teardown(run.steps())
+            self.assertEqual(unmounted_calls, [], "umount must NOT be called on a replacement directory")
+            self.assertTrue(any("pod mounts" in f and "no longer" in f for f in failures), failures)
+            self.assertTrue((run_dir / "victim-mnt" / "keep.txt").exists())
+            self.assertTrue(pathlib.Path(run.teardown["recovery_note"]).is_file())
+
+    # --- Finding 8 (P1): Base dir & SSH staging cleanup failures propagate to FAIL ---
+
+    def test_r3_8_local_base_dir_cleanup_failure_propagates_to_fail_with_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            note_dir.mkdir(mode=0o755)
+            os.chmod(note_dir, 0o755)
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+            default_base = root / "default-base"
+            args = mod.parse_args(["--node-local", "--bin-dir", str(root)])
+            args.work_dir = str(default_base)
+            args.work_dir_explicit = False
+            node = mod.Node(str(note_dir), str(root), str(root / "ip"), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            run = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            run.acquire()
+            # Drop a stray file into default_base so os.rmdir(default_base) fails with ENOTEMPTY.
+            (default_base / "stray").write_text("x", encoding="utf-8")
+            failures = mod.run_teardown(run.steps())
+            self.assertTrue(any("base directory" in f for f in failures), failures)
+            self.assertIn("recovery_note", run.teardown)
+            self.assertTrue(pathlib.Path(run.teardown["recovery_note"]).is_file())
+
+    def test_r3_8_run_remote_fails_verdict_when_staging_cleanup_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for b in mod.cds.REQUIRED_BINS:
+                (bin_dir / b).write_text("", encoding="utf-8")
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", "/tmp/w"])
+            stage_dir = f"/tmp/w/{mod.RUN_DIR_PREFIX}stage-abcdef1234"
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                calls.append(argv)
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "mktemp -d" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                # Cleanup command fails!
+                return subprocess.CompletedProcess(argv, 1, b"", b"stage dir identity changed (not touched)\n")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+            self.assertEqual(report["status"], "FAIL")
+            self.assertTrue(any("remote staging cleanup failed" in f for f in report["failures"]), report["failures"])
+            rec = report["teardown"].get("remote_staging_cleanup") or {}
+            self.assertIs(rec.get("ok"), False)
+            self.assertTrue(rec.get("recovery_note") and pathlib.Path(rec["recovery_note"]).is_file())
+            if rec.get("recovery_note"):
+                pathlib.Path(rec["recovery_note"]).unlink(missing_ok=True)
+
+    # --- Finding 9 (P1): ip_forward rechecked even when initially "1" ---
+
+    def test_r3_9_ip_forward_initially_1_rechecked_and_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            work_base = root / "work"
+            for d in (note_dir, work_base):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            ip_fwd = root / "ip_forward"
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+            args = mod.parse_args(["--node-local", "--bin-dir", str(root), "--work-dir", str(work_base)])
+
+            # Case A: starts at 1, stays at 1 -> PASS and reports both initial and final.
+            ip_fwd.write_text("1\n", encoding="utf-8")
+            node = mod.Node(str(note_dir), str(root), str(ip_fwd), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            run = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            run.acquire()
+            cluster = run.make_cluster()
+            assert isinstance(cluster, mod.RealCluster)
+            cluster.ip_forward_initial = "1"
+            self.assertEqual(mod.run_teardown(run.steps()), [])
+            self.assertEqual(run.teardown.get("ip_forward_initial"), "1")
+            self.assertEqual(run.teardown.get("ip_forward_final"), "1")
+
+            # Case B: starts at 1, drifts to 0 during run -> FAILS and restores 1.
+            ip_fwd.write_text("0\n", encoding="utf-8")
+            run2 = mod.LocalRun(args, node, trusted_uids=frozenset({0, os.geteuid()}))
+            run2.acquire()
+            cluster2 = run2.make_cluster()
+            assert isinstance(cluster2, mod.RealCluster)
+            cluster2.ip_forward_initial = "1"
+            failures = mod.run_teardown(run2.steps())
+            self.assertTrue(any("net.ipv4.ip_forward" in f for f in failures), failures)
+            self.assertEqual(ip_fwd.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(run2.teardown.get("ip_forward_initial"), "1")
+            self.assertEqual(run2.teardown.get("ip_forward_final"), "1")
+
+    # --- Finding 10 (P1): Per-node lock prevents concurrent real runs ---
+
+    def test_r3_10_per_node_lock_excludes_concurrent_real_runs_until_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            run_parent = root / "run"
+            cg_root = root / "cgroup"
+            work_base = root / "work"
+            bin_dir = root / "bin"
+            for d in (run_parent, cg_root, work_base, bin_dir):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            for b in mod.cds.REQUIRED_BINS:
+                (bin_dir / b).write_text("", encoding="utf-8")
+            ip_fwd = root / "ip_forward"
+            ip_fwd.write_text("1\n", encoding="utf-8")
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+
+            args = mod.parse_args(["--node-local", "--bin-dir", str(bin_dir), "--work-dir", str(work_base)])
+            uids = frozenset({0, os.geteuid()})
+            node = mod.Node(str(run_parent), str(cg_root), str(ip_fwd), str(mountinfo), anchor=str(root), note_dir=str(run_parent), lock_uids=uids)
+
+            # Run 1 acquires the per-node lock (we stop right after lock acquisition via mocked spawn).
+            run1 = mod.LocalRun(args, node, trusted_uids=uids)
+            run1.acquire()
+            c1 = run1.make_cluster()
+            nft_calls = 0
+
+            def fake_nft() -> bool:
+                nonlocal nft_calls
+                nft_calls += 1
+                return False
+
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(mod.cds, "nft_table_exists", side_effect=fake_nft),
+                mock.patch.object(mod.cds, "ensure_cni_plugins", side_effect=mod.VerificationError("stop-after-lock")),
+            ):
+                with self.assertRaisesRegex(mod.VerificationError, "stop-after-lock"):
+                    c1.start()
+            self.assertEqual(nft_calls, 1)
+
+            # While run1 has not torn down yet, run2 MUST fail on lock exclusion BEFORE nft_table_exists!
+            run2 = mod.LocalRun(args, node, trusted_uids=uids)
+            run2.acquire()
+            c2 = run2.make_cluster()
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(mod.cds, "nft_table_exists", side_effect=fake_nft),
+            ):
+                with self.assertRaisesRegex(mod.VerificationError, "already active"):
+                    c2.start()
+            self.assertEqual(nft_calls, 1, "run2 must fail on node lock BEFORE nftables precheck")
+            self.assertEqual(mod.run_teardown(run2.steps()), [])
+
+            # After run1 completes teardown, a 3rd run CAN acquire the lock again.
+            self.assertEqual(mod.run_teardown(run1.steps()), [])
+            run3 = mod.LocalRun(args, node, trusted_uids=uids)
+            run3.acquire()
+            c3 = run3.make_cluster()
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(mod.cds, "nft_table_exists", side_effect=fake_nft),
+                mock.patch.object(mod.cds, "ensure_cni_plugins", side_effect=mod.VerificationError("stop-3")),
+            ):
+                with self.assertRaisesRegex(mod.VerificationError, "stop-3"):
+                    c3.start()
+            self.assertEqual(nft_calls, 2)
+            self.assertEqual(mod.run_teardown(run3.steps()), [])
+
+    # --- P2 #1: Compact report preserves timeout Pod UID, container state, and probe event ---
+
+    def test_r3_p2_1_compact_report_preserves_timeout_pod_uid_containers_and_probe_event(self) -> None:
+        ev = good_evidence("4", mod.MODE_REAL)
+        small = mod.compact(ev)
+        wt_pods = small["wait_timeout"]["at_return"]["objects"]["pods"]
+        backend_pod = [p for p in wt_pods if "-backend-" in p["name"]][0]
+        self.assertTrue(backend_pod.get("uid"))
+        self.assertTrue(backend_pod.get("containers"))
+        self.assertIs(backend_pod["containers"][0].get("running"), True)
+        wt_events = small["wait_timeout"]["events"].get("events") or []
+        matching = [
+            e
+            for e in wt_events
+            if e.get("uid") == backend_pod["uid"]
+            and e.get("reason") == "Unhealthy"
+            and str(e.get("message") or "").startswith("Readiness probe failed")
+        ]
+        self.assertTrue(matching, wt_events)
+
+    # --- P2 #2: CoreDNS setup captures UIDs directly from `kubectl create -f ... -o json` ---
+
+    def test_r3_p2_2_setup_cluster_dns_captures_uids_from_kubectl_create_json(self) -> None:
+        helper = TestClusterDnsFinding6()
+        created, state = helper.good_dns_state()
+        calls: list[tuple[str, list[str]]] = []
+
+        class Rec:
+            def run(self, step: str, tool: str, args: list[str], timeout: float = 60.0, parse_json: bool = False) -> dict[str, Any]:
+                calls.append((step, list(args)))
+                if step == "cluster-dns/preexisting":
+                    return cmd(tool, *args, stdout="")
+                if step == "cluster-dns/create":
+                    items = []
+                    for o in mod.coredns_fixture_list(helper.IMAGE, helper.CLUSTER_DNS, helper.DOMAIN)["items"]:
+                        o = copy.deepcopy(o)
+                        o["metadata"]["uid"] = created[mod.fixture_key(o)]
+                        items.append(o)
+                    return cmd(tool, *args, stdout=json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+                raise AssertionError(f"unexpected extra kubectl step {step!r}")
+
+        class Kube:
+            def get(self, path: str, timeout: float = 15.0) -> tuple[int, Any]:
+                if path.endswith("/deployments/coredns"):
+                    return 200, state["deployment"]
+                if path.endswith("/services/kube-dns"):
+                    return 200, state["service"]
+                if path.endswith("/replicasets"):
+                    return 200, {"items": state["replicasets"]}
+                if path.endswith("/pods"):
+                    return 200, {"items": state["pods"]}
+                if path.endswith("/endpointslices"):
+                    return 200, {"items": state["endpointslices"]}
+                return 404, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            info = mod.setup_cluster_dns(Rec(), Kube(), pathlib.Path(td), helper.IMAGE, helper.CLUSTER_DNS, helper.DOMAIN, True, 1.0)
+        self.assertEqual([c[0] for c in calls], ["cluster-dns/preexisting", "cluster-dns/create"])
+        self.assertEqual(calls[1][1][:2], ["create", "-f"])
+        self.assertIn("-o", calls[1][1])
+        self.assertIn("json", calls[1][1])
+        self.assertEqual(info["created"], created)
+
+    def test_r3_extra_closed_fd2_subprocess_and_log_exception_in_teardown(self) -> None:
+        """Real Python startup with fd 2 closed (`sys.stderr is None`) and `log()` raising during teardown."""
+        script = (
+            "import sys; sys.path.insert(0, " + repr(str(TOOLS_DIR)) + "); "
+            "import test_helm_chart_installs as mod; "
+            "assert sys.stderr is None; mod.log('closed fd2 ok'); print('OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            preexec_fn=lambda: os.close(2),
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+        # Even if log() itself raises unexpectedly, teardown's finally still executes run_teardown.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            note_dir = root / "run"
+            work_base = root / "work"
+            for d in (note_dir, work_base):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            mountinfo = root / "mountinfo"
+            mountinfo.write_text("", encoding="utf-8")
+            args = mod.parse_args(["--fake-runtime", "--bin-dir", str(root), "--work-dir", str(work_base)])
+            node = mod.Node(str(note_dir), str(root), str(root / "ip"), str(mountinfo), anchor=str(root), note_dir=str(note_dir))
+            with (
+                mock.patch.object(mod, "log", side_effect=RuntimeError("log exploded")),
+                mock.patch.object(mod, "resolve_clients", side_effect=RuntimeError("mid-run crash")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mod.run_local(args, node=node, guard=mod.SignalGuard())
+            self.assertEqual(list(work_base.iterdir()), [])
+            self.assertEqual(list(note_dir.glob(f"{mod.RECOVERY_NOTE_PREFIX}*")), [])
+
+    def test_r3_extra_resolve_clients_rejects_tampered_shared_cache(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            shared_cache = root / "world-cache"
+            shared_cache.mkdir()
+            os.chmod(shared_cache, 0o777)
+            stage_parent = root / "private-run"
+            stage_parent.mkdir(mode=0o700)
+            os.chmod(stage_parent, 0o700)
+            plat = mod.pins.host_platform()
+            good_sha = hashlib.sha256(b"good-kubectl").hexdigest()
+            fake_versions = {
+                "kubectl": {mod.KUBECTL_SLOT: {"version": "v1.37.0", "artifacts": {plat: {"url": "https://x/k", "sha256": good_sha}}}},
+                "helm": {"3": {"version": "v3.22.1", "artifacts": {}}, "4": {"version": "v4.3.2", "artifacts": {}}},
+            }
+            (shared_cache / "kubectl" / "v1.37.0").mkdir(parents=True)
+            (shared_cache / "kubectl" / "v1.37.0" / "kubectl").write_bytes(b"TAMPERED")
+            with mock.patch.object(mod.pins, "load_versions", return_value=fake_versions):
+                with self.assertRaisesRegex(mod.VerificationError, "failed SHA-256 verification"):
+                    mod.resolve_clients(shared_cache, stage_parent / "clients")
+
+    def test_r3_extra_remote_cleanup_script_verifies_identities_and_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+
+            # 1. Normal default cleanup removes stage_dir and parent_dir.
+            p1 = root / "p1"
+            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p1))], capture_output=True, text=True, check=False)
+            self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            info1 = mod.parse_stage_output(st_proc.stdout, str(p1))
+            cl1 = mod.remote_cleanup_script(info1["stage_dir"], info1["stage_id"], str(p1), info1["parent_id"], remove_parent=True, use_sudo=False)
+            r1 = subprocess.run(["sh", "-c", cl1], capture_output=True, text=True, check=False)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertFalse(p1.exists())
+
+            # 2. Replaced stage_dir is NOT deleted and returns non-zero.
+            p2 = root / "p2"
+            st_proc2 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p2))], capture_output=True, text=True, check=False)
+            info2 = mod.parse_stage_output(st_proc2.stdout, str(p2))
+            sd2 = pathlib.Path(info2["stage_dir"])
+            moved2 = root / "moved-sd2"
+            repl2 = root / "repl-sd2"
+            repl2.mkdir()
+            (repl2 / "victim.txt").write_text("keep", encoding="utf-8")
+            sd2.rename(moved2)
+            repl2.rename(sd2)
+            cl2 = mod.remote_cleanup_script(info2["stage_dir"], info2["stage_id"], str(p2), info2["parent_id"], remove_parent=True, use_sudo=False)
+            r2 = subprocess.run(["sh", "-c", cl2], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("identity changed", r2.stderr)
+            self.assertTrue((sd2 / "victim.txt").exists())
+
+            # 3. Explicit caller parent (remove_parent=False) preserves parent_dir.
+            p3 = root / "p3"
+            st_proc3 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p3))], capture_output=True, text=True, check=False)
+            info3 = mod.parse_stage_output(st_proc3.stdout, str(p3))
+            cl3 = mod.remote_cleanup_script(info3["stage_dir"], info3["stage_id"], str(p3), info3["parent_id"], remove_parent=False, use_sudo=False)
+            r3 = subprocess.run(["sh", "-c", cl3], capture_output=True, text=True, check=False)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertFalse(pathlib.Path(info3["stage_dir"]).exists())
+            self.assertTrue(p3.is_dir())
+
+            # 4. Non-empty default parent fails rmdir with non-zero.
+            p4 = root / "p4"
+            st_proc4 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p4))], capture_output=True, text=True, check=False)
+            info4 = mod.parse_stage_output(st_proc4.stdout, str(p4))
+            (p4 / "stray").write_text("x", encoding="utf-8")
+            cl4 = mod.remote_cleanup_script(info4["stage_dir"], info4["stage_id"], str(p4), info4["parent_id"], remove_parent=True, use_sudo=False)
+            r4 = subprocess.run(["sh", "-c", cl4], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r4.returncode, 0)
+            self.assertIn("failed to remove work dir", r4.stderr)
+
+    def test_r3_extra_node_lock_rejects_symlink_and_untrusted_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            run_parent = root / "run"
+            run_parent.mkdir(mode=0o755)
+            os.chmod(run_parent, 0o755)
+            uids = frozenset({0, os.geteuid()})
+            # Symlink at lock path rejected via O_NOFOLLOW.
+            (run_parent / mod.NODE_LOCK_NAME).symlink_to(root / "target")
+            with self.assertRaisesRegex(mod.VerificationError, "could not open per-node lock"):
+                mod.acquire_node_lock(run_parent, uids, anchor=str(root), lock_uids=uids)
+            (run_parent / mod.NODE_LOCK_NAME).unlink()
+            # Untrusted owner (e.g. non-root when lock_uids={0}) rejected.
+            if os.geteuid() != 0:
+                with self.assertRaisesRegex(mod.VerificationError, "owned by untrusted uid"):
+                    mod.acquire_node_lock(run_parent, uids, anchor=str(root), lock_uids=frozenset({0}))
 
 
 if __name__ == "__main__":

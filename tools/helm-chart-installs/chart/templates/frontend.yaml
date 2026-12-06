@@ -49,19 +49,24 @@ spec:
               containerPort: {{ .Values.frontend.port }}
               protocol: TCP
           # Ready only while the backend answers through its Service DNS name
-          # (cluster DNS + ClusterIP + endpoints). The fetched payload is then
-          # published at /backend-message, and wget's own record of the
-          # address it connected to ("Connecting to <host> (<ip>:<port>)")
-          # at /backend-connect.
+          # (cluster DNS + ClusterIP + endpoints). Both wget's peer connect
+          # record ("Connecting to <host> (<ip>:<port>)") and the fetched
+          # payload from that SAME successful invocation are bundled into one
+          # temp file and atomically renamed to /srv/www/backend-probe.
           readinessProbe:
             exec:
               command:
                 - /bin/sh
                 - -c
                 - >-
-                  wget -T 2 -O /srv/www/.fetch "${BACKEND_URL}/${TOKEN}/message" 2>/srv/www/.connect
-                  && mv /srv/www/.connect /srv/www/backend-connect
-                  && mv /srv/www/.fetch /srv/www/backend-message
+                  t="/srv/www/.probe.$$";
+                  if wget -T 2 -O "${t}.body" "${BACKEND_URL}/${TOKEN}/message" 2>"${t}.err"
+                  && { printf '===CONNECT===\n'; cat "${t}.err"; printf '\n===PAYLOAD===\n'; cat "${t}.body"; } > "${t}.out"
+                  && mv "${t}.out" /srv/www/backend-probe; then
+                    rm -f "${t}.body" "${t}.err";
+                  else
+                    rc=$?; rm -f "${t}.body" "${t}.err" "${t}.out"; exit "$rc";
+                  fi
             initialDelaySeconds: {{ .Values.probe.initialDelaySeconds }}
             periodSeconds: {{ .Values.probe.periodSeconds }}
             timeoutSeconds: {{ .Values.probe.timeoutSeconds }}
