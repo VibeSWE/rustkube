@@ -2699,13 +2699,13 @@ fn r3b_p1_6_malformed_timestamp_and_window_rejected_and_hpa_holds_replicas() {
     assert_eq!(out_res_good.result, Ok(()));
     assert_eq!(out_res_good.scale_updates, vec![1]);
 
-    // (c) Direct decoder checks for raw/object/external malformed `windowSeconds` & `timestamp`.
+    // (c) Direct decoder checks for raw/object/external malformed `window`/`windowSeconds` & `timestamp`.
     let bad_custom = MetricsFetch::new(|q: MetricsQuery| {
         let item = match q.api {
             "external" => serde_json::json!({
                 "metricName": "q",
                 "timestamp": "2026-01-01T00:00:00Z",
-                "windowSeconds": "thirty",
+                "window": "thirty",
                 "value": "1"
             }),
             _ => serde_json::json!({
@@ -2727,4 +2727,203 @@ fn r3b_p1_6_malformed_timestamp_and_window_rejected_and_hpa_holds_replicas() {
         api_version: "v1".to_owned(),
     };
     assert!(block_on(client.get_object_metric("q", "default", &obj, &sel)).is_err());
+}
+
+/// Astra R3 P1-4: strictly select the wire JSON field name for `WindowSeconds`
+/// by API and version (`"window"` on `external.metrics.k8s.io/v1beta1` and
+/// `custom.metrics.k8s.io/v1beta1`; `"windowSeconds"` on
+/// `custom.metrics.k8s.io/v1beta2`) and enforce signed `i64` bounds so malformed
+/// adapter replies never drive HPA downscaling.
+#[test]
+fn r4_p1_4_metrics_window_field_strictly_matches_api_version() {
+    use super::metrics::{MetricsClient as _, MetricsFetch, MetricsQuery, RestMetricsClient};
+    use crate::registry::ResourceRegistry;
+
+    let run_hpa = |scenario: Scenario, fetch: MetricsFetch| -> Outcome {
+        let pods = scenario.pods();
+        let calc = ReplicaCalculator {
+            metrics: RestMetricsClient::new(fetch, ResourceRegistry::builtin()),
+            pods: Arc::new(move |_, _| pods.clone()),
+            cpu_initialization_period: Duration::from_secs(2 * 60),
+            delay_of_initial_readiness_status: Duration::from_secs(10),
+        };
+        let core = Horizontal::new(calc);
+        core.track("test-namespace", "test-hpa");
+        core.state()
+            .recommendations
+            .insert(KEY.to_owned(), Vec::new());
+        let control = scenario.control();
+        let hpa = scenario.hpa();
+        let mut events = Vec::new();
+        let result = block_on(core.reconcile_autoscaler(&control, &hpa, NOW, &mut events));
+        let statuses = control.status_updates.lock().unwrap();
+        Outcome {
+            result,
+            scale_updates: control.scale_updates.lock().unwrap().clone(),
+            status: statuses.last().cloned(),
+            status_writes: statuses.len(),
+            events,
+        }
+    };
+
+    let malformed_values: &[(&str, serde_json::Value)] = &[
+        ("string", serde_json::json!("thirty")),
+        ("bool", serde_json::json!(true)),
+        ("float", serde_json::json!(30.5)),
+        ("negative", serde_json::json!(-1)),
+        (
+            "out_of_i64_range",
+            serde_json::json!(9_223_372_036_854_775_808u64),
+        ),
+    ];
+
+    // 1. `external.metrics.k8s.io/v1beta1` uses JSON `"window"`.
+    let ext_scenario = Scenario {
+        min_replicas: 1,
+        max_replicas: 10,
+        spec_replicas: 5,
+        status_replicas: 5,
+        metrics_target: vec![external_metric("qps", Some(1000), None)],
+        ..Scenario::default()
+    };
+    for (label, bad_val) in malformed_values {
+        let bad_val = bad_val.clone();
+        let fetch = MetricsFetch::new(move |_: MetricsQuery| {
+            let v = bad_val.clone();
+            Box::pin(async move {
+                Ok(vec![serde_json::json!({
+                    "metricName": "qps",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "window": v,
+                    "value": "100m"
+                })])
+            })
+        });
+        let out = run_hpa(ext_scenario.clone(), fetch);
+        assert!(out.result.is_err(), "external v1beta1 {label}: must reject");
+        assert!(
+            out.scale_updates.is_empty(),
+            "external v1beta1 {label}: HPA must hold 5 replicas, got {:?}",
+            out.scale_updates
+        );
+        assert_eq!(out.status.as_ref().unwrap().status.desired_replicas, 5);
+        assert!(out.has_condition("ScalingActive", "False", "FailedGetExternalMetric"));
+    }
+    let valid_ext = MetricsFetch::new(|_: MetricsQuery| {
+        Box::pin(async move {
+            Ok(vec![serde_json::json!({
+                "metricName": "qps",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "window": 30,
+                "value": "100m"
+            })])
+        })
+    });
+    let out_ext_ok = run_hpa(ext_scenario, valid_ext);
+    assert_eq!(out_ext_ok.result, Ok(()));
+    assert_eq!(out_ext_ok.scale_updates, vec![1]);
+
+    // 2. `custom.metrics.k8s.io/v1beta1` (`"window"`) AND
+    //    `custom.metrics.k8s.io/v1beta2` (`"windowSeconds"`).
+    let sel = Selector::everything();
+    let obj_ref = CrossVersionObjectReference {
+        kind: "Service".to_owned(),
+        name: "web".to_owned(),
+        api_version: "v1".to_owned(),
+    };
+    let pods_scenario = Scenario {
+        min_replicas: 1,
+        max_replicas: 10,
+        spec_replicas: 5,
+        status_replicas: 5,
+        metrics_target: vec![pods_metric("rps", 1000)],
+        ..Scenario::default()
+    };
+
+    for (version, field) in [("v1beta1", "window"), ("v1beta2", "windowSeconds")] {
+        for (label, bad_val) in malformed_values {
+            let bad_val = bad_val.clone();
+            let make_fetch = || {
+                let v = bad_val.clone();
+                MetricsFetch::new(move |_: MetricsQuery| {
+                    let v = v.clone();
+                    Box::pin(async move {
+                        let items: Vec<serde_json::Value> = (0..5)
+                            .map(|i| {
+                                let mut m = serde_json::json!({
+                                    "describedObject": { "name": format!("test-pod-{i}") },
+                                    "timestamp": "2026-01-01T00:00:00Z",
+                                    "value": "100m"
+                                });
+                                m.as_object_mut()
+                                    .unwrap()
+                                    .insert(field.to_owned(), v.clone());
+                                m
+                            })
+                            .collect();
+                        Ok(items)
+                    })
+                })
+                .with_custom_version_discovery(move || Box::pin(async move { Ok(version) }))
+            };
+
+            // Full HPA reconcile must reject and hold 5 replicas (no downscale to 1).
+            let out = run_hpa(pods_scenario.clone(), make_fetch());
+            assert!(
+                out.result.is_err(),
+                "custom {version} pods {label}: must reject"
+            );
+            assert!(
+                out.scale_updates.is_empty(),
+                "custom {version} pods {label}: HPA must hold 5 replicas"
+            );
+            assert_eq!(out.status.as_ref().unwrap().status.desired_replicas, 5);
+            assert!(out.has_condition("ScalingActive", "False", "FailedGetPodsMetric"));
+
+            // Object metric must also reject the exact version's malformed field.
+            let obj_v = bad_val.clone();
+            let obj_fetch = MetricsFetch::new(move |_: MetricsQuery| {
+                let v = obj_v.clone();
+                Box::pin(async move {
+                    let mut m = serde_json::json!({
+                        "describedObject": { "name": "web" },
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "value": "100m"
+                    });
+                    m.as_object_mut().unwrap().insert(field.to_owned(), v);
+                    Ok(vec![m])
+                })
+            })
+            .with_custom_version_discovery(move || Box::pin(async move { Ok(version) }));
+            let obj_client = RestMetricsClient::new(obj_fetch, ResourceRegistry::builtin());
+            assert!(
+                block_on(obj_client.get_object_metric("rps", "default", &obj_ref, &sel)).is_err(),
+                "custom {version} object {label}: must reject"
+            );
+        }
+
+        // Valid integer on the version's wire field succeeds and parses exact Duration.
+        let ok_fetch = MetricsFetch::new(move |_: MetricsQuery| {
+            Box::pin(async move {
+                let mut m = serde_json::json!({
+                    "describedObject": { "name": "test-pod-0" },
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "value": "100m"
+                });
+                m.as_object_mut()
+                    .unwrap()
+                    .insert(field.to_owned(), serde_json::json!(45));
+                Ok(vec![m])
+            })
+        })
+        .with_custom_version_discovery(move || Box::pin(async move { Ok(version) }));
+        let client = RestMetricsClient::new(ok_fetch, ResourceRegistry::builtin());
+        let raw = block_on(client.get_raw_metric("rps", "default", &sel, &sel))
+            .expect("valid custom metric window must parse");
+        assert_eq!(raw["test-pod-0"].window, Duration::from_secs(45));
+        assert_eq!(raw["test-pod-0"].value, 100);
+        let obj_val = block_on(client.get_object_metric("rps", "default", &obj_ref, &sel))
+            .expect("valid custom object metric window must parse");
+        assert_eq!(obj_val, 100);
+    }
 }

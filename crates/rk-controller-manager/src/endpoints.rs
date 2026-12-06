@@ -678,7 +678,7 @@ where
                 })),
                 ..DeleteOptions::default()
             };
-            match self
+            return match self
                 .ctx
                 .sink
                 .delete_typed::<EpObj>(
@@ -689,11 +689,18 @@ where
                 )
                 .await
             {
-                Ok(_) => {}
-                Err(e) if is_not_found(&e) || is_conflict(&e) => {}
-                Err(e) => return Err(e),
-            }
-            return Ok(ReconcileAction::Done);
+                Ok(_) => Ok(ReconcileAction::Done),
+                Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
+                // A 409 Conflict means the Endpoints object changed after our
+                // informer observed its UID/RV (e.g. an annotation edit on a
+                // still-managed Endpoints, or ownership removal). Because the
+                // Endpoints informer intentionally ignores `Modified` events
+                // and the deleted Service will not re-enqueue this key,
+                // requeue so we re-read the fresh Endpoints, recheck ownership,
+                // and either retry deletion or leave a manual replacement alone.
+                Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
+                Err(e) => Err(e),
+            };
         };
 
         if !service_wants_endpoints(&svc) {
@@ -973,5 +980,534 @@ mod tests {
         assert!(truncate_subsets(&mut subsets, 3));
         assert_eq!(subsets.first().unwrap().addresses.len(), 3);
         assert!(subsets.first().unwrap().not_ready_addresses.is_empty());
+    }
+
+    /// Astra R3 P1-5: When guarded Endpoints DELETE returns 409 Conflict after
+    /// a selector-backed Service is deleted, `EndpointsController` must requeue
+    /// automatically (NOT return `Done`), re-read the updated Endpoints from the
+    /// informer, and:
+    /// 1. delete it on retry if it is still controller-managed (e.g. concurrent
+    ///    annotation update);
+    /// 2. preserve it without another DELETE if ownership was removed on the
+    ///    concurrent edit.
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn r4_p1_5_guarded_delete_conflict_requeues_and_rechecks_ownership() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use rk_api_meta::Status;
+        use rk_client_api::mock::{MockClient, MockWatchHandle, MockWatchStream};
+        use rk_client_api::{
+            ClientError, ClientWatchEvent, CollectionRef, ContentFormat, DeleteCollectionOptions,
+            DeleteCollectionResult, DeleteResult, EncodedBody, GetOptions, ListOptions, ListResult,
+            ObjectRef, PatchBody, PatchOptions, RawObject, RequestContext, ResourceObject,
+            Subresource, WatchOptions,
+        };
+        use rk_controller_runtime::{LiveWriteSink, RuntimeClock};
+        use rk_informer::{SharedInformerFactory, ShutdownController};
+
+        #[derive(Clone)]
+        struct RoutedWatchClient {
+            inner: MockClient,
+            streams: Arc<Mutex<BTreeMap<String, MockWatchStream>>>,
+        }
+
+        impl RkClient for RoutedWatchClient {
+            type Watch = MockWatchStream;
+            type TypedWatch<T: ResourceObject> =
+                rk_client_api::MappedWatchStream<MockWatchStream, T>;
+
+            fn preferred_format(&self) -> ContentFormat {
+                self.inner.preferred_format()
+            }
+
+            fn get(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                opts: &GetOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner.get(ctx, target, opts)
+            }
+
+            fn list(
+                &self,
+                ctx: &RequestContext,
+                collection: &CollectionRef,
+                opts: &ListOptions,
+            ) -> impl core::future::Future<Output = Result<ListResult<RawObject>, ClientError>> + Send
+            {
+                self.inner.list(ctx, collection, opts)
+            }
+
+            fn create(
+                &self,
+                ctx: &RequestContext,
+                collection: &CollectionRef,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner.create(ctx, collection, body, opts)
+            }
+
+            fn update(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner.update(ctx, target, body, opts)
+            }
+
+            fn patch(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                patch: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner.patch(ctx, target, patch, opts)
+            }
+
+            fn delete(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                opts: &DeleteOptions,
+            ) -> impl core::future::Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send
+            {
+                self.inner.delete(ctx, target, opts)
+            }
+
+            fn delete_collection(
+                &self,
+                ctx: &RequestContext,
+                collection: &CollectionRef,
+                opts: &DeleteCollectionOptions,
+            ) -> impl core::future::Future<Output = Result<DeleteCollectionResult, ClientError>> + Send
+            {
+                self.inner.delete_collection(ctx, collection, opts)
+            }
+
+            fn watch(
+                &self,
+                _ctx: &RequestContext,
+                collection: &CollectionRef,
+                _opts: &WatchOptions,
+            ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send
+            {
+                let res = self
+                    .streams
+                    .lock()
+                    .unwrap()
+                    .remove(&collection.gvr.resource)
+                    .ok_or_else(|| ClientError::stream_closed("no test watch stream"));
+                core::future::ready(res)
+            }
+
+            fn watch_typed<T: ResourceObject>(
+                &self,
+                ctx: &RequestContext,
+                namespace: NamespaceScope,
+                opts: &WatchOptions,
+            ) -> impl core::future::Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send
+            {
+                rk_client_api::watch_typed_mapped(self, ctx, namespace, opts)
+            }
+
+            fn get_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                opts: &GetOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner.get_subresource(ctx, target, subresource, opts)
+            }
+
+            fn update_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner
+                    .update_subresource(ctx, target, subresource, body, opts)
+            }
+
+            fn patch_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                patch: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner
+                    .patch_subresource(ctx, target, subresource, patch, opts)
+            }
+
+            fn create_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send
+            {
+                self.inner
+                    .create_subresource(ctx, target, subresource, body, opts)
+            }
+        }
+
+        struct EpTestState {
+            live_rv: String,
+            mutate_once: Option<EpObj>,
+            delete_rvs: Vec<String>,
+            deleted: bool,
+        }
+
+        #[derive(Clone)]
+        struct ConflictOnceSink {
+            inner: LiveWriteSink<RoutedWatchClient>,
+            ep_watch: MockWatchHandle,
+            state: Arc<Mutex<BTreeMap<String, EpTestState>>>,
+        }
+
+        impl WriteSink for ConflictOnceSink {
+            fn preferred_format(&self) -> ContentFormat {
+                self.inner.preferred_format()
+            }
+
+            fn create(
+                &self,
+                ctx: &RequestContext,
+                collection: &CollectionRef,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner.create(ctx, collection, body, opts)
+            }
+
+            fn update(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner.update(ctx, target, body, opts)
+            }
+
+            fn patch(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                patch: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner.patch(ctx, target, patch, opts)
+            }
+
+            fn delete(
+                &self,
+                _ctx: &RequestContext,
+                target: &ObjectRef,
+                opts: &DeleteOptions,
+            ) -> impl core::future::Future<
+                Output = Result<DeleteResult<RawObject>, ControllerError>,
+            > + Send {
+                let name = target.name.clone();
+                let pre_rv = opts
+                    .preconditions
+                    .as_deref()
+                    .and_then(|p| p.resource_version.clone())
+                    .unwrap_or_default();
+                let result = {
+                    let mut guard = self.state.lock().unwrap();
+                    let entry = guard.get_mut(&name).expect("tracked endpoints");
+                    entry.delete_rvs.push(pre_rv.clone());
+                    if let Some(updated) = entry.mutate_once.take() {
+                        entry
+                            .live_rv
+                            .clone_from(&updated.0.metadata.resource_version);
+                        let raw = RawObject::from_body(
+                            updated
+                                .encode(ContentFormat::Protobuf)
+                                .expect("encode updated Endpoints"),
+                        )
+                        .with_resource_version(updated.0.metadata.resource_version.clone());
+                        assert!(self.ep_watch.push_event(ClientWatchEvent::Modified(raw)));
+                    }
+                    if pre_rv != entry.live_rv {
+                        Err(ControllerError::from(ClientError::from_status(Status {
+                            code: 409,
+                            reason: "Conflict".to_owned(),
+                            message: format!(
+                                "resourceVersion precondition failed: got {pre_rv}, live {}",
+                                entry.live_rv
+                            ),
+                            ..Status::default()
+                        })))
+                    } else {
+                        entry.deleted = true;
+                        Ok(DeleteResult::Status(Box::new(Status {
+                            code: 200,
+                            status: "Success".to_owned(),
+                            ..Status::default()
+                        })))
+                    }
+                };
+                core::future::ready(result)
+            }
+
+            fn create_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                body: EncodedBody,
+                opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner
+                    .create_subresource(ctx, target, subresource, body, opts)
+            }
+
+            fn update_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                body: EncodedBody,
+                opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner
+                    .update_subresource(ctx, target, subresource, body, opts)
+            }
+
+            fn patch_subresource(
+                &self,
+                ctx: &RequestContext,
+                target: &ObjectRef,
+                subresource: &Subresource,
+                patch: PatchBody,
+                opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                self.inner
+                    .patch_subresource(ctx, target, subresource, patch, opts)
+            }
+        }
+
+        let make_svc = |name: &str, uid: &str, rv: &str| -> SvcObj {
+            let mut s = Service::default();
+            s.metadata.name = name.to_owned();
+            s.metadata.namespace = "default".to_owned();
+            s.metadata.uid = uid.to_owned();
+            s.metadata.resource_version = rv.to_owned();
+            s.spec.cluster_ip = "10.96.0.10".to_owned();
+            s.spec.selector = Some(BTreeMap::from([("app".to_owned(), name.to_owned())]));
+            Kube::new(s)
+        };
+        let make_ep =
+            |name: &str, uid: &str, rv: &str, managed: bool, ann: Option<&str>| -> EpObj {
+                let mut ep = Endpoints::default();
+                ep.metadata.name = name.to_owned();
+                ep.metadata.namespace = "default".to_owned();
+                ep.metadata.uid = uid.to_owned();
+                ep.metadata.resource_version = rv.to_owned();
+                if managed {
+                    ep.metadata.labels = Some(BTreeMap::from([(
+                        LABEL_MANAGED_BY.to_owned(),
+                        CONTROLLER_NAME.to_owned(),
+                    )]));
+                }
+                if let Some(v) = ann {
+                    ep.metadata.annotations = Some(BTreeMap::from([(
+                        "example.com/note".to_owned(),
+                        v.to_owned(),
+                    )]));
+                }
+                Kube::new(ep)
+            };
+
+        let mock = MockClient::new();
+        let svc_ann = make_svc("ann-svc", "uid-svc-ann", "1");
+        let ep_ann = make_ep("ann-svc", "uid-ep-ann", "10", true, None);
+        let svc_unm = make_svc("unm-svc", "uid-svc-unm", "1");
+        let ep_unm = make_ep("unm-svc", "uid-ep-unm", "10", true, None);
+
+        for svc in [&svc_ann, &svc_unm] {
+            let raw = RawObject::from_body(svc.encode(ContentFormat::Protobuf).unwrap())
+                .with_resource_version(svc.0.metadata.resource_version.clone());
+            mock.seed_object(
+                &ObjectRef::new(
+                    SvcObj::gvr(),
+                    NamespaceScope::namespaced("default"),
+                    &svc.0.metadata.name,
+                ),
+                raw,
+            )
+            .unwrap();
+        }
+        for ep in [&ep_ann, &ep_unm] {
+            let raw = RawObject::from_body(ep.encode(ContentFormat::Protobuf).unwrap())
+                .with_resource_version(ep.0.metadata.resource_version.clone());
+            mock.seed_object(
+                &ObjectRef::new(
+                    EpObj::gvr(),
+                    NamespaceScope::namespaced("default"),
+                    &ep.0.metadata.name,
+                ),
+                raw,
+            )
+            .unwrap();
+        }
+
+        let (svc_watch, svc_stream) = MockWatchStream::pair();
+        let (_pod_watch, pod_stream) = MockWatchStream::pair();
+        let (ep_watch, ep_stream) = MockWatchStream::pair();
+        let client = RoutedWatchClient {
+            inner: mock,
+            streams: Arc::new(Mutex::new(BTreeMap::from([
+                ("services".to_owned(), svc_stream),
+                ("pods".to_owned(), pod_stream),
+                ("endpoints".to_owned(), ep_stream),
+            ]))),
+        };
+
+        let factory = SharedInformerFactory::new(client.clone());
+        let informers = EndpointsInformers {
+            services: factory.informer::<SvcObj>().unwrap(),
+            pods: factory.informer::<PodObj>().unwrap(),
+            endpoints: factory.informer::<EpObj>().unwrap(),
+        };
+        let factory_handle = factory.start().unwrap();
+        factory_handle
+            .wait_for_cache_sync()
+            .await
+            .expect("informers sync");
+
+        let state = Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "ann-svc".to_owned(),
+                EpTestState {
+                    live_rv: "10".to_owned(),
+                    mutate_once: Some(make_ep("ann-svc", "uid-ep-ann", "11", true, Some("edited"))),
+                    delete_rvs: Vec::new(),
+                    deleted: false,
+                },
+            ),
+            (
+                "unm-svc".to_owned(),
+                EpTestState {
+                    live_rv: "10".to_owned(),
+                    mutate_once: Some(make_ep("unm-svc", "uid-ep-unm", "11", false, None)),
+                    delete_rvs: Vec::new(),
+                    deleted: false,
+                },
+            ),
+        ])));
+        let sink = ConflictOnceSink {
+            inner: LiveWriteSink::new(client.clone()),
+            ep_watch: ep_watch.clone(),
+            state: Arc::clone(&state),
+        };
+        let ctx = ControllerContext::new(
+            client,
+            sink,
+            RequestContext::default(),
+            RuntimeClock::System,
+        );
+        let ctrl = EndpointsController::new(ctx, &informers)
+            .into_controller(ControllerConfig::new("endpoints-p1-5-test"), &informers)
+            .unwrap();
+        let shutdown = ShutdownController::new();
+        let sig = shutdown.signal();
+        let ctrl_task = tokio::spawn(async move { ctrl.run(sig).await });
+
+        // Delete both selector-backed Services via the Service watch stream.
+        assert!(
+            svc_watch.push_event(ClientWatchEvent::Deleted(
+                RawObject::from_body(svc_ann.encode(ContentFormat::Protobuf).unwrap())
+                    .with_resource_version("2"),
+            ))
+        );
+        assert!(
+            svc_watch.push_event(ClientWatchEvent::Deleted(
+                RawObject::from_body(svc_unm.encode(ContentFormat::Protobuf).unwrap())
+                    .with_resource_version("2"),
+            ))
+        );
+
+        // Wait until `ann-svc` is deleted after requeue AND `unm-svc` has seen
+        // its initial 409 conflict and updated informer cache.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let done = {
+                let guard = state.lock().unwrap();
+                let ann_deleted = guard.get("ann-svc").is_some_and(|e| e.deleted);
+                let unm_tried = guard
+                    .get("unm-svc")
+                    .is_some_and(|e| !e.delete_rvs.is_empty());
+                ann_deleted && unm_tried
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let any requeue for `unm-svc` finish and verify it does NOT delete.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        shutdown.shutdown();
+        let stats = ctrl_task.await.unwrap().unwrap();
+        let _ = factory_handle.shutdown_and_join().await;
+
+        let guard = state.lock().unwrap();
+        let ann = guard.get("ann-svc").unwrap();
+        assert!(
+            ann.deleted,
+            "managed Endpoints must be deleted after 409 Conflict requeue; attempts={:?}",
+            ann.delete_rvs
+        );
+        assert!(
+            ann.delete_rvs.first().map(String::as_str) == Some("10")
+                && ann.delete_rvs.last().map(String::as_str) == Some("11"),
+            "must retry guarded DELETE with fresh RV 11 after RV 10 conflicted: {:?}",
+            ann.delete_rvs
+        );
+
+        let unm = guard.get("unm-svc").unwrap();
+        assert!(
+            !unm.deleted,
+            "Endpoints whose managed-by label was removed on the concurrent edit must be preserved"
+        );
+        assert!(
+            unm.delete_rvs.iter().all(|rv| rv == "10"),
+            "requeued pass seeing ownership removed must NOT issue a DELETE at RV 11: {:?}",
+            unm.delete_rvs
+        );
+        assert!(
+            stats.requeued >= 2,
+            "both 409 Conflicts must have requeued through the controller workqueue: {stats:?}"
+        );
     }
 }

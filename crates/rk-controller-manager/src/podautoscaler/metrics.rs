@@ -470,8 +470,20 @@ fn parse_json_window(v: Option<&serde_json::Value>, field: &str) -> Result<Durat
     }
 }
 
-/// Strictly parses optional `*int64` `windowSeconds` fields on custom and
-/// external metrics, rejecting non-integer or negative values.
+/// Wire JSON field name for `WindowSeconds` (`*int64`) in `custom.metrics.k8s.io`:
+/// `v1beta1` serializes it as `"window"`, whereas `v1beta2` uses `"windowSeconds"`.
+fn custom_metrics_window_field(version: &str) -> &'static str {
+    if version == "v1beta1" {
+        "window"
+    } else {
+        "windowSeconds"
+    }
+}
+
+/// Strictly parses optional `*int64` window-seconds fields (`window` in
+/// `external.metrics.k8s.io/v1beta1` and `custom.metrics.k8s.io/v1beta1`;
+/// `windowSeconds` in `custom.metrics.k8s.io/v1beta2`), rejecting non-integer,
+/// out-of-`i64`-range, and negative values.
 fn parse_json_window_seconds(
     v: Option<&serde_json::Value>,
     field: &str,
@@ -479,9 +491,12 @@ fn parse_json_window_seconds(
     match v {
         None | Some(serde_json::Value::Null) => Ok(DEFAULT_METRIC_WINDOW),
         Some(serde_json::Value::Number(n)) => n
-            .as_u64()
+            .as_i64()
+            .and_then(|secs| u64::try_from(secs).ok())
             .map(Duration::from_secs)
-            .ok_or_else(|| format!("invalid {field}: expected non-negative integer, got {n}")),
+            .ok_or_else(|| {
+                format!("invalid {field}: expected non-negative int64 integer, got {n}")
+            }),
         Some(other) => Err(format!("invalid {field}: expected integer, got {other}")),
     }
 }
@@ -623,6 +638,7 @@ impl MetricsClient for RestMetricsClient {
                 metric_label_selector: metric_selector.to_string(),
             })
             .await?;
+        let window_field = custom_metrics_window_field(version);
         let mut res = PodMetricsInfo::new();
         for m in &items {
             if !m.is_object() {
@@ -638,7 +654,7 @@ impl MetricsClient for RestMetricsClient {
             };
             let timestamp = parse_json_time(m.get("timestamp"), "timestamp").map_err(fail)?;
             let window =
-                parse_json_window_seconds(m.get("windowSeconds"), "windowSeconds").map_err(fail)?;
+                parse_json_window_seconds(m.get(window_field), window_field).map_err(fail)?;
             let value = parse_json_milli(m.get("value"), "value").map_err(fail)?;
             res.insert(
                 name.to_owned(),
@@ -711,9 +727,10 @@ impl MetricsClient for RestMetricsClient {
                 if !one.is_object() {
                     return Err(fail("expected MetricValue JSON object item".to_owned()));
                 }
+                let window_field = custom_metrics_window_field(version);
                 let _ = parse_json_time(one.get("timestamp"), "timestamp").map_err(fail)?;
-                let _ = parse_json_window_seconds(one.get("windowSeconds"), "windowSeconds")
-                    .map_err(fail)?;
+                let _ =
+                    parse_json_window_seconds(one.get(window_field), window_field).map_err(fail)?;
                 parse_json_milli(one.get("value"), "value").map_err(fail)
             }
             other => Err(fail(format!(
@@ -751,8 +768,9 @@ impl MetricsClient for RestMetricsClient {
             validate_optional_string(m.get("metricName"), "metricName").map_err(fail)?;
             validate_optional_string_map(m.get("metricLabels"), "metricLabels").map_err(fail)?;
             let _ = parse_json_time(m.get("timestamp"), "timestamp").map_err(fail)?;
-            let _ =
-                parse_json_window_seconds(m.get("windowSeconds"), "windowSeconds").map_err(fail)?;
+            // `external.metrics.k8s.io/v1beta1`: `ExternalMetricValue.WindowSeconds`
+            // serializes as JSON `"window"`.
+            let _ = parse_json_window_seconds(m.get("window"), "window").map_err(fail)?;
             out.push(parse_json_milli(m.get("value"), "value").map_err(fail)?);
         }
         Ok(out)

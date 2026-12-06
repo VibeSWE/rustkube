@@ -9977,7 +9977,8 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
     use rustkube_server_single::authz::{
         BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
-        MIGRATION_V6_CONTROLLER_MANAGER,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        controller_manager_rest_cluster_role_r1,
     };
 
     const ROLE_NODECLIENT: &str =
@@ -9998,6 +9999,22 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
         let h = SingleNodeServer::start(durable()).await.unwrap();
         let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
 
+        // Simulate a stock pre-CSR R1 (`f28ebc48`) store with widened/aggregated
+        // target roles so v6 genuinely attempts CSR binding installation.
+        let mut rest_role = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER_REST,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        rest_role.0.rules = controller_manager_rest_cluster_role_r1().rules;
+        remote
+            .update_typed(&ctx, &rest_role, &UpdateOptions::default())
+            .await
+            .unwrap();
         for b in [
             BINDING_NODE_AUTOAPPROVE_ROTATION,
             BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
@@ -10109,6 +10126,22 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
         let h = SingleNodeServer::start(durable()).await.unwrap();
         let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
 
+        // Simulate a stock pre-CSR R1 (`f28ebc48`) store with widened/aggregated
+        // target roles so v6 genuinely attempts CSR binding installation.
+        let mut rest_role = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER_REST,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        rest_role.0.rules = controller_manager_rest_cluster_role_r1().rules;
+        remote
+            .update_typed(&ctx, &rest_role, &UpdateOptions::default())
+            .await
+            .unwrap();
         for b in [
             BINDING_NODE_AUTOAPPROVE_ROTATION,
             BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,

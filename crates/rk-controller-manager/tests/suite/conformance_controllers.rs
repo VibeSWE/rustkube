@@ -907,9 +907,15 @@ async fn r3b_p1_7_endpoints_cleanup_guards_empty_cache_manual_replacement_and_pi
     assert_ne!(created_replacement.metadata.uid, raced_uid);
 
     deletes.lock().unwrap().clear();
-    ctrl.sync(&ObjectKey::namespaced("p17-ns", "raced-manual"))
+    let conflict_action = ctrl
+        .sync(&ObjectKey::namespaced("p17-ns", "raced-manual"))
         .await
         .unwrap();
+    assert_eq!(
+        conflict_action,
+        rk_controller_runtime::ReconcileAction::Requeue,
+        "guarded DELETE 409 Conflict must requeue so controller rechecks ownership"
+    );
     {
         let recorded = deletes.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -926,6 +932,281 @@ async fn r3b_p1_7_endpoints_cleanup_guards_empty_cache_manual_replacement_and_pi
         .expect("replacement manual Endpoints must survive stale-cache DELETE");
     assert_eq!(surviving.metadata.uid, created_replacement.metadata.uid);
     assert_eq!(surviving.subsets[0].addresses[0].ip, "10.99.0.99");
+}
+
+/// Astra R3 P1-5 (full FakeServer informer-driven controller test):
+/// Deleting a selector-backed Service while its managed Endpoints receives a
+/// concurrent update causes the guarded DELETE to return 409 Conflict. The
+/// controller must requeue automatically, re-read the fresh Endpoints, and:
+/// 1. delete it if still controller-managed (annotation-only update);
+/// 2. preserve it if ownership (`endpoints.kubernetes.io/managed-by`) was
+///    removed on the concurrent edit.
+#[tokio::test]
+async fn r4_p1_5_endpoints_delete_conflict_requeues_and_rechecks_ownership_fake_server() {
+    use std::sync::{Arc, Mutex};
+
+    use rk_controller_manager::Kube;
+    use rk_controller_manager::endpoints::{EndpointsController, EndpointsInformers};
+    use rk_controller_manager::util::ControllerContext;
+    use rk_controller_runtime::{ControllerConfig, LiveWriteSink, RuntimeClock, WriteSink};
+    use rk_informer::{SharedInformerFactory, ShutdownController};
+
+    type DeleteHookMap = Arc<Mutex<BTreeMap<String, (bool, bool, usize)>>>;
+
+    #[derive(Clone)]
+    struct MutateBeforeFirstDeleteSink {
+        inner: LiveWriteSink<FakeServer>,
+        server: FakeServer,
+        /// Maps Endpoints name -> `(remove_ownership, mutated_once, delete_attempts)`.
+        hooks: DeleteHookMap,
+    }
+
+    impl WriteSink for MutateBeforeFirstDeleteSink {
+        fn preferred_format(&self) -> rk_client_api::ContentFormat {
+            self.inner.preferred_format()
+        }
+
+        fn create(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            collection: &rk_client_api::CollectionRef,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::CreateOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner.create(ctx, collection, body, opts)
+        }
+
+        fn update(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::UpdateOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner.update(ctx, target, body, opts)
+        }
+
+        fn patch(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner.patch(ctx, target, patch, opts)
+        }
+
+        fn delete(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            opts: &rk_api_meta::DeleteOptions,
+        ) -> impl std::future::Future<
+            Output = Result<
+                rk_client_api::DeleteResult<rk_client_api::RawObject>,
+                rk_controller_runtime::ControllerError,
+            >,
+        > + Send {
+            let inner = self.inner.clone();
+            let server = self.server.clone();
+            let hooks = Arc::clone(&self.hooks);
+            let ctx = ctx.clone();
+            let target = target.clone();
+            let opts = opts.clone();
+            async move {
+                let maybe_mutate = {
+                    let mut guard = hooks.lock().unwrap();
+                    if let Some((remove_ownership, mutated, attempts)) = guard.get_mut(&target.name)
+                    {
+                        *attempts += 1;
+                        if !*mutated {
+                            *mutated = true;
+                            Some(*remove_ownership)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(remove_ownership) = maybe_mutate {
+                    if let Some(mut ep) = server.get::<Endpoints>("p15-ns", &target.name) {
+                        if remove_ownership {
+                            ep.metadata.labels = None;
+                        } else {
+                            ep.metadata
+                                .annotations
+                                .get_or_insert_with(BTreeMap::new)
+                                .insert("example.com/concurrent".to_owned(), "true".to_owned());
+                        }
+                        server.update_obj(ep).await.unwrap();
+                    }
+                }
+                inner.delete(&ctx, &target, &opts).await
+            }
+        }
+
+        fn create_subresource(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::CreateOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner
+                .create_subresource(ctx, target, subresource, body, opts)
+        }
+
+        fn update_subresource(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::UpdateOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner
+                .update_subresource(ctx, target, subresource, body, opts)
+        }
+
+        fn patch_subresource(
+            &self,
+            ctx: &rk_client_api::RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl std::future::Future<
+            Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+        > + Send {
+            self.inner
+                .patch_subresource(ctx, target, subresource, patch, opts)
+        }
+    }
+
+    let server = FakeServer::new();
+    make_ns(&server, "p15-ns").await;
+
+    let factory = SharedInformerFactory::new(server.clone());
+    let informers = EndpointsInformers {
+        services: factory.informer::<Kube<Service>>().unwrap(),
+        pods: factory.informer::<Kube<Pod>>().unwrap(),
+        endpoints: factory.informer::<Kube<Endpoints>>().unwrap(),
+    };
+    let factory_handle = factory.start().unwrap();
+    factory_handle
+        .wait_for_cache_sync()
+        .await
+        .expect("informers sync");
+
+    let hooks = Arc::new(Mutex::new(BTreeMap::from([
+        ("svc-ann".to_owned(), (false, false, 0usize)),
+        ("svc-unowned".to_owned(), (true, false, 0usize)),
+    ])));
+    let sink = MutateBeforeFirstDeleteSink {
+        inner: LiveWriteSink::new(server.clone()),
+        server: server.clone(),
+        hooks: Arc::clone(&hooks),
+    };
+    let ctx = ControllerContext::new(
+        server.clone(),
+        sink,
+        rk_client_api::RequestContext::default(),
+        RuntimeClock::System,
+    );
+    let ctrl = EndpointsController::new(ctx, &informers)
+        .into_controller(ControllerConfig::new("endpoints-p1-5-fake"), &informers)
+        .unwrap();
+    let shutdown = ShutdownController::new();
+    let sig = shutdown.signal();
+    let ctrl_task = tokio::spawn(async move { ctrl.run(sig).await });
+
+    for (name, ip) in [("svc-ann", "10.96.1.1"), ("svc-unowned", "10.96.1.2")] {
+        let mut svc = Service {
+            metadata: meta("p15-ns", name),
+            ..Service::default()
+        };
+        svc.spec.cluster_ip = ip.to_owned();
+        svc.spec.selector = Some(labels(&[("app", name)]));
+        server.create_obj(svc).await;
+    }
+
+    eventually(
+        &server,
+        "p15-ns",
+        "controller creates both managed Endpoints",
+        || {
+            ["svc-ann", "svc-unowned"].iter().all(|name| {
+                server
+                    .get::<Endpoints>("p15-ns", name)
+                    .is_some_and(|ep| ep.metadata.label(LABEL_MANAGED_BY) == Some(CONTROLLER_NAME))
+            })
+        },
+    )
+    .await;
+
+    // Delete both Services -> first guarded DELETE for each races against a
+    // concurrent Endpoints update and receives 409 Conflict from FakeServer.
+    for name in ["svc-ann", "svc-unowned"] {
+        server
+            .delete_obj::<Service>("p15-ns", name, None)
+            .await
+            .unwrap();
+    }
+
+    eventually(
+        &server,
+        "p15-ns",
+        "svc-ann Endpoints deleted after automatic 409 Conflict requeue",
+        || server.get::<Endpoints>("p15-ns", "svc-ann").is_none(),
+    )
+    .await;
+
+    eventually(
+        &server,
+        "p15-ns",
+        "svc-unowned experienced initial 409 conflict and lost managed-by label",
+        || {
+            hooks.lock().unwrap()["svc-unowned"].2 >= 1
+                && server
+                    .get::<Endpoints>("p15-ns", "svc-unowned")
+                    .is_some_and(|ep| ep.metadata.label(LABEL_MANAGED_BY).is_none())
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    shutdown.shutdown();
+    let stats = ctrl_task.await.unwrap().unwrap();
+    let _ = factory_handle.shutdown_and_join().await;
+
+    assert!(
+        server.get::<Endpoints>("p15-ns", "svc-ann").is_none(),
+        "still-managed Endpoints must be deleted on requeue"
+    );
+    assert!(
+        hooks.lock().unwrap()["svc-ann"].2 >= 2,
+        "svc-ann must have retried DELETE after initial 409 Conflict"
+    );
+    assert!(
+        server.get::<Endpoints>("p15-ns", "svc-unowned").is_some(),
+        "Endpoints whose managed-by label was removed on concurrent edit must survive"
+    );
+    assert!(
+        stats.requeued >= 2,
+        "both 409 Conflicts must have requeued: {stats:?}"
+    );
 }
 
 /// R3b P1-8 (integration): EndpointSliceMirroring preserves two distinct
