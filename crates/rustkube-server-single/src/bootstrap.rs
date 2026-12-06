@@ -45,6 +45,14 @@ use crate::authz::{
     strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
     write_rbac_migration_marker,
 };
+use crate::authz::{
+    LEGACY_ROLE_NODE_CONTROLLER, LEGACY_ROLE_SA_CONTROLLER, MIGRATION_V1_CONTROLLER_ROLES,
+    ROLE_CLUSTERROLE_AGGREGATION, clusterrole_aggregation_cluster_role,
+    clusterrole_aggregation_cluster_role_binding, node_controller_cluster_role,
+    node_controller_cluster_role_binding, read_rbac_controller_roles_marker,
+    sa_controller_cluster_role, sa_controller_cluster_role_binding,
+    write_rbac_controller_roles_marker,
+};
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
 
@@ -1195,6 +1203,7 @@ fn is_server_managed_cluster_role(name: &str) -> bool {
             | ROLE_RBAC_SYNCER
             | ROLE_BOOTSTRAP
             | ROLE_CONTROLLER_MANAGER
+            | ROLE_CLUSTERROLE_AGGREGATION
     )
 }
 
@@ -1536,6 +1545,12 @@ where
     // `ClusterRole/system:rk-bootstrap`.
     migrate_controller_manager_rbac(client, &ctx, store, needs_full_bootstrap).await?;
     migrate_r1_bootstrap_cluster_role(client, &ctx, store, needs_full_bootstrap).await?;
+    migrate_controller_roles(client, &ctx, store).await?;
+
+    // Wave 6: upstream `rbac/bootstrap-roles` union reconciliation of the
+    // per-controller `system:controller:*` roles and bindings that exist
+    // (every start; absent ones are only created by the one-time migration).
+    reconcile_upstream_controller_rbac(client, &ctx, false).await?;
 
     let pending_kubernetes_slice =
         slice_pending
@@ -1631,6 +1646,376 @@ pub async fn refresh_rbac_snapshot_with_ctx<C: RkClient>(
         "refresh RBAC snapshot: compaction retries exhausted: {:?}",
         last_err
     )))
+}
+
+/// One-time, idempotent [`MIGRATION_V1_CONTROLLER_ROLES`] migration (any
+/// store without that marker, including a fresh one, where every step is a
+/// no-op or an already-exists):
+///
+/// * the in-process node-lifecycle and default-ServiceAccount controllers'
+///   roles move out of upstream's `system:controller:` names
+///   ([`LEGACY_ROLE_NODE_CONTROLLER`] -> `system:rk-node-controller`,
+///   [`LEGACY_ROLE_SA_CONTROLLER`] -> `system:rk-serviceaccount-controller`):
+///   each legacy role / binding that still exists is carried over with its
+///   STORED rules / subjects (administrator edits survive; an
+///   administrator-deleted legacy object is never recreated), and the legacy
+///   object is removed only when it is still exactly RustKube's old default
+///   (`uid` + `resourceVersion` preconditions). An untouched legacy
+///   `system:controller:node-controller` is therefore replaced by upstream's
+///   by [`reconcile_upstream_controller_rbac`]; a customised one stays and is
+///   union-reconciled, exactly as upstream would treat a pre-existing role;
+/// * the in-process clusterrole-aggregation controller's role and binding
+///   are created if absent;
+/// * every upstream `system:controller:*` role / binding is created if
+///   absent (fresh and upgraded stores alike) and union-reconciled.
+///
+/// THEN the marker is committed (a crash in between re-runs the idempotent
+/// steps).
+///
+/// # Errors
+/// [`ServerError`] on API or storage failure.
+pub(crate) async fn migrate_controller_roles<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &RaftStore,
+) -> Result<(), ServerError> {
+    let marker = read_rbac_controller_roles_marker(store).await?;
+    if marker.as_deref() == Some(MIGRATION_V1_CONTROLLER_ROLES) {
+        return Ok(());
+    }
+    for (legacy, role, binding) in [
+        (
+            LEGACY_ROLE_NODE_CONTROLLER,
+            node_controller_cluster_role(),
+            node_controller_cluster_role_binding(),
+        ),
+        (
+            LEGACY_ROLE_SA_CONTROLLER,
+            sa_controller_cluster_role(),
+            sa_controller_cluster_role_binding(),
+        ),
+    ] {
+        carry_over_legacy_role(client, ctx, legacy, role).await?;
+        carry_over_legacy_binding(client, ctx, legacy, binding).await?;
+    }
+    let role = clusterrole_aggregation_cluster_role();
+    let label = format!("ClusterRole/{}", role.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+    let binding = clusterrole_aggregation_cluster_role_binding();
+    let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+    reconcile_upstream_controller_rbac(client, ctx, true).await?;
+    write_rbac_controller_roles_marker(store, MIGRATION_V1_CONTROLLER_ROLES).await
+}
+
+/// Carries `ClusterRole/<legacy>` over to `desired`'s name (see
+/// [`migrate_controller_roles`]).
+async fn carry_over_legacy_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    legacy: &str,
+    desired: ClusterRole,
+) -> Result<(), ServerError> {
+    let existing = match client
+        .get_typed::<ClusterRoleObj>(ctx, NamespaceScope::Cluster, legacy, &GetOptions::default())
+        .await
+    {
+        Ok(cr) => cr.0,
+        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{legacy}: {e}"))),
+    };
+    let untouched = existing.rules == desired.rules && existing.aggregation_rule.is_none();
+    let carried = ClusterRole {
+        rules: existing.rules.clone(),
+        ..desired
+    };
+    let label = format!("ClusterRole/{}", carried.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleObj(carried), &label).await?;
+    if untouched {
+        delete_observed::<ClusterRoleObj, _>(client, ctx, legacy, &existing.metadata).await?;
+    }
+    Ok(())
+}
+
+/// Carries `ClusterRoleBinding/<legacy>` over to `desired`'s name and role
+/// (see [`migrate_controller_roles`]).
+async fn carry_over_legacy_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    legacy: &str,
+    desired: ClusterRoleBinding,
+) -> Result<(), ServerError> {
+    let existing = match client
+        .get_typed::<ClusterRoleBindingObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            legacy,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(crb) => crb.0,
+        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "get ClusterRoleBinding/{legacy}: {e}"
+            )));
+        }
+    };
+    let untouched = existing.subjects == desired.subjects && existing.role_ref.name == legacy;
+    let carried = ClusterRoleBinding {
+        subjects: existing.subjects.clone(),
+        ..desired
+    };
+    let label = format!("ClusterRoleBinding/{}", carried.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleBindingObj(carried), &label).await?;
+    if untouched {
+        delete_observed::<ClusterRoleBindingObj, _>(client, ctx, legacy, &existing.metadata)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Deletes cluster-scoped `name` only if it is still exactly the observed
+/// object (`uid` + `resourceVersion`); a concurrent change or deletion
+/// (409 / 404) leaves it alone.
+async fn delete_observed<T: ResourceObject, C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+    observed: &ObjectMeta,
+) -> Result<(), ServerError> {
+    match client
+        .delete_typed::<T>(
+            ctx,
+            NamespaceScope::Cluster,
+            name,
+            &observed_delete_preconditions(observed),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_not_found() || e.is_conflict() => Ok(()),
+        Err(e) => Err(err_bootstrap(format!("delete {name}: {e}"))),
+    }
+}
+
+/// Upstream `rbac/bootstrap-roles` post-start hook for the per-controller
+/// policy (`pkg/registry/rbac/rest/storage_rbac.go:133-134` +
+/// `ensureRBACPolicy`, `:183-260`): every
+/// [`rbac_bootstrap::controller_roles`] / [`rbac_bootstrap::controller_role_bindings`]
+/// object that exists is union-reconciled ([`rk_authz::reconcile`]: missing
+/// permissions / subjects / labels / annotations added, nothing removed,
+/// `autoupdate: "false"` respected, changed `roleRef` recreated), retrying on
+/// conflict. Like upstream it attempts every object before reporting the
+/// first failure.
+///
+/// Absent objects are created only when `create_absent` (the one-time
+/// [`migrate_controller_roles`]): unlike upstream, which recreates deleted
+/// bootstrap objects on every start, RustKube never resurrects RBAC an
+/// administrator deleted (the same guarantee every other bootstrap object
+/// has).
+///
+/// # Errors
+/// [`ServerError`] if any object could not be reconciled.
+pub(crate) async fn reconcile_upstream_controller_rbac<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    create_absent: bool,
+) -> Result<(), ServerError> {
+    let crs = client
+        .list_typed::<ClusterRoleObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .map_err(|e| err_bootstrap(format!("list ClusterRoles for reconciliation: {e}")))?;
+    let crbs = client
+        .list_typed::<ClusterRoleBindingObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .map_err(|e| err_bootstrap(format!("list ClusterRoleBindings for reconciliation: {e}")))?;
+    let mut roles: BTreeMap<String, ClusterRole> = crs
+        .items
+        .into_iter()
+        .map(|o| (o.0.metadata.name.clone(), o.0))
+        .collect();
+    let mut bindings: BTreeMap<String, ClusterRoleBinding> = crbs
+        .items
+        .into_iter()
+        .map(|o| (o.0.metadata.name.clone(), o.0))
+        .collect();
+    let mut first_err: Option<ServerError> = None;
+    for expected in rbac_bootstrap::controller_roles() {
+        let existing = roles.remove(&expected.metadata.name);
+        if existing.is_none() && !create_absent {
+            continue;
+        }
+        if let Err(e) = reconcile_controller_role(client, ctx, &expected, existing).await {
+            first_err.get_or_insert(e);
+        }
+    }
+    for expected in rbac_bootstrap::controller_role_bindings() {
+        let existing = bindings.remove(&expected.metadata.name);
+        if existing.is_none() && !create_absent {
+            continue;
+        }
+        if let Err(e) = reconcile_controller_binding(client, ctx, &expected, existing).await {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+async fn reconcile_controller_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    expected: &ClusterRole,
+    mut existing: Option<ClusterRole>,
+) -> Result<(), ServerError> {
+    use rk_authz::reconcile::{ReconcileOperation, reconcile_cluster_role};
+    let name = &expected.metadata.name;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let result = reconcile_cluster_role(existing.as_ref(), expected);
+        if result.protected {
+            return Ok(());
+        }
+        let outcome = match result.operation {
+            ReconcileOperation::None | ReconcileOperation::Recreate => return Ok(()),
+            ReconcileOperation::Create => client
+                .create_typed(ctx, &ClusterRoleObj(result.role), &CreateOptions::default())
+                .await
+                .map(drop),
+            ReconcileOperation::Update => client
+                .update_typed(ctx, &ClusterRoleObj(result.role), &UpdateOptions::default())
+                .await
+                .map(drop),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_conflict() || e.is_already_exists() || e.is_not_found() => {
+                existing = match client
+                    .get_typed::<ClusterRoleObj>(
+                        ctx,
+                        NamespaceScope::Cluster,
+                        name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(cr) => Some(cr.0),
+                    Err(e) if e.is_not_found() => None,
+                    Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{name}: {e}"))),
+                };
+            }
+            Err(e) => return Err(err_bootstrap(format!("reconcile ClusterRole/{name}: {e}"))),
+        }
+    }
+    Err(err_bootstrap(format!(
+        "reconcile ClusterRole/{name}: too many conflicts"
+    )))
+}
+
+async fn reconcile_controller_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    expected: &ClusterRoleBinding,
+    mut existing: Option<ClusterRoleBinding>,
+) -> Result<(), ServerError> {
+    use rk_authz::reconcile::{ReconcileOperation, reconcile_cluster_role_binding};
+    let name = &expected.metadata.name;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let result = reconcile_cluster_role_binding(existing.as_ref(), expected);
+        if result.protected {
+            return Ok(());
+        }
+        let outcome = match result.operation {
+            ReconcileOperation::None => return Ok(()),
+            ReconcileOperation::Recreate => {
+                // `reconcile_rolebindings.go:126-141`: delete (pinned to the
+                // observed object), then create.
+                let observed = existing
+                    .as_ref()
+                    .map(|b| b.metadata.clone())
+                    .unwrap_or_default();
+                match client
+                    .delete_typed::<ClusterRoleBindingObj>(
+                        ctx,
+                        NamespaceScope::Cluster,
+                        name,
+                        &observed_delete_preconditions(&observed),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) if e.is_conflict() => {
+                        existing = refetch_binding(client, ctx, name).await?;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(err_bootstrap(format!(
+                            "delete ClusterRoleBinding/{name}: {e}"
+                        )));
+                    }
+                }
+                client
+                    .create_typed(
+                        ctx,
+                        &ClusterRoleBindingObj(result.binding),
+                        &CreateOptions::default(),
+                    )
+                    .await
+                    .map(drop)
+            }
+            ReconcileOperation::Create => client
+                .create_typed(
+                    ctx,
+                    &ClusterRoleBindingObj(result.binding),
+                    &CreateOptions::default(),
+                )
+                .await
+                .map(drop),
+            ReconcileOperation::Update => client
+                .update_typed(
+                    ctx,
+                    &ClusterRoleBindingObj(result.binding),
+                    &UpdateOptions::default(),
+                )
+                .await
+                .map(drop),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_conflict() || e.is_already_exists() || e.is_not_found() => {
+                existing = refetch_binding(client, ctx, name).await?;
+            }
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "reconcile ClusterRoleBinding/{name}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(format!(
+        "reconcile ClusterRoleBinding/{name}: too many conflicts"
+    )))
+}
+
+async fn refetch_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+) -> Result<Option<ClusterRoleBinding>, ServerError> {
+    match client
+        .get_typed::<ClusterRoleBindingObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(crb) => Ok(Some(crb.0)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}"))),
+    }
 }
 
 #[cfg(test)]

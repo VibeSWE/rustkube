@@ -20,6 +20,12 @@
 //!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
 //!   deleted in an active namespace) and retries failed creates with bounded
 //!   exponential backoff.
+//! * **ClusterRole Aggregation Controller**
+//!   (`system:rk-clusterrole-aggregation-controller`): upstream
+//!   `pkg/controller/clusterroleaggregation` — writes every aggregated
+//!   `ClusterRole`'s `.rules` (server-side apply, field manager
+//!   `clusterrole-aggregation-controller`, `force`) whenever any
+//!   `ClusterRole` changes.
 
 use core::future::Future;
 use std::collections::BTreeMap;
@@ -28,9 +34,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::{Node, Taint};
+use rk_api_meta::ObjectMeta;
+use rk_api_rbac::{ClusterRole, PolicyRule};
+use rk_authz::aggregation::{AGGREGATION_FIELD_MANAGER, AggregationSync, sync_cluster_role};
 use rk_authz::{RbacObjectCache, SnapshotStore};
 use rk_client_api::{
-    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    ClientError, CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions,
+    RequestContext, RkClient, UpdateOptions,
 };
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
@@ -47,9 +57,10 @@ use crate::authz::{
     load_rbac_snapshot_from_store,
 };
 pub use crate::authz::{
-    node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
+    clusterrole_aggregation_identity, node_controller_identity, rbac_syncer_identity,
+    serviceaccount_controller_identity,
 };
-use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
+use crate::bootstrap::{ClusterRoleObj, NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;
 use crate::error::ServerError;
 
@@ -965,4 +976,157 @@ async fn try_ensure_default_sa<C: RkClient>(
             );
         }
     }
+}
+
+/// First retry delay of a failed clusterrole-aggregation pass.
+const AGGREGATION_RETRY_INITIAL: Duration = Duration::from_millis(50);
+/// Retry delay cap of the clusterrole-aggregation controller.
+const AGGREGATION_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// Runs the in-process clusterrole-aggregation controller
+/// (`system:rk-clusterrole-aggregation-controller`) until `shutdown`: a port
+/// of upstream `pkg/controller/clusterroleaggregation`
+/// (`clusterroleaggregation_controller.go`).
+///
+/// Like upstream's `enqueue` (`:221-243`), every `ClusterRole` add / update
+/// / delete re-syncs every aggregated `ClusterRole` from the informer view
+/// ([`sync_cluster_role`], `syncClusterRole` `:85-133`); a role whose
+/// computed rules differ is written with server-side apply exactly like
+/// `applyClusterRoles` (`:135-142`). Writes re-trigger the controller, so
+/// nested aggregations (`admin` <- `edit` <- `view`) converge. Failed writes
+/// are retried with bounded exponential backoff (`50ms..5s`).
+pub async fn run_clusterrole_aggregation_controller<C>(client: C, mut shutdown: ShutdownSignal)
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(clusterrole_aggregation_identity());
+    let factory = SharedInformerFactory::with_default_config(
+        client.clone(),
+        InformerConfig::new().with_request_context(ctx.clone()),
+    );
+    let sub = SubscriptionConfig::new(256)
+        .with_overflow_policy(OverflowPolicy::Wait)
+        .with_initial_snapshot(false);
+    let Ok(informer) = factory.informer::<ClusterRoleObj>() else {
+        return;
+    };
+    let Ok(mut events) = informer.subscribe(sub) else {
+        return;
+    };
+    let Ok(handle) = factory.start() else {
+        return;
+    };
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = handle.wait_for_cache_sync() => res.is_ok(),
+    };
+    if !synced {
+        handle.shutdown_and_join().await;
+        return;
+    }
+
+    let mut backoff: Option<(Instant, Duration)> = None;
+    loop {
+        let roles: Vec<ClusterRole> = informer
+            .lister()
+            .snapshot()
+            .list_all()
+            .iter()
+            .map(|o| o.0.clone())
+            .collect();
+        let failed = tokio::select! {
+            () = shutdown.cancelled() => break,
+            failed = aggregation_pass(&client, &ctx, &roles) => failed,
+        };
+        backoff = failed.then(|| {
+            let next = backoff.map_or(AGGREGATION_RETRY_INITIAL, |(_, cur)| {
+                (cur * 2).min(AGGREGATION_RETRY_MAX)
+            });
+            (Instant::now() + next, next)
+        });
+        let next_due = backoff.map(|(at, _)| at);
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            ev = events.recv() => if ev.is_none() {
+                break;
+            },
+            () = async {
+                match next_due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => core::future::pending::<()>().await,
+                }
+            } => {}
+        }
+        // Coalesce the burst (one pass covers every queued change).
+        while events.try_recv().is_ok() {}
+    }
+    handle.shutdown_and_join().await;
+}
+
+/// One sync of every aggregated role in `roles` (name order); `true` if a
+/// write failed and the pass must be retried.
+async fn aggregation_pass<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    roles: &[ClusterRole],
+) -> bool {
+    let mut targets: Vec<&ClusterRole> = roles
+        .iter()
+        .filter(|r| r.aggregation_rule.is_some())
+        .collect();
+    targets.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let mut failed = false;
+    for target in targets {
+        // An unparsable selector is upstream's sync error: nothing is
+        // written and only a change to the role can fix it (which
+        // re-triggers this controller), so it is not retried on a timer.
+        if let AggregationSync::Apply(rules) = sync_cluster_role(roles, target) {
+            if apply_aggregated_rules(client, ctx, &target.metadata.name, rules)
+                .await
+                .is_err()
+            {
+                failed = true;
+            }
+        }
+    }
+    failed
+}
+
+/// Upstream `applyClusterRoles` (`clusterroleaggregation_controller.go:135-142`):
+/// server-side applies `{apiVersion, kind, metadata.name, rules}` with field
+/// manager `clusterrole-aggregation-controller` and `force: true` (an empty
+/// aggregate omits `rules`, as `WithRules()` with no rules does).
+async fn apply_aggregated_rules<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+    rules: Vec<PolicyRule>,
+) -> Result<(), ClientError> {
+    let body = ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: (!rules.is_empty()).then_some(rules),
+        aggregation_rule: None,
+    };
+    let mut out = Vec::with_capacity(512);
+    rk_wire::encode_json(&body, &mut out)
+        .map_err(|e| ClientError::codec(format!("encode ClusterRole apply: {e}")))?;
+    let opts = PatchOptions {
+        field_manager: AGGREGATION_FIELD_MANAGER.to_owned(),
+        force: Some(true),
+        ..PatchOptions::default()
+    };
+    client
+        .patch_typed::<ClusterRoleObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            name,
+            PatchBody::server_side_apply(out),
+            &opts,
+        )
+        .await
+        .map(drop)
 }
