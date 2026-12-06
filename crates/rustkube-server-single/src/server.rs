@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rk_admission::{AdmissionChain, AdmissionConfig, PodSecurityExemptions};
 use rk_apiserver::{
     ApiPipeline, ChainAuthenticator, CompactionConfig, CompactionEvent, CompactionMetrics,
-    CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig,
+    CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig, StorageCommit,
 };
 use rk_client_api::{
     GetOptions, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
@@ -2950,6 +2950,28 @@ where
         })
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
+        .with_commit_observer(record_storage_commit)
+}
+
+/// [`rk_apiserver::CommitObserver`] of EVERY production pipeline (external,
+/// bootstrap and internal reconciler pipelines alike): each committed store
+/// mutation lands in `etcd_request_duration_seconds{operation,group,resource}`
+/// of the global registry that `/metrics` encodes, so the served histogram is
+/// the real storage commit latency (the control-plane soak gate's p95 input).
+fn record_storage_commit(
+    kind: StorageCommit,
+    gr: rk_api_meta::GroupResource<'_>,
+    latency: Duration,
+) {
+    let op = match kind {
+        StorageCommit::Create => rk_metrics::EtcdOp::Create,
+        StorageCommit::Update => rk_metrics::EtcdOp::Update,
+        StorageCommit::Delete => rk_metrics::EtcdOp::Delete,
+        StorageCommit::Txn => rk_metrics::EtcdOp::Txn,
+    };
+    rk_metrics::global()
+        .etcd()
+        .observe_request(op, gr.group, gr.resource, latency);
 }
 
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under

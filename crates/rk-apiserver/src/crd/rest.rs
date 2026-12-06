@@ -940,10 +940,12 @@ where
             ops.extend_from_slice(side);
             ops.extend(charge.ops.iter().cloned());
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+            let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);
             match committed {
                 Ok(resp) => {
+                    self.observe_commit(crate::pipeline::StorageCommit::Txn, r.gr(), started);
                     return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),

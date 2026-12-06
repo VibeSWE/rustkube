@@ -17969,6 +17969,203 @@ async fn corrupt_admission_config_keeps_server_unready_until_repaired() {
     assert!(handle.pipeline().admission_hooks().active());
     let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &ca_pem, admin_creds).await;
     assert_eq!(code, 200, "expected /readyz 200 after repair: {body}");
+}
 
+// ---------------------------------------------------------------------------
+// Production storage commit histogram (`etcd_request_duration_seconds`): the
+// shadow-soak control-plane gate (`tools/shadow-soak/shadow_soak.py`
+// `commit_histogram`) reads the write operations of this histogram from the
+// shipped server's `/metrics`.
+// ---------------------------------------------------------------------------
+
+/// The write `operation` labels the soak harness folds into commit latency.
+const COMMIT_OPERATIONS: [&str; 4] = ["create", "update", "delete", "txn"];
+
+/// One `name{k="v",...} value` exposition line (label values without `,`/`"`).
+fn prom_line(line: &str) -> Option<(&str, BTreeMap<&str, &str>, &str)> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let (series, value) = line.rsplit_once(' ')?;
+    let (name, labels) = match series.split_once('{') {
+        Some((n, rest)) => (n, rest.strip_suffix('}')?),
+        None => (series, ""),
+    };
+    let mut map = BTreeMap::new();
+    for kv in labels.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=')?;
+        map.insert(k, v.strip_prefix('"')?.strip_suffix('"')?);
+    }
+    Some((name, map, value))
+}
+
+/// Committed-write histogram of `resource` in group `""`, summed over
+/// [`COMMIT_OPERATIONS`] exactly as the soak harness sums it: `(count,
+/// cumulative buckets by bound with "+Inf" last, sum)`. Asserts every
+/// per-series invariant the harness relies on (cumulative buckets, `+Inf`
+/// bucket == `_count`, finite non-negative `_sum`).
+fn commit_hist(body: &str, resource: &str) -> (u64, Vec<(String, u64)>, f64) {
+    let base = "etcd_request_duration_seconds";
+    let mut count = 0u64;
+    let mut sum = 0f64;
+    let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
+    type SeriesHistogram = (Vec<(f64, u64)>, Option<u64>);
+    let mut per_series: BTreeMap<String, SeriesHistogram> = BTreeMap::new();
+    for (name, labels, value) in body.lines().filter_map(prom_line) {
+        let Some(suffix) = name.strip_prefix(base) else {
+            continue;
+        };
+        let op = labels.get("operation").copied().unwrap_or("");
+        if labels.get("group").copied() != Some("")
+            || labels.get("resource").copied() != Some(resource)
+            || !COMMIT_OPERATIONS.contains(&op)
+        {
+            continue;
+        }
+        match suffix {
+            "_bucket" => {
+                let le = labels.get("le").copied().expect("bucket without le");
+                let v: u64 = value.parse().expect("integer bucket count");
+                let bound = if le == "+Inf" {
+                    f64::INFINITY
+                } else {
+                    le.parse::<f64>().expect("numeric le")
+                };
+                per_series
+                    .entry(op.to_owned())
+                    .or_default()
+                    .0
+                    .push((bound, v));
+                *buckets.entry(le.to_owned()).or_default() += v;
+            }
+            "_count" => {
+                let v: u64 = value.parse().expect("integer _count");
+                per_series.entry(op.to_owned()).or_default().1 = Some(v);
+                count += v;
+            }
+            "_sum" => {
+                let v: f64 = value.parse().expect("numeric _sum");
+                assert!(
+                    v.is_finite() && v >= 0.0,
+                    "{op} _sum {v} must be finite >= 0"
+                );
+                sum += v;
+            }
+            _ => {}
+        }
+    }
+    for (op, (mut rows, series_count)) in per_series {
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(
+            rows.last().is_some_and(|r| r.0.is_infinite()),
+            "{op}: no +Inf bucket"
+        );
+        assert!(
+            rows.windows(2).all(|w| w[0].1 <= w[1].1),
+            "{op}: buckets must be cumulative: {rows:?}"
+        );
+        let inf = rows.last().map(|r| r.1);
+        assert_eq!(inf, series_count, "{op}: +Inf bucket must equal _count");
+    }
+    let mut ordered: Vec<(String, u64)> = buckets.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        let key = |s: &str| {
+            if s == "+Inf" {
+                f64::INFINITY
+            } else {
+                s.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        };
+        key(&a.0).total_cmp(&key(&b.0))
+    });
+    (count, ordered, sum)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_commit_histogram_is_served_on_metrics_for_real_writes() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+
+    let (code, before) = raw_https_get(addr, "/metrics", &kc.ca_cert_pem, creds).await;
+    assert_eq!(code, 200, "/metrics: {before}");
+    let (count_before, _, _) = commit_hist(&before, "configmaps");
+
+    // Real committed writes over HTTPS: create, update (PUT), delete.
+    let path = "/api/v1/namespaces/default/configmaps";
+    let (code, body) = raw_https_post_json(
+        addr,
+        path,
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"commit-hist-probe"},"data":{"k":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "ConfigMap create must commit: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rv = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let update = format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"commit-hist-probe","resourceVersion":"{rv}"}},"data":{{"k":"v2"}}}}"#
+    );
+    let (code, body) = raw_https_http1_write(
+        addr,
+        "PUT",
+        &format!("{path}/commit-hist-probe"),
+        "application/json",
+        &kc.ca_cert_pem,
+        creds,
+        &update,
+    )
+    .await;
+    assert_eq!(code, 200, "ConfigMap update must commit: {body}");
+    let (code, body) = raw_https_request(
+        addr,
+        "DELETE",
+        &format!("{path}/commit-hist-probe"),
+        &kc.ca_cert_pem,
+        creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "ConfigMap delete must commit: {body}");
+
+    let (code, after) = raw_https_get(addr, "/metrics", &kc.ca_cert_pem, creds).await;
+    assert_eq!(code, 200, "/metrics: {after}");
+    assert!(
+        after.contains("# TYPE etcd_request_duration_seconds histogram"),
+        "etcd_request_duration_seconds must be exported as a histogram"
+    );
+    // (A delete may commit as a single-key `delete` or as a multi-key `txn`
+    // with its companion keys; both are commit operations the gate counts.)
+    for op in ["create", "update"] {
+        let series = format!(
+            "etcd_request_duration_seconds_count{{operation=\"{op}\",group=\"\",resource=\"configmaps\"}}"
+        );
+        assert!(
+            after.lines().any(|l| l.starts_with(&series)),
+            "committed {op} must be recorded as {series}"
+        );
+    }
+    let (count_after, buckets, sum) = commit_hist(&after, "configmaps");
+    assert!(
+        count_after >= count_before + 3,
+        "3 committed writes must advance the commit count ({count_before} -> {count_after})"
+    );
+    assert!(sum > 0.0, "_sum must carry the measured commit latency");
+    assert!(buckets.len() > 1, "finite buckets and +Inf: {buckets:?}");
+    assert_eq!(buckets.last().map(|b| b.0.as_str()), Some("+Inf"));
+    assert_eq!(buckets.last().map(|b| b.1), Some(count_after));
+    assert!(
+        buckets.windows(2).all(|w| w[0].1 <= w[1].1),
+        "summed buckets must stay cumulative: {buckets:?}"
+    );
     handle.shutdown().await.unwrap();
 }

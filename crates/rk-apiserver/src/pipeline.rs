@@ -31,7 +31,7 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -106,6 +106,53 @@ impl Default for PipelineConfig {
         }
     }
 }
+
+/// Kind of one COMMITTED storage mutation reported to a [`CommitObserver`]:
+/// the `operation` label of `etcd_request_duration_seconds` (upstream
+/// `etcd3` storage `create` / `update` / `delete` / `txn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageCommit {
+    /// Single-key put conditioned on the key being absent.
+    Create,
+    /// Single-key put over an existing (or unconditioned) key.
+    Update,
+    /// Single-key delete.
+    Delete,
+    /// Multi-key atomic conditional `batch_txn` (object + side ops).
+    Txn,
+}
+
+impl StorageCommit {
+    /// Classifies a single-key [`TxnRequest`] by its precondition and op.
+    #[must_use]
+    pub const fn of_txn(expect: ExpectRev, op: &WriteOp) -> Self {
+        match (op, expect) {
+            (WriteOp::Delete, _) => Self::Delete,
+            (WriteOp::Put { .. }, ExpectRev::Absent) => Self::Create,
+            _ => Self::Update,
+        }
+    }
+
+    /// The upstream `operation` label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Txn => "txn",
+        }
+    }
+}
+
+/// Called exactly once per storage mutation that the store reports as
+/// COMMITTED (never for a CAS conflict, a store error or a dry run) with the
+/// written object's group/resource and the measured store commit latency.
+/// The server wires it to `etcd_request_duration_seconds` so `/metrics`
+/// carries the production commit-latency histogram the control-plane soak
+/// gate reads. A plain `fn` pointer: zero allocation, no dependency of this
+/// crate on the metrics registry.
+pub type CommitObserver = fn(StorageCommit, GroupResource<'_>, Duration);
 
 /// Per-write request context.
 #[derive(Clone, Copy, Debug)]
@@ -361,6 +408,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// Legacy core `v1` `bindings` + `componentstatuses`
     /// ([`Self::with_legacy_core_apis`]).
     pub(crate) component_statuses: Option<crate::legacy_core::ComponentStatusSource>,
+    /// Committed-write latency sink ([`Self::with_commit_observer`]).
+    pub(crate) commit_observer: Option<CommitObserver>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -491,6 +540,35 @@ impl<S: KvStore> ApiPipeline<S> {
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
             metrics_api: None,
             component_statuses: None,
+            commit_observer: None,
+        }
+    }
+
+    /// Reports every committed store mutation of this pipeline (object
+    /// writes, multi-key `batch_txn`s and custom-resource writes) to
+    /// `observer` with its storage commit latency.
+    #[must_use]
+    pub fn with_commit_observer(mut self, observer: CommitObserver) -> Self {
+        self.commit_observer = Some(observer);
+        self
+    }
+
+    /// Start of a store mutation, measured only when an observer is set.
+    #[inline]
+    pub(crate) fn commit_clock(&self) -> Option<Instant> {
+        self.commit_observer.map(|_| Instant::now())
+    }
+
+    /// Reports one COMMITTED mutation started at `started`.
+    #[inline]
+    pub(crate) fn observe_commit(
+        &self,
+        kind: StorageCommit,
+        gr: GroupResource<'_>,
+        started: Option<Instant>,
+    ) {
+        if let (Some(observer), Some(t0)) = (self.commit_observer, started) {
+            observer(kind, gr, t0.elapsed());
         }
     }
 
@@ -1009,12 +1087,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 .write_batch::<K>(name, key, expect, op, &[], Some(fence))
                 .await;
         }
+        let kind = StorageCommit::of_txn(expect, &op);
         let req = TxnRequest {
             key: Bytes::copy_from_slice(key.as_bytes()),
             expect,
             op,
             return_flags: NO_RETURN,
         };
+        let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
             let res = tokio::spawn(async move {
@@ -1032,6 +1112,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::internal(format!("RBAC write task failed: {e}")))?;
             return match res {
                 Ok(TxnOutcome::Committed { rev, .. }) => {
+                    self.observe_commit(kind, qr::<K>(), started);
                     self.refresh_rbac_snapshot().await?;
                     Ok(Some(rev))
                 }
@@ -1046,7 +1127,10 @@ impl<S: KvStore> ApiPipeline<S> {
             None => self.store.txn(req).await,
         };
         match res {
-            Ok(TxnOutcome::Committed { rev, .. }) => Ok(Some(rev)),
+            Ok(TxnOutcome::Committed { rev, .. }) => {
+                self.observe_commit(kind, qr::<K>(), started);
+                Ok(Some(rev))
+            }
             Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
             Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
         }
@@ -1131,6 +1215,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ops: Vec<BatchOp>,
     ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+        let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
             let res = tokio::spawn(async move {
@@ -1146,6 +1231,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?;
             return match res {
                 Ok(r) => {
+                    self.observe_commit(StorageCommit::Txn, qr::<K>(), started);
                     self.refresh_rbac_snapshot().await?;
                     Ok(Some(r.rev))
                 }
@@ -1158,7 +1244,10 @@ impl<S: KvStore> ApiPipeline<S> {
             None => self.store.batch_txn(req).await,
         };
         match res {
-            Ok(r) => Ok(Some(r.rev)),
+            Ok(r) => {
+                self.observe_commit(StorageCommit::Txn, qr::<K>(), started);
+                Ok(Some(r.rev))
+            }
             Err(StoreError::Conflict { .. }) => Ok(None),
             Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
         }

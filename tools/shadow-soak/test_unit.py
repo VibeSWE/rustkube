@@ -64,6 +64,20 @@ def ss_reason(status: int) -> str:
             404: "Not Found", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Unknown")
 
 
+def show_exec_start(unit_text: str) -> str:
+    """`systemctl show -p ExecStart` of a unit file (independent of the
+    harness parser): one `{ path=... ; argv[]=... ; ... }` per ExecStart=,
+    `%%` specifiers resolved, `$$` kept (systemd expands it only at exec)."""
+    joined = re.sub(r"\\\n[ \t]*", " ", unit_text)
+    out = []
+    for line in joined.splitlines():
+        if line.startswith("ExecStart="):
+            argv = [a.replace("%%", "%") for a in shlex.split(line[len("ExecStart="):])]
+            out.append(f"{{ path={argv[0]} ; argv[]={' '.join(argv)} ; ignore_errors=no ; start_time=[n/a] ; "
+                       "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+    return "\n".join(out)
+
+
 def smaps_rollup(pss_kib: int) -> str:
     return (f"55d0c0000000-7ffd00000000 ---p 00000000 00:00 0                          [rollup]\n"
             f"Rss:              {pss_kib + 64} kB\nPss:              {pss_kib} kB\nPss_Anon:         {pss_kib} kB\n"
@@ -265,7 +279,10 @@ class World:
         self.http_seq: dict[str, list[tuple[Optional[int], str]]] = {}
         self.help_text = USAGE
         self.verify_results: list[tuple[int, str]] = []
-        self.unit = {"ActiveState": "active", "MainPID": "4242", "NRestarts": "0", "Id": "rk-shadow-mirror.service"}
+        self.unit = {"ActiveState": "active", "MainPID": "4242", "NRestarts": "0", "Id": "rk-shadow-mirror.service",
+                     "DropInPaths": "", "NeedDaemonReload": "no"}
+        #: SIGTERM blocked (signal mask) when each systemctl verb ran
+        self.sigterm_blocked: list[tuple[str, bool]] = []
         #: systemd unit search path the harness sees (both scopes).
         self.unit_dirs = [os.path.join(tmp, "systemd-units")]
         self.tcp_open_result = False
@@ -344,9 +361,14 @@ class World:
                 return (0 if ans else 1), ("yes\n" if ans else "no\n"), ""
             return 1, "", "unsupported"
         if prog == "systemctl":
+            if hasattr(signal, "pthread_sigmask"):
+                verb = next((a for a in argv[1:] if not a.startswith("-")), "")
+                blocked = signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                self.sigterm_blocked.append((verb, blocked))
             if "show" in argv:
                 props = [a.split("=", 1)[1] for a in argv if a.startswith("--property=")]
-                return 0, "".join(f"{p}={self.unit.get(p, '')}\n" for p in props), ""
+                # a multi-valued property (two ExecStart= commands) prints one line per value
+                return 0, "".join(f"{p}={v}\n" for p in props for v in str(self.unit.get(p, "")).split("\n")), ""
             if "stop" in argv:
                 self.unit.update({"ActiveState": "inactive", "MainPID": "0"})
                 self.drop_proc(4242)
@@ -413,7 +435,8 @@ class Base(unittest.TestCase):
         #: three control-plane voters serving their RustKube smaps_rollup
         self.cp_urls = {f"cp-{i}": f"http://cp-{i}.cluster.invalid:9100/smaps_rollup" for i in (1, 2, 3)}
         for url in self.cp_urls.values():
-            self.w.http[url] = (200, smaps_rollup(300 * 1024))
+            # 3 x 28 MiB = 84 MiB: inside the COMBINED 96 MiB 3-node gate
+            self.w.http[url] = (200, smaps_rollup(28 * 1024))
         self.ledger = os.path.join(self.state, "soak-ledger.jsonl")
         ss.write_identity_pin(self.state, self.live_identity(), self.w.now)
         # the locally installed, render-unit-generated mirror unit rollback authenticates
@@ -422,11 +445,14 @@ class Base(unittest.TestCase):
     def install_unit(self, text: str, name: str = "rk-shadow-mirror.service") -> str:
         d = self.w.unit_dirs[0]
         os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o755)
         path = os.path.join(d, name)
         with open(path, "w") as fh:
             fh.write(text)
         os.chmod(path, 0o644)
+        # what `systemctl daemon-reload` would now report for the loaded unit
         self.w.unit["FragmentPath"] = path
+        self.w.unit["ExecStart"] = show_exec_start(text)
         return path
 
     def cp_args(self) -> list[str]:
@@ -895,6 +921,16 @@ class HealthHelpers(Base):
         self.assert_never_mutates_clusters()
         return rc, json.loads(out)
 
+    def prime(self, *extra: str, **metric_overrides: float) -> dict[str, Any]:
+        """The FIRST check-health sample has no baseline commit histogram, so
+        it can never be healthy (R5 P1-5); it seeds the next sample's window."""
+        rc, rec = self.sample(*extra, **metric_overrides)
+        self.assertEqual(rc, 1)
+        self.assertFalse(rec["healthy"])
+        self.assertIn("commit_window_invalid", self.slos(rec))
+        self.assertIsNone(rec["derived"]["commit_p95_secs"])
+        return rec
+
     def progress(self, i: int, **kw: float) -> dict[str, float]:
         base = {"source_gets_total": 1200 + i, "bookmarks_total": 300 + i, "updates_total": 4000 + i}
         base.update(kw)
@@ -906,7 +942,8 @@ class HealthHelpers(Base):
 
 class CheckHealthTests(HealthHelpers):
     def test_healthy_sample_appends_ledger(self) -> None:
-        rc, rec = self.sample()
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
         self.assertEqual(rc, 0, rec["violations"])
         self.assertTrue(rec["healthy"])
         self.assertEqual(rec["process"]["rss_bytes"], 200 * 1024 * 1024)
@@ -915,7 +952,7 @@ class CheckHealthTests(HealthHelpers):
         self.assertEqual(rec["target"]["version"]["gitCommit"], "rustkube")
         self.assertEqual(rec["target"]["storage"]["apiserver_storage_db_total_size_in_bytes"], 1048576)
         ledger = ss.read_ledger(self.ledger)
-        self.assertEqual(len(ledger.records), 1)
+        self.assertEqual(len(ledger.records), 2)
         self.assertEqual(oct(os.stat(self.ledger).st_mode & 0o777), "0o600")
 
     def test_unhealthy_watcher_violates(self) -> None:
@@ -985,6 +1022,8 @@ class CheckHealthTests(HealthHelpers):
         self.assertNotIn("watch_stall", self.slos(rec))
 
     def test_memory_leak_threshold(self) -> None:
+        self.w.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["rk-shadow-mirror"])
+        self.prime(**self.progress(-1))
         for i in range(12):
             self.w.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["rk-shadow-mirror"])
             rc, _ = self.sample(**self.progress(i))
@@ -1099,11 +1138,16 @@ def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 
                  drift: Optional[int] = None, restart: bool = False, slo: str = "unhealthy_watchers",
                  identity: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """A ledger sample carrying COMPLETE sign-off evidence (what
-    `check-health` writes for a healthy 3-voter control plane under load)."""
+    `check-health` writes for a healthy 3-voter control plane under load).
+    Its RAW counters advance with `ts` (one mirror update and 40 target
+    commits per minute), so adjacent samples form coherent windows."""
+    k = int(ts // 60)
     metrics = dict(FULL_MIRROR_METRICS)
     metrics.update({"rk_shadow_mirror_errors_total": errors, "rk_shadow_mirror_pending_gvrs": 0,
                     "rk_shadow_mirror_held_objects": 0,
+                    "rk_shadow_mirror_updates_total": FULL_MIRROR_METRICS["rk_shadow_mirror_updates_total"] + k,
                     "rk_shadow_mirror_unhealthy_watchers": 0 if healthy else 2})
+    commits = 40 * k
     return {
         "schema": ss.LEDGER_SCHEMA, "ts": ts, "time": ss.iso(ts), "healthy": healthy,
         "identity": IDENT_A if identity is None else identity,
@@ -1113,8 +1157,12 @@ def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 
         "process": {"rss_bytes": rss, "open_fds": 40},
         "storage": {"wal_bytes": 4096, "wal_source": "target_wal_dir", "state_free_bytes": 500 * ss.GIB},
         "target": {"version": {"compiler": "rustc", "gitCommit": "rustkube", "gitVersion": "v1.37.3"},
-                   "readyz_ok": True},
-        "control_plane": {"pss_bytes": {"cp-1": 300 * ss.MIB, "cp-2": 310 * ss.MIB, "cp-3": 305 * ss.MIB}},
+                   "readyz_ok": True,
+                   "commit_hist": {"buckets": [["0.005", 0], ["0.025", commits], ["0.1", commits], ["0.25", commits],
+                                               ["+Inf", commits]], "count": commits}},
+        "control_plane": {"pss_bytes": {"cp-1": 28 * ss.MIB, "cp-2": 30 * ss.MIB, "cp-3": 29 * ss.MIB},
+                          "pss_endpoints": {f"cp-{i}": f"http://cp-{i}.cluster.invalid:9100/smaps_rollup"
+                                            for i in (1, 2, 3)}},
         "drift": ({"checked": True, "passes": 1, "checked_gvrs": 40, "checked_source_objects": 900,
                    "checked_target_objects": 900, "persistent_objects": 0, "transient_objects": drift}
                   if drift is not None else None),
@@ -1134,8 +1182,11 @@ class ReportHelpers(Base):
             fh.write(extra)
 
     def series(self, days: float, start: float = T0, **kw: Any) -> list[dict[str, Any]]:
+        """`days` of samples from `start`, preceded by the baseline sample
+        one STEP earlier that every first window is measured against (it
+        cannot count itself: it has no predecessor)."""
         n = int(days * 86400 / self.STEP) + 1
-        return [synth_record(start + i * self.STEP, drift=(1 if i % 6 == 0 else None), **kw) for i in range(n)]
+        return [synth_record(start + i * self.STEP, drift=(1 if i % 6 == 0 else None), **kw) for i in range(-1, n)]
 
     def report(self, *extra: str) -> tuple[int, dict[str, Any]]:
         rc, out, _ = self.run_main(["soak-report", "--state-dir", self.state, *extra])
@@ -1151,7 +1202,8 @@ class SoakReportTests(ReportHelpers):
         self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
         self.assertEqual(rc, 0)
         self.assertEqual(rep["current_healthy_streak_secs"], 30 * 86400)
-        self.assertEqual(rep["uptime_pct"], 100.0)
+        # only the baseline sample (no predecessor window) is not healthy time
+        self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - self.STEP)
         self.assertEqual(rep["soak_progress_pct"], 100.0)
         self.assertTrue(rep["drift"]["cadence_ok"])
         self.assertEqual(rep["drift"]["max_transient_objects"], 1)
@@ -1173,12 +1225,12 @@ class SoakReportTests(ReportHelpers):
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertEqual(rep["current_healthy_streak_secs"], recs[-1]["ts"] - recs[bad + 1]["ts"])
-        self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - self.STEP)
+        self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - 2 * self.STEP)  # baseline + bad
         self.assertEqual(rep["violation_counts"], {"unhealthy_watchers": 1})
         self.assertEqual(rep["lag"]["max_unhealthy_watchers"], 2)
 
     def test_monitoring_gap_breaks_streak(self) -> None:
-        recs = self.series(20.0) + self.series(15.0, start=self.T0 + 20 * 86400 + 3600)
+        recs = self.series(20.0) + self.series(15.0, start=self.T0 + 20 * 86400 + 3600)[1:]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
@@ -1761,7 +1813,8 @@ class P1HealthProbeTests(HealthHelpers):
         self.assertFalse({"wal_free", "state_free"} & self.slos(rec))
 
     def test_identity_recorded_and_bound_to_pin(self) -> None:
-        rc, rec = self.sample()
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
         self.assertEqual(rc, 0, rec["violations"])
         self.assertEqual(ss.identity_key(rec["identity"]), ss.identity_key(self.live_identity()))
         self.tgt.uids = {"kube-system": "uid-tgt-REBUILT", "default": "uid-tgt-def"}
@@ -1785,7 +1838,7 @@ class P1SoakReportTests(ReportHelpers):
         self.w.now = self.T0  # every later sample is in the future
         rc, rep = self.report()
         self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
-        self.assertEqual(rep["future_samples"], len(recs) - 1)
+        self.assertEqual(rep["future_samples"], len(recs) - 2)  # baseline and T0 are not future
         self.assertTrue(any("clock-skew" in r for r in rep["reasons"]))
         self.w.now = recs[-1]["ts"] - 30  # within the 60 s tolerance
         rc, rep = self.report()
@@ -1796,7 +1849,8 @@ class P1SoakReportTests(ReportHelpers):
 
     def test_identity_change_resets_streak(self) -> None:
         recs = self.series(20.0)
-        recs += [dict(r, identity=IDENT_B) for r in self.series(15.0, start=recs[-1]["ts"] + self.STEP)]
+        # B's first sample (its baseline) is measured against A's last: no window
+        recs += [dict(r, identity=IDENT_B) for r in self.series(15.0, start=recs[-1]["ts"] + 2 * self.STEP)]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
@@ -1804,7 +1858,9 @@ class P1SoakReportTests(ReportHelpers):
         self.assertEqual(rep["identity_changes"], 1)
         self.assertEqual(rep["current_healthy_streak_secs"], 15 * 86400)
         self.assertEqual(rep["current_identity"], IDENT_B)
-        self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - self.STEP)
+        # A's baseline window, the A->B change, and B's baseline window never count
+        self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - 3 * self.STEP)
+        self.assertEqual(rep["evidence_rejections"], {"no_baseline": 1, "baseline_identity": 1})
 
     def test_samples_without_identity_never_count(self) -> None:
         recs = self.series(30.0)
@@ -1813,7 +1869,8 @@ class P1SoakReportTests(ReportHelpers):
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
-        self.assertEqual(rep["verdict"], "IN_PROGRESS")
+        # R5 P1-8: a latest sample without identity evidence is a FAIL, not progress
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
         self.assertEqual(rep["current_healthy_streak_secs"], 0.0)
 
 
@@ -2187,7 +2244,7 @@ class R2MainPidTests(HealthHelpers):
         self.w.unit["MainPID"] = "0"
         rc, rec = self.sample("--slo", "require_rss_probe=false")
         self.assertEqual(rc, 1)
-        self.assertEqual(self.slos(rec), {"mirror_unit_no_mainpid"})
+        self.assertEqual(self.slos(rec) - {"commit_window_invalid"}, {"mirror_unit_no_mainpid"})
         self.assertEqual(rec["process"]["main_pid"], 0)
         self.assertFalse(ss.read_ledger(self.ledger).records[-1]["healthy"])
 
@@ -2239,8 +2296,9 @@ class R2DriftTwoPassTests(HealthHelpers):
         self.assertEqual(rec["drift"]["pass1_objects"], 1)
 
     def test_clean_first_pass_is_one_complete_pass(self) -> None:
+        self.prime()
         self.w.verify_results = [self.report()]
-        rc, rec = self.sample("--verify-drift")
+        rc, rec = self.sample("--verify-drift", **self.progress(1))
         self.assertEqual(rc, 0, rec["violations"])
         self.assertEqual(self.verify_calls(), 1)
         self.assertEqual(self.w.slept, [])
@@ -2262,15 +2320,18 @@ class R2WalMeasurementTests(HealthHelpers):
         self._file(os.path.relpath(os.path.join(sub, "seg-big"), self.tmp), "y" * 65536)
         self.lock(sub, 0)
 
-    def test_unreadable_subdir_falls_back_to_metric_or_unmonitored(self) -> None:
+    def test_unreadable_subdir_is_unmeasurable_never_metric_fallback(self) -> None:
+        """R5 P1-10: a CONFIGURED --target-wal-dir is authoritative; the
+        apiserver gauge never stands in for an unmeasurable directory."""
+        self.prime()
         self.populate_unreadable()
         size, err = ss.dir_size(self.wal)
         self.assertIsNone(size)
         self.assertIn("segments", err)
-        rc, rec = self.sample()
-        self.assertEqual(rc, 0, rec["violations"])
-        self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]),
-                         (1048576, "apiserver_storage_db_total_size_in_bytes"))
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertTrue({"wal_dir_unmeasurable", "wal_unmonitored"} <= self.slos(rec))
+        self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (None, None))
         self.assertIn("segments", rec["storage"]["wal_dir_error"])
         self.tgt.metrics = "apiserver_storage_objects 3\n"
         rc, rec = self.sample(**self.progress(2))
@@ -2899,12 +2960,14 @@ class R3NumericOverflowTests(HealthHelpers):
 
     def test_ledger_overflowing_numbers_and_timestamps_are_malformed_not_crash(self) -> None:
         huge_str = str(10 ** 309)
-        good = json.dumps(synth_record(self.w.now - 300, identity=self.live_identity()))
+        base = self.prime(**self.progress(0))  # a REAL record: the next window's baseline
+        ts = base["ts"]
+        good = json.dumps(base)
         lines = [
             good,
-            good.replace(f'"ts": {self.w.now - 300}', f'"ts": {huge_str}'),
-            good.replace(f'"ts": {self.w.now - 300}', '"ts": 1e30'),
-            good.replace(f'"ts": {self.w.now - 300}', '"ts": -1e20'),
+            good.replace(f'"ts": {ts}', f'"ts": {huge_str}'),
+            good.replace(f'"ts": {ts}', '"ts": 1e30'),
+            good.replace(f'"ts": {ts}', '"ts": -1e20'),
             good.replace('"open_fds": 40', f'"open_fds": {huge_str}'),
             good.replace(f'"rss_bytes": {200 * ss.MIB}', f'"rss_bytes": {huge_str}'),
         ]
@@ -3111,7 +3174,8 @@ class R4DriftCoverageCounterTests(HealthHelpers):
         self.assertEqual((rec["drift"]["checked"], rec["drift"]["checked_gvrs"]), (True, 3))
 
     def test_report_ignores_zero_coverage_drift_records(self) -> None:
-        drift = {"checked": True, "checked_gvrs": 0, "persistent_objects": 0}
+        drift = {"checked": True, "passes": 1, "checked_gvrs": 0, "checked_source_objects": 9,
+                 "checked_target_objects": 9, "persistent_objects": 0, "transient_objects": 0}
         self.assertFalse(ss.valid_drift_check(drift, ss.DEFAULT_SLO))
         self.assertTrue(ss.valid_drift_check(dict(drift, checked_gvrs=1), ss.DEFAULT_SLO))
 
@@ -3192,6 +3256,7 @@ class R4ControlPlaneGateTests(HealthHelpers):
         self.assertEqual(rec["derived"]["commit_window_writes"], 0)
 
     def test_commit_latency_missing_or_over_slo(self) -> None:
+        self.prime()
         rc, rec = self.sample(**self.progress(1))
         self.assertEqual(rc, 0, rec["violations"])
         self.assertLessEqual(rec["derived"]["commit_p95_secs"], 0.025)
@@ -3224,11 +3289,13 @@ class R4ControlPlaneGateTests(HealthHelpers):
                 self.cp_urls, self.w.http = saved_urls, saved_http
                 self.assertEqual(rc, 1, label)
                 self.assertIn("control_plane_pss_unmonitored", self.slos(rec))
-        rc, rec = self.sample("--slo", f"max_node_pss_bytes={200 * ss.MIB}", **self.progress(90))
+        # the COMBINED 3-voter PSS is gated (3 x 28 MiB = 84 MiB > a 50 MiB SLO)
+        rc, rec = self.sample("--slo", f"max_control_plane_pss_bytes={50 * ss.MIB}", **self.progress(90))
         self.assertIn("control_plane_pss", self.slos(rec))
         rc, rec = self.sample(**self.progress(91))
         self.assertEqual(rc, 0, rec["violations"])
-        self.assertEqual(rec["control_plane"]["pss_bytes"], {n: 300 * 1024 * 1024 for n in self.cp_urls})
+        self.assertEqual(rec["control_plane"]["pss_bytes"], {n: 28 * 1024 * 1024 for n in self.cp_urls})
+        self.assertEqual(rec["control_plane"]["pss_total_bytes"], 3 * 28 * ss.MIB)
 
     def test_report_refuses_samples_missing_the_gate(self) -> None:
         rh = R4ReportEvidenceTests("test_control_full_evidence_passes")
@@ -3419,6 +3486,584 @@ class R4AtomicPublishTests(ReportHelpers):
                 self.assertEqual(sorted(os.listdir(outdir)), ["report.json"], "temp file removed")
         rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
         self.assertEqual((rc, read(out)), (0, stdout))
+
+
+# ---------------------------------------------------------------------------
+# Astra R5 P1 blockers (one class per blocker; each is also a mutant target)
+# ---------------------------------------------------------------------------
+
+
+def _show_exec(argv: list[str]) -> str:
+    return (f"{{ path={argv[0]} ; argv[]={' '.join(argv)} ; ignore_errors=no ; start_time=[n/a] ; "
+            "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+
+
+class R5RollbackLoadedUnitTests(RollbackHelpers):
+    """R5 P1-1: the unit file is read through a pinned dir fd with O_NOFOLLOW
+    and fstat-checked on THAT fd; systemd's loaded unit must have no drop-ins,
+    no pending daemon-reload and EXACTLY the authenticated ExecStart."""
+
+    def systemctl_calls(self) -> list[list[str]]:
+        return [c for c in self.w.calls if c and c[0] == "systemctl"]
+
+    def refused_before_stop(self, *extra: str) -> str:
+        self.w.calls.clear()
+        rc, out, err = self.run_main(["rollback", "--target-kubeconfig", self.tgt_kc, "--state-dir", self.state,
+                                      *extra])
+        self.assertEqual(rc, 2, (extra, out, err))
+        self.assertFalse([c for c in self.systemctl_calls() if "stop" in c or "disable" in c])
+        self.assertEqual(self.w.unit["ActiveState"], "active")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "forensics")))
+        return err
+
+    def test_drop_ins_reload_and_execstart_mismatch_refused_before_stop(self) -> None:
+        genuine = self.w.unit["ExecStart"]
+        argv = ss.authenticate_shadow_unit(self.w.env(), "system", "rk-shadow-mirror.service").argv
+        other_bin = [a if a != self.bin else "/opt/evil/rk-shadow-mirror" for a in argv]
+        cases = {
+            "drop-in": ("DropInPaths", "/etc/systemd/system/rk-shadow-mirror.service.d/override.conf", "DropInPaths"),
+            "two-drop-ins": ("DropInPaths", "/run/a.conf /etc/b.conf", "DropInPaths"),
+            "need-reload": ("NeedDaemonReload", "yes", "NeedDaemonReload"),
+            "k3s-execstart": ("ExecStart", _show_exec(["/usr/local/bin/k3s", "server"]), "ExecStart"),
+            "other-mirror-bin": ("ExecStart", _show_exec(other_bin), "ExecStart"),
+            "two-execstarts": ("ExecStart", genuine + "\n" + genuine, "exactly one command"),
+            "no-execstart": ("ExecStart", "", "exactly one command"),
+        }
+        for label, (field, value, needle) in cases.items():
+            with self.subTest(case=label):
+                good = self.w.unit[field]
+                self.w.unit[field] = value
+                try:
+                    err = self.refused_before_stop()
+                finally:
+                    self.w.unit[field] = good
+                self.assertIn(needle, err)
+        rc, rep = self.rollback()  # control: the genuine loaded unit is stopped
+        self.assertEqual(rc, 0, rep["steps"])
+
+    def test_same_basename_symlink_refused(self) -> None:
+        genuine = read(self.unit_file)
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        real = os.path.join(elsewhere, "rk-shadow-mirror.service")
+        with open(real, "w") as fh:
+            fh.write(genuine)
+        os.chmod(real, 0o644)
+        os.unlink(self.unit_file)
+        os.symlink(real, self.unit_file)
+        self.w.unit["FragmentPath"] = real
+        self.assertIn("symlink", self.refused_before_stop())
+        self.assertEqual(self.systemctl_calls(), [], "refused before any systemctl call")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root owns everything")
+    def test_group_writable_file_or_dir_refused(self) -> None:
+        os.chmod(self.unit_file, 0o664)
+        self.assertIn("group/world-writable", self.refused_before_stop())
+        os.chmod(self.unit_file, 0o644)
+        os.chmod(self.w.unit_dirs[0], 0o775)
+        self.assertIn("unit directory", self.refused_before_stop())
+        os.chmod(self.w.unit_dirs[0], 0o755)
+        self.assertEqual(self.rollback()[0], 0)
+
+    def test_content_is_read_from_the_checked_fd(self) -> None:
+        """The bytes authenticated are the bytes of the fstat-checked inode:
+        `_read_pinned_unit` reads from the descriptor it fstat'ed."""
+        real_open = os.open
+        flags_seen: list[int] = []
+
+        def spy(path: Any, flags: int, *a: Any, **k: Any) -> int:
+            if str(path).endswith(".service"):
+                flags_seen.append(flags)
+            return real_open(path, flags, *a, **k)
+
+        with unittest.mock.patch.object(ss.os, "open", spy):
+            auth = ss.authenticate_shadow_unit(self.w.env(), "system", "rk-shadow-mirror.service")
+        self.assertEqual(auth.path, os.path.realpath(self.unit_file))
+        self.assertTrue(flags_seen and all(f & os.O_NOFOLLOW for f in flags_seen), flags_seen)
+
+
+class R5MirrorBinNameTests(RenderHelpers):
+    """R5 P1-2: ONE executable-name rule for render-unit, start-verified,
+    preflight and rollback - a renderable unit is always a rollback-able one."""
+
+    def test_versioned_binary_name_refused_everywhere(self) -> None:
+        bad = self._file("bin/rk-shadow-mirror-v1", "#!/bin/sh\nexit 0\n", 0o755)
+        for path in (bad, "rk-shadow-mirror", "/opt/rk/rk-shadow-mirror.sh", "", None):
+            with self.subTest(path=path):
+                self.assertNotEqual(ss.validate_mirror_bin_name(path), "")
+        self.assertEqual(ss.validate_mirror_bin_name(self.bin), "")
+        args = ["--source-kubeconfig", self.src_kc, "--target-kubeconfig", self.tgt_kc, "--mirror-bin", bad,
+                "--state-dir", self.state]
+        rc, out, err = self.run_main(["render-unit", *args])
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertIn("named exactly", err)
+        rc, out, err = self.run_main(["start-verified", *args])
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.w.execs, [], "never execs a mis-named mirror")
+        self.assertIn("named exactly", json.dumps(json.loads(out)["checks"]))
+        rc, out, _ = self.run_main(["preflight", *args])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("named exactly", out)
+        # a hand-written unit naming it is never authenticated by rollback
+        self.install_unit(read(self.unit_file).replace(self.bin, bad))
+        self.w.calls.clear()
+        rc, _, err = self.run_main(["rollback", "--target-kubeconfig", self.tgt_kc, "--state-dir", self.state])
+        self.assertEqual(rc, 2, err)
+        self.assertIn("named exactly", err)
+        self.assertFalse([c for c in self.w.calls if c and c[0] == "systemctl"])
+
+
+class R5RollbackStopUnconditionalTests(RollbackHelpers):
+    """R5 P1-3: termination signals are deferred from BEFORE authentication
+    through the stop; the stop never depends on the evidence directory."""
+
+    def test_missing_state_dir_still_stops(self) -> None:
+        shutil.rmtree(self.state)
+        rc, rep = self.rollback()
+        steps = {s["name"]: s for s in rep["steps"]}
+        self.assertEqual(rc, 1)
+        self.assertTrue(steps["systemctl_stop"]["ok"])
+        self.assertTrue(steps["unit_inactive"]["ok"])
+        self.assertFalse(steps["evidence_storage"]["ok"])
+        self.assertIn("mirror already stopped", steps["evidence_storage"]["detail"])
+        self.assertIsNone(rep["forensics_dir"])
+        self.assertEqual(self.w.unit["ActiveState"], "inactive")
+        self.assertFalse(os.path.exists(self.state), "nothing re-created")
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "needs pthread_sigmask")
+    def test_signals_deferred_from_authentication_through_stop(self) -> None:
+        real_auth = ss.authenticate_shadow_unit
+        auth_blocked: list[bool] = []
+
+        def spy(*a: Any, **k: Any) -> Any:
+            auth_blocked.append(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            return real_auth(*a, **k)
+
+        with unittest.mock.patch.object(ss, "authenticate_shadow_unit", spy):
+            rc, rep = self.rollback("--disable")
+        self.assertEqual(rc, 0, rep["steps"])
+        self.assertEqual(auth_blocked, [True], "authentication runs with SIGTERM deferred")
+        self.assertEqual(self.w.sigterm_blocked[:3], [("show", True), ("stop", True), ("disable", True)])
+        self.assertFalse(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []), "mask restored")
+
+
+class R5CommitHistogramDeltaTests(HealthHelpers):
+    """R5 P1-5: a window needs a coherent baseline; resets, impossible
+    (non-cumulative) deltas and +Inf != _count are never a measurement."""
+
+    @staticmethod
+    def h(rows: list[tuple[str, int]], count: int) -> dict[str, Any]:
+        return {"buckets": [[b, c] for b, c in rows], "count": count}
+
+    def test_commit_window_is_strict(self) -> None:
+        base = self.h([("0.1", 0), ("+Inf", 70)], 70)
+        good = self.h([("0.1", 9), ("+Inf", 80)], 80)
+        self.assertEqual(ss.commit_window(good, base)[0], 10)
+        self.assertEqual(ss.commit_window(good, base)[2], "")
+        cases = {
+            "no-baseline": (good, None, "baseline"),
+            "bad-baseline": (good, {"buckets": []}, "baseline"),
+            "80-of-10": (self.h([("0.1", 80), ("+Inf", 80)], 80), base, "not cumulative"),
+            "reset": (self.h([("0.1", 0), ("+Inf", 5)], 5), base, "reset"),
+            "bucket-reset": (self.h([("0.1", 0), ("+Inf", 90)], 90), self.h([("0.1", 3), ("+Inf", 70)], 70), "reset"),
+            "layout": (self.h([("0.25", 9), ("+Inf", 80)], 80), base, "layout"),
+            # each snapshot must itself be coherent (+Inf == _count), so the
+            # +Inf delta always equals the _count delta of a valid window
+            "inf-ne-count": (self.h([("0.1", 9), ("+Inf", 80)], 81), base, "incoherent"),
+            "non-cumulative-snapshot": (self.h([("0.1", 90), ("+Inf", 80)], 80), base, "cumulative"),
+        }
+        for label, (cur, prev, needle) in cases.items():
+            with self.subTest(case=label):
+                commits, p95, problem = ss.commit_window(cur, prev)
+                self.assertIn(needle, problem)
+                self.assertEqual((commits, p95), (0, None))
+
+    def test_count_series_required(self) -> None:
+        text = "".join(line + "\n" for line in self.tgt.commit_histogram_text().splitlines()
+                       if "_count" not in line)
+        hist, err = ss.commit_histogram(ss.parse_prometheus(text))
+        self.assertIsNone(hist)
+        self.assertIn("has no etcd_request_duration_seconds_count", err)
+
+    def test_first_sample_and_target_reset_are_unhealthy(self) -> None:
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.tgt.commit_buckets, self.tgt.commits = {}, 0  # target restarted: cumulative counters reset
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 1)
+        self.assertIn("commit_window_invalid", self.slos(rec))
+        self.assertIsNone(rec["derived"]["commit_p95_secs"])
+
+
+class R5ControlPlanePssHealthTests(HealthHelpers):
+    """R5 P1-6: the gate is the COMBINED 3-node PSS <= 96 MiB, never per node;
+    an override above 96 MiB is refused."""
+
+    def serve(self, *kib: int) -> None:
+        for url, k in zip(self.cp_urls.values(), kib):
+            self.w.http[url] = (200, smaps_rollup(k))
+
+    def test_combined_pss_gate(self) -> None:
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))  # 3 x 28 MiB = 84 MiB
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual(rec["control_plane"]["pss_total_bytes"], 84 * ss.MIB)
+        for i, kib in enumerate(((64 * 1024,) * 3, (915 * 1024, 28 * 1024, 28 * 1024), (33 * 1024,) * 3)):
+            with self.subTest(kib=kib):
+                self.serve(*kib)
+                rc, rec = self.sample(**self.progress(2 + i))
+                self.assertEqual(rc, 1)
+                self.assertIn("control_plane_pss", self.slos(rec))
+                self.assertEqual(rec["control_plane"]["pss_total_bytes"], sum(kib) * 1024)
+
+    def test_override_above_96_mib_refused(self) -> None:
+        for raw in (f"{96 * ss.MIB + 1}", f"{200 * ss.MIB}", f"{915 * ss.MIB}"):
+            with self.subTest(raw=raw), self.assertRaises(ss.SoakError):
+                ss.merge_slo(ss.DEFAULT_SLO, None, [f"max_control_plane_pss_bytes={raw}"])
+        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, [f"max_control_plane_pss_bytes={96 * ss.MIB}"])
+                         ["max_control_plane_pss_bytes"], 96 * ss.MIB)
+        rc, _, err = self.run_main(["check-health", *self.health_common(), "--target-wal-dir", self.wal,
+                                    "--slo", f"max_control_plane_pss_bytes={200 * ss.MIB}"])
+        self.assertEqual(rc, 2, err)
+        tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
+        self.assertLessEqual(tmpl["slo"]["max_control_plane_pss_bytes"], 96 * ss.MIB)
+
+
+class R5ControlPlanePssReportTests(ReportHelpers):
+    """R5 P1-6 + P1-7 in soak-report: combined PSS re-checked and readings
+    bound to 3 distinct canonical voter endpoints."""
+
+    def report_with(self, mutate: Any) -> dict[str, Any]:
+        recs = self.series(30.0)
+        for r in recs:
+            mutate(r["control_plane"])
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        return self.report()[1]
+
+    def test_control_passes(self) -> None:
+        rep = self.report_with(lambda cp: None)
+        self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
+        self.assertEqual(rep["control_plane"]["max_combined_pss_bytes"], 87 * ss.MIB)
+        self.assertEqual(rep["control_plane"]["combined_pss_limit_bytes"], 96 * ss.MIB)
+
+    def test_combined_pss_over_96_mib_never_passes(self) -> None:
+        for pss in ({"cp-1": 64 * ss.MIB, "cp-2": 64 * ss.MIB, "cp-3": 64 * ss.MIB},
+                    {"cp-1": 915 * ss.MIB, "cp-2": 28 * ss.MIB, "cp-3": 28 * ss.MIB}):
+            with self.subTest(pss=pss):
+                rep = self.report_with(lambda cp, pss=pss: cp.update(pss_bytes=dict(pss)))
+                self.assertNotEqual(rep["verdict"], "PASS")
+                self.assertIn("control_plane_pss_total", rep["evidence_rejections"])
+        # a looser report SLO cannot raise the 96 MiB ceiling
+        rc, _ = self.run_main(["soak-report", "--state-dir", self.state, "--slo",
+                               f"max_control_plane_pss_bytes={1024 * ss.MIB}"])[:2]
+        self.assertEqual(rc, 2)
+
+    def test_duplicate_or_missing_voter_endpoints_never_pass(self) -> None:
+        dup = {f"cp-{i}": f"http://cp-1.cluster.invalid:9100/smaps_rollup#{i}" for i in (1, 2, 3)}
+        loop = {"cp-1": "http://localhost:9100/x", "cp-2": "http://127.0.0.1:9100/x", "cp-3": "http://[::1]:9100/x"}
+        for label, endpoints in (("fragments", dup), ("loopback", loop), ("missing", None),
+                                 ("two", {"cp-1": "http://a:1/x", "cp-2": "http://b:1/x"})):
+            with self.subTest(case=label):
+                rep = self.report_with(lambda cp, e=endpoints: cp.update(pss_endpoints=e))
+                self.assertNotEqual(rep["verdict"], "PASS")
+                self.assertIn("control_plane_voters", rep["evidence_rejections"])
+
+
+class R5CanonicalPssEndpointTests(HealthHelpers):
+    """R5 P1-7: one endpoint spelled several ways is ONE voter."""
+
+    def test_canonical_forms(self) -> None:
+        c = ss.canonical_pss_url
+        same = [
+            ("http://cp-1.cluster.invalid:9100/smaps_rollup#a", "http://cp-1.cluster.invalid:9100/smaps_rollup#b"),
+            ("http://localhost:9100/x", "http://127.0.0.1:9100/x"),
+            ("http://127.0.0.1:9100/x", "http://[::1]:9100/x"),
+            ("http://127.0.0.2:9100/x", "http://[::ffff:127.0.0.1]:9100/x"),
+            ("http://cp-1.cluster.invalid/x", "http://cp-1.cluster.invalid:80/x"),
+            ("https://cp-1.cluster.invalid/x", "https://cp-1.cluster.invalid:443/x"),
+            ("HTTP://CP-1.Cluster.Invalid./a/./b/../x", "http://cp-1.cluster.invalid:80/a/x"),
+            ("http://cp-1.cluster.invalid:9100/%73maps", "http://cp-1.cluster.invalid:9100/smaps"),
+            ("http://cp-1.cluster.invalid:9100/x?b=2&a=1", "http://cp-1.cluster.invalid:9100/x?a=1&b=2"),
+            ("http://[2001:DB8:0::1]:9100/x", "http://[2001:db8::1]:9100/x"),
+        ]
+        for a, b in same:
+            with self.subTest(a=a, b=b):
+                self.assertIsNotNone(c(a))
+                self.assertEqual(c(a), c(b))
+        for a, b in (("http://cp-1.cluster.invalid:9100/x", "http://cp-2.cluster.invalid:9100/x"),
+                     ("http://cp-1.cluster.invalid:9100/x", "http://cp-1.cluster.invalid:9101/x"),
+                     ("http://cp-1.cluster.invalid/x", "https://cp-1.cluster.invalid/x")):
+            self.assertNotEqual(c(a), c(b))
+        for bad in ("http://user:pw@cp-1.cluster.invalid/x", "ftp://cp-1/x", "http:///x", "http://cp-1:99999/x"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(c(bad))
+
+    def test_duplicate_effective_endpoints_refused(self) -> None:
+        spellings = {
+            "fragments": [f"cp-{i}=http://cp-1.cluster.invalid:9100/smaps_rollup#{i}" for i in (1, 2, 3)],
+            "loopback": ["cp-1=http://localhost:9100/s", "cp-2=http://127.0.0.1:9100/s", "cp-3=http://[::1]:9100/s"],
+            "default-port": ["cp-1=http://cp-1.cluster.invalid/s", "cp-2=http://cp-1.cluster.invalid:80/s",
+                             "cp-3=http://cp-3.cluster.invalid/s"],
+        }
+        self.prime()
+        for i, (label, specs) in enumerate(spellings.items()):
+            with self.subTest(case=label):
+                _, problems = ss.control_plane_sources(specs)
+                self.assertTrue(any("distinct" in p for p in problems), problems)
+                for spec in specs:  # every spelling is served: only the dedupe can refuse it
+                    self.w.http[spec.split("=", 1)[1]] = (200, smaps_rollup(28 * 1024))
+                args = [a for s in specs for a in ("--control-plane-pss", s)]
+                self.w.now += 300
+                self.w.http[self.metrics_url] = (200, metrics_text(**self.progress(1 + i)))
+                rc, out, _ = self.run_main(["check-health", *self.common(), *args, "--mirror-unit",
+                                            "rk-shadow-mirror.service", "--target-wal-dir", self.wal])
+                rec = json.loads(out)
+                self.assertEqual(rc, 1)
+                self.assertIn("control_plane_pss_unmonitored", self.slos(rec))
+
+
+class R5ReportRawEvidenceTests(ReportHelpers):
+    """R5 P1-8: soak-report re-derives every window from RAW ledger
+    measurements (mirror write counters, commit histogram, drift counters);
+    stored `derived` values are never trusted; a latest sample without a
+    valid identity is a FAIL."""
+
+    def run_with(self, mutate: Any, last_only: bool = False) -> tuple[int, dict[str, Any]]:
+        recs = self.series(30.0)
+        for r in (recs[-1:] if last_only else recs):
+            mutate(r)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        return self.report()
+
+    def test_control_passes(self) -> None:
+        rc, rep = self.run_with(lambda r: None)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+
+    def test_flat_raw_mirror_writes_never_pass(self) -> None:
+        def flat(r: dict[str, Any]) -> None:
+            r["mirror"]["metrics"]["rk_shadow_mirror_updates_total"] = 4000
+        rc, rep = self.run_with(flat)
+        self.assertNotEqual(rep["verdict"], "PASS")
+        self.assertIn("mirror_writes_flat", rep["evidence_rejections"])
+
+    def test_stripped_or_flat_commit_histogram_never_passes(self) -> None:
+        flat = {"buckets": [["0.005", 0], ["0.025", 40], ["0.1", 40], ["0.25", 40], ["+Inf", 40]], "count": 40}
+
+        def slow(r: dict[str, Any]) -> None:
+            # every commit above the largest finite bound: an unbounded p95
+            for row in r["target"]["commit_hist"]["buckets"][:-1]:
+                row[1] = 0
+
+        cases = {
+            "stripped": (lambda r: r["target"].pop("commit_hist"), "commit_window_raw"),
+            "flat": (lambda r: r["target"].update(commit_hist=json.loads(json.dumps(flat))), "target_commits_flat"),
+            "slow": (slow, "commit_p95_raw"),
+        }
+        for label, (mutate, needle) in cases.items():
+            with self.subTest(case=label):
+                rc, rep = self.run_with(mutate)
+                self.assertNotEqual(rep["verdict"], "PASS")
+                self.assertIn(needle, rep["evidence_rejections"])
+
+    def test_stripped_drift_counters_do_not_count(self) -> None:
+        def strip(r: dict[str, Any]) -> None:
+            if r["drift"] is not None:
+                r["drift"] = {"checked": True, "checked_gvrs": 40, "persistent_objects": 0}
+        rc, rep = self.run_with(strip)
+        self.assertNotEqual(rep["verdict"], "PASS")
+        self.assertFalse(rep["drift"]["cadence_ok"])
+
+    def test_missing_or_corrupt_latest_identity_fails(self) -> None:
+        for label, ident in (("missing", None), ("corrupt", {"source": "x"}), ("half", {"source": IDENT_A["source"]})):
+            with self.subTest(case=label):
+                rc, rep = self.run_with(lambda r, i=ident: r.update(identity=i), last_only=True)
+                self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+
+
+class R5DriftCadenceSuffixTests(ReportHelpers):
+    """R5 P1-9: drift cadence is counted over the ledger SUFFIX of the current
+    streak (by index), never by timestamp window."""
+
+    def test_previous_identity_checks_never_certify_after_clock_regression(self) -> None:
+        a = self.series(30.0)
+        # B starts a day EARLIER (clock regression) and runs 31 days without ANY drift check:
+        # A's checks are dated inside B's streak, but precede it in the ledger.
+        b = [dict(r, identity=IDENT_B, drift=None) for r in self.series(31.0, start=self.T0 - 86400)]
+        self.write(a + b)
+        self.w.now = b[-1]["ts"]
+        rc, rep = self.report()
+        self.assertGreaterEqual(rep["current_healthy_streak_secs"], 30 * 86400)
+        self.assertEqual(rep["current_identity"], IDENT_B)
+        self.assertFalse(rep["drift"]["cadence_ok"])
+        self.assertNotEqual(rep["verdict"], "PASS")
+        # control: the same B ledger WITH its own checks passes cadence
+        b2 = self.series(31.0, start=self.T0 - 86400)
+        for r in b2:
+            r["identity"] = IDENT_B
+        self.write(a + b2)
+        self.assertTrue(self.report()[1]["drift"]["cadence_ok"])
+
+
+class R5WalDirTests(RollbackHelpers, HealthHelpers):
+    """R5 P1-10: a configured --target-wal-dir must hold WAL bytes; the
+    apiserver gauge never stands in for it; an empty WAL is never backed up."""
+
+    def empty_wal(self) -> None:
+        os.unlink(os.path.join(self.wal, "seg-000001"))
+
+    def test_empty_configured_dir_never_falls_back_to_gauge(self) -> None:
+        self.prime()
+        self.empty_wal()
+        self._file("data/store/wal/seg-000002", "")  # a 0-byte segment is not WAL bytes
+        self.assertIn("apiserver_storage_db_total_size_in_bytes{cluster=\"a\"} 1048576", self.tgt.metrics)
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 1)
+        self.assertIn("wal_dir_empty", self.slos(rec))
+        self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (None, None))
+        self.assertFalse(ss.has_wal_bytes(self.wal))
+        # a symlink has a non-zero link size but is not WAL content
+        os.symlink(self.unit_file, os.path.join(self.wal, "seg-link"))
+        self.assertGreater(ss.dir_size(self.wal)[0], 0)
+        rc, rec = self.sample(**self.progress(2))
+        self.assertIn("wal_dir_empty", self.slos(rec))
+        self.assertIsNone(rec["storage"]["wal_bytes"])
+
+    def test_rollback_refuses_empty_wal_backup(self) -> None:
+        self.empty_wal()
+        rc, rep = self.rollback()
+        steps = {s["name"]: s for s in rep["steps"]}
+        self.assertEqual(rc, 1)
+        self.assertTrue(steps["systemctl_stop"]["ok"])
+        self.assertFalse(steps["wal_snapshot"]["ok"])
+        self.assertIn("no WAL bytes", steps["wal_snapshot"]["detail"])
+        self.assertFalse(os.path.exists(os.path.join(rep["forensics_dir"], "target-wal")))
+
+
+class R5AtomicPublisherTests(ReportHelpers):
+    """R5 P1-11: one signal-deferred atomic publisher for the soak AND the
+    rollback report; a pending signal aborts before replace; temp files are
+    always removed; a post-rename failure retracts; stdout follows commit."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        recs = self.series(30.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        self.outdir = os.path.join(self.tmp, "published")
+        os.makedirs(self.outdir)
+        self.out = os.path.join(self.outdir, "report.json")
+        with open(self.out, "w") as fh:
+            fh.write("PREVIOUS REPORT\n")
+
+    def publish(self) -> tuple[int, dict[str, Any]]:
+        rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", self.out])
+        return rc, json.loads(stdout)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigpending"), "needs sigmask")
+    def test_sigterm_mid_write_aborts_before_replace(self) -> None:
+        got: list[int] = []
+        old = signal.signal(signal.SIGTERM, lambda s, _f: got.append(s))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        real = ss.write_all
+
+        def term_then_write(fd: int, data: bytes) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)  # arrives mid-publication: stays pending
+            self.assertEqual(got, [], "deferred while publishing")
+            real(fd, data)
+
+        with unittest.mock.patch.object(ss, "write_all", term_then_write):
+            rc, rep = self.publish()
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertIn("pending", rep["report_out_error"])
+        self.assertEqual(read(self.out), "PREVIOUS REPORT\n", "destination untouched")
+        self.assertEqual(os.listdir(self.outdir), ["report.json"], "temp file removed")
+        self.assertEqual(got, [signal.SIGTERM], "delivered once the publication is abandoned")
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask") and hasattr(signal, "sigpending"), "needs sigmask")
+    def test_publisher_itself_defers_and_aborts(self) -> None:
+        """`publish_atomic` defers signals on its own (rollback and pin
+        writers rely on it), whatever the caller does."""
+        got: list[int] = []
+        old = signal.signal(signal.SIGTERM, lambda s, _f: got.append(s))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        real = ss.write_all
+
+        def term_then_write(fd: int, data: bytes) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertEqual(got, [], "deferred while publishing")
+            real(fd, data)
+
+        with unittest.mock.patch.object(ss, "write_all", term_then_write), \
+                self.assertRaises(ss.PublishInterrupted):
+            ss.publish_atomic(self.out, "NEW\n")
+        self.assertEqual(got, [signal.SIGTERM])
+        self.assertEqual(read(self.out), "PREVIOUS REPORT\n")
+        self.assertEqual(os.listdir(self.outdir), ["report.json"])
+        ss.publish_atomic(self.out, "NEW\n")
+        self.assertEqual(read(self.out), "NEW\n")
+        with self.assertRaises(FileExistsError):
+            ss.publish_atomic(self.out, "CLOBBER\n", exclusive=True)
+        self.assertEqual(read(self.out), "NEW\n")
+        self.assertEqual(os.listdir(self.outdir), ["report.json"])
+
+    def test_dir_fsync_failure_retracts(self) -> None:
+        def eio(_p: str) -> None:
+            raise OSError(errno.EIO, "Input/output error")
+
+        with unittest.mock.patch.object(ss, "_fsync_dir", eio):
+            rc, rep = self.publish()
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertEqual(os.listdir(self.outdir), [], "the unsynced verdict is retracted, no temp left")
+
+    def test_stdout_only_after_durable_commit(self) -> None:
+        real = ss.publish_atomic
+        seen: list[str] = []
+
+        def spy(path: str, content: str, **kw: Any) -> None:
+            seen.append(self.w.out.getvalue())
+            real(path, content, **kw)
+            seen.append(self.w.out.getvalue())
+
+        with unittest.mock.patch.object(ss, "publish_atomic", spy):
+            rc, rep = self.publish()
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"))
+        self.assertEqual(seen, ["", ""], "nothing printed until the publication returned")
+        self.assertEqual(json.loads(read(self.out)), rep)
+
+
+class R5RollbackReportPublishTests(RollbackHelpers):
+    """R5 P1-11 for the rollback report: the same publisher, no-clobber."""
+
+    def test_rollback_report_uses_the_atomic_publisher(self) -> None:
+        real = ss.publish_atomic
+        calls: list[tuple[str, dict[str, Any], str]] = []
+
+        def spy(path: str, content: str, **kw: Any) -> None:
+            calls.append((path, kw, self.w.out.getvalue()))
+            real(path, content, **kw)
+
+        with unittest.mock.patch.object(ss, "publish_atomic", spy):
+            rc, rep = self.rollback()
+        self.assertEqual(rc, 0, rep["steps"])
+        self.assertEqual([(os.path.basename(p), kw, out) for p, kw, out in calls],
+                         [("rollback-report.json", {"exclusive": True, "mode": 0o600}, "")])
+        self.assertEqual(json.loads(read(os.path.join(rep["forensics_dir"], "rollback-report.json"))), rep)
+
+    def test_report_write_failure_leaves_no_partial_file(self) -> None:
+        def enospc(*_a: Any, **_k: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with unittest.mock.patch.object(ss.os, "link", enospc):
+            rc, rep = self.rollback()
+        self.assertEqual(rc, 1)
+        self.assertFalse(rep["ok"])
+        self.assertIn("No space left", rep["report_write_error"])
+        names = os.listdir(rep["forensics_dir"])
+        self.assertNotIn("rollback-report.json", names)
+        self.assertFalse([n for n in names if ".tmp." in n], names)
 
 
 if __name__ == "__main__":
