@@ -478,7 +478,7 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                     "update".to_owned(),
                 ]),
                 api_groups: vec![String::new()],
-                resources: vec!["services".to_owned()],
+                resources: vec!["endpoints".to_owned(), "services".to_owned()],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
@@ -490,6 +490,13 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                 ]),
                 api_groups: vec!["discovery.k8s.io".to_owned()],
                 resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec!["scheduling.k8s.io".to_owned()],
+                resources: vec!["priorityclasses".to_owned()],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
@@ -949,15 +956,16 @@ impl BootstrapPhaseAuthorizer {
             return false;
         }
         match (res.group, res.resource, attrs.request.verb) {
-            ("", "services", "create" | "get" | "update")
+            ("", "services" | "endpoints", "create" | "get" | "update")
             | ("discovery.k8s.io", "endpointslices", "create" | "get" | "update") => {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
-            // Removal of the stale apiserver-managed slice on a loopback-only
-            // restart: exactly `default/kubernetes`, never a collection.
-            ("discovery.k8s.io", "endpointslices", "delete") => {
-                attrs.request.namespace == "default" && res.name == "kubernetes"
+            ("scheduling.k8s.io", "priorityclasses", "create" | "get") => {
+                attrs.request.namespace.is_empty()
+                    && (res.name.is_empty()
+                        || res.name == "system-cluster-critical"
+                        || res.name == "system-node-critical")
             }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (

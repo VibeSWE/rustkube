@@ -9,15 +9,23 @@
 
 use std::collections::BTreeMap;
 
-use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
+use rk_api_core::{
+    EndpointAddress, EndpointPort as CoreEndpointPort, EndpointSubset, Endpoints, Namespace,
+    Service, ServiceAccount, ServicePort, ServiceSpec,
+};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
+use rk_api_scheduling::{
+    PriorityClass,
+    defaults::PREEMPT_LOWER_PRIORITY,
+    validation::{SYSTEM_CLUSTER_CRITICAL, SYSTEM_CRITICAL_PRIORITY, SYSTEM_NODE_CRITICAL},
+};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
-    ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
-    GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope,
-    Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
+    ClientError, ContentFormat, CreateOptions, EncodedBody, GetOptions, GroupVersionKind,
+    GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope, RequestContext,
+    ResourceObject, RkClient, UpdateOptions,
 };
 use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
@@ -117,6 +125,15 @@ wire_object!(
 );
 wire_object!(ServiceObj, Service, "", "v1", "services", "Service", true);
 wire_object!(
+    EndpointsObj,
+    Endpoints,
+    "",
+    "v1",
+    "endpoints",
+    "Endpoints",
+    true
+);
+wire_object!(
     EndpointSliceObj,
     EndpointSlice,
     "discovery.k8s.io",
@@ -124,6 +141,15 @@ wire_object!(
     "endpointslices",
     "EndpointSlice",
     true
+);
+wire_object!(
+    PriorityClassObj,
+    PriorityClass,
+    "scheduling.k8s.io",
+    "v1",
+    "priorityclasses",
+    "PriorityClass",
+    false
 );
 wire_object!(
     ClusterRoleObj,
@@ -190,6 +216,12 @@ async fn drain_wave(mut set: JoinSet<Result<(), ServerError>>) -> Result<(), Ser
 }
 
 /// Builds the default `ServiceAccount` object for `namespace`.
+///
+/// When `automount` is `true` (upstream Kubernetes v1.37.3 default),
+/// `automountServiceAccountToken` is left unset (`None`), so default pods mount
+/// the projected ServiceAccount token unless they explicitly opt out. When
+/// `automount` is `false`, `automountServiceAccountToken` is explicitly set to
+/// `Some(false)`.
 #[must_use]
 pub(crate) fn default_service_account(namespace: &str, automount: bool) -> ServiceAccountObj {
     ServiceAccountObj(ServiceAccount {
@@ -199,9 +231,40 @@ pub(crate) fn default_service_account(namespace: &str, automount: bool) -> Servi
             namespace: namespace.to_owned(),
             ..ObjectMeta::default()
         },
-        automount_service_account_token: Some(automount),
+        automount_service_account_token: (!automount).then_some(false),
         ..ServiceAccount::default()
     })
+}
+
+/// Upstream built-in system `PriorityClass` objects
+/// (`k8s.io/kubernetes/pkg/apis/scheduling/v1/helpers.go`).
+#[must_use]
+pub(crate) fn system_priority_classes() -> [PriorityClassObj; 2] {
+    let mk = |name: &str, value: i32, description: &str| {
+        PriorityClassObj(PriorityClass {
+            type_meta: PriorityClass::type_meta(),
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            value,
+            global_default: false,
+            description: description.to_owned(),
+            preemption_policy: Some(PREEMPT_LOWER_PRIORITY.to_owned()),
+        })
+    };
+    [
+        mk(
+            SYSTEM_NODE_CRITICAL,
+            SYSTEM_CRITICAL_PRIORITY + 1000,
+            "Used for system critical pods that must not be moved from their current node.",
+        ),
+        mk(
+            SYSTEM_CLUSTER_CRITICAL,
+            SYSTEM_CRITICAL_PRIORITY,
+            "Used for system critical pods that must run in the cluster, but can be moved to another node if necessary.",
+        ),
+    ]
 }
 
 fn kubernetes_service(config: &ServerConfig, apiserver_port: u16) -> ServiceObj {
@@ -309,9 +372,111 @@ async fn ensure_kubernetes_service<C: RkClient>(
 const KUBERNETES_SLICE_MANAGER: &str = "rustkube-apiserver";
 const LABEL_MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const LABEL_SERVICE_NAME: &str = "kubernetes.io/service-name";
+/// Upstream `discovery.LabelSkipMirror` set on `Endpoints/default/kubernetes`
+/// (`pkg/controlplane/reconcilers/endpointsadapter.go`).
+const LABEL_SKIP_MIRROR: &str = "endpointslice.kubernetes.io/skip-mirror";
+
+fn kubernetes_endpoints(
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> EndpointsObj {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_SKIP_MIRROR.to_owned(), "true".to_owned());
+    let subsets = match endpoint_ip {
+        Some(ip) => vec![EndpointSubset {
+            addresses: vec![EndpointAddress {
+                ip: ip.to_string(),
+                ..EndpointAddress::default()
+            }],
+            not_ready_addresses: Vec::new(),
+            ports: vec![CoreEndpointPort {
+                name: "https".to_owned(),
+                port: i32::from(apiserver_port),
+                protocol: "TCP".to_owned(),
+                app_protocol: None,
+            }],
+        }],
+        None => Vec::new(),
+    };
+    EndpointsObj(Endpoints {
+        type_meta: Endpoints::type_meta(),
+        metadata: ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        subsets,
+    })
+}
+
+/// Converges `existing` onto `desired` (`subsets` and the `skip-mirror` label;
+/// foreign labels are kept). Returns whether anything changed.
+fn reconcile_kubernetes_endpoints(existing: &mut Endpoints, desired: &Endpoints) -> bool {
+    let mut changed = false;
+    if existing.subsets != desired.subsets {
+        existing.subsets.clone_from(&desired.subsets);
+        changed = true;
+    }
+    let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
+    for (k, v) in desired.metadata.labels.iter().flatten() {
+        if labels.get(k) != Some(v) {
+            labels.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Publishes and reconciles `Endpoints/default/kubernetes` for the apiserver
+/// listener (matching upstream `pkg/controlplane/reconcilers/lease.go`).
+async fn ensure_kubernetes_endpoints<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> Result<(), ServerError> {
+    let desired = kubernetes_endpoints(endpoint_ip, apiserver_port);
+    let existing = match client
+        .get_typed::<EndpointsObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(ep) => Some(ep),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "get default/kubernetes Endpoints: {e}"
+            )));
+        }
+    };
+    let Some(mut existing) = existing else {
+        return match client
+            .create_typed(ctx, &desired, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_already_exists() => Ok(()),
+            Err(e) => Err(err_bootstrap(format!(
+                "create default/kubernetes Endpoints: {e}"
+            ))),
+        };
+    };
+    if reconcile_kubernetes_endpoints(&mut existing.0, &desired.0) {
+        client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+            .map_err(|e| err_bootstrap(format!("update default/kubernetes Endpoints: {e}")))?;
+    }
+    Ok(())
+}
 
 fn kubernetes_endpoint_slice(
-    endpoint_ip: std::net::Ipv4Addr,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> EndpointSliceObj {
     let mut labels = BTreeMap::new();
@@ -320,7 +485,18 @@ fn kubernetes_endpoint_slice(
         LABEL_MANAGED_BY.to_owned(),
         KUBERNETES_SLICE_MANAGER.to_owned(),
     );
-    let ip = endpoint_ip.to_string();
+    let endpoints = match endpoint_ip {
+        Some(ip) => vec![Endpoint {
+            addresses: Some(vec![ip.to_string()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            ..Endpoint::default()
+        }],
+        None => Vec::new(),
+    };
     EndpointSliceObj(EndpointSlice {
         type_meta: EndpointSlice::type_meta(),
         metadata: ObjectMeta {
@@ -330,15 +506,7 @@ fn kubernetes_endpoint_slice(
             ..ObjectMeta::default()
         },
         address_type: "IPv4".to_owned(),
-        endpoints: Some(vec![Endpoint {
-            addresses: Some(vec![ip]),
-            conditions: EndpointConditions {
-                ready: Some(true),
-                serving: Some(true),
-                terminating: Some(false),
-            },
-            ..Endpoint::default()
-        }]),
+        endpoints: Some(endpoints),
         ports: Some(vec![EndpointPort {
             name: Some("https".to_owned()),
             protocol: Some("TCP".to_owned()),
@@ -372,21 +540,14 @@ fn reconcile_kubernetes_slice(existing: &mut EndpointSlice, desired: &EndpointSl
     changed
 }
 
-/// Publishes `EndpointSlice/default/kubernetes` for the apiserver listener.
-///
-/// Only an address the listener is actually reachable on is advertised
-/// ([`ServerConfig::kubernetes_endpoint_ip`]). When there is none (a
-/// loopback-only restart), a slice WE manage is deleted instead of leaving
-/// pods pointed at a stale, unreachable endpoint.
+/// Publishes and reconciles `EndpointSlice/default/kubernetes` for the apiserver
+/// listener (matching upstream `pkg/controlplane/reconcilers/endpointsadapter.go`).
 async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
-    config: &ServerConfig,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> Result<(), ServerError> {
-    let Some(endpoint_ip) = config.kubernetes_endpoint_ip() else {
-        return delete_stale_kubernetes_endpoint_slice(client, ctx).await;
-    };
     let desired = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
     let existing = match client
         .get_typed::<EndpointSliceObj>(
@@ -424,75 +585,6 @@ async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
             .map_err(|e| err_bootstrap(format!("update default/kubernetes EndpointSlice: {e}")))?;
     }
     Ok(())
-}
-
-/// Deletes the server-managed `default/kubernetes` EndpointSlice when the
-/// apiserver is not reachable from pods. The delete carries the observed
-/// `uid` **and** `resourceVersion` as preconditions, so a slice recreated or
-/// re-labelled (e.g. adopted by an administrator) after the read is never
-/// deleted; a 409 Conflict re-reads and re-decides.
-async fn delete_stale_kubernetes_endpoint_slice<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-) -> Result<(), ServerError> {
-    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
-        let existing = match client
-            .get_typed::<EndpointSliceObj>(
-                ctx,
-                NamespaceScope::Namespaced("default".to_owned()),
-                "kubernetes",
-                &GetOptions::default(),
-            )
-            .await
-        {
-            Ok(es) => es,
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) => {
-                return Err(err_bootstrap(format!(
-                    "get default/kubernetes EndpointSlice: {e}"
-                )));
-            }
-        };
-        if existing.0.metadata.label(LABEL_MANAGED_BY) != Some(KUBERNETES_SLICE_MANAGER) {
-            return Ok(());
-        }
-        let opts = observed_delete_preconditions(&existing.0.metadata);
-        match client
-            .delete_typed::<EndpointSliceObj>(
-                ctx,
-                NamespaceScope::Namespaced("default".to_owned()),
-                "kubernetes",
-                &opts,
-            )
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) if e.is_conflict() => {}
-            Err(e) => {
-                return Err(err_bootstrap(format!(
-                    "delete stale default/kubernetes EndpointSlice: {e}"
-                )));
-            }
-        }
-    }
-    Err(err_bootstrap(
-        "delete stale default/kubernetes EndpointSlice: it kept changing (409 Conflict)",
-    ))
-}
-
-/// `DeleteOptions` whose preconditions pin exactly the observed object:
-/// its `uid` and `resourceVersion` (each only when known).
-#[must_use]
-pub(crate) fn observed_delete_preconditions(meta: &ObjectMeta) -> DeleteOptions {
-    let known = |v: &str| (!v.is_empty()).then(|| v.to_owned());
-    DeleteOptions {
-        preconditions: Some(Box::new(Preconditions {
-            uid: known(&meta.uid),
-            resource_version: known(&meta.resource_version),
-        })),
-        ..DeleteOptions::default()
-    }
 }
 
 /// One-time, idempotent `v4-controller-manager` RBAC migration.
@@ -933,7 +1025,17 @@ where
         let cfg = config.clone();
         wave2.spawn(async move {
             ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await?;
-            ensure_kubernetes_endpoint_slice(&c, &ctx, &cfg, apiserver_port).await
+            let endpoint_ip = cfg.kubernetes_endpoint_ip();
+            ensure_kubernetes_endpoints(&c, &ctx, endpoint_ip, apiserver_port).await?;
+            ensure_kubernetes_endpoint_slice(&c, &ctx, endpoint_ip, apiserver_port).await
+        });
+    }
+    for pc in system_priority_classes() {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move {
+            let name = pc.0.metadata.name.clone();
+            create_if_absent(&c, &ctx, &pc, &format!("PriorityClass/{name}")).await
         });
     }
     if plan == BootstrapPlan::UpgradePreMarker {
@@ -1117,8 +1219,53 @@ mod kubernetes_slice_tests {
     use super::*;
 
     #[test]
+    fn default_sa_leaves_automount_unset_by_default() {
+        let default_sa = default_service_account("default", true);
+        assert_eq!(default_sa.0.automount_service_account_token, None);
+        let opt_out_sa = default_service_account("default", false);
+        assert_eq!(opt_out_sa.0.automount_service_account_token, Some(false));
+    }
+
+    #[test]
+    fn system_priority_classes_match_upstream() {
+        let [node_crit, cluster_crit] = system_priority_classes();
+        assert_eq!(node_crit.0.metadata.name, "system-node-critical");
+        assert_eq!(node_crit.0.value, 2_000_001_000);
+        assert!(!node_crit.0.global_default);
+        assert_eq!(
+            node_crit.0.preemption_policy.as_deref(),
+            Some("PreemptLowerPriority")
+        );
+        assert_eq!(cluster_crit.0.metadata.name, "system-cluster-critical");
+        assert_eq!(cluster_crit.0.value, 2_000_000_000);
+        assert!(!cluster_crit.0.global_default);
+        assert_eq!(
+            cluster_crit.0.preemption_policy.as_deref(),
+            Some("PreemptLowerPriority")
+        );
+    }
+
+    #[test]
+    fn reconcile_endpoints_restores_skip_mirror_and_keeps_foreign_labels() {
+        let desired = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
+        let mut existing = desired.clone();
+        assert!(!reconcile_kubernetes_endpoints(&mut existing, &desired));
+        let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
+        labels.remove(LABEL_SKIP_MIRROR);
+        labels.insert("team".to_owned(), "infra".to_owned());
+        assert!(reconcile_kubernetes_endpoints(&mut existing, &desired));
+        let l = existing.metadata.labels.as_ref().unwrap();
+        assert_eq!(l.get(LABEL_SKIP_MIRROR).map(String::as_str), Some("true"));
+        assert_eq!(l.get("team").map(String::as_str), Some("infra"));
+        let moved = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 11)), 6444).0;
+        assert!(reconcile_kubernetes_endpoints(&mut existing, &moved));
+        assert_eq!(existing.subsets, moved.subsets);
+    }
+
+    #[test]
     fn reconcile_restores_ownership_labels_and_keeps_foreign_ones() {
-        let desired = kubernetes_endpoint_slice(std::net::Ipv4Addr::new(192, 0, 2, 10), 6443).0;
+        let desired =
+            kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
         let mut existing = desired.clone();
         assert!(!reconcile_kubernetes_slice(&mut existing, &desired));
         let labels = existing.metadata.labels.get_or_insert_with(BTreeMap::new);
@@ -1139,7 +1286,7 @@ mod kubernetes_slice_tests {
         existing.metadata.labels = None;
         assert!(reconcile_kubernetes_slice(&mut existing, &desired));
         assert_eq!(existing.metadata.labels, desired.metadata.labels);
-        let moved = kubernetes_endpoint_slice(std::net::Ipv4Addr::new(192, 0, 2, 11), 6443).0;
+        let moved = kubernetes_endpoint_slice(Some(std::net::Ipv4Addr::new(192, 0, 2, 11)), 6443).0;
         assert!(reconcile_kubernetes_slice(&mut existing, &moved));
         assert_eq!(existing.endpoints, moved.endpoints);
     }

@@ -2472,6 +2472,7 @@ dependencies = [
  "rk-api-discovery",
  "rk-api-meta",
  "rk-api-rbac",
+ "rk-api-scheduling",
  "rk-apiserver",
  "rk-authn",
  "rk-authz",

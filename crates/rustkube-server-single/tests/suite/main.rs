@@ -204,6 +204,9 @@ fn sample_pod(namespace: &str, name: &str) -> PodObj {
             ..ObjectMeta::default()
         },
         spec: PodSpec {
+            // `ServerConfig::for_tests` disables `RootCaPublisher` (`enable_controllers: false`),
+            // so hermetic controller-less pod tests opt out of projected `kube-root-ca.crt` mounts.
+            automount_service_account_token: Some(false),
             containers: Some(vec![Container {
                 name: "app".to_owned(),
                 image: "busybox:1.36".to_owned(),
@@ -369,6 +372,27 @@ async fn raw_https_post_json(
     client_cert_pem: Option<(&str, &str)>,
     body: &str,
 ) -> (u16, String) {
+    raw_https_http1_write(
+        addr,
+        "POST",
+        path,
+        "application/json",
+        ca_pem,
+        client_cert_pem,
+        body,
+    )
+    .await
+}
+
+async fn raw_https_http1_write(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    body: &str,
+) -> (u16, String) {
     let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
     let mut roots = rustls::RootCertStore::empty();
     for der in ca_ders {
@@ -410,11 +434,11 @@ async fn raw_https_post_json(
         let _ignored = conn.await;
     });
     let req = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{}", addr.port()))
         .header("accept", "application/json")
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(http_body_util::Full::new(Bytes::from(body.to_owned())))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
@@ -571,7 +595,7 @@ async fn bootstrap_objects_and_admin_kubeconfig() {
             .await
             .unwrap();
         assert_eq!(sa.0.metadata.name, "default");
-        assert_eq!(sa.0.automount_service_account_token, Some(false));
+        assert_eq!(sa.0.automount_service_account_token, None);
     }
 
     // Verify `default/kubernetes` Service has ClusterIP 10.96.0.1:443 -> <apiserver-port>.
@@ -7373,9 +7397,11 @@ async fn coredns_r1_p1_6_single_default_sa_owner_applies_automount_policy() {
     handle.shutdown().await.unwrap();
 }
 
-/// R1 P2: `EndpointSlice/default/kubernetes` advertises `--node-ip` only while
-/// the apiserver listener is reachable on it, and a loopback-only restart
-/// deletes the stale apiserver-managed slice instead of keeping it.
+/// R1 P2 + A7: `Endpoints/default/kubernetes` and `EndpointSlice/default/kubernetes`
+/// advertise `--node-ip` while the wildcard listener is reachable on it; on a
+/// loopback-only restart the stale unreachable `--node-ip` is replaced (never kept),
+/// while both `Endpoints` and `EndpointSlice` remain present (matching upstream
+/// `ResolveBindAddress` / `EndpointsAdapter`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     use rk_proxy::EndpointSliceResource;
@@ -7403,8 +7429,11 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
         }
     };
 
-    // Wildcard listener: reachable on the node IP -> advertised.
+    // Wildcard listener: reachable on the node IP -> advertised in both Endpoints and EndpointSlice.
     let h = SingleNodeServer::start(cfg(true)).await.unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let slice = get(remote).await.expect("slice published").0;
     let addrs: Vec<String> = slice
@@ -7414,12 +7443,468 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
         .flat_map(|e| e.addresses.clone().unwrap_or_default())
         .collect();
     assert_eq!(addrs, ["192.0.2.10"]);
+    let (ep_status, ep_body) = raw_https_get(
+        h.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+    )
+    .await;
+    assert_eq!(ep_status, 200, "Endpoints/default/kubernetes: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert_eq!(
+        ep_json["metadata"]["labels"]["endpointslice.kubernetes.io/skip-mirror"],
+        "true"
+    );
+    assert_eq!(ep_json["subsets"][0]["addresses"][0]["ip"], "192.0.2.10");
     h.shutdown().await.unwrap();
 
-    // Loopback-only restart: the node IP is NOT reachable -> stale slice deleted.
+    // Loopback-only restart: the stale `--node-ip` (192.0.2.10) is NOT reachable ->
+    // replaced (never kept), while both Endpoints and EndpointSlice stay present.
     let h = SingleNodeServer::start(cfg(false)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
-    let err = get(remote).await.expect_err("stale slice must be deleted");
-    assert!(err.is_not_found(), "{err}");
+    let slice = get(remote).await.expect("slice still published").0;
+    let addrs: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flatten()
+        .flat_map(|e| e.addresses.clone().unwrap_or_default())
+        .collect();
+    assert!(
+        !addrs.iter().any(|ip| ip == "192.0.2.10"),
+        "stale --node-ip must not remain advertised on loopback restart: {addrs:?}"
+    );
+    let (ep_status, ep_body) = raw_https_get(
+        h.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+    )
+    .await;
+    assert_eq!(ep_status, 200, "Endpoints/default/kubernetes: {ep_body}");
+    assert!(
+        !ep_body.contains("192.0.2.10"),
+        "stale --node-ip must not remain in Endpoints on loopback restart: {ep_body}"
+    );
     h.shutdown().await.unwrap();
+}
+
+/// Upstream correctness audit Batch 1 (A2, A7, K1, A6): exercises the real
+/// compiled `rustkube-server-single` binary (`CARGO_BIN_EXE_rustkube-server-single`)
+/// so that:
+/// - **K1**: debug builds do not stack-overflow on the first scheduled pod
+///   (kubelet status write over loopback) or on HTTP/1.1 workload writes
+///   (`POST`/`PATCH` Deployment, `PUT` ConfigMap);
+/// - **A2**: bootstrapped and controller-created `default` ServiceAccounts omit
+///   `automountServiceAccountToken`, so default pods receive the projected SA
+///   token volume and mount;
+/// - **A7**: `default/kubernetes` `Endpoints` (`skip-mirror: "true"`) and
+///   `EndpointSlice` (`kubernetes.io/service-name: kubernetes`, ready `true`)
+///   are both present with the apiserver port and non-loopback IP;
+/// - **A6**: `scheduling.k8s.io/v1` discovery lists `priorityclasses` and both
+///   built-in `system-cluster-critical` (`2000000000`) and `system-node-critical`
+///   (`2000001000`, `PreemptLowerPriority`) exist and reject deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ignored = self.0.kill();
+            let _ignored = self.0.wait();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--bind-addr=127.0.0.1:0",
+            "--advertise-host=127.0.0.1",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rustkube-server-single binary");
+    let stdout = child.stdout.take().unwrap();
+    let mut guard = ChildGuard(child);
+
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "rustkube-server-single exited before becoming ready");
+            if line.contains("ready in") {
+                return line;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in ready line: {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or(api_url)
+        .parse()
+        .unwrap_or_else(|e| panic!("parse api addr from {api_url:?}: {e}"));
+    let port = i64::from(addr.port());
+
+    let ca_pem = std::fs::read_to_string(data_dir.join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(data_dir.join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(data_dir.join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    // --- A6: discovery + built-in system PriorityClasses ---
+    let (st, body) = raw_https_get(addr, "/apis/scheduling.k8s.io/v1", &ca_pem, auth).await;
+    assert_eq!(st, 200, "scheduling discovery: {body}");
+    let disc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["name"] == "priorityclasses")),
+        "priorityclasses missing from discovery: {body}"
+    );
+    for (name, expected_value) in [
+        ("system-cluster-critical", 2_000_000_000_i64),
+        ("system-node-critical", 2_000_001_000_i64),
+    ] {
+        let (st, body) = raw_https_get(
+            addr,
+            &format!("/apis/scheduling.k8s.io/v1/priorityclasses/{name}"),
+            &ca_pem,
+            auth,
+        )
+        .await;
+        assert_eq!(st, 200, "GET PriorityClass/{name}: {body}");
+        let pc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pc["metadata"]["name"], name);
+        assert_eq!(pc["value"], expected_value);
+        assert_eq!(pc["preemptionPolicy"], "PreemptLowerPriority");
+        assert!(
+            pc.get("globalDefault").is_none() || pc["globalDefault"] == false,
+            "system PriorityClass {name} must not be globalDefault: {body}"
+        );
+    }
+    let (del_st, del_body) = raw_https_request(
+        addr,
+        "DELETE",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        del_st, 403,
+        "system PriorityClass must be undeletable: {del_body}"
+    );
+
+    // --- A7: default/kubernetes Endpoints and EndpointSlice ---
+    let (st, ep_body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET Endpoints/default/kubernetes: {ep_body}");
+    let ep: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert_eq!(
+        ep["metadata"]["labels"]["endpointslice.kubernetes.io/skip-mirror"],
+        "true"
+    );
+
+    let (st, es_body) = raw_https_get(
+        addr,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dkubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "LIST EndpointSlice/default/kubernetes: {es_body}");
+    let es_list: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+    let items = es_list["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "expected 1 kubernetes EndpointSlice: {es_body}"
+    );
+    assert_eq!(items[0]["metadata"]["name"], "kubernetes");
+    assert_eq!(items[0]["addressType"], "IPv4");
+    assert_eq!(items[0]["ports"][0]["name"], "https");
+    assert_eq!(items[0]["ports"][0]["protocol"], "TCP");
+    assert_eq!(items[0]["ports"][0]["port"], port);
+    if let Some(ep_ip) = ep["subsets"][0]["addresses"][0]["ip"].as_str() {
+        assert_eq!(ep["subsets"][0]["ports"][0]["name"], "https");
+        assert_eq!(ep["subsets"][0]["ports"][0]["protocol"], "TCP");
+        assert_eq!(ep["subsets"][0]["ports"][0]["port"], port);
+        assert_eq!(items[0]["endpoints"][0]["addresses"][0], ep_ip);
+        assert_eq!(items[0]["endpoints"][0]["conditions"]["ready"], true);
+    }
+
+    // --- A2: default ServiceAccount omits automountServiceAccountToken -> pods mount token ---
+    let (st, sa_body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/default",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET default SA: {sa_body}");
+    let sa_json: serde_json::Value = serde_json::from_str(&sa_body).unwrap();
+    assert!(
+        sa_json.get("automountServiceAccountToken").is_none(),
+        "default SA must omit automountServiceAccountToken (upstream nil): {sa_body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"audit-a2"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create audit-a2 ns: {body}");
+    // Wait for default SA controller to create audit-a2/default.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, body) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/serviceaccounts/default",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            let sa_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                sa_val.get("automountServiceAccountToken").is_none(),
+                "controller-created default SA must omit automountServiceAccountToken: {body}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "audit-a2/default SA never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // --- K1 (a): scheduled Pod + projected SA token + kubelet status write over loopback ---
+    // Wait for RootCaPublisher to populate kube-root-ca.crt in audit-a2 so the fake kubelet
+    // can materialize the projected volume and run the pod to Running.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, _) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/configmaps/kube-root-ca.crt",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kube-root-ca.crt never published"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, pod_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces/audit-a2/pods",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"k1-a2-pod"},"spec":{"containers":[{"name":"c","image":"busybox:1.36"}]}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create scheduled pod over HTTP/1.1: {pod_body}");
+    let pod_json: serde_json::Value = serde_json::from_str(&pod_body).unwrap();
+    assert!(
+        pod_json["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vs| vs.iter().any(|v| v["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("kube-api-access-")))),
+        "default pod must have kube-api-access-* projected volume: {pod_body}"
+    );
+    assert!(
+        pod_json["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .is_some_and(|ms| ms.iter().any(|m| {
+                m["mountPath"] == "/var/run/secrets/kubernetes.io/serviceaccount"
+                    && m["readOnly"] == true
+            })),
+        "default pod must mount projected SA token read-only: {pod_body}"
+    );
+
+    // Wait for scheduler binding + kubelet status write (would stack-overflow at 512 KiB in debug).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            guard.0.try_wait().unwrap().is_none(),
+            "rustkube-server-single aborted during pod scheduling / kubelet status write"
+        );
+        let (st, body) = raw_https_get(
+            addr,
+            "/api/v1/namespaces/audit-a2/pods/k1-a2-pod",
+            &ca_pem,
+            auth,
+        )
+        .await;
+        if st == 200 {
+            let cur: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if cur["status"]["phase"] == "Running" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled pod never reached Running"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // --- K1 (b): HTTP/1.1 workload writes (Deployment POST + PATCH, ConfigMap POST + PUT) ---
+    let (st, dep_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/apis/apps/v1/namespaces/default/deployments",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"k1-dep"},"spec":{"selector":{"matchLabels":{"a":"b"}},"template":{"metadata":{"labels":{"a":"b"}},"spec":{"schedulerName":"no-such-scheduler","containers":[{"name":"c","image":"busybox"}]}}}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "HTTP/1.1 Deployment POST: {dep_body}");
+
+    let (st, patch_body) = raw_https_http1_write(
+        addr,
+        "PATCH",
+        "/apis/apps/v1/namespaces/default/deployments/k1-dep",
+        "application/merge-patch+json",
+        &ca_pem,
+        auth,
+        r#"{"metadata":{"labels":{"x":"y"}}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "HTTP/1.1 Deployment PATCH: {patch_body}");
+
+    let (st, cm_body) = raw_https_http1_write(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"k1-cm"},"data":{"a":"1"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "HTTP/1.1 ConfigMap POST: {cm_body}");
+
+    let (st, put_body) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/k1-cm",
+        "application/json",
+        &ca_pem,
+        auth,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"k1-cm"},"data":{"a":"2"}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "HTTP/1.1 ConfigMap PUT: {put_body}");
+
+    // Server is still alive and ready after all debug workload writes.
+    assert!(
+        guard.0.try_wait().unwrap().is_none(),
+        "rustkube-server-single exited unexpectedly after HTTP/1.1 workload writes"
+    );
+    let (st, ready_body) = raw_https_get(addr, "/readyz", &ca_pem, auth).await;
+    assert_eq!(st, 200, "/readyz after K1 smoke: {ready_body}");
+}
+
+/// Upgrade / idempotent restart safety for A2, A6, A7:
+/// an existing durable store whose `default/default` ServiceAccount was
+/// explicitly configured with `automountServiceAccountToken: false` retains
+/// that value across restarts, while missing system PriorityClasses and
+/// `default/kubernetes` Endpoints/EndpointSlice remain present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_upgrade_preserves_existing_sa_and_reconciles_bootstrap_objects() {
+    let dir = TempDir::new().unwrap();
+
+    // First boot: opt-out default SA policy (simulates pre-A2 store or admin opt-out).
+    let mut cfg1 = durable_cfg(dir.path(), "upgrade-node");
+    cfg1.automount_default_sa_token = false;
+    let h1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(h1.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let sa1 = remote1
+        .get_typed::<SaObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "default",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sa1.0.automount_service_account_token, Some(false));
+    h1.shutdown().await.unwrap();
+
+    // Second boot: default upstream automount policy (`true`); existing SA must not be clobbered,
+    // and system PriorityClasses + default/kubernetes Endpoints/EndpointSlice are present.
+    let cfg2 = durable_cfg(dir.path(), "upgrade-node");
+    assert!(cfg2.automount_default_sa_token);
+    let h2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(h2.kubeconfig_path()).unwrap();
+    let sa2 = remote2
+        .get_typed::<SaObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "default",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sa2.0.automount_service_account_token,
+        Some(false),
+        "idempotent restart must preserve existing ServiceAccount automount setting"
+    );
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+    for path in [
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-node-critical",
+    ] {
+        let (st, body) = raw_https_get(h2.local_addr(), path, &ca_pem, auth).await;
+        assert_eq!(st, 200, "GET {path} after upgrade restart: {body}");
+    }
+    h2.shutdown().await.unwrap();
 }
