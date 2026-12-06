@@ -56,8 +56,8 @@ use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES,
     REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, encode_continue,
-    encode_inconsistent_continue, mark_as_deleting, parse_rv, rel_key, rv_string,
-    validate_list_params,
+    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
+    rv_string, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -1426,7 +1426,7 @@ where
         let prefix = r.collection(ns);
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let is_continuation = start_from.is_some();
-        let require_lease = at.is_some() && is_continuation;
+        let mut require_lease = at.is_some() && is_continuation;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
@@ -1435,21 +1435,21 @@ where
             let mut pinned = at;
             let mut cont: Option<String> = None;
             let mut remaining: Option<u64> = None;
+            // Start at the caller's requested `limit` (`0` = unbounded) and double
+            // on selector-miss refills up to `LIST_REFILL_MAX_LIMIT`
+            // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
+            let mut fetch_limit = limit;
             loop {
-                let page_limit = if limit == 0 {
-                    0
-                } else {
-                    (limit - items.len()).max(1)
-                };
                 let page = match self
                     .list_page_with_lease_fallback(
                         prefix.as_bytes(),
                         ListPageOpts {
                             bound: cursor.as_deref().map_or(ListBound::Prefix, ListBound::From),
-                            limit: page_limit,
+                            limit: fetch_limit,
                             at: pinned,
                             require_lease,
                         },
+                        &mut require_lease,
                     )
                     .await
                 {
@@ -1515,6 +1515,7 @@ where
                     next.push(0);
                     next
                 });
+                fetch_limit = grow_list_fetch_limit(fetch_limit);
             }
             break 'fresh (pinned, cont, remaining, items);
         };
