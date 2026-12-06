@@ -721,3 +721,110 @@ fn pod_file_write_never_follows_planted_symlinks_and_keeps_unchanged_inode() {
     assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Astra R1 P1-6: existing bound Rancher `local-path` (`hostPath` and `local`)
+/// PVs are translated by `claim_source` into `local.csi.rustkube.io` CSI
+/// volumes carrying the in-place adoption context (zero copy), while generic
+/// non-local-path hostPath PVs and dirty paths remain unsupported.
+#[test]
+fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
+    use rk_kubelet::volumes::{ClaimSource, claim_source};
+
+    let make_pv = |provisioned_by: Option<&str>,
+                   class: &str,
+                   host_path: Option<&str>,
+                   local: Option<&str>| {
+        let mut pv = v1::PersistentVolume::default();
+        pv.metadata.name = "pvc-legacy-1".to_owned();
+        if let Some(p) = provisioned_by {
+            pv.metadata.annotations = Some(BTreeMap::from([(
+                "pv.kubernetes.io/provisioned-by".to_owned(),
+                p.to_owned(),
+            )]));
+        }
+        pv.spec.storage_class_name = class.to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        if let Some(hp) = host_path {
+            pv.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+                path: hp.to_owned(),
+                type_: Some("DirectoryOrCreate".to_owned()),
+            }));
+        }
+        if let Some(lp) = local {
+            pv.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+                path: lp.to_owned(),
+                fs_type: None,
+            }));
+        }
+        pv
+    };
+
+    // Rancher local-path hostPath PV.
+    let hp = make_pv(
+        Some("rancher.io/local-path"),
+        "local-path",
+        Some("/opt/local-path-provisioner/pvc-legacy-1_default_data"),
+        None,
+    );
+    let adopted_hp = match claim_source("pvc-legacy-1", &hp) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for hostPath local-path PV");
+    assert_eq!(adopted_hp.driver, "local.csi.rustkube.io");
+    assert_eq!(adopted_hp.volume_handle, "pvc-legacy-1");
+    assert_eq!(
+        adopted_hp
+            .volume_attributes
+            .get("local.csi.rustkube.io/path")
+            .map(String::as_str),
+        Some("/opt/local-path-provisioner/pvc-legacy-1_default_data")
+    );
+    assert_eq!(
+        adopted_hp
+            .volume_attributes
+            .get("local.csi.rustkube.io/origin")
+            .map(String::as_str),
+        Some("local-path")
+    );
+
+    // Rancher local-path `spec.local` PV.
+    let local = make_pv(
+        None,
+        "local-path",
+        None,
+        Some("/var/lib/rancher/k3s/storage/pvc-legacy-1_default_data"),
+    );
+    let adopted_local = match claim_source("pvc-legacy-1", &local) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for local local-path PV");
+    assert_eq!(adopted_local.driver, "local.csi.rustkube.io");
+    assert_eq!(
+        adopted_local
+            .volume_attributes
+            .get("local.csi.rustkube.io/path")
+            .map(String::as_str),
+        Some("/var/lib/rancher/k3s/storage/pvc-legacy-1_default_data")
+    );
+
+    // Non-local-path hostPath PV stays Unsupported.
+    let foreign = make_pv(None, "manual", Some("/tmp/random"), None);
+    assert!(matches!(
+        claim_source("pvc-legacy-1", &foreign),
+        ClaimSource::Unsupported(_)
+    ));
+
+    // Dirty traversal path stays Unsupported.
+    let traversal = make_pv(
+        Some("rancher.io/local-path"),
+        "local-path",
+        Some("/opt/local-path-provisioner/../etc"),
+        None,
+    );
+    assert!(matches!(
+        claim_source("pvc-legacy-1", &traversal),
+        ClaimSource::Unsupported(_)
+    ));
+}

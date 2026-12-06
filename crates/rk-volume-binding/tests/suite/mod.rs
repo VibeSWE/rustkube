@@ -1042,3 +1042,118 @@ fn unresolved_attachment_slot_never_collides_with_a_literal_handle() {
     b.set_attachment(name, None);
     assert!(b.volume_limits_ok(&p, n, &PodVolumes::default()));
 }
+
+/// Astra R1 P1-7: `find_matching_volume` checks PVC label selectors even for a
+/// pre-bound PV (`spec.claimRef` pointing to the claim).
+#[test]
+fn prebound_pv_must_still_satisfy_claim_selector() {
+    let mut claim = pvc("c-sel", "5Gi", "std");
+    claim.spec.selector = Some(Box::new(LabelSelector {
+        match_labels: Some(labels(&[("tier", "gold")])),
+        match_expressions: Vec::new(),
+    }));
+    let mut wrong_labels = pv("pv-pre-wrong", "5Gi", "std", &["ReadWriteOnce"]);
+    wrong_labels.spec.claim_ref = claim_ref(&claim, "");
+    wrong_labels.metadata.labels = Some(labels(&[("tier", "silver")]));
+    let none = |_: &str| false;
+    assert!(
+        find_matching_volume(&claim, [&wrong_labels], None, &none, false).is_none(),
+        "pre-bound PV with non-matching labels must not satisfy selector"
+    );
+    let mut right_labels = wrong_labels.clone();
+    right_labels.metadata.labels = Some(labels(&[("tier", "gold")]));
+    let matched = find_matching_volume(&claim, [&wrong_labels, &right_labels], None, &none, false);
+    assert_eq!(
+        matched.map(|v| v.metadata.name.as_str()),
+        Some("pv-pre-wrong")
+    );
+}
+
+/// Astra R1 P1-8: when `local.csi.rustkube.io` is a registered `CSIDriver`,
+/// `rancher.io/local-path` `WaitForFirstConsumer` claims only schedule onto
+/// nodes whose `CSINode` advertises `local.csi.rustkube.io` (never an agent
+/// node without the local driver).
+#[test]
+fn local_path_wffc_requires_local_csi_driver_on_node() {
+    let mut b = VolumeBinder::default();
+    let mut lp_sc = StorageClass {
+        metadata: ObjectMeta {
+            name: "local-path".to_owned(),
+            annotations: Some(labels(&[(
+                rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS,
+                "true",
+            )])),
+            ..ObjectMeta::default()
+        },
+        provisioner: rk_volume_binding::LOCAL_PATH_PROVISIONER.to_owned(),
+        volume_binding_mode: Some(rk_volume_binding::BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+        ..StorageClass::default()
+    };
+    lp_sc.reclaim_policy = Some("Delete".to_owned());
+    b.set_class("local-path", Some(Arc::new(lp_sc)));
+    b.set_csi_driver(
+        rk_volume_binding::LOCAL_CSI_DRIVER,
+        Some(Arc::new(CSIDriver {
+            metadata: ObjectMeta {
+                name: rk_volume_binding::LOCAL_CSI_DRIVER.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })),
+    );
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    // Agent node has no local.csi.rustkube.io CSINode entry.
+    b.set_csi_node("agent-node", None);
+
+    // Omitted storageClassName (`None`) resolves to unique default `local-path` (P1-5).
+    let mut omitted = pvc("c-omitted", "1Gi", "local-path");
+    omitted.spec.storage_class_name = None;
+    b.upsert_pvc(Arc::new(omitted));
+    let p = named_pod("p-lp", "uid-p-lp", &["c-omitted"]);
+    let claims = b
+        .pod_claims(&p)
+        .expect("omitted class resolves to WFFC default class")
+        .expect("has claims");
+    assert_eq!(claims.delay.len(), 1);
+
+    let empty = BTreeMap::new();
+    let agent = NodeView {
+        name: "agent-node",
+        labels: &empty,
+    };
+    let (agent_reasons, _) = b.find_pod_volumes(&claims, agent);
+    assert!(
+        agent_reasons.contains(ConflictReasons::BIND_CONFLICT),
+        "agent node without local CSI driver must be rejected: {agent_reasons:?}"
+    );
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.dynamic_provisions.len() == 1,
+        "server node with local CSI driver must be accepted: {server_reasons:?}"
+    );
+
+    // Explicit `Some("")` opts out of default class resolution (P1-5).
+    let mut optout = pvc("c-optout", "1Gi", "");
+    optout.spec.storage_class_name = Some(String::new());
+    b.upsert_pvc(Arc::new(optout));
+    let p_opt = named_pod("p-opt", "uid-p-opt", &["c-optout"]);
+    assert!(
+        matches!(b.pod_claims(&p_opt), Err(PreFilterError::UnboundImmediate)),
+        "explicit empty storageClassName must stay opted out of WFFC default class"
+    );
+}

@@ -48,18 +48,21 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
 import os
 import re
-import shutil
+import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 GATE = "rk-csi-local"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +87,183 @@ SETTLE_SECONDS = 3.0
 
 class GateError(Exception):
     """A failed gate check."""
+
+
+class Cancelled(BaseException):
+    """Raised by SIGTERM/SIGINT handlers so execution unwinds through `finally`."""
+
+    def __init__(self, signum: int):
+        self.signum = signum
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        self.signal_name = name
+        super().__init__(f"cancelled by {name}")
+
+
+@contextlib.contextmanager
+def install_signal_handlers() -> Iterator[None]:
+    """Routes SIGTERM and SIGINT through [`Cancelled`] so `finally` runs."""
+
+    def _handle(signum: int, _frame: object) -> None:
+        raise Cancelled(signum)
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGINT, _handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _open_dir_no_follow(parent_fd: int | None, name: str, *, create: bool = False, mode: int = 0o700) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise GateError(f"refusing symlink or non-directory component {name!r}") from e
+        if e.errno == errno.ENOENT and create:
+            try:
+                os.mkdir(name, mode, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                return os.open(name, flags, dir_fd=parent_fd)
+            except OSError as e2:
+                if e2.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise GateError(f"refusing symlink or non-directory component {name!r}") from e2
+                raise GateError(f"open directory {name!r}: {e2}") from e2
+        raise GateError(f"open directory {name!r}: {e}") from e
+
+
+def _open_path_no_symlinks(path: Path, *, create: bool) -> int:
+    raw = os.path.abspath(os.fspath(path))
+    parts = [p for p in raw.split(os.sep) if p]
+    cur = _open_dir_no_follow(None, os.sep, create=False)
+    try:
+        for part in parts:
+            nxt = _open_dir_no_follow(cur, part, create=create, mode=0o700)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _remove_tree_at(dir_fd: int) -> None:
+    """Removes every entry inside `dir_fd` without following symlinks."""
+    scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        entries = os.listdir(scan_fd)
+    finally:
+        os.close(scan_fd)
+    for entry in entries:
+        st = os.lstat(entry, dir_fd=dir_fd)
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(
+                entry,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+            try:
+                _remove_tree_at(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(entry, dir_fd=dir_fd)
+        else:
+            os.unlink(entry, dir_fd=dir_fd)
+
+
+class WorkDir:
+    """Exclusive private `0700` per-run subdirectory pinned by open FD + `(st_dev, st_ino)`.
+
+    Never deletes a caller-supplied pre-existing parent `--work-dir`; cleanup
+    removes ONLY the newly created run subdirectory after re-verifying its
+    pinned `(st_dev, st_ino)`.
+    """
+
+    def __init__(self, parent_fd: int, run_name: str, run_fd: int, path: Path, identity: tuple[int, int]):
+        self._parent_fd: int | None = parent_fd
+        self.run_name = run_name
+        self._run_fd: int | None = run_fd
+        self.path = path
+        self.identity = identity
+        self._cleaned = False
+
+    def cleanup(self) -> None:
+        if self._cleaned or self._parent_fd is None or self._run_fd is None:
+            return
+        st = os.lstat(self.run_name, dir_fd=self._parent_fd)
+        expect(
+            stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.identity,
+            f"work directory {self.path} changed identity before cleanup",
+        )
+        _remove_tree_at(self._run_fd)
+        os.rmdir(self.run_name, dir_fd=self._parent_fd)
+        self._cleaned = True
+        self.close()
+
+    def close(self) -> None:
+        if self._run_fd is not None:
+            os.close(self._run_fd)
+            self._run_fd = None
+        if self._parent_fd is not None:
+            os.close(self._parent_fd)
+            self._parent_fd = None
+
+    def __enter__(self) -> WorkDir:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def prepare_work_dir(base: str | Path | None = None) -> WorkDir:
+    """Creates an exclusive `0700` per-run directory beneath a verified
+    non-symlink parent (never removing or clobbering a pre-existing `base`)."""
+    if base is None:
+        parent = Path(os.path.abspath(tempfile.gettempdir()))
+        parent_fd = _open_path_no_symlinks(parent, create=False)
+    else:
+        raw = Path(os.path.abspath(os.fspath(base)))
+        parent = raw
+        parent_fd = _open_path_no_symlinks(parent, create=True)
+    try:
+        pid = os.getpid()
+        for _ in range(64):
+            run_name = f"rk-csi-local-{pid}-{secrets.token_hex(6)}"
+            try:
+                os.mkdir(run_name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                continue
+            run_fd = os.open(
+                run_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+            try:
+                st = os.fstat(run_fd)
+                expect(stat.S_ISDIR(st.st_mode), f"run dir {run_name} is not a directory")
+                return WorkDir(
+                    parent_fd=parent_fd,
+                    run_name=run_name,
+                    run_fd=run_fd,
+                    path=parent / run_name,
+                    identity=(st.st_dev, st.st_ino),
+                )
+            except BaseException:
+                os.close(run_fd)
+                raise
+        raise GateError(f"failed to create exclusive run subdirectory under {parent}")
+    except BaseException:
+        os.close(parent_fd)
+        raise
 
 
 def expect(cond: object, msg: str) -> None:
@@ -141,16 +321,18 @@ def storage_class(name: str, provisioner: str, mode: str, reclaim: str, paramete
     return doc
 
 
-def pvc(name: str, storage_class_name: str, size: str = "16Mi") -> dict:
+def pvc(name: str, storage_class_name: str | None = None, size: str = "16Mi") -> dict:
+    spec: dict = {
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": size}},
+    }
+    if storage_class_name is not None:
+        spec["storageClassName"] = storage_class_name
     return {
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {"name": name, "namespace": NS},
-        "spec": {
-            "accessModes": ["ReadWriteOnce"],
-            "storageClassName": storage_class_name,
-            "resources": {"requests": {"storage": size}},
-        },
+        "spec": spec,
     }
 
 
@@ -174,25 +356,42 @@ def consumer_pod(name: str, claim: str) -> dict:
     }
 
 
-def forged_pv(name: str, handle: str) -> dict:
+def forged_pv(name: str, handle: str, *, node: str | None = None) -> dict:
     """A `Delete` CSI PV of the built-in driver claiming to be provisioned by
     it, whose claim never existed (so it is `Released` at once)."""
+    spec: dict = {
+        "capacity": {"storage": "16Mi"},
+        "accessModes": ["ReadWriteOnce"],
+        "persistentVolumeReclaimPolicy": "Delete",
+        "csi": {"driver": DRIVER, "volumeHandle": handle},
+        "claimRef": {
+            "kind": "PersistentVolumeClaim",
+            "namespace": NS,
+            "name": f"{name}-never-existed",
+            "uid": "00000000-0000-0000-0000-000000000000",
+        },
+    }
+    if node is not None:
+        spec["nodeAffinity"] = {
+            "required": {
+                "nodeSelectorTerms": [
+                    {
+                        "matchExpressions": [
+                            {
+                                "key": "kubernetes.io/hostname",
+                                "operator": "In",
+                                "values": [node],
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
     return {
         "apiVersion": "v1",
         "kind": "PersistentVolume",
         "metadata": {"name": name, "annotations": {PROVISIONED_BY: DRIVER}},
-        "spec": {
-            "capacity": {"storage": "16Mi"},
-            "accessModes": ["ReadWriteOnce"],
-            "persistentVolumeReclaimPolicy": "Delete",
-            "csi": {"driver": DRIVER, "volumeHandle": handle},
-            "claimRef": {
-                "kind": "PersistentVolumeClaim",
-                "namespace": NS,
-                "name": f"{name}-never-existed",
-                "uid": "00000000-0000-0000-0000-000000000000",
-            },
-        },
+        "spec": spec,
     }
 
 
@@ -282,13 +481,18 @@ class Server:
         log.close()
 
     def stop(self, timeout: float = 60.0) -> int | None:
-        """SIGTERM, then wait; returns the exit code (`None` if killed)."""
+        """SIGTERM to the server process group, then wait; returns exit code (`None` if killed)."""
         p = self.proc
         if p is None:
             return 0
         self.proc = None
         if p.poll() is None:
-            p.send_signal(signal.SIGTERM)
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                p.send_signal(signal.SIGTERM)
         try:
             return p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -463,11 +667,23 @@ class Gate:
 
     def check_local_path(self) -> str:
         wait_for("default ServiceAccount", lambda: self.k.get("serviceaccount", "default"))
-        self.k.apply(pvc("c-local-path", "local-path"))
+        # Omitted storageClassName resolves to the unique default class (`local-path`).
+        self.k.apply(pvc("c-local-path", None))
+        # Explicit empty storageClassName ("") opts out of default class provisioning.
+        self.k.apply(pvc("c-optout", ""))
         self.claim_uid("c-local-path")
+        self.claim_uid("c-optout")
         time.sleep(SETTLE_SECONDS)
         c = self.k.get("pvc", "c-local-path")
         expect(c["status"].get("phase") == "Pending" and not c["spec"].get("volumeName"), "WaitForFirstConsumer claim bound without a consumer")
+        optout = self.k.get("pvc", "c-optout")
+        expect(
+            optout["status"].get("phase") == "Pending"
+            and optout["spec"].get("storageClassName") == ""
+            and not optout["spec"].get("volumeName"),
+            f"explicit empty storageClassName was provisioned: {optout}",
+        )
+        self.k.run("delete", "pvc", "c-optout", "-n", NS, "--wait=true", "--timeout=60s")
         self.k.create(consumer_pod("lp-consumer", "c-local-path"))
         claim = self.wait_bound("c-local-path")
         expect((claim["metadata"].get("annotations") or {}).get(SELECTED_NODE) == NODE, "selected-node annotation")
@@ -475,7 +691,7 @@ class Gate:
         pod = wait_for("lp-consumer scheduled", lambda: (lambda p: p if p and p["spec"].get("nodeName") else None)(self.k.get("pod", "lp-consumer")))
         expect(pod["spec"]["nodeName"] == NODE, f"pod scheduled to {pod['spec']['nodeName']}")
         self.state["local_path"] = name
-        return f"{name} provisioned after scheduling (rancher.io/local-path shim)"
+        return f"{name} provisioned via default class after scheduling (rancher.io/local-path shim; empty class opted out)"
 
     def check_symlink(self) -> str:
         before = snapshot_tree(self.outside)
@@ -534,7 +750,29 @@ class Gate:
         expect(snapshot_tree(self.outside) == before, "forged traversal handle touched outside data")
         for n in ("forged-dotdot", "forged-other"):
             self.k.run("delete", "pv", n, "--wait=false")
-        return "traversal / foreign handles refused, data intact"
+
+        # Reusing a deleted Retain PV's exact name/handle with a replacement Delete PV
+        # (different PV UID / claim UID) must NEVER delete the retained backing data.
+        self.k.apply(pvc("c-retain-reuse", "gate-retain"))
+        reuse_claim = self.wait_bound("c-retain-reuse")
+        reuse_name, reuse_dir = self.check_provisioned_pv(reuse_claim, "gate-retain", "Retain", DRIVER)
+        (reuse_dir / "precious.txt").write_text("must survive pv name reuse\n")
+        self.k.run("delete", "pvc", "c-retain-reuse", "-n", NS, "--wait=true", "--timeout=60s")
+        wait_for(f"PV {reuse_name} Released", lambda: (self.pv(reuse_name) or {}).get("status", {}).get("phase") == "Released")
+        self.k.run("delete", "pv", reuse_name, "--wait=true", "--timeout=60s")
+        wait_for(f"PV {reuse_name} deleted", lambda: self.pv(reuse_name) is None)
+        expect((reuse_dir / "precious.txt").read_text() == "must survive pv name reuse\n", "data lost when Retain PV deleted")
+        self.k.create(forged_pv(reuse_name, reuse_name, node=NODE))
+        wait_for(f"replacement PV {reuse_name} Released", lambda: (self.pv(reuse_name) or {}).get("status", {}).get("phase") == "Released")
+        wait_for(
+            "VolumeFailedDelete for same-name replacement PV",
+            lambda: events_with(self.events("default"), reuse_name, "VolumeFailedDelete"),
+        )
+        time.sleep(SETTLE_SECONDS)
+        expect((reuse_dir / "precious.txt").read_text() == "must survive pv name reuse\n", "replacement PV with reused name deleted retained data!")
+        self.k.run("delete", "pv", reuse_name, "--wait=true", "--timeout=60s")
+        self.state["retained_reused"] = reuse_name
+        return "traversal / foreign / same-name replacement handles refused, data intact"
 
     def check_restart(self) -> str:
         self.k.run("annotate", "storageclass", "local-path", "gate.rustkube.io/admin-edit=kept", "--overwrite")
@@ -578,7 +816,8 @@ class Gate:
             wait_for(f"PV {n} deleted", lambda n=n: self.pv(n) is None)
             wait_for(f"{n} directory removed", lambda n=n: not os.path.lexists(self.volumes_root / n))
         left = sorted(p.name for p in self.volumes_root.iterdir())
-        expect(left == [self.state["retained"]], f"volume root after teardown: {left}")
+        expected_left = sorted(v for v in (self.state.get("retained"), self.state.get("retained_reused")) if v)
+        expect(left == expected_left, f"volume root after teardown: {left}, expected {expected_left}")
         code = self.server.stop()
         expect(code == 0, f"server exit code {code}")
         return f"Delete volumes removed; only the Retain volume left ({left})"
@@ -596,43 +835,53 @@ def run_gate(server_bin: Path, kubectl_bin: Path, work: Path) -> dict:
     results: list[dict] = []
     t0 = time.monotonic()
     ok = True
-    try:
-        gate.boot()
-        version = json.loads(k.run("version", "-o", "json").stdout)
-        expect(version["clientVersion"]["gitVersion"] == KUBECTL_VERSION, f"kubectl {version['clientVersion']['gitVersion']}")
-        k.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NS}})
-        checks = [
-            ("served", gate.check_served),
-            ("delete", gate.check_delete),
-            ("retain", gate.check_retain),
-            ("local-path", gate.check_local_path),
-            ("symlink", gate.check_symlink),
-            ("inject", gate.check_inject),
-            ("forged", gate.check_forged),
-            ("restart", gate.check_restart),
-            ("teardown", gate.check_teardown),
-        ]
-        for name, fn in checks:
-            started = time.monotonic()
-            try:
-                detail = fn()
-                results.append({"check": name, "status": "PASS", "detail": detail, "seconds": round(time.monotonic() - started, 2)})
-                print(f"PASS {name}: {detail}", flush=True)
-            except (GateError, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:
-                ok = False
-                results.append({"check": name, "status": "FAIL", "detail": str(e), "seconds": round(time.monotonic() - started, 2)})
-                print(f"FAIL {name}: {e}", flush=True)
-                break
-    finally:
-        code = server.stop()
-        if code not in (0, None) and ok and server.generation:
+    cancelled: str | None = None
+    with install_signal_handlers():
+        try:
+            gate.boot()
+            version = json.loads(k.run("version", "-o", "json").stdout)
+            expect(version["clientVersion"]["gitVersion"] == KUBECTL_VERSION, f"kubectl {version['clientVersion']['gitVersion']}")
+            k.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NS}})
+            checks = [
+                ("served", gate.check_served),
+                ("delete", gate.check_delete),
+                ("retain", gate.check_retain),
+                ("local-path", gate.check_local_path),
+                ("symlink", gate.check_symlink),
+                ("inject", gate.check_inject),
+                ("forged", gate.check_forged),
+                ("restart", gate.check_restart),
+                ("teardown", gate.check_teardown),
+            ]
+            for name, fn in checks:
+                started = time.monotonic()
+                try:
+                    detail = fn()
+                    results.append({"check": name, "status": "PASS", "detail": detail, "seconds": round(time.monotonic() - started, 2)})
+                    print(f"PASS {name}: {detail}", flush=True)
+                except (GateError, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:
+                    ok = False
+                    results.append({"check": name, "status": "FAIL", "detail": str(e), "seconds": round(time.monotonic() - started, 2)})
+                    print(f"FAIL {name}: {e}", flush=True)
+                    break
+        except Cancelled as exc:
             ok = False
-            results.append({"check": "final-stop", "status": "FAIL", "detail": f"exit {code}"})
+            cancelled = str(exc)
+            results.append({"check": "signal", "status": "FAIL", "detail": cancelled, "seconds": round(time.monotonic() - t0, 2)})
+            print(f"FAIL signal: {cancelled}", flush=True)
+        finally:
+            # Shield teardown from a second signal so the server process group is always stopped.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            code = server.stop()
+            if code not in (0, None) and ok and server.generation:
+                ok = False
+                results.append({"check": "final-stop", "status": "FAIL", "detail": f"exit {code}"})
     return {
         "gate": GATE,
         "server_bin": str(server_bin),
         "kubectl": KUBECTL_VERSION,
-        "status": "PASS" if ok and len(results) == 9 else "FAIL",
+        "status": "PASS" if ok and cancelled is None and len(results) == 9 else "FAIL",
         "checks": results,
         "seconds": round(time.monotonic() - t0, 2),
     }
@@ -641,8 +890,8 @@ def run_gate(server_bin: Path, kubectl_bin: Path, work: Path) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=f"{GATE} release gate")
     ap.add_argument("--server-bin", required=True, help="release rustkube-server-single binary")
-    ap.add_argument("--work-dir", help="work directory (default: a fresh temp dir)")
-    ap.add_argument("--keep", action="store_true", help="keep the work directory")
+    ap.add_argument("--work-dir", help="parent work directory (an exclusive private 0700 subdir is created inside it)")
+    ap.add_argument("--keep", action="store_true", help="keep the per-run work subdirectory")
     ap.add_argument("--kubectl-bin", help="pre-fetched kubectl v1.37.3 (default: pinned, sha256-verified)")
     ap.add_argument("--cache-dir", help="pinned binary cache directory")
     args = ap.parse_args(argv)
@@ -659,20 +908,20 @@ def main(argv: list[str] | None = None) -> int:
 
         cache = Path(args.cache_dir) if args.cache_dir else skew_install.default_cache_dir()
         kubectl_bin = skew_install.resolve(cache, "kubectl", KUBECTL_SLOT)
-    if args.work_dir:
-        work = Path(args.work_dir).resolve()
-        if work.exists():
-            shutil.rmtree(work)
-        work.mkdir(parents=True)
-    else:
-        work = Path(tempfile.mkdtemp(prefix="rk-csi-local-"))
-    print(f"==> [{GATE}] server={server_bin} kubectl={kubectl_bin} work={work}", flush=True)
-    report = run_gate(server_bin, kubectl_bin, work)
-    (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"==> [{GATE}] {report['status']} ({len(report['checks'])} checks, {report['seconds']}s) report={work / 'report.json'}", flush=True)
-    if report["status"] == "PASS" and not args.keep:
-        shutil.rmtree(work, ignore_errors=True)
-    return 0 if report["status"] == "PASS" else 1
+    try:
+        work_dir = prepare_work_dir(args.work_dir)
+    except GateError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    with work_dir:
+        work = work_dir.path
+        print(f"==> [{GATE}] server={server_bin} kubectl={kubectl_bin} work={work}", flush=True)
+        report = run_gate(server_bin, kubectl_bin, work)
+        (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"==> [{GATE}] {report['status']} ({len(report['checks'])} checks, {report['seconds']}s) report={work / 'report.json'}", flush=True)
+        if report["status"] == "PASS" and not args.keep:
+            work_dir.cleanup()
+        return 0 if report["status"] == "PASS" else 1
 
 
 if __name__ == "__main__":

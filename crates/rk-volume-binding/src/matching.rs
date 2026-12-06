@@ -81,6 +81,13 @@ fn find_matching_in<'v>(
         {
             continue;
         }
+        if let Some(sel) = selector {
+            let empty = BTreeMap::new();
+            let labels = pv.metadata.labels.as_ref().unwrap_or(&empty);
+            if !sel.matches(labels).unwrap_or(false) {
+                continue;
+            }
+        }
         let affinity_ok = node.is_none_or(|n| pv_node_affinity_matches(pv, n.labels, n.name));
         if is_volume_bound_to_claim(pv, claim) {
             return affinity_ok.then_some(pv);
@@ -90,13 +97,6 @@ fn find_matching_in<'v>(
         }
         if pv.status.phase != VOLUME_AVAILABLE {
             continue;
-        }
-        if let Some(sel) = selector {
-            let empty = BTreeMap::new();
-            let labels = pv.metadata.labels.as_ref().unwrap_or(&empty);
-            if !sel.matches(labels).unwrap_or(false) {
-                continue;
-            }
         }
         if pv_class(pv) != class || !attributes_class_matches(claim, pv) || !affinity_ok {
             continue;

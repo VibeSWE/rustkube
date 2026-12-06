@@ -53,14 +53,27 @@ pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
     kubelet_root.join("plugins_registry")
 }
 
-/// Driver configuration of the node: storage under `<data-dir>/csi-local`,
-/// targets confined to `csi_root`, existing local-path roots adopted.
+/// Driver configuration of the node: storage under `<data-dir>/csi-local`
+/// (confined to `data_dir` without following symlinks), targets confined to
+/// `csi_root`, existing local-path roots adopted.
 #[must_use]
 pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
     let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
+    c.storage_base = Some(data_dir.to_path_buf());
     c.allowed_target_roots = vec![csi_root.to_path_buf()];
-    // Only roots that exist on this host (`/opt/local-path-provisioner`).
-    c.local_path_roots.retain(|p| p.is_dir());
+    // Standard Rancher/K3s local-path roots plus a per-data-dir root for
+    // unprivileged installations/tests; only real (non-symlink) directories.
+    for extra in [
+        PathBuf::from("/var/lib/rancher/k3s/storage"),
+        data_dir.join("local-path-provisioner"),
+    ] {
+        if !c.local_path_roots.contains(&extra) {
+            c.local_path_roots.push(extra);
+        }
+    }
+    c.local_path_roots.retain(|p| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    });
     c
 }
 
@@ -755,5 +768,50 @@ mod tests {
             .expect_err("unavailable");
         assert!(e.detail().contains("storage root unusable"), "{e}");
         host.unpublish("uid").expect("nothing to tear down");
+    }
+
+    /// Astra R1 P1-4: `<data-dir>/csi-local` (or `<data-dir>/csi-local/volumes`)
+    /// being a symlink to another directory must fail `LocalCsi::open` before
+    /// creating anything in the symlink target.
+    #[test]
+    fn local_csi_open_refuses_symlinked_csi_local_and_volumes_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local")).expect("symlink");
+
+        let cfg = crate::ServerConfig::new(&data);
+        let opened = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened, LocalCsi::Failed(_)),
+            "symlinked csi-local must be refused, got {opened:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in the symlink target"
+        );
+
+        // Replace with real `csi-local` dir, but plant a symlink at `volumes`.
+        std::fs::remove_file(data.join("csi-local")).expect("rm link");
+        std::fs::create_dir_all(data.join("csi-local")).expect("mkdir csi-local");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local").join("volumes"))
+            .expect("symlink volumes");
+        let opened2 = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened2, LocalCsi::Failed(_)),
+            "symlinked csi-local/volumes must be refused, got {opened2:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in symlinked volumes target"
+        );
     }
 }

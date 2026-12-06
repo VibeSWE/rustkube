@@ -20,6 +20,15 @@ pub const ANN_DYNAMICALLY_PROVISIONED: &str = "pv.kubernetes.io/provisioned-by";
 /// `volume.beta.kubernetes.io/storage-class`: legacy class annotation that
 /// takes precedence over `storageClassName`.
 pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-class";
+/// `storageclass.kubernetes.io/is-default-class`: marks the cluster default class.
+pub const ANN_DEFAULT_STORAGE_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
+/// Beta twin of [`ANN_DEFAULT_STORAGE_CLASS`].
+pub const ANN_BETA_DEFAULT_STORAGE_CLASS: &str = "storageclass.beta.kubernetes.io/is-default-class";
+
+/// Built-in node-local CSI driver name.
+pub const LOCAL_CSI_DRIVER: &str = "local.csi.rustkube.io";
+/// Rancher `local-path` provisioner shimmed by [`LOCAL_CSI_DRIVER`].
+pub const LOCAL_PATH_PROVISIONER: &str = "rancher.io/local-path";
 
 /// PVC protection finalizer.
 pub const PVC_PROTECTION_FINALIZER: &str = "kubernetes.io/pvc-protection";

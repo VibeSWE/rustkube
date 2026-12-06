@@ -2283,3 +2283,65 @@ async fn detach_keeps_a_fenced_reservation_until_the_fence_elapsed() {
     .await;
     stop(h).await;
 }
+
+/// Astra R1 P1-5: a PVC with omitted `spec.storageClassName` (`None`) resolves
+/// to the unique default `StorageClass` (`is-default-class: "true"`), while an
+/// explicit `Some("")` stays opted out and never receives the default class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_storage_class_resolves_to_unique_default_while_empty_opts_out() {
+    let server = FakeServer::new();
+    make_ns(&server, "defsc").await;
+    let mut sc = class("local-path", "Immediate", "rancher.io/local-path");
+    sc.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc);
+
+    let mut omitted = pvc("defsc", "c-omitted", "1Gi", "");
+    omitted.spec.storage_class_name = None;
+    server.create_now(omitted);
+
+    let mut optout = pvc("defsc", "c-optout", "1Gi", "");
+    optout.spec.storage_class_name = Some(String::new());
+    server.create_now(optout);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(
+        &server,
+        "defsc",
+        "omitted PVC assigned default class",
+        || {
+            pvc_of(&server, "defsc", "c-omitted").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("local-path")
+                    && c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(ANN_STORAGE_PROVISIONER))
+                        .map(String::as_str)
+                        == Some("rancher.io/local-path")
+            })
+        },
+    )
+    .await;
+    consistently(
+        "explicit empty storageClassName stays opted out",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "defsc", "c-optout").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("")
+                    && c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(ANN_STORAGE_PROVISIONER))
+                        .is_none()
+            })
+        },
+    )
+    .await;
+    stop(h).await;
+}

@@ -372,11 +372,97 @@ pub fn binding_mismatch(
     None
 }
 
+/// Built-in local CSI driver name used to adopt existing `rancher.io/local-path`
+/// `hostPath` / `local` PVs in place without copy.
+const LOCAL_CSI_DRIVER: &str = "local.csi.rustkube.io";
+/// Rancher `local-path-provisioner` annotation value.
+const LOCAL_PATH_PROVISIONER: &str = "rancher.io/local-path";
+/// `pv.kubernetes.io/provisioned-by` annotation key.
+const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
+/// `rk-csi-local` volume-context keys for in-place local-path adoption.
+const CTX_LOCAL_PATH: &str = "local.csi.rustkube.io/path";
+const CTX_LOCAL_ORIGIN: &str = "local.csi.rustkube.io/origin";
+const CTX_LOCAL_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
+
+/// Validates a single-component PV name accepted by `rk-csi-local`.
+fn valid_local_volume_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 240
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a clean absolute host directory path (no `.`, `..`, or NUL).
+fn valid_clean_abs_path(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return false;
+    }
+    let p = Path::new(raw);
+    p.is_absolute()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
+/// Translates an existing bound `rancher.io/local-path` (`hostPath` or `local`)
+/// PV into a `local.csi.rustkube.io` [`CsiVolume`] so the built-in CSI driver
+/// adopts and publishes its directory in place (same inode, zero copy).
+fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<CsiVolume> {
+    let provisioned_by = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
+        .map(String::as_str);
+    if provisioned_by != Some(LOCAL_PATH_PROVISIONER) && pv.spec.storage_class_name != "local-path"
+    {
+        return None;
+    }
+    let src = &pv.spec.persistent_volume_source;
+    let raw_path = src
+        .host_path
+        .as_deref()
+        .map(|h| h.path.as_str())
+        .or_else(|| src.local.as_deref().map(|l| l.path.as_str()))?;
+    if !valid_local_volume_id(pv_name) || !valid_clean_abs_path(raw_path) {
+        return None;
+    }
+    let capacity_bytes = pv
+        .spec
+        .capacity
+        .as_ref()
+        .and_then(|c| c.get("storage"))
+        .and_then(rk_api_meta::Quantity::as_bytes_i64)
+        .and_then(|b| u64::try_from(b).ok())
+        .unwrap_or(0);
+    let mut volume_attributes = BTreeMap::new();
+    volume_attributes.insert(CTX_LOCAL_PATH.to_owned(), raw_path.to_owned());
+    volume_attributes.insert(CTX_LOCAL_ORIGIN.to_owned(), "local-path".to_owned());
+    if capacity_bytes > 0 {
+        volume_attributes.insert(CTX_LOCAL_CAPACITY.to_owned(), capacity_bytes.to_string());
+    }
+    Some(CsiVolume {
+        pv_name: pv_name.to_owned(),
+        driver: LOCAL_CSI_DRIVER.to_owned(),
+        volume_handle: pv_name.to_owned(),
+        read_only: false,
+        fs_type: String::new(),
+        volume_attributes,
+        access_modes: pv.spec.access_modes.clone(),
+        mount_options: pv.spec.mount_options.clone(),
+    })
+}
+
 /// The [`ClaimSource`] of a bound PV.
 #[must_use]
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
-    match &pv.spec.persistent_volume_source.csi {
-        Some(csi) => ClaimSource::Csi(CsiVolume {
+    if let Some(csi) = &pv.spec.persistent_volume_source.csi {
+        return ClaimSource::Csi(CsiVolume {
             pv_name: pv_name.to_owned(),
             driver: csi.driver.clone(),
             volume_handle: csi.volume_handle.clone(),
@@ -385,11 +471,14 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             volume_attributes: csi.volume_attributes.clone().unwrap_or_default(),
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
-        }),
-        None => ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name} is not a CSI volume (only CSI PVs are supported)"
-        )),
+        });
     }
+    if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
+        return ClaimSource::Csi(adopted);
+    }
+    ClaimSource::Unsupported(format!(
+        "persistentvolume {pv_name} is not a CSI or local-path volume"
+    ))
 }
 
 /// Converts an API ConfigMap into `rk-projected` data.
