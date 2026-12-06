@@ -15,7 +15,9 @@ read-only SHADOW of `default-scheduler`. Exit criteria checked here:
      (`nodeState`: labels, taints, cordon, allocatable, occupancy; the picked
      node must still exist by name). Later live changes to that node
      (labels, taints, cordon, allocatable) are reported separately as
-     informational, never as a failure of a pick that was feasible when made;
+     informational, never as a failure of a pick that was feasible when made
+     (external mode: likewise for a default-scheduler binding onto the very
+     node the shadow picked, judged by that pick's `nodeState`);
      AND each fixture pod lies in its hand-computed feasible node set
      (tainted, cordoned, full, affinity-filtered and resource-filtered nodes
      included).
@@ -44,6 +46,9 @@ create returned a UID and whose live copy carries this run's label and that
 UID, with a raw API DELETE whose `DeleteOptions.preconditions` carry that UID
 and the checked `resourceVersion` (a replacement made between the check and
 the DELETE gets a 409 Conflict and survives); nothing pre-existing is touched.
+A namespace whose tracked child is kept (replaced, relabelled, no recorded
+UID, unverifiable, failed DELETE) is retained too — its deletion would
+cascade onto that child — and the cleanup fails.
 
 Modes
 -----
@@ -523,7 +528,9 @@ def verify_shadow_decisions(
     (pod name -> description) and in the returned detail as INFORMATIONAL
     only. Unschedulable verdicts, the default-scheduler's actual bindings and
     (sandbox) the hand-computed fixture sets are checked on the final
-    snapshot."""
+    snapshot, except (external mode) a binding onto the node the shadow
+    picked: it is judged by that pick's decision-time `nodeState`, and a
+    final-snapshot disagreement on it is reported as informational drift."""
     expect(set(decisions) == set(pods), f"decisions for {sorted(decisions)} != {sorted(pods)}")
     for name, d in decisions.items():
         expect(d.get("verdict") in ("feasible", "unschedulable"), f"{name}: verdict {d.get('verdict')} {d.get('message')}")
@@ -553,8 +560,15 @@ def verify_shadow_decisions(
         else:
             expect(not py_set, f"{name}: shadow unschedulable but feasible on {sorted(py_set)}: {d.get('message')}")
         actual = pod_obj["spec"].get("nodeName")
-        if actual:
-            expect(actual in py_set, f"{name}: default-scheduler bound to {actual}, oracle set {sorted(py_set)}")
+        if actual and actual not in py_set:
+            # External mode: when default-scheduler bound to the very node
+            # the shadow picked, that node's DECISION-TIME `nodeState` (just
+            # checked above: feasible) is the evidence for the binding too;
+            # a later cordon / taint / relabel / fill of it is drift.
+            same = not sandbox and d["verdict"] == "feasible" and d.get("node") == actual
+            expect(same, f"{name}: default-scheduler bound to {actual}, oracle set {sorted(py_set)}")
+            extra = f"default-scheduler binding on {actual} judged at decision time (final-snapshot oracle set {sorted(py_set)})"
+            notes[name] = f"{notes[name]}; {extra}" if name in notes else f"{actual}: {extra}"
     out = f"{checked} picks re-checked at decision time, {len(decisions) - checked} unschedulable confirmed"
     if notes:
         out += "; post-decision live node changes (informational, not failures): " + " | ".join(f"{p}@{d}" for p, d in sorted(notes.items()))
@@ -1221,7 +1235,9 @@ class OwnedObjects:
     that UID and the checked `resourceVersion` as preconditions, so an object
     deleted and recreated (or modified) between the check and the DELETE is
     refused by the API server (409) and left alone. Everything else
-    (pre-existing, replaced, no recorded UID, unknown) is left untouched."""
+    (pre-existing, replaced, no recorded UID, unknown) is left untouched, and
+    so is the Namespace holding any such namespaced object (its deletion
+    would cascade onto it)."""
 
     def __init__(self, kube: Kube, run_id: str) -> None:
         self.kube, self.run_id = kube, run_id
@@ -1237,7 +1253,11 @@ class OwnedObjects:
             entry["uid"] = (json.loads(res.stdout).get("metadata") or {}).get("uid") or None
         return entry
 
-    def _delete_one(self, e: dict) -> tuple[bool, str]:
+    def _delete_one(self, e: dict) -> tuple[bool, str, bool]:
+        """(ok, note, survives): `survives` is `True` unless the object is
+        PROVEN gone (deleted by this pass, or not found): every kept,
+        replaced, relabelled, unrecorded, unreadable or failed-to-delete
+        object (may) still exist."""
         res = _RESOURCE[e["kind"]]
         ns_args = ["-n", e["namespace"]] if e["namespace"] else []
         what = f"{e['kind']}/{e['name']}"
@@ -1246,47 +1266,66 @@ class OwnedObjects:
         for _attempt in range(DELETE_ATTEMPTS):
             got = self.kube.run("get", res, e["name"], *ns_args, "-o", "json", "--ignore-not-found", check=False)
             if got.returncode != 0:
-                return False, f"{what}: lookup failed ({got.stderr.strip()[:200]}), NOT deleted"
+                return False, f"{what}: lookup failed ({got.stderr.strip()[:200]}), NOT deleted", True
             if not got.stdout.strip():
-                return True, f"{what}: gone"
+                return True, f"{what}: gone", False
             try:
                 live = json.loads(got.stdout)
             except ValueError:
-                return False, f"{what}: unreadable, NOT deleted"
+                return False, f"{what}: unreadable, NOT deleted", True
             md = (live.get("metadata") or {}) if isinstance(live, dict) else {}
             if not uid:
                 # The create failed (or its response was lost): no UID was
                 # recorded, so nothing can prove this object is ours.
                 if (md.get("labels") or {}).get(RUN_LABEL) == self.run_id:
-                    return False, f"{what}: carries the run label but its create recorded no UID: NOT deleted (possible leak, inspect manually)"
-                return True, f"{what}: create recorded no UID, not this run's object: kept"
+                    return False, f"{what}: carries the run label but its create recorded no UID: NOT deleted (possible leak, inspect manually)", True
+                return True, f"{what}: create recorded no UID, not this run's object: kept", True
             if not owned_by_run(live, self.run_id, uid):
-                return True, f"{what}: not created by this run (label / UID differ), kept"
+                return True, f"{what}: not created by this run (label / UID differ), kept", True
             rv = md.get("resourceVersion")
             if not isinstance(rv, str) or not rv:
-                return False, f"{what}: live copy has no resourceVersion, NOT deleted"
+                return False, f"{what}: live copy has no resourceVersion, NOT deleted", True
             rm = self.kube.run("delete", "--raw", path, "-f", "-", stdin=json.dumps(delete_options(uid, rv)), check=False)
             if rm.returncode == 0:
-                return True, f"{what}: deleted (preconditions uid={uid} resourceVersion={rv})"
+                return True, f"{what}: deleted (preconditions uid={uid} resourceVersion={rv})", False
             err = rm.stderr.strip()
             if "(NotFound)" in err:
-                return True, f"{what}: gone"
+                return True, f"{what}: gone", False
             if "(Conflict)" not in err:
-                return False, f"{what}: delete failed: {err[:200]}"
+                return False, f"{what}: delete failed: {err[:200]}", True
             # 409: replaced or modified since the check. Re-check ownership
             # (a replacement now fails it and is kept) and retry once more.
-        return False, f"{what}: preconditions conflicted {DELETE_ATTEMPTS} times, NOT deleted"
+        return False, f"{what}: preconditions conflicted {DELETE_ATTEMPTS} times, NOT deleted", True
 
     def cleanup(self) -> tuple[bool, str]:
         """(all clean, detail); never raises for one object, so a failure
-        never skips another. Signals stay deferred across the whole pass."""
+        never skips another. Signals stay deferred across the whole pass.
+
+        Every non-Namespace entry is handled first (reverse creation order),
+        then the Namespaces. Namespace termination cascade-deletes EVERYTHING
+        inside it, so a Namespace that still holds (or may hold) a tracked
+        child this pass did not prove gone — kept because replaced,
+        relabelled, created without a recorded UID, unverifiable, or a
+        failed / 409-exhausted DELETE — is RETAINED: no DELETE is sent for
+        it, and the cleanup fails (the retained namespace is a leak to
+        inspect, never a silently cascaded preserved object)."""
         ok, notes = True, []
+        survivors: dict[str, list[str]] = {}
+        order = [e for e in reversed(self.entries) if e["kind"] != "Namespace"]
+        order += [e for e in reversed(self.entries) if e["kind"] == "Namespace"]
         with GUARD.deferred():
-            for e in reversed(self.entries):
-                try:
-                    one_ok, note = self._delete_one(e)
-                except Exception as ex:  # noqa: BLE001 - keep cleaning the rest
-                    one_ok, note = False, f"{e['kind']}/{e['name']}: {type(ex).__name__}: {ex}"
+            for e in order:
+                what = f"{e['kind']}/{e['name']}"
+                kept = survivors.get(e["name"]) if e["kind"] == "Namespace" else None
+                if kept:
+                    one_ok, note = False, f"{what}: RETAINED, NOT deleted (namespace deletion would cascade onto preserved child(ren) {', '.join(kept)})"
+                else:
+                    try:
+                        one_ok, note, survives = self._delete_one(e)
+                    except Exception as ex:  # noqa: BLE001 - keep cleaning the rest
+                        one_ok, note, survives = False, f"{what}: {type(ex).__name__}: {ex}", True
+                    if survives and e.get("namespace"):
+                        survivors.setdefault(e["namespace"], []).append(what)
                 ok = ok and one_ok
                 notes.append(note)
         return ok, "; ".join(notes) or "nothing created"
@@ -2119,6 +2158,53 @@ def _self_test_decision_time() -> None:
     else:
         expect(False, "pick onto a node tainted at decision time accepted because the live node changed")
 
+    # Astra R3 (Rule 5, exact case, external mode): default-scheduler AND
+    # the shadow both pick A while A is feasible; A is then cordoned (or
+    # tainted / shrunk) before the final snapshot. The binding is judged by
+    # the decision-time nodeState and the change is informational drift,
+    # never "default-scheduler bound to A, oracle set []".
+    p_on_a = json.loads(json.dumps(p))
+    p_on_a["spec"]["nodeName"] = "A"
+    for what, mutate in (
+        ("cordoned", lambda n: n["spec"].update(unschedulable=True)),
+        ("taint added", lambda n: n["spec"]["taints"].append({"key": "k", "value": "v", "effect": "NoSchedule"})),
+        ("allocatable shrank", lambda n: n["status"].update(allocatable={"cpu": "1m", "memory": "1", "pods": "0"})),
+    ):
+        live_a = json.loads(json.dumps(a))
+        mutate(live_a)
+        only_a = [live_a]
+        expect(feasible_set(as_pending(p_on_a), only_a, [p_on_a]) == set(), f"{what}: fixture setup")
+        drift = {}
+        ok = verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, only_a, [p_on_a], {"p": p_on_a}, sandbox=False, drift=drift)
+        expect("1 picks re-checked at decision time" in ok and "informational" in ok, f"{what}: {ok}")
+        expect(set(drift) == {"p"} and drift["p"].startswith("A: ") and "default-scheduler binding on A judged at decision time" in drift["p"], f"{what}: drift {drift}")
+        if what == "cordoned":
+            expect("unschedulable False -> True" in drift["p"], drift["p"])
+        # The sandbox's static fixture nodes never drift: there it still fails.
+        try:
+            verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, only_a, [p_on_a], {"p": p_on_a}, sandbox=True)
+        except AssertionError as e:
+            expect("default-scheduler bound to A, oracle set []" in str(e), str(e))
+        else:
+            expect(False, f"{what}: sandbox accepted a binding outside the final-snapshot oracle set")
+    # A binding onto a node the shadow did NOT pick has no decision-time
+    # evidence: a final-snapshot rejection of it still fails.
+    cordoned_b = json.loads(json.dumps(b))
+    cordoned_b["spec"]["unschedulable"] = True
+    try:
+        verify_shadow_decisions({"p": _decision("A", _state(a, []))}, pods, [a, cordoned_b], [p_bound], {"p": p_bound}, sandbox=False)
+    except AssertionError as e:
+        expect("default-scheduler bound to B" in str(e), str(e))
+    else:
+        expect(False, "binding onto an unpicked, infeasible node accepted")
+    # Same node, but the pick was infeasible at decision time: still fails.
+    try:
+        verify_shadow_decisions({"p": _decision("A", dict(_state(a, []), unschedulable=True))}, pods, [a], [p_on_a], {"p": p_on_a}, sandbox=False)
+    except AssertionError as e:
+        expect("infeasible at decision time" in str(e), str(e))
+    else:
+        expect(False, "same-node binding accepted although the pick was infeasible at decision time")
+
 
 def _self_test_can_i() -> None:
     """Astra R1: only an explicit `yes` / `no` answer counts."""
@@ -2392,9 +2478,9 @@ while i < len(args):
 with open(LOG, "a") as f:
     f.write(json.dumps({{"argv": args, "flags": flags, "KUBECONFIG": os.environ.get("KUBECONFIG"), "KUBERC": os.environ.get("KUBERC")}}) + "\n")
 st = json.load(open(STATE))
-for f in ("ops", "deleted", "conflicts"):
+for f in ("ops", "deleted", "conflicts", "cascaded"):
     st.setdefault(f, [])
-for f in ("races", "commit_then_fail"):
+for f in ("races", "commit_then_fail", "fail_get", "fail_delete"):
     st.setdefault(f, {{}})
 kinds = {{v: k for k, v in RES.items()}}
 def save():
@@ -2438,6 +2524,9 @@ if rest[:1] == ["create"]:
     save(); print(json.dumps(obj)); sys.exit(0)
 if rest[:1] == ["get"]:
     k = key(kinds[rest[1]], ns, rest[2])
+    if st["fail_get"].get(k):
+        st["ops"].append({{"op": "get", "key": k, "result": "error"}}); save()
+        print("Unable to connect to the server: EOF", file=sys.stderr); sys.exit(1)
     o = st["objects"].get(k)
     st["ops"].append({{"op": "get", "key": k, "uid": o and o["metadata"].get("uid"), "rv": o and o["metadata"].get("resourceVersion")}})
     print(json.dumps(o) if o else "")
@@ -2465,7 +2554,15 @@ if rest[:2] == ["delete", "--raw"] and rest[3:] == ["-f", "-"] and ns is None:
     if pre["uid"] != md.get("uid") or pre["resourceVersion"] != md.get("resourceVersion"):
         op["result"] = 409; st["conflicts"].append(k); save()
         print("Error from server (Conflict): Operation cannot be fulfilled: Precondition failed", file=sys.stderr); sys.exit(1)
-    op["result"] = 200; st["objects"].pop(k); st["deleted"].append(k); save()
+    if st["fail_delete"].get(k):
+        op["result"] = 500; save()
+        print("Error from server (InternalError): etcdserver: request timed out", file=sys.stderr); sys.exit(1)
+    op["result"] = 200; st["objects"].pop(k); st["deleted"].append(k)
+    if plural == "namespaces":
+        # Namespace termination cascade-deletes everything inside it.
+        for ck in [c for c in st["objects"] if c.split("/", 2)[1] == name]:
+            st["objects"].pop(ck); st["cascaded"].append(ck)
+    save()
     print(json.dumps({{"kind": "Status", "status": "Success"}})); sys.exit(0)
 if rest[:1] == ["delete"]:
     print("fake: name-only DELETE refused (no preconditions)", file=sys.stderr); sys.exit(3)
@@ -2578,7 +2675,11 @@ def _self_test_cleanup_preconditions() -> None:
         expect(sa_key in st["objects"], "object without a recorded create UID deleted (label alone authorized it)")
         expect(not any(o["op"] == "delete" and o["key"] == sa_key for o in st["ops"]), "DELETE sent for an object without a recorded UID")
         expect(not ok and "recorded no UID" in detail, f"possible leak not reported: {detail}")
-        expect(st["deleted"] == [f"Namespace//{ns}"], f"deleted {st['deleted']}")
+        # Astra R3 (Rule 1): deleting the namespace would cascade onto the
+        # preserved SA, so the namespace is retained (no DELETE at all).
+        expect(f"Namespace//{ns}" in st["objects"] and "RETAINED" in detail, f"namespace not retained: {detail}")
+        expect(not any(o["op"] == "delete" and o["key"] == f"Namespace//{ns}" for o in st["ops"]), "DELETE sent for a namespace holding a preserved child")
+        expect(st["deleted"] == [] and st["cascaded"] == [], f"deleted {st['deleted']} cascaded {st['cascaded']}")
 
     # (b) Races between the ownership check and the DELETE.
     with Workdir(prefix="rk-dogfood-selftest-pre-b-") as wd:
@@ -2597,9 +2698,10 @@ def _self_test_cleanup_preconditions() -> None:
         expect(all(uids.values()) and len(uids) == 7, f"ledger {owned.entries}")
         st = json.loads(state.read_text(encoding="utf-8"))
         # Namespace + ClusterRole: deleted and recreated with the SAME name
-        # and run label (only the UID differs); one SA loses the run label;
-        # the other is merely updated (a new resourceVersion, still ours).
-        st["races"] = {k_ns: "replace", k_cr: "replace", k_sec: "relabel", k_sh: "touch"}
+        # and run label (only the UID differs); one SA is merely updated (a
+        # new resourceVersion, still ours). (A kept namespaced child retains
+        # its namespace: `_self_test_namespace_retained`.)
+        st["races"] = {k_ns: "replace", k_cr: "replace", k_sh: "touch"}
         state.write_text(json.dumps(st), encoding="utf-8")
         ok, detail = owned.cleanup()
         st = json.loads(state.read_text(encoding="utf-8"))
@@ -2607,9 +2709,8 @@ def _self_test_cleanup_preconditions() -> None:
         for k in (k_ns, k_cr):
             got = (st["objects"].get(k) or {}).get("metadata") or {}
             expect(got.get("uid", "").startswith("replacement-") and got.get("labels", {}).get(RUN_LABEL) == run, f"replacement {k} not preserved: {got}")
-        expect(k_sec in st["objects"], "modified (relabelled) object deleted")
-        expect(sorted(st["conflicts"]) == sorted([k_ns, k_cr, k_sec, k_sh]), f"409s {st['conflicts']}")
-        expect(sorted(st["deleted"]) == sorted(set(uids) - {k_ns, k_cr, k_sec}), f"deleted {st['deleted']}")
+        expect(sorted(st["conflicts"]) == sorted([k_ns, k_cr, k_sh]), f"409s {st['conflicts']}")
+        expect(sorted(st["deleted"]) == sorted(set(uids) - {k_ns, k_cr}), f"deleted {st['deleted']}")
         # Every DELETE carried the recorded UID + the resourceVersion of the
         # GET right before it, as DeleteOptions preconditions.
         last_get: dict[str, dict] = {}
@@ -2626,6 +2727,79 @@ def _self_test_cleanup_preconditions() -> None:
                 expect(op["result"] in (200, 409), f"{k}: {op}")
         expect(n_deletes == 8, f"{n_deletes} DELETEs (7 objects + 1 retry of the touched SA)")
         expect("not created by this run" in detail and "deleted (preconditions" in detail, detail)
+
+
+def _self_test_namespace_retained() -> None:
+    """Astra R3 (Rule 1): namespace termination cascade-deletes everything
+    inside it (the fake kubectl models that), so whenever a tracked
+    ServiceAccount / Role / RoleBinding is preserved — replaced, relabelled,
+    created with a lost response (no recorded UID), unverifiable or a failed
+    DELETE — its namespace is retained (no DELETE sent), the preserved child
+    survives, and the cleanup fails. With every child gone, the namespace is
+    deleted and its untracked contents cascade with it."""
+    children = {
+        "ServiceAccount": SA_SECONDARY,
+        "Role": "rk-sched-dogfood-bind",
+        "RoleBinding": "rk-sched-dogfood-bind",
+    }
+
+    def scenario(tag: str, kind: str, **inject) -> None:
+        with Workdir(prefix="rk-dogfood-selftest-nsr-") as wd:
+            run = new_run_id()
+            ns, _ = run_names(run)
+            k_ns, k_child = f"Namespace//{ns}", f"{kind}/{ns}/{children[kind]}"
+            lost = inject.pop("lost", False)
+            fake, state, _ = _fake_kubectl(wd.path, {}, commit_then_fail={k_child: True} if lost else {})
+            kc = wd.path / "kc"
+            kc.write_text("unused by the fake\n", encoding="utf-8")
+            owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+            try:
+                for obj in run_objects(ns, run):
+                    owned.create(obj)
+            except AssertionError:
+                expect(lost, f"{tag}: unexpected create failure")
+            st = json.loads(state.read_text(encoding="utf-8"))
+            ns_uid = st["objects"][k_ns]["metadata"]["uid"]
+            for field, what in inject.items():
+                st[field] = {k_child: what}
+            state.write_text(json.dumps(st), encoding="utf-8")
+            ok, detail = owned.cleanup()
+            st = json.loads(state.read_text(encoding="utf-8"))
+            expect(not ok and f"Namespace/{ns}: RETAINED" in detail and f"{kind}/{children[kind]}" in detail, f"{tag}: {detail}")
+            expect((st["objects"].get(k_ns) or {}).get("metadata", {}).get("uid") == ns_uid, f"{tag}: namespace deleted under a preserved child")
+            expect(not any(o["op"] == "delete" and o["key"] == k_ns for o in st["ops"]), f"{tag}: DELETE sent for the namespace")
+            expect(k_child in st["objects"] and st["cascaded"] == [], f"{tag}: preserved child lost: cascaded {st['cascaded']}")
+            # Every other run object (none of them a preserved child) is deleted.
+            created = {f"{e['kind']}/{e['namespace'] or ''}/{e['name']}" for e in owned.entries}
+            expect(sorted(st["deleted"]) == sorted(created - {k_ns, k_child}), f"{tag}: deleted {st['deleted']}")
+
+    for kind in children:
+        scenario(f"{kind} replaced", kind, races="replace")
+        scenario(f"{kind} relabelled", kind, races="relabel")
+        scenario(f"{kind} lost create response", kind, lost=True)
+    scenario("ServiceAccount unverifiable", "ServiceAccount", fail_get=True)
+    scenario("RoleBinding delete failed", "RoleBinding", fail_delete=True)
+
+    # Control: every tracked child deleted -> the namespace is deleted, and
+    # its untracked contents (fixture pods, ...) cascade with it.
+    with Workdir(prefix="rk-dogfood-selftest-nsr-ok-") as wd:
+        run = new_run_id()
+        ns, _ = run_names(run)
+        fake, state, _ = _fake_kubectl(wd.path, {})
+        kc = wd.path / "kc"
+        kc.write_text("unused by the fake\n", encoding="utf-8")
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        for obj in run_objects(ns, run):
+            owned.create(obj)
+        st = json.loads(state.read_text(encoding="utf-8"))
+        st["objects"][f"Pod/{ns}/fixture"] = {"kind": "Pod", "metadata": {"name": "fixture", "namespace": ns}}
+        st["objects"]["Pod/other-ns/fixture"] = {"kind": "Pod", "metadata": {"name": "fixture", "namespace": "other-ns"}}
+        state.write_text(json.dumps(st), encoding="utf-8")
+        ok, detail = owned.cleanup()
+        st = json.loads(state.read_text(encoding="utf-8"))
+        expect(ok and "RETAINED" not in detail, detail)
+        expect(st["deleted"][-1] == f"Namespace//{ns}" and len(st["deleted"]) == 7, f"deleted {st['deleted']}")
+        expect(st["cascaded"] == [f"Pod/{ns}/fixture"] and "Pod/other-ns/fixture" in st["objects"], f"cascade {st['cascaded']}")
 
 
 def _self_test_group_lifecycle() -> None:
@@ -2855,6 +3029,7 @@ def self_test() -> int:
     _self_test_run_objects()
     _self_test_pinned_owned_cleanup()
     _self_test_cleanup_preconditions()
+    _self_test_namespace_retained()
     _self_test_group_lifecycle()
     _self_test_as_pending()
     _self_test_kubeconfig_yaml()
