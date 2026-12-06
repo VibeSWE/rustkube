@@ -21,6 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rk_api_core::core_v1 as v1;
+
 use crate::checkpoint::CheckpointDir;
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::UserNsMapping;
@@ -85,11 +87,21 @@ impl UserNsManager {
         })
     }
 
-    fn mapping(slot: u32) -> UserNsMapping {
-        UserNsMapping {
-            host_start: FIRST_ID + slot * IDS_PER_POD,
+    fn mapping(slot: u32) -> Result<UserNsMapping> {
+        let host_start = slot
+            .checked_mul(IDS_PER_POD)
+            .and_then(|off| FIRST_ID.checked_add(off))
+            .filter(|start| start.checked_add(IDS_PER_POD).is_some())
+            .ok_or_else(|| {
+                err(
+                    ErrorKind::Invalid,
+                    format!("user namespace slot {slot} overflows u32 ID range"),
+                )
+            })?;
+        Ok(UserNsMapping {
+            host_start,
             length: IDS_PER_POD,
-        }
+        })
     }
 
     fn persist(&self, used: &BTreeMap<String, u32>) -> Result<()> {
@@ -112,7 +124,7 @@ impl UserNsManager {
     pub fn get_or_create(&self, uid: &str) -> Result<UserNsMapping> {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = used.get(uid) {
-            return Ok(Self::mapping(*slot));
+            return Self::mapping(*slot);
         }
         let taken: BTreeSet<u32> = used.values().copied().collect();
         let slot = (0..self.max_pods)
@@ -123,12 +135,13 @@ impl UserNsManager {
                     "could not find an empty slot to allocate a user namespace",
                 )
             })?;
+        let mapping = Self::mapping(slot)?;
         used.insert(uid.to_owned(), slot);
         if let Err(e) = self.persist(&used) {
             used.remove(uid);
             return Err(e);
         }
-        Ok(Self::mapping(slot))
+        Ok(mapping)
     }
 
     /// The pod's range, if it has one.
@@ -138,7 +151,7 @@ impl UserNsManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .map(|s| Self::mapping(*s))
+            .and_then(|s| Self::mapping(*s).ok())
     }
 
     /// Upstream `Release`: the pod is fully torn down; its range may be reused.
@@ -189,6 +202,111 @@ impl UserNsManager {
             .map(|uid| core::mem::size_of::<(String, u32)>() + uid.capacity())
             .sum()
     }
+}
+
+fn check_mapped_id(field: &str, id: i64) -> Result<()> {
+    if id < 0 || id >= i64::from(IDS_PER_POD) {
+        return Err(err(
+            ErrorKind::Invalid,
+            format!(
+                "hostUsers: false requires {field} ({id}) to be within [0, {})",
+                IDS_PER_POD
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates KEP-127 (`hostUsers: false`) compatibility constraints at the
+/// kubelet boundary (defense-in-depth alongside API validation):
+///
+/// * rejects `hostNetwork`, `hostPID`, and `hostIPC`;
+/// * rejects raw block `volumeDevices` (cannot be idmapped);
+/// * requires every pod/container `runAsUser`, `runAsGroup`, `fsGroup`, and
+///   `supplementalGroups` ID to lie inside `[0, IDS_PER_POD)`.
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] with a clear reason naming the incompatible field.
+pub fn validate_pod_userns(pod: &v1::Pod) -> Result<()> {
+    if pod.spec.host_users != Some(false) {
+        return Ok(());
+    }
+    if pod.spec.host_network {
+        return Err(err(
+            ErrorKind::Invalid,
+            "hostUsers: false is incompatible with hostNetwork: true",
+        ));
+    }
+    if pod.spec.host_pid {
+        return Err(err(
+            ErrorKind::Invalid,
+            "hostUsers: false is incompatible with hostPID: true",
+        ));
+    }
+    if pod.spec.host_ipc {
+        return Err(err(
+            ErrorKind::Invalid,
+            "hostUsers: false is incompatible with hostIPC: true",
+        ));
+    }
+    if let Some(psc) = pod.spec.security_context.as_deref() {
+        if let Some(u) = psc.run_as_user {
+            check_mapped_id("pod.securityContext.runAsUser", u)?;
+        }
+        if let Some(g) = psc.run_as_group {
+            check_mapped_id("pod.securityContext.runAsGroup", g)?;
+        }
+        if let Some(fg) = psc.fs_group {
+            check_mapped_id("pod.securityContext.fsGroup", fg)?;
+        }
+        for &sg in &psc.supplemental_groups {
+            check_mapped_id("pod.securityContext.supplementalGroups", sg)?;
+        }
+    }
+    let check_ctr =
+        |kind: &str, name: &str, sc: Option<&v1::SecurityContext>, has_devs: bool| -> Result<()> {
+            if has_devs {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    format!("hostUsers: false is incompatible with {kind} {name:?} volumeDevices"),
+                ));
+            }
+            if let Some(sc) = sc {
+                if let Some(u) = sc.run_as_user {
+                    check_mapped_id(&format!("{kind} {name:?} runAsUser"), u)?;
+                }
+                if let Some(g) = sc.run_as_group {
+                    check_mapped_id(&format!("{kind} {name:?} runAsGroup"), g)?;
+                }
+            }
+            Ok(())
+        };
+    for c in &pod.spec.init_containers {
+        check_ctr(
+            "initContainer",
+            &c.name,
+            c.security_context.as_deref(),
+            !c.volume_devices.is_empty(),
+        )?;
+    }
+    for c in pod.spec.containers.iter().flatten() {
+        check_ctr(
+            "container",
+            &c.name,
+            c.security_context.as_deref(),
+            !c.volume_devices.is_empty(),
+        )?;
+    }
+    for ec in &pod.spec.ephemeral_containers {
+        let common = &ec.ephemeral_container_common;
+        check_ctr(
+            "ephemeralContainer",
+            &common.name,
+            common.security_context.as_deref(),
+            !common.volume_devices.is_empty(),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -259,5 +377,83 @@ mod tests {
         // Upstream: a recorded mapping beyond max pods is an error.
         store.store(USERNS_FILE, b"v1\na\t500\n").unwrap();
         assert!(UserNsManager::new(110, store).is_err());
+    }
+
+    #[test]
+    fn validate_pod_userns_rejects_incompatible_features_and_unmapped_ids() {
+        let base = || {
+            let mut p = v1::Pod::default();
+            p.spec.host_users = Some(false);
+            p.spec.containers = Some(vec![v1::Container {
+                name: "app".to_owned(),
+                ..v1::Container::default()
+            }]);
+            p
+        };
+        assert!(validate_pod_userns(&base()).is_ok());
+
+        let mut p = base();
+        p.spec.host_network = true;
+        assert!(
+            validate_pod_userns(&p)
+                .unwrap_err()
+                .detail()
+                .contains("hostNetwork")
+        );
+
+        let mut p = base();
+        p.spec.host_pid = true;
+        assert!(
+            validate_pod_userns(&p)
+                .unwrap_err()
+                .detail()
+                .contains("hostPID")
+        );
+
+        let mut p = base();
+        p.spec.host_ipc = true;
+        assert!(
+            validate_pod_userns(&p)
+                .unwrap_err()
+                .detail()
+                .contains("hostIPC")
+        );
+
+        let mut p = base();
+        p.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            run_as_user: Some(65_536),
+            ..v1::PodSecurityContext::default()
+        }));
+        assert!(
+            validate_pod_userns(&p)
+                .unwrap_err()
+                .detail()
+                .contains("runAsUser")
+        );
+
+        let mut p = base();
+        p.spec
+            .containers
+            .as_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap()
+            .volume_devices
+            .push(v1::VolumeDevice {
+                name: "raw".to_owned(),
+                device_path: "/dev/xvda".to_owned(),
+            });
+        assert!(
+            validate_pod_userns(&p)
+                .unwrap_err()
+                .detail()
+                .contains("volumeDevices")
+        );
+
+        // Host-users pod is unconstrained by KEP-127 validation.
+        let mut host = v1::Pod::default();
+        host.spec.host_network = true;
+        host.spec.host_pid = true;
+        assert!(validate_pod_userns(&host).is_ok());
     }
 }

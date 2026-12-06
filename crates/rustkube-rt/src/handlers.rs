@@ -48,6 +48,7 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (s.gid != 0, "gid"),
         (!s.groups.is_empty(), "supplementary groups"),
         (s.capabilities != 0, "capability set"),
+        (s.pid_target.is_some(), "pid_target"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -148,6 +149,9 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
     if s.cpu_quota_us > 0 && s.cpu_quota_us < crate::cgroup::MIN_CPU_US {
         return bad("cpu_quota_us must be 0 or >= 1000");
     }
+    if s.pid_target.is_some() && s.pid_target == s.id {
+        return bad("pid_target cannot reference the container itself");
+    }
     if !crate::journal::container_fits(s) {
         return bad(
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
@@ -225,6 +229,11 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
             ErrorCode::InvalidArgument,
             "hostname must match [A-Za-z0-9.-]{1,64}",
         ));
+    }
+    if let Some(u) = s.user_ns {
+        if let Err(why) = crate::userns::validate_mapping(u) {
+            return Err(api_err(ErrorCode::InvalidArgument, why));
+        }
     }
     Ok(())
 }
@@ -532,14 +541,27 @@ impl Rt {
             .state()
             .sandboxes
             .values()
-            .map(|s| SandboxStatus {
-                spec: s.spec.clone(),
-                state: if s.stopped {
-                    SandboxState::NotReady
-                } else {
-                    SandboxState::Ready
-                },
-                created_ns: s.created_ns,
+            .map(|s| {
+                let mut spec = s.spec.clone();
+                if self.cfg.isolation == Isolation::Full {
+                    if let Some(m) = spec.user_ns {
+                        let verified = self
+                            .sandbox_path(&spec.pod_uid)
+                            .is_some_and(|dir| crate::userns::verify_sandbox_userns_pin(&dir, m));
+                        if !verified {
+                            spec.user_ns = None;
+                        }
+                    }
+                }
+                SandboxStatus {
+                    spec,
+                    state: if s.stopped {
+                        SandboxState::NotReady
+                    } else {
+                        SandboxState::Ready
+                    },
+                    created_ns: s.created_ns,
+                }
             })
             .collect()
     }
@@ -572,17 +594,32 @@ impl Rt {
         if self.journal.state().containers.contains_key(&id) || self.live(&id).is_some() {
             return Err(api_err(ErrorCode::AlreadyExists, "container exists"));
         }
-        if self
+        let Some(sb) = self
             .journal
             .state()
             .sandboxes
             .get(&pod)
-            .is_none_or(|s| s.stopped)
-        {
+            .filter(|s| !s.stopped)
+        else {
             return Err(api_err(
                 ErrorCode::FailedPrecondition,
                 "sandbox missing or stopped",
             ));
+        };
+        if let Some(m) = sb.spec.user_ns {
+            crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
+                .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+        }
+        if let Some(target_id) = spec.pid_target {
+            let live_ok = self.live(&target_id).is_some_and(|l| {
+                l.phase == crate::supervise::Phase::Running && l.pod.as_ref() == Some(&pod)
+            });
+            if !live_ok {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("target container {target_id} is not running in pod {pod}"),
+                ));
+            }
         }
         let mut spec = spec;
         if spec.log_path.is_empty() {
@@ -780,6 +817,12 @@ impl Rt {
 
     fn create_sandbox(&mut self, spec: &SandboxSpec) -> Result<(), ApiErr> {
         validate_sandbox_spec(spec)?;
+        if spec.user_ns.is_some() && self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "user namespaces require --isolation full",
+            ));
+        }
         let pod = &spec.pod_uid;
         if self.journal.state().sandboxes.contains_key(pod) {
             return Err(api_err(ErrorCode::AlreadyExists, "sandbox exists"));
@@ -817,9 +860,10 @@ impl Rt {
         let res = (|| -> Result<(), ApiErr> {
             if let Some(cg) = &pod_cg {
                 crate::cgroup::prepare_delegating(cg).map_err(internal)?;
-                self.pin_namespaces(&dir, &spec.hostname).map_err(|e| {
-                    api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
-                })?;
+                self.pin_namespaces(&dir, &spec.hostname, spec.user_ns)
+                    .map_err(|e| {
+                        api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
+                    })?;
             }
             self.append(EventKind::SandboxCreated(Box::new(spec.clone())))
                 .map_err(|e| journal_err(&e))?;
@@ -838,12 +882,19 @@ impl Rt {
         Ok(())
     }
 
-    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts pinned by nsfs bind mounts).
-    fn pin_namespaces(&self, dir: &Path, hostname: &str) -> std::io::Result<()> {
+    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts, plus user when
+    /// `user_ns` is `Some`, pinned by nsfs bind mounts).
+    fn pin_namespaces(
+        &self,
+        dir: &Path,
+        hostname: &str,
+        user_ns: Option<crate::api::UserNsMapping>,
+    ) -> std::io::Result<()> {
         let spec = LaunchSpec {
             isolation: Some(self.cfg.isolation),
             sandbox: Some(dir.to_path_buf()),
             hostname: Some(hostname.to_owned()),
+            userns: user_ns,
             ..LaunchSpec::default()
         };
         let out = std::process::Command::new(&self.cfg.launch_bin)
@@ -971,6 +1022,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            user_ns: None,
         })
         .unwrap();
         rt.create_container(ContainerSpec {
@@ -1019,6 +1071,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            user_ns: None,
         };
         let (code, msg) = rt.create_sandbox(&spec).unwrap_err();
         assert_eq!(code, ErrorCode::Unavailable);
@@ -1155,6 +1208,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "web-0.example".into(),
             share_pid: false,
+            user_ns: None,
         };
         assert!(validate_sandbox_spec(&s).is_ok());
         s.hostname = "bad host".into();
@@ -1177,6 +1231,7 @@ mod tests {
                     namespace: "ns".into(),
                     hostname: "h".into(),
                     share_pid: false,
+                    user_ns: None,
                 },
                 state: SandboxState::Ready,
                 created_ns: i,
@@ -1203,5 +1258,62 @@ mod tests {
         frames.clear();
         chunk_frames::<SandboxStatus>(1, &[], &mk, &mut frames);
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn user_ns_and_pid_target_validation_enforced() {
+        let mut sb = SandboxSpec {
+            pod_uid: PodUid::new("p1").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            user_ns: Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            }),
+        };
+        assert!(validate_sandbox_spec(&sb).is_ok());
+        sb.user_ns = Some(crate::api::UserNsMapping {
+            host_start: 0,
+            length: 65_536,
+        });
+        assert_eq!(
+            validate_sandbox_spec(&sb).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+
+        // `pid_target` requires `--isolation full` and cannot target itself.
+        let mut s = spec();
+        s.pid_target = s.id;
+        assert_eq!(
+            validate_container_spec(&s, Isolation::Full).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+        s.pid_target = ContainerId::new("other");
+        assert!(validate_container_spec(&s, Isolation::Full).is_ok());
+        assert_eq!(
+            validate_container_spec(&s, Isolation::None).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+
+        // `--isolation none` refuses user-namespaced sandboxes cleanly.
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("userns-none");
+        let sb_valid = SandboxSpec {
+            pod_uid: PodUid::new("p-userns").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            user_ns: Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            }),
+        };
+        assert_eq!(
+            rt.create_sandbox(&sb_valid).unwrap_err().0,
+            ErrorCode::Unsupported
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -1668,6 +1668,23 @@ impl PodRuntime for FakeRuntime {
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
+        } else if cfg.user_ns.is_some() && !st.user_namespaces {
+            Err(err(
+                ErrorKind::Unsupported,
+                "user namespaces are not supported by fake runtime",
+            ))
+        } else if cfg.user_ns.is_some() && cfg.host_network {
+            Err(err(
+                ErrorKind::Invalid,
+                "user namespaces are incompatible with hostNetwork",
+            ))
+        } else if let Some(u) = cfg.user_ns.filter(|u| {
+            u.length == 0 || u.host_start == 0 || u.host_start.checked_add(u.length).is_none()
+        }) {
+            Err(err(
+                ErrorKind::Invalid,
+                format!("invalid user namespace mapping {u:?}"),
+            ))
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
@@ -1766,6 +1783,7 @@ impl PodRuntime for FakeRuntime {
                     namespace: cfg.namespace.clone(),
                     ready: *ready_,
                     created_ns: *created,
+                    user_ns: cfg.user_ns,
                 })
                 .collect()))
         };
@@ -1784,11 +1802,41 @@ impl PodRuntime for FakeRuntime {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
         let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
+        let target_err = cfg.pid_target.as_deref().and_then(|target_id| {
+            if !st.pid_target {
+                return Some(err(
+                    ErrorKind::Unsupported,
+                    "pid_target is not supported by fake runtime",
+                ));
+            }
+            if target_id == cfg.id {
+                return Some(err(
+                    ErrorKind::Invalid,
+                    "pid_target cannot reference the container itself",
+                ));
+            }
+            match st.containers.get(target_id) {
+                Some(t) if t.info.pod_uid != cfg.pod_uid => Some(err(
+                    ErrorKind::Invalid,
+                    format!("pid_target {target_id} belongs to a different pod"),
+                )),
+                Some(t) if t.info.is_running() => None,
+                Some(_) => Some(rt_err(format!(
+                    "pid_target container {target_id} is not running"
+                ))),
+                None => Some(err(
+                    ErrorKind::NotFound,
+                    format!("pid_target container {target_id} not found"),
+                )),
+            }
+        });
         let out = if script.fail_create {
             Err(rt_err(format!(
                 "injected create failure for {:?}",
                 cfg.name
             )))
+        } else if let Some(e) = target_err {
+            Err(e)
         } else if !st.sandboxes.get(&cfg.pod_uid).is_some_and(|s| s.1) {
             Err(rt_err(format!("sandbox {} not ready", cfg.pod_uid)))
         } else if st.containers.contains_key(&cfg.id) {
@@ -1828,6 +1876,23 @@ impl PodRuntime for FakeRuntime {
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
             }
+        }
+        let pid_target_check = st.containers.get(id).and_then(|c| {
+            let target_id = c.cfg.pid_target.as_deref()?;
+            match st.containers.get(target_id) {
+                Some(t) if t.info.pod_uid == c.info.pod_uid && t.info.is_running() => None,
+                Some(_) => Some(rt_err(format!(
+                    "pid_target container {target_id} is not running"
+                ))),
+                None => Some(err(
+                    ErrorKind::NotFound,
+                    format!("pid_target container {target_id} not found"),
+                )),
+            }
+        });
+        if let Some(e) = pid_target_check {
+            drop(st);
+            return ready(Err(e));
         }
         let out = match st.containers.get_mut(id) {
             Some(c) if c.info.state == ContainerRunState::Created => {

@@ -2241,3 +2241,191 @@ mod sidecar_and_ephemeral_r2 {
         h.kubelet.shutdown().await;
     }
 }
+
+/// Finding 25 (P0): an existing Ready host-ID sandbox (e.g. from an older
+/// kubelet version that ignored `hostUsers: false`) must NEVER be adopted for
+/// a `hostUsers: false` pod. The kubelet must stop its containers, replace the
+/// sandbox with a properly mapped user-namespace sandbox, and never leave
+/// host-ID workloads running.
+#[tokio::test(start_paused = true)]
+async fn host_users_false_replaces_mismatched_host_id_sandbox_on_adoption() {
+    use rk_kubelet::runtime::{
+        ContainerConfig, NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig, container_id,
+    };
+
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.set_user_namespaces(true);
+
+    // First create a pod and get its UID, while kubelet is shut down to plant
+    // an existing pre-upgrade host-ID sandbox + container + CNI attachment,
+    // even when the kubelet's userns checkpoint already holds the pod's range.
+    h.kubelet.shutdown().await;
+    let created = h.create_pod(&userns_pod("upgraded"));
+    let uid = created.metadata.uid.clone();
+    let expected = rk_kubelet::userns::UserNsManager::new(110, Arc::clone(&cp))
+        .unwrap()
+        .get_or_create(&uid)
+        .unwrap();
+    assert_eq!((expected.host_start, expected.length), (65_536, 65_536));
+    let old_sb = SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "upgraded".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "upgraded".to_owned(),
+        host_network: false,
+        share_pid: false,
+        user_ns: None,
+    };
+    h.rt.create_sandbox(&old_sb).await.unwrap();
+    let old_cid = container_id(&uid, "app", 0);
+    h.rt.create_container(&ContainerConfig {
+        pod_uid: uid.clone(),
+        pod_name: "upgraded".to_owned(),
+        pod_namespace: NS.to_owned(),
+        name: "app".to_owned(),
+        attempt: 0,
+        id: old_cid.clone(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .unwrap();
+    h.rt.start_container(&old_cid).await.unwrap();
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: uid.clone(),
+            name: "upgraded".to_owned(),
+            namespace: NS.to_owned(),
+            netns: h.rt.sandbox_netns(&uid),
+        })
+        .await
+        .unwrap();
+
+    // Restart kubelet: it must NOT adopt the host-ID sandbox!
+    h.restart_kubelet().await;
+    ready(&h, "upgraded").await;
+
+    let sb_cfg = h.rt.sandbox_config(&uid).expect("sandbox");
+    let mapped = sb_cfg
+        .user_ns
+        .expect("host-ID sandbox must be replaced with a user-namespaced sandbox");
+    assert_eq!((mapped.host_start, mapped.length), (65_536, 65_536));
+    assert_eq!(h.kubelet.userns().get(&uid), Some(mapped));
+    assert!(
+        h.op_index(&format!("remove_sandbox {uid}")).is_some(),
+        "stale host-ID sandbox must have been removed before recreation: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 25 (P0) fail-closed variant: if an older host-ID sandbox exists for
+/// a `hostUsers: false` pod and the runtime does NOT support user namespaces,
+/// the kubelet must tear down the host-ID sandbox instead of adopting it.
+#[tokio::test(start_paused = true)]
+async fn host_users_false_tears_down_host_id_sandbox_when_runtime_lacks_userns() {
+    use rk_kubelet::runtime::{NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig};
+
+    let mut h = Harness::start().await;
+    h.kubelet.shutdown().await;
+    let created = h.create_pod(&userns_pod("legacy"));
+    let uid = created.metadata.uid.clone();
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "legacy".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "legacy".to_owned(),
+        host_network: false,
+        share_pid: false,
+        user_ns: None,
+    })
+    .await
+    .unwrap();
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: uid.clone(),
+            name: "legacy".to_owned(),
+            namespace: NS.to_owned(),
+            netns: h.rt.sandbox_netns(&uid),
+        })
+        .await
+        .unwrap();
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(
+        h.rt.sandbox_config(&uid).is_none(),
+        "stale host-ID sandbox must be torn down, never kept in service"
+    );
+    assert!(h.rt.containers().is_empty());
+    assert!(h.has_event(
+        "FailedCreatePodSandBox",
+        "user namespaces are not supported"
+    ));
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 20: `FakeRuntime` enforces live `pid_target` consistency just like
+/// the real runtime: if the target container exits between create and start,
+/// starting the ephemeral container fails clearly.
+#[tokio::test(start_paused = true)]
+async fn fake_runtime_enforces_live_pid_target_at_create_and_start() {
+    use rk_kubelet::runtime::{ContainerConfig, PodRuntime, SandboxConfig, container_id};
+
+    let rt = rk_kubelet::fake::FakeRuntime::default();
+    let uid = "pod-pid-target-1";
+    rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.to_owned(),
+        name: "web".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "web".to_owned(),
+        ..SandboxConfig::default()
+    })
+    .await
+    .unwrap();
+    let app_id = container_id(uid, "app", 0);
+    let dbg_id = container_id(uid, "debugger", 0);
+    rt.create_container(&ContainerConfig {
+        pod_uid: uid.to_owned(),
+        name: "app".to_owned(),
+        id: app_id.clone(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .unwrap();
+    // Target is still Created (not Running): create_container with pid_target fails.
+    let err_not_running = rt
+        .create_container(&ContainerConfig {
+            pod_uid: uid.to_owned(),
+            name: "debugger".to_owned(),
+            id: dbg_id.clone(),
+            pid_target: Some(app_id.clone()),
+            ..ContainerConfig::default()
+        })
+        .await
+        .expect_err("target container is not running");
+    assert!(
+        err_not_running.detail().contains("not running"),
+        "{err_not_running}"
+    );
+
+    // Start target, create debugger, then crash target before starting debugger.
+    rt.start_container(&app_id).await.unwrap();
+    rt.create_container(&ContainerConfig {
+        pod_uid: uid.to_owned(),
+        name: "debugger".to_owned(),
+        id: dbg_id.clone(),
+        pid_target: Some(app_id.clone()),
+        ..ContainerConfig::default()
+    })
+    .await
+    .unwrap();
+    rt.crash(&app_id, 1);
+    let err_gone = rt
+        .start_container(&dbg_id)
+        .await
+        .expect_err("target container exited before start");
+    assert!(err_gone.detail().contains("not running"), "{err_gone}");
+}

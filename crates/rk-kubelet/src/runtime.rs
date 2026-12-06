@@ -64,6 +64,9 @@ pub struct SandboxInfo {
     pub ready: bool,
     /// Creation time (ns since epoch).
     pub created_ns: u64,
+    /// Verified active user-namespace ID mapping of this sandbox (`None` =
+    /// host user namespace or unverified pin).
+    pub user_ns: Option<UserNsMapping>,
 }
 
 /// Runtime container state.

@@ -604,7 +604,10 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if c.spec.cpu_shares > 0 {
+    if c.spec.pid_target.is_some() {
+        w.bool(c.log_incomplete);
+        api::enc_container_ext_v2(w, &c.spec.mounts, c.spec.pid_target, c.spec.cpu_shares);
+    } else if c.spec.cpu_shares > 0 {
         // Tagged mounts + trailing cpu_shares extension.
         w.bool(c.log_incomplete);
         api::enc_mounts(w, &c.spec.mounts);
@@ -759,25 +762,27 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
 pub fn dec_container_snapshot_tail(
     tail: &[u8],
 ) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-    dec_container_snapshot_tail_ext(tail).map(|(f, m, _)| (f, m))
+    dec_container_snapshot_tail_ext(tail).map(|(f, m, _, _)| (f, m))
 }
 
-/// Like [`dec_container_snapshot_tail`], also returning the optional `cpu_shares`
-/// trailing extension (`0` if absent).
+/// Like [`dec_container_snapshot_tail`], also returning optional `pid_target`
+/// and `cpu_shares` trailing extensions (`None` / `0` if absent).
 ///
 /// # Errors
 /// No layout matches exactly.
 pub fn dec_container_snapshot_tail_ext(
     tail: &[u8],
-) -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
-    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
+) -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
         let Some((&flag, table)) = tail.split_first() else {
-            return Ok((false, Vec::new(), 0));
+            return Ok((false, Vec::new(), None, 0));
         };
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
-        let (mounts, shares) = if table.is_empty() {
-            (Vec::new(), 0)
+        let (mounts, pid_target, shares) = if table.is_empty() {
+            (Vec::new(), None, 0)
+        } else if table.first() == Some(&api::CONTAINER_EXT_WIRE_V2) {
+            api::dec_container_ext_v2(&mut r)?
         } else {
             let m = api::dec_mounts(&mut r)?;
             let s = if r.remaining() > 0 {
@@ -788,18 +793,18 @@ pub fn dec_container_snapshot_tail_ext(
             } else {
                 0
             };
-            (m, s)
+            (m, None, s)
         };
         r.finish()?;
-        Ok((flag, mounts, shares))
+        Ok((flag, mounts, pid_target, shares))
     };
-    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, u64), DecodeError> {
+    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
         let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
         let mounts = api::dec_mounts_legacy(&mut r)?;
         r.finish()?;
-        Ok((flag, mounts, 0))
+        Ok((flag, mounts, None, 0))
     };
     match current(tail) {
         Ok(v) => Ok(v),
@@ -846,9 +851,10 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            let (log_incomplete, mounts, cpu_shares) =
+            let (log_incomplete, mounts, pid_target, cpu_shares) =
                 dec_container_snapshot_tail_ext(r.take_rest())?;
             spec.mounts = mounts;
+            spec.pid_target = pid_target;
             spec.cpu_shares = cpu_shares;
             Record::Container(Box::new(ContainerRec {
                 spec,
@@ -1434,6 +1440,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             },
             stopped: false,
             created_ns: 5,
@@ -1766,6 +1773,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            user_ns: None,
         };
         j.append(EventKind::SandboxCreated(Box::new(sb)), 0)
             .unwrap();

@@ -885,12 +885,36 @@ impl<E: KubeletEnv> Worker<E> {
             .find(|s| s.pod_uid == self.uid))
     }
 
+    /// Verifies that an observed sandbox has the exact user-namespace isolation
+    /// required by this pod (`hostUsers: false` ⇒ runtime supports userns, pod
+    /// passes KEP-127 validation, and sandbox's active mapping matches the
+    /// pod's checkpointed range; host-users pod ⇒ sandbox has no userns).
+    fn sandbox_user_ns_matches(&self, s: &SandboxInfo) -> bool {
+        if self.pod.spec.host_users != Some(false) {
+            return s.user_ns.is_none();
+        }
+        if !self.sh.deps.runtime.supports_user_namespaces()
+            || crate::userns::validate_pod_userns(&self.pod).is_err()
+        {
+            return false;
+        }
+        let Some(expected) = self.sh.userns.get(&self.uid) else {
+            return false;
+        };
+        s.user_ns == Some(expected)
+    }
+
     /// Verifies a sandbox believed ready against the runtime: a stopped,
-    /// removed or not-ready sandbox (runtime restart, OOM of the pause-less
-    /// holder, admin action) is torn down together with its now-stale CNI
-    /// attachment so the regular path recreates both.
+    /// removed, not-ready, or user-namespace-mismatched sandbox (runtime
+    /// restart, OOM of the pause-less holder, admin action) is torn down
+    /// together with its now-stale CNI attachment so the regular path
+    /// recreates both.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
-        if self.observe_sandbox().await?.is_some_and(|s| s.ready) {
+        if self
+            .observe_sandbox()
+            .await?
+            .is_some_and(|s| s.ready && self.sandbox_user_ns_matches(&s))
+        {
             return Ok(());
         }
         self.record(
@@ -1169,7 +1193,9 @@ impl<E: KubeletEnv> Worker<E> {
         if self.pod.spec.host_users != Some(false) {
             return Some(None);
         }
-        let mapping = if self.sh.deps.runtime.supports_user_namespaces() {
+        let mapping = if let Err(e) = crate::userns::validate_pod_userns(&self.pod) {
+            Err(e)
+        } else if self.sh.deps.runtime.supports_user_namespaces() {
             self.sh.userns.get_or_create(&self.uid)
         } else {
             Err(err(
@@ -1217,9 +1243,12 @@ impl<E: KubeletEnv> Worker<E> {
         // observation (`Err`: e.g. a transient journal read error): the
         // latter never destroys a healthy Ready sandbox and its running
         // containers — the sync fails transiently and observation is retried.
+        let user_ns_ok = observed
+            .as_ref()
+            .is_some_and(|s| self.sandbox_user_ns_matches(s));
         let adopted: Option<Vec<String>> = match &observed {
-            Some(s) if s.ready && pod.spec.host_network => Some(Vec::new()),
-            Some(s) if s.ready => match net.status(&self.uid).await {
+            Some(s) if s.ready && user_ns_ok && pod.spec.host_network => Some(Vec::new()),
+            Some(s) if s.ready && user_ns_ok => match net.status(&self.uid).await {
                 Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
                 Ok(_) => None,
                 Err(e) => {
@@ -1266,7 +1295,11 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s)) if s.ready => Ok(()),
+                    Ok(Some(s)) if s.ready && s.user_ns == cfg.user_ns => Ok(()),
+                    Ok(Some(s)) if s.ready => Err(err(
+                        ErrorKind::Runtime,
+                        "sandbox user namespace mapping does not match requested isolation",
+                    )),
                     Ok(_) => Err(err(
                         ErrorKind::Runtime,
                         "sandbox is not ready after creation",
@@ -2020,6 +2053,7 @@ impl<E: KubeletEnv> Worker<E> {
                         .insert(common.name.clone(), t.id.clone());
                 } else {
                     // Upstream: the target must be running to be joined.
+                    self.st.pid_targets.remove(&common.name);
                     let msg = format!(
                         "target container {} is not running",
                         ec.target_container_name
@@ -2027,6 +2061,8 @@ impl<E: KubeletEnv> Worker<E> {
                     self.set_waiting(&c, "CreateContainerConfigError", msg);
                     continue;
                 }
+            } else {
+                self.st.pid_targets.remove(&common.name);
             }
             Box::pin(self.start(&c, attempt, false)).await?;
         }

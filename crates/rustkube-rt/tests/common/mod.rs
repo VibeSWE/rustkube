@@ -391,6 +391,7 @@ impl Stack {
             namespace: "default".into(),
             hostname: host.into(),
             share_pid: false,
+            user_ns: None,
         })
         .unwrap();
         p
