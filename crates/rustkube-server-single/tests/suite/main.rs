@@ -10,6 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
 mod conformance_controllers;
+mod regress_rest_r7;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

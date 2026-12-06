@@ -24,7 +24,7 @@ use rk_store_api::{KvStore, Revision, StoreError};
 use crate::auth::AuthzBridge;
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, RbacObject};
-use crate::pipeline::{ApiPipeline, MAX_RETRIES};
+use crate::pipeline::{ApiPipeline, FINALIZER_FOREGROUND, FINALIZER_ORPHAN, MAX_RETRIES};
 
 /// Monotonic RBAC snapshot publication and dirty-retry state for an
 /// [`ApiPipeline`].
@@ -294,6 +294,14 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(obj) = new.rbac() else {
             return Ok(());
         };
+        if self.gc_only_rbac_writers.contains(&identity.username) {
+            // A GC-only writer may never grant, widen or re-target anything
+            // (see `ApiPipeline::with_gc_only_rbac_writer`).
+            return match old.and_then(ApiKind::rbac) {
+                Some(o) if gc_metadata_removal_only(o, obj) => Ok(()),
+                _ => Err(gc_only_writer_forbidden(K::DEF.resource, url_name)),
+            };
+        }
         self.ensure_rbac_fresh().await?;
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
@@ -324,4 +332,76 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         r.map_err(|e| forbidden(&e))
     }
+}
+
+/// `true` when `new` differs from `old` ONLY by removed
+/// `foregroundDeletion` / `orphan` finalizers and removed `ownerReferences`
+/// entries (or a flipped `blockOwnerDeletion`), plus the
+/// fields a write itself maintains (`resourceVersion`, `managedFields`,
+/// `selfLink`): `rules`, `aggregationRule`, `subjects` and `roleRef` are
+/// unchanged.
+fn gc_metadata_removal_only(old: RbacObject<'_>, new: RbacObject<'_>) -> bool {
+    let (om, nm) = match (old, new) {
+        (RbacObject::Role(o), RbacObject::Role(n)) if o.rules == n.rules => {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::ClusterRole(o), RbacObject::ClusterRole(n))
+            if o.rules == n.rules && o.aggregation_rule == n.aggregation_rule =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::RoleBinding(o), RbacObject::RoleBinding(n))
+            if o.subjects == n.subjects && o.role_ref == n.role_ref =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::ClusterRoleBinding(o), RbacObject::ClusterRoleBinding(n))
+            if o.subjects == n.subjects && o.role_ref == n.role_ref =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        _ => return false,
+    };
+    gc_meta_removal_only(om, nm)
+}
+
+fn gc_meta_removal_only(old: &rk_api_meta::ObjectMeta, new: &rk_api_meta::ObjectMeta) -> bool {
+    // Only the garbage collector's own finalizers may go; no finalizer may
+    // be added.
+    let finalizers_shrink = new.finalizers.iter().all(|f| old.finalizers.contains(f))
+        && old
+            .finalizers
+            .iter()
+            .filter(|f| !new.finalizers.contains(f))
+            .all(|f| f == FINALIZER_FOREGROUND || f == FINALIZER_ORPHAN);
+    let owners_shrink = new.owner_references.iter().all(|r| {
+        old.owner_references.iter().any(|o| {
+            o.uid == r.uid
+                && o.api_version == r.api_version
+                && o.kind == r.kind
+                && o.name == r.name
+                && o.controller == r.controller
+        })
+    });
+    if !(finalizers_shrink && owners_shrink) {
+        return false;
+    }
+    let mut copy = new.clone();
+    copy.finalizers.clone_from(&old.finalizers);
+    copy.owner_references.clone_from(&old.owner_references);
+    copy.resource_version.clone_from(&old.resource_version);
+    copy.managed_fields.clone_from(&old.managed_fields);
+    copy.self_link.clone_from(&old.self_link);
+    copy == *old
+}
+
+#[cold]
+#[inline(never)]
+fn gc_only_writer_forbidden(resource: &str, name: &str) -> ApiError {
+    ApiError::forbidden(
+        gr("rbac.authorization.k8s.io", resource),
+        name,
+        "this identity may only remove garbage-collection finalizers or ownerReferences \
+         of RBAC objects",
+    )
 }

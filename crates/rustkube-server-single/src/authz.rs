@@ -773,9 +773,15 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   (then `list`) of every namespaced registry kind — including
 ///   `podtemplates`, `secrets`, `roles` and `rolebindings` — and writes
 ///   `namespaces/finalize` + `namespaces/status`.
-/// * RBAC objects are never created, updated or patched (no escalation
-///   surface): `roles`/`rolebindings` only add `delete`/`deletecollection`
-///   (namespace cleanup); cluster-scoped RBAC stays read-only.
+/// * RBAC objects are never created or updated (no escalation surface):
+///   `roles`/`rolebindings` add `delete`/`deletecollection` (namespace
+///   cleanup), and all four RBAC kinds add ONLY `patch`, which the shipped
+///   pipeline restricts for this identity to removing garbage-collection
+///   metadata (`foregroundDeletion` / `orphan` finalizers, dangling
+///   `ownerReferences`; see `ApiPipeline::with_gc_only_rbac_writer`):
+///   `rules`, `aggregationRule`, `subjects` and `roleRef` can never change,
+///   yet a foreground-deleted RBAC object (and its namespace) always
+///   finishes deleting.
 /// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
 #[must_use]
@@ -834,11 +840,18 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
         }
     }
     rules.push(rule(
-        &["delete", "deletecollection", "get", "list", "watch"],
+        &[
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "watch",
+        ],
         RBAC,
         rbac_ns,
     ));
-    rules.push(rule(&["get", "list", "watch"], RBAC, rbac_cluster));
+    rules.push(rule(&["get", "list", "patch", "watch"], RBAC, rbac_cluster));
     let mut creates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for &(g, r) in CONTROLLER_MANAGER_CREATES {
         creates.entry(g).or_default().push(r);
@@ -2087,6 +2100,50 @@ mod tests {
         })
     }
 
+    /// Astra R6 P1-8 (drift prevention): the garbage collector monitors
+    /// EXACTLY the API server's served built-in resources (keyed by group +
+    /// resource, same scope) — every served kind can be DELETEd with
+    /// `propagationPolicy=Foreground|Orphan`, which installs a finalizer only
+    /// a GC monitoring that kind removes — and the controller manager's
+    /// derived role can list/watch/patch (and update for non-RBAC kinds)
+    /// every one of them.
+    #[test]
+    fn r7_p1_8_gc_monitor_coverage_matches_served_resources() {
+        use std::collections::BTreeSet;
+        const RBAC: &str = "rbac.authorization.k8s.io";
+
+        let served: BTreeSet<(&str, &str, bool)> = rk_apiserver::registry::ALL
+            .iter()
+            .map(|d| (d.group, d.resource, d.namespaced))
+            .collect();
+        let monitored: BTreeSet<(&str, &str, bool)> =
+            rk_controller_manager::registry::BUILTIN_RESOURCES
+                .iter()
+                .map(|&(g, _, r, _, ns)| (g, r, ns))
+                .collect();
+        let unmonitored: Vec<_> = served.difference(&monitored).collect();
+        assert!(
+            unmonitored.is_empty(),
+            "served but not GC-monitored (foreground/orphan deletes would hang): {unmonitored:?}"
+        );
+        let unserved: Vec<_> = monitored.difference(&served).collect();
+        assert!(
+            unserved.is_empty(),
+            "GC-monitored but not served: {unserved:?}"
+        );
+        assert!(served.contains(&("scheduling.k8s.io", "priorityclasses", false)));
+
+        let role = controller_manager_cluster_role();
+        for &(g, r, _) in &served {
+            for verb in ["get", "list", "watch", "patch"] {
+                assert!(role_allows(&role, g, r, verb), "{g}/{r} {verb}");
+            }
+            if g != RBAC {
+                assert!(role_allows(&role, g, r, "update"), "{g}/{r} update");
+            }
+        }
+    }
+
     /// coredns-stock R1 P1-5: the controller-manager role is exactly what the
     /// enabled controllers do — Namespace cleanup can list/watch/delete
     /// podtemplates and delete secrets; nothing gets a cluster-wide `create`
@@ -2126,8 +2183,21 @@ mod tests {
                 "missing create on {g}/{r}"
             );
         }
-        // RBAC: no write that could escalate; namespaced cleanup only.
-        for verb in ["update", "patch", "create", "escalate", "bind"] {
+        // RBAC: no write that could escalate; namespaced cleanup plus the
+        // GC-only `patch` (restricted by the pipeline to removing
+        // garbage-collection metadata).
+        for r in [
+            "roles",
+            "rolebindings",
+            "clusterroles",
+            "clusterrolebindings",
+        ] {
+            assert!(
+                role_allows(&role, "rbac.authorization.k8s.io", r, "patch"),
+                "{r} patch (GC finalizer removal)"
+            );
+        }
+        for verb in ["update", "create", "escalate", "bind"] {
             for r in [
                 "roles",
                 "rolebindings",

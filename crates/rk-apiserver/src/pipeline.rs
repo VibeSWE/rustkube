@@ -62,6 +62,10 @@ pub const REMAINING_COUNT_BUDGET: usize = 4096;
 pub(crate) const MAX_RETRIES: usize = 16;
 /// `RetryGenerateName` attempts.
 const GENERATE_NAME_ATTEMPTS: usize = 8;
+/// Attempts of a namespaced create whose namespace kept changing between
+/// the observation of its revision and the commit (see
+/// [`ApiPipeline::create`]).
+const NS_FENCE_ATTEMPTS: usize = 8;
 /// `generateName` random suffix length.
 const GENERATED_SUFFIX_LEN: usize = 5;
 /// `maxGeneratedNameLength` (63 - 5).
@@ -181,6 +185,37 @@ impl CreatePreconditions {
 
 tokio::task_local! {
     static CREATE_PRECONDITIONS: Arc<CreatePreconditions>;
+}
+
+/// The namespace a create commits into, pinned at the exact storage
+/// revision observed before admission (`Exact(mod_rev)`, or `Absent`); see
+/// [`ApiPipeline::create`].
+#[derive(Debug)]
+struct NamespaceFence {
+    /// Storage key of the namespace.
+    key: String,
+    /// Its observed state.
+    expect: ExpectRev,
+}
+
+/// Why one create attempt wrote nothing and must be retried.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateRetry {
+    /// An auto-allocated Service value lost a race: re-allocate.
+    Realloc,
+    /// The namespace moved off its [`NamespaceFence`]: re-admit.
+    NamespaceChanged,
+}
+
+/// `409` after [`NS_FENCE_ATTEMPTS`] namespace changes during one create.
+#[cold]
+#[inline(never)]
+fn namespace_kept_changing<K: ApiKind>(ns: &str) -> ApiError {
+    ApiError::conflict(
+        qr::<K>(),
+        ns,
+        "the namespace kept changing while the object was being created; retry",
+    )
 }
 
 /// Runs `fut` with `pre` fencing the create of `pre.key()` (see
@@ -379,6 +414,9 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
     pub(crate) admission_plugins: Vec<Arc<dyn crate::admission::AdmissionPlugin>>,
+    /// Usernames whose RBAC object writes are restricted to removing
+    /// garbage-collection metadata (see [`Self::with_gc_only_rbac_writer`]).
+    pub(crate) gc_only_rbac_writers: Vec<String>,
     /// Optional ServiceAccount JWT issuer/verifier (`serviceaccounts/token`
     /// and fallback for `authentication.k8s.io/v1` `TokenReview`).
     pub(crate) token_issuer: Option<Arc<rk_authn::ServiceAccountTokenAuthenticator>>,
@@ -525,6 +563,7 @@ impl<S: KvStore> ApiPipeline<S> {
             svc_alloc: tokio::sync::Mutex::new(()),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
+            gc_only_rbac_writers: Vec::new(),
             token_issuer: None,
             token_chain: RwLock::new(None),
             token_reviewer: RwLock::new(None),
@@ -574,6 +613,24 @@ impl<S: KvStore> ApiPipeline<S> {
         plugin: Arc<dyn crate::admission::AdmissionPlugin>,
     ) -> Self {
         self.admission_plugins.push(plugin);
+        self
+    }
+
+    /// Restricts every RBAC object write (`roles`, `rolebindings`,
+    /// `clusterroles`, `clusterrolebindings`) by `username` — on top of
+    /// authorization — to an update that ONLY removes garbage-collection
+    /// metadata: `metadata.finalizers` may only lose `foregroundDeletion` /
+    /// `orphan` and `metadata.ownerReferences` may only lose entries (or flip
+    /// `blockOwnerDeletion`), while `rules`, `aggregationRule`, `subjects`,
+    /// `roleRef` and every other field stay byte-for-byte unchanged. Any
+    /// create, or any update touching anything else, is `403 Forbidden`.
+    ///
+    /// Lets a garbage collector clear `foregroundDeletion` / `orphan` on
+    /// RBAC objects (granted `patch` on them) without ever being able to
+    /// grant, widen or re-target a permission.
+    #[must_use]
+    pub fn with_gc_only_rbac_writer(mut self, username: impl Into<String>) -> Self {
+        self.gc_only_rbac_writers.push(username.into());
         self
     }
 
@@ -1097,6 +1154,18 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// POST (create).
+    ///
+    /// A namespaced create (with admission configured) commits only while
+    /// its namespace is still at the exact storage revision observed BEFORE
+    /// admission ran (or still absent): the namespace revision is carried
+    /// into the create transaction as a compare-only check. If the namespace
+    /// changed in between — e.g. it started terminating, or the namespace
+    /// controller verified it empty, finalized and deleted it — the commit
+    /// fails atomically and the whole create (RBAC, admission against the
+    /// fresh namespace, validation) is re-evaluated, so `NamespaceLifecycle`
+    /// rejects it (`403` terminating / `404` gone) instead of an orphan
+    /// object surviving under the namespace name. Benign namespace updates
+    /// merely retry (a bounded number of times, then `409`).
     pub async fn create<K: ApiKind>(
         &self,
         ns: &str,
@@ -1109,6 +1178,63 @@ impl<S: KvStore> ApiPipeline<S> {
                 "resourceVersion should not be set on objects to be created",
             ));
         }
+        for _ in 1..NS_FENCE_ATTEMPTS {
+            let Some(fence) = self.namespace_fence::<K>(ns, w).await? else {
+                return Box::pin(self.create_admitted(ns, obj, w, None))
+                    .await?
+                    .ok_or_else(|| namespace_kept_changing::<K>(ns));
+            };
+            if let Some(out) =
+                Box::pin(self.create_admitted(ns, obj.clone(), w, Some(&fence))).await?
+            {
+                return Ok(out);
+            }
+        }
+        let fence = self.namespace_fence::<K>(ns, w).await?;
+        Box::pin(self.create_admitted(ns, obj, w, fence.as_ref()))
+            .await?
+            .ok_or_else(|| namespace_kept_changing::<K>(ns))
+    }
+
+    /// The namespace-revision fence of a create of `K` in `ns` (see
+    /// [`Self::create`]); `None` for cluster-scoped kinds, dry runs and
+    /// pipelines without built-in admission (nothing consults the
+    /// namespace then).
+    async fn namespace_fence<K: ApiKind>(
+        &self,
+        ns: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Option<NamespaceFence>> {
+        if !K::DEF.namespaced || ns.is_empty() || w.dry_run || self.cfg.admission.is_none() {
+            return Ok(None);
+        }
+        let found = self
+            .fetch_entry::<rk_api_core::Namespace>("", ns)
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), ns, &e))?;
+        Ok(Some(match found {
+            Some((key, entry)) => NamespaceFence {
+                key,
+                expect: ExpectRev::Exact(entry.mod_rev),
+            },
+            None => NamespaceFence {
+                key: <rk_api_core::Namespace as ApiKind>::DEF.key("", ns),
+                expect: ExpectRev::Absent,
+            },
+        }))
+    }
+
+    /// One attempt of [`Self::create`] (after the namespace and
+    /// `resourceVersion` checks): RBAC, mutating admission, then
+    /// [`Self::create_allocated`]. `Ok(None)` when the namespace moved off
+    /// `ns_fence` before the commit (nothing was written; re-admit).
+    async fn create_admitted<K: ApiKind>(
+        &self,
+        ns: &str,
+        mut obj: K,
+        w: &WriteOpts<'_>,
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<K>> {
         // The versioned -> internal conversion (Secret `stringData` folded
         // into `data`) precedes field tracking, so ownership is recorded on
         // the stored fields.
@@ -1131,20 +1257,22 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.create_allocated(&a, obj, w)).await
+        Box::pin(self.create_allocated(&a, obj, w, ns_fence)).await
     }
 
     /// CREATE after mutating admission: `BeforeCreate` identity (`uid`,
     /// generated name), Service allocation, `BeforeCreate` validation,
     /// validating admission and the `RetryGenerateName` store write (the
     /// Service and its reservations in one atomic batch; a lost
-    /// auto-allocated value re-allocates).
+    /// auto-allocated value re-allocates). `Ok(None)`: the namespace moved
+    /// off `ns_fence` (see [`Self::create`]).
     async fn create_allocated<K: ApiKind>(
         &self,
         a: &Admit<'_>,
         mut obj: K,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<K> {
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<K>> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
@@ -1152,9 +1280,13 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
-            match self.store_create(&mut obj, w.dry_run, &plan).await {
-                Ok(Some(out)) => return Ok(out),
-                Ok(None) => {
+            match self
+                .store_create(&mut obj, w.dry_run, &plan, ns_fence)
+                .await
+            {
+                Ok(Ok(out)) => return Ok(Some(out)),
+                Ok(Err(CreateRetry::NamespaceChanged)) => return Ok(None),
+                Ok(Err(CreateRetry::Realloc)) => {
                     reallocs += 1;
                     if reallocs >= ALLOC_ATTEMPTS {
                         return Err(alloc_exhausted());
@@ -1239,14 +1371,17 @@ impl<S: KvStore> ApiPipeline<S> {
         obj.prepare_for_create_identified(None);
     }
 
-    /// The create write; `Ok(None)` when an auto-allocated Service value
-    /// lost a race (re-allocate).
+    /// The create write; `Ok(Err(CreateRetry::Realloc))` when an
+    /// auto-allocated Service value lost a race (re-allocate),
+    /// `Ok(Err(CreateRetry::NamespaceChanged))` when the namespace moved
+    /// off `ns_fence` (re-admit; nothing was written).
     async fn store_create<K: ApiKind>(
         &self,
         obj: &mut K,
         dry_run: bool,
         plan: &SvcPlan,
-    ) -> ApiResult<Option<K>> {
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Result<K, CreateRetry>> {
         let ns = obj.meta().namespace.clone();
         let key = K::DEF.key(&ns, &obj.meta().name);
         let name = obj.meta().name.clone();
@@ -1262,7 +1397,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             let mut out = obj.clone();
             out.stamp_type_meta();
-            return Ok(Some(out));
+            return Ok(Ok(out));
         }
         let value = encode_stored(obj)?;
         let expect = ExpectRev::Absent;
@@ -1272,6 +1407,12 @@ impl<S: KvStore> ApiPipeline<S> {
         let fenced = fence.as_ref().is_some_and(|c| !c.is_empty());
         if let Some(checks) = fence {
             side.extend(checks);
+        }
+        if let Some(f) = ns_fence {
+            side.push(BatchOp::check(
+                Bytes::copy_from_slice(f.key.as_bytes()),
+                f.expect,
+            ));
         }
         if let Some(legacy_key) = legacy {
             // Atomically fence the legacy key as absent (deleting an absent key
@@ -1290,9 +1431,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 let mut out = obj.clone();
                 out.meta_mut().resource_version = rv_string(rev);
                 out.stamp_type_meta();
-                Ok(Some(out))
+                Ok(Ok(out))
             }
             None => {
+                if let Some(f) = ns_fence {
+                    if self
+                        .unchanged_at::<K>(&name, &f.key, f.expect)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(Err(CreateRetry::NamespaceChanged));
+                    }
+                }
                 let at = if plan.ops.is_empty() && !fenced {
                     None
                 } else {
@@ -1314,7 +1464,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 if let Some(svc) = obj.service() {
                     self.check_lost_explicit(svc, plan, at).await?;
                 }
-                Ok(None)
+                Ok(Err(CreateRetry::Realloc))
             }
         }
     }
@@ -3089,6 +3239,123 @@ mod tests {
         .unwrap();
         assert!(passing.applied());
         assert_eq!(created.metadata.name, "target");
+    }
+
+    /// Astra R6 P1-6: an admission plugin that runs LAST (after the
+    /// built-in `NamespaceLifecycle` admitted the create) mutates the
+    /// namespace directly in storage, exactly like the namespace controller
+    /// verifying it empty and deleting it between admission and commit.
+    struct NamespaceRacer {
+        store: Arc<rk_mvcc_cacher::MvccCacher>,
+        ns_key: Vec<u8>,
+        /// `Some(value)`: re-put the namespace (benign update); `None`:
+        /// delete it (finalized + gone).
+        reput: Option<Bytes>,
+        calls: core::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::admission::AdmissionPlugin for NamespaceRacer {
+        fn validate(
+            &self,
+            attrs: &rk_admission::AdmissionAttributes,
+            _obj: &rk_admission::AdmissionObject,
+            _old: Option<&rk_admission::AdmissionObject>,
+        ) -> Result<(), rk_admission::AdmissionError> {
+            if attrs.gvr.resource != "configmaps" {
+                return Ok(());
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let req = match &self.reput {
+                    Some(v) => TxnRequest::put(self.ns_key.clone(), v.clone()),
+                    None => TxnRequest::delete(self.ns_key.clone(), None),
+                };
+                self.store.txn_sync(req).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    /// A pipeline with ONLY `NamespaceLifecycle` built in, plus a
+    /// [`NamespaceRacer`], over a store holding namespace `race`.
+    async fn racing_pipeline(
+        delete_ns: bool,
+    ) -> (ApiPipeline<rk_mvcc_cacher::MvccCacher>, Arc<NamespaceRacer>) {
+        use rk_admission::{AdmissionConfig, BuiltinPlugin};
+        use rk_api_core::Namespace;
+
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()).with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::with_config(
+                AdmissionConfig::none().with_plugin(BuiltinPlugin::NamespaceLifecycle, true),
+            )),
+        });
+        let admin = Identity::new("admin").with_group("system:masters");
+        let mut ns = Namespace::default();
+        "race".clone_into(&mut ns.metadata.name);
+        Box::pin(p.create::<Namespace>("", ns, &WriteOpts::new(&admin, false)))
+            .await
+            .unwrap();
+        let ns_key = <Namespace as ApiKind>::DEF.key("", "race").into_bytes();
+        let stored = p.store.get(&ns_key, None).await.unwrap().0.unwrap();
+        let racer = Arc::new(NamespaceRacer {
+            store: Arc::clone(&p.store),
+            ns_key,
+            reput: (!delete_ns).then_some(stored.value),
+            calls: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let plugin: Arc<dyn crate::admission::AdmissionPlugin> =
+            Arc::<NamespaceRacer>::clone(&racer);
+        (p.with_admission_plugin(plugin), racer)
+    }
+
+    /// Astra R6 P1-6: the namespace revision observed before admission is
+    /// carried into the create transaction. When the namespace is finalized
+    /// and deleted after `NamespaceLifecycle` admitted a create, the commit
+    /// fails atomically, the create is re-admitted against the fresh state
+    /// and rejected (`404`), and NO orphan object exists under the deleted
+    /// namespace. A benign namespace update in the same window merely
+    /// re-admits and creates.
+    #[tokio::test]
+    async fn r7_p1_6_admitted_create_never_commits_after_namespace_finalization() {
+        let admin = Identity::new("admin").with_group("system:masters");
+        let w = WriteOpts::new(&admin, false);
+        let cm = |name: &str| {
+            let mut c = ConfigMap::default();
+            name.clone_into(&mut c.metadata.name);
+            c
+        };
+
+        // The exact race: namespace deleted between admission and commit.
+        let (p, racer) = racing_pipeline(true).await;
+        let err = Box::pin(p.create::<ConfigMap>("race", cm("orphan"), &w))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), 404, "{err:?}");
+        assert_eq!(
+            racer.calls.load(Ordering::SeqCst),
+            1,
+            "re-admission rejects"
+        );
+        let cm_key = <ConfigMap as ApiKind>::DEF.key("race", "orphan");
+        assert!(
+            p.store
+                .get(cm_key.as_bytes(), None)
+                .await
+                .unwrap()
+                .0
+                .is_none(),
+            "no orphan object may survive under a deleted namespace"
+        );
+        let (orphans, _) = p.list_entries("/registry/configmaps/", None).await.unwrap();
+        assert_eq!(orphans.len(), 0, "zero orphan objects");
+
+        // Benign: the namespace is merely updated in the window.
+        let (p, racer) = racing_pipeline(false).await;
+        let created = Box::pin(p.create::<ConfigMap>("race", cm("kept"), &w))
+            .await
+            .unwrap();
+        assert_eq!(created.metadata.name, "kept");
+        assert_eq!(racer.calls.load(Ordering::SeqCst), 2, "re-admitted once");
     }
 
     #[test]

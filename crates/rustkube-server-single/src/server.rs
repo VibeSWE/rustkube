@@ -1704,6 +1704,12 @@ fn new_pipeline(
             admission: Some(AdmissionChain::with_config(admission)),
         })
         .with_authorizer(authz)
+        // The in-process controller manager holds `patch` on RBAC objects
+        // ONLY so its garbage collector can clear `foregroundDeletion` /
+        // `orphan` finalizers (and dangling ownerReferences): any other RBAC
+        // write by it (rules, aggregationRule, subjects, roleRef, a create)
+        // is rejected.
+        .with_gc_only_rbac_writer(USER_CONTROLLER_MANAGER)
 }
 
 async fn shutdown_store(store: RaftStore) {
