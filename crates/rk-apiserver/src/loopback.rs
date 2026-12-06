@@ -41,7 +41,10 @@ use crate::watch::ThreadAlarm;
 pub struct LoopbackClient<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     format: ContentFormat,
-    bookmark_interval: Duration,
+    /// Periodic progress-bookmark interval in milliseconds (fits in the
+    /// trailing padding after `format`, keeping `LoopbackClient` at 16 B so
+    /// enclosing server/shutdown futures stay within the 4 KiB budget).
+    bookmark_interval_ms: u32,
 }
 
 impl<S: KvStore> Clone for LoopbackClient<S> {
@@ -49,7 +52,7 @@ impl<S: KvStore> Clone for LoopbackClient<S> {
         Self {
             pipeline: Arc::clone(&self.pipeline),
             format: self.format,
-            bookmark_interval: self.bookmark_interval,
+            bookmark_interval_ms: self.bookmark_interval_ms,
         }
     }
 }
@@ -69,7 +72,17 @@ impl<S: KvStore> LoopbackClient<S> {
         Self {
             pipeline,
             format: ContentFormat::Protobuf,
-            bookmark_interval: BOOKMARK_INTERVAL,
+            bookmark_interval_ms: Self::encode_bookmark_ms(BOOKMARK_INTERVAL),
+        }
+    }
+
+    fn encode_bookmark_ms(interval: Duration) -> u32 {
+        if interval.is_zero() {
+            0
+        } else {
+            u32::try_from(interval.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1)
         }
     }
 
@@ -77,7 +90,7 @@ impl<S: KvStore> LoopbackClient<S> {
     /// (defaults to [`BOOKMARK_INTERVAL`], 60 s).
     #[must_use]
     pub fn with_bookmark_interval(mut self, interval: Duration) -> Self {
-        self.bookmark_interval = interval;
+        self.bookmark_interval_ms = Self::encode_bookmark_ms(interval);
         self
     }
 
@@ -657,7 +670,7 @@ where
                     Box::new(move || pipeline.store().watch_progress_revision()),
                     Self::content_format(w.format),
                     w.timeout,
-                    self.bookmark_interval,
+                    Duration::from_millis(u64::from(self.bookmark_interval_ms)),
                 ))
             }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
