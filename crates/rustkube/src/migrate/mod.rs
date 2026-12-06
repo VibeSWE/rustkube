@@ -1,0 +1,476 @@
+//! `rustkube migrate import-snapshot`: imports a K3s / upstream cluster's state into a
+//! fresh `rustkube-server-single` data dir.
+//!
+//! Sources ([`source`]): an etcd v3 snapshot (`etcdctl snapshot save`,
+//! `k3s etcd-snapshot save`; bbolt, SHA-256 trailer verified when present —
+//! [`bolt`]), a K3s / kine SQLite `state.db` with its `-wal` sidecar ([`sqlite`]), or a
+//! JSON bundle of `kubectl get -o json` Lists ([`bundle`]). The planner ([`plan`])
+//! orders CRDs before custom resources, validates every object with the API server's
+//! own codecs and the CRDs' structural schemas, preserves `uid`s / owner references /
+//! labels / specs / statuses byte-for-byte and maps revisions deterministically; the
+//! writer ([`write`]) installs the result as the server's checkpoint.
+//!
+//! The import is **deterministic**: the same source always yields the byte-identical
+//! checkpoint (its SHA-256 is reported, also by `--dry-run`), so a re-import is
+//! idempotent and an etcd snapshot and a kine database holding the same history yield
+//! the same store.
+//!
+//! Every write is fail-safe: the checkpoint must fit the server's own
+//! `max_checkpoint_bytes`, a non-forced import never replaces a `store/` (even one
+//! that appears concurrently), a forced one never deletes the previous store, and a
+//! fresh data dir (with every directory created on the way to it) is `fsync`ed before
+//! success is reported (see [`write`]).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::json::{self, Obj};
+use crate::snapshot::{Parsed, Spec, parse};
+use crate::{help, usage_or_json, wants_json};
+
+pub mod bolt;
+pub mod bundle;
+pub mod hpa;
+pub mod plan;
+pub mod source;
+pub mod sqlite;
+pub mod write;
+
+/// `rustkube migrate --help`.
+pub const USAGE: &str = "\
+usage: rustkube migrate import-snapshot <SOURCE> --data-dir DIR [flags]
+
+  Imports a cluster snapshot into a fresh rustkube-server-single data dir
+  (<DIR>/store), then start the server with `--data-dir DIR`.
+
+  SOURCE is one of (detected from its contents, or --format):
+    etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
+             an appended SHA-256 trailer is verified
+    sqlite   K3s / kine state.db (its state.db-wal sidecar is applied)
+    bundle   JSON: objects, arrays or Lists (kubectl get <types> -A -o json)
+
+  CustomResourceDefinitions are imported before custom resources; every object is
+  validated (built-ins with the API server's storage codecs, custom resources against
+  their CRD's structural schema). uids, labels, specs and statuses are preserved;
+  revisions keep their order (resourceVersion = 1000000000000 + source revision).
+  Events, lease-bound keys, allocator state, the server-owned default/kubernetes
+  objects and built-in resources this build does not serve are skipped (listed).
+
+      --data-dir DIR            target data dir: absent or empty unless --force
+      --format F                auto (default) | etcd | sqlite | bundle
+      --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
+                                write nothing
+      --force                   replace the store of a non-empty DIR (the previous one
+                                is kept as DIR/store.pre-import-*; PKI is kept); refused
+                                while a server runs on DIR
+      --skip-rejects            import even when some keys are rejected (default: refuse)
+      --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
+  -o, --output text|json        output format (default text)
+
+exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt source, 4 refused, 5 unsupported,
+            6 rejected keys (see the report)
+";
+
+const IMPORT: Spec = &[
+    ("--data-dir", &[], true),
+    ("--format", &[], true),
+    ("--dry-run", &[], false),
+    ("--force", &[], false),
+    ("--skip-rejects", &[], false),
+    ("--unsafe-allow-volatile", &[], false),
+];
+
+/// Failure category (stable exit codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// I/O or store failure (`1`).
+    Io,
+    /// The source is damaged (`3`).
+    Corrupt,
+    /// Refused for safety (`4`).
+    Refused,
+    /// Unsupported source (`5`).
+    Unsupported,
+    /// Keys were rejected (`6`).
+    Rejected,
+}
+
+impl ErrorKind {
+    /// Process exit code.
+    #[must_use]
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Io => 1,
+            Self::Corrupt => 3,
+            Self::Refused => 4,
+            Self::Unsupported => 5,
+            Self::Rejected => 6,
+        }
+    }
+
+    /// Stable JSON name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::Corrupt => "corrupt",
+            Self::Refused => "refused",
+            Self::Unsupported => "unsupported",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// An import failure (boxed: one pointer on the `Result` path).
+#[derive(Debug)]
+pub struct Error(Box<ErrorInner>);
+
+#[derive(Debug)]
+struct ErrorInner {
+    kind: ErrorKind,
+    msg: String,
+}
+
+const _: () = assert!(core::mem::size_of::<Error>() <= 24);
+
+impl Error {
+    /// A new error.
+    #[cold]
+    #[inline(never)]
+    pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Self {
+        Self(Box::new(ErrorInner {
+            kind,
+            msg: msg.into(),
+        }))
+    }
+
+    /// Its category.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.0.kind
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0.msg)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Everything one run produced.
+#[derive(Debug)]
+pub struct Outcome {
+    /// The source's reader.
+    pub format: source::Format,
+    /// Reader notes.
+    pub notes: Vec<String>,
+    /// The planned keyspace.
+    pub plan: plan::Plan,
+    /// The encoded checkpoint.
+    pub encoded: write::Encoded,
+    /// `None` for a dry run.
+    pub written: Option<write::Written>,
+}
+
+/// Import options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Forced source format.
+    pub format: Option<source::Format>,
+    /// Validate and report only.
+    pub dry_run: bool,
+    /// Replace a non-empty data dir's store.
+    pub force: bool,
+    /// Import despite rejects.
+    pub skip_rejects: bool,
+    /// Permit a tmpfs data dir.
+    pub allow_volatile: bool,
+}
+
+/// Reads, plans and (unless `dry_run`) installs `source_path` into `data_dir`.
+///
+/// Rejected keys fail the import ([`ErrorKind::Rejected`]) unless `skip_rejects`;
+/// the returned outcome still carries the full report.
+pub fn import(
+    source_path: &Path,
+    data_dir: &Path,
+    opts: Options,
+) -> Result<Outcome, (Error, Option<Box<Outcome>>)> {
+    let src = source::read(source_path, opts.format).map_err(|e| (e, None))?;
+    let plan = plan::plan(&src);
+    let encoded = write::encode(&plan).map_err(|e| (e, None))?;
+    let mut outcome = Outcome {
+        format: src.format,
+        notes: src.notes,
+        plan,
+        encoded,
+        written: None,
+    };
+    if !outcome.plan.report.rejects.is_empty() && !opts.skip_rejects {
+        let n = outcome.plan.report.rejects.len();
+        let e = Error::new(
+            ErrorKind::Rejected,
+            format!(
+                "{n} key(s) rejected; nothing was written (fix the source or pass --skip-rejects)"
+            ),
+        );
+        return Err((e, Some(Box::new(outcome))));
+    }
+    if !opts.dry_run {
+        match write::install(data_dir, &outcome.encoded, opts.force, opts.allow_volatile) {
+            Ok(w) => outcome.written = Some(w),
+            Err(e) => return Err((e, Some(Box::new(outcome)))),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Runs `migrate <args>`.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let as_json = wants_json(args);
+    let Some((cmd, rest)) = args.split_first() else {
+        return usage_or_json(
+            out,
+            err,
+            as_json,
+            "migrate",
+            "missing migrate command",
+            USAGE,
+        );
+    };
+    if cmd == "-h" || cmd == "--help" || rest.iter().any(|a| a == "-h" || a == "--help") {
+        return help(out, USAGE);
+    }
+    if cmd != "import-snapshot" {
+        let msg = format!("unknown migrate command `{cmd}` (expected `import-snapshot`)");
+        return usage_or_json(out, err, as_json, "migrate", &msg, USAGE);
+    }
+    let parsed = parse(rest, IMPORT).and_then(|p| options(&p).map(|o| (p, o)));
+    let (p, opts, data_dir) = match parsed {
+        Ok((p, (o, d))) => (p, o, d),
+        Err(msg) => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                cmd,
+                &format!("migrate import-snapshot: {msg}"),
+                USAGE,
+            );
+        }
+    };
+    let file = p.file.clone().unwrap_or_default();
+    let code = match import(&file, &data_dir, opts) {
+        Ok(o) => print_outcome(out, &file, &data_dir, &o, None, p.json).map(|()| 0),
+        Err((e, Some(o))) => print_outcome(out, &file, &data_dir, &o, Some(&e), p.json)
+            .and_then(|()| print_error(out, err, &e, p.json, true))
+            .map(|()| e.kind().exit_code()),
+        Err((e, None)) => print_error(out, err, &e, p.json, false).map(|()| e.kind().exit_code()),
+    };
+    code.unwrap_or(1)
+}
+
+fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
+    let data_dir = p
+        .get("--data-dir")
+        .map(PathBuf::from)
+        .ok_or("missing --data-dir DIR")?;
+    if data_dir.as_os_str().is_empty() {
+        return Err("--data-dir must not be empty".to_owned());
+    }
+    let opts = Options {
+        format: p
+            .get("--format")
+            .map(source::Format::parse)
+            .transpose()?
+            .flatten(),
+        dry_run: p.has("--dry-run"),
+        force: p.has("--force"),
+        skip_rejects: p.has("--skip-rejects"),
+        allow_volatile: p.has("--unsafe-allow-volatile"),
+    };
+    Ok((opts, data_dir))
+}
+
+fn items_json(items: &[plan::Item]) -> String {
+    json::array(items.iter().map(|i| {
+        Obj::new()
+            .str("key", &i.key)
+            .str("reason", &i.reason)
+            .finish()
+    }))
+}
+
+fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error>) -> String {
+    let r = &o.plan.report;
+    let mut res = Obj::new();
+    for (k, v) in &r.resources {
+        res = res.num(k, *v);
+    }
+    let written = o.written.as_ref();
+    let replaced = written.and_then(|w| w.replaced.as_ref()).map_or_else(
+        || "null".to_owned(),
+        |p| json::string(&p.display().to_string()),
+    );
+    Obj::new()
+        .bool("ok", failed.is_none())
+        .str("command", "import-snapshot")
+        .bool("dry_run", written.is_none())
+        .str("source", &file.display().to_string())
+        .str("format", o.format.name())
+        .str("data_dir", &data_dir.display().to_string())
+        .num("source_keys", r.source_keys)
+        .num("source_head_rev", o.plan.source_head_rev)
+        .num("revision_offset", r.revision_offset)
+        .num("head_rev", o.plan.head_rev)
+        .num("compacted_rev", o.plan.compacted_rev)
+        .num(
+            "store_keys",
+            u64::try_from(o.plan.entries.len()).unwrap_or(u64::MAX),
+        )
+        .num("builtin_objects", r.builtin_objects)
+        .num("custom_resources", r.custom_resources)
+        .num("crds", u64::try_from(r.crds.len()).unwrap_or(u64::MAX))
+        .num("reservations", r.reservations)
+        .num("passthrough", r.passthrough)
+        .num("transcoded", r.transcoded)
+        .num(
+            "skipped",
+            u64::try_from(r.skipped.len()).unwrap_or(u64::MAX),
+        )
+        .num(
+            "rejected",
+            u64::try_from(r.rejects.len()).unwrap_or(u64::MAX),
+        )
+        .str(
+            "checkpoint_sha256",
+            &rk_raft_store_snapshot::hex(&o.encoded.sha256),
+        )
+        .num(
+            "checkpoint_bytes",
+            u64::try_from(o.encoded.bytes.len()).unwrap_or(u64::MAX),
+        )
+        .str("bootstrap_marker", &r.bootstrap_marker)
+        .raw(
+            "preserved_markers",
+            &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
+        )
+        .raw("replaced_store", &replaced)
+        .bool(
+            "previous_identical",
+            written.is_some_and(|w| w.previous_identical),
+        )
+        .raw("resources", &res.finish())
+        .raw(
+            "crd_names",
+            &json::array(r.crds.iter().map(|c| json::string(c))),
+        )
+        .raw(
+            "notes",
+            &json::array(o.notes.iter().map(|c| json::string(c))),
+        )
+        .raw("skipped_keys", &items_json(&r.skipped))
+        .raw("rejects", &items_json(&r.rejects))
+        .finish()
+}
+
+fn print_outcome(
+    out: &mut dyn Write,
+    file: &Path,
+    data_dir: &Path,
+    o: &Outcome,
+    failed: Option<&Error>,
+    as_json: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        // A failed run with a report prints the report (with `ok: false`) only; the
+        // error object is merged in by `print_error`'s JSON branch being skipped.
+        let mut s = outcome_json(file, data_dir, o, failed);
+        if let Some(e) = failed {
+            s.pop();
+            s.push_str(",\"error\":");
+            s.push_str(&error_obj(e));
+            s.push('}');
+        }
+        return writeln!(out, "{s}");
+    }
+    let r = &o.plan.report;
+    let mode = if o.written.is_some() {
+        "imported"
+    } else {
+        "dry run (nothing written)"
+    };
+    writeln!(
+        out,
+        "{mode}: {} ({}) -> {}",
+        file.display(),
+        o.format.name(),
+        data_dir.display()
+    )?;
+    for n in &o.notes {
+        writeln!(out, "  note: {n}")?;
+    }
+    writeln!(
+        out,
+        "  {} source keys: {} CRDs, {} built-in objects, {} custom resources, {} reservations; {} skipped, {} rejected",
+        r.source_keys,
+        r.crds.len(),
+        r.builtin_objects,
+        r.custom_resources,
+        r.reservations,
+        r.skipped.len(),
+        r.rejects.len()
+    )?;
+    writeln!(
+        out,
+        "  revisions: source head {} -> store head {} (offset {}), compaction floor {}",
+        o.plan.source_head_rev, o.plan.head_rev, r.revision_offset, o.plan.compacted_rev
+    )?;
+    writeln!(
+        out,
+        "  checkpoint sha256 {} ({} bytes)",
+        rk_raft_store_snapshot::hex(&o.encoded.sha256),
+        o.encoded.bytes.len()
+    )?;
+    if let Some(p) = o.written.as_ref().and_then(|w| w.replaced.as_ref()) {
+        writeln!(out, "  previous store kept as {}", p.display())?;
+    }
+    for i in &r.skipped {
+        writeln!(out, "  skipped {}: {}", i.key, i.reason)?;
+    }
+    for i in &r.rejects {
+        writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
+    }
+    Ok(())
+}
+
+fn error_obj(e: &Error) -> String {
+    Obj::new()
+        .str("kind", e.kind().name())
+        .num("exit_code", u64::from(e.kind().exit_code()))
+        .str("message", &e.to_string())
+        .finish()
+}
+
+fn print_error(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    e: &Error,
+    as_json: bool,
+    reported: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        if reported {
+            return Ok(());
+        }
+        let o = Obj::new()
+            .bool("ok", false)
+            .str("command", "import-snapshot")
+            .raw("error", &error_obj(e))
+            .finish();
+        return writeln!(out, "{o}");
+    }
+    writeln!(err, "rustkube migrate import-snapshot: {e}")
+}
