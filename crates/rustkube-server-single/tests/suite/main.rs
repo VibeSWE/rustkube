@@ -483,19 +483,37 @@ async fn boot_to_ready_under_two_seconds() {
         "boot-to-Ready + Lease took {total_boot:?} (must be < 2.0s)"
     );
 
-    // Verify HTTPS /healthz, /livez, /readyz, /metrics with admin mTLS cert AND anonymous 401.
+    // Verify HTTPS /healthz, /livez, /readyz, /version, /metrics with admin mTLS cert,
+    // anonymous probes 200, anonymous API 403, and invalid bearer token 401.
     let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
     let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
 
     let (anon_code, _) =
         raw_https_get(handle.local_addr(), "/api/v1/nodes", &kc.ca_cert_pem, None).await;
     assert_eq!(
-        anon_code, 401,
-        "anonymous HTTPS requests must be denied with 401"
+        anon_code, 403,
+        "anonymous HTTPS API requests must be authenticated as system:anonymous and denied by RBAC with 403"
+    );
+    let (bad_tok_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/nodes",
+        &kc.ca_cert_pem,
+        None,
+        &[("authorization", "Bearer invalid.token.here")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bad_tok_code, 401,
+        "invalid bearer token must fail closed with 401"
     );
 
     let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
     for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 200, "anonymous {ep} should return 200");
+        assert_eq!(body, "ok", "anonymous {ep} body");
         let (code, body) = raw_https_get(handle.local_addr(), ep, &kc.ca_cert_pem, creds).await;
         assert_eq!(code, 200, "{ep} should return 200");
         assert_eq!(body, "ok", "{ep} body");
@@ -2007,8 +2025,20 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         .unwrap();
     let alice_creds = Some((alice.cert_pem.as_str(), alice.key_pem.as_str()));
 
-    let (code_401, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
+    let (code_401, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/nodes",
+        &ca_pem,
+        None,
+        &[("authorization", "Bearer invalid.token.here")],
+    )
+    .await
+    .unwrap();
     assert_eq!(code_401, 401);
+
+    let (anon_403, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
+    assert_eq!(anon_403, 403);
 
     let (code_405, _) = raw_https_request(
         handle.local_addr(),
@@ -2053,7 +2083,14 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
             && r.path == "/api/v1/nodes"
             && r.decision == AuditDecision::NotEvaluated
             && r.status_code == 401),
-        "anonymous 401 must be audited"
+        "invalid-credential 401 must be audited"
+    );
+    assert!(
+        records.iter().any(|r| r.username == "system:anonymous"
+            && r.path == "/api/v1/nodes"
+            && r.decision == AuditDecision::Deny
+            && r.status_code == 403),
+        "anonymous RBAC-denied 403 must be audited"
     );
     assert!(
         records.iter().any(|r| r.path == "/metrics"
@@ -7422,4 +7459,288 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     let err = get(remote).await.expect_err("stale slice must be deleted");
     assert!(err.is_not_found(), "{err}");
     h.shutdown().await.unwrap();
+}
+
+/// [N1] Upstream anonymous authentication parity:
+/// - Default (`anonymous_auth: true`): credential-less `/healthz`, `/livez`,
+///   `/readyz`, `/version`, `/version/` return `200`; RBAC-protected API paths
+///   (`/api`, `/apis`, `/api/v1/secrets`, `/api/v1/nodes`), `/metrics`,
+///   sub-probes (`/livez/ping`), and impersonation return `403 Forbidden` as
+///   `system:anonymous`; presented invalid credentials (bad/malformed/duplicate
+///   `Authorization` header) still fail closed with `401 Unauthorized`.
+/// - Durable restart preserves admin deletion of
+///   `ClusterRoleBinding/system:public-info-viewer` (never resurrected).
+/// - `anonymous_auth: false` (`--anonymous-auth=false`) rejects all
+///   credential-less requests with `401 Unauthorized`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_anonymous_auth_probes_rbac_and_flag() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "n1-anon-node");
+    assert!(cfg.anonymous_auth, "anonymous_auth must default to true");
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // 1. Unauthenticated probes and /version succeed via system:public-info-viewer.
+    for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(code, 200, "anonymous GET {ep} must return 200, body={body}");
+        assert_eq!(body, "ok", "anonymous GET {ep} body");
+    }
+    for ep in ["/version", "/version/"] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(code, 200, "anonymous GET {ep} must return 200, body={body}");
+        assert!(body.contains("\"gitVersion\""), "{ep}: {body}");
+    }
+
+    // 2. Unauthenticated RBAC-protected paths and sensitive resources return 403 Forbidden.
+    for ep in [
+        "/api",
+        "/apis",
+        "/api/v1/secrets",
+        "/api/v1/nodes",
+        "/api/v1/namespaces/default/pods",
+        "/metrics",
+        "/livez/ping",
+        "/readyz/ping",
+        "/healthz/ping",
+    ] {
+        let (code, body) = raw_https_get(handle.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(
+            code, 403,
+            "anonymous GET {ep} must be denied with 403 Forbidden, body={body}"
+        );
+        assert!(
+            body.contains("system:anonymous"),
+            "403 body for {ep} must attribute denial to system:anonymous: {body}"
+        );
+    }
+    let (post_code, _) =
+        raw_https_request(handle.local_addr(), "POST", "/version", &ca_pem, None, &[])
+            .await
+            .unwrap();
+    assert_eq!(post_code, 403, "anonymous POST /version must be 403");
+
+    let (imp_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/version",
+        &ca_pem,
+        None,
+        &[("impersonate-user", "kubernetes-admin")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(imp_code, 403, "anonymous impersonation must be 403");
+
+    // 3. Invalid / malformed / duplicate bearer credentials MUST return 401 (never anonymous).
+    for ep in ["/version", "/livez", "/api/v1/secrets"] {
+        for (label, hdrs) in [
+            (
+                "bad bearer",
+                &[("authorization", "Bearer invalid.token.here")][..],
+            ),
+            ("basic auth", &[("authorization", "Basic dXNlcjpwYXNz")][..]),
+            ("empty bearer", &[("authorization", "Bearer ")][..]),
+            (
+                "duplicate authorization",
+                &[
+                    ("authorization", "Bearer first.bad.token"),
+                    ("authorization", "Bearer second.bad.token"),
+                ][..],
+            ),
+        ] {
+            let (code, body) =
+                raw_https_request(handle.local_addr(), "GET", ep, &ca_pem, None, hdrs)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                code, 401,
+                "{label} on {ep} must fail closed with 401 (never fall back to anonymous), body={body}"
+            );
+        }
+    }
+
+    // 4. Valid admin mTLS cert still authenticates normally (even with an extraneous bad header).
+    let (admin_code, _) = raw_https_request(
+        handle.local_addr(),
+        "GET",
+        "/api/v1/secrets",
+        &ca_pem,
+        admin_creds,
+        &[("authorization", "Bearer ignored.when.mtls.valid")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(admin_code, 200);
+
+    // 5. Admin deletes ClusterRoleBinding/system:public-info-viewer; restart preserves deletion.
+    let lb = handle.loopback();
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    lb.delete_typed::<CrbObj>(
+        &admin_ctx,
+        NamespaceScope::Cluster,
+        "system:public-info-viewer",
+        &DeleteOptions::default(),
+    )
+    .await
+    .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), "n1-anon-node"))
+        .await
+        .unwrap();
+    for ep in ["/version", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(handle2.local_addr(), ep, &ca_pem, None).await;
+        assert_eq!(
+            code, 403,
+            "deleted system:public-info-viewer must stay deleted across restart ({ep}: {body})"
+        );
+    }
+    handle2.shutdown().await.unwrap();
+
+    // 6. `--anonymous-auth=false` rejects all credential-less requests with 401.
+    let dir_off = TempDir::new().unwrap();
+    let mut cfg_off = ServerConfig::for_tests(dir_off.path());
+    cfg_off.storage = StorageMode::Ephemeral;
+    cfg_off.anonymous_auth = false;
+    let handle_off = SingleNodeServer::start(cfg_off).await.unwrap();
+    let ca_off = handle_off.pki().ca_cert_pem().to_owned();
+    let kc_off = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle_off.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let admin_off = Some((
+        kc_off.client_cert_pem.as_str(),
+        kc_off.client_key_pem.as_str(),
+    ));
+    for ep in [
+        "/healthz",
+        "/livez",
+        "/readyz",
+        "/version",
+        "/api/v1/secrets",
+    ] {
+        let (code, body) = raw_https_get(handle_off.local_addr(), ep, &ca_off, None).await;
+        assert_eq!(
+            code, 401,
+            "anonymous_auth=false must return 401 for {ep}, body={body}"
+        );
+    }
+    let (admin_ok, _) =
+        raw_https_get(handle_off.local_addr(), "/version", &ca_off, admin_off).await;
+    assert_eq!(admin_ok, 200);
+    handle_off.shutdown().await.unwrap();
+}
+
+/// [N1] Shipped-binary end-to-end proof against `rustkube-server-single`:
+/// unauthenticated `/livez`, `/readyz`, `/healthz`, `/version` -> `200`,
+/// unauthenticated `/api/v1/secrets` & `/api` -> `403`, and invalid bearer
+/// token -> `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_shipped_binary_anonymous_auth_end_to_end() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--no-controllers",
+            "--no-proxy",
+            "--bind-addr=127.0.0.1:0",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let guard = ChildGuard(child);
+
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            if line.contains("ready in") {
+                return Some(line);
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .expect("rustkube-server-single exited before printing ready line");
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or_else(|| panic!("unexpected api url {api_url:?}"))
+        .parse()
+        .unwrap();
+
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    for ep in ["/healthz", "/livez", "/readyz"] {
+        let (code, body) = raw_https_get(addr, ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 200, "shipped binary anonymous {ep}: {body}");
+        assert_eq!(body, "ok", "shipped binary anonymous {ep} body");
+    }
+    let (ver_code, ver_body) = raw_https_get(addr, "/version", &kc.ca_cert_pem, None).await;
+    assert_eq!(
+        ver_code, 200,
+        "shipped binary anonymous /version: {ver_body}"
+    );
+    assert!(ver_body.contains("\"gitVersion\""), "{ver_body}");
+
+    for ep in ["/api/v1/secrets", "/api"] {
+        let (code, body) = raw_https_get(addr, ep, &kc.ca_cert_pem, None).await;
+        assert_eq!(code, 403, "shipped binary anonymous {ep}: {body}");
+        assert!(body.contains("system:anonymous"), "{ep}: {body}");
+    }
+
+    for ep in ["/version", "/api/v1/secrets"] {
+        let (code, body) = raw_https_request(
+            addr,
+            "GET",
+            ep,
+            &kc.ca_cert_pem,
+            None,
+            &[("authorization", "Bearer invalid.token.here")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 401, "shipped binary invalid bearer {ep}: {body}");
+    }
+
+    let (admin_code, _) =
+        raw_https_get(addr, "/api/v1/secrets", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(admin_code, 200, "shipped binary admin /api/v1/secrets");
+
+    drop(guard);
 }

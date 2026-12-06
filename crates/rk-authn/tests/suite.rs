@@ -768,6 +768,142 @@ fn authenticator_chain_default_deny_anonymous_and_methods() {
 }
 
 #[test]
+fn anonymous_auth_never_downgrades_invalid_credentials() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("CA");
+    let untrusted_ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("CA2");
+    let x509 = Arc::new(X509Authenticator::new(
+        CaBundle::from_single_der(ca.cert_der()).expect("bundle"),
+    ));
+    let sa_ring = Arc::new(SigningKeyRing::new(SigningKey::generate().expect("sa key")));
+    let sa_authn =
+        Arc::new(ServiceAccountTokenAuthenticator::new(ISSUER, sa_ring).expect("SA authn"));
+    let bs_token = BootstrapToken::new("abc123", "0123456789abcdef").expect("bootstrap token");
+    let bootstrap = Arc::new(BootstrapTokenAuthenticator::new(vec![bs_token]));
+
+    let anon_chain = AuthenticatorChain::new()
+        .with_x509(Arc::clone(&x509))
+        .with_service_account(Arc::clone(&sa_authn))
+        .with_bootstrap(bootstrap)
+        .with_allow_anonymous(true);
+
+    // 1. Credential-less request authenticates as system:anonymous in system:unauthenticated.
+    let anon = anon_chain
+        .authenticate(&AuthRequest::default(), &AllowAllBoundObjects, &clock)
+        .expect("anonymous must succeed when enabled");
+    assert_eq!(anon.method, AuthMethod::Anonymous);
+    assert_eq!(anon.identity.username, "system:anonymous");
+    assert_eq!(anon.identity.groups, vec!["system:unauthenticated"]);
+
+    // 2. Valid credentials authenticate normally without falling back to anonymous.
+    let valid_cert = ca
+        .sign_leaf(
+            &LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+            &clock,
+        )
+        .expect("valid cert");
+    let valid_cert_chain = [valid_cert.cert_der.as_slice()];
+    let x509_out = anon_chain
+        .authenticate(
+            &AuthRequest {
+                client_cert_chain: &valid_cert_chain,
+                ..AuthRequest::default()
+            },
+            &AllowAllBoundObjects,
+            &clock,
+        )
+        .expect("valid cert");
+    assert_eq!(x509_out.method, AuthMethod::X509);
+    assert_eq!(x509_out.identity.username, "alice");
+
+    let valid_jwt = sa_authn
+        .issue_token(&IssueTokenParams::new("default", "app", "sa-uid-1"), &clock)
+        .expect("issue jwt");
+    let valid_jwt_hdr = format!("Bearer {}", valid_jwt.token);
+    let jwt_out = anon_chain
+        .authenticate(
+            &AuthRequest {
+                authorization_header: Some(&valid_jwt_hdr),
+                ..AuthRequest::default()
+            },
+            &AllowAllBoundObjects,
+            &clock,
+        )
+        .expect("valid jwt");
+    assert_eq!(jwt_out.method, AuthMethod::ServiceAccountJwt);
+    assert_eq!(
+        jwt_out.identity.username,
+        "system:serviceaccount:default:app"
+    );
+
+    // 3. Invalid/malformed/expired/revoked bearer credentials MUST return 401 (never anonymous).
+    let assert_401 = |label: &str,
+                      req: &AuthRequest<'_>,
+                      lookup: &dyn rk_authn::BoundObjectLookup,
+                      clk: &FixedClock| {
+        let err = anon_chain
+            .authenticate(req, lookup, clk)
+            .expect_err(&format!("{label} must fail with 401, not anonymous"));
+        assert_eq!(err.http_status(), 401, "{label}");
+    };
+    let expired_clock = FixedClock::new(BASE_TIME + 86_400);
+    for (label, hdr, clk) in [
+        ("garbage jwt", "Bearer invalid.token.here", &clock),
+        ("wrong bootstrap", "Bearer abc123.0123456789abcde0", &clock),
+        ("basic auth", "Basic dXNlcjpwYXNz", &clock),
+        ("empty bearer", "Bearer ", &clock),
+        ("empty header", "", &clock),
+        ("expired jwt", valid_jwt_hdr.as_str(), &expired_clock),
+    ] {
+        let req = AuthRequest {
+            authorization_header: Some(hdr),
+            ..AuthRequest::default()
+        };
+        assert_401(label, &req, &AllowAllBoundObjects, clk);
+    }
+    let empty_store = InMemoryBoundObjectStore::new();
+    let jwt_req = AuthRequest {
+        authorization_header: Some(&valid_jwt_hdr),
+        ..AuthRequest::default()
+    };
+    assert_401("revoked SA token", &jwt_req, &empty_store, &clock);
+
+    // 4. Untrusted or malformed client certificate MUST return 401 (never anonymous).
+    let untrusted_cert = untrusted_ca
+        .sign_leaf(&LeafCertSpec::client("mallory", vec![]), &clock)
+        .expect("untrusted cert");
+    let untrusted_chain = [untrusted_cert.cert_der.as_slice()];
+    let untrusted_req = AuthRequest {
+        client_cert_chain: &untrusted_chain,
+        ..AuthRequest::default()
+    };
+    assert_401(
+        "untrusted cert",
+        &untrusted_req,
+        &AllowAllBoundObjects,
+        &clock,
+    );
+    let malformed_chain: [&[u8]; 1] = [b"not-a-valid-der-cert"];
+    let malformed_req = AuthRequest {
+        client_cert_chain: &malformed_chain,
+        ..AuthRequest::default()
+    };
+    assert_401(
+        "malformed cert",
+        &malformed_req,
+        &AllowAllBoundObjects,
+        &clock,
+    );
+
+    // 5. Disabling anonymous auth rejects credential-less requests with 401.
+    let closed_chain = anon_chain.with_allow_anonymous(false);
+    let err = closed_chain
+        .authenticate(&AuthRequest::default(), &AllowAllBoundObjects, &clock)
+        .expect_err("credential-less request must fail when anonymous auth is disabled");
+    assert_eq!(err.http_status(), 401);
+}
+
+#[test]
 fn bootstrap_token_constant_time_and_expiry() {
     let clock = FixedClock::new(BASE_TIME);
     let bs_token = BootstrapToken::new("abc123", "0123456789abcdef")

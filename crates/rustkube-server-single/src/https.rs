@@ -2,7 +2,8 @@
 //! (`--bind-addr`) and optional dedicated metrics listener (`--metrics-bind-addr`).
 //!
 //! Both listeners enforce the exact same [`Authenticator`] (X.509 mTLS, SA JWT,
-//! and bootstrap tokens; anonymous denied), impersonation checks,
+//! bootstrap tokens, and optional `system:anonymous` fallback controlled by
+//! `--anonymous-auth`), impersonation checks,
 //! [`Authorizer`] (RBAC + node-scoped graph), `/readyz` `503` readiness gating,
 //! RBAC-authoritative gating, and complete single-event request-outcome auditing.
 
@@ -596,11 +597,21 @@ where
         };
     }
 
-    let authorization = req
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let mut auth_headers = req.headers().get_all(http::header::AUTHORIZATION).iter();
+    let authorization = match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(v), None) => match v.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            // Present non-ASCII/non-UTF-8 Authorization header MUST NOT be
+            // dropped to `None` (which would downgrade to anonymous); pass a
+            // sentinel rejected by `parse_bearer_header` so valid mTLS still
+            // wins first and otherwise the request fails closed with 401.
+            Err(_) => Some("\0".to_owned()),
+        },
+        // Multiple Authorization headers are ambiguous: fail closed with 401
+        // unless a valid client certificate already authenticates the caller.
+        (Some(_), Some(_)) => Some("\0".to_owned()),
+    };
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
     let mut imp_err: Option<ApiError> = None;

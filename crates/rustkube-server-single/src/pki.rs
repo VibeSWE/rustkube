@@ -469,8 +469,12 @@ impl ClusterPki {
     }
 
     /// Builds the full [`AuthenticatorChain`]:
-    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token, with
-    /// **anonymous authentication disabled** (401 Unauthorized).
+    /// X.509 mTLS -> bound ServiceAccount JWT -> bootstrap token ->
+    /// `system:anonymous` (`system:unauthenticated`, matching upstream
+    /// `kube-apiserver`'s `--anonymous-auth=true` default). Invalid presented
+    /// credentials still fail closed with `401 Unauthorized`; call
+    /// [`AuthenticatorChain::with_allow_anonymous`] with `false` to disable
+    /// anonymous fallback.
     ///
     /// # Errors
     /// [`ServerError`] if authenticator initialization fails.
@@ -512,7 +516,7 @@ impl ClusterPki {
             .with_x509(x509)
             .with_service_account(sa_auth)
             .with_bootstrap(bootstrap)
-            .with_allow_anonymous(false))
+            .with_allow_anonymous(true))
     }
 
     /// An independent handle on the cluster CA (for the in-process kubelet

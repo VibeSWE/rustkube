@@ -1202,4 +1202,56 @@ mod tests {
                 .any(|b| b.metadata.name == "system:cluster-trust-bundle-discovery")
         );
     }
+
+    #[test]
+    fn unauthenticated_bootstrap_bindings_match_upstream() {
+        let bindings = cluster_role_bindings();
+        let unauth_bound: Vec<&str> = bindings
+            .iter()
+            .filter(|b| {
+                b.subjects
+                    .iter()
+                    .any(|s| s.name == "system:unauthenticated" || s.name == "system:anonymous")
+            })
+            .map(|b| b.metadata.name.as_str())
+            .collect();
+        assert_eq!(
+            unauth_bound,
+            vec!["system:public-info-viewer"],
+            "only system:public-info-viewer may bind system:unauthenticated"
+        );
+        let pub_binding = bindings
+            .iter()
+            .find(|b| b.metadata.name == "system:public-info-viewer")
+            .unwrap();
+        assert_eq!(
+            pub_binding.subjects,
+            vec![
+                group("system:authenticated"),
+                group("system:unauthenticated"),
+            ]
+        );
+        for auth_only in ["system:discovery", "system:basic-user"] {
+            let b = bindings
+                .iter()
+                .find(|b| b.metadata.name == auth_only)
+                .unwrap();
+            assert_eq!(
+                b.subjects,
+                vec![group("system:authenticated")],
+                "{auth_only}"
+            );
+        }
+        let pub_rules = cluster_role_rules("system:public-info-viewer");
+        let [pub_rule] = pub_rules.as_slice() else {
+            panic!("expected 1 rule on system:public-info-viewer, got {pub_rules:?}");
+        };
+        assert_eq!(pub_rule.verbs.as_deref(), Some(&sv(&["get"])[..]));
+        assert!(pub_rule.resources.is_empty());
+        assert!(pub_rule.api_groups.is_empty());
+        assert_eq!(
+            pub_rule.non_resource_urls,
+            sv(&["/healthz", "/livez", "/readyz", "/version", "/version/"])
+        );
+    }
 }
