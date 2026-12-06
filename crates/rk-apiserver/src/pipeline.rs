@@ -1922,7 +1922,7 @@ impl<S: KvStore> ApiPipeline<S> {
         // continuations (`continueRV > 0`). Negative-RV (`rv < 0`) inconsistent
         // continuations and fresh lists never require a lease
         // (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
-        let require_lease = at.is_some() && is_continuation;
+        let mut require_lease = at.is_some() && is_continuation;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
@@ -1942,7 +1942,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 let continue_rel = is_continuation.then_some(start_rel.as_deref()).flatten();
                 let opts = list_opts(legacy_start.as_deref(), limit, at, require_lease);
                 let probe = self
-                    .list_page_with_lease_fallback(legacy_prefix.as_bytes(), opts)
+                    .list_page_with_lease_fallback(
+                        legacy_prefix.as_bytes(),
+                        opts,
+                        &mut require_lease,
+                    )
                     .await
                     .map_err(|e| list_store_error::<K>(&e, continue_rel))?;
                 if !probe.entries.is_empty() {
@@ -1970,15 +1974,14 @@ impl<S: KvStore> ApiPipeline<S> {
             let mut pinned = snapshot;
             let mut cont: Option<String> = None;
             let mut remaining: Option<u64> = None;
+            // Start at the caller's requested `limit` (`0` = unbounded) and double
+            // on selector-miss refills up to `LIST_REFILL_MAX_LIMIT`
+            // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
+            let mut fetch_limit = limit;
             loop {
-                let page_limit = if limit == 0 {
-                    0
-                } else {
-                    (limit - items.len()).max(1)
-                };
-                let opts = list_opts(cursor.as_deref(), page_limit, pinned, require_lease);
+                let opts = list_opts(cursor.as_deref(), fetch_limit, pinned, require_lease);
                 let page = match self
-                    .list_page_with_lease_fallback(prefix.as_bytes(), opts)
+                    .list_page_with_lease_fallback(prefix.as_bytes(), opts, &mut require_lease)
                     .await
                 {
                     Ok(page) => page,
@@ -2020,6 +2023,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     .as_deref()
                     .or(last_key.as_deref())
                     .map(advance_cursor);
+                fetch_limit = grow_list_fetch_limit(fetch_limit);
             }
             break 'fresh (pinned, cont, remaining, items);
         };
@@ -2072,20 +2076,15 @@ impl<S: KvStore> ApiPipeline<S> {
         limit: usize,
         require_lease: bool,
     ) -> Result<(ListMeta, Vec<K>), MergedListError> {
-        let mut primary_cur = PrefixCursor::new(prefix, rev, start_rel, require_lease);
+        let mut primary_cur = PrefixCursor::new(prefix, rev, start_rel, limit, require_lease);
         let mut legacy_cur =
-            PrefixCursor::from_page(legacy_prefix, rev, legacy_probe, require_lease);
+            PrefixCursor::from_page(legacy_prefix, rev, legacy_probe, limit, require_lease);
         let mut items = Vec::new();
         let mut cont: Option<String> = None;
 
         loop {
-            let want = if limit == 0 {
-                0
-            } else {
-                (limit - items.len()).max(1)
-            };
-            primary_cur.ensure_buf::<S>(&self.store, want).await?;
-            legacy_cur.ensure_buf::<S>(&self.store, want).await?;
+            primary_cur.ensure_buf::<S>(&self.store).await?;
+            legacy_cur.ensure_buf::<S>(&self.store).await?;
 
             let next_entry = match (primary_cur.buf.front(), legacy_cur.buf.front()) {
                 (Some((pr, _)), Some((lr, _))) => match pr.cmp(lr) {
@@ -2165,9 +2164,11 @@ impl<S: KvStore> ApiPipeline<S> {
         &self,
         prefix: &[u8],
         opts: ListPageOpts<'_>,
+        require_lease: &mut bool,
     ) -> Result<ListPage, StoreError> {
         match self.store.list_page_opts(prefix, opts).await {
             Err(StoreError::Compacted { .. }) if opts.require_lease && opts.at.is_some() => {
+                *require_lease = false;
                 let mut fallback = opts;
                 fallback.require_lease = false;
                 self.store.list_page_opts(prefix, fallback).await
@@ -2284,6 +2285,28 @@ pub const CONTINUE_EXPIRED: &str = "The provided continue parameter is too old t
 /// Re-probes a fresh dual-prefix `LIST` whose probe revision was compacted
 /// before the primary read could be pinned at it.
 pub(crate) const FRESH_LIST_RETRIES: u8 = 3;
+
+/// Maximum internal storage chunk size when doubling refill fetches after
+/// selector misses (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:61`).
+///
+/// Only caps upward growth during refills: if a caller specifies a larger
+/// initial `limit`, the initial chunk size is kept unchanged.
+pub(crate) const LIST_REFILL_MAX_LIMIT: usize = 10_000;
+
+/// Doubles an internal storage fetch chunk size after selector misses or
+/// shadowed legacy entries, capped at [`LIST_REFILL_MAX_LIMIT`]
+/// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
+///
+/// Returns `0` unchanged (unbounded fetch) and leaves values already
+/// `>= LIST_REFILL_MAX_LIMIT` unchanged.
+#[inline]
+pub(crate) fn grow_list_fetch_limit(fetch_limit: usize) -> usize {
+    if fetch_limit > 0 && fetch_limit < LIST_REFILL_MAX_LIMIT {
+        fetch_limit.saturating_mul(2).min(LIST_REFILL_MAX_LIMIT)
+    } else {
+        fetch_limit
+    }
+}
 
 fn list_opts(
     cursor: Option<&[u8]>,
@@ -2448,6 +2471,7 @@ struct PrefixCursor {
     prefix: String,
     rev: Revision,
     start_from: Option<Vec<u8>>,
+    fetch_limit: usize,
     require_lease: bool,
     buf: VecDeque<(String, KvEntry)>,
     exhausted: bool,
@@ -2455,11 +2479,18 @@ struct PrefixCursor {
 }
 
 impl PrefixCursor {
-    fn new(prefix: &str, rev: Revision, start_rel: Option<&str>, require_lease: bool) -> Self {
+    fn new(
+        prefix: &str,
+        rev: Revision,
+        start_rel: Option<&str>,
+        initial_limit: usize,
+        require_lease: bool,
+    ) -> Self {
         Self {
             prefix: prefix.to_owned(),
             rev,
             start_from: start_rel.map(|r| format!("{prefix}{r}").into_bytes()),
+            fetch_limit: initial_limit,
             require_lease,
             buf: VecDeque::new(),
             exhausted: false,
@@ -2467,7 +2498,13 @@ impl PrefixCursor {
         }
     }
 
-    fn from_page(prefix: &str, rev: Revision, page: ListPage, require_lease: bool) -> Self {
+    fn from_page(
+        prefix: &str,
+        rev: Revision,
+        page: ListPage,
+        initial_limit: usize,
+        require_lease: bool,
+    ) -> Self {
         let saw_more = page.continue_after.is_some();
         let buf = page
             .entries
@@ -2486,6 +2523,9 @@ impl PrefixCursor {
             prefix: prefix.to_owned(),
             rev,
             start_from,
+            // `page` already executed the initial `initial_limit` probe fetch;
+            // any subsequent refill doubles per `etcd3/store.go:909-916`.
+            fetch_limit: grow_list_fetch_limit(initial_limit),
             require_lease,
             buf,
             exhausted,
@@ -2493,11 +2533,7 @@ impl PrefixCursor {
         }
     }
 
-    async fn ensure_buf<S: KvStore>(
-        &mut self,
-        store: &S,
-        batch_size: usize,
-    ) -> Result<(), StoreError> {
+    async fn ensure_buf<S: KvStore>(&mut self, store: &S) -> Result<(), StoreError> {
         if !self.buf.is_empty() || self.exhausted {
             return Ok(());
         }
@@ -2506,7 +2542,7 @@ impl PrefixCursor {
                 .start_from
                 .as_deref()
                 .map_or(ListBound::Prefix, ListBound::From),
-            limit: batch_size,
+            limit: self.fetch_limit,
             at: Some(self.rev),
             require_lease: self.require_lease,
         };
@@ -2535,6 +2571,7 @@ impl PrefixCursor {
                 let mut next = k.to_vec();
                 next.push(0);
                 self.start_from = Some(next);
+                self.fetch_limit = grow_list_fetch_limit(self.fetch_limit);
             }
             None => {
                 self.start_from = None;
@@ -3238,5 +3275,21 @@ mod tests {
             gaps, known,
             "(resource, subresource, check) without ValidateObjectMetaUpdate"
         );
+    }
+
+    #[test]
+    fn grow_list_fetch_limit_matches_upstream_etcd3_doubling() {
+        assert_eq!(grow_list_fetch_limit(0), 0);
+        assert_eq!(grow_list_fetch_limit(1), 2);
+        assert_eq!(grow_list_fetch_limit(500), 1_000);
+        assert_eq!(grow_list_fetch_limit(1_000), 2_000);
+        assert_eq!(grow_list_fetch_limit(4_000), 8_000);
+        assert_eq!(grow_list_fetch_limit(8_000), LIST_REFILL_MAX_LIMIT);
+        assert_eq!(
+            grow_list_fetch_limit(LIST_REFILL_MAX_LIMIT),
+            LIST_REFILL_MAX_LIMIT
+        );
+        // Caller-specified limit > maxLimit stays unchanged (`etcd3/store.go:59-61`).
+        assert_eq!(grow_list_fetch_limit(25_000), 25_000);
     }
 }
