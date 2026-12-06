@@ -170,9 +170,10 @@ struct FaultInjectingStore<S> {
     /// Exact `rk-lincheck-create` nonces of Create requests hit by an injected
     /// write fault (`WriteNotCommitted` or `CommittedThenError`) (R6 finding 11).
     injected_create_nonces: Mutex<BTreeSet<String>>,
-    /// Exact `rk-lincheck-create` nonces of Create requests that actually
-    /// committed before being converted to `UncertainWrite` (R6 findings 1 & 11).
-    committed_then_error_create_nonces: Mutex<BTreeSet<String>>,
+    /// Exact `(name, uid, rk-lincheck-create nonce)` tuples of Create requests
+    /// that actually committed before being converted to `UncertainWrite`
+    /// (R6 findings 1 & 11, R7 P1-15).
+    committed_then_error_creates: Mutex<BTreeSet<(String, String, String)>>,
 }
 
 impl<S> FaultInjectingStore<S> {
@@ -183,7 +184,7 @@ impl<S> FaultInjectingStore<S> {
             drain_seen: AtomicBool::new(false),
             worker_committed_then_error: AtomicUsize::new(0),
             injected_create_nonces: Mutex::new(BTreeSet::new()),
-            committed_then_error_create_nonces: Mutex::new(BTreeSet::new()),
+            committed_then_error_creates: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -212,15 +213,12 @@ impl<S> FaultInjectingStore<S> {
         self.injected_create_nonces.lock().unwrap().clone()
     }
 
-    fn committed_then_error_create_nonces(&self) -> BTreeSet<String> {
-        self.committed_then_error_create_nonces
-            .lock()
-            .unwrap()
-            .clone()
+    fn committed_then_error_creates(&self) -> BTreeSet<(String, String, String)> {
+        self.committed_then_error_creates.lock().unwrap().clone()
     }
 }
 
-fn extract_create_nonce(req: &TxnRequest) -> Option<String> {
+fn extract_create_identity(req: &TxnRequest) -> Option<(String, String, String)> {
     if !matches!(req.expect, ExpectRev::Absent) {
         return None;
     }
@@ -228,11 +226,16 @@ fn extract_create_nonce(req: &TxnRequest) -> Option<String> {
         return None;
     };
     let (cm, _) = decode_stored_cm(value);
-    cm.metadata
+    if cm.metadata.name.is_empty() || cm.metadata.uid.is_empty() {
+        return None;
+    }
+    let nonce = cm
+        .metadata
         .annotations
         .as_ref()?
-        .get("rk-lincheck-create")
-        .cloned()
+        .get("rk-lincheck-create")?
+        .clone();
+    Some((cm.metadata.name, cm.metadata.uid, nonce))
 }
 
 impl<S: KvStore> KvStore for FaultInjectingStore<S> {
@@ -315,8 +318,8 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
         }
         let is_sentinel = req.key.ends_with(b"seed") || is_drain;
         let in_worker_traffic = !self.drain_seen.load(Ordering::SeqCst);
-        let create_nonce = if is_configmap && !is_sentinel && in_worker_traffic {
-            extract_create_nonce(&req)
+        let create_identity = if is_configmap && !is_sentinel && in_worker_traffic {
+            extract_create_identity(&req)
         } else {
             None
         };
@@ -328,7 +331,7 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
         async move {
             match fault {
                 Some(Fault::WriteNotCommitted) => {
-                    if let Some(nonce) = create_nonce {
+                    if let Some((_, _, nonce)) = create_identity {
                         self.injected_create_nonces.lock().unwrap().insert(nonce);
                     }
                     Err(StoreError::Transient("injected write_not_committed"))
@@ -341,15 +344,15 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
                         self.worker_committed_then_error
                             .fetch_add(1, Ordering::SeqCst);
                         self.state.lock().unwrap().2.count("committed_then_error");
-                        if let Some(nonce) = create_nonce {
+                        if let Some((name, uid, nonce)) = create_identity {
                             self.injected_create_nonces
                                 .lock()
                                 .unwrap()
                                 .insert(nonce.clone());
-                            self.committed_then_error_create_nonces
+                            self.committed_then_error_creates
                                 .lock()
                                 .unwrap()
-                                .insert(nonce);
+                                .insert((name, uid, nonce));
                         }
                         Err(StoreError::UncertainWrite)
                     } else {
@@ -469,7 +472,7 @@ fn injected_fault_in(error_text: &str) -> Option<&'static str> {
 fn classify_cleanup_unconfirmed(
     unconfirmed: &CleanupUnconfirmed,
     injected_create_nonces: &BTreeSet<String>,
-    committed_then_error_create_nonces: &BTreeSet<String>,
+    committed_then_error_creates: &BTreeSet<(String, String, String)>,
     ops: Option<&[Operation<KvInput, KvOutput>]>,
 ) -> Result<(), String> {
     for u in &unconfirmed.unresolved_creates {
@@ -503,9 +506,10 @@ fn classify_cleanup_unconfirmed(
                 obj.name, obj.uid
             ));
         };
-        if !obj.carries_attempt_marker || !committed_then_error_create_nonces.contains(nonce) {
+        let exact = (obj.name.clone(), obj.uid.clone(), nonce.to_owned());
+        if !obj.carries_attempt_marker || !committed_then_error_creates.contains(&exact) {
             return Err(format!(
-                "unowned object {:?} (uid={}, nonce={nonce}) was not produced by an injected CommittedThenError Create",
+                "unowned object {:?} (uid={}, nonce={nonce}) does not match any injected CommittedThenError Create (name, uid, nonce)",
                 obj.name, obj.uid
             ));
         }
@@ -517,11 +521,11 @@ fn classify_cleanup_unconfirmed(
 /// test: `Ok(class)` iff the step that failed is one an injected fault can
 /// break, the error of that very step names the injected fault, AND any
 /// `cleanup_error` or `cleanup_unconfirmed` carried by the error is also
-/// explained per-request by injected faults (R6 finding 11).
+/// explained per-request by injected faults (R6 finding 11, R7 P1-15).
 fn classify_driver_failure(
     e: &DriverError,
     injected_create_nonces: &BTreeSet<String>,
-    committed_then_error_create_nonces: &BTreeSet<String>,
+    committed_then_error_creates: &BTreeSet<(String, String, String)>,
 ) -> Result<String, String> {
     let injectable_step = matches!(
         e.kind,
@@ -551,7 +555,7 @@ fn classify_driver_failure(
         classify_cleanup_unconfirmed(
             unconfirmed,
             injected_create_nonces,
-            committed_then_error_create_nonces,
+            committed_then_error_creates,
             None,
         )?;
     }
@@ -615,7 +619,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
             let total_faults =
                 transient_reads + faulty.trace_count("write_not_committed") + committed_then_err;
             let injected_create_nonces = faulty.injected_create_nonces();
-            let committed_create_nonces = faulty.committed_then_error_create_nonces();
+            let committed_creates = faulty.committed_then_error_creates();
             server.shutdown().await;
 
             let leftover_entries = faulty
@@ -646,7 +650,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         if let Err(why) = classify_cleanup_unconfirmed(
                             unconfirmed,
                             &injected_create_nonces,
-                            &committed_create_nonces,
+                            &committed_creates,
                             Some(&r.operations),
                         ) {
                             panic!("attempt {attempt}: {why}");
@@ -660,30 +664,49 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                             Err(why) => panic!("attempt {attempt}: {why}"),
                         }
                     } else {
-                        // Every surviving object in the store must be an
-                        // accounted-for unowned object from a CommittedThenError
-                        // Create (which Finding 1 forbids deleting).
-                        let expected_unowned: BTreeSet<(String, String)> = r
+                        // Every surviving object in the store must match BOTH
+                        // the cleanup report's unowned objects AND the exact
+                        // `(name, uid, nonce)` recorded by `FaultInjectingStore`
+                        // at CommittedThenError fault injection (R7 P1-15).
+                        let expected_unowned: BTreeSet<(String, String, Option<String>)> = r
                             .cleanup_unconfirmed
                             .as_ref()
                             .map(|u| {
                                 u.unowned_objects
                                     .iter()
-                                    .map(|o| (o.name.clone(), o.uid.clone()))
+                                    .map(|o| (o.name.clone(), o.uid.clone(), o.create_nonce.clone()))
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let actual_leftover: BTreeSet<(String, String)> = leftover_entries
-                            .iter()
-                            .map(|e| {
-                                let (cm, _) = decode_stored_cm(&e.value);
-                                (cm.metadata.name, cm.metadata.uid)
-                            })
-                            .collect();
+                        let actual_leftover: BTreeSet<(String, String, Option<String>)> =
+                            leftover_entries
+                                .iter()
+                                .map(|e| {
+                                    let (cm, _) = decode_stored_cm(&e.value);
+                                    let nonce = cm
+                                        .metadata
+                                        .annotations
+                                        .as_ref()
+                                        .and_then(|a| a.get("rk-lincheck-create"))
+                                        .cloned();
+                                    (cm.metadata.name, cm.metadata.uid, nonce)
+                                })
+                                .collect();
                         assert_eq!(
                             actual_leftover, expected_unowned,
                             "attempt {attempt}: leftover stored objects differ from accounted unowned objects"
                         );
+                        for (name, uid, nonce_opt) in &actual_leftover {
+                            let nonce = nonce_opt.as_deref().unwrap_or("");
+                            assert!(
+                                committed_creates.contains(&(
+                                    name.clone(),
+                                    uid.clone(),
+                                    nonce.to_owned(),
+                                )),
+                                "attempt {attempt}: leftover stored object ({name:?}, uid={uid}, nonce={nonce:?}) was NOT committed by an injected CommittedThenError Create"
+                            );
+                        }
                         if committed_then_err > 0 {
                             accepted = Some((r, committed_then_err, total_faults, attempt));
                             break;
@@ -694,7 +717,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                 Err(e) => match classify_driver_failure(
                     &e,
                     &injected_create_nonces,
-                    &committed_create_nonces,
+                    &committed_creates,
                 ) {
                     Ok(class) => class,
                     Err(why) => panic!("attempt {attempt}: {why}"),
@@ -4306,7 +4329,8 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         assert_eq!(injected_reads, 1, "the unrelated read fault must have fired");
         assert!(err.message.contains("backend unavailable"), "{err}");
         let empty_nonces = BTreeSet::new();
-        let why = classify_driver_failure(&err, &empty_nonces, &empty_nonces)
+        let empty_creates = BTreeSet::new();
+        let why = classify_driver_failure(&err, &empty_nonces, &empty_creates)
             .expect_err("a failure nobody injected must not be retried");
         assert!(
             why.contains("no fault injected into it explains"),
@@ -4317,7 +4341,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         let (err, injected_reads) = run("injected transient_read").await;
         assert_eq!(err.kind, DriverErrorKind::FinalRead);
         assert_eq!(injected_reads, 1);
-        let class = classify_driver_failure(&err, &empty_nonces, &empty_nonces)
+        let class = classify_driver_failure(&err, &empty_nonces, &empty_creates)
             .expect("an injected failure is retried");
         assert!(class.contains("injected transient_read"), "{class}");
 
@@ -4329,7 +4353,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
             cleanup_error: None,
             cleanup_unconfirmed: None,
         };
-        assert!(classify_driver_failure(&rejected, &empty_nonces, &empty_nonces).is_err());
+        assert!(classify_driver_failure(&rejected, &empty_nonces, &empty_creates).is_err());
         // Cleanup failures follow the same per-request rule, part by part.
         assert!(
             classify_cleanup_failure("cleanup list failed: unavailable: injected transient_read")
@@ -4349,7 +4373,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         );
         let mut with_cleanup = err.clone();
         with_cleanup.cleanup_error = Some("delete \"k\" (uid=u) failed: forbidden".to_owned());
-        assert!(classify_driver_failure(&with_cleanup, &empty_nonces, &empty_nonces).is_err());
+        assert!(classify_driver_failure(&with_cleanup, &empty_nonces, &empty_creates).is_err());
     });
 }
 
@@ -5130,7 +5154,7 @@ fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive()
         }
 
         // (d) Nearest Violation case: non-410 server error (HTTP 500) on resume
-        //     must remain ServerClosed -> Violation!
+        //     must immediately terminate as ServerError -> Violation (R7 P1-11)!
         let server =
             bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
         let proxy =
@@ -5145,7 +5169,7 @@ fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive()
         cfg.quiet_before_drain = Duration::from_millis(2200);
         cfg.watch_drain_timeout = Duration::from_secs(2);
         let report = run_http_linearizability(&cfg).await.expect("driver");
-        assert_eq!(report.watch_runs[0].end, WatchEnd::ServerClosed);
+        assert_eq!(report.watch_runs[0].end, WatchEnd::ServerError);
         assert_eq!(
             report.verdict(),
             RunVerdict::Violation,
@@ -5284,7 +5308,8 @@ fn r6_p0_9_http_out_of_selector_event_and_wrong_uid_modified_are_violations() {
 // `create_nonce`, and retryable `DriverError`s also validate `cleanup_unconfirmed`.
 #[test]
 fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
-    let empty = BTreeSet::new();
+    let empty_nonces: BTreeSet<String> = BTreeSet::new();
+    let empty_creates: BTreeSet<(String, String, String)> = BTreeSet::new();
     let err = DriverError {
         kind: DriverErrorKind::FinalRead,
         message: "final quorum list failed: unavailable: injected transient_read".to_owned(),
@@ -5300,7 +5325,7 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
         }),
     };
     assert!(
-        classify_driver_failure(&err, &empty, &empty).is_err(),
+        classify_driver_failure(&err, &empty_nonces, &empty_creates).is_err(),
         "DriverError carrying an unexplained unowned object must NOT be excused as retryable"
     );
 
@@ -5325,16 +5350,22 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
         unowned_objects: Vec::new(),
     };
     assert!(
-        classify_cleanup_unconfirmed(&two_same_key, &injected, &empty, None).is_err(),
+        classify_cleanup_unconfirmed(&two_same_key, &injected, &empty_creates, None).is_err(),
         "second uninjected unresolved Create of same key must NOT be excused"
     );
 
     // Nearest valid case: BOTH nonces were injected, and a CommittedThenError
-    // Create's exact create_nonce explains its surviving UnownedObject.
+    // Create's exact `(name, uid, create_nonce)` explains its surviving UnownedObject.
     let both_injected: BTreeSet<String> = ["nonce-1".to_owned(), "nonce-2".to_owned()]
         .into_iter()
         .collect();
-    let committed: BTreeSet<String> = ["nonce-2".to_owned()].into_iter().collect();
+    let committed: BTreeSet<(String, String, String)> = [(
+        "p-k0".to_owned(),
+        "uid-committed-then-err".to_owned(),
+        "nonce-2".to_owned(),
+    )]
+    .into_iter()
+    .collect();
     let explained = CleanupUnconfirmed {
         unresolved_creates: two_same_key.unresolved_creates,
         unowned_objects: vec![UnownedObject {
@@ -5346,7 +5377,7 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
     };
     assert!(
         classify_cleanup_unconfirmed(&explained, &both_injected, &committed, None).is_ok(),
-        "exact injected nonces must be accepted"
+        "exact injected (name, uid, nonce) must be accepted"
     );
     let err_explained = DriverError {
         cleanup_unconfirmed: Some(explained),
@@ -5355,5 +5386,1065 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
     assert!(
         classify_driver_failure(&err_explained, &both_injected, &committed).is_ok(),
         "DriverError with exact injected cleanup_unconfirmed must be retryable"
+    );
+}
+
+// ============================================================================
+// R7 regression tests (P0-1, P1-2, P1-9, P0-10, P1-11, P1-12, P1-13, P1-14, P1-15)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum R7ProxyMode {
+    /// Intercepts POST Create of worker key `k0` and replies 201 with the
+    /// pre-existing foreign ConfigMap JSON body without forwarding to upstream.
+    ForeignCreateResponse {
+        target_name: String,
+        foreign_json: Vec<u8>,
+    },
+    /// Intercepts cleanup DELETE after drain sentinel (returns fake 200 Status
+    /// without deleting upstream), and clears `metadata.uid` to `""` on
+    /// subsequent cleanup GET and LIST responses.
+    FakeDeleteAndEmptyUidCleanupReads { drain_seen: Arc<AtomicBool> },
+    /// On WatchList (`sendInitialEvents=true`) first open (`req_idx == 0`),
+    /// waits `delay` and ends cleanly with `0\r\n\r\n` (no initial-events-end).
+    /// If `always` is true, does so on every WatchList open.
+    WatchListTimeoutEof { delay: Duration, always: bool },
+    /// Returns HTTP 410 Gone on the very first watch open (`req_idx == 0`).
+    InitialWatchHttp410,
+    /// On first watch stream (`req_idx == 0`), forwards one line then sends a
+    /// truncated JSON frame followed by clean chunked EOF (`0\r\n\r\n`).
+    TruncatedWatchFrameAtCleanEof,
+    /// On first resume (`req_idx == 1`), returns HTTP `first_status` (500 or 403);
+    /// on second resume (`req_idx >= 2`), either forwards to upstream (`then_410 == false`)
+    /// or returns HTTP 410 Gone (`then_410 == true`).
+    NonRecoverableFirstResume { first_status: u16, then_410: bool },
+    /// Rewrites scoped LIST responses after drain sentinel to add `binaryData`
+    /// (if `add_binary_data`) or clear `metadata.namespace` to `""`.
+    TamperFinalList {
+        drain_seen: Arc<AtomicBool>,
+        add_binary_data: bool,
+    },
+    /// Corrupts one successful HTTP 200 CRUD response body:
+    /// `"GET"`, `"PUT"`, or `"DELETE"` (forwarding PUT/DELETE upstream first so
+    /// the mutation genuinely commits and appears in watch & final List).
+    CorruptCrudSuccessBody {
+        method: &'static str,
+        drain_seen: Arc<AtomicBool>,
+    },
+}
+
+struct R7Proxy {
+    addr: SocketAddr,
+    watch_requests: Arc<AtomicUsize>,
+    fault_injected: Arc<AtomicBool>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl R7Proxy {
+    async fn start(upstream: SocketAddr, mode: R7ProxyMode) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind r7 proxy");
+        let addr = listener.local_addr().unwrap();
+        let watch_requests = Arc::new(AtomicUsize::new(0));
+        let fault_injected = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let reqs_bg = Arc::clone(&watch_requests);
+        let inj_bg = Arc::clone(&fault_injected);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let m = mode.clone();
+                        let r = Arc::clone(&reqs_bg);
+                        let i = Arc::clone(&inj_bg);
+                        tokio::spawn(async move {
+                            drop(Box::pin(handle_r7_proxy_conn(stream, upstream, m, r, i)).await);
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            watch_requests,
+            fault_injected,
+            shutdown: Some(tx),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn watch_request_count(&self) -> usize {
+        self.watch_requests.load(Ordering::SeqCst)
+    }
+
+    fn was_fault_injected(&self) -> bool {
+        self.fault_injected.load(Ordering::SeqCst)
+    }
+
+    fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _sent = tx.send(());
+        }
+    }
+}
+
+async fn forward_buffered_http(
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    req_body: &[u8],
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut up = tokio::net::TcpStream::connect(upstream).await?;
+    up.write_all(&force_connection_close(req_headers)).await?;
+    up.write_all(req_body).await?;
+    up.flush().await?;
+    let mut resp = Vec::new();
+    up.read_to_end(&mut resp).await?;
+    let hdr_end = find_header_end(&resp).unwrap_or(resp.len());
+    let hdrs = resp[..hdr_end].to_vec();
+    let raw_body = &resp[hdr_end..];
+    let body = if is_chunked_response(&hdrs) {
+        decode_chunked_bytes(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((hdrs, body))
+}
+
+fn decode_chunked_bytes(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_str = String::from_utf8_lossy(&data[..pos]);
+        let size =
+            usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        data = &data[pos + 2..];
+        if size == 0 || data.len() < size {
+            break;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    out
+}
+
+async fn write_json_response(
+    client: &mut tokio::net::TcpStream,
+    status_line: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let hdr = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(hdr.as_bytes()).await?;
+    client.write_all(body).await?;
+    client.flush().await
+}
+
+async fn handle_r7_truncated_watch(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    req_headers: &[u8],
+    fault_injected: &AtomicBool,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut up = tokio::net::TcpStream::connect(upstream).await?;
+    up.write_all(&force_connection_close(req_headers)).await?;
+    up.flush().await?;
+    let mut tmp = [0u8; 4096];
+    let mut resp_buf = Vec::new();
+    let resp_hdr_end = loop {
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        resp_buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&resp_buf) {
+            break end;
+        }
+    };
+    let chunked = is_chunked_response(&resp_buf[..resp_hdr_end]);
+    client.write_all(&resp_buf[..resp_hdr_end]).await?;
+    client.flush().await?;
+    resp_buf.drain(..resp_hdr_end);
+    let mut line_buf = Vec::new();
+    loop {
+        let next_bytes = if chunked {
+            Box::pin(read_next_chunk(&mut up, &mut resp_buf)).await?
+        } else if !resp_buf.is_empty() {
+            Some(std::mem::take(&mut resp_buf))
+        } else {
+            let n = up.read(&mut tmp).await?;
+            if n == 0 {
+                None
+            } else {
+                Some(tmp[..n].to_vec())
+            }
+        };
+        let Some(bytes) = next_bytes else {
+            break;
+        };
+        line_buf.extend_from_slice(&bytes);
+        if let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = line_buf.drain(..=nl).collect();
+            write_frame(client, &line, chunked).await?;
+            write_frame(
+                client,
+                br#"{"type":"MODIFIED","object":{"metadata":{"name":"trunc"#,
+                chunked,
+            )
+            .await?;
+            fault_injected.store(true, Ordering::SeqCst);
+            drop(finish_body(client, chunked).await);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_empty_uids(body: &[u8]) -> Option<Vec<u8>> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if let Some(items) = val.get_mut("items").and_then(|i| i.as_array_mut()) {
+        for item in items {
+            if let Some(meta) = item.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                meta.insert("uid".to_owned(), serde_json::Value::String(String::new()));
+            }
+        }
+    } else if let Some(meta) = val.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        meta.insert("uid".to_owned(), serde_json::Value::String(String::new()));
+    }
+    serde_json::to_vec(&val).ok()
+}
+
+fn rewrite_tampered_list(body: &[u8], add_binary_data: bool) -> Option<Vec<u8>> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let items = val.get_mut("items").and_then(|i| i.as_array_mut())?;
+    let first = items.first_mut()?;
+    if add_binary_data {
+        first.as_object_mut()?.insert(
+            "binaryData".to_owned(),
+            serde_json::json!({"extra": "AA=="}),
+        );
+    } else {
+        let meta = first.get_mut("metadata").and_then(|m| m.as_object_mut())?;
+        meta.insert(
+            "namespace".to_owned(),
+            serde_json::Value::String(String::new()),
+        );
+    }
+    serde_json::to_vec(&val).ok()
+}
+
+fn extract_status_line(hdrs: &[u8]) -> String {
+    String::from_utf8_lossy(hdrs)
+        .lines()
+        .next()
+        .unwrap_or("HTTP/1.1 200 OK")
+        .strip_prefix("HTTP/1.1 ")
+        .unwrap_or("200 OK")
+        .to_owned()
+}
+
+async fn handle_r7_non_watch(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    mode: &R7ProxyMode,
+    first_line: &str,
+    req_headers: &[u8],
+    req_body: &[u8],
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    match mode {
+        R7ProxyMode::ForeignCreateResponse {
+            target_name,
+            foreign_json,
+        } if first_line.starts_with("POST ") => {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(req_body) {
+                if val
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some(target_name.as_str())
+                {
+                    fault_injected.store(true, Ordering::SeqCst);
+                    write_json_response(client, "201 Created", foreign_json).await?;
+                    return Ok(true);
+                }
+            }
+        }
+        R7ProxyMode::FakeDeleteAndEmptyUidCleanupReads { drain_seen }
+            if drain_seen.load(Ordering::SeqCst) =>
+        {
+            if first_line.starts_with("DELETE ") {
+                fault_injected.store(true, Ordering::SeqCst);
+                let ok_status = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Success","code":200}"#;
+                write_json_response(client, "200 OK", ok_status).await?;
+                return Ok(true);
+            }
+            if first_line.starts_with("GET ") && fault_injected.load(Ordering::SeqCst) {
+                let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+                let status_line = extract_status_line(&hdrs);
+                let out = if status_line.starts_with("200") {
+                    rewrite_empty_uids(&body).unwrap_or(body)
+                } else {
+                    body
+                };
+                write_json_response(client, &status_line, &out).await?;
+                return Ok(true);
+            }
+        }
+        R7ProxyMode::TamperFinalList {
+            drain_seen,
+            add_binary_data,
+        } if drain_seen.load(Ordering::SeqCst)
+            && first_line.starts_with("GET ")
+            && first_line.contains("labelSelector=")
+            && !fault_injected.load(Ordering::SeqCst) =>
+        {
+            let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+            let status_line = extract_status_line(&hdrs);
+            let out = if status_line.starts_with("200") {
+                if let Some(rewritten) = rewrite_tampered_list(&body, *add_binary_data) {
+                    fault_injected.store(true, Ordering::SeqCst);
+                    rewritten
+                } else {
+                    body
+                }
+            } else {
+                body
+            };
+            write_json_response(client, &status_line, &out).await?;
+            return Ok(true);
+        }
+        R7ProxyMode::CorruptCrudSuccessBody { method, drain_seen }
+            if !drain_seen.load(Ordering::SeqCst)
+                && first_line.starts_with(&format!("{method} "))
+                && !first_line.contains("labelSelector=")
+                && first_line.contains("/configmaps/")
+                && !fault_injected.load(Ordering::SeqCst) =>
+        {
+            let (hdrs, body) = forward_buffered_http(upstream, req_headers, req_body).await?;
+            let status_line = extract_status_line(&hdrs);
+            if status_line.starts_with("200") {
+                fault_injected.store(true, Ordering::SeqCst);
+                let bad_body = br#"{"kind":"ConfigMap","apiVersion":"v1","metadata":"corrupt"}"#;
+                write_json_response(client, &status_line, bad_body).await?;
+            } else {
+                write_json_response(client, &status_line, &body).await?;
+            }
+            return Ok(true);
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+async fn handle_r7_watch(
+    client: &mut tokio::net::TcpStream,
+    upstream: SocketAddr,
+    mode: &R7ProxyMode,
+    first_line: &str,
+    req_headers: &[u8],
+    req_idx: usize,
+    fault_injected: &AtomicBool,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncWriteExt as _;
+    match mode {
+        R7ProxyMode::WatchListTimeoutEof { delay, always }
+            if first_line.contains("sendInitialEvents=true")
+                && (*always || !fault_injected.swap(true, Ordering::SeqCst)) =>
+        {
+            client
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            client.flush().await?;
+            tokio::time::sleep(*delay).await;
+            client.write_all(b"0\r\n\r\n").await?;
+            client.flush().await?;
+            return Ok(true);
+        }
+        R7ProxyMode::InitialWatchHttp410 if req_idx == 0 => {
+            fault_injected.store(true, Ordering::SeqCst);
+            let body = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 1 (2)","reason":"Expired","code":410}"#;
+            write_json_response(client, "410 Gone", body).await?;
+            return Ok(true);
+        }
+        R7ProxyMode::NonRecoverableFirstResume {
+            first_status,
+            then_410,
+        } => {
+            if req_idx == 1 {
+                fault_injected.store(true, Ordering::SeqCst);
+                let (status_line, body): (&str, &[u8]) = if *first_status == 403 {
+                    (
+                        "403 Forbidden",
+                        br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"forbidden resume","reason":"Forbidden","code":403}"#,
+                    )
+                } else {
+                    (
+                        "500 Internal Server Error",
+                        br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"transient-looking 500 on first resume","reason":"InternalError","code":500}"#,
+                    )
+                };
+                write_json_response(client, status_line, body).await?;
+                return Ok(true);
+            }
+            if req_idx >= 2 && *then_410 {
+                let body = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version","reason":"Expired","code":410}"#;
+                write_json_response(client, "410 Gone", body).await?;
+                return Ok(true);
+            }
+        }
+        R7ProxyMode::TruncatedWatchFrameAtCleanEof if req_idx == 0 => {
+            Box::pin(handle_r7_truncated_watch(
+                client,
+                upstream,
+                req_headers,
+                fault_injected,
+            ))
+            .await?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+async fn handle_r7_proxy_conn(
+    mut client: tokio::net::TcpStream,
+    upstream: SocketAddr,
+    mode: R7ProxyMode,
+    watch_requests: Arc<AtomicUsize>,
+    fault_injected: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut req_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        req_buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&req_buf) {
+            break end;
+        }
+    };
+    let content_len = parse_content_length(&req_buf[..header_end]);
+    while req_buf.len() < header_end + content_len {
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        req_buf.extend_from_slice(&tmp[..n]);
+    }
+    let first_line = String::from_utf8_lossy(&req_buf[..header_end])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let is_watch = first_line.starts_with("GET ") && first_line.contains("watch=true");
+    let req_body = &req_buf[header_end..];
+
+    if first_line.starts_with("POST ") && req_body.windows(5).any(|w| w == b"drain") {
+        match &mode {
+            R7ProxyMode::FakeDeleteAndEmptyUidCleanupReads { drain_seen }
+            | R7ProxyMode::TamperFinalList { drain_seen, .. }
+            | R7ProxyMode::CorruptCrudSuccessBody { drain_seen, .. } => {
+                drain_seen.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    if !is_watch {
+        if handle_r7_non_watch(
+            &mut client,
+            upstream,
+            &mode,
+            &first_line,
+            &req_buf[..header_end],
+            req_body,
+            &fault_injected,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    } else {
+        let req_idx = watch_requests.fetch_add(1, Ordering::SeqCst);
+        if Box::pin(handle_r7_watch(
+            &mut client,
+            upstream,
+            &mode,
+            &first_line,
+            &req_buf[..header_end],
+            req_idx,
+            &fault_injected,
+        ))
+        .await?
+        {
+            return Ok(());
+        }
+    }
+
+    let mut up = tokio::net::TcpStream::connect(upstream).await?;
+    up.write_all(&force_connection_close(&req_buf[..header_end]))
+        .await?;
+    up.write_all(req_body).await?;
+    up.flush().await?;
+    drop(tokio::io::copy(&mut up, &mut client).await);
+    Ok(())
+}
+
+// R7 P0-1: A foreign ConfigMap returned for the driver's POST Create must NOT
+// be enrolled into Ownership::proven or deleted during cleanup; it must fail
+// as a protocol violation and retain the Create as unresolved.
+#[test]
+fn r7_p0_1_foreign_create_response_not_enrolled_or_deleted() {
+    rt().block_on(async {
+        let store = Arc::new(MvccCacher::new());
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let direct_url = format!("http://{}", server.local_addr());
+
+        // Pre-create a foreign object using an external client AFTER we pick
+        // a deterministic run nonce for a different object name (`k0`).
+        // To pass preflight (which rejects names with the prefix), we intercept
+        // the POST for `<prefix><nonce>-seed` and answer with a foreign object
+        // whose name is `foreign-cm` (different name, different nonce, different UID)!
+        let direct_client = TargetConfig::plain_url(direct_url)
+            .build_client(WirePreference::JsonOnly)
+            .expect("client");
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
+        let foreign_cm = rk_api_core::ConfigMap {
+            type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+            metadata: rk_api_meta::ObjectMeta {
+                name: "foreign-owned-cm".to_owned(),
+                namespace: "default".to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([("v".to_owned(), "foreign".to_owned())])),
+            ..rk_api_core::ConfigMap::default()
+        };
+        let encoded = encode_kube_message(&foreign_cm, rk_client_api::ContentFormat::Json).unwrap();
+        let created_raw = direct_client
+            .create(
+                &RequestContext::default(),
+                &col,
+                encoded,
+                &CreateOptions::default(),
+            )
+            .await
+            .expect("create foreign cm");
+        let created_foreign: rk_api_core::ConfigMap =
+            decode_kube_message(&created_raw.body).expect("decode foreign");
+        let foreign_uid = created_foreign.metadata.uid.clone();
+        assert!(!foreign_uid.is_empty());
+
+        // Rewrite a copy claiming the driver's seed name but carrying the foreign UID
+        // and foreign annotations (simulating an existing foreign object created at `k`
+        // after preflight!). Also store it directly under the seed name after preflight?
+        // Even simpler: use the real created foreign object's UID AND place a foreign
+        // ConfigMap with the target seed name? No — if the server returns `foreign-owned-cm`
+        // (or a ConfigMap with `seed_name` and `foreign_uid` & no matching nonce), the
+        // buggy driver in aa5cb4e enrolls `(seed_name, foreign_uid)` and sends DELETE for
+        // `seed_name` with `preconditions.uid = foreign_uid`!
+        let run_nonce = "r7p01test001";
+        let seed_name = format!("lincheck-{run_nonce}-seed");
+        let mut fake_resp_cm = created_foreign.clone();
+        fake_resp_cm.metadata.name = seed_name.clone();
+        let fake_resp_bytes =
+            encode_kube_message(&fake_resp_cm, rk_client_api::ContentFormat::Json)
+                .unwrap()
+                .bytes
+                .to_vec();
+
+        // Also track whether ANY DELETE request carrying `foreign_uid` is ever sent!
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::ForeignCreateResponse {
+                target_name: seed_name.clone(),
+                foreign_json: fake_resp_bytes,
+            },
+        )
+        .await;
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.run_nonce_override = Some(run_nonce.to_owned());
+        cfg.workers = 1;
+        cfg.ops_per_worker = 2;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        cfg.ambiguous_create_wait = Duration::from_millis(50);
+
+        let res = run_http_linearizability(&cfg).await;
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have intercepted seed Create"
+        );
+
+        // Must fail as ProtocolViolation (not enroll foreign UID!) and keep
+        // the Create unresolved in cleanup_unconfirmed.
+        match res {
+            Err(err) => {
+                assert_eq!(
+                    err.kind,
+                    DriverErrorKind::ProtocolViolation,
+                    "foreign Create response must fail with ProtocolViolation, got {err:?}"
+                );
+                let unconfirmed = err
+                    .cleanup_unconfirmed
+                    .as_ref()
+                    .expect("foreign Create must remain unresolved in cleanup_unconfirmed");
+                assert!(
+                    unconfirmed
+                        .unresolved_creates
+                        .iter()
+                        .any(|u| u.key == seed_name),
+                    "seed Create must be retained as unresolved: {unconfirmed:?}"
+                );
+            }
+            Ok(report) => {
+                panic!(
+                    "foreign Create response must NOT pass seed creation (verdict={:?})",
+                    report.verdict()
+                );
+            }
+        }
+        // Foreign object must still exist untouched.
+        let still = direct_client
+            .get(
+                &RequestContext::default(),
+                &ObjectRef::namespaced(
+                    GroupVersionResource::core_v1("configmaps"),
+                    "default",
+                    "foreign-owned-cm",
+                ),
+                &GetOptions::default(),
+            )
+            .await
+            .expect("foreign object must survive");
+        let still_cm: rk_api_core::ConfigMap = decode_kube_message(&still.body).unwrap();
+        assert_eq!(still_cm.metadata.uid, foreign_uid);
+
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R7 P1-2: Malformed cleanup GET/LIST returning an empty UID must NEVER certify
+// a surviving proven object as gone.
+#[test]
+fn r7_p1_2_malformed_cleanup_get_and_list_do_not_certify_survivor_gone() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let drain_seen = Arc::new(AtomicBool::new(false));
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::FakeDeleteAndEmptyUidCleanupReads {
+                drain_seen: Arc::clone(&drain_seen),
+            },
+        )
+        .await;
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        cfg.ambiguous_create_wait = Duration::from_millis(50);
+
+        let report = run_http_linearizability(&cfg)
+            .await
+            .expect("driver should complete and run cleanup");
+        assert!(proxy.was_fault_injected(), "proxy must have faked cleanup DELETE");
+        assert!(
+            report.cleanup_error.is_some(),
+            "cleanup MUST report an error when verification GET/LIST return empty UIDs for surviving objects, got cleanup_error=None, unconfirmed={:?}",
+            report.cleanup_unconfirmed
+        );
+
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R7 P1-9:
+// (a) Legal server timeoutSeconds EOF during WatchList initialization retries
+//     before writers start and succeeds (or returns Inconclusive on deadline,
+//     NEVER Violation).
+// (b) Initial HTTP 410 on watch open is preserved as WatchEnd::HistoryCompacted
+//     (Inconclusive), NOT DriverErrorKind::WatchStart.
+#[test]
+fn r7_p1_9_watchlist_timeout_eof_and_initial_http_410() {
+    rt().block_on(async {
+        // (a1) Single WatchList timeoutSeconds EOF before bookmark -> retries and passes!
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::WatchListTimeoutEof {
+                delay: Duration::from_millis(950),
+                always: false,
+            },
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 2;
+        cfg.wire_mode = WireMode::Json;
+        cfg.watch_timeout_seconds = 1;
+        cfg.watch_drain_timeout = Duration::from_secs(4);
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Passed,
+            "single server timeoutSeconds EOF during WatchList init must retry and pass: runs={:?} watch={:?}",
+            report.watch_runs,
+            report.watch_validation
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+
+        // (a2) Repeated server timeoutSeconds EOF during WatchList init until deadline -> Inconclusive!
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::WatchListTimeoutEof {
+                delay: Duration::from_millis(950),
+                always: true,
+            },
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 2;
+        cfg.wire_mode = WireMode::Json;
+        cfg.watch_timeout_seconds = 1;
+        cfg.watch_drain_timeout = Duration::from_millis(2200);
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Inconclusive,
+            "repeated legal server timeoutSeconds EOF during WatchList init must be Inconclusive, NEVER Violation: runs={:?} watch={:?}",
+            report.watch_runs,
+            report.watch_validation
+        );
+        assert!(report.proved_watch_violations().is_empty());
+        proxy.shutdown();
+        server.shutdown().await;
+
+        // (b) Initial HTTP 410 on watch open -> WatchEnd::HistoryCompacted + Inconclusive!
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy = R7Proxy::start(server.local_addr(), R7ProxyMode::InitialWatchHttp410).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        let report = run_http_linearizability(&cfg)
+            .await
+            .expect("initial HTTP 410 must NOT fail with DriverErrorKind::WatchStart");
+        assert_eq!(report.watch_runs[0].end, WatchEnd::HistoryCompacted);
+        assert_eq!(report.verdict(), RunVerdict::Inconclusive);
+        assert!(report.proved_watch_violations().is_empty());
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R7 P0-10 (end-to-end): A truncated trailing watch frame at clean HTTP EOF
+// must fail with WatchEnd::ProtocolError + Violation and NEVER resume past it.
+#[test]
+fn r7_p0_10_truncated_watch_frame_at_clean_eof_is_protocol_violation() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy = R7Proxy::start(
+            server.local_addr(),
+            R7ProxyMode::TruncatedWatchFrameAtCleanEof,
+        )
+        .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 11;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 20;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert_eq!(
+            proxy.watch_request_count(),
+            1,
+            "driver must NOT resume after a truncated trailing frame at clean HTTP EOF"
+        );
+        assert_eq!(
+            report.watch_runs[0].end,
+            WatchEnd::ProtocolError,
+            "expected ProtocolError, got {:?}",
+            report.watch_runs
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R7 P1-11: A non-recoverable API error (500 or 403) when opening a resumed
+// watch stream must NOT be retried even if a second resume would succeed or
+// return 410 Gone.
+#[test]
+fn r7_p1_11_nonrecoverable_resume_error_retained_even_when_second_resume_succeeds_or_410() {
+    rt().block_on(async {
+        for (first_status, then_410) in [(500u16, false), (403u16, true)] {
+            let server =
+                bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::NonRecoverableFirstResume {
+                    first_status,
+                    then_410,
+                },
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.workers = 1;
+            cfg.ops_per_worker = 4;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+            cfg.watch_timeout_seconds = 1;
+            cfg.quiet_before_drain = Duration::from_millis(2200);
+            cfg.watch_drain_timeout = Duration::from_secs(2);
+
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(proxy.was_fault_injected());
+            assert_eq!(
+                proxy.watch_request_count(),
+                2,
+                "first_status={first_status} then_410={then_410}: must stop after first terminal resume error (no 2nd resume)"
+            );
+            assert_eq!(
+                report.watch_runs[0].end,
+                WatchEnd::ServerError,
+                "first_status={first_status} then_410={then_410}: {:?}",
+                report.watch_runs
+            );
+            assert_eq!(
+                report.verdict(),
+                RunVerdict::Violation,
+                "first_status={first_status} then_410={then_410}: non-recoverable resume error must remain Violation"
+            );
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R7 P1-12 (end-to-end): Scoped final List adding `binaryData` or clearing
+// `metadata.namespace` must be rejected as a protocol violation.
+#[test]
+fn r7_p1_12_list_binary_data_and_empty_namespace_rejected() {
+    rt().block_on(async {
+        for add_binary_data in [true, false] {
+            let server = bind_apiserver(MvccCacher::new()).await;
+            let drain_seen = Arc::new(AtomicBool::new(false));
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::TamperFinalList {
+                    drain_seen,
+                    add_binary_data,
+                },
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.workers = 1;
+            cfg.ops_per_worker = 4;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+
+            let res = run_http_linearizability(&cfg).await;
+            assert!(proxy.was_fault_injected());
+            match res {
+                Err(e) => {
+                    assert_eq!(
+                        e.kind,
+                        DriverErrorKind::ProtocolViolation,
+                        "add_binary_data={add_binary_data}: expected ProtocolViolation, got {e:?}"
+                    );
+                }
+                Ok(report) => {
+                    assert_eq!(
+                        report.verdict(),
+                        RunVerdict::Violation,
+                        "add_binary_data={add_binary_data}: tampered List must NOT pass"
+                    );
+                }
+            }
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R7 P1-13: Malformed successful HTTP 200 GET, UPDATE, and DELETE response
+// bodies must produce RunVerdict::Violation even when watches & final List are valid.
+#[test]
+fn r7_p1_13_malformed_successful_crud_responses_fail_as_violation() {
+    rt().block_on(async {
+        for method in ["GET", "PUT", "DELETE"] {
+            let server = bind_apiserver(MvccCacher::new()).await;
+            let drain_seen = Arc::new(AtomicBool::new(false));
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::CorruptCrudSuccessBody { method, drain_seen },
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.seed = 42;
+            cfg.workers = 2;
+            cfg.ops_per_worker = 25;
+            cfg.key_count = 2;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(
+                proxy.was_fault_injected(),
+                "method={method}: proxy must have corrupted a 200 response"
+            );
+            assert_eq!(
+                report.verdict(),
+                RunVerdict::Violation,
+                "method={method}: malformed 200 {method} response must produce Violation, not {:?}",
+                report.verdict()
+            );
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R7 P1-14: The advertised checker timeout must cover watch validation (returning
+// Inconclusive on expiry while preserving any violations already proved).
+#[test]
+fn r7_p1_14_checker_timeout_covers_watch_validation_and_preserves_proved_violations() {
+    rt().block_on(async {
+        // (a) Zero checker timeout on a clean run -> Inconclusive + checker_budget_exhausted,
+        //     AND watch_validation must also respect the expired deadline (never Ok!).
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 2;
+        cfg.ops_per_worker = 8;
+        cfg.key_count = 2;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        cfg.check_config.timeout = Some(Duration::ZERO);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert_eq!(report.verdict(), RunVerdict::Inconclusive);
+        assert!(report.checker_budget_exhausted());
+        assert!(
+            report.watch_validation.is_err(),
+            "watch_validation must NOT return Ok after checker timeout expired: {:?}",
+            report.watch_validation
+        );
+        server.shutdown().await;
+
+        // (b) Expired checker timeout when a watch protocol violation was ALREADY
+        //     proved must preserve RunVerdict::Violation!
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy =
+            WatchFaultProxy::start(server.local_addr(), WatchProxyFault::MalformedWireFrame).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 11;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 20;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        cfg.check_config.timeout = Some(Duration::ZERO);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(proxy.was_fault_injected());
+        assert_eq!(report.watch_runs[0].end, WatchEnd::ProtocolError);
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "already-proved ProtocolViolation must NOT be lost when checker timeout expires: {:?}",
+            report.watch_validation
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R7 P1-15: A copied replacement carrying the same `(name, create_nonce)` and
+// attempt marker but a DIFFERENT UID must NOT qualify as an injected-fault survivor.
+#[test]
+fn r7_p1_15_copied_replacement_with_different_uid_rejected() {
+    let injected: BTreeSet<String> = ["nonce-1".to_owned()].into_iter().collect();
+    let committed: BTreeSet<(String, String, String)> = [(
+        "p-k0".to_owned(),
+        "uid-original-committed".to_owned(),
+        "nonce-1".to_owned(),
+    )]
+    .into_iter()
+    .collect();
+    let copied = CleanupUnconfirmed {
+        unresolved_creates: vec![UnresolvedCreate {
+            key: "p-k0".to_owned(),
+            create_nonce: "nonce-1".to_owned(),
+            op_id: Some(0),
+            detail: Some("uncertain".to_owned()),
+        }],
+        unowned_objects: vec![UnownedObject {
+            name: "p-k0".to_owned(),
+            uid: "uid-copied-replacement".to_owned(),
+            carries_attempt_marker: true,
+            create_nonce: Some("nonce-1".to_owned()),
+        }],
+    };
+    assert!(
+        classify_cleanup_unconfirmed(&copied, &injected, &committed, None).is_err(),
+        "copied replacement with a different UID must be rejected even with matching nonce & attempt marker"
+    );
+    // Nearest legal case: exact `(name, uid, nonce)` tuple matches.
+    let exact = CleanupUnconfirmed {
+        unresolved_creates: copied.unresolved_creates,
+        unowned_objects: vec![UnownedObject {
+            name: "p-k0".to_owned(),
+            uid: "uid-original-committed".to_owned(),
+            carries_attempt_marker: true,
+            create_nonce: Some("nonce-1".to_owned()),
+        }],
+    };
+    assert!(
+        classify_cleanup_unconfirmed(&exact, &injected, &committed, None).is_ok(),
+        "exact (name, uid, nonce) from CommittedThenError must be accepted"
     );
 }

@@ -388,6 +388,17 @@ fn main() {
         }
     }
 
+    if report.has_crud_protocol_error() {
+        for op in &report.operations {
+            if let rk_dst::kv_model::KvOutput::ProtocolError { detail } = &op.output {
+                eprintln!(
+                    "crud_protocol_error: op#{} ({:?}): {detail}",
+                    op.id, op.input
+                );
+            }
+        }
+    }
+
     if let Some(cleanup_err) = &report.cleanup_error {
         eprintln!("cleanup: FAILED — {cleanup_err}");
     }

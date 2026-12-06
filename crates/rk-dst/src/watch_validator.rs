@@ -9,6 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -275,6 +276,10 @@ pub struct WatchValidationContext<'a> {
     pub op_uids: Option<&'a BTreeMap<usize, String>>,
     /// `key -> metadata.uid` captured from the final quorum List.
     pub final_uids: Option<&'a BTreeMap<String, String>>,
+    /// Optional absolute wall-clock deadline covering watch validation (R7 P1-14).
+    /// Expiry produces `WatchViolationKind::SearchBudgetExhausted` (inconclusive)
+    /// while preserving any violations already proved.
+    pub deadline: Option<Instant>,
 }
 
 /// Summary report returned when [`WatchValidator::validate`] succeeds.
@@ -321,6 +326,10 @@ struct StreamSummary {
     expected_baseline_uids: BTreeMap<String, String>,
     watchlist_initial_map: Option<BTreeMap<String, LiveEntry>>,
     watchlist_initial_uids: BTreeMap<String, String>,
+    /// Every WatchList initial ADDED entry delivered so far `(raw_index, key, entry, uid, recv_ns)`,
+    /// populated immediately as events arrive even if the stream stops before
+    /// `k8s.io/initial-events-end` (R7 P0-8).
+    watchlist_delivered_initial: Vec<(usize, String, LiveEntry, Option<String>, u64)>,
     watchlist_end_rv: Option<u64>,
     watchlist_end_recv_ns: Option<u64>,
     watchlist_end_raw_index: Option<usize>,
@@ -397,6 +406,7 @@ struct CrudMutation {
     /// Recorded object `metadata.uid` from the HTTP response, when known.
     uid: Option<String>,
     call_ns: u64,
+    return_ns: u64,
     definite: bool,
 }
 
@@ -570,7 +580,36 @@ impl WatchValidator {
         let mut bookmarks_observed = 0usize;
         let mut initial_events_end_observed = 0usize;
 
+        // Always preserve every wire/selector protocol violation already
+        // captured while reading streams, even if the checker deadline has
+        // already expired (R7 P1-14).
         for stream in streams {
+            for issue in &stream.protocol_issues {
+                violations.push(WatchViolation {
+                    kind: issue.kind,
+                    watch_id: stream.watch_id,
+                    event_index: issue.event_index,
+                    key: issue.key.clone(),
+                    rv: issue.rv,
+                    message: issue.message.clone(),
+                });
+            }
+        }
+
+        let mut timed_out = false;
+        for stream in streams {
+            if ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::SearchBudgetExhausted,
+                    watch_id: stream.watch_id,
+                    event_index: None,
+                    key: None,
+                    rv: None,
+                    message: "watch validation exceeded checker timeout".to_owned(),
+                });
+                break;
+            }
             total_events += stream.events.len();
             let (summary, bm, iee) =
                 self.validate_single_stream(stream, initial_rv, &mut violations);
@@ -579,18 +618,54 @@ impl WatchValidator {
             summaries.push(summary);
         }
 
-        let crud_mutations_verified = self.validate_against_crud(
-            &summaries,
-            ops,
-            initial_rv,
-            initial_live,
-            final_rv,
-            final_live,
-            ctx,
-            &mut violations,
-        );
+        let crud_mutations_verified = if timed_out {
+            0
+        } else {
+            self.validate_against_crud(
+                &summaries,
+                ops,
+                initial_rv,
+                initial_live,
+                final_rv,
+                final_live,
+                ctx,
+                &mut violations,
+            )
+        };
 
-        Self::validate_cross_watch(&summaries, &mut violations);
+        if !timed_out {
+            if ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+                if !violations
+                    .iter()
+                    .any(|v| v.kind == WatchViolationKind::SearchBudgetExhausted)
+                {
+                    violations.push(WatchViolation {
+                        kind: WatchViolationKind::SearchBudgetExhausted,
+                        watch_id: summaries.first().map_or(0, |s| s.watch_id),
+                        event_index: None,
+                        key: None,
+                        rv: None,
+                        message: "watch validation exceeded checker timeout".to_owned(),
+                    });
+                }
+            } else {
+                Self::validate_cross_watch(&summaries, &mut violations);
+                if ctx.deadline.is_some_and(|d| Instant::now() >= d)
+                    && !violations
+                        .iter()
+                        .any(|v| v.kind == WatchViolationKind::SearchBudgetExhausted)
+                {
+                    violations.push(WatchViolation {
+                        kind: WatchViolationKind::SearchBudgetExhausted,
+                        watch_id: summaries.first().map_or(0, |s| s.watch_id),
+                        event_index: None,
+                        key: None,
+                        rv: None,
+                        message: "watch validation exceeded checker timeout".to_owned(),
+                    });
+                }
+            }
+        }
 
         if violations.is_empty() {
             Ok(WatchReport {
@@ -618,23 +693,11 @@ impl WatchValidator {
         let mut initial_keys: BTreeSet<String> = BTreeSet::new();
         let mut watchlist_initial_map: Option<BTreeMap<String, LiveEntry>> = None;
         let mut watchlist_initial_uids: BTreeMap<String, String> = BTreeMap::new();
+        let mut watchlist_delivered_initial: Vec<(usize, String, LiveEntry, Option<String>, u64)> =
+            Vec::new();
         let mut watchlist_end_rv: Option<u64> = None;
         let mut watchlist_end_recv_ns: Option<u64> = None;
         let mut watchlist_end_raw_index: Option<usize> = None;
-
-        // Report every wire codec, object decode, payload, or selector violation
-        // captured while reading this stream; none may be erased by reconnects
-        // or driver deadlines (R6 findings 8 & 9).
-        for issue in &stream.protocol_issues {
-            violations.push(WatchViolation {
-                kind: issue.kind,
-                watch_id: stream.watch_id,
-                event_index: issue.event_index,
-                key: issue.key.clone(),
-                rv: issue.rv,
-                message: issue.message.clone(),
-            });
-        }
 
         // For WatchList, `live` starts empty and is populated by initial ADDED events;
         // `stream.initial_state` holds the expected pre-worker baseline for verification.
@@ -807,14 +870,21 @@ impl WatchValidator {
                     });
                 }
                 max_initial_rv = max_initial_rv.max(ev.rv);
+                let init_entry = LiveEntry {
+                    value: value.clone().unwrap_or_default(),
+                    rv: ev.rv,
+                };
                 if let Some(map) = live.as_mut() {
-                    map.insert(
+                    map.insert(key.clone(), init_entry.clone());
+                }
+                if ev.kind == WatchEventKind::Added && value.is_some() {
+                    watchlist_delivered_initial.push((
+                        idx,
                         key.clone(),
-                        LiveEntry {
-                            value: value.clone().unwrap_or_default(),
-                            rv: ev.rv,
-                        },
-                    );
+                        init_entry,
+                        ev.uid.clone(),
+                        ev.recv_ns,
+                    ));
                 }
                 if let Some(uid) = &ev.uid {
                     if uid.is_empty() {
@@ -1114,6 +1184,7 @@ impl WatchValidator {
                 },
                 watchlist_initial_map,
                 watchlist_initial_uids,
+                watchlist_delivered_initial,
                 watchlist_end_rv,
                 watchlist_end_recv_ns,
                 watchlist_end_raw_index,
@@ -1357,9 +1428,12 @@ impl WatchValidator {
         if final_rv > 0 {
             exact_list_snaps.insert(final_rv, final_live);
         }
-        // Earliest completion of a List that returned the final observation:
-        // a request invoked after it cannot have shaped that observation.
+        // Earliest completion (and latest invocation) of a List that returned
+        // the final observation: a request invoked after `final_list_return_ns`
+        // cannot have shaped it, and a definite op completing strictly before
+        // `final_list_call_ns` must have committed by `final_rv`.
         let mut final_list_return_ns: Option<u64> = None;
+        let mut final_list_call_ns: Option<u64> = None;
         for op in ops {
             match (&op.input, &op.output) {
                 (KvInput::Get { key, .. }, KvOutput::Found { value, rv })
@@ -1385,6 +1459,10 @@ impl WatchValidator {
                     if final_rv > 0 && *list_rv == final_rv && items == final_live {
                         final_list_return_ns =
                             Some(final_list_return_ns.map_or(op.return_, |t| t.min(op.return_)));
+                        if matches!(mode, ListRvMode::Quorum) && op.call > 0 {
+                            final_list_call_ns =
+                                Some(final_list_call_ns.map_or(op.call, |t| t.max(op.call)));
+                        }
                     }
                     for (k, e) in items {
                         read_confirmed_rvs
@@ -1471,6 +1549,7 @@ impl WatchValidator {
                         expected_prev_rv: None,
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: true,
                     });
                 }
@@ -1500,6 +1579,7 @@ impl WatchValidator {
                         expected_prev_rv: Some(*expected_rv),
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: true,
                     });
                 }
@@ -1530,6 +1610,7 @@ impl WatchValidator {
                         expected_prev_rv: None,
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: false,
                     });
                 }
@@ -1567,6 +1648,7 @@ impl WatchValidator {
                         expected_prev_rv: Some(*expected_rv),
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: false,
                     });
                 }
@@ -1597,6 +1679,7 @@ impl WatchValidator {
                         expected_prev_rv: prev_rv.or(*precondition_rv),
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: true,
                     });
                 }
@@ -1615,6 +1698,7 @@ impl WatchValidator {
                         expected_prev_rv: *precondition_rv,
                         uid: op_uid,
                         call_ns: op.call,
+                        return_ns: op.return_,
                         definite: false,
                     });
                 }
@@ -1692,6 +1776,17 @@ impl WatchValidator {
         }
 
         for s in summaries {
+            if ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::SearchBudgetExhausted,
+                    watch_id: s.watch_id,
+                    event_index: None,
+                    key: None,
+                    rv: s.required_fence_rv,
+                    message: "watch validation exceeded checker timeout".to_owned(),
+                });
+                break;
+            }
             // 0. Positive sentinel fence coverage & clean completion check (P1-3).
             if self.config.require_clean_completion && !s.completed_cleanly {
                 violations.push(WatchViolation {
@@ -1723,7 +1818,9 @@ impl WatchValidator {
             }
 
             // 1. Verify KEP-3157 WatchList initial snapshot map against pre-worker
-            //    baseline or verified snapshot at `initial-events-end` RV (P1-6).
+            //    baseline or verified snapshot at `initial-events-end` RV (P1-6),
+            //    AND validate every delivered pre-worker initial entry immediately
+            //    even if the stream stopped before the initial-end bookmark (R7 P0-8).
             if s.send_initial_events {
                 if let (Some(init_map), Some(end_rv)) =
                     (&s.watchlist_initial_map, s.watchlist_end_rv)
@@ -1735,6 +1832,15 @@ impl WatchValidator {
                         initial_rv,
                         initial_live,
                         &mutations,
+                        violations,
+                    );
+                } else if !s.watchlist_delivered_initial.is_empty() {
+                    Self::validate_partial_watchlist_initial_entries(
+                        s,
+                        initial_rv,
+                        initial_live,
+                        &mutations,
+                        self.config.check_realtime_causality,
                         violations,
                     );
                 }
@@ -1944,18 +2050,19 @@ impl WatchValidator {
                 violations,
             );
 
-            // 5. Final-state convergence at the scoped fence RV (`Exact(sentinel_rv)`)
-            //    and/or `final_rv` without false failures when a late-committing write
-            //    commits strictly after `sentinel_rv` (P1-4, R6 findings 4 & 5).
+            // 5. Final-state convergence at BOTH the scoped fence RV (`Exact(sentinel_rv)`)
+            //    AND `final_rv` against the same history (P1-4, R6 findings 4 & 5,
+            //    R7 P1-5, P1-6, P1-7, P1-12, P1-14).
             if self.config.check_final_convergence
                 && s.completed_cleanly
                 && fence_or_final > 0
                 && s.max_rv >= fence_or_final
             {
-                let mut checked_exact = false;
+                // 5a. If an `Exact(fence_rv)` snapshot was observed, always check
+                //     the stream's state at `fence_rv` against it — WITHOUT
+                //     skipping final List convergence below (R7 P1-5).
                 if let Some(fence_rv) = s.required_fence_rv {
                     if let Some(expected_at_fence) = exact_list_snaps.get(&fence_rv) {
-                        checked_exact = true;
                         if let Some(reconstructed) = s.state_at_rv(fence_rv) {
                             if reconstructed != **expected_at_fence {
                                 violations.push(WatchViolation {
@@ -1973,8 +2080,9 @@ impl WatchValidator {
                         }
                     }
                 }
+                // 5b. Independently validate the final List observation `(final_rv, final_live)`
+                //     and compare known UIDs for unchanged object versions (R7 P1-5 & P1-12).
                 if final_rv > 0 && s.max_rv >= final_rv {
-                    checked_exact = true;
                     if let Some(reconstructed) = s.state_at_rv(final_rv) {
                         if reconstructed != *final_live {
                             violations.push(WatchViolation {
@@ -2009,18 +2117,46 @@ impl WatchValidator {
                             }
                         }
                     }
-                }
-                if !checked_exact {
+                } else if final_rv > 0 {
                     if let Some(reconstructed) = s.state_at_rv(s.max_rv) {
+                        // R7 P1-12: even when `final_rv > s.max_rv` (e.g. unrelated
+                        // activity advanced cluster RV), every object whose RV in
+                        // `final_live` is `<= s.max_rv` is an UNCHANGED version, so
+                        // its UID MUST match the watch's known UID at `s.max_rv`.
+                        if let Some(final_uids) = ctx.final_uids {
+                            let watch_uids = s.uids_at_rv(s.max_rv);
+                            for (k, fin_entry) in final_live {
+                                if fin_entry.rv <= s.max_rv {
+                                    if let (Some(exp_uid), Some(got_uid)) =
+                                        (final_uids.get(k), watch_uids.get(k))
+                                    {
+                                        if got_uid != exp_uid {
+                                            violations.push(WatchViolation {
+                                                kind: WatchViolationKind::FinalStateMismatch,
+                                                watch_id: s.watch_id,
+                                                event_index: None,
+                                                key: Some(k.clone()),
+                                                rv: Some(final_rv),
+                                                message: format!(
+                                                    "watch#{} live UID for unchanged {k:?}@rv={} ({got_uid:?}) != final quorum List UID ({exp_uid:?}) at final_rv={final_rv}",
+                                                    s.watch_id, fin_entry.rv
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // Upstream structure: when the KV checker produced an
-                        // accepted witness, validate convergence directly
-                        // against that same witness's snapshot chain (one
-                        // shared global timeline across all keys).
+                        // accepted witness, validate BOTH `s.max_rv` AND `final_rv`
+                        // against that same witness's snapshot chain (R7 P1-5).
                         if let Some(witness) = ctx.witness {
-                            let matches_witness = witness_snapshot_matches_at(
+                            let matches_witness = witness_snapshots_match_pair(
                                 &witness.snapshots,
                                 s.max_rv,
                                 &reconstructed,
+                                final_rv,
+                                final_live,
                             );
                             if !matches_witness {
                                 violations.push(WatchViolation {
@@ -2030,23 +2166,28 @@ impl WatchValidator {
                                     key: None,
                                     rv: Some(fence_or_final),
                                     message: format!(
-                                        "watch#{} reconstructed state at rv={} ({reconstructed:?}) incompatible with accepted KV witness at rv={}",
-                                        s.watch_id, s.max_rv, s.max_rv
+                                        "watch#{} reconstructed state at rv={} ({reconstructed:?}) and final List at rv={final_rv} ({final_live:?}) are incompatible with accepted KV witness",
+                                        s.watch_id, s.max_rv
                                     ),
                                 });
                             }
                         } else {
                             // Standalone fallback (no KV witness supplied, or
                             // Porcupine returned Illegal/Unknown): search
-                            // jointly across all changed keys with shared
-                            // revision constraints (R6 findings 4 & 5).
+                            // jointly across all changed keys AND mandatory
+                            // late commits with shared revision constraints
+                            // (R6 findings 4 & 5, R7 P1-6, P1-7, P1-14).
                             match self.late_commits_explain_final_state(
                                 s.max_rv,
                                 final_rv,
                                 &reconstructed,
                                 final_live,
+                                final_list_call_ns,
                                 final_list_return_ns,
+                                &committed_writes,
+                                &quorum_list_calls,
                                 &mutations,
+                                ctx.deadline,
                                 &mut event_adj,
                                 &mut matched_by_mut,
                             ) {
@@ -2072,7 +2213,7 @@ impl WatchValidator {
                                         key: None,
                                         rv: Some(fence_or_final),
                                         message: format!(
-                                            "watch#{} standalone late-commit convergence search exhausted its {} node budget at rv={}..={final_rv} (inconclusive)",
+                                            "watch#{} standalone late-commit convergence search exhausted its {} node/timeout budget at rv={}..={final_rv} (inconclusive)",
                                             s.watch_id,
                                             self.config.late_chain_node_budget,
                                             s.max_rv
@@ -2131,6 +2272,26 @@ impl WatchValidator {
                 continue;
             }
             let in_baseline = initial_live.get(k) == Some(entry);
+            let got_uid = s.watchlist_initial_uids.get(k).map(String::as_str);
+            if in_baseline {
+                if let (Some(exp_uid), Some(actual_uid)) =
+                    (s.expected_baseline_uids.get(k).map(String::as_str), got_uid)
+                {
+                    if actual_uid != exp_uid {
+                        violations.push(WatchViolation {
+                            kind: WatchViolationKind::InvalidWatchListInitialEvent,
+                            watch_id: s.watch_id,
+                            event_index: s.watchlist_end_raw_index,
+                            key: Some(k.clone()),
+                            rv: Some(entry.rv),
+                            message: format!(
+                                "WatchList initial entry {k:?} at rv={} carried UID {actual_uid:?} != baseline UID {exp_uid:?}",
+                                entry.rv
+                            ),
+                        });
+                    }
+                }
+            }
             let from_mutation = mutations.iter().any(|m| {
                 matches!(m.kind, WatchEventKind::Added | WatchEventKind::Modified)
                     && m.key == *k
@@ -2138,6 +2299,10 @@ impl WatchValidator {
                     && m.allowed_rvs
                         .as_ref()
                         .is_none_or(|rvs| rvs.contains(&entry.rv))
+                    && match (m.uid.as_deref(), got_uid) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
             });
             if !in_baseline && !from_mutation {
                 violations.push(WatchViolation {
@@ -2241,11 +2406,84 @@ impl WatchValidator {
         }
     }
 
-    /// Standalone fallback final-state check for a stream that drained cleanly
-    /// at `max_rv` below `final_rv` when neither an `Exact(sentinel_rv)`
-    /// snapshot nor a shared [`KvWitness`] is available.
+    /// Immediately validates every WatchList initial `ADDED` entry that arrived
+    /// before the stream ended (even when `k8s.io/initial-events-end` never
+    /// arrived due to a driver deadline or compaction; R7 P0-8).
     ///
-    /// # Acceptance-path condition (R6 findings 4 & 5)
+    /// Only missing entries or the missing bookmark require waiting for
+    /// completion; a corrupt value, wrong UID, or phantom initial object is
+    /// proved immediately and can never be downgraded to `Inconclusive`.
+    fn validate_partial_watchlist_initial_entries(
+        s: &StreamSummary,
+        initial_rv: u64,
+        initial_live: &BTreeMap<String, LiveEntry>,
+        mutations: &[CrudMutation],
+        check_realtime_causality: bool,
+        violations: &mut Vec<WatchViolation>,
+    ) {
+        let expected_base = s.expected_baseline.as_ref().unwrap_or(initial_live);
+        let earliest_op_call = mutations.iter().map(|m| m.call_ns).min();
+        for (raw_idx, k, entry, uid_opt, recv_ns) in &s.watchlist_delivered_initial {
+            let in_baseline = expected_base.get(k) == Some(entry);
+            if in_baseline {
+                if let (Some(exp_uid), Some(got_uid)) = (
+                    s.expected_baseline_uids.get(k).map(String::as_str),
+                    uid_opt.as_deref(),
+                ) {
+                    if got_uid != exp_uid {
+                        violations.push(WatchViolation {
+                            kind: WatchViolationKind::InvalidWatchListInitialEvent,
+                            watch_id: s.watch_id,
+                            event_index: Some(*raw_idx),
+                            key: Some(k.clone()),
+                            rv: Some(entry.rv),
+                            message: format!(
+                                "WatchList initial entry {k:?} at rv={} carried UID {got_uid:?} != baseline UID {exp_uid:?}",
+                                entry.rv
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+            let strictly_pre_worker = entry.rv <= initial_rv
+                || (*recv_ns > 0 && earliest_op_call.is_some_and(|c| *recv_ns < c));
+            let from_mutation = !strictly_pre_worker
+                && mutations.iter().any(|m| {
+                    matches!(m.kind, WatchEventKind::Added | WatchEventKind::Modified)
+                        && m.key == *k
+                        && m.value.as_deref() == Some(entry.value.as_str())
+                        && m.allowed_rvs
+                            .as_ref()
+                            .is_none_or(|rvs| rvs.contains(&entry.rv))
+                        && match (m.uid.as_deref(), uid_opt.as_deref()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        }
+                        && (!check_realtime_causality || *recv_ns == 0 || m.call_ns <= *recv_ns)
+                });
+            if !from_mutation {
+                violations.push(WatchViolation {
+                    kind: WatchViolationKind::InvalidWatchListInitialEvent,
+                    watch_id: s.watch_id,
+                    event_index: Some(*raw_idx),
+                    key: Some(k.clone()),
+                    rv: Some(entry.rv),
+                    message: format!(
+                        "WatchList initial entry {k:?}={:?}@{} does not match baseline ({:?}) or any permissible recorded CRUD mutation",
+                        entry.value,
+                        entry.rv,
+                        expected_base.get(k)
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Standalone fallback final-state check for a stream that drained cleanly
+    /// at `max_rv` below `final_rv` when no shared [`KvWitness`] is available.
+    ///
+    /// # Acceptance-path condition (R6 findings 4 & 5, R7 P1-6, P1-7, P1-14)
     ///
     /// Returns [`LateChainOutcome::Found`] **iff**:
     /// 1. Every key present in `final_live` with `entry.rv <= max_rv` matches
@@ -2253,30 +2491,45 @@ impl WatchValidator {
     /// 2. There exists a **joint** family of per-key chains of distinct recorded
     ///    mutations (invoked before `final_list_return_ns`, none reused by any
     ///    delivered event on this stream or by another key's chain) transforming
-    ///    each changed key from its `reconstructed` version to its `final_live`
-    ///    version, respecting every link's precondition and `allowed_rvs`, such
-    ///    that all links **across all changed keys simultaneously** admit
-    ///    pairwise-distinct commit revisions in `(max_rv, final_rv]` (checked
-    ///    exactly via Earliest-Deadline-First interval assignment).
-    ///
-    /// Returns [`LateChainOutcome::Contradiction`] when the search exhaustively
-    /// proves no such joint assignment exists (emitting `FinalStateMismatch`),
-    /// and [`LateChainOutcome::BudgetExhausted`] when `late_chain_node_budget`
-    /// is hit (emitting `SearchBudgetExhausted` — inconclusive, never a server
-    /// violation and never a pass). Preconditions and revision bounds are
-    /// checked BEFORE charging the node budget.
-    #[allow(clippy::too_many_arguments)]
+    ///    every changed key (and every key with a mandatory commit in
+    ///    `(max_rv, final_rv]`) from its `reconstructed` version to its
+    ///    `final_live` version, INCLUDING every mandatory commit and its
+    ///    occupied revision, admitting definite Deletes whose timing places them
+    ///    after the fence, and respecting every link's precondition and
+    ///    `allowed_rvs`, such that all links **across all keys simultaneously**
+    ///    admit pairwise-distinct commit revisions in `(max_rv, final_rv]`
+    ///    (checked exactly via Earliest-Deadline-First interval assignment).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        clippy::too_many_lines,
+        clippy::cognitive_complexity
+    )]
     fn late_commits_explain_final_state(
         &self,
         max_rv: u64,
         final_rv: u64,
         reconstructed: &BTreeMap<String, LiveEntry>,
         final_live: &BTreeMap<String, LiveEntry>,
+        final_list_call_ns: Option<u64>,
         final_list_return_ns: Option<u64>,
+        committed_writes: &[(
+            Option<WatchEventKind>,
+            String,
+            String,
+            Option<String>,
+            u64,
+            u64,
+        )],
+        quorum_list_calls: &[(u64, u64)],
         mutations: &[CrudMutation],
+        deadline: Option<Instant>,
         event_adj: &mut Vec<(usize, Vec<usize>)>,
         matched_by_mut: &mut [Option<usize>],
     ) -> LateChainOutcome {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return LateChainOutcome::BudgetExhausted;
+        }
         for (k, fin_entry) in final_live {
             if fin_entry.rv <= max_rv && reconstructed.get(k) != Some(fin_entry) {
                 return LateChainOutcome::Contradiction;
@@ -2285,56 +2538,156 @@ impl WatchValidator {
         let rv_cap = if final_rv > 0 { final_rv } else { u64::MAX };
         let invoked_in_time =
             |m: &CrudMutation| final_list_return_ns.is_none_or(|t| m.call_ns <= t);
-        let changed_keys: BTreeSet<&String> = reconstructed
+
+        // Latest invocation time of any definite committed write or quorum List
+        // proven to have committed at `<= max_rv`. A definite op that returned
+        // strictly before this invocation could not have committed after `max_rv`.
+        let max_call_at_or_below_max_rv = committed_writes
+            .iter()
+            .filter(|(kind_opt, _, _, _, rv, call)| {
+                kind_opt.is_some() && *rv <= max_rv && *call > 0
+            })
+            .map(|(_, _, _, _, _, call)| *call)
+            .chain(
+                quorum_list_calls
+                    .iter()
+                    .filter(|&&(rv, _)| rv <= max_rv)
+                    .map(|&(_, call)| call),
+            )
+            .max()
+            .unwrap_or(0);
+
+        // Identify mandatory commits in `(max_rv, rv_cap]` and their occupied
+        // revisions (R7 P1-6):
+        //  - Every definite Create/Update with singleton RV in `(max_rv, rv_cap]`
+        //  - Every read-confirmed Unknown write RV in `(max_rv, rv_cap]`
+        //  - Every definite Delete whose precondition/timing places it strictly
+        //    inside `(max_rv, rv_cap]`
+        let mut mandatory_muts_by_key: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut mandatory_read_confirmed_by_key: BTreeMap<&str, Vec<(String, u64)>> =
+            BTreeMap::new();
+        let mut definite_mandatory_rvs: BTreeSet<u64> = BTreeSet::new();
+        for (m_idx, m) in mutations.iter().enumerate() {
+            if m.definite {
+                if let Some(rv) = m.singleton_rv() {
+                    if rv > max_rv && rv <= rv_cap {
+                        if !definite_mandatory_rvs.insert(rv) {
+                            return LateChainOutcome::Contradiction;
+                        }
+                        mandatory_muts_by_key
+                            .entry(m.key.as_str())
+                            .or_default()
+                            .push(m_idx);
+                    }
+                } else if m.kind == WatchEventKind::Deleted {
+                    let after_fence = m.expected_prev_rv.is_some_and(|pr| pr > max_rv);
+                    let before_final =
+                        final_list_call_ns.is_some_and(|fc| m.return_ns > 0 && m.return_ns < fc);
+                    if after_fence && before_final {
+                        mandatory_muts_by_key
+                            .entry(m.key.as_str())
+                            .or_default()
+                            .push(m_idx);
+                    }
+                }
+            }
+        }
+        let mut all_mandatory_rvs = definite_mandatory_rvs.clone();
+        for (_, key, value, _, rv, _) in committed_writes {
+            if *rv > max_rv && *rv <= rv_cap && !definite_mandatory_rvs.contains(rv) {
+                if !all_mandatory_rvs.insert(*rv) {
+                    return LateChainOutcome::Contradiction;
+                }
+                mandatory_read_confirmed_by_key
+                    .entry(key.as_str())
+                    .or_default()
+                    .push((value.clone(), *rv));
+            }
+        }
+
+        let search_keys: BTreeSet<&str> = reconstructed
             .keys()
             .filter(|k| !final_live.contains_key(*k))
+            .map(String::as_str)
             .chain(
                 final_live
                     .iter()
                     .filter(|(_, e)| e.rv > max_rv)
-                    .map(|(k, _)| k),
+                    .map(|(k, _)| k.as_str()),
             )
+            .chain(mandatory_muts_by_key.keys().copied())
+            .chain(mandatory_read_confirmed_by_key.keys().copied())
             .collect();
-        if changed_keys.is_empty() {
+        if search_keys.is_empty() {
             return LateChainOutcome::Found;
         }
-        // Every changed key needs at least one distinct revision strictly in
-        // `(max_rv, rv_cap]`; if fewer revisions exist in total, fail fast.
-        if rv_cap.saturating_sub(max_rv) < u64::try_from(changed_keys.len()).unwrap_or(u64::MAX) {
-            return LateChainOutcome::Contradiction;
-        }
 
-        let mut specs = Vec::with_capacity(changed_keys.len());
-        for key in changed_keys {
-            // A Delete that returned success before the stream drained has
-            // its own DELETED event on the stream; only an ambiguous one can
-            // still commit afterwards.
+        let mut specs = Vec::with_capacity(search_keys.len());
+        let mut total_min_links = 0usize;
+        for key in search_keys {
+            // Admit ALL late-eligible mutations on `key`, INCLUDING definite
+            // Deletes whose timing does not force them at or before `max_rv`
+            // (R7 P1-6); `claim()` enforces non-overlap with stream events.
             let candidates: Vec<usize> = mutations
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| {
-                    m.key == *key
-                        && invoked_in_time(m)
-                        && match m.kind {
-                            WatchEventKind::Added | WatchEventKind::Modified => true,
-                            WatchEventKind::Deleted => !m.definite,
-                            WatchEventKind::Bookmark | WatchEventKind::Error => false,
+                    if m.key != key || !invoked_in_time(m) {
+                        return false;
+                    }
+                    match m.kind {
+                        WatchEventKind::Added | WatchEventKind::Modified => true,
+                        WatchEventKind::Deleted => {
+                            if !m.definite {
+                                true
+                            } else {
+                                !(self.config.check_realtime_causality
+                                    && m.return_ns > 0
+                                    && max_call_at_or_below_max_rv > m.return_ns)
+                            }
                         }
+                        WatchEventKind::Bookmark | WatchEventKind::Error => false,
+                    }
                 })
                 .map(|(m_idx, _)| m_idx)
                 .collect();
+            let mandatory_muts = mandatory_muts_by_key.remove(key).unwrap_or_default();
+            let mandatory_read_confirmed = mandatory_read_confirmed_by_key
+                .remove(key)
+                .unwrap_or_default();
+            if mandatory_muts
+                .iter()
+                .any(|m_idx| !candidates.contains(m_idx))
+            {
+                return LateChainOutcome::Contradiction;
+            }
             if candidates.is_empty() {
                 return LateChainOutcome::Contradiction;
             }
-            specs.push(KeySearchSpec {
-                survivor: reconstructed.get(key).map(|e| ChainHead {
-                    value: e.value.as_str(),
-                    rv: e.rv,
-                    exact: true,
-                }),
-                target: final_live.get(key),
-                candidates,
+            let survivor = reconstructed.get(key).map(|e| ChainHead {
+                value: e.value.as_str(),
+                rv: e.rv,
+                exact: true,
             });
+            let target = final_live.get(key);
+            let state_changed = reconstructed.get(key) != target;
+            let min_links = usize::from(state_changed)
+                .max(mandatory_muts.len() + mandatory_read_confirmed.len())
+                .max(1);
+            total_min_links += min_links;
+            specs.push(KeySearchSpec {
+                survivor,
+                target,
+                candidates,
+                mandatory_muts,
+                mandatory_read_confirmed,
+                min_links,
+            });
+        }
+
+        // Every mandatory/changed link needs a distinct revision in `(max_rv, rv_cap]`.
+        if rv_cap.saturating_sub(max_rv) < u64::try_from(total_min_links).unwrap_or(u64::MAX) {
+            return LateChainOutcome::Contradiction;
         }
 
         let mut search = JointLateSearch {
@@ -2345,6 +2698,7 @@ impl WatchValidator {
             max_rv,
             rv_cap,
             nodes_left: self.config.late_chain_node_budget,
+            deadline,
             budget_exhausted: false,
             event_adj,
             matched_by_mut,
@@ -2531,27 +2885,73 @@ fn bm_floor_before(global_bm_floor: &[(u64, u64)], call_ns: u64) -> u64 {
     }
 }
 
-/// Checks whether an accepted [`KvWitness`] snapshot chain contains a snapshot
-/// matching `reconstructed` that can be active at `target_rv`
-/// (`snap.rev_lo <= target_rv && next_snap.rev_hi > target_rv`).
-fn witness_snapshot_matches_at(
+/// Checks whether an accepted [`KvWitness`] snapshot chain can simultaneously
+/// realize `(first_rv, first_live)` AND `(second_rv, second_live)` (with
+/// `first_rv <= second_rv`) in the SAME history (R7 P1-5).
+fn witness_snapshots_match_pair(
     chain: &[crate::kv_model::SnapshotEntry],
-    target_rv: u64,
-    reconstructed: &BTreeMap<String, LiveEntry>,
+    first_rv: u64,
+    first_live: &BTreeMap<String, LiveEntry>,
+    second_rv: u64,
+    second_live: &BTreeMap<String, LiveEntry>,
 ) -> bool {
-    for (i, snap) in chain.iter().enumerate() {
-        if *snap.live != *reconstructed {
+    if first_rv > second_rv {
+        return false;
+    }
+    for (i, snap_i) in chain.iter().enumerate() {
+        if *snap_i.live != *first_live || snap_i.rev_lo > first_rv {
             continue;
         }
-        if snap.rev_lo > target_rv {
-            continue;
-        }
-        if let Some(next_snap) = chain.get(i + 1) {
-            if next_snap.rev_hi <= target_rv {
+        if let Some(next_i) = chain.get(i + 1) {
+            if next_i.rev_hi <= first_rv {
                 continue;
             }
         }
-        return true;
+        for (j, snap_j) in chain.iter().enumerate().skip(i) {
+            if *snap_j.live != *second_live || snap_j.rev_lo > second_rv {
+                continue;
+            }
+            if let Some(next_j) = chain.get(j + 1) {
+                if next_j.rev_hi <= second_rv {
+                    continue;
+                }
+            }
+            // Verify joint satisfiability of tightening `[rev_lo, rev_hi]` at BOTH `i` and `j`.
+            let mut bounds: Vec<(u64, u64)> = chain.iter().map(|s| (s.rev_lo, s.rev_hi)).collect();
+            bounds[i].1 = bounds[i].1.min(first_rv);
+            if let Some(next_b) = bounds.get_mut(i + 1) {
+                next_b.0 = next_b.0.max(first_rv.saturating_add(1));
+            }
+            bounds[j].1 = bounds[j].1.min(second_rv);
+            if let Some(next_b) = bounds.get_mut(j + 1) {
+                next_b.0 = next_b.0.max(second_rv.saturating_add(1));
+            }
+            let mut ok = true;
+            for k in 1..bounds.len() {
+                let min_lo = bounds[k - 1].0.saturating_add(1);
+                bounds[k].0 = bounds[k].0.max(min_lo);
+                if bounds[k].0 > bounds[k].1 {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for k in (0..bounds.len().saturating_sub(1)).rev() {
+                    if bounds[k + 1].1 == 0 {
+                        ok = false;
+                        break;
+                    }
+                    bounds[k].1 = bounds[k].1.min(bounds[k + 1].1 - 1);
+                    if bounds[k].0 > bounds[k].1 {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && bounds.first().is_none_or(|&(lo, hi)| lo <= hi) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -2585,6 +2985,9 @@ struct KeySearchSpec<'a> {
     survivor: Option<ChainHead<'a>>,
     target: Option<&'a LiveEntry>,
     candidates: Vec<usize>,
+    mandatory_muts: Vec<usize>,
+    mandatory_read_confirmed: Vec<(String, u64)>,
+    min_links: usize,
 }
 
 /// Exact `O(n log n)` check for whether `n` closed integer intervals `[lo, hi]`
@@ -2670,6 +3073,7 @@ struct JointLateSearch<'a> {
     max_rv: u64,
     rv_cap: u64,
     nodes_left: usize,
+    deadline: Option<Instant>,
     budget_exhausted: bool,
     event_adj: &'a mut Vec<(usize, Vec<usize>)>,
     matched_by_mut: &'a mut [Option<usize>],
@@ -2721,8 +3125,27 @@ impl<'a> JointLateSearch<'a> {
         last_rv: u64,
         key_links: &mut Vec<(usize, u64, u64)>,
     ) -> LateChainOutcome {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.budget_exhausted = true;
+            return LateChainOutcome::BudgetExhausted;
+        }
         let target = self.specs[key_idx].target;
-        if !key_links.is_empty() && Self::reaches_target(target, head) {
+        let mandatory_ok = key_links.len() >= self.specs[key_idx].min_links
+            && self.specs[key_idx]
+                .mandatory_muts
+                .iter()
+                .all(|&m_idx| self.used_mut[m_idx])
+            && self.specs[key_idx]
+                .mandatory_read_confirmed
+                .iter()
+                .all(|(val, rv)| {
+                    key_links.iter().any(|&(m_idx, lo, hi)| {
+                        lo == *rv
+                            && hi == *rv
+                            && self.mutations[m_idx].value.as_deref() == Some(val.as_str())
+                    })
+                });
+        if mandatory_ok && Self::reaches_target(target, head) {
             if let Some(prop_ivs) = propagate_key_link_intervals(key_links, target) {
                 let prev_chosen_len = self.chosen_intervals.len();
                 self.chosen_intervals.extend_from_slice(&prop_ivs);
@@ -2744,16 +3167,23 @@ impl<'a> JointLateSearch<'a> {
                         }
                         self.event_adj.truncate(saved_adj_len);
                         self.matched_by_mut.copy_from_slice(&saved_match);
+                        if sub == LateChainOutcome::BudgetExhausted {
+                            self.chosen_intervals.truncate(prev_chosen_len);
+                            return LateChainOutcome::BudgetExhausted;
+                        }
                     }
                 }
                 self.chosen_intervals.truncate(prev_chosen_len);
             }
         }
 
-        // Fast revision-slot bound: every link added here plus at least one
-        // link per remaining changed key must fit in `(max_rv, rv_cap]`.
-        let remaining_keys = self.specs.len() - key_idx - 1;
-        let min_links_needed = self.chosen_intervals.len() + key_links.len() + 1 + remaining_keys;
+        // Fast revision-slot bound: every link added here plus the minimum
+        // links needed for remaining keys must fit in `(max_rv, rv_cap]`.
+        let remaining_min: usize = self.specs[key_idx + 1..]
+            .iter()
+            .map(|sp| sp.min_links)
+            .sum();
+        let min_links_needed = self.chosen_intervals.len() + key_links.len() + 1 + remaining_min;
         let total_slots =
             usize::try_from(self.rv_cap.saturating_sub(self.max_rv)).unwrap_or(usize::MAX);
         if min_links_needed > total_slots {
@@ -2806,18 +3236,35 @@ impl<'a> JointLateSearch<'a> {
             }
 
             // Determine admissible `(rv_lo, rv_hi, exact)` choices for this link.
-            let choices: Vec<(u64, u64, bool)> = match &m.allowed_rvs {
-                Some(rvs) => rvs
-                    .iter()
-                    .copied()
-                    .filter(|&r| r > floor && r <= self.rv_cap)
-                    .map(|r| (r, r, true))
-                    .collect(),
-                None => match floor.checked_add(1) {
-                    Some(lowest) if lowest <= self.rv_cap => vec![(lowest, self.rv_cap, false)],
-                    _ => Vec::new(),
-                },
-            };
+            // When `m` is an unconstrained Unknown write that could satisfy a
+            // mandatory read-confirmed RV on this key, include those exact RVs
+            // first so `mandatory_ok` can match them directly.
+            let mut choices: Vec<(u64, u64, bool)> = Vec::new();
+            match &m.allowed_rvs {
+                Some(rvs) => {
+                    for &r in rvs {
+                        if r > floor && r <= self.rv_cap {
+                            choices.push((r, r, true));
+                        }
+                    }
+                }
+                None => {
+                    if !m.definite {
+                        if let Some(val) = m.value.as_deref() {
+                            for (req_val, req_rv) in &self.specs[key_idx].mandatory_read_confirmed {
+                                if req_val == val && *req_rv > floor && *req_rv <= self.rv_cap {
+                                    choices.push((*req_rv, *req_rv, true));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(lowest) = floor.checked_add(1) {
+                        if lowest <= self.rv_cap {
+                            choices.push((lowest, self.rv_cap, false));
+                        }
+                    }
+                }
+            }
             if choices.is_empty() {
                 continue;
             }
@@ -2832,8 +3279,11 @@ impl<'a> JointLateSearch<'a> {
 
             for (rv_lo, rv_hi, exact) in choices {
                 // Only charge the search budget once a candidate has passed
-                // every precondition and revision-bound check.
-                if self.nodes_left == 0 {
+                // every precondition and revision-bound check (R6 finding 5),
+                // and report exhaustion ONLY when another admissible node
+                // actually needs expansion (R7 P1-7) or the deadline expired
+                // (R7 P1-14).
+                if self.nodes_left == 0 || self.deadline.is_some_and(|d| Instant::now() >= d) {
                     self.budget_exhausted = true;
                     return LateChainOutcome::BudgetExhausted;
                 }
@@ -2866,8 +3316,7 @@ impl<'a> JointLateSearch<'a> {
                     last.1 = old_lo;
                     last.2 = old_hi;
                 }
-                if self.nodes_left == 0 {
-                    self.budget_exhausted = true;
+                if res == LateChainOutcome::BudgetExhausted {
                     return LateChainOutcome::BudgetExhausted;
                 }
             }
@@ -4871,6 +5320,7 @@ mod tests {
     // R6 finding 4: two keys' late single-object Deletes cannot both spend the
     // single remaining revision RV 6 between watch max_rv=5 and final_rv=6.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn r6_p0_4_standalone_fallback_cannot_spend_same_revision_twice_across_keys() {
         let mut initial = BTreeMap::new();
         initial.insert(
@@ -4970,22 +5420,38 @@ mod tests {
             "two revisions (6, 7) must allow both late Deletes: {ok:?}"
         );
 
+        // Include the final quorum List at RV 7 so Porcupine produces a witness
+        // realizing BOTH RV 5 (watch) and RV 7 (final List) (R7 P1-5).
+        let mut ops_with_final = ops.clone();
+        ops_with_final.push(Operation {
+            id: 2,
+            client_id: 2,
+            input: KvInput::List {
+                mode: ListRvMode::Quorum,
+            },
+            call: 30,
+            output: KvOutput::ListOk {
+                list_rv: 7,
+                items: BTreeMap::new(),
+            },
+            return_: 35,
+        });
         let model = crate::kv_model::KvModel::with_initial(4, initial.clone())
-            .with_history_hints(&ops, std::slice::from_ref(&stream));
+            .with_history_hints(&ops_with_final, std::slice::from_ref(&stream));
         let (res, witness_steps) = crate::porcupine::check_operations_with_witness(
             &model,
-            &ops,
+            &ops_with_final,
             &crate::porcupine::CheckConfig::default(),
         );
         assert!(res.is_linearizable(), "{res:?}");
-        let witness = model.extract_witness(&ops, &witness_steps.unwrap());
+        let witness = model.extract_witness(&ops_with_final, &witness_steps.unwrap());
         let ctx = WatchValidationContext {
             witness: Some(&witness),
             ..Default::default()
         };
         let ok_witness = WatchValidator::default().validate_with_context(
             &[stream],
-            &ops,
+            &ops_with_final,
             4,
             &initial,
             7,
@@ -5345,6 +5811,7 @@ mod tests {
             witness: None,
             op_uids: Some(&op_uids),
             final_uids: Some(&final_uids),
+            ..Default::default()
         };
 
         // Wrong UID on MODIFIED is caught!
@@ -5556,6 +6023,627 @@ mod tests {
             errs.iter()
                 .any(|e| e.kind == WatchViolationKind::MissedEvent),
             "expected MissedEvent for omitted second ADDED@4, got {errs:?}"
+        );
+    }
+
+    // R7 P1-5: Public watch validation must validate BOTH Exact(fence) AND the
+    // final List observation against the same history (never skipping final
+    // List convergence when Exact(5) matched or a witness was supplied).
+    #[test]
+    fn r7_p1_5_public_watch_validation_checks_both_exact_fence_and_final_list() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        );
+        let mut snap5 = initial.clone();
+        snap5.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+        // No Delete at all, yet final List at RV 6 omits `x`!
+        let mut final_missing_x = BTreeMap::new();
+        final_missing_x.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+        let ops_with_exact = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 5 },
+                return_: 15,
+            },
+            Operation {
+                id: 1,
+                client_id: 0,
+                input: KvInput::List {
+                    mode: ListRvMode::Exact(5),
+                },
+                call: 20,
+                output: KvOutput::ListOk {
+                    list_rv: 5,
+                    items: snap5.clone(),
+                },
+                return_: 25,
+            },
+        ];
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 4,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("drain".to_owned()),
+                value: Some("d".to_owned()),
+                rv: 5,
+                recv_ns: 12,
+                ..Default::default()
+            }],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+
+        // (a) With matching Exact(5), missing x in final List at RV 6 (no Delete)
+        //     must still fail with FinalStateMismatch!
+        let errs_exact = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&stream),
+                &ops_with_exact,
+                4,
+                &initial,
+                6,
+                &final_missing_x,
+            )
+            .expect_err("matching Exact(5) must NOT skip final List convergence at RV 6");
+        assert!(
+            errs_exact
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs_exact:?}"
+        );
+
+        // (b) Without Exact(5), supplying a KV witness that only matches RV 5
+        //     (and still has `x` at RV 6) must ALSO reject final List lacking `x`!
+        let ops_no_exact = vec![ops_with_exact[0].clone()];
+        let model = crate::kv_model::KvModel::with_initial(4, initial.clone())
+            .with_history_hints(&ops_no_exact, std::slice::from_ref(&stream));
+        let (res, steps) = crate::porcupine::check_operations_with_witness(
+            &model,
+            &ops_no_exact,
+            &crate::porcupine::CheckConfig::default(),
+        );
+        assert!(res.is_linearizable(), "{res:?}");
+        let witness = model.extract_witness(&ops_no_exact, &steps.unwrap());
+        let errs_witness = WatchValidator::default()
+            .validate_with_context(
+                &[stream],
+                &ops_no_exact,
+                4,
+                &initial,
+                6,
+                &final_missing_x,
+                WatchValidationContext {
+                    witness: Some(&witness),
+                    ..Default::default()
+                },
+            )
+            .expect_err("witness matching RV 5 must still reject final List lacking x at RV 6");
+        assert!(
+            errs_witness
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch with witness, got {errs_witness:?}"
+        );
+    }
+
+    // R7 P1-6: Standalone late-commit search must include mandatory late commits
+    // and their occupied revisions, AND admit definite Deletes after the fence.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r7_p1_6_standalone_search_respects_mandatory_commits_and_post_fence_definite_deletes() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        );
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 4,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("drain".to_owned()),
+                value: Some("d".to_owned()),
+                rv: 5,
+                recv_ns: 12,
+                ..Default::default()
+            }],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+        let mut final_only_drain = BTreeMap::new();
+        final_only_drain.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+
+        // (a) Mandatory Update(x) at RV 6 + ambiguous Delete(x) cannot leave x
+        //     absent at final_rv=6 (Update occupies RV 6, leaving no RV for Delete).
+        let ops_mandatory = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 5 },
+                return_: 15,
+            },
+            Operation {
+                id: 1,
+                client_id: 1,
+                input: KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 2,
+                    value: "v2".to_owned(),
+                },
+                call: 16,
+                output: KvOutput::Updated { rv: 6 },
+                return_: 20,
+            },
+            Operation {
+                id: 2,
+                client_id: 2,
+                input: KvInput::Delete {
+                    key: "x".to_owned(),
+                    precondition_rv: None,
+                },
+                call: 16,
+                output: KvOutput::Unknown {
+                    detail: "timeout".to_owned(),
+                },
+                return_: 25,
+            },
+        ];
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                std::slice::from_ref(&stream),
+                &ops_mandatory,
+                4,
+                &initial,
+                6,
+                &final_only_drain,
+            )
+            .expect_err(
+                "mandatory Update at RV 6 prevents ambiguous Delete from removing x at RV 6",
+            );
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+
+        // With final_rv=7, Update at 6 followed by ambiguous Delete at 7 IS legal.
+        let ok_7 = WatchValidator::default().validate_with_baseline(
+            std::slice::from_ref(&stream),
+            &ops_mandatory,
+            4,
+            &initial,
+            7,
+            &final_only_drain,
+        );
+        assert!(
+            ok_7.is_ok(),
+            "Update@6 + ambiguous Delete@7 must be legal at final_rv=7: {ok_7:?}"
+        );
+
+        // (b) Definite acknowledged Delete invoked AFTER fence 5 can legally
+        //     remove x at RV 6.
+        let ops_def_del = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 5 },
+                return_: 15,
+            },
+            Operation {
+                id: 1,
+                client_id: 1,
+                input: KvInput::Delete {
+                    key: "x".to_owned(),
+                    precondition_rv: Some(2),
+                },
+                call: 20,
+                output: KvOutput::Deleted {
+                    prev_rv: Some(2),
+                    prev_value: Some("v1".to_owned()),
+                },
+                return_: 25,
+            },
+        ];
+        let ok_def = WatchValidator::default().validate_with_baseline(
+            &[stream],
+            &ops_def_del,
+            4,
+            &initial,
+            6,
+            &final_only_drain,
+        );
+        assert!(
+            ok_def.is_ok(),
+            "definite Delete invoked after fence 5 must legally remove x at RV 6: {ok_def:?}"
+        );
+    }
+
+    // R7 P1-7: Spending the very last search node on an exhaustive contradiction
+    // must return FinalStateMismatch, NOT SearchBudgetExhausted.
+    #[test]
+    fn r7_p1_7_last_search_node_exhaustive_contradiction_not_budget_exhausted() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        );
+        let ops = vec![
+            Operation {
+                id: 0,
+                client_id: 0,
+                input: KvInput::Create {
+                    key: "drain".to_owned(),
+                    value: "d".to_owned(),
+                },
+                call: 10,
+                output: KvOutput::Created { rv: 5 },
+                return_: 15,
+            },
+            Operation {
+                id: 1,
+                client_id: 1,
+                input: KvInput::Update {
+                    key: "x".to_owned(),
+                    expected_rv: 2,
+                    value: "v2".to_owned(),
+                },
+                call: 16,
+                output: KvOutput::Unknown {
+                    detail: "timeout".to_owned(),
+                },
+                return_: 20,
+            },
+        ];
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 4,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("drain".to_owned()),
+                value: Some("d".to_owned()),
+                rv: 5,
+                recv_ns: 12,
+                ..Default::default()
+            }],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+        let mut final_only_drain = BTreeMap::new();
+        final_only_drain.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+        let validator = WatchValidator::new(WatchValidatorConfig {
+            late_chain_node_budget: 1,
+            ..WatchValidatorConfig::default()
+        });
+        let errs = validator
+            .validate_with_baseline(&[stream], &ops, 4, &initial, 6, &final_only_drain)
+            .expect_err("single Update cannot explain missing x");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch, got {errs:?}"
+        );
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::SearchBudgetExhausted),
+            "exhaustive contradiction on last node must NOT downgrade to SearchBudgetExhausted: {errs:?}"
+        );
+    }
+
+    // R7 P0-8: Corrupt WatchList initial event (wrong value or wrong UID)
+    // followed by DriverDeadline before initial-events-end bookmark must emit
+    // InvalidWatchListInitialEvent (Violation), NOT only IncompleteCoverage.
+    #[test]
+    fn r7_p0_8_corrupt_watchlist_initial_event_not_downgraded_on_deadline() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(
+            "seed".to_owned(),
+            LiveEntry {
+                value: "seed-ok".to_owned(),
+                rv: 2,
+            },
+        );
+        let mut baseline_uids = BTreeMap::new();
+        baseline_uids.insert("seed".to_owned(), "uid-seed-real".to_owned());
+
+        // (a) Corrupt value on pre-worker WatchList initial ADDED before DriverDeadline.
+        let bad_val_stream = WatchStreamRecord {
+            watch_id: 1,
+            label: "w1-watchlist".to_owned(),
+            start_rv: 2,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(baseline.clone()),
+            initial_uids: baseline_uids.clone(),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("seed".to_owned()),
+                value: Some("seed-CORRUPT".to_owned()),
+                uid: Some("uid-seed-real".to_owned()),
+                rv: 2,
+                recv_ns: 5,
+                ..Default::default()
+            }],
+            completed_cleanly: false,
+            required_fence_rv: Some(3),
+            termination: WatchTermination::DriverDeadline,
+            ..Default::default()
+        };
+        let errs_val = WatchValidator::default()
+            .validate_with_baseline(&[bad_val_stream], &[], 2, &baseline, 2, &baseline)
+            .expect_err("corrupt initial value must fail");
+        assert!(
+            errs_val
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::InvalidWatchListInitialEvent),
+            "corrupt WatchList initial value before DriverDeadline must emit InvalidWatchListInitialEvent: {errs_val:?}"
+        );
+
+        // (b) Substituted UID on pre-worker WatchList initial ADDED before DriverDeadline.
+        let bad_uid_stream = WatchStreamRecord {
+            watch_id: 1,
+            label: "w1-watchlist".to_owned(),
+            start_rv: 2,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(baseline.clone()),
+            initial_uids: baseline_uids,
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("seed".to_owned()),
+                value: Some("seed-ok".to_owned()),
+                uid: Some("uid-seed-FAKE".to_owned()),
+                rv: 2,
+                recv_ns: 5,
+                ..Default::default()
+            }],
+            completed_cleanly: false,
+            required_fence_rv: Some(3),
+            termination: WatchTermination::DriverDeadline,
+            ..Default::default()
+        };
+        let errs_uid = WatchValidator::default()
+            .validate_with_baseline(&[bad_uid_stream], &[], 2, &baseline, 2, &baseline)
+            .expect_err("corrupt initial UID must fail");
+        assert!(
+            errs_uid
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::InvalidWatchListInitialEvent),
+            "corrupt WatchList initial UID before DriverDeadline must emit InvalidWatchListInitialEvent: {errs_uid:?}"
+        );
+    }
+
+    // R7 P1-12: Unchanged object UID in final List must be compared against
+    // watch's known UID even when unrelated activity advances final_rv > fence_rv.
+    #[test]
+    fn r7_p1_12_unchanged_object_uid_compared_when_final_rv_exceeds_fence_rv() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "seed".to_owned(),
+            LiveEntry {
+                value: "seed-v".to_owned(),
+                rv: 2,
+            },
+        );
+        let mut initial_uids = BTreeMap::new();
+        initial_uids.insert("seed".to_owned(), "uid-seed-real".to_owned());
+
+        let ops = vec![Operation {
+            id: 0,
+            client_id: 0,
+            input: KvInput::Create {
+                key: "drain".to_owned(),
+                value: "d".to_owned(),
+            },
+            call: 10,
+            output: KvOutput::Created { rv: 5 },
+            return_: 15,
+        }];
+        let stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 2,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            initial_uids,
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Added,
+                key: Some("drain".to_owned()),
+                value: Some("d".to_owned()),
+                uid: Some("uid-drain".to_owned()),
+                rv: 5,
+                recv_ns: 12,
+                ..Default::default()
+            }],
+            completed_cleanly: true,
+            required_fence_rv: Some(5),
+            ..Default::default()
+        };
+        let mut final_live = initial.clone();
+        final_live.insert(
+            "drain".to_owned(),
+            LiveEntry {
+                value: "d".to_owned(),
+                rv: 5,
+            },
+        );
+        let mut final_uids = BTreeMap::new();
+        final_uids.insert("seed".to_owned(), "uid-seed-SUBSTITUTED".to_owned());
+        final_uids.insert("drain".to_owned(), "uid-drain".to_owned());
+
+        let errs = WatchValidator::default()
+            .validate_with_context(
+                &[stream],
+                &ops,
+                2,
+                &initial,
+                6, // final_rv > fence_rv (5) due to unrelated activity
+                &final_live,
+                WatchValidationContext {
+                    final_uids: Some(&final_uids),
+                    ..Default::default()
+                },
+            )
+            .expect_err(
+                "UID substitution on unchanged seed@2 must fail even when final_rv > fence_rv",
+            );
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::FinalStateMismatch),
+            "expected FinalStateMismatch for substituted UID at final_rv > fence_rv, got {errs:?}"
+        );
+    }
+
+    // R7 P1-14: An expired WatchValidationContext::deadline must return
+    // SearchBudgetExhausted (never Ok) while preserving already-proved violations.
+    #[test]
+    fn r7_p1_14_watch_validation_deadline_returns_inconclusive_and_preserves_violations() {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "x".to_owned(),
+            LiveEntry {
+                value: "v1".to_owned(),
+                rv: 2,
+            },
+        );
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let ok_stream = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0".to_owned(),
+            start_rv: 2,
+            send_initial_events: false,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(initial.clone()),
+            events: Vec::new(),
+            completed_cleanly: true,
+            required_fence_rv: Some(2),
+            ..Default::default()
+        };
+        let errs = WatchValidator::default()
+            .validate_with_context(
+                std::slice::from_ref(&ok_stream),
+                &[],
+                2,
+                &initial,
+                2,
+                &initial,
+                WatchValidationContext {
+                    deadline: Some(expired),
+                    ..Default::default()
+                },
+            )
+            .expect_err("expired deadline must NOT return Ok");
+        assert!(
+            errs.iter()
+                .all(|e| e.kind == WatchViolationKind::SearchBudgetExhausted),
+            "expected only SearchBudgetExhausted on expired clean stream, got {errs:?}"
+        );
+
+        let mut bad_stream = ok_stream;
+        bad_stream.protocol_issues.push(WatchProtocolIssue {
+            kind: WatchViolationKind::ProtocolViolation,
+            event_index: Some(0),
+            key: None,
+            rv: None,
+            message: "malformed frame".to_owned(),
+        });
+        let errs_bad = WatchValidator::default()
+            .validate_with_context(
+                &[bad_stream],
+                &[],
+                2,
+                &initial,
+                2,
+                &initial,
+                WatchValidationContext {
+                    deadline: Some(expired),
+                    ..Default::default()
+                },
+            )
+            .expect_err("expired deadline must preserve already-proved violation");
+        assert!(
+            errs_bad
+                .iter()
+                .any(|e| e.kind == WatchViolationKind::ProtocolViolation),
+            "already-proved ProtocolViolation must survive expired deadline: {errs_bad:?}"
         );
     }
 }

@@ -634,10 +634,23 @@ impl LinearizabilityRunReport {
             })
     }
 
+    /// `true` iff any recorded CRUD/List operation captured an unconditional
+    /// API protocol violation (`KvOutput::ProtocolError`), e.g. a malformed
+    /// successful response body or mismatched Create manifest (R7 P0-1, P1-13).
+    #[must_use]
+    pub fn has_crud_protocol_error(&self) -> bool {
+        self.operations
+            .iter()
+            .any(|op| matches!(op.output, KvOutput::ProtocolError { .. }))
+    }
+
     /// The checker verdict, independent of cleanup.
     #[must_use]
     pub fn verdict(&self) -> RunVerdict {
-        if self.porcupine.is_illegal() || !self.proved_watch_violations().is_empty() {
+        if self.porcupine.is_illegal()
+            || self.has_crud_protocol_error()
+            || !self.proved_watch_violations().is_empty()
+        {
             RunVerdict::Violation
         } else if self.porcupine.is_linearizable() && self.watch_validation.is_ok() {
             RunVerdict::Passed
@@ -1127,6 +1140,7 @@ impl SharedState {
 enum ListScopedError {
     DuplicateItem { name: String, list_rv: u64 },
     SelectorMismatch { name: String, detail: String },
+    ProtocolViolation { name: String, detail: String },
     Client(ClientError),
 }
 
@@ -1145,6 +1159,12 @@ impl std::fmt::Display for ListScopedError {
                     "ConfigMap {name:?} in List response violated selector: {detail}"
                 )
             }
+            Self::ProtocolViolation { name, detail } => {
+                write!(
+                    f,
+                    "ConfigMap {name:?} in List response violated protocol: {detail}"
+                )
+            }
             Self::Client(e) => write!(f, "{e}"),
         }
     }
@@ -1152,9 +1172,12 @@ impl std::fmt::Display for ListScopedError {
 
 /// A List that came back malformed is a protocol violation by the server; one
 /// that failed in transit is the read failure `read_kind`.
-const fn list_error_kind(e: &ListScopedError, read_kind: DriverErrorKind) -> DriverErrorKind {
+fn list_error_kind(e: &ListScopedError, read_kind: DriverErrorKind) -> DriverErrorKind {
     match e {
-        ListScopedError::DuplicateItem { .. } | ListScopedError::SelectorMismatch { .. } => {
+        ListScopedError::DuplicateItem { .. }
+        | ListScopedError::SelectorMismatch { .. }
+        | ListScopedError::ProtocolViolation { .. } => DriverErrorKind::ProtocolViolation,
+        ListScopedError::Client(ce) if ce.kind() == ClientErrorKind::Codec => {
             DriverErrorKind::ProtocolViolation
         }
         ListScopedError::Client(_) => read_kind,
@@ -1350,6 +1373,12 @@ async fn run_http_linearizability_inner(
     })?;
     let seed_rv = match seed_out {
         KvOutput::Created { rv } if rv > 0 => rv,
+        KvOutput::ProtocolError { detail } => {
+            return Err(fail(
+                DriverErrorKind::ProtocolViolation,
+                format!("seed ConfigMap {seed_key:?} violated protocol: {detail}"),
+            ));
+        }
         KvOutput::AlreadyExists => {
             // Definite seed collision with another run: skip cleanup completely
             // so we NEVER list, adopt, or delete the winner's seed (P1-1).
@@ -1595,6 +1624,16 @@ async fn run_http_linearizability_inner(
     let sentinel_ret = shared.now_ns();
     let sentinel_rv = match &sentinel_out {
         KvOutput::Created { rv } if *rv > 0 => *rv,
+        KvOutput::ProtocolError { detail } => {
+            drop(drain_tx);
+            for h in watch_handles {
+                h.abort();
+            }
+            return Err(fail(
+                DriverErrorKind::ProtocolViolation,
+                format!("drain sentinel ConfigMap {sentinel_key:?} violated protocol: {detail}"),
+            ));
+        }
         other => {
             drop(drain_tx);
             for h in watch_handles {
@@ -1648,7 +1687,9 @@ async fn run_http_linearizability_inner(
         {
             Ok(listed) => break (call, listed, shared.now_ns()),
             Err(ListScopedError::Client(e))
-                if !is_hard_client_error(&e) && final_attempt < FINAL_LIST_MAX_ATTEMPTS =>
+                if !is_hard_client_error(&e)
+                    && e.kind() != ClientErrorKind::Codec
+                    && final_attempt < FINAL_LIST_MAX_ATTEMPTS =>
             {
                 tokio::time::sleep(Duration::from_millis(50 * final_attempt as u64)).await;
             }
@@ -1715,6 +1756,16 @@ async fn run_http_linearizability_inner(
                     "ConfigMap {name:?} in Exact({sentinel_rv}) List violated selector: {detail}"
                 ),
             },
+            Err(ListScopedError::ProtocolViolation { name, detail }) => KvOutput::ProtocolError {
+                detail: format!(
+                    "ConfigMap {name:?} in Exact({sentinel_rv}) List violated protocol: {detail}"
+                ),
+            },
+            Err(ListScopedError::Client(e)) if e.kind() == ClientErrorKind::Codec => {
+                KvOutput::ProtocolError {
+                    detail: format!("malformed Exact({sentinel_rv}) List wire response: {e}"),
+                }
+            }
             Err(ListScopedError::Client(e)) if e.is_gone() => KvOutput::Expired,
             Err(ListScopedError::Client(e)) if is_too_large_error(&e) => KvOutput::TooLarge,
             Err(ListScopedError::Client(e)) if is_hard_client_error(&e) => {
@@ -1812,9 +1863,13 @@ async fn run_http_linearizability_inner(
 
     // Upstream structure: run Porcupine KV linearizability FIRST so WatchValidator
     // consumes the accepted KV witness (when Linearizable), sharing one global
-    // commit timeline across all keys. The checker budget is one wall-clock
-    // allowance covering hint construction, Porcupine search, and watch validation.
-    let check_started = Instant::now();
+    // commit timeline across all keys. The checker budget is one absolute
+    // wall-clock deadline covering hint construction, Porcupine search, and
+    // watch validation together (R7 P1-14).
+    let check_deadline = config
+        .check_config
+        .timeout
+        .map(|budget| Instant::now() + budget);
     let model = KvModel::with_initial(initial_rv, initial_live.clone())
         .with_pre_baseline_snapshots(pre_baseline_snapshots)
         .with_incarnation_guards(incarnation_guards.clone())
@@ -1822,8 +1877,8 @@ async fn run_http_linearizability_inner(
         .with_delete_retry_budget(config.delete_retry_budget)
         .with_history_hints(&operations, &watches);
     let mut check_config = config.check_config.clone();
-    if let Some(budget) = check_config.timeout {
-        check_config.timeout = Some(budget.saturating_sub(check_started.elapsed()));
+    if let Some(deadline) = check_deadline {
+        check_config.timeout = Some(deadline.saturating_duration_since(Instant::now()));
     }
     let (porcupine, witness_steps) =
         check_operations_with_witness(&model, &operations, &check_config);
@@ -1843,6 +1898,7 @@ async fn run_http_linearizability_inner(
             witness: kv_witness.as_ref(),
             op_uids: Some(&op_uids),
             final_uids: Some(&final_uids),
+            deadline: check_deadline,
         },
     );
 
@@ -2023,6 +2079,8 @@ async fn cleanup_owned_objects(
 
     // 4. Label-scoped List to find and report any additional objects left in
     //    this run's label scope (unowned objects are reported, never deleted).
+    //    Account for EVERY listed item even if identity decoding failed or UID
+    //    is empty (R7 P1-2).
     let mut unowned_objects = Vec::new();
     match cleanup_list(
         admin_client,
@@ -2036,19 +2094,25 @@ async fn cleanup_owned_objects(
     .await
     {
         Ok(listed) => {
-            for (name, uid) in listed.uids {
-                if shared.is_proven(&name, &uid) {
-                    if !failed_uids.contains(&uid) && !reported_survivor_uids.contains(&uid) {
+            for name in listed.items.keys() {
+                let Some(uid) = listed.uids.get(name).filter(|u| !u.is_empty()) else {
+                    errors.push(format!(
+                        "post-cleanup verification: listed object {name:?} carried empty or missing UID"
+                    ));
+                    continue;
+                };
+                if shared.is_proven(name, uid) {
+                    if !failed_uids.contains(uid) && !reported_survivor_uids.contains(uid) {
                         errors.push(format!(
                             "{name:?} (uid={uid}) is still present after its delete was acknowledged"
                         ));
                     }
                 } else {
-                    let create_nonce = listed.create_nonces.get(&name).cloned();
+                    let create_nonce = listed.create_nonces.get(name).cloned();
                     unowned_objects.push(UnownedObject {
-                        carries_attempt_marker: listed.attempt_marked.contains(&name),
-                        name,
-                        uid,
+                        carries_attempt_marker: listed.attempt_marked.contains(name),
+                        name: name.clone(),
+                        uid: uid.clone(),
                         create_nonce,
                     });
                 }
@@ -2088,7 +2152,11 @@ async fn cleanup_get_live_uid(
         attempt += 1;
         match live_object_uid(admin_client, ctx, target).await {
             Ok(uid) => return Ok(uid),
-            Err(e) if !is_hard_client_error(&e) && attempt < CLEANUP_MAX_ATTEMPTS => {
+            Err(e)
+                if !is_hard_client_error(&e)
+                    && e.kind() != ClientErrorKind::Codec
+                    && attempt < CLEANUP_MAX_ATTEMPTS =>
+            {
                 tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
             }
             Err(e) => return Err(format!("cleanup get failed: {e}")),
@@ -2123,7 +2191,9 @@ async fn cleanup_list(
         {
             Ok(listed) => return Ok(listed),
             Err(ListScopedError::Client(e))
-                if !is_hard_client_error(&e) && attempt < CLEANUP_MAX_ATTEMPTS =>
+                if !is_hard_client_error(&e)
+                    && e.kind() != ClientErrorKind::Codec
+                    && attempt < CLEANUP_MAX_ATTEMPTS =>
             {
                 tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
             }
@@ -2236,7 +2306,8 @@ async fn delete_proven_object(
                         format!(
                             "delete {key:?} (uid={uid}) answered 409 Conflict and the follow-up read failed: {read_err}"
                         ),
-                        !is_hard_client_error(&read_err),
+                        !is_hard_client_error(&read_err)
+                            && read_err.kind() != ClientErrorKind::Codec,
                     ),
                 }
             }
@@ -2259,13 +2330,40 @@ async fn delete_proven_object(
 }
 
 /// UID of the object currently stored at `target` (`None` when absent).
+///
+/// Requires the returned ConfigMap to identify the exact requested `(name, namespace)`
+/// with a non-empty `metadata.uid`; any mismatch or empty UID fails with a codec
+/// error so cleanup can never certify a surviving object as gone (R7 P1-2).
 async fn live_object_uid(
     client: &RemoteClient,
     ctx: &RequestContext,
     target: &ObjectRef,
 ) -> Result<Option<String>, ClientError> {
     match client.get(ctx, target, &GetOptions::default()).await {
-        Ok(raw) => decode_kube_message::<ConfigMap>(&raw.body).map(|cm| Some(cm.metadata.uid)),
+        Ok(raw) => {
+            let cm: ConfigMap = decode_kube_message(&raw.body)?;
+            if cm.metadata.name != target.name {
+                return Err(ClientError::codec(format!(
+                    "cleanup GET {:?} returned mismatched name {:?}",
+                    target.name, cm.metadata.name
+                )));
+            }
+            if let Some(expected_ns) = target.namespace.as_deref() {
+                if cm.metadata.namespace != expected_ns {
+                    return Err(ClientError::codec(format!(
+                        "cleanup GET {:?} returned mismatched namespace {:?} (expected {expected_ns:?})",
+                        target.name, cm.metadata.namespace
+                    )));
+                }
+            }
+            if cm.metadata.uid.is_empty() {
+                return Err(ClientError::codec(format!(
+                    "cleanup GET {:?} returned empty metadata.uid",
+                    target.name
+                )));
+            }
+            Ok(Some(cm.metadata.uid))
+        }
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e),
     }
@@ -2334,6 +2432,96 @@ async fn resume_watch(p: &WatchTaskParams, from_rv: u64) -> Result<RemoteWatch, 
         .await
 }
 
+/// Returns `true` iff every partial WatchList initial event received so far is
+/// consistent with the pre-worker baseline (no corrupt value, wrong UID,
+/// duplicate key, or non-ADDED event). Used before retrying an interrupted
+/// initial snapshot so a corrupt initial event is NEVER discarded (R7 P0-8 & P1-9).
+fn partial_watchlist_events_match_baseline(
+    events: &[RecordedWatchEvent],
+    baseline: Option<&BTreeMap<String, LiveEntry>>,
+    baseline_uids: &BTreeMap<String, String>,
+) -> bool {
+    let mut seen_keys = BTreeSet::new();
+    for ev in events {
+        if ev.kind == WatchEventKind::Bookmark && !ev.initial_events_end {
+            continue;
+        }
+        if ev.kind != WatchEventKind::Added {
+            return false;
+        }
+        let Some(key) = ev.key.as_deref() else {
+            return false;
+        };
+        if !seen_keys.insert(key) {
+            return false;
+        }
+        let Some(val) = ev.value.as_deref() else {
+            return false;
+        };
+        if let Some(uid) = ev.uid.as_deref() {
+            if uid.is_empty() {
+                return false;
+            }
+            if let Some(exp_uid) = baseline_uids.get(key) {
+                if uid != exp_uid {
+                    return false;
+                }
+            }
+        }
+        if let Some(base) = baseline {
+            let Some(exp) = base.get(key) else {
+                return false;
+            };
+            if exp.value != val || exp.rv != ev.rv {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Builds a completed watch handle when the very first watch open returned a
+/// terminal error that must be preserved in the report (e.g. HTTP 410 Gone ->
+/// `WatchEnd::HistoryCompacted`, or wire `Codec` -> `WatchEnd::ProtocolError`;
+/// R7 P1-9).
+fn spawn_terminal_watch_handle(
+    params: WatchTaskParams,
+    end: WatchEnd,
+    detail: String,
+    protocol_issues: Vec<WatchProtocolIssue>,
+) -> JoinHandle<(WatchStreamRecord, WatchRunInfo)> {
+    let wire_format = match params.client.preferred_format() {
+        ContentFormat::Json => "json",
+        ContentFormat::Protobuf => "protobuf",
+        ContentFormat::Cbor => "cbor",
+    }
+    .to_owned();
+    tokio::spawn(async move {
+        let run_info = WatchRunInfo {
+            watch_id: params.watch_id,
+            segments: 1,
+            end,
+            detail: Some(detail),
+        };
+        let record = WatchStreamRecord {
+            watch_id: params.watch_id,
+            label: params.label,
+            start_rv: params.start_rv,
+            send_initial_events: params.send_initial_events,
+            allow_bookmarks: params.opts.allow_watch_bookmarks,
+            wire_format,
+            initial_state: params.initial_state,
+            events: Vec::new(),
+            completed_cleanly: false,
+            required_fence_rv: None,
+            termination: end.to_termination(),
+            protocol_issues,
+            initial_uids: params.initial_uids,
+        };
+        (record, run_info)
+    })
+}
+
 /// Starts one watch stream and the task that carries it to the drain fence.
 ///
 /// The stream stays available for as long as the workload runs: silence is
@@ -2342,18 +2530,51 @@ async fn resume_watch(p: &WatchTaskParams, from_rv: u64) -> Result<RemoteWatch, 
 /// the next one from the last resourceVersion it was given and appends its
 /// events to the same record. Wire codec and object-decode errors are NEVER
 /// resumed past; they are recorded as protocol violations (R6 finding 8). A
-/// `410 Gone` / `ResourceExpired` error is preserved as
-/// [`WatchEnd::HistoryCompacted`] (R6 finding 6).
+/// `410 Gone` / `ResourceExpired` error (including on first open; R7 P1-9) is
+/// preserved as [`WatchEnd::HistoryCompacted`] (R6 finding 6).
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn spawn_watch_task(
     params: WatchTaskParams,
 ) -> Result<JoinHandle<(WatchStreamRecord, WatchRunInfo)>, String> {
     let ctx = RequestContext::default();
-    let mut stream = params
+    let mut stream = match params
         .client
         .watch(&ctx, &params.collection, &params.opts)
         .await
-        .map_err(|e| format!("failed to start watch {}: {e}", params.label))?;
+    {
+        Ok(s) => s,
+        Err(e) if e.is_gone() => {
+            // Preserve first-open HTTP 410 Gone as HistoryCompacted (inconclusive)
+            // rather than failing the whole run through WatchStart (R7 P1-9).
+            let detail = format!(
+                "watch {} initial open rejected with 410 expired: {e}",
+                params.label
+            );
+            return Ok(spawn_terminal_watch_handle(
+                params,
+                WatchEnd::HistoryCompacted,
+                detail,
+                Vec::new(),
+            ));
+        }
+        Err(e) if e.kind() == ClientErrorKind::Codec => {
+            let detail = format!("watch {} initial open wire codec error: {e}", params.label);
+            let issues = vec![WatchProtocolIssue {
+                kind: WatchViolationKind::ProtocolViolation,
+                event_index: Some(0),
+                key: None,
+                rv: None,
+                message: detail.clone(),
+            }];
+            return Ok(spawn_terminal_watch_handle(
+                params,
+                WatchEnd::ProtocolError,
+                detail,
+                issues,
+            ));
+        }
+        Err(e) => return Err(format!("failed to start watch {}: {e}", params.label)),
+    };
     let negotiated = stream.format();
     params.shared.record_format(negotiated);
     let wire_format = match negotiated {
@@ -2365,7 +2586,11 @@ async fn spawn_watch_task(
 
     // For KEP-3157 WatchList, wait for the initial snapshot + `initial-events-end`
     // bookmark to arrive before starting writers so the initial phase is cleanly
-    // established.
+    // established. If the server legally ends the stream on `timeoutSeconds`
+    // before sending the bookmark (stock kube-apiserver watch.go:436), retry
+    // opening the initial snapshot before writers start (or end with
+    // DriverDeadline -> Inconclusive if the deadline expires; R7 P1-9), while
+    // NEVER discarding any corrupt initial event or protocol violation (R7 P0-8).
     let mut events = Vec::new();
     let mut protocol_issues: Vec<WatchProtocolIssue> = Vec::new();
     let mut max_rv = if params.send_initial_events {
@@ -2375,9 +2600,15 @@ async fn spawn_watch_task(
     };
     let mut end: Option<WatchEnd> = None;
     let mut end_detail: Option<String> = None;
+    let mut init_segments = 1usize;
 
     if params.send_initial_events {
         let init_deadline = tokio::time::Instant::now() + params.drain_timeout;
+        let min_server_timeout =
+            Duration::from_secs(u64::try_from(params.timeout_seconds.max(1)).unwrap_or(1))
+                .saturating_sub(Duration::from_millis(200));
+        let mut init_quick_failures = 0usize;
+        let mut attempt_started = tokio::time::Instant::now();
         loop {
             match tokio::time::timeout_at(init_deadline, stream.next_event()).await {
                 Ok(Some(Ok(ev))) => {
@@ -2446,31 +2677,139 @@ async fn spawn_watch_task(
                         break;
                     }
                 }
-                Ok(Some(Err(err))) => {
-                    if err.kind() == ClientErrorKind::Codec {
-                        let detail = format!("watch initial wire codec error: {err}");
-                        protocol_issues.push(WatchProtocolIssue {
-                            kind: WatchViolationKind::ProtocolViolation,
-                            event_index: Some(events.len()),
-                            key: None,
-                            rv: None,
-                            message: detail.clone(),
-                        });
-                        end = Some(WatchEnd::ProtocolError);
-                        end_detail = Some(detail);
-                    } else if err.is_gone() {
-                        end = Some(WatchEnd::HistoryCompacted);
-                        end_detail = Some(format!("watch initial 410 expired: {err}"));
-                    } else {
-                        end = Some(WatchEnd::ServerClosed);
-                        end_detail = Some(format!("watch initial stream error: {err}"));
-                    }
+                Ok(Some(Err(err))) if err.kind() == ClientErrorKind::Codec => {
+                    let detail = format!("watch initial wire codec error: {err}");
+                    protocol_issues.push(WatchProtocolIssue {
+                        kind: WatchViolationKind::ProtocolViolation,
+                        event_index: Some(events.len()),
+                        key: None,
+                        rv: None,
+                        message: detail.clone(),
+                    });
+                    end = Some(WatchEnd::ProtocolError);
+                    end_detail = Some(detail);
                     break;
                 }
-                Ok(None) => {
-                    end = Some(WatchEnd::ServerClosed);
-                    end_detail = Some("watch closed during initial phase".to_owned());
+                Ok(Some(Err(err))) if err.is_gone() => {
+                    end = Some(WatchEnd::HistoryCompacted);
+                    end_detail = Some(format!("watch initial 410 expired: {err}"));
                     break;
+                }
+                Ok(Some(Err(err))) if !is_recoverable_watch_transport_error(&err) => {
+                    end = Some(WatchEnd::ServerError);
+                    end_detail = Some(format!(
+                        "watch initial non-recoverable error ({}): {err}",
+                        err.kind()
+                    ));
+                    break;
+                }
+                Ok(Some(Err(_)) | None) => {
+                    // Never discard an interrupted initial attempt that already
+                    // delivered a corrupt initial event or protocol violation (R7 P0-8).
+                    if !protocol_issues.is_empty()
+                        || !partial_watchlist_events_match_baseline(
+                            &events,
+                            params.initial_state.as_ref(),
+                            &params.initial_uids,
+                        )
+                    {
+                        end = Some(WatchEnd::ServerClosed);
+                        end_detail = Some(
+                            "watch closed during initial phase after invalid event".to_owned(),
+                        );
+                        break;
+                    }
+                    let legal_server_timeout = attempt_started.elapsed() >= min_server_timeout;
+                    if legal_server_timeout {
+                        init_quick_failures = 0;
+                    } else {
+                        init_quick_failures += 1;
+                    }
+                    if init_quick_failures >= WATCH_RESUME_MAX_QUICK_FAILURES {
+                        end = Some(WatchEnd::ServerClosed);
+                        end_detail = Some(
+                            "watch repeatedly closed during initial phase without initial-events-end"
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= init_deadline {
+                        end = Some(if legal_server_timeout {
+                            WatchEnd::DriverDeadline
+                        } else {
+                            WatchEnd::ServerClosed
+                        });
+                        end_detail = Some(if legal_server_timeout {
+                            "driver deadline expired after server timeoutSeconds during WatchList initial phase"
+                                .to_owned()
+                        } else {
+                            "watch closed during initial phase".to_owned()
+                        });
+                        break;
+                    }
+                    if init_quick_failures > 0 {
+                        let backoff = Duration::from_millis(50 * init_quick_failures as u64);
+                        let _slept =
+                            tokio::time::timeout_at(init_deadline, tokio::time::sleep(backoff))
+                                .await;
+                    }
+                    match tokio::time::timeout_at(
+                        init_deadline,
+                        params.client.watch(&ctx, &params.collection, &params.opts),
+                    )
+                    .await
+                    {
+                        Err(_) => {
+                            end = Some(WatchEnd::DriverDeadline);
+                            end_detail = Some(
+                                "driver deadline expired retrying WatchList initial phase"
+                                    .to_owned(),
+                            );
+                            break;
+                        }
+                        Ok(Ok(next_stream)) => {
+                            params.shared.record_format(next_stream.format());
+                            stream = next_stream;
+                            init_segments += 1;
+                            events.clear();
+                            max_rv = 0;
+                            attempt_started = tokio::time::Instant::now();
+                        }
+                        Ok(Err(err)) if err.is_gone() => {
+                            end = Some(WatchEnd::HistoryCompacted);
+                            end_detail = Some(format!("watch initial retry 410 expired: {err}"));
+                            break;
+                        }
+                        Ok(Err(err)) if err.kind() == ClientErrorKind::Codec => {
+                            let detail = format!("watch initial retry wire codec error: {err}");
+                            protocol_issues.push(WatchProtocolIssue {
+                                kind: WatchViolationKind::ProtocolViolation,
+                                event_index: Some(events.len()),
+                                key: None,
+                                rv: None,
+                                message: detail.clone(),
+                            });
+                            end = Some(WatchEnd::ProtocolError);
+                            end_detail = Some(detail);
+                            break;
+                        }
+                        Ok(Err(err)) if !is_recoverable_watch_transport_error(&err) => {
+                            end = Some(WatchEnd::ServerError);
+                            end_detail = Some(format!(
+                                "watch initial retry non-recoverable error ({}): {err}",
+                                err.kind()
+                            ));
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            init_quick_failures += 1;
+                            if init_quick_failures >= WATCH_RESUME_MAX_QUICK_FAILURES {
+                                end = Some(WatchEnd::ServerClosed);
+                                end_detail = Some(format!("watch initial retry failed: {err}"));
+                                break;
+                            }
+                        }
+                    }
                 }
                 Err(_) => {
                     end = Some(WatchEnd::DriverDeadline);
@@ -2490,7 +2829,7 @@ async fn spawn_watch_task(
         let mut drain_target: Option<u64> = *drain_rx.borrow();
         let mut drain_deadline: Option<tokio::time::Instant> =
             drain_target.map(|_| tokio::time::Instant::now() + params.drain_timeout);
-        let mut segments = 1usize;
+        let mut segments = init_segments;
         let mut quick_failures = 0usize;
         let mut segment_started = tokio::time::Instant::now();
         let mut segment_progress = false;
@@ -2662,6 +3001,19 @@ async fn spawn_watch_task(
                                         end_detail = Some(detail);
                                         break;
                                     }
+                                    Err(err) if !is_recoverable_watch_transport_error(&err) => {
+                                        // Apply transport-only retry predicate to
+                                        // opening a resumed watch stream and retain
+                                        // the first terminal API error (403/500) so
+                                        // a subsequent resume or 410 cannot erase
+                                        // or downgrade it (R7 P1-11).
+                                        end = Some(WatchEnd::ServerError);
+                                        end_detail = Some(format!(
+                                            "resume from rv={max_rv} rejected with non-recoverable error ({}): {err}",
+                                            err.kind()
+                                        ));
+                                        break;
+                                    }
                                     Err(err) => {
                                         end_detail = Some(format!("resume from rv={max_rv} failed: {err}"));
                                         quick_failures += 1;
@@ -2831,10 +3183,10 @@ fn decode_data_watch_event(
     };
     let name = cm.metadata.name;
     let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
-    // Finding 9: validate namespace AND label selector BEFORE projecting by
-    // name prefix so objects outside the requested selector are caught as
-    // `SelectorMismatch`, never silently dropped.
-    if !cm.metadata.namespace.is_empty() && cm.metadata.namespace != expected_namespace {
+    // Finding 9 & R7 P1-12: validate non-empty expected namespace AND label
+    // selector BEFORE projecting by name prefix so objects outside the
+    // requested selector (or missing namespace) are caught as `SelectorMismatch`.
+    if cm.metadata.namespace != expected_namespace {
         return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
             kind: WatchViolationKind::SelectorMismatch,
             event_index: None,
@@ -3073,27 +3425,30 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     Ok(raw) => {
                         p.shared.record_format(raw.body.format);
                         match decode_kube_message::<ConfigMap>(&raw.body) {
-                            Ok(cm) => {
-                                let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
-                                // Feeds later preconditions only when the UID
-                                // is proven to be this attempt's creation.
-                                p.shared.record_owned(&key, &cm.metadata.uid, rv);
-                                let value = cm
-                                    .data
-                                    .as_ref()
-                                    .and_then(|d| d.get(DATA_FIELD))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                p.shared.record_rv(rv);
-                                if used_secondary {
-                                    p.shared
-                                        .secondary_quorum_reads_succeeded
-                                        .fetch_add(1, Ordering::Relaxed);
+                            Ok(cm) => match validate_scoped_cm_payload(
+                                &cm,
+                                &p.namespace,
+                                Some(&key),
+                                None,
+                            ) {
+                                Ok((rv, value)) => {
+                                    // Feeds later preconditions only when the UID
+                                    // is proven to be this attempt's creation.
+                                    p.shared.record_owned(&key, &cm.metadata.uid, rv);
+                                    p.shared.record_rv(rv);
+                                    if used_secondary {
+                                        p.shared
+                                            .secondary_quorum_reads_succeeded
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    KvOutput::Found { value, rv }
                                 }
-                                KvOutput::Found { value, rv }
-                            }
-                            Err(e) => KvOutput::ReadError {
-                                detail: format!("decode error: {e}"),
+                                Err(detail) => KvOutput::ProtocolError {
+                                    detail: format!("GET {key:?}: {detail}"),
+                                },
+                            },
+                            Err(e) => KvOutput::ProtocolError {
+                                detail: format!("malformed GET {key:?} response body: {e}"),
                             },
                         }
                     }
@@ -3106,6 +3461,9 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                         KvOutput::NotFound
                     }
                     Err(e) if e.is_gone() => KvOutput::Expired,
+                    Err(e) if e.kind() == ClientErrorKind::Codec => KvOutput::ProtocolError {
+                        detail: format!("malformed GET {key:?} wire response: {e}"),
+                    },
                     Err(e) if is_hard_client_error(&e) => {
                         return Err(format!("hard read rejection on GET {key:?}: {e}"));
                     }
@@ -3180,6 +3538,18 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                             detail: format!(
                                 "ConfigMap {name:?} in List response violated selector: {detail}"
                             ),
+                        }
+                    }
+                    Err(ListScopedError::ProtocolViolation { name, detail }) => {
+                        KvOutput::ProtocolError {
+                            detail: format!(
+                                "ConfigMap {name:?} in List response violated protocol: {detail}"
+                            ),
+                        }
+                    }
+                    Err(ListScopedError::Client(e)) if e.kind() == ClientErrorKind::Codec => {
+                        KvOutput::ProtocolError {
+                            detail: format!("malformed List wire response: {e}"),
                         }
                     }
                     Err(ListScopedError::Client(e)) if e.is_gone() => KvOutput::Expired,
@@ -3268,6 +3638,125 @@ fn build_configmap(
     }
 }
 
+/// Validates a decoded ConfigMap's identity and payload integrity BEFORE
+/// projecting into `LiveEntry` or accepting a CRUD response (R7 P0-1, P1-2,
+/// P1-12, P1-13).
+fn validate_scoped_cm_payload(
+    cm: &ConfigMap,
+    expected_namespace: &str,
+    expected_name: Option<&str>,
+    expected_value: Option<&str>,
+) -> Result<(u64, String), String> {
+    if let Some(exp_name) = expected_name {
+        if cm.metadata.name != exp_name {
+            return Err(format!(
+                "response name {:?} != expected {exp_name:?}",
+                cm.metadata.name
+            ));
+        }
+    } else if cm.metadata.name.is_empty() {
+        return Err("response carried empty metadata.name".to_owned());
+    }
+    if cm.metadata.namespace != expected_namespace {
+        return Err(format!(
+            "response namespace {:?} != expected {expected_namespace:?}",
+            cm.metadata.namespace
+        ));
+    }
+    if cm.metadata.uid.is_empty() {
+        return Err("response carried empty metadata.uid".to_owned());
+    }
+    let rv = cm
+        .metadata
+        .resource_version
+        .parse::<u64>()
+        .ok()
+        .filter(|&r| r > 0)
+        .ok_or_else(|| {
+            format!(
+                "response carried invalid resourceVersion {:?}",
+                cm.metadata.resource_version
+            )
+        })?;
+    if cm.binary_data.as_ref().is_some_and(|b| !b.is_empty()) {
+        return Err("response carried unexpected non-empty binaryData".to_owned());
+    }
+    let Some(data) = cm.data.as_ref() else {
+        return Err(format!("response missing data.{DATA_FIELD}"));
+    };
+    if data.keys().any(|k| k != DATA_FIELD) {
+        return Err(format!(
+            "response carried unexpected data keys outside {DATA_FIELD}: {:?}",
+            data.keys().collect::<Vec<_>>()
+        ));
+    }
+    let Some(val) = data.get(DATA_FIELD) else {
+        return Err(format!("response missing data.{DATA_FIELD}"));
+    };
+    if let Some(exp_val) = expected_value {
+        if val != exp_val {
+            return Err(format!(
+                "response data.{DATA_FIELD}={val:?} != submitted {exp_val:?}"
+            ));
+        }
+    }
+    Ok((rv, val.clone()))
+}
+
+/// Validates an HTTP `Create` response against the exact manifest submitted by
+/// this request BEFORE enrolling its UID in [`Ownership::proven`] (R7 P0-1).
+#[allow(clippy::too_many_arguments)]
+fn validate_create_response(
+    created: &ConfigMap,
+    expected_namespace: &str,
+    expected_key: &str,
+    expected_value: &str,
+    expected_run_label: &str,
+    expected_attempt_token: &str,
+    expected_nonce: &str,
+) -> Result<(u64, String), String> {
+    let (rv, _) = validate_scoped_cm_payload(
+        created,
+        expected_namespace,
+        Some(expected_key),
+        Some(expected_value),
+    )?;
+    let got_run = created
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(RUN_LABEL_KEY))
+        .map(String::as_str);
+    if got_run != Some(expected_run_label) {
+        return Err(format!(
+            "create response label {RUN_LABEL_KEY}={got_run:?} != expected {expected_run_label:?}"
+        ));
+    }
+    let got_attempt = created
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ATTEMPT_ANNOTATION_KEY))
+        .map(String::as_str);
+    if got_attempt != Some(expected_attempt_token) {
+        return Err(format!(
+            "create response annotation {ATTEMPT_ANNOTATION_KEY}={got_attempt:?} != expected {expected_attempt_token:?}"
+        ));
+    }
+    let got_nonce = created
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(CREATE_NONCE_ANNOTATION_KEY))
+        .map(String::as_str);
+    if got_nonce != Some(expected_nonce) {
+        return Err(format!(
+            "create response annotation {CREATE_NONCE_ANNOTATION_KEY}={got_nonce:?} != expected {expected_nonce:?}"
+        ));
+    }
+    Ok((rv, created.metadata.uid.clone()))
+}
+
 async fn create_configmap(
     client: &RemoteClient,
     collection: &CollectionRef,
@@ -3304,38 +3793,57 @@ async fn create_configmap(
         Ok(raw) => {
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
-                Ok(created) => {
-                    let rv = created
-                        .metadata
-                        .resource_version
-                        .parse::<u64>()
-                        .unwrap_or(0);
-                    let uid = created.metadata.uid;
-                    // The successful HTTP Create response is the ONLY proof
-                    // that enrols `(key, uid)` for deletion (R6 finding 1).
-                    shared.finish_create(&nonce, CreateOutcome::Created, Some(&uid), None);
-                    shared.record_owned(key, &uid, rv);
-                    Ok((
-                        KvOutput::Created { rv },
-                        nonce,
-                        (!uid.is_empty()).then_some(uid),
-                    ))
-                }
+                Ok(created) => match validate_create_response(
+                    &created,
+                    namespace,
+                    key,
+                    value,
+                    run_label,
+                    &shared.attempt_token,
+                    &nonce,
+                ) {
+                    Ok((rv, uid)) => {
+                        // A manifest-validated HTTP Create response with non-empty
+                        // UID is the ONLY proof that enrols `(key, uid)` for
+                        // deletion (R6 finding 1, R7 P0-1).
+                        shared.finish_create(&nonce, CreateOutcome::Created, Some(&uid), None);
+                        shared.record_owned(key, &uid, rv);
+                        Ok((KvOutput::Created { rv }, nonce, Some(uid)))
+                    }
+                    Err(reason) => {
+                        let detail = format!("CREATE {key:?} response mismatch: {reason}");
+                        // Never enroll a mismatched or UID-less Create response;
+                        // retain the request as unresolved and report a protocol
+                        // violation (R7 P0-1 & P1-13).
+                        shared.finish_create(
+                            &nonce,
+                            CreateOutcome::Ambiguous,
+                            None,
+                            Some(detail.clone()),
+                        );
+                        Ok((KvOutput::ProtocolError { detail }, nonce, None))
+                    }
+                },
                 Err(e) => {
-                    let detail = format!("decode create: {e}");
+                    let detail = format!("malformed CREATE {key:?} response body: {e}");
                     shared.finish_create(
                         &nonce,
                         CreateOutcome::Ambiguous,
                         None,
                         Some(detail.clone()),
                     );
-                    Ok((KvOutput::Unknown { detail }, nonce, None))
+                    Ok((KvOutput::ProtocolError { detail }, nonce, None))
                 }
             }
         }
         Err(e) if e.is_already_exists() => {
             shared.finish_create(&nonce, CreateOutcome::Rejected, None, None);
             Ok((KvOutput::AlreadyExists, nonce, None))
+        }
+        Err(e) if e.kind() == ClientErrorKind::Codec => {
+            let detail = format!("malformed CREATE {key:?} wire response: {e}");
+            shared.finish_create(&nonce, CreateOutcome::Ambiguous, None, Some(detail.clone()));
+            Ok((KvOutput::ProtocolError { detail }, nonce, None))
         }
         Err(e) if is_hard_client_error(&e) => {
             shared.finish_create(&nonce, CreateOutcome::Rejected, None, None);
@@ -3385,23 +3893,28 @@ async fn update_configmap(
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
                 Ok(updated) => {
-                    let rv = updated
-                        .metadata
-                        .resource_version
-                        .parse::<u64>()
-                        .unwrap_or(0);
-                    let uid = updated.metadata.uid;
-                    // An UPDATE response never establishes ownership by
-                    // itself: it only refreshes the owned version when it
-                    // names the (proven) UID this CAS was built on.
-                    if owned.is_some_and(|o| o.uid == uid) {
-                        shared.record_owned(key, &uid, rv);
+                    match validate_scoped_cm_payload(&updated, namespace, Some(key), Some(value)) {
+                        Ok((rv, _)) => {
+                            let uid = updated.metadata.uid;
+                            // An UPDATE response never establishes ownership by
+                            // itself: it only refreshes the owned version when it
+                            // names the (proven) UID this CAS was built on.
+                            if owned.is_some_and(|o| o.uid == uid) {
+                                shared.record_owned(key, &uid, rv);
+                            }
+                            Ok((KvOutput::Updated { rv }, Some(uid)))
+                        }
+                        Err(reason) => Ok((
+                            KvOutput::ProtocolError {
+                                detail: format!("UPDATE {key:?} response invalid: {reason}"),
+                            },
+                            None,
+                        )),
                     }
-                    Ok((KvOutput::Updated { rv }, (!uid.is_empty()).then_some(uid)))
                 }
                 Err(e) => Ok((
-                    KvOutput::Unknown {
-                        detail: format!("decode update: {e}"),
+                    KvOutput::ProtocolError {
+                        detail: format!("malformed UPDATE {key:?} response body: {e}"),
                     },
                     None,
                 )),
@@ -3409,6 +3922,12 @@ async fn update_configmap(
         }
         Err(e) if e.is_conflict() => Ok((KvOutput::Conflict, None)),
         Err(e) if e.is_not_found() => Ok((KvOutput::NotFound, None)),
+        Err(e) if e.kind() == ClientErrorKind::Codec => Ok((
+            KvOutput::ProtocolError {
+                detail: format!("malformed UPDATE {key:?} wire response: {e}"),
+            },
+            None,
+        )),
         Err(e) if is_hard_client_error(&e) => {
             Err(format!("hard write rejection on UPDATE {key:?}: {e}"))
         }
@@ -3460,22 +3979,24 @@ async fn delete_configmap(
         Ok(DeleteResult::Object(raw)) => {
             shared.record_format(raw.body.format);
             match decode_kube_message::<ConfigMap>(&raw.body) {
-                Ok(cm) => {
-                    let prev_rv = cm.metadata.resource_version.parse::<u64>().ok();
-                    let prev_value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
-                    let uid = (!cm.metadata.uid.is_empty()).then_some(cm.metadata.uid);
-                    Ok((
+                Ok(cm) => match validate_scoped_cm_payload(&cm, namespace, Some(key), None) {
+                    Ok((prev_rv, prev_value)) => Ok((
                         KvOutput::Deleted {
-                            prev_rv,
-                            prev_value,
+                            prev_rv: Some(prev_rv),
+                            prev_value: Some(prev_value),
                         },
-                        uid,
-                    ))
-                }
-                Err(_) => Ok((
-                    KvOutput::Deleted {
-                        prev_rv: None,
-                        prev_value: None,
+                        Some(cm.metadata.uid),
+                    )),
+                    Err(reason) => Ok((
+                        KvOutput::ProtocolError {
+                            detail: format!("DELETE {key:?} response object invalid: {reason}"),
+                        },
+                        None,
+                    )),
+                },
+                Err(e) => Ok((
+                    KvOutput::ProtocolError {
+                        detail: format!("malformed DELETE {key:?} response body: {e}"),
                     },
                     None,
                 )),
@@ -3490,6 +4011,12 @@ async fn delete_configmap(
         )),
         Err(e) if e.is_not_found() => Ok((KvOutput::NotFound, None)),
         Err(e) if e.is_conflict() => Ok((KvOutput::Conflict, None)),
+        Err(e) if e.kind() == ClientErrorKind::Codec => Ok((
+            KvOutput::ProtocolError {
+                detail: format!("malformed DELETE {key:?} wire response: {e}"),
+            },
+            None,
+        )),
         Err(e) if is_hard_client_error(&e) => {
             Err(format!("hard write rejection on DELETE {key:?}: {e}"))
         }
@@ -3557,8 +4084,10 @@ async fn list_scoped(
     for raw in list.items {
         shared.record_format(raw.body.format);
         let cm: ConfigMap = decode_kube_message(&raw.body).map_err(ListScopedError::Client)?;
-        // Validate namespace + label selector BEFORE projecting by name prefix (R6 finding 9).
-        if !cm.metadata.namespace.is_empty() && cm.metadata.namespace != expected_namespace {
+        // Validate non-empty expected namespace + label selector + full identity
+        // and payload integrity BEFORE projecting by name prefix (R6 finding 9,
+        // R7 P1-2, R7 P1-12).
+        if cm.metadata.namespace != expected_namespace {
             return Err(ListScopedError::SelectorMismatch {
                 name: cm.metadata.name,
                 detail: format!(
@@ -3579,6 +4108,13 @@ async fn list_scoped(
                 detail: format!("{RUN_LABEL_KEY}={got_label:?} != expected {expected_run_label:?}"),
             });
         }
+        let (rv, value) =
+            validate_scoped_cm_payload(&cm, expected_namespace, None, None).map_err(|detail| {
+                ListScopedError::ProtocolViolation {
+                    name: cm.metadata.name.clone(),
+                    detail,
+                }
+            })?;
         if !cm.metadata.name.starts_with(key_prefix) {
             continue;
         }
@@ -3591,13 +4127,6 @@ async fn list_scoped(
             .cloned();
         let name = cm.metadata.name;
         let uid = cm.metadata.uid;
-        let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
-        let value = cm
-            .data
-            .as_ref()
-            .and_then(|d| d.get(DATA_FIELD))
-            .cloned()
-            .unwrap_or_default();
         if items
             .insert(name.clone(), LiveEntry { value, rv })
             .is_some()
@@ -3610,9 +4139,7 @@ async fn list_scoped(
         if let Some(nonce) = create_nonce {
             create_nonces.insert(name.clone(), nonce);
         }
-        if !uid.is_empty() {
-            uids.insert(name, uid);
-        }
+        uids.insert(name, uid);
     }
     Ok(ScopedList {
         list_rv,
@@ -4486,6 +5013,31 @@ mod tests {
                 assert_eq!(ev.value.as_deref(), Some("v"));
             }
             _ => panic!("valid scoped object must decode cleanly"),
+        }
+    }
+
+    // R7 P1-12: Watch events carrying an empty namespace must be rejected as SelectorMismatch.
+    #[test]
+    fn r7_p1_12_watch_event_rejects_empty_namespace() {
+        let shared = test_shared_state();
+        let mut empty_ns = build_configmap("", "p-k0", "v", "r-x", "a-test", None, Some(8));
+        empty_ns.metadata.uid = "uid-empty-ns".to_owned();
+        let body = encode_kube_message(&empty_ns, ContentFormat::Json).expect("encode");
+        let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+        match decode_data_watch_event(
+            WatchEventKind::Added,
+            &raw,
+            "default",
+            "p-",
+            "r-x",
+            10,
+            &shared,
+            false,
+        ) {
+            DecodedWatchEvent::ProtocolIssue(issue) => {
+                assert_eq!(issue.kind, WatchViolationKind::SelectorMismatch);
+            }
+            _ => panic!("watch event with empty namespace must produce SelectorMismatch"),
         }
     }
 }

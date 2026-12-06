@@ -3415,3 +3415,166 @@ async fn r5_p1_inband_410_non_empty_relist_emits_items_then_bookmark_then_resume
     let p4 = PodObj::decode(&ev4.into_object().unwrap().body).unwrap();
     assert_eq!(p4.0.metadata.name, "live-78");
 }
+
+#[tokio::test]
+async fn r7_p0_10_truncated_trailing_watch_frame_at_clean_eof_is_codec_error() {
+    use rk_client_api::ClientErrorKind;
+
+    // 1. Truncated JSON watch frame followed by clean HTTP EOF -> ClientErrorKind::Codec.
+    let json_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-1", "Running", "1");
+            let encoded = encode_kube_message(&pod, ContentFormat::Json).unwrap();
+            let mut line = Vec::new();
+            line.extend_from_slice(br#"{"type":"ADDED","object":"#);
+            line.extend_from_slice(encoded.as_slice());
+            line.extend_from_slice(b"}\n");
+            buf.extend_from_slice(&line);
+            // Append an incomplete trailing JSON frame and close cleanly.
+            buf.extend_from_slice(br#"{"type":"MODIFIED","object":{"metadata":{"name":"trunc"#);
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json;stream=watch")
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server = MockK8sServer::start(json_handler).await;
+    let client = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+    let mut watch = client
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("watch opens");
+    let ev1 = watch
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first valid JSON event");
+    assert!(matches!(ev1, ClientWatchEvent::Added(_)));
+    let err = watch
+        .next_event()
+        .await
+        .expect("truncated trailing JSON frame must yield an error")
+        .expect_err("must be Err");
+    assert_eq!(
+        err.kind(),
+        ClientErrorKind::Codec,
+        "truncated JSON frame at clean HTTP EOF must be Codec, not StreamClosed: {err}"
+    );
+
+    // 2. Truncated Protobuf watch frame followed by clean HTTP EOF -> ClientErrorKind::Codec.
+    let proto_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-2", "Running", "2");
+            write_proto_event(EventType::Added, &pod, &mut buf).unwrap();
+            // Append a length header claiming 50 bytes, but send only 5 bytes and close cleanly.
+            buf.extend_from_slice(&50u32.to_be_bytes());
+            buf.extend_from_slice(b"short");
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                "application/vnd.kubernetes.protobuf;stream=watch",
+            )
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server_p = MockK8sServer::start(proto_handler).await;
+    let client_p = RemoteClient::from_config(
+        RemoteClientConfig::new(server_p.url())
+            .unwrap()
+            .with_ca_pem(server_p.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::ProtobufPreferred),
+    )
+    .unwrap();
+    let mut watch_p = client_p
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("proto watch opens");
+    let ev_p1 = watch_p
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first valid proto event");
+    assert!(matches!(ev_p1, ClientWatchEvent::Added(_)));
+    let err_p = watch_p
+        .next_event()
+        .await
+        .expect("truncated trailing proto frame must yield an error")
+        .expect_err("must be Err");
+    assert_eq!(
+        err_p.kind(),
+        ClientErrorKind::Codec,
+        "truncated protobuf frame at clean HTTP EOF must be Codec, not StreamClosed: {err_p}"
+    );
+
+    // 3. Genuine mid-stream HTTP body transport error remains StreamClosed (resumable).
+    let transport_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-3", "Running", "3");
+            write_proto_event(EventType::Added, &pod, &mut buf).unwrap();
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(
+                tx.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated mid-stream reset",
+                )))
+                .await,
+            );
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                "application/vnd.kubernetes.protobuf;stream=watch",
+            )
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server_t = MockK8sServer::start(transport_handler).await;
+    let client_t = RemoteClient::from_config(
+        RemoteClientConfig::new(server_t.url())
+            .unwrap()
+            .with_ca_pem(server_t.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::ProtobufPreferred),
+    )
+    .unwrap();
+    let mut watch_t = client_t
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("transport watch opens");
+    let ev_t1 = watch_t
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first event before reset");
+    assert!(matches!(ev_t1, ClientWatchEvent::Added(_)));
+    let err_t = watch_t
+        .next_event()
+        .await
+        .expect("transport error must surface")
+        .expect_err("must be Err");
+    assert_eq!(
+        err_t.kind(),
+        ClientErrorKind::StreamClosed,
+        "mid-stream HTTP transport error must remain StreamClosed (resumable): {err_t}"
+    );
+}
