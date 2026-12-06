@@ -264,6 +264,9 @@ run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" py
 run_step "seaweedfs-csi unit + mutation tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
 run_step "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
+run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-artifact-qualify/run.sh
+run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
+run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
